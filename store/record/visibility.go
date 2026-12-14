@@ -225,6 +225,10 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		sameStmt bool
 		prevSeq  uint64
 		prevOff  uint16
+		// prevStamp is the successor's raw stamp; prevOwn reports that it
+		// named a transaction (it was not a commit timestamp).
+		prevStamp uint64
+		prevOwn   bool
 	)
 	for {
 		if !h.InUse() {
@@ -235,10 +239,22 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 			return Version{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
 		}
 		if prevAssigned {
-			if err := chainOrder(prevTS, prevCID, ts, h.CID); err != nil {
-				return Version{}, err
+			if prevOwn && h.Uncommitted() && mvcc.SameTx(prevStamp, h.Stamp) {
+				// Two versions written by one transaction. Its status may move
+				// on between the two StampTS calls — ABORTING to ABORTED while
+				// its rollback runs, ACTIVE to COMMITTED — so the mapped
+				// timestamps can differ; within one writer the order is the
+				// write sequence alone.
+				if h.CID > prevCID {
+					return Version{}, corrupt("version chain out of order: an older version of one writer has a later cid")
+				}
+				sameStmt = h.CID == prevCID
+			} else {
+				if err := chainOrder(prevTS, prevCID, ts, h.CID); err != nil {
+					return Version{}, err
+				}
+				sameStmt = ts == prevTS && h.CID == prevCID
 			}
-			sameStmt = ts == prevTS && h.CID == prevCID
 		}
 		if s.SeesTS(ts, h.CID) {
 			ver := Version{Header: h, Older: older, Exists: !h.Has(FlagDeleted)}
@@ -286,6 +302,7 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		}
 		b.rec = rec
 		prevTS, prevCID, prevAssigned = ts, h.CID, true
+		prevStamp, prevOwn = h.Stamp, h.Uncommitted()
 		prevSeq, prevOff = rec.PageSeq, rec.Ptr.Offset()
 		h = HeaderFromWords(rec.PrevHeader)
 		if err := h.Validate(); err != nil {

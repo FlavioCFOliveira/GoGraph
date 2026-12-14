@@ -32,6 +32,10 @@ const DefaultBlockTimeout = 2 * time.Second
 // deadlocks fails the test instead of hanging the package.
 const DefaultPermutationTimeout = 30 * time.Second
 
+// sessionStopTimeout bounds how long a permutation's teardown waits for a
+// session goroutine to return once the permutation's context is cancelled.
+const sessionStopTimeout = 10 * time.Second
+
 // Engine is what a spec runs against: one freshly built engine plus whatever
 // must be closed after. The harness builds a NEW one for every permutation, so
 // no permutation can observe another's state — which is what makes a failing
@@ -213,6 +217,9 @@ type sessionRunner struct {
 	ctx  context.Context //nolint:containedctx // the permutation's context, owned by the runner that built this
 	in   chan Step
 	out  chan stepResult
+	// done is closed when loop returns, so the teardown can touch tx without
+	// racing the session's goroutine.
+	done chan struct{}
 	// pending is the step this session was last handed and has not been observed
 	// to finish. Non-nil exactly while the session is deemed blocked.
 	pending *Step
@@ -222,6 +229,7 @@ type sessionRunner struct {
 // session's own step order is preserved by construction rather than by
 // agreement.
 func (sr *sessionRunner) loop() {
+	defer close(sr.done)
 	for st := range sr.in {
 		got, err := sr.exec(&st)
 		got.step, got.err = st, err
@@ -343,6 +351,45 @@ func (r *Runner) runPermutation(ctx context.Context, s *Spec, p Permutation, w *
 	}
 
 	runners := make([]*sessionRunner, len(s.Sessions))
+	// Tear the sessions down before the engine closes. Done on the way out
+	// rather than at the end of the happy path so an early return — including a
+	// permutation that timed out or was reported invalid — still terminates
+	// them: an abandoned goroutine here would be a leak goleak reports, in the
+	// harness whose whole job is to be trustworthy. The order matters: cancel
+	// the permutation's context first, so a step still blocked (for example a
+	// store-backed CREATE INDEX waiting for another session's open transaction)
+	// returns; close every input channel and wait for each goroutine to exit;
+	// then roll back every transaction a session left open. An engine whose
+	// Close waits for its open transactions to end (the store-backed engine)
+	// would otherwise wait forever on a transaction nobody will end.
+	defer func() {
+		cancel()
+		for _, sr := range runners {
+			if sr != nil {
+				close(sr.in)
+			}
+		}
+		for _, sr := range runners {
+			if sr == nil {
+				continue
+			}
+			select {
+			case <-sr.done:
+			case <-time.After(sessionStopTimeout):
+				// A step that ignores its context keeps the goroutine (and tx)
+				// to itself; touching tx now would race it. Leave both to the
+				// engine's Close, as before this teardown existed.
+				w.printf("ERROR session %s did not stop within %s\n", sr.name, sessionStopTimeout)
+				continue
+			}
+			if sr.tx != nil {
+				if err := sr.tx.Rollback(); err != nil {
+					w.printf("ERROR rolling back session %s's open transaction: %v\n", sr.name, err)
+				}
+				sr.tx = nil
+			}
+		}
+	}()
 	for i, sess := range s.Sessions {
 		sr := &sessionRunner{
 			name: sess.Name,
@@ -350,6 +397,7 @@ func (r *Runner) runPermutation(ctx context.Context, s *Spec, p Permutation, w *
 			ctx:  ctx,
 			in:   make(chan Step),
 			out:  make(chan stepResult, 1),
+			done: make(chan struct{}),
 		}
 		runners[i] = sr
 		go sr.loop()
@@ -359,16 +407,6 @@ func (r *Runner) runPermutation(ctx context.Context, s *Spec, p Permutation, w *
 			}
 		}
 	}
-	// Close every session's input channel so its goroutine exits. Done on the
-	// way out rather than at the end of the happy path so an early return —
-	// including a permutation that timed out — still terminates them: an
-	// abandoned goroutine here would be a leak goleak reports, in the harness
-	// whose whole job is to be trustworthy.
-	defer func() {
-		for _, sr := range runners {
-			close(sr.in)
-		}
-	}()
 
 	blockTimeout := r.BlockTimeout
 	if blockTimeout <= 0 {

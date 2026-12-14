@@ -1,6 +1,7 @@
 package paged
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -409,7 +410,11 @@ func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v lpg.Propert
 		}
 	}
 	if set {
-		changed = true
+		// Setting a property to the value it already holds rebuilds the
+		// same block byte for byte: no change, so the writer writes, logs
+		// and claims nothing (an inline value; a value spilled to a new
+		// chain carries a new reference and differs).
+		changed = !bytes.Equal(dst, old)
 	}
 	*keep = dst[:0]
 	return dst, changed, replaced, dropped, nil

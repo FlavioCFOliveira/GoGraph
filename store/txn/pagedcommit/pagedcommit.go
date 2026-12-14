@@ -164,6 +164,17 @@ func (b *Backend[N, W]) update(ctx context.Context, a *applier[N, W], ops []txn.
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	for attempt := 0; ; attempt++ {
 		ts, err := b.g.UpdateTS(ctx, fn)
+		if ts != 0 && err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// The attempt committed — durable and published — and only the
+			// wait for it to become visible was cut short by ctx
+			// ([paged.Graph.UpdateTS]). The commit stands, so it is reported
+			// as committed: an error here would tell the caller that a
+			// committed transaction failed (a ghost commit). The visibility
+			// wait is finished without ctx so the commit is still visible on
+			// return (D577); it ends once every earlier commit has
+			// published, which those commits do on their own.
+			return b.g.AwaitVisible(context.WithoutCancel(ctx), ts)
+		}
 		if err == nil || ts != 0 || !staleSnapshot(err) || !time.Now().Before(deadline) {
 			return err
 		}
