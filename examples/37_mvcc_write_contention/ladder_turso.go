@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -32,9 +33,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // ---------------------------------------------------------------------------
@@ -292,7 +290,8 @@ func rowReclaimReader(ctx context.Context, lc *ladderConfig, out *ladderOut, lev
 				return
 			default:
 			}
-			reclaimed.Add(int64(m.g.ReclaimNow()))
+			// The paged engine reclaims old versions by purging the undo log.
+			m.o.Paged().Components().Purger.Notify()
 			reclaimPasses.Add(1)
 			runtime.Gosched()
 		}
@@ -308,6 +307,7 @@ func rowReclaimReader(ctx context.Context, lc *ladderConfig, out *ladderOut, lev
 		s := fmt.Sprintf(format, args...)
 		firstBad.CompareAndSwap(nil, &s)
 	}
+	purgedBefore := m.o.Paged().Components().Purger.Stats().Transactions
 	smp := startSampler(m.g, true)
 	ops := lc.opsPerWorker(level)
 	err = fanOut(ctx, level, func(ctx context.Context, _ int) error {
@@ -352,6 +352,7 @@ func rowReclaimReader(ctx context.Context, lc *ladderConfig, out *ladderOut, lev
 	close(stop)
 	wg.Wait()
 	smp.finish()
+	reclaimed.Store(int64(m.o.Paged().Components().Purger.Stats().Transactions - purgedBefore))
 	if err != nil {
 		return err
 	}
@@ -367,9 +368,9 @@ func rowReclaimReader(ctx context.Context, lc *ladderConfig, out *ladderOut, lev
 		first = *p
 	}
 	out.tele("L21", level, "commits", commits.Load(), "reads", reads.Load(), "reclaim_passes", reclaimPasses.Load(),
-		"versions_reclaimed", reclaimed.Load())
+		"transactions_purged", reclaimed.Load())
 	out.check("L21", level, "reclaimed_during_reads", commits.Load() > 0 && reclaimed.Load() > 0 && reads.Load() > 0,
-		"%d commits, %d versions reclaimed, %d reads", commits.Load(), reclaimed.Load(), reads.Load())
+		"%d commits, %d transactions purged, %d reads", commits.Load(), reclaimed.Load(), reads.Load())
 	out.check("L21", level, "node_seen_exactly_once", notOne.Load() == 0, "%d reads; first anomaly of any kind: %s", notOne.Load(), first)
 	out.check("L21", level, "value_committed_by_start", outOfRange.Load() == 0, "%d reads; first anomaly of any kind: %s", outOfRange.Load(), first)
 	out.check("L21", level, "repeatable", unrepeatable.Load() == 0, "%d reads; first anomaly of any kind: %s", unrepeatable.Load(), first)
@@ -403,13 +404,7 @@ func rowBankCheckpoint(ctx context.Context, lc *ladderConfig, out *ladderOut, le
 		return err
 	}
 	total := int64(accounts) * l22Balance
-	var unused sync.Mutex
-	cp := checkpoint.New(checkpoint.Config{Dir: m.dir}, m.g, m.o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](m.o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](m.eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](m.eng.IndexSpecsForSnapshot))
+	cp := newPagedCheckpointer(m.o)
 	// cpMu keeps the crash image out of a checkpoint's lock-free phases: an image
 	// is taken between checkpoints, as a crash between them would leave the
 	// directory.
@@ -605,15 +600,16 @@ func rowBankCheckpoint(ctx context.Context, lc *ladderConfig, out *ladderOut, le
 // verifyBankImage recovers img read-only and holds it to the L22 crash gates:
 // the total and the account count unchanged, and every transfer acknowledged
 // before the image present.
-func verifyBankImage(ctx context.Context, out *ladderOut, level int, img string, owed []int64, total, accounts int64) error {
-	res, err := recovery.OpenCtx[string, float64](ctx, img, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if res.Graph == nil {
+func verifyBankImage(ctx context.Context, out *ladderOut, level int, img string, owed []int64, total, accounts int64) (err error) {
+	o, res, cleanup, err := openImage(ctx, img)
+	if cleanup != nil {
+		defer func() { err = errors.Join(err, cleanup()) }()
+	}
+	if o == nil {
 		out.check("L22.crash", level, "recovered", false, "recovery: %v", err)
 		return nil
 	}
-	eng := cypher.NewEngine(res.Graph)
+	eng := cypher.NewEngineWithOpened(o)
 	defer func() { _ = eng.Close() }()
 	rows, qerr := drain(eng.Run(ctx, l22Sum, nil))
 	if qerr != nil {

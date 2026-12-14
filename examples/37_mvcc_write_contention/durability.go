@@ -46,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,11 +59,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -529,31 +530,65 @@ type frameInfo struct {
 	ids       []int64
 }
 
-// walFrames reads every frame of every segment of the WAL at path.
+// walFrames reads every paged frame of every segment of the WAL at path,
+// stopping in each segment at the first undecodable frame (a torn tail or the
+// zero-filled spare space of a preallocated segment). A frame's ids are the
+// transaction tags found in its records' op streams and main data. Full-page
+// images are not searched: an image copies a whole page, so it repeats the
+// tags of earlier transactions whose rows share the page and would place them
+// at the wrong log position.
 func walFrames(path string) ([]frameInfo, error) {
-	locs, err := waltest.LocateFrames(path)
+	segs, err := waltest.SegmentPaths(path)
 	if err != nil {
 		return nil, err
 	}
 	var out []frameInfo
-	marker := []byte("dtag-")
-	for _, l := range locs {
-		f := l.Frame
-		fi := frameInfo{off: int64(f.Pos), size: l.Size, path: l.Path, fileOff: l.Offset} // #nosec G115 -- a log position
-		p := f.Payload
+	for _, seg := range segs {
+		b, err := os.ReadFile(seg) // #nosec G304 -- a segment of this example's own image directory
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= waltest.SegmentHeaderSize {
+			continue
+		}
+		r := bytes.NewReader(b[waltest.SegmentHeaderSize:])
+		fileOff := int64(waltest.SegmentHeaderSize)
 		for {
-			i := bytes.Index(p, marker)
-			if i < 0 || i+len(marker)+8 > len(p) {
+			f, derr := wal.DecodePaged(r)
+			if derr != nil {
 				break
 			}
-			if id, perr := strconv.ParseInt(string(p[i+len(marker):i+len(marker)+8]), 10, 64); perr == nil {
-				fi.ids = append(fi.ids, id)
+			size := int64(wal.FrameSize(f))
+			fi := frameInfo{off: int64(f.Pos), size: size, path: seg, fileOff: fileOff} // #nosec G115 -- a log position
+			if rv, rerr := wal.DecodeRecord(f.Payload); rerr == nil {
+				blocks := rv.Blocks()
+				for bv, ok := blocks.Next(); ok; bv, ok = blocks.Next() {
+					if bv.Flags&wal.BlockOps != 0 {
+						fi.ids = appendTags(fi.ids, bv.Ops)
+					}
+				}
+				fi.ids = appendTags(fi.ids, rv.Main())
 			}
-			p = p[i+len(marker):]
+			out = append(out, fi)
+			fileOff += size
 		}
-		out = append(out, fi)
 	}
 	return out, nil
+}
+
+// appendTags appends to ids the transaction id of every tagOf string in p.
+func appendTags(ids []int64, p []byte) []int64 {
+	marker := []byte("dtag-")
+	for {
+		i := bytes.Index(p, marker)
+		if i < 0 || i+len(marker)+8 > len(p) {
+			return ids
+		}
+		if id, perr := strconv.ParseInt(string(p[i+len(marker):i+len(marker)+8]), 10, 64); perr == nil {
+			ids = append(ids, id)
+		}
+		p = p[i+len(marker):]
+	}
 }
 
 // truncateFile cuts path to size bytes.
@@ -683,22 +718,25 @@ func readState(ctx context.Context, r cyRunner) (*state, error) {
 	return s, nil
 }
 
-// recoverState runs recovery.Open over dir (read-only) and reads its state.
-func recoverState(ctx context.Context, dir string) (*state, recovery.Result[string, float64], uint64, error) {
-	res, err := recovery.OpenCtx[string, float64](ctx, dir, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if res.Graph == nil {
+// recoverState reopens a copy of the store image dir with the paged engine
+// (openImage: dir itself is never written) and reads its state and its
+// recovered commit clock.
+func recoverState(ctx context.Context, dir string) (_ *state, res recResult, clock uint64, err error) {
+	o, res, cleanup, err := openImage(ctx, dir)
+	if cleanup != nil {
+		defer func() { err = errors.Join(err, cleanup()) }()
+	}
+	if o == nil {
 		return nil, res, 0, err
 	}
-	eng := cypher.NewEngine(res.Graph)
+	eng := cypher.NewEngineWithOpened(o)
 	defer func() { _ = eng.Close() }()
-	clock := res.Graph.MVCCStats().Now
+	clock = o.Paged().Components().Clock.ReadTS()
 	s, rerr := readState(ctx, eng)
 	if rerr != nil {
 		return nil, res, clock, rerr
 	}
-	return s, res, clock, err
+	return s, res, clock, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +906,10 @@ type verified struct {
 	st    *state
 	sc    *score
 	clean bool
+	// refused is the typed refusal of a damaged image the paged open will not
+	// recover (a WAL that does not end cleanly: *store.UncleanPagedError); st
+	// and sc are nil then.
+	refused error
 }
 
 // verifyImage recovers img, scores it against the log, and reports every check
@@ -889,6 +931,13 @@ func verifyImage(ctx context.Context, out *ladderOut, row string, level int, img
 	s, res, clockAfter, err := recoverState(ctx, img)
 	recElapsed := time.Since(t0)
 	if s == nil {
+		var unclean *store.UncleanPagedError
+		if vo.damaged && errors.As(err, &unclean) {
+			// The paged engine has no read-only open: a damaged WAL it does not
+			// treat as a benign torn tail is refused before anything is written.
+			out.tele(row, level, "refused", fmt.Sprintf("%q", errText(err)), "recovery_elapsed", recElapsed.Round(time.Microsecond))
+			return &verified{refused: err}, nil
+		}
 		return nil, fmt.Errorf("%s: recovery: %w", row, err)
 	}
 	clean := err == nil && res.IsClean()
@@ -929,6 +978,23 @@ func verifyImage(ctx context.Context, out *ladderOut, row string, level int, img
 	return v, verifySession(ctx, out, row, level, img, br, s, sc, acks)
 }
 
+// schemaNames runs a schema procedure (db.indexes or db.constraints) and
+// returns the name column of its rows.
+func schemaNames(ctx context.Context, eng *cypher.Engine, q string) ([]string, error) {
+	res, err := eng.RunAny(ctx, q, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Close() }()
+	var out []string
+	for res.Next() {
+		if v, ok := res.Record()["name"].(expr.StringValue); ok {
+			out = append(out, string(v))
+		}
+	}
+	return out, res.Err()
+}
+
 func errText(err error) string {
 	if err == nil {
 		return "none"
@@ -952,9 +1018,7 @@ const (
 func verifySession(ctx context.Context, out *ladderOut, row string, level int, img string,
 	br bracket, s *state, sc *score, acks []int64,
 ) error {
-	o, err := store.Open[string, float64](img, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := openPagedStore(context.Background(), img, nil)
 	if err != nil {
 		out.check(row, level, "reopens_for_writing", false, "store.Open: %v", err)
 		return nil
@@ -1023,13 +1087,14 @@ func verifySession(ctx context.Context, out *ladderOut, row string, level int, i
 			return err
 		}
 	}
-	idx := []string{}
-	for _, ix := range o.Recovery().Indexes {
-		idx = append(idx, ix.Name)
-	}
-	cons := []string{}
-	for _, c := range o.Recovery().Constraints {
-		cons = append(cons, c.Name)
+	// The recovered schema, read back from the store through the schema
+	// procedures (the paged store keeps index and constraint definitions in
+	// its schema records).
+	idx, ierr := schemaNames(ctx, eng, "CALL db.indexes()")
+	cons, cerr := schemaNames(ctx, eng, "CALL db.constraints()")
+	if err := errors.Join(ierr, cerr); err != nil {
+		closeAll()
+		return fmt.Errorf("%s: read recovered schema: %w", row, err)
 	}
 	first := "none"
 	if len(mismatches) > 0 {
@@ -1047,7 +1112,7 @@ func verifySession(ctx context.Context, out *ladderOut, row string, level int, i
 		closeAll()
 		return fmt.Errorf("%s: post-recovery write: %w", row, err)
 	}
-	post := o.Graph().MVCCStats().Now
+	post := o.Paged().Components().Clock.ReadTS()
 	closeAll()
 	size, err := dirSize(img)
 	if err != nil {
@@ -1107,10 +1172,7 @@ func openLive(ctx context.Context, row string, level int, lat *wal.SyncLatency) 
 	if err != nil {
 		return nil, err
 	}
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		SyncLatency: lat,
-	})
+	o, err := openPagedStore(context.Background(), dir, lat)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
@@ -1215,7 +1277,7 @@ func armAbandon(ctx context.Context, dc *durabilityConfig, out *ladderOut, level
 	}()
 	var br bracket
 	br.before = log.acked()
-	br.clockBefore = ls.o.Graph().MVCCStats().Now
+	br.clockBefore = ls.o.Paged().Components().Clock.ReadTS()
 	br.walLimit = ls.o.WAL().DurableOffset()
 	if br.imageBytes, err = copyTree(ls.dir, durable, br.walLimit); err != nil {
 		return err
@@ -1325,6 +1387,15 @@ func tornArms(ctx context.Context, out *ladderOut, level int, base string, br br
 		if err != nil {
 			return err
 		}
+		if vt.refused != nil {
+			// A refused image accepted nothing as data. Only the garbled frame may
+			// be refused (a CRC mismatch is not a benign torn tail), and only with
+			// the typed error naming it.
+			typed := errors.Is(vt.refused, store.ErrUncleanRecovery) && errors.Is(vt.refused, wal.ErrCRCMismatch)
+			out.check(v.row, level, "refused_loudly", v.row == "D08.garbled" && typed,
+				"%s refused: %v", v.row, vt.refused)
+			continue
+		}
 		// Differential: the damaged frame belongs to at most one transaction, so the
 		// recovered set loses at most that one and gains nothing.
 		lost, gained := 0, 0
@@ -1345,9 +1416,7 @@ func tornArms(ctx context.Context, out *ladderOut, level int, base string, br br
 			// A garbled durable frame must never be accepted as data: recovery either
 			// stops at it as a torn tail, or refuses the directory loudly.
 			opened := true
-			o, oerr := store.Open[string, float64](img, store.Options[string, float64]{
-				Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-			})
+			o, oerr := openPagedStore(context.Background(), img, nil)
 			if oerr != nil {
 				opened = false
 			} else {
@@ -1358,57 +1427,67 @@ func tornArms(ctx context.Context, out *ladderOut, level int, base string, br br
 				"store.Open opened=%v while recovery clean=%v", opened, vt.clean)
 		}
 	}
-	// D13: a crash during recovery. Recovery is interrupted (its context cancelled
-	// mid-replay), then the store is opened for writing (which repairs the torn
-	// tail) and closed, then recovered again: the state equals one recovery of the
-	// torn image.
+	// D13: a crash during recovery, then a reopen — a double crash. The paged
+	// open writes no page and runs no checkpoint before the engine starts: an
+	// open that fails during recovery closes its components without a page
+	// write-back (store.OpenPagedCtx). An open interrupted inside recovery
+	// therefore leaves the directory exactly as a kill -9 at that point would,
+	// and the interruption is STRUCTURAL, not a time window (rmp #3000): a
+	// first, uninterrupted open of a copy counts the context checks a full open
+	// makes, and the interrupted open's context reports cancellation from the
+	// middle check on. The directory is then reopened, and its state must equal
+	// one recovery of the torn image and keep every acknowledged commit the
+	// torn image keeps (the ACK oracle).
 	torn := base + "-torn"
 	double := base + "-double"
-	if _, err := copyTree(torn, double, -1); err != nil {
-		return err
+	probe := base + "-probe"
+	defer func() { _ = os.RemoveAll(double); _ = os.RemoveAll(probe) }()
+	for _, dst := range []string{double, probe} {
+		if _, err := copyTree(torn, dst, -1); err != nil {
+			return err
+		}
 	}
 	tornState, _, _, err := recoverState(ctx, torn)
 	if err != nil || tornState == nil {
 		return fmt.Errorf("D13: recover torn image: %w", err)
 	}
-	// Recovery is read-only until the store opens for writing, so an interrupted
-	// recovery is abandoned at whatever point it observes its context. The
-	// interruption is STRUCTURAL, not a time window (rmp #3000): the context
-	// reports cancellation from its second Err() call on. Recovery checks its
-	// context once at entry (passes) and then when it replays the first WAL frame
-	// (recovery.OpenCtx: every 4096 frames, starting at the first), so the
-	// interruption lands inside the replay, after the snapshot probe and the WAL
-	// open, on any machine at any load. A delay-based cancel missed every replay
-	// in a saturated -race run, where recovery finished before the timer fired.
-	ictx := newErrCountdown(ctx, 1)
-	ires, ierr := recovery.OpenCtx[string, float64](ictx, double, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	pctx := newErrCountdown(ctx, math.MaxInt64)
+	po, perr := openPagedStore(pctx, probe, nil)
+	pctx.stop()
+	if perr != nil {
+		return fmt.Errorf("D13: probe open: %w", perr)
+	}
+	totalChecks := pctx.calls.Load()
+	if err := closePagedStore(ctx, po); err != nil {
+		return fmt.Errorf("D13: probe close: %w", err)
+	}
+	allow := max(int64(1), totalChecks/2)
+	ictx := newErrCountdown(ctx, allow)
+	iopen, ierr := openPagedStore(ictx, double, nil)
 	ictx.stop()
-	if ires.Graph != nil {
-		_ = ires.Graph.Close()
+	if iopen != nil {
+		_ = closePagedStore(ctx, iopen) // the open finished before the countdown: reported below
 	}
-	interruptedInReplay := errors.Is(ierr, context.Canceled) && ictx.calls.Load() > 1
-	o, err := store.Open[string, float64](double, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if err != nil {
-		out.check("D13", level, "reopens_after_interrupted_recovery", false, "store.Open: %v", err)
-		return nil
-	}
-	_ = o.Close()
+	interrupted := iopen == nil && errors.Is(ierr, context.Canceled)
 	again, _, _, err := recoverState(ctx, double)
 	if err != nil || again == nil {
 		out.check("D13", level, "recovers_after_double_crash", false, "recovery: %v", err)
 		return nil
 	}
-	out.tele("D13", level, "interrupted_in_replay", interruptedInReplay, "context_checks", ictx.calls.Load(),
-		"interrupted_wal_ops", ires.WALOps, "fingerprint_single", tornState.fingerpr, "fingerprint_double", again.fingerpr)
-	out.check("D13", level, "recovery_interrupted", interruptedInReplay,
-		"recovery was not interrupted inside the WAL replay (error %v after %d context checks): the double crash was not exercised",
-		ierr, ictx.calls.Load())
+	acks, attempts := log.snapshot(br.before)
+	single := scoreState(tornState, acks, attempts)
+	doubled := scoreState(again, acks, attempts)
+	out.tele("D13", level, "interrupted_in_recovery", interrupted, "context_checks_full_open", totalChecks,
+		"interrupted_at_check", allow+1, "fingerprint_single", tornState.fingerpr, "fingerprint_double", again.fingerpr,
+		"acked_missing_single", single.missing, "acked_missing_double", doubled.missing)
+	out.check("D13", level, "recovery_interrupted", interrupted,
+		"the open was not interrupted inside recovery (error %v after %d context checks of %d): the double crash was not exercised",
+		ierr, ictx.calls.Load(), totalChecks)
 	out.check("D13", level, "double_recovery_identical", again.fingerpr == tornState.fingerpr,
 		"double-crash state %s, single recovery %s", again.fingerpr, tornState.fingerpr)
+	out.check("D13", level, "acked_oracle_holds", doubled.missing == single.missing && doubled.phantom == 0 && doubled.partial == 0,
+		"after the double crash %d acknowledged commit(s) missing (single recovery %d), %d phantom, %d partial",
+		doubled.missing, single.missing, doubled.phantom, doubled.partial)
 	return nil
 }
 
@@ -1504,7 +1583,7 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 		}
 		var br bracket
 		br.before = log.acked()
-		br.clockBefore = ls.o.Graph().MVCCStats().Now
+		br.clockBefore = ls.o.Paged().Components().Clock.ReadTS()
 		br.walLimit = ls.o.WAL().DurableOffset()
 		dst := base + "-" + phase
 		if imgErr = os.RemoveAll(dst); imgErr != nil {
@@ -1514,23 +1593,11 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 		br.after = log.acked()
 		imgs[phase], brs[phase] = dst, br
 	}
-	// A checkpoint calls the serialiser once, for the capture: its phase 3
-	// unlinks whole WAL segments without the commit lock (docs/design-wal-v2.md
-	// §2.4). The post-checkpoint image is taken under the lock after it returns.
-	serialise := func(fn func() error) error {
-		return ls.o.Store().RunUnderCommitLock(func() error {
-			calls.Add(1)
-			image("pre_capture")
-			return fn()
-		})
-	}
-	var unused sync.Mutex
-	cp := checkpoint.New(checkpoint.Config{Dir: ls.dir}, ls.o.Graph(), ls.o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](serialise),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](ls.eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](ls.eng.IndexSpecsForSnapshot))
+	// The paged checkpointer is fuzzy and takes no commit lock, so the
+	// pre-capture image is taken under the store's commit lock just before the
+	// checkpoint starts (no commit between the image and the checkpoint's
+	// start), and the post-checkpoint image under the lock after it returns.
+	cp := newPagedCheckpointer(ls.o)
 	writersDone := make(chan struct{})
 	var wErr error
 	go func() {
@@ -1548,6 +1615,11 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 	default:
 		running = true
 	}
+	_ = ls.o.Store().RunUnderCommitLock(func() error {
+		calls.Add(1)
+		image("pre_capture")
+		return nil
+	})
 	cpErr := cp.RunCheckpoint()
 	if cpErr == nil {
 		_ = ls.o.Store().RunUnderCommitLock(func() error {
@@ -1570,12 +1642,12 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 	if len(imgs) != len(phases) {
 		return nil
 	}
-	for _, p := range phases {
-		_, err := verifyImage(ctx, out, "D09."+p, level, imgs[p], brs[p], log, verifyOpts{fullOpen: true})
-		if err != nil {
-			return err
-		}
-	}
+	// The D16 and D09.missing_segment images are derived from the
+	// post-checkpoint image BEFORE it is verified: the verification reopens
+	// the image for writing (a post-recovery commit and a final checkpoint),
+	// which would move its redo point past the WAL the derived copies keep.
+	// The post-checkpoint image is already cut at its durable offset, so the
+	// derived copies take it whole.
 	// D16: snapshot plus tail replay equals a full replay of the same WAL. The
 	// post-checkpoint image holds the published snapshot and, while the log fits
 	// in its first segment, every frame (a checkpoint unlinks whole segments
@@ -1585,7 +1657,7 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 	post := base + "-post_checkpoint"
 	pre := post + "-fullreplay"
 	defer func() { _ = os.RemoveAll(pre) }()
-	if err := cloneWithoutSnapshot(post, pre, brs["post_checkpoint"].walLimit); err != nil {
+	if err := cloneWithoutSnapshot(post, pre, -1); err != nil {
 		return err
 	}
 	preCtl, err := os.ReadFile(wal.ControlPath(filepath.Join(base+"-pre_capture", walFile))) // #nosec G304 -- this example's own image directory
@@ -1596,14 +1668,25 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 		return fmt.Errorf("D16: restore pre-checkpoint control file: %w", err)
 	}
 	firstSeg := wal.SegmentPath(filepath.Join(pre, walFile), 1)
-	if _, err := os.Stat(firstSeg); err != nil {
-		out.check("D16", level, "full_wal_retained", false, "the checkpoint unlinked the first segment, so no full replay is possible: %v", err)
-		return nil
-	}
+	_, segErr := os.Stat(firstSeg)
 	withSnap := post + "-ref"
 	defer func() { _ = os.RemoveAll(withSnap) }()
-	if _, err := copyTree(post, withSnap, brs["post_checkpoint"].walLimit); err != nil {
+	if _, err := copyTree(post, withSnap, -1); err != nil {
 		return err
+	}
+	noSnap := post + "-nosnap"
+	if err := cloneWithoutDataFile(post, noSnap, -1); err != nil {
+		return err
+	}
+	for _, p := range phases {
+		_, err := verifyImage(ctx, out, "D09."+p, level, imgs[p], brs[p], log, verifyOpts{fullOpen: true})
+		if err != nil {
+			return err
+		}
+	}
+	if segErr != nil {
+		out.check("D16", level, "full_wal_retained", false, "the checkpoint unlinked the first segment, so no full replay is possible: %v", segErr)
+		return nil
 	}
 	sSnap, rSnap, _, err := recoverState(ctx, withSnap)
 	if err != nil || sSnap == nil {
@@ -1613,21 +1696,20 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 	if err != nil || sFull == nil {
 		return fmt.Errorf("D16: full replay: %w", err)
 	}
-	out.tele("D16", level, "snapshot_hit", rSnap.SnapshotHit, "full_replay_snapshot_hit", rFull.SnapshotHit,
+	out.tele("D16", level, "redo_lsn_post_checkpoint", rSnap.RedoLSN, "redo_lsn_pre_checkpoint", rFull.RedoLSN,
+		"wal_records_post_checkpoint", rSnap.WALOps, "wal_records_pre_checkpoint", rFull.WALOps,
 		"fingerprint_snapshot_plus_tail", sSnap.fingerpr, "fingerprint_full_replay", sFull.fingerpr)
-	out.check("D16", level, "snapshot_used", rSnap.SnapshotHit && !rFull.SnapshotHit,
-		"snapshot hit %v with the snapshot, %v without", rSnap.SnapshotHit, rFull.SnapshotHit)
+	out.check("D16", level, "snapshot_used", rSnap.RedoLSN > rFull.RedoLSN,
+		"the post-checkpoint image redoes from %d, the pre-checkpoint control file from %d: the checkpoint did not move the redo point",
+		rSnap.RedoLSN, rFull.RedoLSN)
 	out.check("D16", level, "checkpoint_plus_tail_equals_full_replay", sSnap.fingerpr == sFull.fingerpr,
 		"snapshot+tail %s, full replay %s", sSnap.fingerpr, sFull.fingerpr)
 
-	// D09: a missing snapshot is refused loudly. After the checkpoint the WAL
-	// control file records that the log's history requires the snapshot;
-	// without it the directory is missing data, and recovery must say so rather
-	// than open a shorter history.
-	noSnap := post + "-nosnap"
-	if err := cloneWithoutSnapshot(post, noSnap, brs["post_checkpoint"].walLimit); err != nil {
-		return err
-	}
+	// D09: a missing data file is refused loudly. After the checkpoint the WAL
+	// below the redo point is reclaimable and the checkpointed pages live only
+	// in the data files; without one of them the directory is missing data, and
+	// the open must refuse it with the paged store's typed error rather than
+	// open a shorter history.
 	sMiss, rMiss, _, merr := recoverState(ctx, noSnap)
 	missingAcked := -1
 	if sMiss != nil {
@@ -1636,20 +1718,38 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 	}
 	out.tele("D09.missing_segment", level, "recovery_error", fmt.Sprintf("%q", errText(merr)),
 		"recovery_clean", rMiss.IsClean(), "acked_missing_if_opened", missingAcked)
-	// Gated (rmp #2990): recovery must refuse with the typed error and report the
-	// directory not clean; opening the shorter history is the defect.
-	loud := errors.Is(merr, recovery.ErrMissingSnapshot) && !rMiss.IsClean()
+	// Gated (rmp #2990): the open must refuse with a typed error and the
+	// directory must not open; opening the shorter history is the defect.
+	loud := sMiss == nil && !rMiss.IsClean() && (errors.Is(merr, os.ErrNotExist) || errors.Is(merr, store.ErrCorruption))
 	out.check("D09.missing_segment", level, "refused_loudly", loud,
 		"recovery error %v, clean %v, %d acknowledged commit(s) missing if opened", merr, rMiss.IsClean(), missingAcked)
 	return nil
 }
 
-// cloneWithoutSnapshot copies src to dst without its snapshot directory.
+// cloneWithoutSnapshot copies src to dst. The paged store has no snapshot
+// directory: the copy is the full image, used with an older WAL control file
+// as the full-replay reference of D16.
 func cloneWithoutSnapshot(src, dst string, walLimit int64) error {
+	_, err := copyTree(src, dst, walLimit)
+	return err
+}
+
+// cloneWithoutDataFile copies src to dst without its first data file (the
+// lexically first file under pagefile.PagesDir), the D09 missing-data image.
+func cloneWithoutDataFile(src, dst string, walLimit int64) error {
 	if _, err := copyTree(src, dst, walLimit); err != nil {
 		return err
 	}
-	return os.RemoveAll(filepath.Join(dst, "snapshot"))
+	entries, err := os.ReadDir(filepath.Join(dst, pagefile.PagesDir))
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			return os.Remove(filepath.Join(dst, pagefile.PagesDir, e.Name()))
+		}
+	}
+	return fmt.Errorf("D09: no data file under %s", filepath.Join(dst, pagefile.PagesDir))
 }
 
 // faultWALFS is the D04 WAL filesystem: the os package, except that every
@@ -1722,9 +1822,7 @@ func armFsync(ctx context.Context, dc *durabilityConfig, out *ladderOut, level i
 	defer func() { _ = os.RemoveAll(dir) }()
 	// Seed through a healthy store, then close it.
 	{
-		o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-			Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		})
+		o, err := openPagedStore(context.Background(), dir, nil)
 		if err != nil {
 			return err
 		}
@@ -1736,22 +1834,16 @@ func armFsync(ctx context.Context, dc *durabilityConfig, out *ladderOut, level i
 			return serr
 		}
 	}
-	res, err := recovery.OpenCtx[string, float64](ctx, dir, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if err != nil {
-		return err
-	}
+	// Reopen with the WAL's segment files wrapped by the fault file.
 	walPath := filepath.Join(dir, walFile)
-	wlog, err := wal.OpenFS(faultWALFS{segDir: wal.SegmentDir(walPath), faults: testfs.Faults{FailSyncAfter: fsyncFailAfter}}, walPath)
+	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, float64]{
+		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(), PageCacheBytes: phasePageCacheBytes,
+	}, &paged.Options{WALFS: faultWALFS{segDir: wal.SegmentDir(walPath), faults: testfs.Faults{FailSyncAfter: fsyncFailAfter}}})
 	if err != nil {
-		_ = res.Graph.Close()
 		return err
 	}
-	st := res.NewStoreCapped(wlog, txn.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	}, 0)
-	eng := cypher.NewEngineWithStoreAndRecovery(st, res)
+	wlog := o.WAL()
+	eng := cypher.NewEngineWithOpened(o)
 	log := newAckLog()
 	ws := &writerSet{eng: eng, sink: log, stopOnFailure: true}
 	wErr := ws.runWriters(ctx, level, perWriter(dc, level), dc.seed+2)
@@ -1770,18 +1862,25 @@ func armFsync(ctx context.Context, dc *durabilityConfig, out *ladderOut, level i
 		}
 	}
 	_ = eng.Close()
-	_ = wlog.Close() // the fault is still armed: the close's own fsync fails
+	_ = closePagedStore(ctx, o) // the fault is still armed: the close's own fsync fails
 	if wErr != nil {
 		return wErr
 	}
-	if lerr != nil {
+	// The paged engine fail-stops on a WAL durability failure (the undo log's
+	// next record cannot be made durable): a later read that needs the undo log
+	// is refused with pagefile.ErrStoreUnavailable rather than answered. That
+	// refusal shows nothing, failed commits included; any other read error is a
+	// defect.
+	failStopped := lerr != nil && errors.Is(lerr, pagefile.ErrStoreUnavailable)
+	if lerr != nil && !failStopped {
 		return fmt.Errorf("D04: live read: %w", lerr)
 	}
 	failed := log.count(oFailed)
 	reportTx(out, "D04", level, "fsync", &ws.st, 0)
 	out.tele("D04", level, "fsync_fail_after", fsyncFailAfter, "waiters_failed", failed,
 		"wal_sync_failed", wlog.Stats().SyncFailed, "poisoned", poisoned != nil,
-		"post_poison_error", fmt.Sprintf("%q", errText(postErr)), "visible_failed", visibleFailed)
+		"post_poison_error", fmt.Sprintf("%q", errText(postErr)), "visible_failed", visibleFailed,
+		"live_read_fail_stopped", failStopped, "live_read_error", fmt.Sprintf("%q", errText(lerr)))
 	out.check("D04", level, "failure_seen", failed > 0 && poisoned != nil,
 		"%d commits failed, poisoned=%v: the fault never fired", failed, poisoned != nil)
 	out.check("D04", level, "post_poison_commit_refused", postErr != nil, "a commit after the poisoning succeeded")

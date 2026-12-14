@@ -16,10 +16,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // scalingLevels are the writer counts phase 1 sweeps. One writer is the baseline
@@ -43,7 +39,10 @@ func phaseWriterScaling(ctx context.Context, w io.Writer, cfg *config) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		g := newGraph()
+		g, err := newGraph()
+		if err != nil {
+			return err
+		}
 		if err := seedGraph(g, cfg); err != nil {
 			_ = g.Close()
 			return err
@@ -121,7 +120,10 @@ func phaseWriterScaling(ctx context.Context, w io.Writer, cfg *config) error {
 // has already reclaimed rather than what a read arriving mid-workload must walk.
 func phaseContention(ctx context.Context, w io.Writer, cfg *config) error {
 	fmt.Fprintln(w, "## phase 2 — contention, reader latency, version retention")
-	g := newGraph()
+	g, err := newGraph()
+	if err != nil {
+		return err
+	}
 	defer func() { _ = g.Close() }()
 	if err := seedGraph(g, cfg); err != nil {
 		return err
@@ -409,7 +411,10 @@ func observeTotal(g *lpg.Graph[string, float64]) int64 {
 // nobody can afford to run is not a check.
 func phaseConservation(ctx context.Context, w io.Writer, cfg *config) error {
 	fmt.Fprintln(w, "## phase 3 — conservation under concurrent transfers")
-	g := newGraph()
+	g, err := newGraph()
+	if err != nil {
+		return err
+	}
 	defer func() { _ = g.Close() }()
 	if err := seedAccounts(g); err != nil {
 		return err
@@ -563,54 +568,33 @@ func phaseRestart(ctx context.Context, w io.Writer, cfg *config) error {
 
 	const nodes = 200
 	var beforeTS uint64
-	if err := func() error {
+	if err := func() (err error) {
 		// -store-dir is documented as a directory the caller keeps, so this phase
-		// can run against a WAL that ALREADY holds transactions from an earlier
-		// run. Derive the durable sequence floor before appending to it: a store
-		// that restarts at 0 over a non-empty WAL re-mints numbers the log already
-		// spent, putting two different transactions under one sequence (rmp #2522).
-		// On the default temp-dir path the directory is empty, MaxTxnSeq is 0, and
-		// this resolves to exactly the previous behaviour.
-		prior, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
+		// can run against a store that ALREADY holds transactions from an earlier
+		// run. store.OpenPagedCtx opens such a store with its recovered clock and
+		// transaction-id floors, or creates a new one in an empty directory; a
+		// store never restarts its numbering at 0 over a non-empty log
+		// (rmp #2522).
+		o, err := openPagedStore(ctx, dir, nil)
 		if err != nil {
-			return fmt.Errorf("derive durable txn-sequence floor: %w", err)
+			return fmt.Errorf("open store: %w", err)
 		}
-		wlog, err := wal.Open(filepath.Join(dir, "wal"))
-		if err != nil {
-			return fmt.Errorf("open wal: %w", err)
-		}
-		// The store runs over this phase's own freshly-shaped graph rather than
-		// prior.Graph — the phase is measuring what a WRITER publishes, not what a
-		// reopen recovers (that is what the reopen below is for) — so the floor is
-		// passed explicitly instead of via prior.NewStore.
-		g := newGraph()
-		st := txn.NewStoreWithOptions[string, float64](g, wlog, txn.Options[string, float64]{
-			Codec:        txn.NewStringCodec(),
-			WeightCodec:  txn.NewFloat64WeightCodec(),
-			ResumeTxnSeq: prior.MaxTxnSeq,
-		})
-		db := store.New(wlog, store.WithQuiesce(st.RunUnderCommitLock))
-		defer func() { _ = db.Close() }()
-
+		defer func() { err = errors.Join(err, closePagedStore(ctx, o)) }()
+		st := o.Store()
 		for i := 0; i < nodes; i++ {
 			k := fmt.Sprintf("durable-%04d", i)
 			tx := st.Begin()
 			if aerr := tx.AddNode(k); aerr != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("durable AddNode %d: %w", i, aerr)
+				return errors.Join(fmt.Errorf("durable AddNode %d: %w", i, aerr), tx.Rollback())
 			}
 			if perr := tx.SetNodeProperty(k, "i", lpg.Int64Value(int64(i))); perr != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("durable SetNodeProperty %d: %w", i, perr)
+				return errors.Join(fmt.Errorf("durable SetNodeProperty %d: %w", i, perr), tx.Rollback())
 			}
 			if cerr := tx.Commit(); cerr != nil {
 				return fmt.Errorf("durable commit %d: %w", i, cerr)
 			}
 		}
-		beforeTS = g.MVCCStats().Now
+		beforeTS = o.Paged().Components().Clock.ReadTS()
 		return nil
 	}(); err != nil {
 		return err
@@ -621,35 +605,37 @@ func phaseRestart(ctx context.Context, w io.Writer, cfg *config) error {
 		return err
 	}
 
-	// REOPEN — a fresh process would do exactly this.
-	res, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	// REOPEN — a fresh process would do exactly this: recover the WAL tail after
+	// the last checkpoint and derive the clock from the durable log.
+	o2, err := openPagedStore(ctx, dir, nil)
 	if err != nil {
 		return fmt.Errorf("recover store: %w", err)
 	}
-	g2 := res.Graph
+	defer func() { _ = closePagedStore(ctx, o2) }()
+	g2 := o2.Graph()
+	clock := o2.Paged().Components().Clock
 
 	var missing int
 	for i := 0; i < nodes; i++ {
 		k := fmt.Sprintf("durable-%04d", i)
-		v, ok := g2.GetNodeProperty(k, "i")
-		if n, _ := v.Int64(); !ok || n != int64(i) {
+		v, ok, rerr := g2.NodePropertyCtx(ctx, k, "i")
+		if n, _ := v.Int64(); rerr != nil || !ok || n != int64(i) {
 			missing++
 		}
 	}
-	afterTS := g2.MVCCStats().Now
+	afterTS := clock.ReadTS()
 
 	// A post-restart commit must take an instant ABOVE everything the previous
 	// process published — that is the property, not merely that the clock is
 	// non-zero.
-	if err := g2.ApplyVersioned(func(tx lpg.WriteTx) error {
-		return g2.Writer(tx).AddNode("after-restart")
-	}); err != nil {
-		return fmt.Errorf("post-restart write: %w", err)
+	tx := o2.Store().Begin()
+	if err := tx.AddNode("after-restart"); err != nil {
+		return errors.Join(fmt.Errorf("post-restart write: %w", err), tx.Rollback())
 	}
-	postTS := g2.MVCCStats().Now
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("post-restart commit: %w", err)
+	}
+	postTS := clock.ReadTS()
 
 	fmt.Fprintf(w, "# restart nodes=%d store_bytes=%d clock_before=%d clock_after_reopen=%d clock_after_write=%d\n",
 		nodes, sizeBefore, beforeTS, afterTS, postTS)
@@ -658,7 +644,6 @@ func phaseRestart(ctx context.Context, w io.Writer, cfg *config) error {
 	fmt.Fprintf(w, "restart.all_nodes_recovered=%v\n", missing == 0)
 	fmt.Fprintf(w, "restart.clock_not_rewound=%v\n", afterTS >= beforeTS)
 	fmt.Fprintf(w, "restart.post_restart_instant_is_new=%v\n", postTS > beforeTS)
-	_ = ctx
 	return nil
 }
 

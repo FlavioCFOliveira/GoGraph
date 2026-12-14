@@ -11,30 +11,36 @@ import (
 // TestBitmapIntersectDemo_BothRegimes is the deterministic core of the
 // reportBitmapIntersect startup telemetry, asserted without any timing.
 //
-// It pins BOTH regimes, which is the point of the harness: a selective
-// conjunction the planner serves set-at-a-time, and a nested one where the gate
-// declines. Pinning only the first would let the example keep passing while the
-// gate silently stopped discriminating — and it is the discrimination, not the
-// win alone, that the example exists to make observable.
+// The review view is a paged graph, so both regimes are planned as the paged
+// engine plans a label conjunction: the label with the fewest nodes anchors the
+// scan and every candidate is re-read from its record for the other labels
+// (task 3458), never a bitmap intersection (see the file comment of
+// bitmap_intersect.go). The test pins that for BOTH regimes, and keeps the
+// fixture's discrimination — the fire conjunction selective, the veto one
+// nested — so the regimes stay the two shapes the in-memory gate tells apart.
 func TestBitmapIntersectDemo_BothRegimes(t *testing.T) {
 	// A component scale that makes the Code layer dominate its Repository roots and
 	// gives the cross-cutting review marker a meaningful population.
 	ds := openScaledSeeded(t, synthScale{components: 2000, seed: 1})
 
-	demo, err := collectBitmapIntersectDemo(ds.graph)
+	demo, err := collectBitmapIntersectDemo(ds.opened.Paged())
 	if err != nil {
 		t.Fatalf("collectBitmapIntersectDemo: %v", err)
 	}
 
+	for _, r := range []biRegime{demo.fire, demo.veto} {
+		if r.intersected {
+			t.Errorf("%s regime was intersected; the paged planner anchors on the smallest label\nplan:\n%s", r.name, r.plan)
+		}
+		if want := r.smallerLabel(); r.anchor != want {
+			t.Errorf("%s regime anchors on %q, want the smallest label %q (%s=%d, %s=%d)\nplan:\n%s",
+				r.name, r.anchor, want, r.leftLabel, r.leftCount, r.rightLabel, r.rightCount, r.plan)
+		}
+	}
+
 	// ── The FIRE regime ──────────────────────────────────────────────────────
 	// :Component and :NeedsReview overlap without either containing the other, so
-	// the intersection is strictly smaller than both and must be served as one AND.
-	if !demo.fire.intersected {
-		t.Errorf("selective conjunction was NOT intersected\nplan:\n%s", demo.fire.plan)
-	}
-	if !strings.Contains(demo.fire.plan, "∩") {
-		t.Errorf("fire plan does not name intersected labels:\n%s", demo.fire.plan)
-	}
+	// the conjunction is strictly smaller than both.
 	smallest := demo.fire.leftCount
 	if demo.fire.rightCount < smallest {
 		smallest = demo.fire.rightCount
@@ -50,12 +56,8 @@ func TestBitmapIntersectDemo_BothRegimes(t *testing.T) {
 	}
 
 	// ── The VETO regime ──────────────────────────────────────────────────────
-	// :Repository is a strict subset of :Code, so the intersection equals the
-	// smaller label: no rows left to remove, and the gate must decline.
-	if demo.veto.intersected {
-		t.Errorf("nested conjunction WAS intersected; the gate should decline when it "+
-			"removes no rows\nplan:\n%s", demo.veto.plan)
-	}
+	// :Repository is a strict subset of :Code, so the conjunction equals the
+	// smaller label: no rows left to remove.
 	if demo.veto.rows != demo.veto.rightCount {
 		t.Errorf("veto regime: rows=%d, want %d (every %s is also %s)",
 			demo.veto.rows, demo.veto.rightCount, demo.veto.rightLabel, demo.veto.leftLabel)
@@ -78,10 +80,15 @@ func TestBitmapIntersectDemo_BothRegimes(t *testing.T) {
 // physical substitution, never a semantic change.
 func TestBitmapIntersectDemo_ResultIdentity(t *testing.T) {
 	ds := openScaledSeeded(t, synthScale{components: 500, seed: 1})
-	view, err := buildReviewView(ds.graph)
+	view, closeView, err := buildReviewView(context.Background(), ds.opened.Paged())
 	if err != nil {
 		t.Fatalf("buildReviewView: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := closeView(); err != nil {
+			t.Errorf("close review view: %v", err)
+		}
+	})
 
 	on := cypher.NewEngineWithOptions(view, cypher.EngineOptions{})
 	off := cypher.NewEngineWithOptions(view, cypher.EngineOptions{DisableBitmapIntersection: true})
@@ -119,8 +126,12 @@ func TestBitmapIntersectDemo_ViewDoesNotMutateServedGraph(t *testing.T) {
 			"exist only in the derived view", biReviewLabel, before)
 	}
 
-	if _, err := buildReviewView(ds.graph); err != nil {
+	_, closeView, err := buildReviewView(context.Background(), ds.opened.Paged())
+	if err != nil {
 		t.Fatalf("buildReviewView: %v", err)
+	}
+	if err := closeView(); err != nil {
+		t.Fatalf("close review view: %v", err)
 	}
 
 	after, err := mlsCountLabel(context.Background(), eng, biReviewLabel)

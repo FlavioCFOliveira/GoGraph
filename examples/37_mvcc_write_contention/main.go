@@ -35,9 +35,12 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // config is the operator-settable shape of the workload.
@@ -288,10 +291,47 @@ func parseLevels(s string) ([]int, error) {
 	return out, nil
 }
 
-// newGraph builds an in-memory graph for one phase.
-func newGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+// newGraph builds a graph for one phase on the paged engine's in-memory mode
+// (paged.OpenInMemory: a private temporary store with no fsync, removed when
+// the graph closes). The caller closes it (lpg.Graph.Close).
+func newGraph() (*lpg.Graph[string, float64], error) {
+	pg, err := paged.OpenInMemory(context.Background(), paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: phasePageCacheBytes})
+	if err != nil {
+		return nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	return pg.LPG(), nil
 }
+
+// openPagedStore opens, or creates, the durable paged store in dir
+// (store.OpenPagedCtx) with the example's [string, float64] codec pair, the
+// phase page cache and lat as the WAL's injected fsync latency (nil for none).
+func openPagedStore(ctx context.Context, dir string, lat *wal.SyncLatency) (*store.Opened[string, float64], error) {
+	return store.OpenPagedCtx(ctx, dir, store.Options[string, float64]{
+		Codec:          txn.NewStringCodec(),
+		WeightCodec:    txn.NewFloat64WeightCodec(),
+		PageCacheBytes: phasePageCacheBytes,
+		SyncLatency:    lat,
+	}, nil)
+}
+
+// closePagedStore closes o (final checkpoint, then the WAL), bounded by
+// storeCloseTimeout.
+func closePagedStore(ctx context.Context, o *store.Opened[string, float64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCloseTimeout)
+	defer cancel()
+	return o.CloseCtx(cctx)
+}
+
+// storeCloseTimeout bounds a durable store's close.
+const storeCloseTimeout = 60 * time.Second
+
+// phasePageCacheBytes is the page-cache arena of each in-memory phase graph:
+// 16 MiB holds every phase's working set resident, so the phases measure
+// concurrency control, not page faults.
+const phasePageCacheBytes = 16 << 20
 
 func customerKey(i int) string  { return fmt.Sprintf("cust-%06d", i) }
 func inventoryKey(i int) string { return fmt.Sprintf("inv-%03d", i) }

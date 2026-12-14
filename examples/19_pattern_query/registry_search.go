@@ -31,12 +31,14 @@ package main
 //
 // The Cypher engine is defined over `lpg.Graph[string, float64]` while this
 // example's dependency graph carries `int64` edge weights, so the registry view
-// is a separate graph. It is not separate DATA: the names are read back out of
-// the graph built above, so the search runs over exactly the packages the rest
-// of the example reports on.
+// is a separate graph (two, in fact: one per arm of the A/B, each its own
+// paged in-memory store). It is not separate DATA: the names are read back out
+// of the graph built above, so the search runs over exactly the packages the
+// rest of the example reports on.
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -45,9 +47,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // labelRegistryPackage is the label of the searchable registry view. It is
@@ -80,8 +83,8 @@ const searchTop = 3
 // runRegistrySearch builds the searchable registry view from src, then measures
 // and reports the prefix search against the plan it replaces and against the two
 // string predicates that cannot be indexed at all.
-func runRegistrySearch(ctx context.Context, src *lpg.Graph[string, int64], w io.Writer) error {
-	names, err := collectPackageNames(src)
+func runRegistrySearch(ctx context.Context, eng *query.StoreEngine[string, int64], src *lpg.Graph[string, int64], w io.Writer) (err error) {
+	names, err := collectPackageNames(ctx, eng, src)
 	if err != nil {
 		return err
 	}
@@ -96,14 +99,16 @@ func runRegistrySearch(ctx context.Context, src *lpg.Graph[string, int64], w io.
 	}
 	sort.Strings(want)
 
-	seekEng, err := buildRegistryEngine(ctx, names, false)
+	seekEng, closeSeek, err := buildRegistryEngine(ctx, names, false)
 	if err != nil {
 		return fmt.Errorf("registry engine (seek): %w", err)
 	}
-	scanEng, err := buildRegistryEngine(ctx, names, true)
+	defer func() { err = errors.Join(err, closeSeek()) }()
+	scanEng, closeScan, err := buildRegistryEngine(ctx, names, true)
 	if err != nil {
 		return fmt.Errorf("registry engine (scan): %w", err)
 	}
+	defer func() { err = errors.Join(err, closeScan()) }()
 
 	prefixQuery := `MATCH (p:` + labelRegistryPackage + `) WHERE p.name STARTS WITH "` +
 		searchPrefix + `" RETURN p.name AS name ORDER BY p.name`
@@ -224,53 +229,68 @@ func reportUnindexable(ctx context.Context, eng *cypher.Engine, names []string, 
 
 // collectPackageNames reads every :Package node's name property out of the
 // dependency graph, so the registry view searches exactly the packages the rest
-// of the example reports on rather than a regenerated approximation.
-func collectPackageNames(g *lpg.Graph[string, int64]) ([]string, error) {
-	names := make([]string, 0, g.AdjList().Order())
-	var readErr error
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
-		v, ok := g.GetNodeProperty(key, propName)
+// of the example reports on rather than a regenerated approximation. The
+// package keys come from a label scan of the store-backed query engine.
+func collectPackageNames(ctx context.Context, eng *query.StoreEngine[string, int64], g *lpg.Graph[string, int64]) ([]string, error) {
+	p, err := eng.Match(ctx)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := p.Vertex(ctx, query.WithLabel[string, int64](labelPackage)).Collect(ctx)
+	p.Close()
+	if err != nil {
+		return nil, fmt.Errorf("scan :%s: %w", labelPackage, err)
+	}
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		v, ok, err := g.NodePropertyCtx(ctx, key, propName)
+		if err != nil {
+			return nil, fmt.Errorf("package %q property %s: %w", key, propName, err)
+		}
 		if !ok {
-			readErr = fmt.Errorf("package %q missing property %s", key, propName)
-			return false
+			return nil, fmt.Errorf("package %q missing property %s", key, propName)
 		}
 		s, ok := v.String()
 		if !ok {
-			readErr = fmt.Errorf("package %q property %s is not a string", key, propName)
-			return false
+			return nil, fmt.Errorf("package %q property %s is not a string", key, propName)
 		}
 		names = append(names, s)
-		return true
-	})
-	if readErr != nil {
-		return nil, readErr
 	}
 	return names, nil
 }
 
 // buildRegistryEngine materialises the searchable registry view over the given
-// names and returns a Cypher engine with a bound B-tree index on name.
+// names on its own paged in-memory store and returns a Cypher engine with a
+// bound B-tree index on name, plus the function that closes the store.
 // disableSeek turns the prefix rewrite off, yielding the NodeByLabelScan+Filter
 // plan the rewrite replaces — the example's own A/B control.
-func buildRegistryEngine(ctx context.Context, names []string, disableSeek bool) (*cypher.Engine, error) {
-	// The zero Config is a directed multigraph, the openCypher storage model
+func buildRegistryEngine(ctx context.Context, names []string, disableSeek bool) (*cypher.Engine, func() error, error) {
+	// A paged store is a directed multigraph, the openCypher storage model
 	// the Cypher engine expects.
-	g := lpg.New[string, float64](adjlist.Config{})
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	closeFn := func() error { return closeGraph(ctx, g) }
+	fail := func(err error) (*cypher.Engine, func() error, error) {
+		return nil, nil, errors.Join(err, closeFn())
+	}
 	for i, n := range names {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		key := fmt.Sprintf("r%08d", i)
-		if err := g.AddNode(key); err != nil {
-			return nil, fmt.Errorf("AddNode %s: %w", key, err)
-		}
 		if err := g.SetNodeLabel(key, labelRegistryPackage); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel %s: %w", key, err)
+			return fail(fmt.Errorf("SetNodeLabel %s: %w", key, err))
 		}
 		if err := g.SetNodeProperty(key, propName, lpg.StringValue(n)); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty %s: %w", key, err)
+			return fail(fmt.Errorf("SetNodeProperty %s: %w", key, err))
 		}
 	}
 
@@ -284,9 +304,9 @@ func buildRegistryEngine(ctx context.Context, names []string, disableSeek bool) 
 	const ddl = `CREATE INDEX FOR (n:` + labelRegistryPackage + `) ON (n.` + propName +
 		`) OPTIONS {indexType:'btree'}`
 	if _, err := eng.Run(ctx, ddl, nil); err != nil {
-		return nil, fmt.Errorf("CREATE INDEX: %w", err)
+		return fail(fmt.Errorf("CREATE INDEX: %w", err))
 	}
-	return eng, nil
+	return eng, closeFn, nil
 }
 
 // queryMeasurement is one query's observed cost and its answer.

@@ -5,18 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ErrStoreClosed is returned by [dataStore.acquire] once [dataStore.Close]
@@ -27,37 +22,26 @@ import (
 // divergence at shutdown.
 var ErrStoreClosed = errors.New("data store is closed")
 
-// lpgConfig is the adjacency-list configuration for the example's graph.
-// The zero Config is a directed multigraph, which matches the model: every
-// relationship type is directional, and the API serves openCypher writes,
-// whose data model is a multigraph — a CREATE always adds a relationship,
-// including a second relationship between an existing node pair. The same
-// config writes the initial empty snapshot and is the shape
-// recovery reconstructs on open.
-func lpgConfig() adjlist.Config {
-	return adjlist.Config{}
-}
+// pageCacheBytes is the page-cache arena of the API's paged store: 64 MiB,
+// the engine's default, which holds the fixture and the default synthetic
+// scale resident.
+const pageCacheBytes = 64 << 20
 
-// dataDirPaths returns the canonical WAL file and snapshot directory
-// inside dir: <dir>/wal and <dir>/snapshot.
-func dataDirPaths(dir string) (walPath, snapDir string) {
-	return filepath.Join(dir, "wal"), filepath.Join(dir, "snapshot")
-}
+// closeTimeout bounds the store's close (final checkpoint, then the WAL).
+const closeTimeout = 60 * time.Second
 
-// dataDirOptions returns the store.Open codec pair for the
-// [string, float64] graph shape used throughout the example.
+// dataDirOptions returns the store options for the [string, float64] graph
+// shape used throughout the example: the codec pair and the page cache. The
+// store is a directed multigraph, which matches the model: every relationship
+// type is directional, and the API serves openCypher writes, whose data model
+// is a multigraph — a CREATE always adds a relationship, including a second
+// relationship between an existing node pair.
 func dataDirOptions() store.Options[string, float64] {
 	return store.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
+		Codec:          txn.NewStringCodec(),
+		WeightCodec:    txn.NewFloat64WeightCodec(),
+		PageCacheBytes: pageCacheBytes,
 	}
-}
-
-// hasManifest reports whether dir already holds a snapshot manifest.
-func hasManifest(dir string) bool {
-	_, snapDir := dataDirPaths(dir)
-	_, err := os.Stat(filepath.Join(snapDir, "manifest.json"))
-	return err == nil
 }
 
 // dataStore bundles the durable resources held for the lifetime of the
@@ -94,8 +78,6 @@ type dataStore struct {
 	beforeEngine func()
 
 	dir string
-
-	res recovery.Result[string, float64]
 
 	// metrics accumulates volatile per-process telemetry (request counts,
 	// latencies, heap) reported by GET /stats. It is lock-free (sync/atomic),
@@ -146,50 +128,41 @@ func (s *dataStore) acquire(write bool) (release func(), err error) {
 }
 
 // openStore opens the data directory dir for read+write traffic and
-// returns a live dataStore, creating the directory and an empty snapshot
-// if it does not yet exist. On an existing directory it recovers the
-// snapshot and replays the WAL tail. The returned dataStore must be
-// closed exactly once via Close.
+// returns a live dataStore, creating the directory and an empty paged store
+// if it does not yet exist. On an existing store it recovers the WAL tail
+// after the last checkpoint; it never loads the graph into memory. The
+// returned dataStore must be closed exactly once via Close.
 func openStore(ctx context.Context, dir string) (*dataStore, error) {
 	if dir == "" {
 		return nil, errors.New("open: empty data dir")
 	}
-	if err := ensureInit(dir); err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("open: mkdir %q: %w", dir, err)
 	}
-	// store.OpenCtx is the composed reopen. It recovers the snapshot and the
-	// WAL tail, and refuses a directory whose recovery was not clean: a CRC
-	// mismatch, bad magic, or unsupported record version inside an
-	// already-durable frame, or an undecodable op inside a committed
-	// transaction. Appending there would permanently embed the damage, and
-	// every later recovery would discard what was appended, so the API refuses
-	// to serve from such a directory. A benign torn tail (the normal crash
-	// case) is clean. It then opens the WAL for append and builds the store
-	// from the recovery result, so this long-lived API server RESUMES the
-	// transaction sequence recovery derived rather than restarting at 0 and
-	// re-minting numbers the log already spent (rmp #2522).
-	opened, err := store.OpenCtx(ctx, dir, dataDirOptions())
+	// store.OpenPagedCtx opens the paged store in dir, creating it when dir
+	// is empty. On an existing store it recovers the WAL tail after the last
+	// checkpoint (redo, then the undo of every transaction that never
+	// committed) and refuses a WAL that does not end cleanly — a CRC
+	// mismatch or an undecodable frame inside the durable log — before it
+	// writes anything: appending there would permanently embed the damage,
+	// so the API refuses to serve from such a directory. A benign torn tail
+	// (the normal crash case) is clean. A directory in the retired snapshot
+	// format is refused with a pointer to cmd/gograph-migrate.
+	opened, err := store.OpenPagedCtx(ctx, dir, dataDirOptions(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
-	// Re-register the durable schema (UNIQUE constraints and secondary index
-	// definitions) recovered from disk. NewEngineWithOpened re-seeds each
-	// constraint's value-set and restores each index (from its snapshot payload
-	// where recovery certified that safe, otherwise by scanning the recovered
-	// graph), so a constraint declared before a crash is enforced again and an
-	// index seek serves live rows immediately on restart. The plain
-	// NewEngineWithStore would leave the index manager unpopulated (index seeks
-	// reverting to a full label scan) and the constraints without their
-	// original names. The recovered Constraints / Indexes are the
-	// reconciliation of the snapshot's constraints.bin / indexdefs.bin with the
-	// WAL tail.
+	// NewEngineWithOpened builds the engine over the store-backed graph: the
+	// schema (UNIQUE constraints and secondary indexes, durable in the store's
+	// schema records), the counts and the statistics are read from the store,
+	// so a constraint declared before a crash is enforced again and an index
+	// seek serves live rows immediately on restart.
 	ds := &dataStore{
 		dir:      dir,
 		opened:   opened,
 		txnStore: opened.Store(),
 		engine:   cypher.NewEngineWithOpened(opened),
 		graph:    opened.Graph(),
-		res:      opened.Recovery(),
 	}
 	// A recovered store that already holds data gets its schema (re-)declared
 	// now, at open, before any request is served. When the schema was persisted
@@ -199,10 +172,13 @@ func openStore(ctx context.Context, dir string) (*dataStore, error) {
 	// graph. A fresh, empty store declares its schema after the first seed
 	// instead (see dataStore.seed), so the index backfill covers the seeded
 	// nodes rather than an empty graph.
-	if ds.graph.LiveOrderStored() > 0 {
+	nodes, err := ds.nodeCount(ctx)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("open: node count: %w", err), ds.Close())
+	}
+	if nodes > 0 {
 		if err := ds.ensureSchema(ctx); err != nil {
-			_ = ds.Close()
-			return nil, fmt.Errorf("open: ensure schema: %w", err)
+			return nil, errors.Join(fmt.Errorf("open: ensure schema: %w", err), ds.Close())
 		}
 	}
 	return ds, nil
@@ -267,61 +243,44 @@ func (s *dataStore) seed(ctx context.Context, scale synthScale) (bool, error) {
 	return seeded, nil
 }
 
-// ensureInit creates dir (if missing) and writes a fresh empty snapshot
-// plus an empty WAL when dir has no manifest yet. Idempotent: a directory
-// that already holds a manifest is left untouched.
-func ensureInit(dir string) error {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("init: mkdir %q: %w", dir, err)
-	}
-	if hasManifest(dir) {
-		return nil
-	}
-	walPath, snapDir := dataDirPaths(dir)
-	// Touch the WAL so the file exists before any write. Recovery
-	// tolerates an empty or absent WAL; this only makes the layout
-	// complete and predictable.
-	w, err := wal.Open(walPath)
+// nodeCount returns the store's node count at one snapshot.
+func (s *dataStore) nodeCount(ctx context.Context) (uint64, error) {
+	v, err := s.graph.View(ctx)
 	if err != nil {
-		return fmt.Errorf("init: open wal: %w", err)
+		return 0, err
 	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("init: close wal: %w", err)
-	}
-	g := lpg.New[string, float64](lpgConfig())
-	cs := csr.BuildFromAdjList(g.AdjList())
-	if err := snapshot.WriteSnapshotFull(snapDir, cs, g); err != nil {
-		return fmt.Errorf("init: snapshot: %w", err)
-	}
-	return nil
+	defer v.Close()
+	return v.Order(ctx)
 }
 
-// snapshotNow builds a CSR view of the current in-memory graph and writes
-// a full snapshot alongside the WAL. It shortens WAL replay on the next
-// open; it is not required for durability, because every committed write
-// is already fsynced to the WAL before the commit is acknowledged.
-//
-// The snapshot embeds the engine's live schema — the UNIQUE constraint set
-// (constraints.bin) and the secondary-index definitions (indexdefs.bin) — via
-// WriteSnapshotFullWithConstraintsAndIndexDefs. That makes the schema durable
-// in the snapshot itself, not only in the WAL, so it survives even a future
-// WAL truncation; with both spec slices empty the output is byte-identical to
-// WriteSnapshotFull, so an unschema'd store is unaffected.
-func (s *dataStore) snapshotNow() error {
-	cs := csr.BuildFromAdjList(s.graph.AdjList())
-	_, snapDir := dataDirPaths(s.dir)
-	if err := snapshot.WriteSnapshotFullWithConstraintsAndIndexDefs(
-		snapDir, cs, s.graph,
-		s.engine.ConstraintSpecsForSnapshot(),
-		s.engine.IndexSpecsForSnapshot(),
-	); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
-	}
-	return nil
+// checkpointResult is what one forced checkpoint reports: the redo position
+// of the checkpoint record and the pages it wrote back.
+type checkpointResult struct {
+	lsn          uint64
+	pagesFlushed uint64
 }
 
-// Close quiesces in-flight engine writes, then flushes and releases the WAL
-// writer (fsyncing its tail). Idempotent: subsequent calls return nil.
+// checkpointNow forces a checkpoint of the paged store: the fuzzy
+// checkpointer writes every dirty page back to the data files and logs a
+// checkpoint record whose redo position bounds the WAL a later reopen must
+// redo. It shortens recovery on the next open; it is not required for
+// durability, because every committed write is already durable in the WAL
+// before its commit is acknowledged. It does not stop writers.
+func (s *dataStore) checkpointNow(ctx context.Context) (checkpointResult, error) {
+	cp := s.opened.Paged().Components().Checkpoint
+	if err := cp.TriggerCtx(ctx); err != nil {
+		return checkpointResult{}, fmt.Errorf("checkpoint: %w", err)
+	}
+	st := cp.Stats()
+	if st.LastError != "" {
+		return checkpointResult{}, fmt.Errorf("checkpoint: %s", st.LastError)
+	}
+	return checkpointResult{lsn: st.RedoLSN, pagesFlushed: st.LastPagesFlushed}, nil
+}
+
+// Close quiesces in-flight engine writes, then runs the store's shutdown:
+// the final checkpoint, then the WAL; every engine goroutine stops.
+// Idempotent: subsequent calls return nil.
 //
 // Close takes the store's exclusive serialisation hold before touching the
 // WAL, so it cannot run while a handler is mid-statement — in particular it
@@ -347,7 +306,9 @@ func (s *dataStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	err := s.opened.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	err := s.opened.CloseCtx(ctx)
 	s.opened = nil
 	return err
 }

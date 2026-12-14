@@ -230,3 +230,40 @@ func mustJSON(t *testing.T, raw []byte, v any) {
 		t.Fatalf("decode JSON %q: %v", raw, err)
 	}
 }
+
+// TestCheckpointEndpoint verifies POST /checkpoint forces a checkpoint of the
+// paged store after a write left dirty pages: the reply carries status ok, a
+// redo position that advanced past the previous checkpoint's, and the number
+// of pages written back; GET is refused.
+func TestCheckpointEndpoint(t *testing.T) {
+	ts, c := newTestServer(t, false)
+	checkpoint := func() map[string]any {
+		t.Helper()
+		st, raw := do(t, c, http.MethodPost, ts.URL+"/checkpoint", "")
+		if st != http.StatusOK {
+			t.Fatalf("checkpoint status = %d, want 200 (%s)", st, raw)
+		}
+		var reply map[string]any
+		mustJSON(t, raw, &reply)
+		if reply["status"] != "ok" {
+			t.Fatalf("checkpoint status field = %v, want ok", reply["status"])
+		}
+		return reply
+	}
+	first := checkpoint()
+	if st, raw := do(t, c, http.MethodPost, ts.URL+"/seed", ""); st != http.StatusOK {
+		t.Fatalf("seed status = %d (%s)", st, raw)
+	}
+	second := checkpoint()
+	lsn1, _ := first["checkpoint_lsn"].(float64)
+	lsn2, _ := second["checkpoint_lsn"].(float64)
+	if lsn2 <= lsn1 {
+		t.Errorf("checkpoint_lsn did not advance across a seed: %v then %v", lsn1, lsn2)
+	}
+	if pages, ok := second["pages_flushed"].(float64); !ok || pages <= 0 {
+		t.Errorf("pages_flushed after a seed = %v, want > 0", second["pages_flushed"])
+	}
+	if st, _ := do(t, c, http.MethodGet, ts.URL+"/checkpoint", ""); st != http.StatusMethodNotAllowed {
+		t.Errorf("GET /checkpoint status = %d, want 405", st)
+	}
+}

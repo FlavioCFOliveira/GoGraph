@@ -27,7 +27,8 @@ bespoke endpoints. The server is built on the Go standard library only
 (`net/http`); it adds **zero** new module dependencies.
 
 State is **persistent across process restarts** and survives `kill -9`, using the
-module's write-ahead log + snapshot + recovery stack.
+module's paged store: data files, a write-ahead log, fuzzy checkpoints and
+recovery of the WAL tail.
 
 ---
 
@@ -274,6 +275,21 @@ Each set is sorted so the JSON is stable regardless of the procedures' internal
 enumeration order. A `UNIQUE` constraint's backing index is reported under its
 reserved `__uniq__<Label>.<prop>` name alongside any plain `CREATE INDEX`.
 
+### `POST /checkpoint`
+
+Force a checkpoint of the paged store: the fuzzy checkpointer writes every
+dirty page back to the data files and logs a checkpoint record whose redo
+position bounds the WAL the next start must redo (§7). It runs beside readers
+and writers. Response (`200`):
+
+```json
+{ "checkpoint_lsn": 290904, "pages_flushed": 3, "status": "ok" }
+```
+
+`checkpoint_lsn` is the checkpoint's redo position in the WAL and
+`pages_flushed` the pages it wrote back; both depend on the WAL's byte layout
+and are not pinned. Returns `503` while the server shuts down.
+
 ### Errors
 
 Every error is a JSON document `{"error": "<message>", "kind": "<kind>"}` with the
@@ -303,32 +319,26 @@ so clients can tell graph metadata from plain maps).
 
 The data directory `<dir>` holds:
 
-- `<dir>/wal` — the append-only, CRC-framed write-ahead log. Every committed
-  write is appended and **fsynced before the commit is acknowledged**.
-- `<dir>/snapshot/*` — a manifest plus the CSR adjacency, labels, properties and
-  mapper images, written at startup (empty graph) and at graceful shutdown.
+- `<dir>/pages/` — the paged data files (16 KiB pages).
+- `<dir>/wal`, `<dir>/wal.control`, `<dir>/wal.d/` — the write-ahead log. Every
+  committed write is logged and **made durable by an fsync before the commit is
+  acknowledged**.
 
-On startup the server calls `store.OpenCtx`, which loads the snapshot and
-replays any WAL tail on top, reconstructing the exact in-memory graph, refuses a
-directory whose recovery was not clean, and builds the transactional store from
-the recovery result so the transaction sequence resumes. Because
-each write is durable at commit time, the store is **`kill -9`-safe**: a crash
-with no clean shutdown still recovers every acknowledged write from the WAL on
-the next boot. The shutdown snapshot is an optimisation (it shortens WAL replay),
-not a correctness requirement.
+On startup the server calls `store.OpenPagedCtx`, which creates the store in an
+empty directory or, on an existing store, redoes the WAL tail after the last
+checkpoint and undoes every transaction that never committed, refusing a WAL
+that does not end cleanly; it reads the graph's pages on demand and loads
+nothing up front. Because each write is durable at commit time, the store is
+**`kill -9`-safe**: a crash with no clean shutdown still recovers every
+acknowledged write on the next boot. The graceful-shutdown checkpoint (and
+`POST /checkpoint`) is an optimisation that shortens recovery, not a
+correctness requirement.
 
-Schema is durable too (§11). The `CREATE CONSTRAINT` / `CREATE INDEX` statements
-are ordinary WAL-logged writes, and the shutdown snapshot embeds the constraint
-set (`constraints.bin`) and the index definitions (`indexdefs.bin`) via
-`snapshot.WriteSnapshotFullWithConstraintsAndIndexDefs`. On the next boot the
-engine is constructed with `cypher.NewEngineWithOpened`, which
-re-registers both from the recovered `store/recovery.Result` and restores
-each backing index (from its snapshot payload where recovery certified that
-safe, otherwise by scanning the graph) — so a constraint declared before a
-crash is enforced again and an index seek serves live rows immediately. The
-plain `cypher.NewEngineWithStore` would leave the constraint registry empty
-(duplicates silently accepted) and index seeks reverting to a full label scan; a
-durable-schema loss the engine only warns about.
+Schema is durable too (§11). The `CREATE CONSTRAINT` / `CREATE INDEX`
+statements are transactional writes of the store's schema records. On the next
+boot the engine is constructed with `cypher.NewEngineWithOpened`, which reads
+the schema back from the store — so a constraint declared before a crash is
+enforced again and an index seek serves live rows immediately.
 
 ---
 
@@ -493,8 +503,8 @@ backfilled from the seeded graph; every later write goes through the engine
 (`POST /query`) and maintains the indexes incrementally.
 
 **Durability.** See §7: the schema survives both a graceful restart and a
-`kill -9`, via the WAL and the schema-embedding snapshot, and is re-registered
-and restored by `cypher.NewEngineWithOpened` on open.
+`kill -9`, through the store's durable schema records, and is read back by
+`cypher.NewEngineWithOpened` on open.
 
 **Introspection.** `GET /schema` returns the live schema via the built-in `db.*`
 procedures — `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()`,

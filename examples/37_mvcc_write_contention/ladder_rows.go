@@ -15,17 +15,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/anomaly"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // workerErr returns err when it is a failure of the arm rather than an outcome
@@ -769,8 +767,14 @@ func noopSetOverPeerCommit(ctx context.Context, eng *cypher.Engine, first int) (
 		}
 	}
 	if err := mustRun(ctx, eng, "MATCH (n:Item {id:$id}) SET n.b = $v", P("id", first, "v", other)); err != nil {
-		_ = tx.Rollback()
-		return false, err
+		rerr := tx.Rollback()
+		if isConflict(err) {
+			// The no-op SET claimed W and the peer was refused: no constructed
+			// drift. Reported by the noop_set_over_peer_committed check, not
+			// raised, so the rest of the row still runs.
+			return false, rerr
+		}
+		return false, errors.Join(err, rerr)
 	}
 	if err := tx.Commit(); err != nil {
 		if isConflict(err) {
@@ -793,15 +797,24 @@ func noopSetOverPeerCommit(ctx context.Context, eng *cypher.Engine, first int) (
 // is filtered out of the seek's count. Lookup's cardinality is read below the
 // planner, as cypher/index_noop_write_2989_test.go reads it.
 func btreeContentMismatches(ctx context.Context, m *ladderEngine) (int, []string, error) {
-	sub, err := m.g.IndexManager().GetIndex("ch_b")
+	// The paged engine keeps the index in the store (the in-memory index object
+	// the planner catalogue registers is never populated), so the index is read
+	// through the storage kernel's seek cursor, below the planner and its
+	// residual filter. The kernel rechecks every candidate against the version
+	// the snapshot sees, so a stale entry cannot surface here; what this gate
+	// detects on the paged engine is a MISSING entry (index count below scan).
+	pg := m.o.Paged()
+	ts := pg.Tokens()
+	lbl, okL, err := ts.Lookup(ctx, record.TokenLabel, "L")
 	if err != nil {
 		return 0, nil, err
 	}
-	ix, ok := sub.(interface {
-		Lookup(value string) *roaring64.Bitmap
-	})
-	if !ok {
-		return 0, nil, fmt.Errorf("index ch_b (%T) has no string Lookup", sub)
+	key, okK, err := ts.Lookup(ctx, record.TokenPropKey, "b")
+	if err != nil {
+		return 0, nil, err
+	}
+	if !okL || !okK {
+		return 0, nil, errors.New("index ch_b: label L or property b has no token")
 	}
 	const q = "MATCH (m:Item) WHERE 'L' IN labels(m) AND m.b + '' = $v RETURN count(m) AS scan"
 	var bad []string
@@ -813,11 +826,39 @@ func btreeContentMismatches(ctx context.Context, m *ladderEngine) (int, []string
 			return 0, nil, fmt.Errorf("%s [%s]: %w", q, v, err)
 		}
 		scan := intAt(rows, 0, 0)
-		if got := ix.Lookup(v).GetCardinality(); scan < 0 || got != uint64(scan) {
+		got, err := pagedIndexCount(ctx, pg, lbl, key, v)
+		if err != nil {
+			return 0, nil, fmt.Errorf("index ch_b [%s]: %w", v, err)
+		}
+		if scan < 0 || got != scan {
 			bad = append(bad, fmt.Sprintf("%q index=%d scan=%d", v, got, scan))
 		}
 	}
 	return values, bad, nil
+}
+
+// pagedIndexCount counts the nodes the store's property index on (lbl, key)
+// admits for value v at a fresh snapshot, through the kernel's seek cursor.
+func pagedIndexCount(ctx context.Context, pg *paged.Graph[string, float64], lbl, key uint32, v string) (int64, error) {
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	view, ok := pg.PagedView(snap).(*paged.ReadView[string, float64])
+	if !ok {
+		return 0, fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	ps := view.PagedSnapshot()
+	idx, found := pg.Kernel().FindIndex(ps, index.EntityNode, lbl, key)
+	if !found {
+		return 0, errors.New("no usable store index on (:L).b")
+	}
+	c := pg.Kernel().IndexSeekCursor()
+	defer c.Close()
+	c.SeekEqual(ctx, ps, idx, lpg.StringValue(v))
+	var n int64
+	for c.Next() {
+		n++
+	}
+	return n, c.Err()
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +885,7 @@ func rowLongReader(ctx context.Context, lc *ladderConfig, out *ladderOut, level 
 		return err
 	}
 	before := m.g.MVCCStats()
+	undoBefore := m.o.Paged().Components().Undo.LiveUndoBytes()
 	// Enough commits that the versions they leave exceed Bound several times over:
 	// each commit versions nodes/residues properties.
 	commits := 3 * int(before.Bound) / (nodes / residues)
@@ -876,6 +918,14 @@ func rowLongReader(ctx context.Context, lc *ladderConfig, out *ladderOut, level 
 		_ = reader.Rollback()
 		return err
 	}
+	// The paged engine keeps old versions in the undo log; purge may not free
+	// the undo of any transaction the open reader can still need.
+	undoHeld, err := settlePurge(ctx, m, 0)
+	if err != nil {
+		smp.finish()
+		_ = reader.Rollback()
+		return err
+	}
 	r1, err := drain(reader.Exec(sumQ, nil))
 	if err != nil {
 		smp.finish()
@@ -891,16 +941,21 @@ func rowLongReader(ctx context.Context, lc *ladderConfig, out *ladderOut, level 
 	if err != nil {
 		return err
 	}
+	undoReleased, err := settlePurge(ctx, m, undoHeld)
+	if err != nil {
+		return err
+	}
 	reportTx(out, "L08", level, "sessionless", &st, elapsed)
-	out.tele("L08", level, "versions_before", before.Total, "versions_held", held.Total,
-		"oldest_snapshot_age_held", held.OldestSnapshotAge(), "versions_released", released.Total, "bound", released.Bound)
-	// The negative control of the growth gate: with the reader open, Total MUST
-	// exceed Bound — a gate that passed here would be one that cannot see retention.
-	out.check("L08", level, "retention_shown", held.Total > held.Bound && !held.WithinBound(),
-		"Total=%d with a long reader open did not exceed Bound=%d", held.Total, held.Bound)
+	out.tele("L08", level, "undo_bytes_before", undoBefore, "undo_bytes_held", undoHeld,
+		"undo_bytes_released", undoReleased, "oldest_snapshot_age_held", held.OldestSnapshotAge())
+	// The negative control of the growth gate: with the reader open, the undo
+	// log MUST hold more than it did before the writes — a gate that passed here
+	// would be one that cannot see retention.
+	out.check("L08", level, "retention_shown", undoHeld > undoBefore,
+		"live undo %d B with a long reader open, %d B before the writes", undoHeld, undoBefore)
 	out.check("L08", level, "reader_repeatable", intAt(r0, 0, 0) == intAt(r1, 0, 0),
 		"the held reader read %d then %d", intAt(r0, 0, 0), intAt(r1, 0, 0))
-	out.check("L08", level, "reclaimed_after_release", released.Total < held.Total, "Total %d -> %d", held.Total, released.Total)
+	out.check("L08", level, "reclaimed_after_release", undoReleased < undoHeld, "live undo %d B -> %d B", undoHeld, undoReleased)
 	out.check("L08", level, "no_unexpected_errors", st.otherErrs.Load() == 0, "first: %s", st.errText())
 	smp.report(out, "L08", level, level)
 	reportQuiesce(out, "L08", level, &released)
@@ -1090,10 +1145,7 @@ func walArm(ctx context.Context, lc *ladderConfig, out *ladderOut, level int, se
 		return err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		SyncLatency: lc.syncLatency,
-	})
+	o, err := openPagedStore(context.Background(), dir, lc.syncLatency)
 	if err != nil {
 		return err
 	}
@@ -1113,13 +1165,7 @@ func walArm(ctx context.Context, lc *ladderConfig, out *ladderOut, level int, se
 		return err
 	}
 	// L20: a checkpointer triggered back to back while the writers run.
-	var unused sync.Mutex
-	cp := checkpoint.New(checkpoint.Config{Dir: dir}, g, o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](eng.IndexSpecsForSnapshot))
+	cp := newPagedCheckpointer(o)
 	cpCtx, cancelCP := context.WithCancel(ctx)
 	cp.Start(cpCtx)
 	var cpRunning atomic.Bool

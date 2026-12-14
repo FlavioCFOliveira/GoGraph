@@ -21,12 +21,12 @@ func TestMain(m *testing.M) {
 }
 
 // TestCLIRoundTrip walks the data directory through the full subcommand
-// cycle exactly as a user would (init → seed → query → snapshot →
+// cycle exactly as a user would (init → seed → query → checkpoint →
 // reopen → stats), captures stdout for each step, and compares the
-// byte stream against the golden fixtures under testdata/. The test
-// runs entirely in one process so the maphash-based mapper produces
-// stable NodeIDs across the in-process recovery cycles — see doc.go's
-// "Persistence Contract" section for the rationale.
+// byte stream against the golden fixtures under testdata/. The checkpoint
+// reply carries the store's redo position and flushed-page count, which
+// depend on the WAL's byte layout, so it is checked by shape rather than
+// against a golden.
 func TestCLIRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -61,19 +61,19 @@ func TestCLIRoundTrip(t *testing.T) {
 		t.Fatalf("query mismatch:\n  got:\n%s\n  want:\n%s", qbuf.String(), wantQuery)
 	}
 
-	// 4. snapshot ───────────────────────────────────────────────────────
-	gotSnap := captureStdout(t, func() {
-		if err := dispatch([]string{"snapshot", "-d", dir}); err != nil {
-			t.Fatalf("snapshot: %v", err)
+	// 4. checkpoint ─────────────────────────────────────────────────────
+	gotCP := captureStdout(t, func() {
+		if err := dispatch([]string{"checkpoint", "-d", dir}); err != nil {
+			t.Fatalf("checkpoint: %v", err)
 		}
 	})
-	wantSnap := readGolden(t, "snapshot_output.json")
-	assertEqualWithDir(t, gotSnap, wantSnap, dir, "snapshot")
+	cp := checkpointReply(t, []byte(gotCP))
+	if cp["status"] != "ok" || len(cp) != 3 {
+		t.Fatalf("checkpoint reply = %v, want status ok, checkpoint_lsn and pages_flushed", cp)
+	}
 
-	// 5. stats — exercised after the snapshot to demonstrate that the
-	//    counts survive a recovery cycle within the same process. The
-	//    single-process maphash seed keeps NodeIDs stable, so the byte
-	//    stream matches the golden exactly.
+	// 5. stats — exercised after the checkpoint and a reopen to demonstrate
+	//    that the counts survive a recovery cycle.
 	gotStats := captureStdout(t, func() {
 		if err := dispatch([]string{"stats", "-d", dir}); err != nil {
 			t.Fatalf("stats: %v", err)
@@ -94,7 +94,7 @@ func TestCLI_DispatchHelp(t *testing.T) {
 			t.Fatalf("help: %v", err)
 		}
 	})
-	for _, sub := range []string{"init", "seed", "query", "snapshot", "stats"} {
+	for _, sub := range []string{"init", "seed", "query", "checkpoint", "stats"} {
 		if !strings.Contains(out, sub) {
 			t.Fatalf("help output missing subcommand %q\n%s", sub, out)
 		}

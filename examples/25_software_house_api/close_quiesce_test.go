@@ -48,8 +48,8 @@ func runWriteThroughStore(ds *dataStore, query string) error {
 	return res.Err()
 }
 
-// developerCountFresh reopens dir from durable state only (snapshot + WAL
-// replay) and returns the Developer node count. It proves what actually
+// developerCountFresh reopens dir from durable state only (data files + WAL
+// recovery) and returns the Developer node count. It proves what actually
 // reached the WAL, independent of the in-memory graph of the closed store.
 func developerCountFresh(t *testing.T, dir string) int {
 	t.Helper()

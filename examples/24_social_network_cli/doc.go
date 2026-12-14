@@ -5,8 +5,9 @@
 // The example exercises five pillars of the module in a single deliverable:
 //
 //  1. Graph initialisation with a labelled property graph (LPG) backend.
-//  2. Crash-safe ACID persistence via a write-ahead log plus snapshots
-//     (store.OpenCtx[string, float64] and snapshot.WriteSnapshotFull).
+//  2. Crash-safe ACID persistence on a paged store: data files of 16 KiB
+//     pages, a bounded page cache, a write-ahead log and a fuzzy
+//     checkpointer (store.OpenPagedCtx / store.OpenCtx[string, float64]).
 //  3. CRUD via Cypher through a WAL-backed engine
 //     (cypher.NewEngineWithOpened and Engine.RunInTx).
 //  4. A small CLI surface that accepts ad-hoc Cypher queries from
@@ -48,15 +49,14 @@
 // # Subcommands
 //
 // All subcommands require the data directory flag `-d <dir>`. The
-// directory holds the WAL plus snapshot files managed by `recovery` and
-// `snapshot`. The CLI exits with code 0 on success, 1 on runtime failure
+// directory holds a paged store: its data files and its write-ahead log. The CLI exits with code 0 on success, 1 on runtime failure
 // (I/O, Cypher, validation), or 2 on usage errors (unknown subcommand,
 // missing or malformed flags).
 //
 //	init -d <dir>
 //	    Open or create the data directory. If the directory does not
-//	    exist it is created (mkdir -p). An empty initial snapshot is
-//	    written so that subsequent reopens via recovery.Open succeed
+//	    exist it is created (mkdir -p). An empty paged store is
+//	    created so that subsequent reopens via store.OpenCtx succeed
 //	    even before any writes. Idempotent: running init twice
 //	    on the same directory is a no-op.
 //	    On success prints one JSON object:
@@ -105,12 +105,13 @@
 //	        social query -d data 'MATCH (u:User) RETURN u.username AS username'
 //	        echo 'MATCH (p:Post) RETURN p.id AS id' | social query -d data
 //
-//	snapshot -d <dir>
-//	    Force a manual checkpoint by calling
-//	    snapshot.WriteSnapshotFull on the current in-memory state.
-//	    On success prints one JSON object containing the snapshot
-//	    directory and the manifest path:
-//	        {"snapshot_dir":"<dir>","status":"ok"}
+//	checkpoint -d <dir>
+//	    Force a checkpoint of the paged store: the fuzzy checkpointer
+//	    writes every dirty page back to the data files and logs a
+//	    checkpoint record whose redo position bounds the WAL a reopen
+//	    must redo. On success prints one JSON object with that redo
+//	    position and the number of pages the checkpoint wrote back:
+//	        {"checkpoint_lsn":N,"pages_flushed":N,"status":"ok"}
 //
 //	stats -d <dir> [-evidence]
 //	    Count nodes by label and edges by relationship type. The
@@ -121,8 +122,8 @@
 //	    (`replies` counts :REPLY_OF edges.)
 //
 //	    With -evidence the JSON object is followed by "# "-prefixed
-//	    telemetry: the graph order and size read from the adjacency
-//	    list, the live Go heap, and the per-query wall-clock latency of
+//	    telemetry: the graph order and size read from the store,
+//	    the live Go heap, and the per-query wall-clock latency of
 //	    each of the eight count queries. The counts stay the
 //	    deterministic facts; only the telemetry varies per run.
 //
@@ -188,21 +189,20 @@
 //
 // # Persistence Contract
 //
-// The data directory contains <dir>/wal (the append-only write-ahead
-// log) and <dir>/snapshot/* (manifest plus csr.bin, labels.bin,
-// properties.bin, mapper.bin and any per-index files). The v3
-// manifest emitted for string-keyed graphs (every graph the CLI
-// produces) is self-sufficient: the snapshot alone carries enough
-// state to rebuild the in-memory graph without any WAL frames. On
-// open, store.OpenCtx runs recovery (the canonical [string, float64]
-// generic entry point), which restores the natural-key interning table from mapper.bin,
-// applies the CSR adjacency, attaches labels.bin and properties.bin,
-// then replays any WAL tail on top. Every write performed through
-// Engine.RunInTx is appended to the WAL with fsync at commit, so a
-// process crash mid-write leaves the data directory recoverable.
+// The data directory holds a paged store (storage format v1): the data
+// files under <dir>/pages, and the write-ahead log (<dir>/wal, its control
+// file and its segments under <dir>/wal.d). On open, store.OpenCtx's format
+// gate selects the paged engine, which recovers only the WAL tail after the
+// last checkpoint (redo, then the undo of any transaction that never
+// committed) and reads the graph's pages on demand through its page cache;
+// nothing is loaded into memory up front. Every write performed through
+// Engine.RunInTx or a txn.Tx is a storage transaction made durable by a WAL
+// fsync before its commit returns, so a process crash mid-write leaves the
+// data directory recoverable.
 //
 // The CLI is one-shot: every invocation opens the data directory,
-// performs its operation, and closes the recovery handle. There is no
+// performs its operation, and closes the store (final checkpoint, then the
+// WAL). There is no
 // background process and no long-running file lock between invocations.
 //
 // # Example Invocation
@@ -215,7 +215,7 @@
 //	go run ./examples/24_social_network_cli stats    -d "$DATA_DIR"
 //	go run ./examples/24_social_network_cli query    -d "$DATA_DIR" \
 //	    'MATCH (u:User)-[:FOLLOWS]->(v:User) RETURN u.username AS from, v.username AS to'
-//	go run ./examples/24_social_network_cli snapshot -d "$DATA_DIR"
+//	go run ./examples/24_social_network_cli checkpoint -d "$DATA_DIR"
 //
 // An observable-scale session that seeds a synthetic population and
 // reports the evidence (build throughput, live heap, per-query latency):
@@ -241,7 +241,8 @@
 // # History
 //
 // The three engine constraints originally documented here — CREATE
-// with RETURN, multi-edge CREATE, and cross-process snapshot drift —
+// with RETURN, multi-edge CREATE, and cross-process snapshot drift (on the
+// retired in-memory engine) —
 // were fixed in Sprint 56 of the gograph roadmap (tasks #498, #499,
 // #500). The corresponding regression tests live in
 // cypher/write_with_return_test.go, cypher/multi_edge_create_test.go,

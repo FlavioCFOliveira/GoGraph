@@ -39,11 +39,11 @@
 //     counters (delta.applied, relabel.dirtied) and the reopen recompute
 //     histogram, and samples write throughput with the store active so its
 //     neutrality to the write path is observable;
-//     - the MVCC substrate — four concurrent writers, a deliberate
+//     - the paged engine's MVCC — four concurrent writers, a deliberate
 //     write-write conflict, and a read snapshot pinned across a write burst,
-//     so the writer gauge, the commit/abort counts, the conflict rate and
-//     its per-store attribution, the retained chain-depth distribution and
-//     the background vacuum's own series are all populated.
+//     so the store's commit/abort/conflict counters, its live undo space
+//     (the older record versions the pinned reader needs) and the page
+//     cache's published series are all populated.
 //  4. Serves reg.Handler() over a local httptest server and GETs /metrics,
 //     exactly as an operator's Prometheus scrape would.
 //  5. Parses the exposition and reports, as deterministic FACT lines,
@@ -92,7 +92,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
@@ -104,9 +103,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
@@ -197,7 +198,7 @@ func main() {
 // latencies and counts, scrape size, wall-clock, live heap). run honours
 // ctx cancellation, returns wrapped errors rather than terminating the
 // process, and always restores the no-op metrics backend before returning.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -220,10 +221,15 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	start := time.Now()
 	calls := generate(cfg)
 
-	g, err := buildLPG(ctx, calls, cfg)
+	pg, err := buildLPG(ctx, calls, cfg)
 	if err != nil {
 		return fmt.Errorf("build lpg: %w", err)
 	}
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		err = errors.Join(err, pg.LPG().CloseCtx(cctx))
+	}()
 	adj, err := buildAdjList(ctx, calls, cfg)
 	if err != nil {
 		return fmt.Errorf("build adjlist: %w", err)
@@ -233,9 +239,13 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "nodes.services=%d\n", cfg.services)
 	fmt.Fprintf(w, "edges.calls=%d\n", len(calls))
 
-	if err := driveWorkload(ctx, w, g, adj, csrGraph, cfg); err != nil {
+	if err := driveWorkload(ctx, w, pg, adj, csrGraph, cfg); err != nil {
 		return fmt.Errorf("workload: %w", err)
 	}
+	// The paged engine publishes its page-cache, full-page-image and memory
+	// budget series on a timer; publish once now so the scrape below reads
+	// this run's figures whatever the timer's phase.
+	pg.Components().Publisher.PublishNow()
 
 	// Scrape the exposition exactly as a Prometheus server would: serve the
 	// registry's HTTP handler and GET /metrics.
@@ -315,24 +325,43 @@ func svcName(i int) string { return fmt.Sprintf("svc-%04d", i) }
 // checkEvery bounds how often the builders poll ctx for cancellation.
 const checkEvery = 4096
 
+// pageCacheBytes is the page-cache arena of the example's paged store: the
+// engine's default 64 MiB, which holds the call graph resident.
+const pageCacheBytes = 64 << 20
+
+// closeTimeout bounds the graph's close (final checkpoint and store removal).
+const closeTimeout = 30 * time.Second
+
 // buildLPG materialises the call graph into a labelled property graph for
 // the Cypher workload: (:SERVICE {tier}) nodes and (:SERVICE)-[:CALLS
-// {latency_ms}]->(:SERVICE) edges. The graph is a directed multigraph, so the
-// write transaction's CREATE follows openCypher semantics.
-func buildLPG(ctx context.Context, calls []call, cfg config) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+// {latency_ms}]->(:SERVICE) edges. The graph lives on the paged engine's
+// in-memory mode (paged.OpenInMemory: a private temporary store with no
+// fsync, removed when the graph closes); it is a directed multigraph, so the
+// write transaction's CREATE follows openCypher semantics. The caller closes
+// the graph.
+func buildLPG(ctx context.Context, calls []call, cfg config) (*paged.Graph[string, float64], error) {
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	fail := func(err error) (*paged.Graph[string, float64], error) {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		return nil, errors.Join(err, g.CloseCtx(cctx))
+	}
 	for i := 0; i < cfg.services; i++ {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		name := svcName(i)
-		if err := g.AddNode(name); err != nil {
-			return nil, fmt.Errorf("AddNode %s: %w", name, err)
-		}
 		if err := g.SetNodeLabel(name, labelService); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel %s: %w", name, err)
+			return fail(fmt.Errorf("SetNodeLabel %s: %w", name, err))
 		}
 		// The first staleCohortSize services form the dedicated stale cohort; the
 		// rest take a deployment tier round robin. See [staleTier] for why the
@@ -342,26 +371,23 @@ func buildLPG(ctx context.Context, calls []call, cfg config) (*lpg.Graph[string,
 			tier = staleTier
 		}
 		if err := g.SetNodeProperty(name, propTier, lpg.StringValue(tier)); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty %s: %w", name, err)
+			return fail(fmt.Errorf("SetNodeProperty %s: %w", name, err))
 		}
 	}
 	for k := range calls {
 		if k%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		c := calls[k]
 		ms := float64(c.latencyMicros) / 1000.0
-		if err := g.AddEdgeLabeled(svcName(c.src), svcName(c.dst), ms, relCalls); err != nil {
-			return nil, fmt.Errorf("AddEdgeLabeled: %w", err)
-		}
-		if err := g.SetEdgeProperty(svcName(c.src), svcName(c.dst), propLatencyMs, lpg.Float64Value(ms)); err != nil {
-			return nil, fmt.Errorf("SetEdgeProperty: %w", err)
+		if err := g.AddEdgeLabeledWithProperty(svcName(c.src), svcName(c.dst), ms, relCalls,
+			propLatencyMs, lpg.Float64Value(ms)); err != nil {
+			return fail(fmt.Errorf("AddEdgeLabeledWithProperty: %w", err))
 		}
 	}
-	g.AdjList().Compact(ctx)
-	return g, nil
+	return pg, nil
 }
 
 // buildAdjList materialises the same topology into an int64-weighted
@@ -401,12 +427,12 @@ func buildAdjList(ctx context.Context, calls []call, cfg config) (*adjlist.AdjLi
 func driveWorkload(
 	ctx context.Context,
 	w io.Writer,
-	g *lpg.Graph[string, float64],
+	pg *paged.Graph[string, float64],
 	adj *adjlist.AdjList[string, int64],
 	csrGraph *csr.CSR[int64],
 	cfg config,
 ) error {
-	eng := cypher.NewEngine(g)
+	eng := cypher.NewEngine(pg.LPG())
 
 	// 1+2. Cypher reads via Engine.Run. Run the count query twice, so the
 	//      plan cache records exactly one miss (first compile) then one hit.
@@ -477,11 +503,11 @@ func driveWorkload(
 		return fmt.Errorf("bolt server workload: %w", err)
 	}
 
-	// 9. The MVCC substrate — concurrency control is MVCC and nothing else, so
-	//    its health IS the module's health. Drive the write side deliberately so
-	//    the writer, commit, abort, conflict and chain-depth series are all
-	//    non-trivially populated rather than left at their zero values.
-	if err = driveMVCC(ctx, w, g); err != nil {
+	// 9. The paged engine's MVCC — concurrency control is MVCC and nothing
+	//    else, so its health IS the module's health. Drive the write side
+	//    deliberately so the commit, abort and conflict counters and the live
+	//    undo space are non-trivially populated rather than left at zero.
+	if err = driveMVCC(ctx, w, pg); err != nil {
 		return fmt.Errorf("mvcc workload: %w", err)
 	}
 
@@ -501,103 +527,65 @@ func driveWorkload(
 
 // mvccWriters and mvccWritesPerWriter size the concurrent write burst below. Small
 // enough to keep the example instant in the short layer, large enough that several
-// writers are genuinely in flight at once and the vacuum has real churn to sweep.
+// writers are genuinely in flight at once and the pinned reader holds real undo.
 const (
 	mvccWriters         = 4
 	mvccWritesPerWriter = 64
-	// mvccRetryBudget bounds the retry loop below. A serialization conflict is
-	// retriable by contract, but a retry loop with no bound is an unbounded
-	// resource, which this module does not admit anywhere.
-	//
-	// A TIME budget and not an attempt count, deliberately. A fixed spin was tried
-	// first and it failed under coverage instrumentation: the conflict this loop
-	// retries is the contiguous frontier waiting for ANOTHER writer to publish, and
-	// under -cover that writer is slow enough that eight immediate attempts can all
-	// land before it does. An attempt count measures this machine's speed; a
-	// deadline measures the thing actually being waited for. The budget is generous
-	// because it is a backstop, not a tuning knob — the loop normally succeeds on
-	// its second attempt.
-	mvccRetryBudget = 30 * time.Second
 )
 
-// driveMVCC exercises the MVCC substrate's WRITE side and its reclamation, so every
-// series in the "graph/lpg — the MVCC substrate" section of docs/metrics.md is
-// populated by the time the exposition is scraped.
+// driveMVCC exercises the paged engine's MVCC write side, so its counters and its
+// undo space carry real readings when the exposition is scraped and the facts below
+// are read.
 //
-// It does four things the rest of this example does not:
+// It does three things the rest of this example does not:
 //
-//   - runs CONCURRENT writers against one graph, so the writer gauge, the commit
-//     count and the transaction-latency histogram describe more than one writer;
-//   - drives a deliberate CONFLICT on one hot node, so the conflict series and the
-//     per-store attribution move. The conflict is provoked rather than hoped for: two
-//     transactions are opened against the same node and the first to commit wins, so
-//     the second is refused;
-//   - holds a READ SNAPSHOT open across a burst of writes to the same key, so the
-//     versions cannot be reclaimed and the chain-depth distribution has a chain
-//     deeper than one to report;
-//   - reclaims synchronously afterwards, because the depth distribution is filled BY
-//     the reclaimer and a scrape taken before any sweep would find it empty.
+//   - runs CONCURRENT writers against one store, each a bounded storage transaction
+//     of paged.Graph.UpdateTS on its own key, so the commit count describes more
+//     than one writer. Each writer waits for its own commit to become visible
+//     (paged.Graph.AwaitVisible) before its next transaction: read-your-own-writes;
+//   - drives a deliberate CONFLICT on one hot node: two explicit transactions begin
+//     before either writes, the first writes and commits, and the second's write
+//     then displaces a version committed after its snapshot, which is refused with
+//     the retriable mvcc.ErrSerializationConflict;
+//   - holds a READ SNAPSHOT open across the burst, so purge cannot free the older
+//     versions the reader may still need and the live undo space is non-zero while
+//     it is pinned.
 //
 // The deterministic facts it writes are the ones that hold regardless of scheduling;
 // the volatile counts go out as "# " telemetry.
-func driveMVCC(ctx context.Context, w io.Writer, g *lpg.Graph[string, float64]) error {
+func driveMVCC(ctx context.Context, w io.Writer, pg *paged.Graph[string, float64]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	before := g.MVCCStats()
+	before := pg.WriteCounts()
 
-	// A read snapshot pinned across the burst: it holds the reclamation watermark
-	// below every version written from here on, which is what gives the chain-depth
-	// histogram something to measure.
-	snap := g.BeginRead()
+	// A read snapshot pinned across the burst: it holds the purge horizon below
+	// every version written from here on.
+	snap := pg.BeginRead()
 
-	// Concurrent writers, each on its own key, so they contend for nothing and the
-	// scaling the sprint exists to deliver is what is being exercised.
 	var wg sync.WaitGroup
-	var retried atomic.Int64
 	errs := make([]error, mvccWriters)
 	for i := 0; i < mvccWriters; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			// ONE SESSION PER WRITER. A session is what guarantees a caller observes
-			// its own committed writes: without one, a writer's next transaction can
-			// begin below its own previous commit, because the commit frontier is
-			// contiguous and ApplyVersioned returns before the instant publishes
-			// (rmp #2328). These writers touch DISJOINT keys, so with a session they
-			// contend for nothing and never conflict; the retry below is kept because a
-			// serialization conflict remains part of the contract for a workload that
-			// DOES share keys, and an example that cannot handle one would be teaching
-			// the wrong thing.
-			sess := g.NewSession()
 			key := fmt.Sprintf("mvcc-writer-%d", id)
 			for n := 0; n < mvccWritesPerWriter; n++ {
-				// RETRY on a serialization conflict, because that is the contract a
-				// client has to implement: under MVCC a write is refused rather than
-				// blocked, and the caller retries.
-				var err error
-				deadline := time.Now().Add(mvccRetryBudget)
-				for attempt := 0; ; attempt++ {
-					err = sess.ApplyVersioned(func(tx lpg.WriteTx) error {
-						wv := g.Writer(tx)
-						if n == 0 && attempt == 0 {
-							if e := wv.AddNode(key); e != nil {
-								return e
-							}
-						}
-						return wv.SetNodeProperty(key, "seq", lpg.Int64Value(int64(n)))
-					})
-					if err == nil || !errors.Is(err, mvcc.ErrSerializationConflict) {
-						break
+				ts, err := pg.UpdateTS(ctx, func(tx *paged.Tx[string, float64]) error {
+					nid, _, err := tx.MergeNode(ctx, key)
+					if err != nil {
+						return err
 					}
-					if time.Now().After(deadline) {
-						break
-					}
-					retried.Add(1)
-					// Yield: the transaction this one is waiting on is another
-					// goroutine's, and spinning without giving it the processor is how
-					// a retry loop turns a microsecond wait into a full budget.
-					runtime.Gosched()
+					return tx.SetNodeProperty(ctx, nid, "seq", lpg.Int64Value(int64(n)))
+				})
+				if err == nil {
+					// READ-YOUR-OWN-WRITES. A commit is published to readers
+					// asynchronously, in timestamp order; the writer's next
+					// transaction must not take its snapshot before its own
+					// commit is visible, or its write would displace a version
+					// its snapshot cannot see — a serialization conflict with
+					// itself. AwaitVisible is the wait an lpg.Session makes.
+					err = pg.AwaitVisible(ctx, ts)
 				}
 				if err != nil {
 					errs[id] = err
@@ -607,87 +595,81 @@ func driveMVCC(ctx context.Context, w io.Writer, g *lpg.Graph[string, float64]) 
 		}(i)
 	}
 	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			g.EndRead(snap)
-			return fmt.Errorf("writer %d: %w", i, err)
-		}
+	if err := errors.Join(errs...); err != nil {
+		pg.EndRead(snap)
+		return fmt.Errorf("writers: %w", err)
 	}
 
-	// The deliberate conflict. Two transactions read the same node and both write
-	// it; the first to publish wins and the second is refused with a retriable
-	// serialization error, which is exactly the contract a client must handle.
-	conflicts, err := driveMVCCConflict(g)
+	conflicts, err := driveMVCCConflict(ctx, pg)
 	if err != nil {
-		g.EndRead(snap)
+		pg.EndRead(snap)
 		return err
 	}
+	undoPinned := pg.Components().Undo.LiveUndoBytes()
+	pg.EndRead(snap)
 
-	// Reclaim WITH the reader still registered, so the sweep truncates only what is
-	// genuinely unreachable and the surviving chains are the ones the reader pinned.
-	g.ReclaimNow()
-	depth := g.ChainDepths()
-
-	g.EndRead(snap)
-	// And once more with the reader gone, so the vacuum's own series show a pass that
-	// actually freed something.
-	g.ReclaimNow()
-
-	after := g.MVCCStats()
-	// Deterministic facts: whatever the scheduling, this many transactions committed,
-	// at least one conflicted, and no writer is left in flight.
-	fmt.Fprintf(w, "mvcc.commits.delta=%d\n", after.Write.Commits-before.Write.Commits)
+	after := pg.WriteCounts()
+	// Deterministic facts: whatever the scheduling, this many transactions committed
+	// (the burst, the hotspot's creation and the conflict's winner), the deliberate
+	// conflict was refused, no writer is left in flight, and the pinned reader held
+	// undo space.
+	fmt.Fprintf(w, "mvcc.commits.delta=%d\n", after.Commits-before.Commits)
 	fmt.Fprintf(w, "mvcc.conflicts.observed=%d\n", conflicts)
-	fmt.Fprintf(w, "mvcc.writers.settled=%d\n", after.Write.Writers)
-	fmt.Fprintf(w, "mvcc.chain_depth.deepest_at_least_two=%d\n", boolFact(depth.Deepest >= 2))
+	fmt.Fprintf(w, "mvcc.writers.settled=%d\n", after.Writers)
+	fmt.Fprintf(w, "mvcc.undo_held_by_reader=%d\n", boolFact(undoPinned > 0))
 
 	// Telemetry: the shape of the substrate after the burst.
-	fmt.Fprintf(w, "# mvcc.aborts=%d retries=%d\n", after.Write.Aborts, retried.Load())
-	fmt.Fprintf(w, "# mvcc.conflict_rate=%.4f\n", after.Write.ConflictRate())
-	fmt.Fprintf(w, "# mvcc.chain_depth.chains=%d deepest=%d\n", depth.Chains(), depth.Deepest)
-	fmt.Fprintf(w, "# mvcc.chain_depth.buckets=%v\n", depth.Buckets)
-	fmt.Fprintf(w, "# mvcc.versions.total=%d bound=%d\n", after.Total, after.Bound)
-	fmt.Fprintf(w, "# mvcc.snapshots.active=%d capacity=%d\n", after.ActiveSnapshots, after.SnapshotCapacity)
-	vs := g.VacuumStats()
-	fmt.Fprintf(w, "# mvcc.vacuum.passes=%d reclaimed=%d mean_pass=%s\n",
-		vs.Passes, vs.Reclaimed, vs.MeanPass().Round(time.Microsecond))
+	fmt.Fprintf(w, "# mvcc.aborts=%d conflicts=%d\n", after.Aborts-before.Aborts, after.Conflicts-before.Conflicts)
+	fmt.Fprintf(w, "# mvcc.conflict_rate=%.4f\n", after.ConflictRate())
+	fmt.Fprintf(w, "# mvcc.undo_live_bytes.pinned=%d after=%d\n", undoPinned, pg.Components().Undo.LiveUndoBytes())
 	return nil
 }
 
 // driveMVCCConflict provokes exactly one write-write conflict and returns how many
-// were observed, so the conflict series is populated by a refusal that actually
+// were observed, so the conflict counter is moved by a refusal that actually
 // happened rather than by one the workload hoped for.
 //
-// Two explicit transactions write the same node. The first publishes; the second is
-// then displacing a version committed after it began, which is the definition of a
-// serialization conflict, and its commit is refused.
-func driveMVCCConflict(g *lpg.Graph[string, float64]) (int, error) {
+// Two explicit transactions begin before either writes, so both read the same
+// instant. The first writes the hot node and commits; the second's write then
+// displaces a version committed after its snapshot, which is the definition of a
+// serialization conflict, and is refused.
+func driveMVCCConflict(ctx context.Context, pg *paged.Graph[string, float64]) (int, error) {
 	const hot = "mvcc-hotspot"
-	if err := g.ApplyVersioned(func(tx lpg.WriteTx) error {
-		return g.Writer(tx).AddNode(hot)
+	var hotID uint64
+	if err := pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
+		id, _, err := tx.MergeNode(ctx, hot)
+		hotID = id
+		return err
 	}); err != nil {
 		return 0, fmt.Errorf("create hotspot: %w", err)
 	}
 
-	// Both transactions begin before either writes, so both read the same instant.
-	a := g.BeginVersionedTx()
-	b := g.BeginVersionedTx()
-	if err := g.Writer(a).SetNodeProperty(hot, "owner", lpg.StringValue("a")); err != nil {
-		g.EndVersionedTx(a)
-		g.EndVersionedTx(b)
-		return 0, fmt.Errorf("a write: %w", err)
+	a, err := pg.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin a: %w", err)
 	}
-	// A publishes first and wins.
-	g.EndVersionedTx(a)
+	b, err := pg.Begin(ctx)
+	if err != nil {
+		return 0, errors.Join(fmt.Errorf("begin b: %w", err), a.Rollback(ctx))
+	}
+	if err := a.SetNodeProperty(ctx, hotID, "owner", lpg.StringValue("a")); err != nil {
+		return 0, errors.Join(fmt.Errorf("a write: %w", err), a.Rollback(ctx), b.Rollback(ctx))
+	}
+	// A commits first and wins.
+	if err := a.Commit(ctx); err != nil {
+		return 0, errors.Join(fmt.Errorf("a commit: %w", err), b.Rollback(ctx))
+	}
 
 	conflicts := 0
-	// B now tries to displace a version that committed after B began. The refusal is
-	// recorded on the transaction; whether it is returned here depends on which
-	// primitive the write went through, so both are treated as the conflict they are.
-	if err := g.Writer(b).SetNodeProperty(hot, "owner", lpg.StringValue("b")); err != nil {
+	err = b.SetNodeProperty(ctx, hotID, "owner", lpg.StringValue("b"))
+	if errors.Is(err, mvcc.ErrSerializationConflict) {
 		conflicts++
+	} else if err != nil {
+		return 0, errors.Join(fmt.Errorf("b write: %w", err), b.Rollback(ctx))
 	}
-	g.EndVersionedTx(b)
+	if err := b.Rollback(ctx); err != nil {
+		return 0, fmt.Errorf("b rollback: %w", err)
+	}
 	return conflicts, nil
 }
 
@@ -1204,9 +1186,13 @@ var expectedMetrics = []expectedMetric{
 	{"bolt.server.conn.closed", "counter", "bolt/server connection teardown"},
 	{"bolt.server.tx.opened", "counter", "Bolt BEGIN that acquired a transaction"},
 	{"bolt.server.tx.closed", "counter", "Bolt COMMIT / ROLLBACK"},
-	{"cypher.countstore.recompute", "histogram", "Engine reopen recompute (#2087)"},
-	{"cypher.countstore.delta.applied", "counter", "count-store commit fan-out (#2087)"},
-	{"cypher.countstore.relabel.dirtied", "counter", "count-store relabel (#2087)"},
+	// cypher.countstore.recompute, .delta.applied and .relabel.dirtied are NOT
+	// expected: this example runs on the paged engine, whose counts live in the
+	// store's durable count store and are maintained with the records in each
+	// commit. A count is either exact there or the planner declines the count
+	// path; the engine never recomputes counts at open, fans commit deltas out
+	// to an in-memory count store, or marks cells dirty on a relabel, so those
+	// three series of the in-memory engine are never emitted (D583).
 	// The planner statistics, and how wrong they turn out to be (#2102, rmp #2767).
 	// The last two are the only series in this list that ONLY a PROFILE can
 	// produce: they compare the planner's estimate with the measurement that
@@ -1216,23 +1202,11 @@ var expectedMetrics = []expectedMetric{
 	{"cypher.stats.lookup", "counter", "statistics estimate provider (#2102)"},
 	{"cypher.stats.qerror", "histogram", "PROFILE estimate quality (rmp #2767)"},
 	{"cypher.stats.qerror.high", "counter", "estimate wrong by >= 3x (rmp #2767)"},
-	// The MVCC substrate (rmp #2312). Concurrency control is MVCC and nothing
-	// else, so these are not an optional extra: they are how an operator sees
-	// whether the mechanism the whole module rests on is working.
-	{"graph.lpg.ApplyVersioned", "histogram", "Graph.ApplyVersioned (one write transaction)"},
-	{"graph.lpg.EndVersionedTx", "histogram", "Graph.EndVersionedTx (publish)"},
-	{"lpg.mvcc.writers.active", "gauge", "write transactions in flight"},
-	{"lpg.mvcc.commits", "gauge", "transactions that published an instant"},
-	{"lpg.mvcc.aborts", "gauge", "transactions refused publication"},
-	{"lpg.mvcc.conflict_rate", "gauge", "conflicts / (commits + aborts)"},
-	{"lpg.mvcc.conflicts", "counter", "one per doomed transaction"},
-	{"lpg.mvcc.conflicts.store.node_properties", "counter", "attributed to the contended store"},
-	{"lpg.mvcc.chain_depth.deepest", "gauge", "deepest retained version chain"},
-	{"lpg.mvcc.chain_depth.bucket.1", "gauge", "chains of retained depth 1"},
-	{"lpg.mvcc.oldest_snapshot_age", "gauge", "now - reclamation watermark"},
-	{"lpg.mvcc.snapshots.active", "gauge", "snapshots registered with the horizon"},
-	{"lpg.mvcc.vacuum.passes", "gauge", "completed reclamation passes"},
-	{"lpg.mvcc.vacuum.pass", "histogram", "one reclamation pass, start to finish"},
+	// The paged engine's page cache (sprint 382 task 3472), published by the
+	// store's metrics publisher: how much of the working set the bounded cache
+	// serves from RAM, and its fixed capacity.
+	{"store.pagecache.hits", "counter", "page-cache hits (paged engine)"},
+	{"store.pagecache.capacity", "gauge", "page-cache frames (paged engine)"},
 }
 
 // reportMetrics parses the exposition and writes, for every expected

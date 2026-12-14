@@ -34,17 +34,14 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // lineSink writes the child's events to its stdout.
 type lineSink struct {
 	mu sync.Mutex
 	w  io.Writer
-	g  *lpg.Graph[string, float64]
+	// clock reads the store's newest visible commit timestamp.
+	clock func() uint64
 }
 
 func (s *lineSink) emit(line string) {
@@ -58,7 +55,7 @@ func (s *lineSink) begin(id int64, kind byte) { s.emit(fmt.Sprintf("P %d %c\n", 
 func (s *lineSink) end(id int64, o ackOutcome) {
 	switch o {
 	case oAcked:
-		s.emit(fmt.Sprintf("A %d %d\n", id, s.g.MVCCStats().Now))
+		s.emit(fmt.Sprintf("A %d %d\n", id, s.clock()))
 	case oRefused:
 		s.emit(fmt.Sprintf("F %d\n", id))
 	case oRolledBack:
@@ -73,9 +70,7 @@ func (s *lineSink) end(id int64, o ackOutcome) {
 // runDurabilityChild is the kill child: it commits into dir with level writers
 // until it is killed. It returns only on a harness failure.
 func runDurabilityChild(ctx context.Context, dir string, level int, w io.Writer) error {
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := openPagedStore(context.Background(), dir, nil)
 	if err != nil {
 		return err
 	}
@@ -83,15 +78,9 @@ func runDurabilityChild(ctx context.Context, dir string, level int, w io.Writer)
 	if err := setupSchema(ctx, eng); err != nil {
 		return err
 	}
-	sk := &lineSink{w: w, g: o.Graph()}
+	sk := &lineSink{w: w, clock: o.Paged().Components().Clock.ReadTS}
 	ws := &writerSet{eng: eng, sink: sk}
-	var unused sync.Mutex
-	cp := checkpoint.New(checkpoint.Config{Dir: dir}, o.Graph(), o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](eng.IndexSpecsForSnapshot))
+	cp := newPagedCheckpointer(o)
 	go func() {
 		for {
 			_ = cp.RunCheckpoint()

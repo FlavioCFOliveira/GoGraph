@@ -30,10 +30,10 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage: 24_social_network_cli <subcommand> [flags] [args...]
 
 Subcommands:
-  init       Open or create the data directory (writes an empty snapshot).
+  init       Open or create the data directory (creates an empty paged store).
   seed       Populate the graph with the deterministic social-network fixture.
   query      Run a Cypher query and emit each record as a JSON Lines record.
-  snapshot   Force a manual snapshot of the current in-memory graph.
+  checkpoint Force a checkpoint: write dirty pages back, advance the redo point.
   stats      Print node and edge counts as a single JSON object.
   plandiff   Exercise the query-reordering peepholes and print the plan-diff.
 
@@ -81,8 +81,8 @@ func dispatch(args []string) error {
 		return cmdSeed(rest)
 	case "query":
 		return cmdQuery(rest)
-	case "snapshot":
-		return cmdSnapshot(rest)
+	case "checkpoint":
+		return cmdCheckpoint(rest)
 	case "stats":
 		return cmdStats(rest)
 	case "plandiff":

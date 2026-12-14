@@ -123,25 +123,23 @@
 //
 // # Persistence and recovery
 //
-// The data directory given by -d holds <dir>/wal (the append-only,
-// CRC-framed write-ahead log) and <dir>/snapshot/* (a manifest plus the
-// CSR, labels, properties and mapper images). Every committed write is
-// fsynced to the WAL before the commit is acknowledged, so the store is
-// kill -9 safe: a crash with no clean shutdown still recovers every
-// acknowledged write by replaying the WAL on the next start. On startup
-// the server calls store.OpenCtx, which loads the snapshot, replays any WAL
-// tail, refuses a directory whose recovery was not clean, and builds the
-// transactional store from the recovery result; on graceful shutdown it writes a final snapshot (an
-// optimisation that shortens the next replay) and closes the WAL.
+// The data directory given by -d holds a paged store: the data files
+// (<dir>/pages) and the write-ahead log (<dir>/wal, its control file and its
+// segments). Every committed write is made durable by a WAL fsync before the
+// commit is acknowledged, so the store is kill -9 safe: a crash with no clean
+// shutdown still recovers every acknowledged write on the next start. On
+// startup the server calls store.OpenPagedCtx, which creates the store in an
+// empty directory, or recovers the WAL tail after the last checkpoint and
+// refuses a WAL that does not end cleanly; it never loads the graph into
+// memory. On graceful shutdown the close runs a final checkpoint (an
+// optimisation that shortens the next recovery) and closes the WAL. POST
+// /checkpoint forces a checkpoint at any time.
 //
-// The schema is durable too: CREATE CONSTRAINT / CREATE INDEX are WAL-logged
-// writes, and the shutdown snapshot embeds the constraint set and index
-// definitions (WriteSnapshotFullWithConstraintsAndIndexDefs). On open the
-// engine is built with cypher.NewEngineWithOpened, which re-registers both
-// from the recovered store/recovery.Result and restores each backing index — so a constraint declared before a crash is enforced again and an
-// index seek serves live rows immediately. Using the plain
-// cypher.NewEngineWithStore would silently lose enforcement and index seeks
-// across a restart.
+// The schema is durable too: CREATE CONSTRAINT / CREATE INDEX are
+// transactional writes of the store's schema records. On open the engine is
+// built with cypher.NewEngineWithOpened, which reads the schema back from the
+// store — so a constraint declared before a crash is enforced again and an
+// index seek serves live rows immediately.
 //
 // # Concurrency and isolation
 //
@@ -167,7 +165,7 @@
 //
 // # Lifecycle and flags
 //
-//	-d <dir>                data directory holding the WAL and snapshot (required)
+//	-d <dir>                data directory holding the paged store (required)
 //	-addr <host:port>       HTTP listen address (default ":8080")
 //	-scale-components <n>   extra synthetic :Component nodes to seed at startup
 //	                        (default 0: the small deterministic fixture only)
@@ -182,8 +180,8 @@
 // same scale can also be requested per call via the POST /seed body.
 //
 // On SIGINT or SIGTERM the server stops accepting connections, lets
-// in-flight requests finish, writes a final snapshot, and closes the WAL,
-// in that order. That ordering lets clients receive their responses;
+// in-flight requests finish, and closes the store (final checkpoint, then
+// the WAL), in that order. That ordering lets clients receive their responses;
 // crash-safety does not depend on it, because Close quiesces any straggler
 // write itself before releasing the WAL. The process exits 0 on a clean
 // run, 1 on a runtime failure, and 2 on a usage error.

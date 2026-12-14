@@ -127,7 +127,10 @@ func TestRun(t *testing.T) {
 // final total of 15 999 019 against 16 000 000. It caught the example's own bug
 // before it could be mistaken for the engine's.
 func TestConservationCheckCanFail(t *testing.T) {
-	g := newGraph()
+	g, err := newGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = g.Close() }()
 	if err := seedAccounts(g); err != nil {
 		t.Fatalf("seed: %v", err)

@@ -86,11 +86,22 @@ queries that count relationships whose date `IS NOT NULL`; they always
 equal the total relationship counts, which is the always-filled invariant
 the regression test asserts.
 
-The graph is built in memory and queried with an in-memory
-`cypher.Engine`. The example deliberately does **not** exercise the
-WAL/recovery stack: durably persisting hundreds of millions of edges is
-impractical for an example and orthogonal to what this one measures
-(persistence is covered by examples 04, 17, 24 and 25).
+The graph lives on the paged engine's in-memory mode (`paged.OpenInMemory`: a
+private temporary store with no fsync, removed when the graph closes, with a
+256 MiB page cache) and is queried with a `cypher.Engine` over its
+`*lpg.Graph` façade. Every `lpg.Graph` write of the build is one storage
+transaction. The example deliberately does **not** exercise durability:
+durably persisting hundreds of millions of edges is impractical for an example
+and orthogonal to what this one measures (persistence is covered by examples
+04, 17, 24 and 25).
+
+> **Engine change.** The measurements quoted in the notes and sample outputs
+> below, and the whole [Memory profile and optimizations](#memory-profile-and-optimizations)
+> section, were taken on the retired in-memory engine, whose graph lived on the
+> Go heap (`bytes_per_edge`). On the paged engine the graph's records live in
+> the store's files and the off-heap page cache, so the run reports
+> `# store.disk_bytes` and `# store.bytes_per_edge` instead, and the Go heap
+> holds only the engine's buffers and the query state.
 
 ## How to run
 
@@ -158,7 +169,6 @@ slow phase from a hung one:
 
 ```
 [    0.0s] build: creating nodes and edges
-[   14.2s] compact: right-sizing adjacency backing arrays
 [   16.1s] queries: running the read battery
 [  169.8s] statistics: exercising the estimate providers
 [  169.9s] csr-ordering: measuring the ordered neighbour runs
@@ -292,8 +302,10 @@ q.friend_by_year.2025=1599
 csr.order=22000
 csr.size=6504394
 csr.runs_ordered=true
-csr.bytes=99.46 MiB
-csr.bytes_per_arc=16.0
+csr.arc_bytes=99.25 MiB
+csr.arc_bytes_per_arc=16.0
+# csr.bytes=99.46 MiB
+# csr.bytes_per_arc=16.0
 csr.has_handles=true
 degree.threshold=16
 degree.sources=20000
@@ -655,7 +667,7 @@ engine **configuration** knob, not a module change; the shipped default is
 `cypher.DefaultParallelScanThreshold` (50,000). Also `Engine.Run`, `Result.Next` /
 `Result.Record` / `Result.Err` / `Result.Close`, and the `graph/lpg` builders
 (`AddNode`, `SetNodeLabel`, `SetNodeProperty` with `lpg.Int64Value` / `lpg.StringValue`,
-`AdjList().Compact`). The exercise adds **no** module code: the parallel aggregate and
+on the paged engine). The exercise adds **no** module code: the parallel aggregate and
 the count pushdown engage automatically on the qualifying query shapes and scale.
 
 ## CSR neighbour-ordering exercise (#2147)
@@ -663,10 +675,13 @@ the count pushdown engage automatically on the qualifying query shapes and scale
 ### Scenario
 
 Sprint 313 made every CSR source's neighbour run ordered by the total key
-`(destination, handle)`, so the executor's forward-position membership probes
-binary-search instead of scanning. This section exercises that on a
-realistically-sized social graph and reports what the example's own data shape
-means for it.
+`(destination, handle)`, so forward-position membership probes binary-search
+instead of scanning. On the paged engine the CSR is the analytic projection of
+the store (`graph/csr/storecsr.Build`, charged to the store's memory budget)
+that whole-graph algorithms run over, and it keeps the same ordering
+invariant; Cypher itself traverses the store through relationship cursors.
+This section projects the example's graph and reports what its data shape
+means for the ordering.
 
 ### Objective
 
@@ -679,8 +694,7 @@ The example generates a **bounded, light-tailed** out-degree: each user draws a
 uniformly from `[0, likes-max]`. Every user is therefore statistically the same
 size and there is **no hub tail at all**. A real social graph is power-law, where
 a few vertices carry a disproportionate share of traversal cost. Demonstrating
-the hub win is [`bench/csrorder`](../../bench/csrorder)'s job, on a
-Barabási–Albert fixture; this section's job is to state plainly what shape the
+the hub win was #2145's job, on a Barabási–Albert fixture; this section's job is to state plainly what shape the
 example actually has, so a uniform result is never mistaken for a realistic one.
 
 ### Run it
@@ -709,7 +723,8 @@ go run ./examples/26_social_scale_bench \
 |---|---|
 | `csr.runs_ordered` | the #2141 invariant, asserted live. The run **fails** if false |
 | `csr.order` / `csr.size` | vertices and arcs in the snapshot the queries traverse |
-| `csr.bytes` / `csr.bytes_per_arc` | snapshot footprint. Three `uint64` arrays, so ~8 B/arc is the floor |
+| `csr.arc_bytes` / `csr.arc_bytes_per_arc` | footprint of the snapshot's two per-arc `uint64` arrays (edges and handles): 16 B/arc, a function of the graph alone |
+| `# csr.bytes` / `# csr.bytes_per_arc` / `# csr.id_high_water` | telemetry: the total adds the offsets array, one `uint64` per store node id up to the id high-water mark. The high-water mark depends on which undo stream's id extent each loading transaction drew from, so identical runs differ by a few ids |
 | `csr.has_handles` | whether a handle column exists (always `true`: every edge slot carries a stable identity) |
 | `degree.measured` | **which** degree is reported — `FRIEND+LIKE combined`, because a CSR run carries both types and has no type information |
 | `degree.expected_range` | the range the generator can produce; the run **fails** if the measurement escapes it |
@@ -719,7 +734,7 @@ go run ./examples/26_social_scale_bench \
 | `degree.edge_frac_above` | share of arcs leaving them |
 | `degree.cost_frac_above` | share of Σd² from them — the linear-scan cost model, and the only one of the three that predicts a speed-up |
 | `hub.reverse_expand_rows` | rows from the reverse expand (label-constrained, so identical in both `-rel-types` modes) |
-| `# hub.reverse_expand_warm` / `_cold` | the same query with the #2143 pair cache hot and cold |
+| `# hub.reverse_expand_warm` / `_cold` | the same query on the battery's engine and on a fresh engine (empty plan cache) |
 | `# csr.mem.*` | `runtime.MemStats` deltas across the section |
 | `# pprof.cpu` / `# pprof.heap` | profile paths, when `-profile-dir` is set |
 
@@ -727,8 +742,9 @@ go run ./examples/26_social_scale_bench \
 
 This is the section's most misreadable line. **100% does not mean the fixture is
 hub-heavy.** It means every vertex is the same size and all of them happen to sit
-above the crossover. On a power law the three fractions **spread** — `bench/csrorder`
-measures 23.57% / 50.09% / 87.22% — and that spread is what skew looks like.
+above the crossover. On a power law the three fractions **spread** — #2145's
+fixture measured 23.57% / 50.09% / 87.22% — and that spread is what skew looks
+like.
 
 ### Why the traversal expands BACKWARDS
 
@@ -739,12 +755,13 @@ O(deg(dst)) in the destination's forward run. A purely outward expand walks a
 contiguous run and never probes, so measuring one would report the ordering as
 pure overhead.
 
-Both a warm and a cold measurement are taken. The cold arm builds a fresh
-`Engine`, so it pays the full O(V+E) pair build **and** the ordering pass inside
-the measurement; the warm arm reuses the engine and hits the #2143 pair cache.
-Measured at the bounded parameters above: **1.78 s cold against 35.8 ms warm, a
-49.6× gap** — this example's own view of what that cache is worth. Reporting only
-one of the two would misstate the cost by the entire build.
+Both a warm and a cold measurement are taken. On the in-memory engine the cold
+arm paid the full O(V+E) CSR-pair build and the ordering pass inside the
+measurement and the warm arm hit the #2143 pair cache (1.78 s cold against
+35.8 ms warm at the bounded parameters above). On the paged engine there is no
+pair to build: the expand reads each node's adjacency in the IN direction
+through relationship cursors, the cold arm differs only by a fresh engine's
+empty plan cache, and both arms read the same page cache.
 
 ### Sample output
 
@@ -754,8 +771,8 @@ one of the two would misstate the cost by the entire build.
 csr.order=105000
 csr.size=5993585
 csr.runs_ordered=true
-csr.bytes=46.67 MiB
-csr.bytes_per_arc=8.2
+csr.arc_bytes=91.45 MiB
+csr.arc_bytes_per_arc=16.0
 csr.has_handles=true
 degree.threshold=16
 degree.sources=100000
@@ -856,6 +873,11 @@ is the concrete argument for the Selection-hoist follow-on.
 pprof CPU and heap profiles are written to `-profile-dir` when set.
 
 ## Memory profile and optimizations
+
+*Historical: this section records the heap optimizations of the retired
+in-memory engine, whose graph lived on the Go heap. On the paged engine the
+graph is stored in the paged data files and cached off-heap; its footprint is
+`# store.bytes_per_edge`.*
 
 The resident memory of this workload is dominated by the edges. A heap
 profile of the build (captured with `go test -bench=BenchmarkBuild

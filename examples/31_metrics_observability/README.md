@@ -17,14 +17,19 @@ and `relabel.dirtied` counters and the reopen `recompute` histogram, and the
 same burst samples write throughput with the store active so its neutrality
 to the write path is directly observable.
 
-And it surfaces the **MVCC substrate**, which since sprint 334 is GoGraph's
-only concurrency-control mechanism — so its health is the module's health. A
-dedicated phase drives four concurrent writers, provokes a deliberate
-write-write conflict, and holds a read snapshot open across a write burst so
-the version chains have a depth worth reporting. That lights the writer gauge,
-the commit and abort counts, the conflict rate and its per-store attribution,
-the retained chain-depth distribution, and the background vacuum's own
-lifecycle and per-pass latency.
+And it surfaces the **paged engine's MVCC**, GoGraph's only
+concurrency-control mechanism — so its health is the module's health. The
+Cypher workload runs over a graph on the paged engine's in-memory mode
+(`paged.OpenInMemory`). A dedicated phase drives four concurrent writers
+(`paged.Graph.UpdateTS`, each waiting for its own commit to become visible with
+`AwaitVisible` before its next one), provokes a deliberate write-write conflict
+between two explicit transactions, and holds a read snapshot open across the
+burst so the engine must keep older record versions in undo space. It reads
+the store's commit, abort and conflict counters (`paged.Graph.WriteCounts`)
+and its live undo bytes, and the scrape carries the page cache's published
+series (`store.pagecache.*`, published with `Publisher.PublishNow`). The paged
+engine does not export the write-side MVCC counters as metric series; the
+in-memory engine's `lpg.mvcc.*` series are not emitted on it.
 
 And it surfaces the **planner statistics and their quality**. The statistics
 are best-effort and are rebuilt only when a caller asks — there is no background
@@ -116,7 +121,7 @@ bolt.commit_delta=1
 mvcc.commits.delta=258
 mvcc.conflicts.observed=1
 mvcc.writers.settled=0
-mvcc.chain_depth.deepest_at_least_two=1
+mvcc.undo_held_by_reader=1
 stats.tracked_pairs_positive=1
 stats.tier_after_decommission=3
 stats.misestimated_pairs=1
@@ -148,30 +153,15 @@ metric.present.bolt.server.conn.accepted=true
 metric.present.bolt.server.conn.closed=true
 metric.present.bolt.server.tx.opened=true
 metric.present.bolt.server.tx.closed=true
-metric.present.cypher.countstore.recompute=true
-metric.present.cypher.countstore.delta.applied=true
-metric.present.cypher.countstore.relabel.dirtied=true
 metric.present.cypher.stats.refresh=true
 metric.present.cypher.stats.refresh.latency=true
 metric.present.cypher.stats.lookup=true
 metric.present.cypher.stats.qerror=true
 metric.present.cypher.stats.qerror.high=true
-metric.present.graph.lpg.ApplyVersioned=true
-metric.present.graph.lpg.EndVersionedTx=true
-metric.present.lpg.mvcc.writers.active=true
-metric.present.lpg.mvcc.commits=true
-metric.present.lpg.mvcc.aborts=true
-metric.present.lpg.mvcc.conflict_rate=true
-metric.present.lpg.mvcc.conflicts=true
-metric.present.lpg.mvcc.conflicts.store.node_properties=true
-metric.present.lpg.mvcc.chain_depth.deepest=true
-metric.present.lpg.mvcc.chain_depth.bucket.1=true
-metric.present.lpg.mvcc.oldest_snapshot_age=true
-metric.present.lpg.mvcc.snapshots.active=true
-metric.present.lpg.mvcc.vacuum.passes=true
-metric.present.lpg.mvcc.vacuum.pass=true
-metric.present.count=49
-metric.expected.count=49
+metric.present.store.pagecache.hits=true
+metric.present.store.pagecache.capacity=true
+metric.present.count=34
+metric.expected.count=34
 ```
 
 Followed by `# `-prefixed telemetry that varies per run and per machine,
@@ -180,9 +170,6 @@ for example:
 ```
 # observed.search_Dijkstra=1 (search.Dijkstra)
 # observed.cypher_plan_cache_hits=2 (Engine.Run (repeat query))
-# observed.cypher_countstore_delta_applied=844 (count-store commit fan-out (#2087))
-# observed.cypher_countstore_relabel_dirtied=2 (count-store relabel (#2087))
-# observed.cypher_countstore_recompute=1 (Engine reopen recompute (#2087))
 # countstore.cells_after=4
 # countstore.write_batch=200
 # countstore.write_throughput_ops_per_sec=5682
@@ -204,8 +191,7 @@ and pinned by the test; the observed values behind them are telemetry.
 
 - **Which instrumented APIs surface which metrics** — a presence fact per
   expected metric, split across subsystems: `cypher` (`Run`, `RunInTx`, the
-  `plan_cache` hit/miss counters, and the `countstore` `delta.applied` /
-  `relabel.dirtied` counters plus the `recompute` histogram), `search`
+  and the `plan_cache` hit/miss counters), `search`
   (`Dijkstra`/`DijkstraCtx` latency plus the `search.pool.dijkstra` get/put
   utilisation counters), `graph.io.csv` (`Write`, `ReadInto`), and `bolt`
   (the `EncodePool` get/put counters, the `bolt.server.conn.*` and
@@ -216,6 +202,13 @@ and pinned by the test; the observed values behind them are telemetry.
   the only Bolt timing in the module that a deployed GoGraph can publish. The
   scrape carries a `_bucket`, `_sum` and `_count` triple per message type, so
   p50/p99 per message type are derivable from the exposition alone.
+- **Why no `cypher.countstore.*` series is expected** — the example runs on the
+  paged engine, whose counts live in the store's durable count store and are
+  maintained with the records in each commit: a count is exact there, or the
+  planner declines the count path. The engine never recomputes counts at open,
+  fans commit deltas out to an in-memory count store, or marks cells dirty on a
+  relabel, so the in-memory engine's `recompute`, `delta.applied` and
+  `relabel.dirtied` series are never emitted and are not pinned.
 - **The count-store's footprint and write-neutrality** — `countstore.cells_*`
   telemetry shows the store's live-cell count stays bounded by schema
   cardinality (four cells for the single `(:SERVICE)-[:CALLS]->(:SERVICE)`
@@ -270,22 +263,18 @@ and pinned by the test; the observed values behind them are telemetry.
   conditional on both the achieved miss and the achieved shrinkage for exactly
   that reason, so a small run reports honestly instead of failing.
 - **The MVCC substrate under concurrent writers** — `mvcc.commits.delta`
-  counts the transactions that published an instant, `mvcc.conflicts.observed`
+  counts the storage transactions that committed, `mvcc.conflicts.observed`
   proves the conflict path was actually taken rather than hoped for,
   `mvcc.writers.settled` asserts no writer is left in flight, and
-  `mvcc.chain_depth.deepest_at_least_two` asserts the pinned read snapshot
-  really did hold a chain open. The volatile shape — abort count, retry count,
-  conflict rate, chain-depth buckets, version totals against the bound,
-  horizon occupancy against its capacity, and the vacuum's pass count and mean
-  pass duration — goes out as telemetry.
-- **A real retriable conflict, and one that should not happen** — the four
-  writers touch disjoint keys, so nothing should contend; a conflict
-  nonetheless appears every few hundred writes once enough writers are in
-  flight. It is not contention but the contiguous commit frontier leaving a
-  writer's own previous commit invisible to its next transaction, measured and
-  filed as rmp #2328. The example retries, which is what a client must do
-  under MVCC, and counts the retries so the effect is visible rather than
-  hidden.
+  `mvcc.undo_held_by_reader` asserts the pinned read snapshot really did keep
+  older versions in undo space. The volatile shape — abort and conflict counts,
+  the conflict rate, and the live undo bytes while pinned and after — goes out
+  as telemetry.
+- **Read-your-own-writes** — a commit is published to readers asynchronously,
+  in timestamp order, so a writer that starts its next transaction before its
+  own previous commit is visible would conflict with itself. Each writer waits
+  with `paged.Graph.AwaitVisible` on the commit timestamp `UpdateTS` returned,
+  the wait an `lpg.Session` makes.
 - **The exposition itself** — total series count, extra series discovered
   beyond the pinned set, and total scrape byte size, so a reader sees the
   real shape of a `/metrics` scrape.
@@ -322,15 +311,16 @@ and pinned by the test; the observed values behind them are telemetry.
   histograms are populated by genuine wire traffic.
 - `neo4j.NewDriverWithContext` — the official Bolt client, used as a real
   external consumer rather than an in-process call.
-- `lpg.Graph.ApplyVersioned` / `BeginVersionedTx` / `EndVersionedTx` — the
-  instrumented MVCC write brackets: an autocommit transaction, and the
-  begin/publish pair of a multi-statement one.
-- `lpg.Graph.MVCCStats` / `VacuumStats` / `ChainDepths` — the substrate's
-  state, read directly for the facts and telemetry the metrics backend
-  publishes as gauges.
-- `lpg.Graph.BeginRead` / `EndRead` / `ReclaimNow` — a pinned read snapshot
-  and a synchronous sweep, which is what gives the chain-depth distribution
-  something to measure.
+- `paged.OpenInMemory` / `paged.Graph.LPG` — the graph the workload runs on.
+- `paged.Graph.UpdateTS` / `AwaitVisible` / `Begin` / `Tx.Commit` /
+  `Tx.Rollback` — bounded and explicit storage transactions, and the
+  read-your-own-writes wait.
+- `paged.Graph.WriteCounts` / `Components().Undo.LiveUndoBytes` — the
+  substrate's commit, abort and conflict counters and its live undo space.
+- `paged.Graph.BeginRead` / `EndRead` — a pinned read snapshot, which is what
+  keeps older versions in undo space.
+- `paged.Graph.Components().Publisher.PublishNow` — publish the page cache's
+  series before the scrape.
 - `mvcc.ErrSerializationConflict` — the retriable error a write-write
   conflict surfaces as.
 

@@ -1,8 +1,8 @@
 // Example 19_pattern_query — the fluent graph/query pattern API at scale.
 //
 // It builds a labelled property graph that models a software package
-// dependency network, freezes it into an immutable CSR snapshot, and
-// then drives a battery of MATCH-style pattern queries through the fluent
+// dependency network on the paged engine, and then drives a battery of
+// MATCH-style pattern queries through the fluent
 // [github.com/FlavioCFOliveira/GoGraph/graph/query] API — the same three
 // capabilities the original toy demonstrated, now exercised at a scale
 // where the engine's behaviour is observable:
@@ -59,18 +59,23 @@
 // fixed -seed; only the telemetry (lines prefixed with "# ") varies
 // between runs and machines.
 //
-// # Why in-memory
+// # Engine
 //
-// The example targets the read-query API and its latency / live-heap
-// footprint, so it builds the graph in memory through the property-graph
-// API and queries it through the in-memory CSR snapshot. It does not
-// exercise the WAL/recovery stack; the persistence path is demonstrated
-// by examples 04, 17, 24 and 25.
+// The graph lives on the paged engine's in-memory mode (paged.OpenInMemory: a
+// private temporary store with no fsync, removed when the graph closes): every
+// write is a storage transaction, and the fluent queries run on the
+// store-backed query engine (query.NewStore), which pins one snapshot per
+// pattern and reads it through the store's cursors — label seeds from the
+// label token index, property predicates through the two property indexes on
+// ecosystem and license, one-hop expansion through relationship cursors. It
+// does not exercise durability (no fsync, no recovery); the persistence path
+// is demonstrated by examples 04, 17, 24 and 25.
 package main
 
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -82,11 +87,25 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of each of the example's paged
+	// stores: 64 MiB, the engine's default, which holds the default graphs
+	// resident.
+	pageCacheBytes = 64 << 20
+	// closeTimeout bounds a graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
+	// indexKindBTree is the ordered property index kind (storage format
+	// §12.3 subKind 2, cypher.IndexKind numbering).
+	indexKindBTree = 2
 )
 
 // Node labels. Centralised so the model is described in exactly one place
@@ -173,14 +192,14 @@ func main() {
 	}
 }
 
-// run builds the dependency graph described by cfg, freezes it into a CSR
-// snapshot, runs the fluent pattern-query battery, and writes a report to
+// run builds the dependency graph described by cfg on the paged engine, runs
+// the fluent pattern-query battery, and writes a report to
 // w. Bare lines carry deterministic facts (counts and read-back property
 // values, reproducible for a fixed seed); lines prefixed with "# " carry
 // volatile telemetry (durations and heap figures) that vary per run and
 // per machine. All output goes to w so a test can capture and assert on
 // the deterministic lines.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -192,8 +211,27 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 
 	base := readMem()
 
-	g := lpg.New[string, int64](adjlist.Config{})
-	declareSchema(g)
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, int64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewInt64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	defer func() { err = errors.Join(err, closeGraph(ctx, g)) }()
+	declareSchema()
+	// The ordered property indexes the two property predicates seek through.
+	// Created on the empty store, they are ONLINE at once and every write of
+	// the build maintains them.
+	for _, key := range []string{propEcosystem, propLicense} {
+		if _, err := pg.CreateIndex(ctx, paged.IndexSpec{
+			Name: "package_" + key, Token: labelPackage, PropKey: key,
+			Entity: record.SchemaNodes, Kind: indexKindBTree,
+		}); err != nil {
+			return fmt.Errorf("create index on :%s(%s): %w", labelPackage, key, err)
+		}
+	}
 
 	stats, err := build(ctx, g, cfg)
 	if err != nil {
@@ -201,13 +239,10 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	}
 
 	// This is a build-then-query workload: the graph is fully assembled
-	// above and only read from here on. Compact right-sizes the adjacency
-	// backing arrays so the resident-heap figures below reflect the tight
-	// arrays the query phase runs against.
+	// above and only read from here on.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	g.AdjList().Compact(ctx)
 
 	fmt.Fprintf(w, "nodes.packages=%d\n", stats.nodes)
 	fmt.Fprintf(w, "nodes.deprecated=%d\n", stats.deprecated)
@@ -220,15 +255,10 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "# mem.heap_alloc=%s\n", humanBytes(built.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n", humanBytes(built.HeapAlloc-base.HeapAlloc))
 
-	// Freeze the mutable builder into an immutable CSR snapshot — the
-	// adjacency surface the fluent query engine traverses for one-hop
-	// expansion — and report how long the freeze took.
-	freezeStart := time.Now()
-	c := csr.BuildFromAdjList(g.AdjList())
-	freeze := time.Since(freezeStart)
-	eng := query.New(g, c)
-	fmt.Fprintf(w, "# csr.freeze=%s\n", freeze.Round(time.Microsecond))
-
+	// The store-backed fluent engine: each pattern pins one snapshot of the
+	// store and reads it through the store's cursors; there is no separate
+	// adjacency snapshot to freeze.
+	eng := query.NewStore(pg)
 	if err := runQueries(ctx, eng, g, w); err != nil {
 		return err
 	}
@@ -239,7 +269,15 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	// its plan and its CPU/allocation cost measured against the scan it replaces
 	// and against the two string predicates no index can serve. See
 	// registry_search.go.
-	return runRegistrySearch(ctx, g, w)
+	return runRegistrySearch(ctx, eng, g, w)
+}
+
+// closeGraph closes g, which closes its paged store and removes its
+// directory, bounded by closeTimeout.
+func closeGraph[W any](ctx context.Context, g *lpg.Graph[string, W]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return g.CloseCtx(cctx)
 }
 
 // buildStats reports the realised shape of a build (the random out-degrees
@@ -253,11 +291,11 @@ type buildStats struct {
 }
 
 // declareSchema registers the Package/Deprecated labels and the four
-// typed property keys on g. The schema is declarative documentation of
-// the model's shape here (it is not installed as a write-path validator),
-// matching the original example's use of the schema package.
-func declareSchema(g *lpg.Graph[string, int64]) {
-	s := schema.New(g.Registry(), g.PropertyKeys())
+// typed property keys. The schema is declarative documentation of the
+// model's shape here (it is not installed as a write-path validator), so it
+// keeps its own label and property-key registries.
+func declareSchema() {
+	s := schema.New(lpg.NewLabelRegistry(), lpg.NewPropertyKeyRegistry())
 	// RegisterLabel only fails on a label longer than lpg.MaxTokenLen bytes,
 	// which these two constants are not; the values are discarded deliberately.
 	_, _ = s.RegisterLabel(labelPackage)
@@ -414,34 +452,35 @@ func realisticName(rng *rand.Rand) string {
 
 // runQueries executes the fluent pattern-query suite against eng, printing
 // one deterministic count line and one volatile latency line ("# ...") per
-// query, then a small set of deterministic read-back property facts.
-func runQueries(ctx context.Context, eng *query.Engine[string, int64], g *lpg.Graph[string, int64], w io.Writer) error {
-	// Label-only patterns: a single label scan, and two labels intersected.
+// query, then a small set of deterministic read-back property facts. Each
+// query opens its own pattern, pinned at one snapshot until it is closed.
+func runQueries(ctx context.Context, eng *query.StoreEngine[string, int64], g *lpg.Graph[string, int64], w io.Writer) error {
+	pkg := query.WithLabel[string, int64](labelPackage)
+	dep := query.WithLabel[string, int64](labelDeprecated)
 	counts := []struct {
-		pattern func() *query.Pattern[string, int64]
+		pattern func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64]
 		name    string
 	}{
-		{name: "all_packages", pattern: func() *query.Pattern[string, int64] {
-			return eng.Match().Vertex(query.WithLabel[string, int64](labelPackage))
+		// Label-only patterns: a single label scan, and two labels intersected.
+		{name: "all_packages", pattern: func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, pkg)
 		}},
-		{name: "deprecated", pattern: func() *query.Pattern[string, int64] {
-			return eng.Match().Vertex(
-				query.WithLabel[string, int64](labelPackage),
-				query.WithLabel[string, int64](labelDeprecated),
-			)
+		{name: "deprecated", pattern: func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, pkg, dep)
 		}},
 		// Label + property-equality predicate: an ecosystem, then a license.
-		{name: "ecosystem_go", pattern: func() *query.Pattern[string, int64] {
-			return eng.Match().Vertex(
-				query.WithLabel[string, int64](labelPackage),
-				query.WithProperty[string, int64](propEcosystem, lpg.StringValue(matchEcosystem)),
-			)
+		{name: "ecosystem_go", pattern: func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, pkg, query.WithProperty[string, int64](propEcosystem, lpg.StringValue(matchEcosystem)))
 		}},
-		{name: "license_mit", pattern: func() *query.Pattern[string, int64] {
-			return eng.Match().Vertex(
-				query.WithLabel[string, int64](labelPackage),
-				query.WithProperty[string, int64](propLicense, lpg.StringValue(matchLicense)),
-			)
+		{name: "license_mit", pattern: func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, pkg, query.WithProperty[string, int64](propLicense, lpg.StringValue(matchLicense)))
+		}},
+		// One-hop expansion: the distinct direct dependencies of every
+		// deprecated package — (:Package:Deprecated)-->(b). This is the
+		// capability the original toy demonstrated, now over the generated
+		// DAG.
+		{name: "deprecated_deps", pattern: func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, pkg, dep).Out(ctx)
 		}},
 	}
 	for _, q := range counts {
@@ -449,31 +488,28 @@ func runQueries(ctx context.Context, eng *query.Engine[string, int64], g *lpg.Gr
 			return err
 		}
 		start := time.Now()
-		n := q.pattern().Cardinality()
+		n, err := cardinality(ctx, eng, q.pattern)
+		if err != nil {
+			return fmt.Errorf("q.%s: %w", q.name, err)
+		}
 		d := time.Since(start)
 		fmt.Fprintf(w, "q.%s=%d\n", q.name, n)
 		fmt.Fprintf(w, "# q.%s.latency=%s\n", q.name, d.Round(time.Microsecond))
 	}
+	return readBack(ctx, eng, g, w)
+}
 
-	// One-hop expansion: the distinct direct dependencies of every
-	// deprecated package — (:Package:Deprecated)-->(b). This is the
-	// capability the original toy demonstrated, now over the generated DAG.
-	if err := ctx.Err(); err != nil {
-		return err
+// cardinality opens a pattern on eng, shapes it with build, and returns the
+// number of distinct nodes it matches; the pattern is closed on return.
+func cardinality(ctx context.Context, eng *query.StoreEngine[string, int64],
+	build func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64],
+) (uint64, error) {
+	p, err := eng.Match(ctx)
+	if err != nil {
+		return 0, err
 	}
-	start := time.Now()
-	deps := eng.Match().
-		Vertex(
-			query.WithLabel[string, int64](labelPackage),
-			query.WithLabel[string, int64](labelDeprecated),
-		).
-		Out().
-		Cardinality()
-	d := time.Since(start)
-	fmt.Fprintf(w, "q.deprecated_deps=%d\n", deps)
-	fmt.Fprintf(w, "# q.deprecated_deps.latency=%s\n", d.Round(time.Microsecond))
-
-	return readBack(eng, g, w)
+	defer p.Close()
+	return build(p).Cardinality()
 }
 
 // readBack reads matched properties back out for the top packages by
@@ -481,11 +517,19 @@ func runQueries(ctx context.Context, eng *query.Engine[string, int64], g *lpg.Gr
 // can be retrieved after a pattern query. The ordering is a total order
 // (downloads DESC, id ASC) so the reported values are byte-stable for a
 // fixed seed. Exactly readBackTop rows are printed.
-func readBack(eng *query.Engine[string, int64], g *lpg.Graph[string, int64], w io.Writer) error {
-	matched := eng.Match().Vertex(
+func readBack(ctx context.Context, eng *query.StoreEngine[string, int64], g *lpg.Graph[string, int64], w io.Writer) error {
+	p, err := eng.Match(ctx)
+	if err != nil {
+		return err
+	}
+	matched, err := p.Vertex(ctx,
 		query.WithLabel[string, int64](labelPackage),
 		query.WithProperty[string, int64](propEcosystem, lpg.StringValue(matchEcosystem)),
-	).Collect()
+	).Collect(ctx)
+	p.Close()
+	if err != nil {
+		return err
+	}
 
 	type row struct {
 		id        string
@@ -494,7 +538,10 @@ func readBack(eng *query.Engine[string, int64], g *lpg.Graph[string, int64], w i
 	}
 	rows := make([]row, 0, len(matched))
 	for _, key := range matched {
-		dl, ok := g.GetNodeProperty(key, propDownloads)
+		dl, ok, err := g.NodePropertyCtx(ctx, key, propDownloads)
+		if err != nil {
+			return fmt.Errorf("package %q property %s: %w", key, propDownloads, err)
+		}
 		if !ok {
 			return fmt.Errorf("package %q missing property %s", key, propDownloads)
 		}
@@ -502,7 +549,10 @@ func readBack(eng *query.Engine[string, int64], g *lpg.Graph[string, int64], w i
 		if !ok {
 			return fmt.Errorf("package %q property %s is not an int64", key, propDownloads)
 		}
-		lic, ok := g.GetNodeProperty(key, propLicense)
+		lic, ok, err := g.NodePropertyCtx(ctx, key, propLicense)
+		if err != nil {
+			return fmt.Errorf("package %q property %s: %w", key, propLicense, err)
+		}
 		if !ok {
 			return fmt.Errorf("package %q missing property %s", key, propLicense)
 		}

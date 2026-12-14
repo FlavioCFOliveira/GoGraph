@@ -42,9 +42,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -54,22 +51,20 @@ const tursoTxnsPerWriter = 2
 
 // openTursoStore opens a durable store with lat as its fsync latency.
 func openTursoStore(dir string, lat *wal.SyncLatency) (*store.Opened[string, float64], error) {
-	return store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		SyncLatency: lat,
-	})
+	return openPagedStore(context.Background(), dir, lat)
 }
 
 // recoverEpochs runs recovery over dir read-only and returns every :E node's id
 // and epoch.
-func recoverEpochs(ctx context.Context, dir string) (map[int64]int64, recovery.Result[string, float64], error) {
-	res, err := recovery.OpenCtx[string, float64](ctx, dir, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if res.Graph == nil {
+func recoverEpochs(ctx context.Context, dir string) (_ map[int64]int64, res recResult, err error) {
+	o, res, cleanup, err := openImage(ctx, dir)
+	if cleanup != nil {
+		defer func() { err = errors.Join(err, cleanup()) }()
+	}
+	if o == nil {
 		return nil, res, err
 	}
-	eng := cypher.NewEngine(res.Graph)
+	eng := cypher.NewEngineWithOpened(o)
 	defer func() { _ = eng.Close() }()
 	rows, qerr := drain(eng.Run(ctx, "MATCH (n:E) RETURN n.id AS id, n.ep AS ep", nil))
 	if qerr != nil {
@@ -79,7 +74,7 @@ func recoverEpochs(ctx context.Context, dir string) (map[int64]int64, recovery.R
 	for r := range rows {
 		got[intAt(rows, r, 0)] = intAt(rows, r, 1)
 	}
-	return got, res, err
+	return got, res, nil
 }
 
 // runEpoch has n writers each commit tursoTxnsPerWriter autocommit CREATEs of
@@ -214,12 +209,14 @@ func armTornAppend(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 }
 
 // ---------------------------------------------------------------------------
-// D18 — a checkpoint against a held, unpublished commit instant.
-
-// d18Hold is how long the commit instant is held with the checkpoint started:
-// long enough for an unguarded checkpoint to finish, which takes well under a
-// millisecond on this graph.
-const d18Hold = 50 * time.Millisecond
+// D18 — a checkpoint against a held, uncommitted writer.
+//
+// The in-memory engine's row reserved a commit instant without publishing it
+// and required the checkpoint to wait. The paged checkpointer is fuzzy: it
+// flushes pages while writers run and takes no commit lock, so its property
+// is different — a checkpoint taken while a transaction holds uncommitted
+// writes, followed by a crash, recovers every acknowledged commit and none of
+// the open transaction's writes (recovery rolls the loser back).
 
 func armHeldCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, level int) error {
 	dir, err := storeDirFor("D18", level, "live")
@@ -245,72 +242,50 @@ func armHeldCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut
 		closeAll()
 		return err
 	}
-	g := o.Graph()
-	// T0: an instant allocated and not published (H2).
-	sess := g.NewSession()
-	t0, err := sess.BeginVersionedTx()
+	// T0: an explicit transaction with an uncommitted write, held open across
+	// the checkpoint and the crash image.
+	const t0ID = int64(8_000_000)
+	t0, err := eng.BeginTx(ctx)
 	if err != nil {
 		closeAll()
 		return err
 	}
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			sess.EndVersionedTx(t0)
-		}
-	}
-	defer release()
-	if g.AllocateCommitTS(t0) == 0 {
-		release()
+	if _, err := drain(t0.Exec("CREATE (:E {ep:1, id:$id})", P("id", t0ID))); err != nil {
+		_ = t0.Rollback()
 		closeAll()
-		return errors.New("D18: AllocateCommitTS reserved no instant")
+		return err
 	}
-	// T1 commits above T0's instant: its acknowledgement does not wait on T0.
+	// T1 commits while T0 is open: its acknowledgement does not wait on T0.
 	t1 := int64(9_000_000)
 	t1Err := mustRun(ctx, eng, "CREATE (:E {ep:1, id:$id})", P("id", t1))
 	if t1Err == nil {
 		acked = append(acked, t1)
 	}
-	var unused sync.Mutex
-	cp := checkpoint.New(checkpoint.Config{Dir: dir}, g, o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](eng.IndexSpecsForSnapshot))
+	cp := newPagedCheckpointer(o)
 	cpDone := make(chan error, 1)
 	go func() { cpDone <- cp.RunCheckpoint() }()
-	var finishedWhileHeld bool
-	var heldErr error
+	var cpErr error
 	select {
-	case heldErr = <-cpDone:
-		finishedWhileHeld = true
-	case <-time.After(d18Hold):
+	case cpErr = <-cpDone:
+	case <-time.After(hangBudget):
+		_ = t0.Rollback()
+		closeAll()
+		return fmt.Errorf("D18: the checkpoint did not finish within %s with a writer open", hangBudget)
 	}
-	heldStats := cp.Stats()
-	release()
-	cpErr := heldErr
-	if !finishedWhileHeld {
-		select {
-		case cpErr = <-cpDone:
-		case <-time.After(hangBudget):
-			closeAll()
-			return fmt.Errorf("D18: the checkpoint did not finish within %s of the release", hangBudget)
-		}
-	}
-	// The crash after the checkpoint: the directory as it stands, under the
-	// commit lock so no commit is mid-flight.
+	cpStats := cp.Stats()
+	// The crash after the checkpoint, T0 still open: the directory as it
+	// stands, under the commit lock so no commit is mid-flight.
 	ierr := o.Store().RunUnderCommitLock(func() error {
 		_, e := copyTree(dir, img, o.WAL().DurableOffset())
 		return e
 	})
+	rbErr := t0.Rollback()
 	closeAll()
 	if ierr != nil {
 		return ierr
 	}
 	got, res, rerr := recoverEpochs(ctx, img)
-	missing := -1
+	missing, t0Present := -1, false
 	if got != nil {
 		missing = 0
 		for _, id := range acked {
@@ -318,17 +293,16 @@ func armHeldCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut
 				missing++
 			}
 		}
+		_, t0Present = got[t0ID]
 	}
-	out.tele("D18", level, "held_for", d18Hold, "finished_while_held", finishedWhileHeld,
-		"checkpoints_while_held", heldStats.Checkpoints, "wal_truncated_bytes_while_held", heldStats.WALTruncBytes,
-		"checkpoint_error", fmt.Sprintf("%q", errText(cpErr)), "snapshot_hit", res.SnapshotHit, "acked", len(acked))
+	out.tele("D18", level, "checkpoints", cpStats.Checkpoints, "checkpoint_error", fmt.Sprintf("%q", errText(cpErr)),
+		"t0_rollback_error", fmt.Sprintf("%q", errText(rbErr)), "snapshot_hit", res.SnapshotHit, "acked", len(acked))
 	out.check("D18", level, "t1_acked_while_t0_held", t1Err == nil, "T1's commit: %v", t1Err)
-	out.check("D18", level, "checkpoint_waited", !finishedWhileHeld && heldStats.WALTruncBytes == 0,
-		"the checkpoint finished (err %v) while an allocated instant was unpublished, truncated %d bytes",
-		heldErr, heldStats.WALTruncBytes)
-	out.check("D18", level, "checkpoint_ran_after_release", cpErr == nil, "checkpoint: %v", cpErr)
+	out.check("D18", level, "checkpoint_ran_with_writer_open", cpErr == nil, "checkpoint: %v", cpErr)
 	out.check("D18", level, "acked_present_after_crash", missing == 0 && rerr == nil && res.SnapshotHit,
 		"%d of %d acknowledged commits missing (recovery error %v, snapshot hit %v)", missing, len(acked), rerr, res.SnapshotHit)
+	out.check("D18", level, "open_writer_absent_after_crash", got != nil && !t0Present,
+		"the uncommitted write of the transaction open at the crash was recovered (recovery error %v)", rerr)
 	return nil
 }
 
@@ -483,18 +457,21 @@ func armCancelPhases(ctx context.Context, dc *durabilityConfig, out *ladderOut, 
 		return err
 	}
 	memGhost, memLost := compare(mem)
-	res, rerr := recovery.OpenCtx[string, float64](ctx, img, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	ro, _, cleanup, rerr := openImage(ctx, img)
 	crashGhost, crashLost := -1, -1
-	if res.Graph != nil {
-		re := cypher.NewEngine(res.Graph)
+	if ro != nil {
+		re := cypher.NewEngineWithOpened(ro)
 		rec, qerr := readGids(re)
 		_ = re.Close()
 		if qerr != nil {
-			return qerr
+			return errors.Join(qerr, cleanup())
 		}
 		crashGhost, crashLost = compare(rec)
+	}
+	if cleanup != nil {
+		if cerr := cleanup(); cerr != nil {
+			return cerr
+		}
 	}
 	first := ""
 	if p := firstErr.Load(); p != nil {

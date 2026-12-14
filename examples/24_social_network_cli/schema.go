@@ -1,17 +1,10 @@
 package main
 
-import "github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-
-// lpgConfig returns the adjacency-list configuration shared by every
-// subcommand. The zero Config is a directed multigraph, which matches the
-// model: FOLLOWS, AUTHORED, ON, REPLY_OF and LIKED all have a well-defined
-// direction, and this CLI issues openCypher writes, whose data model is a
-// multigraph — a CREATE always adds a relationship, including a second
-// relationship between an existing node pair. The helper centralises this
-// choice so a future change is single-edit.
-func lpgConfig() adjlist.Config {
-	return adjlist.Config{}
-}
+// The store is a directed multigraph, which matches the model: FOLLOWS,
+// AUTHORED, ON, REPLY_OF and LIKED all have a well-defined direction, and
+// this CLI issues openCypher writes, whose data model is a multigraph — a
+// CREATE always adds a relationship, including a second relationship
+// between an existing node pair.
 
 // Node labels used by the social-network fixture and by every Cypher
 // statement issued by this CLI. Kept as exported package-level constants

@@ -170,7 +170,7 @@ func TestSK10AccessPaths(t *testing.T) {
 			if n := strings.Count(plan, "NodeByIndex"); n != 1 {
 				t.Errorf("want exactly one index access (the seek arm) in the plan of %q, got %d:\n%s", read, n, plan)
 			}
-			if n := strings.Count(plan, "NodeByLabelScan"); n != 1 {
+			if n := labelScans(plan); n != 1 {
 				t.Errorf("want exactly one label scan (the scan arm) in the plan of %q, got %d:\n%s", read, n, plan)
 			}
 		})
@@ -237,7 +237,7 @@ func TestIXAccessPaths(t *testing.T) {
 				if n := strings.Count(plan, "NodeByIndex"); n < 1 {
 					t.Errorf("step %s: the seek arm of %q is not planned as an index access:\n%s", st.Name, st.Query, plan)
 				}
-				if n := strings.Count(plan, "NodeByLabelScan"); n < 1 {
+				if n := labelScans(plan); n < 1 {
 					t.Errorf("step %s: the scan arm of %q is not planned as a label scan:\n%s", st.Name, st.Query, plan)
 				}
 			}
@@ -270,7 +270,9 @@ func TestRO03TakesTheCountStorePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fast, "AllNodesCountScan") || strings.Contains(fast, "Parallel") {
+	// PagedNodeCount is the paged engine's count-store operator: it answers from
+	// the durable count store when the counter is exact for the snapshot.
+	if !strings.Contains(fast, "PagedNodeCount") || strings.Contains(fast, "Parallel") {
 		t.Errorf("the fast arm %q is not planned as the count store:\n%s", steps[0].Query, fast)
 	}
 	scan, err := env.Eng.Explain(steps[1].Query, nil)
@@ -280,6 +282,14 @@ func TestRO03TakesTheCountStorePath(t *testing.T) {
 	if strings.Contains(scan, "Parallel") {
 		t.Errorf("the scan arm %q is planned as a parallel operator:\n%s", steps[1].Query, scan)
 	}
+}
+
+// labelScans counts the label scans of a physical plan. The engine is paged
+// (newGraph), where a label scan is a PagedNodeScan; the plan rendering does
+// not name its label, so the count also admits the in-memory engine's
+// NodeByLabelScan and every caller's scan arm reads a labelled pattern only.
+func labelScans(plan string) int {
+	return strings.Count(plan, "NodeByLabelScan") + strings.Count(plan, "PagedNodeScan")
 }
 
 // explainParams converts a step's parameters for Engine.Explain.

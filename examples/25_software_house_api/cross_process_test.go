@@ -19,8 +19,9 @@ import (
 
 // These tests build the server binary and drive it as a real OS process,
 // proving that committed state survives a process restart — both a
-// graceful SIGTERM (which snapshots and closes the WAL) and a SIGKILL
-// (which leaves only the fsynced WAL for recovery). They are skipped when
+// graceful SIGTERM (whose close runs a final checkpoint, then closes the
+// WAL) and a SIGKILL (which leaves only the fsynced WAL tail after the last
+// checkpoint for recovery). They are skipped when
 // `go build` cannot run (e.g. an offline sandbox) and in -short mode.
 
 type serverProc struct {
@@ -186,7 +187,7 @@ func TestCrossProcessGracefulRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	client := newCPClient(t)
 
-	// Process 1: seed + one write, then a graceful SIGTERM (snapshot + WAL close).
+	// Process 1: seed + one write, then a graceful SIGTERM (final checkpoint + WAL close).
 	p1 := startServer(t, bin, dataDir, client)
 	cpReq(t, client, http.MethodPost, p1.base+"/seed", "")
 	cpReq(t, client, http.MethodPost, p1.base+"/query",
@@ -210,7 +211,7 @@ func TestCrossProcessGracefulRestart(t *testing.T) {
 		t.Errorf("re-seed after restart: seeded=%v, want false", seedResp["seeded"])
 	}
 	// The schema (constraint + index) declared on the first seed must survive
-	// the graceful restart (snapshot with constraints.bin/indexdefs.bin).
+	// the graceful restart (the store's durable schema records).
 	cpAssertSchemaDurable(t, client, p2.base)
 }
 
@@ -223,7 +224,7 @@ func TestCrossProcessKill9Recovery(t *testing.T) {
 	client := newCPClient(t)
 
 	// Process 1: seed + write, then SIGKILL — no graceful shutdown and no
-	// final snapshot. Each committed write was fsynced to the WAL.
+	// final checkpoint. Each committed write was fsynced to the WAL.
 	p1 := startServer(t, bin, dataDir, client)
 	cpReq(t, client, http.MethodPost, p1.base+"/seed", "")
 	cpReq(t, client, http.MethodPost, p1.base+"/query",
@@ -234,15 +235,15 @@ func TestCrossProcessKill9Recovery(t *testing.T) {
 	}
 	p1.kill9()
 
-	// Process 2: recovery replays the WAL on top of the initial empty
-	// snapshot; the seed and the write must both be present.
+	// Process 2: recovery redoes the WAL tail after the last checkpoint; the
+	// seed and the write must both be present.
 	p2 := startServer(t, bin, dataDir, client)
 	defer p2.sigterm(t)
 	if got := cpDevCount(t, client, p2.base); got != 7 {
 		t.Errorf("Developer count after kill -9 recovery = %d, want 7 (WAL not recovered)", got)
 	}
 	// The schema declared on the first seed must survive the crash too: with no
-	// graceful snapshot, its CREATE CONSTRAINT/INDEX frames are recovered from
-	// the WAL and re-registered by NewEngineWithStoreAndSchema.
+	// graceful shutdown, its schema records are redone from the WAL and read
+	// back by NewEngineWithOpened.
 	cpAssertSchemaDurable(t, client, p2.base)
 }

@@ -47,7 +47,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -294,10 +293,7 @@ func newLadderEngine(row string, level int, arm string, lat *wal.SyncLatency) (*
 	if err != nil {
 		return nil, err
 	}
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		SyncLatency: lat,
-	})
+	o, err := openPagedStore(context.Background(), dir, lat)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
@@ -759,6 +755,39 @@ func quiesce(ctx context.Context, g *lpg.Graph[string, float64]) (lpg.MVCCStats,
 	g.ReclaimNow()
 	g.ReclaimNow()
 	return g.MVCCStats(), nil
+}
+
+// settlePurge wakes the paged store's purge until its live undo bytes fall
+// below below (0: until two consecutive passes free nothing more), bounded by
+// hangBudget, and returns the live undo bytes it settled at. Purge runs on its
+// own goroutine; Notify only wakes it, so the wait polls.
+func settlePurge(ctx context.Context, m *ladderEngine, below int64) (int64, error) {
+	c := m.o.Paged().Components()
+	deadline := time.Now().Add(hangBudget)
+	last, still := c.Undo.LiveUndoBytes(), 0
+	for {
+		c.Purger.Notify()
+		if err := ctx.Err(); err != nil {
+			return last, err
+		}
+		time.Sleep(5 * time.Millisecond)
+		cur := c.Undo.LiveUndoBytes()
+		if below > 0 && cur < below {
+			return cur, nil
+		}
+		if cur == last {
+			still++
+		} else {
+			still = 0
+		}
+		last = cur
+		if below == 0 && still >= 2 {
+			return cur, nil
+		}
+		if time.Now().After(deadline) {
+			return cur, nil // reported by the caller's check, not raised
+		}
+	}
 }
 
 // reportQuiesce prints the settled state and checks InFlightCommits = 0 and

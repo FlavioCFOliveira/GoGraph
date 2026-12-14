@@ -134,7 +134,7 @@ func TestExplainEndpoint(t *testing.T) {
 		})
 	}
 
-	// An un-indexed property must fall back to a full label scan.
+	// An un-indexed property must fall back to a label scan.
 	body := `{"query":"MATCH (c:Component) WHERE c.name = $n RETURN c","params":{"n":"router.go"}}`
 	st, raw := do(t, c, http.MethodPost, ts.URL+"/explain", body)
 	if st != http.StatusOK {
@@ -145,16 +145,18 @@ func TestExplainEndpoint(t *testing.T) {
 	if er.UsesIndexSeek {
 		t.Errorf("uses_index_seek = true for un-indexed property, want false; plan:\n%s", er.Plan)
 	}
-	if !strings.Contains(er.Plan, "NodeByLabelScan") {
-		t.Errorf("plan missing NodeByLabelScan (expected scan fallback):\n%s", er.Plan)
+	// On the paged engine the label scan is the PagedNodeScan operator (its
+	// one-label form, driven by the label token index).
+	if !strings.Contains(er.Plan, "PagedNodeScan") {
+		t.Errorf("plan missing PagedNodeScan (expected label-scan fallback):\n%s", er.Plan)
 	}
 }
 
 // TestSchemaSurvivesReopen proves the schema is durable across an in-process
 // close/reopen: after reopening the same data directory, the UNIQUE constraint
 // still rejects a duplicate and the index seek still fires. This exercises the
-// NewEngineWithStoreAndSchema wiring in openStore — the plain NewEngineWithStore
-// would silently lose both after restart.
+// schema the paged store keeps durably and NewEngineWithOpened reads back on
+// open.
 func TestSchemaSurvivesReopen(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -166,8 +168,8 @@ func TestSchemaSurvivesReopen(t *testing.T) {
 	if _, err := ds1.seed(ctx, synthScale{}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := ds1.snapshotNow(); err != nil {
-		t.Fatalf("snapshot: %v", err)
+	if _, err := ds1.checkpointNow(ctx); err != nil {
+		t.Fatalf("checkpoint: %v", err)
 	}
 	if err := ds1.Close(); err != nil {
 		t.Fatalf("close #1: %v", err)

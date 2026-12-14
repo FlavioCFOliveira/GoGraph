@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 )
 
-// cmdInit opens or creates the data directory and writes an initial
-// empty snapshot if no manifest is present, so subsequent subcommands
-// can reopen it via recovery.Open without further bootstrap. The
-// operation is idempotent: running `init` against a directory that
-// already holds a manifest is a no-op.
+// cmdInit opens or creates the data directory and creates an empty paged
+// store in it if none is present, so subsequent subcommands can reopen it
+// with store.OpenCtx without further bootstrap. The operation is
+// idempotent: running `init` against a directory that already holds a store
+// is a no-op.
 //
 // On success cmdInit writes a single JSON object to stdout:
 //

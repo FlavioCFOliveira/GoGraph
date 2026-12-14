@@ -1,7 +1,24 @@
 package main
 
 // bitmap_intersect.go — exercise and evidence for the set-at-a-time multi-label
-// conjunction (GoGraph planner increment R2-P2, #2133).
+// conjunction (GoGraph planner increment R2-P2, #2133), and for what the paged
+// engine plans instead.
+//
+// # On the paged engine
+//
+// This example serves a paged (disk-primary) store, and the review view below is
+// a paged in-memory graph. The paged store keeps no per-label Roaring bitmap: a
+// label's nodes come from its token-index scan, and every candidate is re-read
+// from its node record at the reader's snapshot to check its other labels
+// (sprint 382 task 3458). An intersection would therefore still re-read every
+// candidate of the smaller label, so it has nothing to remove: the planner
+// anchors the conjunction on the label with the fewest nodes and rechecks the
+// rest, in BOTH regimes. The demo pins exactly that — no intersection, the
+// smallest label as the anchor — and keeps the ON/OFF contrast as telemetry,
+// which shows no difference because both engines plan the same thing.
+//
+// The sections below describe the in-memory engine's intersection, which the
+// demo's two regimes were built to discriminate.
 //
 // This example already carries the P1 evidence for the min-cardinality anchor
 // scan (min_label_scan.go). R2-P2 is the next step on the same shape: instead of
@@ -39,16 +56,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // biReviewLabel is the cross-cutting marker: items awaiting a review of some kind,
@@ -63,7 +83,8 @@ const biReviewEvery = 7
 const (
 	// biFireQuery is the SELECTIVE regime. :Component and :NeedsReview overlap
 	// without either containing the other, so the intersection is strictly smaller
-	// than both and the planner serves it set-at-a-time.
+	// than both: the in-memory planner serves it set-at-a-time, the paged planner
+	// anchors it on :NeedsReview, the smaller label.
 	biFireQuery = "MATCH (n:" + typeComponent + ":" + biReviewLabel + ")\n" +
 		"RETURN count(n) AS pending"
 	// biVetoQuery is the NON-SELECTIVE regime, and it is the very query the P1
@@ -82,11 +103,14 @@ type biRegime struct {
 	query       string
 	plan        string
 	intersected bool
-	leftLabel   string
-	rightLabel  string
-	leftCount   int64
-	rightCount  int64
-	rows        int64
+	// anchor is the label the logical plan scans (NodeByLabelScan [v:anchor]),
+	// or "" when the plan scans no single label.
+	anchor     string
+	leftLabel  string
+	rightLabel string
+	leftCount  int64
+	rightCount int64
+	rows       int64
 }
 
 // biDemo is both regimes together, which is how they are meant to be read.
@@ -99,51 +123,108 @@ type biDemo struct {
 // labels, plus the cross-cutting :NeedsReview marker on a deterministic subset.
 //
 // It copies rather than mutates because the served graph backs a live API and a
-// suite of pinned facts; a demo has no business changing either. The Cypher engine
-// is defined over lpg.Graph[string, float64], which the served graph already is, so
-// the copy is a faithful relabelling and not a different data model.
-func buildReviewView(src *lpg.Graph[string, float64]) (*lpg.Graph[string, float64], error) {
-	dst := lpg.New[string, float64](adjlist.Config{})
-	i := 0
-	var addErr error
-	src.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if src.IsTombstonedStored(id) {
-			return true
-		}
-		if err := dst.AddNode(key); err != nil {
-			addErr = fmt.Errorf("AddNode %q: %w", key, err)
-			return false
-		}
-		for _, l := range src.NodeLabelsByID(id) {
-			if err := dst.SetNodeLabel(key, l); err != nil {
-				addErr = fmt.Errorf("SetNodeLabel %q %s: %w", key, l, err)
-				return false
-			}
-		}
-		// The cross-cutting marker, applied deterministically so the demo's facts
-		// are reproducible for a given seed.
-		if i%biReviewEvery == 0 {
-			if err := dst.SetNodeLabel(key, biReviewLabel); err != nil {
-				addErr = fmt.Errorf("SetNodeLabel %q %s: %w", key, biReviewLabel, err)
-				return false
-			}
-		}
-		i++
-		return true
-	})
-	if addErr != nil {
-		return nil, addErr
+// suite of pinned facts; a demo has no business changing either. The copy reads
+// the served store at one snapshot — every node in id order, with its key and
+// labels — and writes it into a graph on the paged engine's in-memory mode
+// (paged.OpenInMemory), in transactions of reviewBatch nodes. The returned
+// function closes the copy; the caller must call it.
+func buildReviewView(ctx context.Context, src *paged.Graph[string, float64]) (*lpg.Graph[string, float64], func() error, error) {
+	type node struct {
+		key    string
+		labels []string
 	}
-	return dst, nil
+	var nodes []node
+	snap := src.BeginRead()
+	v, ok := src.PagedView(snap).(*paged.ReadView[string, float64])
+	if !ok {
+		src.EndRead(snap)
+		return nil, nil, fmt.Errorf("paged view: unexpected type %T", src.PagedView(snap))
+	}
+	nc := src.Kernel().NodeCursor()
+	nc.Scan(ctx, v.PagedSnapshot(), 0, 0)
+	for nc.Next() {
+		id := nc.ID()
+		key, found, err := src.UserKeys().KeyOf(ctx, id)
+		if err == nil && !found {
+			err = fmt.Errorf("node %d has no key", id)
+		}
+		if err != nil {
+			nc.Close()
+			src.EndRead(snap)
+			return nil, nil, fmt.Errorf("key of node %d: %w", id, err)
+		}
+		labels, err := v.NodeLabelsOf(ctx, graph.NodeID(id))
+		if err != nil {
+			nc.Close()
+			src.EndRead(snap)
+			return nil, nil, fmt.Errorf("labels of %q: %w", key, err)
+		}
+		nodes = append(nodes, node{key: key, labels: labels})
+	}
+	scanErr := nc.Err()
+	nc.Close()
+	src.EndRead(snap)
+	if scanErr != nil {
+		return nil, nil, fmt.Errorf("node scan: %w", scanErr)
+	}
+
+	dst, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: reviewCacheBytes})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open review view: %w", err)
+	}
+	closeFn := func() error {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		return dst.Close(cctx)
+	}
+	for lo := 0; lo < len(nodes); lo += reviewBatch {
+		batch := nodes[lo:min(lo+reviewBatch, len(nodes))]
+		if err := dst.Update(ctx, func(tx *paged.Tx[string, float64]) error {
+			for i, n := range batch {
+				id, _, err := tx.MergeNode(ctx, n.key)
+				if err != nil {
+					return fmt.Errorf("MergeNode %q: %w", n.key, err)
+				}
+				labels := n.labels
+				// The cross-cutting marker, applied deterministically so the
+				// demo's facts are reproducible for a given seed.
+				if (lo+i)%biReviewEvery == 0 {
+					labels = append(labels, biReviewLabel)
+				}
+				for _, l := range labels {
+					if _, err := tx.AddLabel(ctx, id, l); err != nil {
+						return fmt.Errorf("AddLabel %q %s: %w", n.key, l, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, nil, errors.Join(err, closeFn())
+		}
+	}
+	return dst.LPG(), closeFn, nil
 }
+
+const (
+	// reviewBatch is the number of nodes the review view copies per
+	// transaction.
+	reviewBatch = 1000
+	// reviewCacheBytes is the page-cache arena of the review view's in-memory
+	// store.
+	reviewCacheBytes = 16 << 20
+)
 
 // collectBitmapIntersectDemo gathers the deterministic evidence for both regimes.
 // It performs no timing, so a test can assert on every field.
-func collectBitmapIntersectDemo(src *lpg.Graph[string, float64]) (biDemo, error) {
-	view, err := buildReviewView(src)
+func collectBitmapIntersectDemo(src *paged.Graph[string, float64]) (_ biDemo, err error) {
+	view, closeView, err := buildReviewView(context.Background(), src)
 	if err != nil {
 		return biDemo{}, fmt.Errorf("derive review view: %w", err)
 	}
+	defer func() { err = errors.Join(err, closeView()) }()
 	eng := cypher.NewEngine(view) // intersection ON (the default)
 
 	fire, err := collectBiRegime(eng, "fire", biFireQuery, typeComponent, biReviewLabel)
@@ -191,12 +272,32 @@ func collectBiRegime(eng *cypher.Engine, name, query, left, right string) (biReg
 		// intersected labels, the logical carries the estimate.
 		plan:        physical + "\n" + plan,
 		intersected: strings.Contains(physical, "∩"),
+		anchor:      scannedLabel(plan),
 		leftLabel:   left,
 		rightLabel:  right,
 		leftCount:   leftCount,
 		rightCount:  rightCount,
 		rows:        rows,
 	}, nil
+}
+
+// scannedLabelRE matches the label of a logical NodeByLabelScan: "[n:Label]".
+var scannedLabelRE = regexp.MustCompile(`NodeByLabelScan \[\w+:(\w+)\]`)
+
+// scannedLabel returns the label the logical plan scans, or "" for none.
+func scannedLabel(logical string) string {
+	if m := scannedLabelRE.FindStringSubmatch(logical); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// smallerLabel returns the label of r with the fewer nodes.
+func (r *biRegime) smallerLabel() string {
+	if r.rightCount < r.leftCount {
+		return r.rightLabel
+	}
+	return r.leftLabel
 }
 
 // biScalar runs a single-row aggregate query and returns its integer value.
@@ -245,19 +346,26 @@ func biMeasure(eng *cypher.Engine, query string, iters int) (avgNs int64, avgByt
 // It runs at startup, single-threaded before the server begins serving, so reading
 // ds.graph without the store hold is safe — the same footing as reportMinLabelScan.
 func reportBitmapIntersect(ds *dataStore) {
-	demo, err := collectBitmapIntersectDemo(ds.graph)
+	demo, err := collectBitmapIntersectDemo(ds.opened.Paged())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "# bitmapintersect.error=%v\n", err)
 		return
 	}
-	view, err := buildReviewView(ds.graph)
+	view, closeView, err := buildReviewView(context.Background(), ds.opened.Paged())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "# bitmapintersect.error=%v\n", err)
 		return
 	}
+	defer func() {
+		if err := closeView(); err != nil {
+			fmt.Fprintf(os.Stderr, "# bitmapintersect.close_error=%v\n", err)
+		}
+	}()
 
 	for _, r := range []biRegime{demo.fire, demo.veto} {
 		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.intersected=%t\n", r.name, r.intersected)
+		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.anchor=%s\n", r.name, r.anchor)
+		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.smallest_label_anchored=%t\n", r.name, r.anchor == r.smallerLabel())
 		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.left=%s:%d\n", r.name, r.leftLabel, r.leftCount)
 		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.right=%s:%d\n", r.name, r.rightLabel, r.rightCount)
 		fmt.Fprintf(os.Stderr, "bitmapintersect.%s.result_rows=%d\n", r.name, r.rows)

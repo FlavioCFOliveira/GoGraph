@@ -94,15 +94,33 @@ func runStatsWithEvidence(ctx context.Context, dir string, out io.Writer, eviden
 		return err
 	}
 	if evidence {
-		writeStatsTelemetry(out, o.graph.AdjList().Order(), o.graph.AdjList().Size(), latencies)
+		order, size, err := storeShape(ctx, o)
+		if err != nil {
+			return fmt.Errorf("stats: shape: %w", err)
+		}
+		writeStatsTelemetry(out, order, size, latencies)
 	}
 	return nil
 }
 
+// storeShape reads the store's node and relationship counts at one snapshot.
+func storeShape(ctx context.Context, o *openedStore) (order, size uint64, err error) {
+	v, err := o.graph.View(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer v.Close()
+	if order, err = v.Order(ctx); err != nil {
+		return 0, 0, err
+	}
+	size, err = v.Size(ctx)
+	return order, size, err
+}
+
 // writeStatsTelemetry emits the volatile stats evidence as "# " lines:
-// the graph order (node slots) and size (edges) read straight from the
-// adjacency list, the live Go heap, and the per-query latency for each of
-// the eight count queries (in the same fixed statQueries order so the
+// the graph order (nodes) and size (relationships) read from the store at
+// one snapshot, the live Go heap, and the per-query latency for each of the
+// eight count queries (in the same fixed statQueries order so the
 // telemetry block is itself stable in shape, only its values vary).
 func writeStatsTelemetry(out io.Writer, order, size uint64, latencies map[string]time.Duration) {
 	writeTelemetry(out, "graph.order", fmt.Sprintf("%d", order))

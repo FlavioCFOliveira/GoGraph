@@ -3,8 +3,10 @@
 ## What it demonstrates
 
 The fluent [`graph/query`](../../graph/query) API at scale: build a
-labelled property graph, freeze it into an immutable CSR snapshot, then run
-MATCH-style pattern queries that combine **label** predicates, **property**
+labelled property graph on the paged engine's in-memory mode
+(`paged.OpenInMemory`: a private temporary store with no fsync, removed at
+close), then run MATCH-style pattern queries on the store-backed engine
+(`query.NewStore`, one pinned snapshot per pattern) that combine **label** predicates, **property**
 predicates, and a **one-hop directed expansion** — and read the matched
 nodes' typed properties back out. It is the same three capabilities the
 original toy showed, now driven through a seeded, scale-parametrised
@@ -70,8 +72,8 @@ The phase reports three plans and three costs side by side:
 | Predicate | Access path | Why |
 |---|---|---|
 | `name STARTS WITH 'core-'` | `NodeByIndexRangeScan` over `["core-", "core.")` | A prefix **is** a range. `succ("core-")` is `"core."` because `.` is the byte after `-`. |
-| the same, rewrite disabled | `NodeByLabelScan` + `Filter` | The A/B control: the plan the seek replaces. |
-| `CONTAINS` / `ENDS WITH 'core'` | `NodeByLabelScan` + `Filter`, always | Neither describes an interval of the key order, so no range can serve them — the narrowest sound interval is the whole index. |
+| the same, rewrite disabled | `PagedNodeScan` (the paged label scan) + `Filter` | The A/B control: the plan the seek replaces. |
+| `CONTAINS` / `ENDS WITH 'core'` | `PagedNodeScan` + `Filter`, always | Neither describes an interval of the key order, so no range can serve them — the narrowest sound interval is the whole index. |
 
 Correctness is not assumed: every arm's rows are compared against an
 independent Go oracle computed with `strings.HasPrefix` / `Contains` /
@@ -126,7 +128,7 @@ search.population=2000
 search.rows=63
 search.plan.physical.4=         └─ NodeByIndexRangeScan [range="core-".."core."(excl)]
 search.plan.logical.4=         └─ NodeByIndexRangeScan (est. rows=63, exact)
-search.plan.no_seek.4=         └─ NodeByLabelScan [RegistryPackage]
+search.plan.no_seek.4=         └─ PagedNodeScan (est. rows=…)
 search.match.0=core-auth
 search.contains.rows=141
 search.contains.indexed=false
@@ -146,7 +148,6 @@ test, for example:
 ```
 # build.elapsed=3ms
 # mem.heap_alloc=1.89 MiB
-# csr.freeze=69µs
 # q.ecosystem_go.latency=175µs
 # search.seek.latency=59µs
 # search.no_seek.latency=507µs
@@ -165,15 +166,15 @@ test, for example:
 ## Evidence it collects
 
 This is a Cypher/query-subject example, so it reports (as `# ` telemetry)
-per-query wall-clock latency, the CSR freeze time, build throughput
-(nodes/s, edges/s), and live heap (`HeapAlloc`). When you scale `-nodes`
-up, the interesting observation is the contrast between the index-backed
-label scans (`q.all_packages`, `q.deprecated`), which seed from the LPG
-NodeIndex bitmaps, and the property-equality predicates (`q.ecosystem_go`,
-`q.license_mit`), which scan and test each matched node — the latter grow
-markedly slower, demonstrating the difference between a label-seeded plan
-and a property filter in the v1 fluent API. The matched-row counts are the
-deterministic facts; the latencies are the evidence.
+per-query wall-clock latency, build throughput (nodes/s, edges/s), and live
+heap (`HeapAlloc`; the store's pages live in the off-heap page-cache arena,
+not on the Go heap). When you scale `-nodes` up, the interesting observation
+is how each pattern is served: the label patterns (`q.all_packages`,
+`q.deprecated`) seed from the store's label token index, and the
+property-equality patterns (`q.ecosystem_go`, `q.license_mit`) seek the
+ordered property indexes on `ecosystem` and `license` created before the
+build, then recheck each candidate against the snapshot. The matched-row
+counts are the deterministic facts; the latencies are the evidence.
 
 The registry-search phase adds the **access-path** dimension, on all four
 vectors the standard asks for:
@@ -204,12 +205,12 @@ cannot report a speed-up over a wrong answer.
 
 ## Key APIs
 
-- `graph/lpg.New` — build the mutable labelled property graph.
+- `graph/lpg/paged.OpenInMemory` / `paged.Graph.LPG` — open the graph on the paged engine and take its `*lpg.Graph` façade.
+- `paged.Graph.CreateIndex` — the ordered property indexes on `:Package(ecosystem)` and `:Package(license)`.
 - `graph/lpg/schema.New` / `Schema.RegisterLabel` / `Schema.RegisterProperty` — declare the `Package`/`Deprecated` labels and the typed property keys.
 - `graph/lpg.Graph.SetNodeLabel` / `SetNodeProperty` / `AddEdge` — populate labels, typed properties, and the directed dependency edges.
-- `graph/lpg.Graph.GetNodeProperty` — read a matched node's `downloads`/`license` back, with `PropertyValue.Int64` / `PropertyValue.String` to unwrap the typed value.
-- `graph/csr.BuildFromAdjList` — freeze the builder into the immutable CSR snapshot the query engine traverses.
-- `graph/query.New` / `Engine.Match` / `Pattern.Vertex` / `Pattern.Out` / `Pattern.Cardinality` / `Pattern.Collect` — express and run the pattern queries.
+- `graph/lpg.Graph.NodePropertyCtx` — read a matched node's `downloads`/`license` back, with `PropertyValue.Int64` / `PropertyValue.String` to unwrap the typed value.
+- `graph/query.NewStore` / `StoreEngine.Match` / `StorePattern.Vertex` / `StorePattern.Out` / `StorePattern.Cardinality` / `StorePattern.Collect` / `StorePattern.Close` — express and run the pattern queries, each at one pinned snapshot.
 - `graph/query.WithLabel` / `WithProperty` — the label and property predicates that seed each pattern.
 - `cypher.NewEngineWithOptions` — the Cypher engine for the registry search, with `EngineOptions.DisablePrefixIndexSeek` as the A/B control that turns the prefix rewrite off.
 - `cypher.Engine.Run` with `CREATE INDEX … OPTIONS {indexType:'btree'}` — the only way to obtain a bound, backfilled, self-maintaining B-tree index; the default hash index serves equality only.
@@ -221,7 +222,6 @@ cannot report a speed-up over a wrong answer.
 - [`graph/query`](../../graph/query) — the fluent pattern-query package
 - [`graph/lpg`](../../graph/lpg) — the labelled property graph and its property model
 - [`graph/lpg/schema`](../../graph/lpg/schema) — schema declaration for labels and property keys
-- [`graph/csr`](../../graph/csr) — the immutable CSR snapshot used as the query surface
 - [`cypher`](../../cypher) — the Cypher engine that serves the registry prefix search
 - [docs/cypher.md](../../docs/cypher.md) — which predicates reach which index kind, and why `ENDS WITH`/`CONTAINS` never do
 - [docs/design-prefix-range-seek.md](../../docs/design-prefix-range-seek.md) — the prefix rewrite's design, its superset proof and its scope boundary

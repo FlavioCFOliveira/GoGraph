@@ -5,12 +5,13 @@ end on a small social-network domain:
 
 - a labelled property graph (`graph/lpg`) for users, posts, comments,
   follows, likes and reply threads;
-- WAL-backed transactional writes (`store/wal` + `store/txn`) and
-  recovery from a snapshot plus the WAL tail (`store/recovery`);
-- manual checkpoints via `store/snapshot.WriteSnapshotFull`;
-- the composed reopen `store.OpenCtx` (recovery, WAL open, and the
-  transactional store built from the recovery result) and
-  `cypher.NewEngineWithOpened`;
+- durable transactional writes on a paged store (data files of 16 KiB
+  pages, a bounded page cache, a write-ahead log; `store/txn` transactions
+  made durable by a WAL fsync before their commit returns), and recovery of
+  the WAL tail after the last checkpoint on every open;
+- manual checkpoints through the store's fuzzy checkpointer (the
+  `checkpoint` subcommand);
+- the format-gated reopen `store.OpenCtx` and `cypher.NewEngineWithOpened`;
 - Cypher reads via `Engine.RunInTx`,
   streamed back as JSON Lines.
 
@@ -57,10 +58,10 @@ fixture. They are described where they are used, under
 
 | Subcommand | What it does | Reply |
 |---|---|---|
-| `init     -d <dir>` | Creates the data directory if missing and writes an empty initial snapshot. Idempotent. | `{"data_dir":"<abs>","status":"ok"}` |
+| `init     -d <dir>` | Creates the data directory if missing and an empty paged store in it. Idempotent. | `{"data_dir":"<abs>","status":"ok"}` |
 | `seed     -d <dir> [-users N] [-friends K] [-seed S] [-evidence]` | Inserts the deterministic fixture (5 users, 8 FOLLOWS, 3 Posts, 5 Comments, 7 LIKED) and, with `-users N`, an opt-in seeded synthetic population of `N` extra users with `K` FOLLOWS each. | `{"seeded":<bool>,"status":"ok"}` (+ `# ` telemetry with `-evidence`) |
 | `query    -d <dir> [cypher]` | Runs a Cypher query (read or single-node write) and emits each record as one JSONL line. The query is taken from the positional argument or, if absent, from the entire stdin stream. | one JSON object per row |
-| `snapshot -d <dir>` | Builds a CSR view of the current in-memory graph and writes a full snapshot (manifest + csr.bin + labels.bin + properties.bin + mapper.bin) alongside the WAL. The v3 manifest is self-sufficient: recovery can rebuild the graph from the snapshot alone, even when the WAL is empty or truncated. | `{"snapshot_dir":"<abs>","status":"ok"}` |
+| `checkpoint -d <dir>` | Forces a checkpoint: the store's fuzzy checkpointer writes every dirty page back to the data files and logs a checkpoint record whose redo position (`checkpoint_lsn`) bounds the WAL the next open must redo. Reports the pages it wrote back. | `{"checkpoint_lsn":N,"pages_flushed":N,"status":"ok"}` |
 | `stats    -d <dir> [-evidence]` | Runs the eight `MATCH count(*)` queries and returns one alphabetically-keyed JSON object. | `{"authored":N,"comments":N,…,"users":N}` (+ `# ` telemetry with `-evidence`) |
 | `plandiff -d <dir> [-scale N]` | Seeds a skewed synthetic content layer once, then runs two read scenarios on a reordering-ENABLED vs -DISABLED engine and prints the EXPLAIN plan-diff, an exact count-store work contrast, and the wall-clock for each. | `# ` telemetry + EXPLAIN plan-diff report |
 
@@ -79,7 +80,7 @@ go run ./examples/24_social_network_cli seed  -d "$DATA_DIR"
 go run ./examples/24_social_network_cli stats -d "$DATA_DIR"
 go run ./examples/24_social_network_cli query -d "$DATA_DIR" \
     'MATCH (u:User) RETURN u.username AS username ORDER BY username'
-go run ./examples/24_social_network_cli snapshot -d "$DATA_DIR"
+go run ./examples/24_social_network_cli checkpoint -d "$DATA_DIR"
 ```
 
 A representative `stats` reply on a freshly-seeded directory:
@@ -129,7 +130,7 @@ The synthetic users carry the same `username` / `display_name` /
 they collide with neither the fixture keys (`alice`..`erin`) nor the
 Cypher `CREATE` synthetic keys. They are counted by `stats` and walked by
 `FOLLOWS` traversals exactly like the fixture, so a scaled run drives the
-WAL, recovery, CSR snapshot, and Cypher engine at size. The whole seed —
+WAL, the page cache, checkpointing, recovery and the Cypher engine at size. The whole seed —
 fixture plus synthetic population — commits in a single durable
 transaction.
 
@@ -358,25 +359,25 @@ change that alters the answer is a defect, not an optimisation.
                v
         ┌──────────────┐        ┌─────────────────────────┐
         │  dispatch    │  ───►  │  cmdInit / cmdSeed /     │
-        │  main.go     │        │  cmdQuery / cmdSnapshot /│
+        │  main.go     │        │  cmdQuery / cmdCheckpoint│
         │              │        │  cmdStats / cmdPlandiff  │
         └──────┬───────┘        └─────────┬───────────────┘
                │                          │
                │     openedStore.Close    │ openStore(ctx, dir)
-               │       fsyncs the WAL     │
+               │  final checkpoint + WAL  │
                v                          v
         ┌──────────────────────────────────────────────┐
-        │  store.OpenCtx(ctx, dir, opts)               │  recover snapshot + WAL,
-        │                                              │  open WAL, build store
+        │  store.OpenCtx(ctx, dir, opts)               │  paged open: recover the
+        │                                              │  WAL tail, start engine
         │  cypher.NewEngineWithOpened(opened)          │  Cypher engine + schema
         └──────────────────────────────────────────────┘
                                 │
-                                │  RunInTx / WriteSnapshotFull
+                                │  RunInTx / txn.Tx / checkpoint
                                 v
                        ┌────────────────┐
                        │   data dir     │
-                       │ ─ snapshot/    │
-                       │ ─ wal          │
+                       │ ─ pages/       │
+                       │ ─ wal, wal.d/  │
                        └────────────────┘
 ```
 
@@ -393,9 +394,10 @@ go test -race ./examples/24_social_network_cli/...
 ```
 
 The package's `cli_test.go` walks the full `init → seed → query →
-snapshot → stats` cycle in one process, captures each subcommand's
+checkpoint → stats` cycle in one process, captures each subcommand's
 stdout via `os.Pipe`, and compares the byte stream against the goldens
-under `testdata/`. `TestMain` plugs in `go.uber.org/goleak` so every
+under `testdata/` (the checkpoint reply, whose redo position depends on the
+WAL's byte layout, is checked by shape). `TestMain` plugs in `go.uber.org/goleak` so every
 test in the package doubles as a goroutine-leak check, and the
 cross-process tests build the binary and drive the lifecycle as separate
 processes to prove durability and determinism survive a `kill -9`-style
@@ -413,7 +415,8 @@ assert on.
 
 The example originally documented three engine constraints — CREATE
 with RETURN, multi-edge CREATE / MATCH+CREATE-relationship, and
-cross-process snapshot label drift. All three were fixed in Sprint 56
+cross-process snapshot label drift (on the retired in-memory engine). All
+three were fixed in Sprint 56
 of the gograph roadmap (tasks #498, #499, #500). The seed subcommand
 still uses the direct `txn.Tx` API rather than Cypher CREATE so it
 mirrors `examples/04_persistence` and stays independent of the Cypher

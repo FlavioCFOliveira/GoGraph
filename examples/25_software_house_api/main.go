@@ -23,7 +23,7 @@ func main() {
 // runtime failure, 2 on a usage error.
 func run(args []string) (code int) {
 	fs := flag.NewFlagSet("25_software_house_api", flag.ContinueOnError)
-	dir := fs.String("d", "", "data directory holding the WAL and snapshot (required)")
+	dir := fs.String("d", "", "data directory holding the paged store: data files and WAL (required)")
 	addr := fs.String("addr", ":8080", "HTTP listen address")
 	scaleComponents := fs.Int("scale-components", 0, "extra synthetic :Component nodes to seed at startup (0 = small deterministic fixture only)")
 	scaleTasks := fs.Int("scale-tasks", 0, "extra synthetic :Task nodes to seed at startup")
@@ -99,8 +99,7 @@ func run(args []string) (code int) {
 		// The listener failed before any signal (e.g. address in use).
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: serve: %v\n", err)
-			_ = ds.snapshotNow()
-			_ = ds.Close()
+			_ = ds.Close() // best effort: the process exits with the serve error
 			return 1
 		}
 		return 0
@@ -156,7 +155,10 @@ func seedAtStartup(ctx context.Context, ds *dataStore, scale synthScale) int {
 	fmt.Fprintf(os.Stderr, "seed.applied=%t\n", seeded)
 	// Telemetry: varies per run and per machine, never pinned.
 	mem := readMem()
-	liveNodes := ds.graph.LiveOrderStored()
+	liveNodes, err := ds.nodeCount(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "# seed.node_count_error=%v\n", err)
+	}
 	fmt.Fprintf(os.Stderr, "# seed.elapsed=%s\n", elapsed.Round(time.Millisecond))
 	fmt.Fprintf(os.Stderr, "# seed.node_rate=%.0f nodes/s\n", rate(liveNodes, elapsed))
 	fmt.Fprintf(os.Stderr, "# mem.heap_alloc=%s\n", humanBytes(mem.HeapAlloc))

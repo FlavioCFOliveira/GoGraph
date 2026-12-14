@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -39,12 +39,23 @@ func BenchmarkBuild(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		// Weightless mirrors run() in main.go: the social graph is queried only
-		// by relationship type / edge properties, so the per-edge weight column
-		// is dead memory and dropped. The heap profile thus reflects the real
-		// resident shape the example runs against.
-		g := lpg.New[string, float64](adjlist.Config{Weightless: true})
-		if _, err := build(context.Background(), g, cfg, nil); err != nil {
+		// by relationship type / edge properties, so the store records no
+		// weight. The graph is on the paged engine (its records live in the
+		// off-heap page cache and the store's files), so the heap profile
+		// shows what the build keeps on the Go heap beside the store.
+		ctx := context.Background()
+		pg, err := openGraph(ctx, true)
+		if err != nil {
 			b.Fatal(err)
+		}
+		g := pg.LPG()
+		if _, err := build(ctx, g, cfg, nil); err != nil {
+			b.Fatal(errors.Join(err, closeGraph(ctx, g)))
+		}
+		if keepAlive != nil {
+			if err := closeGraph(ctx, keepAlive); err != nil {
+				b.Fatal(err)
+			}
 		}
 		keepAlive = g
 	}

@@ -522,3 +522,31 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 		UsesIndexSeek: strings.Contains(plan, "NodeByIndexSeek"),
 	})
 }
+
+// handleCheckpoint forces a checkpoint of the paged store (POST /checkpoint):
+// the fuzzy checkpointer writes every dirty page back to the data files and
+// logs a checkpoint record whose redo position bounds the WAL the next start
+// must redo. It replies with that redo position and the pages written back:
+//
+//	{"checkpoint_lsn":N,"pages_flushed":N,"status":"ok"}
+//
+// The checkpoint runs beside readers and writers, so it takes the shared
+// hold only to keep the store from closing underneath it.
+func (s *Server) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	release, err := s.ds.acquire(false)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
+		return
+	}
+	defer release()
+	res, err := s.ds.checkpointNow(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "runtime", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"checkpoint_lsn": res.lsn,
+		"pages_flushed":  res.pagesFlushed,
+	})
+}

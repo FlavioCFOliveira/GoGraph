@@ -203,11 +203,13 @@ func TestRegistrySearchFacts(t *testing.T) {
 	}
 
 	// With the rewrite disabled the same predicate falls back to the label scan
-	// — the plan the seek replaces. If this ever reported a seek, the A/B control
-	// would be measuring nothing.
+	// — the plan the seek replaces; on the paged engine the label scan is the
+	// PagedNodeScan operator (its one-label form, driven by the label token
+	// index). If this ever reported a seek, the A/B control would be measuring
+	// nothing.
 	noSeek := factValue(t, out, "search.plan.no_seek.4")
-	if !strings.Contains(noSeek, "NodeByLabelScan") {
-		t.Errorf("no-seek plan leaf = %q, want a NodeByLabelScan", noSeek)
+	if !strings.Contains(noSeek, "PagedNodeScan") {
+		t.Errorf("no-seek plan leaf = %q, want a PagedNodeScan", noSeek)
 	}
 	if strings.Contains(noSeek, "NodeByIndexRangeScan") {
 		t.Errorf("no-seek plan leaf = %q, must not seek", noSeek)

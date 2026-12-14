@@ -124,12 +124,15 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -141,11 +144,51 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
+
+const (
+	// pageCacheBytes is the page-cache arena of each of the example's paged
+	// stores: 256 MiB, which holds the default graph resident so the query
+	// battery measures the engine, not page faults. A -users scale beyond it
+	// pages through the cache.
+	pageCacheBytes = 256 << 20
+	// closeTimeout bounds a graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 60 * time.Second
+	// projectionAccount names the memory account the CSR projection of the
+	// ordering section is charged to, inside the store's shared budget.
+	projectionAccount = "example-26-projection"
+)
+
+// openGraph opens a graph on the paged engine's in-memory mode
+// (paged.OpenInMemory: a private temporary store with no fsync, removed when
+// the graph closes). weightless selects a store without edge weights: the
+// Cypher workloads read relationship types and properties only.
+func openGraph(ctx context.Context, weightless bool) (*paged.Graph[string, float64], error) {
+	cfg := paged.Config[string, float64]{Codec: txn.NewStringCodec(), Weightless: weightless}
+	if !weightless {
+		cfg.WeightCodec = txn.NewFloat64WeightCodec()
+	}
+	pg, err := paged.OpenInMemory(ctx, cfg, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	return pg, nil
+}
+
+// closeGraph closes g, which closes its paged store and removes its
+// directory, bounded by closeTimeout.
+func closeGraph(ctx context.Context, g *lpg.Graph[string, float64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return g.CloseCtx(cctx)
+}
 
 // Node labels and relationship types. Centralised so the model is
 // described in exactly one place and a rename surfaces as a compile
@@ -306,7 +349,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 // runWithProgress is run with a side channel for phase progress. run passes nil,
 // which makes every progress call a no-op, so the pinned result stream is
 // byte-identical whether or not anybody is watching.
-func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) error {
+func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -323,10 +366,15 @@ func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) er
 
 	// Weightless: this social graph is queried only by relationship type and
 	// edge properties via the Cypher engine — the FRIEND/LIKE edges carry the
-	// constant weight 1 that nothing ever reads. Dropping the per-edge weight
-	// column (W=float64) saves 8 B/edge of dead memory; the build is otherwise
-	// identical (addEdge still passes weight 1, which is accepted and ignored).
-	g := lpg.New[string, float64](adjlist.Config{Weightless: true})
+	// constant weight 1 that nothing ever reads, so the store records no
+	// weight; the build is otherwise identical (addEdge still passes weight 1,
+	// which is accepted and ignored).
+	pg, err := openGraph(ctx, true)
+	if err != nil {
+		return err
+	}
+	g := pg.LPG()
+	defer func() { err = errors.Join(err, closeGraph(ctx, g)) }()
 	prog.phase("build: creating nodes and edges")
 	stats, err := build(ctx, g, cfg, prog)
 	if err != nil {
@@ -334,15 +382,10 @@ func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) er
 	}
 
 	// This is a build-then-query workload: the graph is fully assembled
-	// above and only read from here on. Compact right-sizes the adjacency
-	// backing arrays, reclaiming the ~21% slack that geometric (×2) append
-	// growth leaves behind, so the resident-heap figures reported below
-	// reflect the tight arrays the query phase actually runs against.
+	// above and only read from here on.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	prog.phase("compact: right-sizing adjacency backing arrays")
-	g.AdjList().Compact(ctx)
 
 	fmt.Fprintf(w, "nodes.users=%d\n", stats.users)
 	fmt.Fprintf(w, "nodes.articles=%d\n", stats.articles)
@@ -358,8 +401,16 @@ func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) er
 	fmt.Fprintf(w, "# mem.total_alloc=%s\n", humanBytes(built.TotalAlloc-base.TotalAlloc))
 	fmt.Fprintf(w, "# mem.sys=%s\n", humanBytes(built.Sys))
 	fmt.Fprintf(w, "# mem.num_gc=%d\n", built.NumGC-base.NumGC)
-	fmt.Fprintf(w, "# bytes_per_edge=%.1f\n",
-		safeDiv(float64(built.HeapAlloc-base.HeapAlloc), float64(stats.friendEdges+stats.likeEdges)))
+	// The graph's records live in the store's data files (cached in the
+	// off-heap page-cache arena), not on the Go heap, so the per-edge
+	// footprint is the store directory's size per edge.
+	disk, err := dirBytes(pg.Components().Dir)
+	if err != nil {
+		return fmt.Errorf("store size: %w", err)
+	}
+	fmt.Fprintf(w, "# store.disk_bytes=%s\n", humanBytes(disk))
+	fmt.Fprintf(w, "# store.bytes_per_edge=%.1f\n",
+		safeDiv(float64(disk), float64(stats.friendEdges+stats.likeEdges)))
 
 	eng := cypher.NewEngine(g)
 	prog.phase("queries: running the read battery")
@@ -371,7 +422,7 @@ func runWithProgress(ctx context.Context, w, progressW io.Writer, cfg config) er
 		return fmt.Errorf("statistics: %w", err)
 	}
 	prog.phase("csr-ordering: measuring the ordered neighbour runs")
-	if err := csrOrderingExercise(ctx, g, eng, cfg, &stats, w); err != nil {
+	if err := csrOrderingExercise(ctx, pg, eng, cfg, &stats, w); err != nil {
 		return fmt.Errorf("csr ordering: %w", err)
 	}
 	prog.phase("done")
@@ -391,7 +442,11 @@ const orderThreshold = 16
 
 // csrOrderingExercise reports what this example's data shape means for the
 // destination-ordered CSR neighbour runs delivered in sprint 313 (rmp #2141,
-// probed in #2142, benchmarked in #2145).
+// probed in #2142, benchmarked in #2145). On the paged engine the CSR is the
+// analytic projection of the store (graph/csr/storecsr.Build) that whole-graph
+// algorithms run over; Cypher traverses the store through relationship
+// cursors, not a CSR. The projection keeps the ordering invariant: every run
+// is ordered by (destination, relationship id).
 //
 // # What this example can and cannot show
 //
@@ -402,7 +457,7 @@ const orderThreshold = 16
 // statistically the same size and there is no hub tail at all. A real social
 // graph is power-law, where a few vertices carry a disproportionate share of the
 // traversal cost. Demonstrating the hub win is #2145's job, on a
-// Barabási–Albert fixture (bench/csrorder); this section's job is to say plainly
+// Barabási–Albert fixture; this section's job is to say plainly
 // what shape the example actually has, so a reader cannot mistake a uniform
 // result for a realistic one.
 //
@@ -414,11 +469,11 @@ const orderThreshold = 16
 //     model, so costFrac is the share of probe cost an ordering can address. On
 //     a uniform fixture all three collapse to 0% or 100% together, which is
 //     itself the evidence that the distribution has no tail: on the
-//     Barabási–Albert fixture in bench/csrorder the same three read 23.57% /
+//     Barabási–Albert fixture of #2145 the same three read 23.57% /
 //     50.09% / 87.22%, and that spread IS the skew.
 func csrOrderingExercise(
 	ctx context.Context,
-	g *lpg.Graph[string, float64],
+	pg *paged.Graph[string, float64],
 	eng *cypher.Engine,
 	cfg config,
 	stats *buildStats,
@@ -429,10 +484,14 @@ func csrOrderingExercise(
 	}
 	before := readMem()
 
-	// Build the forward CSR exactly as the Cypher engine does (live-filtered),
-	// so the snapshot measured here is the one queries actually traverse.
+	// Project the forward CSR from one snapshot of the store, every array
+	// charged to the store's shared memory budget before it is allocated.
 	buildStart := time.Now()
-	fwd := csr.BuildFromAdjListLive(g.AdjList(), g.LiveNodeFilterStored())
+	fwd, err := projectForward(ctx, pg)
+	if err != nil {
+		return fmt.Errorf("project store: %w", err)
+	}
+	defer fwd.Release()
 	buildElapsed := time.Since(buildStart)
 
 	fmt.Fprintf(w, "\n# --- CSR neighbour ordering (sprint 313) ---\n")
@@ -452,10 +511,23 @@ func csrOrderingExercise(
 	// Measured footprint of the snapshot's three arrays. This is the storage
 	// cost the ordering is applied to; the ordering itself adds no bytes, which
 	// the per-arc figure makes checkable.
+	//
+	// Only the arc arrays (edges and handles, one entry per arc) are a function
+	// of the graph, so only they are facts. The offsets array has one entry per
+	// store node id up to the id high-water mark (storecsr.Build), and the
+	// high-water mark depends on how the store handed out ids: each undo stream
+	// draws ids from its own page-aligned extent, and which stream a loading
+	// transaction gets depends on what else the engine is running at that
+	// instant. Two identical runs therefore end a few ids apart, and the total is
+	// telemetry.
 	verts, edges, handles := fwd.VerticesSlice(), fwd.EdgesSlice(), fwd.HandlesSlice()
-	csrBytes := uint64(len(verts)*8 + len(edges)*8 + len(handles)*8)
-	fmt.Fprintf(w, "csr.bytes=%s\n", humanBytes(csrBytes))
-	fmt.Fprintf(w, "csr.bytes_per_arc=%.1f\n", safeDiv(float64(csrBytes), float64(fwd.Size())))
+	arcBytes := uint64(len(edges)*8 + len(handles)*8)
+	csrBytes := arcBytes + uint64(len(verts)*8)
+	fmt.Fprintf(w, "csr.arc_bytes=%s\n", humanBytes(arcBytes))
+	fmt.Fprintf(w, "csr.arc_bytes_per_arc=%.1f\n", safeDiv(float64(arcBytes), float64(fwd.Size())))
+	fmt.Fprintf(w, "# csr.bytes=%s\n", humanBytes(csrBytes))
+	fmt.Fprintf(w, "# csr.bytes_per_arc=%.1f\n", safeDiv(float64(csrBytes), float64(fwd.Size())))
+	fmt.Fprintf(w, "# csr.id_high_water=%d\n", len(verts)-1)
 	fmt.Fprintf(w, "csr.has_handles=%t\n", handles != nil)
 
 	// The ACTUAL out-degree distribution, read from the CSR offsets rather than
@@ -501,7 +573,7 @@ func csrOrderingExercise(
 	fmt.Fprintf(w, "#   uniforms is triangular, not uniform - but either way it is BOUNDED and\n")
 	fmt.Fprintf(w, "#   symmetric, so there is NO hub tail: max/p50 = %.2fx here, whereas the\n",
 		safeDiv(float64(prof.maxDeg), float64(prof.p50)))
-	fmt.Fprintf(w, "#   power-law fixture in bench/csrorder reaches 65x (max 719 at p50 11).\n")
+	fmt.Fprintf(w, "#   power-law fixture of #2145 reached 65x (max 719 at p50 11).\n")
 	fmt.Fprintf(w, "# degree.caveat: this example shows the ordered path ENGAGING and NOT\n")
 	fmt.Fprintf(w, "#   REGRESSING. It CANNOT show a hub win - that is #2145's power-law\n")
 	fmt.Fprintf(w, "#   fixture. Above the threshold of %d the ordered probe covers %.2f%% of\n",
@@ -515,7 +587,7 @@ func csrOrderingExercise(
 	// A forward expand walks a contiguous run and never probes at all, so
 	// measuring one would report the ordering as pure overhead (see
 	// cypher/exec.Expand.advanceRevEdge).
-	if err := hubTraversalCost(ctx, g, eng, cfg, stats, w); err != nil {
+	if err := hubTraversalCost(ctx, pg.LPG(), eng, cfg, stats, w); err != nil {
 		return err
 	}
 
@@ -524,6 +596,41 @@ func csrOrderingExercise(
 	fmt.Fprintf(w, "# csr.mem.total_alloc=%s\n", humanBytes(after.TotalAlloc-before.TotalAlloc))
 	fmt.Fprintf(w, "# csr.mem.num_gc=%d\n", after.NumGC-before.NumGC)
 	return nil
+}
+
+// projectForward pins one read snapshot of pg and projects it into the
+// forward CSR (storecsr.Build) with no weights, charged to an account of the
+// store's shared memory budget. The caller releases it (CSR.Release).
+func projectForward(ctx context.Context, pg *paged.Graph[string, float64]) (*csr.CSR[float64], error) {
+	acct, err := pg.SharedMemoryBudget().Account(projectionAccount)
+	if err != nil {
+		return nil, fmt.Errorf("memory account: %w", err)
+	}
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	v, ok := pg.PagedView(snap).(*paged.ReadView[string, float64])
+	if !ok {
+		return nil, fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	return storecsr.Build(ctx, storecsr.Source[float64]{Kernel: pg.Kernel(), Snapshot: v.PagedSnapshot()},
+		storecsr.Filter{}, acct)
+}
+
+// dirBytes returns the total size of the regular files under dir.
+func dirBytes(dir string) (uint64, error) {
+	var total uint64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += uint64(info.Size()) //nolint:gosec // G115: a regular file's size is never negative.
+		return nil
+	})
+	return total, err
 }
 
 // deltaU64 subtracts b from a without underflowing. HeapAlloc can legitimately
@@ -601,17 +708,16 @@ func profileCSRDegrees(vertices []uint64, threshold int) csrDegreeProfile {
 	return p
 }
 
-// hubTraversalCost measures the traversal shape the CSR ordering actually
-// serves: a reverse-direction, relationship-type-filtered expand, where every
-// reverse slot must locate its corresponding forward edge with an O(log d) probe
-// into the source's run.
+// hubTraversalCost measures a reverse-direction, relationship-type-filtered
+// expand: who befriended the people one user befriended. On the paged engine
+// the expand walks each node's relationships through the store's relationship
+// cursors (the incoming hop reads the target's adjacency in the IN direction).
 //
-// Both a COLD and a WARM measurement are taken. The cold one constructs a fresh
-// Engine so the #2143 CSR-pair cache cannot hit and the full O(V+E) pair build
-// plus the ordering pass is paid inside the measurement; the warm one reuses the
-// engine so the cache absorbs it. The gap between them is this example's view of
-// what that cache is worth, and reporting only one of the two would misstate the
-// cost by the whole build.
+// Both a COLD and a WARM measurement are taken. The warm one reuses the engine
+// that already ran the battery; the cold one constructs a fresh Engine, so its
+// plan cache is empty and the parse and plan are paid inside the measurement.
+// The store's page cache is shared by both and already holds the graph, so the
+// gap between them is the engine-level warm-up, not I/O.
 func hubTraversalCost(
 	ctx context.Context,
 	g *lpg.Graph[string, float64],
@@ -653,9 +759,9 @@ func hubTraversalCost(
 	fmt.Fprintf(w, "hub.reverse_expand_rows=%d\n", warmRows)
 	fmt.Fprintf(w, "# hub.reverse_expand_warm=%s\n", warmElapsed.Round(time.Microsecond))
 	fmt.Fprintf(w, "# hub.reverse_expand_cold=%s\n", coldElapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# hub.cache_speedup=%.2fx (cold pays the CSR pair build and the\n",
+	fmt.Fprintf(w, "# hub.cache_speedup=%.2fx (cold is a fresh engine: empty plan cache;\n",
 		safeDiv(float64(coldElapsed), float64(warmElapsed)))
-	fmt.Fprintf(w, "#   ordering pass; warm hits the #2143 Engine-level pair cache)\n")
+	fmt.Fprintf(w, "#   warm reuses the battery's engine; both read the same page cache)\n")
 	return nil
 }
 
@@ -709,34 +815,6 @@ func build(ctx context.Context, g *lpg.Graph[string, float64], cfg config, prog 
 	// must reproduce a fixed dataset for a given -seed; crypto/rand would defeat that.
 	rng := rand.New(rand.NewSource(cfg.seed))
 	start := time.Now()
-
-	// BRACKET THE WHOLE BUILD (rmp #2624).
-	//
-	// An UNBRACKETED write is its own one-op window, so it takes
-	// AdjList.storeEntry's first-touch path and CLONES the touched shard's entire
-	// slot array — `make([]unsafe.Pointer, len(base.slots))` plus a copy — for
-	// EVERY edge. The clone is O(shard size), the shard grows with the graph, and
-	// it happens once per edge, so the build's allocation is O(edges x shard
-	// size): quadratic in the population.
-	//
-	// MEASURED by a two-scale pprof -alloc_space diff, doubling 20 000 users to
-	// 40 000: every query-phase site scaled 1.97-2.06x, while main.build went
-	// 3.11x, AddEdgeLabeledWithProperties 3.16x, upsertEdgeSlotLocked 3.18x and
-	// storeEntry 3.92x. That localises the superlinearity to the clone and to
-	// nothing else.
-	//
-	// BeginExclusiveBuild opens ONE window for the whole build, which is what its
-	// godoc offers: each touched shard's array is cloned at most once, on first
-	// touch, and every later write mutates that private builder in place. The
-	// cost becomes O(distinct shards touched) instead of O(ops). Its contract is
-	// a single writer and no serving window, which is exactly this phase: build
-	// runs alone on a graph nobody is querying yet.
-	// One window covers the whole build. Batching it into 65536-write windows was
-	// MEASURED and earned nothing (8.34 GiB allocated against 8.28 GiB for a
-	// single window, elapsed within noise), so the simpler form is the one an
-	// example should show.
-	g.AdjList().BeginExclusiveBuild()
-	defer g.AdjList().EndExclusiveBuild()
 
 	userIDs := make([]string, cfg.users)
 	articleIDs := make([]string, cfg.articles)
@@ -1652,7 +1730,7 @@ func (c *colBackend) SetGauge(string, float64) {}
 // run and machine, so the regression test reads them by name and asserts the
 // direction of the win (and, for the filter, the batch-counter engagement proof),
 // never a pinned value.
-func columnarExercise(ctx context.Context, cfg config, w io.Writer) error {
+func columnarExercise(ctx context.Context, cfg config, w io.Writer) (err error) {
 	// Bounded working set (see colScaleUsers). Degrees are kept modest and clamped
 	// so the sub-graph is always valid however small -users/-articles are; the seed
 	// and relationship-encoding mode follow the run so the sub-graph is deterministic.
@@ -1669,14 +1747,18 @@ func columnarExercise(ctx context.Context, cfg config, w io.Writer) error {
 		return fmt.Errorf("working-set config: %w", err)
 	}
 
-	cg := lpg.New[string, float64](adjlist.Config{Weightless: true})
+	cpg, err := openGraph(ctx, true)
+	if err != nil {
+		return err
+	}
+	cg := cpg.LPG()
+	defer func() { err = errors.Join(err, closeGraph(ctx, cg)) }()
 	if _, err := build(ctx, cg, ccfg, nil); err != nil {
 		return fmt.Errorf("working-set build: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cg.AdjList().Compact(ctx)
 
 	eng := cypher.NewEngine(cg)
 	engNL := cypher.NewEngineWithOptions(cg, cypher.EngineOptions{DisableHashJoin: true})
@@ -2284,11 +2366,12 @@ const (
 // per run and machine, so the regression test reads them by name and asserts the
 // deterministic invariants — result identity and the exact population count — rather
 // than pinning a timing or gating on the win.
-func parallelismExercise(ctx context.Context, cfg config, w io.Writer) error {
+func parallelismExercise(ctx context.Context, cfg config, w io.Writer) (err error) {
 	g, err := buildPopulation(ctx, cfg.seed, parScaleUsers)
 	if err != nil {
 		return fmt.Errorf("population build: %w", err)
 	}
+	defer func() { err = errors.Join(err, closeGraph(ctx, g)) }()
 
 	// Two engines over the SAME immutable population: the parallel path engages above
 	// parScanThreshold, the serial path is forced off. Sharing g keeps the scan order
@@ -2318,37 +2401,39 @@ func parallelismExercise(ctx context.Context, cfg config, w io.Writer) error {
 // the count pushdown operate over the whole-graph NODE scan and never traverse
 // relationships, so a pure account population is the faithful working set for this
 // exercise (edge traversal is exercised by the main battery and columnarExercise).
+// The graph is on the paged engine's in-memory mode; the caller closes it.
 func buildPopulation(ctx context.Context, seed int64, n int) (*lpg.Graph[string, float64], error) {
 	//nolint:gosec // G404: a seeded math/rand fixes the reputation distribution for a
 	// given -seed; crypto/rand would defeat the reproducibility this benchmark needs.
 	rng := rand.New(rand.NewSource(seed))
-	g := lpg.New[string, float64](adjlist.Config{Weightless: true})
+	pg, err := openGraph(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	g := pg.LPG()
+	fail := func(err error) (*lpg.Graph[string, float64], error) {
+		return nil, errors.Join(err, closeGraph(ctx, g))
+	}
 	for i := 0; i < n; i++ {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		k := "u" + strconv.Itoa(i)
-		if err := g.AddNode(k); err != nil {
-			return nil, fmt.Errorf("AddNode %s: %w", k, err)
-		}
 		if err := g.SetNodeLabel(k, labelUser); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel %s: %w", k, err)
+			return fail(fmt.Errorf("SetNodeLabel %s: %w", k, err))
 		}
 		if err := g.SetNodeProperty(k, "name", lpg.StringValue(realisticName(rng))); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty name %s: %w", k, err)
+			return fail(fmt.Errorf("SetNodeProperty name %s: %w", k, err))
 		}
 		if err := g.SetNodeProperty(k, propReputation, lpg.Int64Value(int64(rng.Intn(reputationRange)))); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty reputation %s: %w", k, err)
+			return fail(fmt.Errorf("SetNodeProperty reputation %s: %w", k, err))
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return fail(err)
 	}
-	// Right-size the node backing arrays before the read-only query phase, mirroring
-	// run (this is a build-then-query workload).
-	g.AdjList().Compact(ctx)
 	return g, nil
 }
 
@@ -2581,12 +2666,12 @@ func cyclicJoinExerciseAt(ctx context.Context, w io.Writer, scales ...int) error
 }
 
 // cyclicJoinAtScale runs both plans over one population and reports the contrast.
-func cyclicJoinAtScale(ctx context.Context, be *cyclicBackend, users int, w io.Writer) error {
+func cyclicJoinAtScale(ctx context.Context, be *cyclicBackend, users int, w io.Writer) (err error) {
 	g, err := buildRing(ctx, users, cyclicFriends)
 	if err != nil {
 		return fmt.Errorf("ring build: %w", err)
 	}
-	g.AdjList().Compact(ctx)
+	defer func() { err = errors.Join(err, closeGraph(ctx, g)) }()
 
 	// Two engines over the SAME immutable population, so the only difference is the
 	// plan. Sharing g keeps traversal order identical, which is what lets the row
@@ -2645,9 +2730,9 @@ func cyclicJoinAtScale(ctx context.Context, be *cyclicBackend, users int, w io.W
 // delta attributes only this query's work. The counter is sampled as a DELTA for the
 // same reason: the backend is process-wide and other arms increment it too.
 func cyclicRun(ctx context.Context, eng *cypher.Engine, be *cyclicBackend, q string) (int64, time.Duration, uint64, uint64, error) {
-	// Warm the CSR pair cache so the timed run measures the plan rather than the
-	// O(V+E) forward+reverse build, an amortisation artefact this project has
-	// attributed to an access path before.
+	// Warm the engine (plan cache) and the store's page cache so the timed run
+	// measures the plan rather than first-run costs, an amortisation artefact
+	// this project has attributed to an access path before.
 	if _, _, err := scalarCount(ctx, eng, q, nil); err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -2674,45 +2759,50 @@ func cyclicRun(ctx context.Context, eng *cypher.Engine, be *cyclicBackend, q str
 // HONEST FLOOR for this operator. SPIKE #2155 proved the two plans' work terms are
 // exactly equal on a regular graph, so whatever the contrast shows here carries no
 // degree-skew advantage at all.
+//
+// The graph is on the paged engine's in-memory mode; the caller closes it. Each
+// relationship is created with its type (AddEdgeLabeled): a paged store fixes a
+// relationship's type at creation.
 func buildRing(ctx context.Context, n, degree int) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	pg, err := openGraph(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	g := pg.LPG()
+	fail := func(err error) (*lpg.Graph[string, float64], error) {
+		return nil, errors.Join(err, closeGraph(ctx, g))
+	}
 	keys := make([]string, n)
 	for i := 0; i < n; i++ {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		keys[i] = "u" + strconv.Itoa(i)
-		if err := g.AddNode(keys[i]); err != nil {
-			return nil, fmt.Errorf("AddNode %s: %w", keys[i], err)
-		}
 		if err := g.SetNodeLabel(keys[i], labelUser); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel %s: %w", keys[i], err)
+			return fail(fmt.Errorf("SetNodeLabel %s: %w", keys[i], err))
 		}
 	}
 	link := func(i, j int) error {
-		if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
-			return fmt.Errorf("AddEdge %s->%s: %w", keys[i], keys[j], err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[j], relFriend); err != nil {
-			return err
+		if err := g.AddEdgeLabeled(keys[i], keys[j], 1.0, relFriend); err != nil {
+			return fmt.Errorf("AddEdgeLabeled %s->%s: %w", keys[i], keys[j], err)
 		}
 		return nil
 	}
 	for i := 0; i < n; i++ {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		for d := 1; d <= degree; d++ {
 			if err := link(i, (i+d)%n); err != nil {
-				return nil, err
+				return fail(err)
 			}
 		}
 		if err := link(i, (i-1+n)%n); err != nil {
-			return nil, err
+			return fail(err)
 		}
 	}
 	return g, nil

@@ -28,9 +28,9 @@ func buildSocialCLI(t *testing.T) string {
 }
 
 // TestCLI_CrossProcessSnapshotConsistency builds the example binary,
-// runs the full init → seed → snapshot → stats lifecycle as four
+// runs the full init → seed → checkpoint → stats lifecycle as four
 // separate processes, and asserts that `stats` produces byte-identical
-// counts both before and after the snapshot+reopen. This is the
+// counts both before and after the checkpoint+reopen. This is the
 // regression closed by Sprint 56 T3: the previous maphash-based shard
 // router used a per-process seed, so NodeIDs assigned in one process
 // did not match the snapshot's labels.bin NodeIDs written by another,
@@ -69,24 +69,24 @@ func TestCLI_CrossProcessSnapshotConsistency(t *testing.T) {
 	// Step 3 — stats post-seed in a third process. Baseline counts.
 	preSnap, err := runStep("stats", "-d", dataDir)
 	if err != nil {
-		t.Fatalf("stats (pre-snapshot): %v", err)
+		t.Fatalf("stats (pre-checkpoint): %v", err)
 	}
 
-	// Step 4 — snapshot in a fourth process.
-	if _, err := runStep("snapshot", "-d", dataDir); err != nil {
-		t.Fatalf("snapshot: %v", err)
+	// Step 4 — checkpoint in a fourth process.
+	if _, err := runStep("checkpoint", "-d", dataDir); err != nil {
+		t.Fatalf("checkpoint: %v", err)
 	}
 
-	// Step 5 — stats post-snapshot in a fifth process. Must equal the
-	// pre-snapshot counts; the historical drift was off-by-one on one
-	// label category per snapshot cycle.
+	// Step 5 — stats post-checkpoint in a fifth process. Must equal the
+	// pre-checkpoint counts; the historical drift was off-by-one on one
+	// label category per snapshot cycle on the retired in-memory engine.
 	postSnap, err := runStep("stats", "-d", dataDir)
 	if err != nil {
-		t.Fatalf("stats (post-snapshot): %v", err)
+		t.Fatalf("stats (post-checkpoint): %v", err)
 	}
 
 	if preSnap != postSnap {
-		t.Fatalf("snapshot/reopen drift:\n  pre:  %s\n  post: %s", preSnap, postSnap)
+		t.Fatalf("checkpoint/reopen drift:\n  pre:  %s\n  post: %s", preSnap, postSnap)
 	}
 
 	// Confirm the counts also match the documented fixture totals so a

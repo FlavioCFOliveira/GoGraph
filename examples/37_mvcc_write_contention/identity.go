@@ -62,11 +62,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // identityConfig is phase 8. A nil childCmd skips the phase.
@@ -168,7 +166,14 @@ func idCreate(ctx context.Context, gr idGraph, sink *idSink, tag string, s, i in
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	key, ok := gr.g.AdjList().Mapper().Resolve(graph.NodeID(id)) // #nosec G115 -- an id() is a NodeID
+	pg, isPaged := gr.g.Backend().(*paged.Graph[string, float64])
+	if !isPaged {
+		return fmt.Errorf("graph %s has no paged backend", gr.name)
+	}
+	key, ok, err := pg.UserKeys().KeyOf(ctx, uint64(id)) // #nosec G115 -- an id() is a non-negative node id
+	if err != nil {
+		return fmt.Errorf("key of id %d of %v: %w", id, idKey{tag, s, i}, err)
+	}
 	if !ok {
 		return fmt.Errorf("id %d of %v has no key", id, idKey{tag, s, i})
 	}
@@ -216,9 +221,7 @@ func idWorkload(ctx context.Context, gr idGraph, sink *idSink, tag string, start
 // idOpen opens the persisted store in dir. Its events name it by the base name
 // of dir.
 func idOpen(dir string) (*store.Opened[string, float64], idGraph, error) {
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := openPagedStore(context.Background(), dir, nil)
 	if err != nil {
 		return nil, idGraph{}, err
 	}
@@ -313,20 +316,26 @@ func idPair(ctx context.Context, sink *idSink, g1 idGraph, t1 string, g2 idGraph
 func idMemory(ctx context.Context, sink *idSink, dirB string) error {
 	var buf bytes.Buffer
 	local := &idSink{w: &buf}
-	g1 := newGraph()
+	g1, err := newGraph()
+	if err != nil {
+		return err
+	}
 	defer func() { _ = g1.Close() }()
 	m1 := idGraph{name: "M1", eng: cypher.NewEngine(g1), g: g1}
 	if err := idCreate(ctx, m1, local, "m1", -2, 0, true); err != nil {
 		return err
 	}
-	res, err := recovery.Open[string, float64](dirB, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	// M2 is B's recovered contents, written in a private copy of B so that B
+	// itself is never touched (the paged engine has no read-only open).
+	ob, _, cleanup, err := openImage(ctx, dirB)
 	if err != nil {
+		if cleanup != nil {
+			err = errors.Join(err, cleanup())
+		}
 		return err
 	}
-	defer func() { _ = res.Graph.Close() }()
-	m2 := idGraph{name: "M2", eng: cypher.NewEngine(res.Graph), g: res.Graph}
+	defer func() { _ = cleanup() }()
+	m2 := idGraph{name: "M2", eng: cypher.NewEngineWithOpened(ob), g: ob.Graph()}
 	if err := idCreate(ctx, m2, local, "m2", -2, 0, true); err != nil {
 		return err
 	}

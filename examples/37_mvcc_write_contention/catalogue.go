@@ -94,7 +94,10 @@ type world struct {
 // engine is the isolationtest.EngineFactory: a new graph and a Cypher engine
 // over it, and every lpg-driver session state reset.
 func (w *world) engine() (*isolationtest.Engine, error) {
-	g := newGraph()
+	g, err := newGraph()
+	if err != nil {
+		return nil, err
+	}
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{ParallelScanThreshold: w.parallelScanThreshold})
 	if err := w.registerHold(eng); err != nil {
 		return nil, errors.Join(err, eng.Close())

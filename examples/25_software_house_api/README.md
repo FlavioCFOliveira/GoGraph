@@ -8,7 +8,8 @@ cycles — in Cypher, over one graph that spans code, work and people.
 
 It is built on the Go standard library only (`net/http`, zero new
 dependencies) and is **persistent across restarts** and **`kill -9` safe**
-(write-ahead log + snapshot + recovery).
+(a paged store: data files, a write-ahead log, fuzzy checkpoints, and recovery
+of the WAL tail).
 
 It also demonstrates GoGraph's **schema** surface: Cypher DDL (`CREATE
 CONSTRAINT` / `CREATE INDEX`), `UNIQUE`-constraint enforcement (`409` on a
@@ -63,13 +64,13 @@ go run ./examples/25_software_house_api -d "$BIG_DIR" -addr :8081 \
 
 `-d` is the data directory (created if missing); `-addr` is the listen address
 (default `:8080`). Press Ctrl-C (SIGINT) or send SIGTERM for a graceful
-shutdown that writes a final snapshot and closes the WAL.
+shutdown that closes the store (final checkpoint, then the WAL).
 
 ### Scale and flags
 
 | Flag | Meaning | Default | Representative large value |
 |---|---|---|---|
-| `-d <dir>` | Data directory (WAL + snapshot) | *(required)* | — |
+| `-d <dir>` | Data directory (paged store: data files + WAL) | *(required)* | — |
 | `-addr <host:port>` | HTTP listen address | `:8080` | — |
 | `-scale-components <n>` | Extra synthetic `:Component` nodes | `0` (bare fixture) | `2000` |
 | `-scale-tasks <n>` | Extra synthetic `:Task` nodes | `0` | `1500` |
@@ -99,6 +100,7 @@ chains — so every maintenance query stays meaningful at scale.
 | `POST /explain` | Return the physical plan for a query (index seek vs label scan) without running it. |
 | `GET /stats`    | Node/edge counts (facts) **plus** a volatile `telemetry` object. |
 | `GET /schema`   | The live schema: labels, relationship types, property keys, indexes, constraints. |
+| `POST /checkpoint` | Force a checkpoint: write dirty pages back and advance the redo position; replies `{"checkpoint_lsn":N,"pages_flushed":N,"status":"ok"}`. |
 | `GET /healthz`  | Liveness probe. |
 
 ### Seed the graph
@@ -475,70 +477,65 @@ label and the two cardinalities); the `# ` lines are volatile **telemetry**
 (plan text and the ON/OFF timing and allocation contrast). Scanning 252 rows
 instead of 52 270 — the same result multiset — is the whole win.
 
-### Multi-label conjunction as a set intersection
+### Multi-label conjunction: smallest-label anchor on the paged engine
 
-The next step on the same shape. Rather than scanning the smallest label and
-re-checking the rest on every row, GoGraph intersects the labels' Roaring
-bitmaps — one k-way AND — and drops the residual label filter entirely, because
-the intersected bitmap already encodes the conjunction.
+On the in-memory engine the next step on the same shape is a set intersection:
+rather than scanning the smallest label and re-checking the rest on every row,
+the planner intersects the labels' Roaring bitmaps and drops the residual label
+filter. This example serves a **paged** store, and the paged store keeps no
+per-label bitmap: a label's nodes come from its token-index scan, and every
+candidate is re-read from its node record at the reader's snapshot to check its
+other labels (sprint 382 task 3458). An intersection would therefore still
+re-read every candidate of the smaller label, so it has nothing to remove. The
+paged planner anchors the conjunction on the label with the fewest nodes and
+rechecks the rest, in both regimes the demo builds:
 
-It is a **cost decision**, and the example is built to show it deciding rather
-than merely winning. It reports **both regimes**:
-
-| Regime | Pattern | Why | Outcome |
+| Regime | Pattern | Shape | Paged plan |
 |---|---|---|---|
-| **fire** | `(n:Component:NeedsReview)` | neither label contains the other, so the intersection is strictly smaller than both | intersected |
-| **veto** | `(n:Code:Repository)` | every `Repository` is `Code`, so the intersection **is** the smaller label — no rows left to remove | declines to the min-label plan above |
+| **fire** | `(n:Component:NeedsReview)` | neither label contains the other, so the conjunction is strictly smaller than both | anchored on `NeedsReview` (306) |
+| **veto** | `(n:Code:Repository)` | every `Repository` is `Code`, so the conjunction **is** the smaller label | anchored on `Repository` (12) |
 
-The layer/type hierarchy is all nesting, which is exactly the regime where an
-intersection has nothing to win. A real software house also tracks work that cuts
-**across** it — an items-awaiting-review backlog spanning a component pending code
-review, a task pending sign-off and a developer pending onboarding — so the demo
-derives a cross-cutting `:NeedsReview` marker. It derives it over a **copy** of the
-served graph: the API surface and every seeded fact stay exactly as they are, and a
-regression test pins that the served graph is never mutated.
+The layer/type hierarchy is all nesting, so the demo derives a cross-cutting
+`:NeedsReview` marker (items awaiting a review of some kind) to build the
+selective shape. It derives it over a **copy** of the served graph, a paged
+in-memory graph: the API surface and every seeded fact stay exactly as they
+are, and a regression test pins that the served graph is never mutated.
 
 ```
 $ 25_software_house_api -d "$DATA_DIR" -scale-components=2000
-bitmapintersect.fire.intersected=true
+bitmapintersect.fire.intersected=false
+bitmapintersect.fire.anchor=NeedsReview
+bitmapintersect.fire.smallest_label_anchored=true
 bitmapintersect.fire.left=Component:2012
 bitmapintersect.fire.right=NeedsReview:306
-bitmapintersect.fire.result_rows=289
-bitmapintersect.fire.strictly_fewer_rows=true        # the gate's own condition
-# bitmapintersect.fire.plan|  └─ NodeByLabelScan [NeedsReview∩Component]
-# bitmapintersect.fire.plan|  └─ NodeByLabelScan [n:NeedsReview] (est. rows=306, exact)
+bitmapintersect.fire.result_rows=288
+bitmapintersect.fire.strictly_fewer_rows=true
+# bitmapintersect.fire.plan|       └─ PagedNodeScan (est. rows=306 exact)
+# bitmapintersect.fire.plan|          └─ NodeByLabelScan [n:NeedsReview] (est. rows=306, exact)
 bitmapintersect.veto.intersected=false
+bitmapintersect.veto.anchor=Repository
+bitmapintersect.veto.smallest_label_anchored=true
 bitmapintersect.veto.left=Code:2110
 bitmapintersect.veto.right=Repository:12
 bitmapintersect.veto.result_rows=12
-bitmapintersect.veto.strictly_fewer_rows=false       # nothing to remove → declines
-# bitmapintersect.veto.plan|  └─ Filter
-# bitmapintersect.veto.plan|     └─ NodeByLabelScan [Repository]
-# bitmapintersect.fire.time_ratio_off_over_on=4.35x  # telemetry — per run and machine
-# bitmapintersect.fire.alloc_ratio_off_over_on=0.43x
-# bitmapintersect.veto.time_ratio_off_over_on=1.01x
-# bitmapintersect.veto.alloc_ratio_off_over_on=0.98x
+bitmapintersect.veto.strictly_fewer_rows=false
+# bitmapintersect.veto.plan|       └─ PagedNodeScan (est. rows=12 exact)
+# bitmapintersect.veto.plan|          └─ NodeByLabelScan [n:Repository] (est. rows=12, exact)
+# bitmapintersect.fire.time_ratio_off_over_on=1.00x  # telemetry — per run and machine
+# bitmapintersect.fire.alloc_ratio_off_over_on=0.99x
+# bitmapintersect.veto.time_ratio_off_over_on=1.06x
+# bitmapintersect.veto.alloc_ratio_off_over_on=0.99x
 ```
 
-Three things are worth reading closely.
-
-The **plan detail names the intersected labels in the order they are ANDed** —
-`[NeedsReview∩Component]`, smallest first — because the intersection copies its
-first bitmap, so starting from the cheaper one matters.
-
-The **veto arm shows no difference at all** (1.01× and 0.98×). That is the
-intended result, not a disappointing one: the gate declined, so both engines
-planned the same thing. An optimisation whose "off" switch changes nothing on the
-shapes it refuses is an optimisation that is not quietly taxing them.
-
-The **fire arm trades memory for time**: 4.35× faster, but the allocation ratio is
-**0.43×**, meaning the intersection used about 2.3× MORE bytes. It materialises a
-bitmap where the scan walks one in place, and on a fixture whose scanned label is
-only ~2 000 rows that copy is not yet amortised. The metric is named
-`alloc_ratio_off_over_on` rather than "reduction" precisely so it can report a
-number below 1 without implying a saving. At the scale the planner benchmark
-measures — 100 000-node labels — the same trade runs the other way, at 988× fewer
-allocations.
+The bare lines are deterministic **facts**: the anchor label, the two label
+cardinalities and the answer. `strictly_fewer_rows` is the in-memory gate's own
+condition (the conjunction returns fewer rows than the smaller label), which
+the fire fixture meets and the veto fixture does not, so the two regimes stay
+the shapes that gate tells apart. The `# ` lines are volatile **telemetry**:
+the physical plan (`PagedNodeScan` under a `Filter`), the logical plan with its
+exact estimate, and the contrast between an engine with the intersection
+enabled and one built with `EngineOptions.DisableBitmapIntersection`. Both
+engines plan the same thing on the paged store, so the ratios stay near 1.0×.
 
 ---
 
@@ -554,30 +551,28 @@ curl -s localhost:8080/query -d @- <<'JSON'
 {"query":"CREATE (d:Developer:People {key:'dev:zoe', name:'Zoe'})"}
 JSON
 
-kill -9 %1                       # crash: no graceful shutdown, no final snapshot
+kill -9 %1                       # crash: no graceful shutdown, no final checkpoint
 
 go run ./examples/25_software_house_api -d "$DATA_DIR" -addr :8080 &
 curl -s localhost:8080/stats     # "Developer": 7 — the seed AND dev:zoe survived
 ```
 
-On restart, recovery replays the WAL on top of the last snapshot. A graceful
-SIGTERM additionally writes a fresh snapshot to shorten the next replay. Both
-paths are covered by `cross_process_test.go`.
+On restart, recovery redoes the WAL tail after the last checkpoint (and undoes
+any transaction that never committed). A graceful SIGTERM additionally runs a
+final checkpoint, which shortens the next recovery; `POST /checkpoint` forces
+one at any time. Both restart paths are covered by `cross_process_test.go`.
 
 The **schema survives too**. The `CREATE CONSTRAINT` / `CREATE INDEX` statements
-are WAL-logged writes, and the shutdown snapshot embeds the constraint set and
-index definitions. On open the engine is built with
-`cypher.NewEngineWithOpened` over the directory opened by `store.OpenCtx`, which
-re-registers both from the recovered state and restores each backing index — so the `UNIQUE` constraint still
-rejects duplicates and the index seek still fires after a restart. Both
-`cross_process_test.go` restart paths assert this (constraint present in
-`/schema`, and a duplicate `Component.key` rejected with `409`). Using the plain
-`cypher.NewEngineWithStore` here would silently drop enforcement and revert
-index seeks to full label scans across a restart.
+are transactional writes of the store's schema records, durable like any other
+write. On open the engine is built with `cypher.NewEngineWithOpened` over the
+store opened by `store.OpenPagedCtx`, which reads the schema back from the
+store — so the `UNIQUE` constraint still rejects duplicates and the index seek
+still fires after a restart. Both `cross_process_test.go` restart paths assert
+this (constraint present in `/schema`, and a duplicate `Component.key` rejected
+with `409`).
 
-The data directory holds `wal` (the log) and `snapshot/` (manifest plus the
-CSR, labels, properties, mapper, and — once the schema is declared —
-`constraints.bin` and `indexdefs.bin` images).
+The data directory holds the paged store: `pages/` (the data files) and the
+write-ahead log (`wal`, `wal.control`, `wal.d/`).
 
 ---
 

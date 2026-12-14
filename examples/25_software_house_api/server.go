@@ -39,6 +39,7 @@ func newServer(ds *dataStore, addr string) *Server {
 	mux.HandleFunc("POST /explain", s.handleExplain)
 	mux.HandleFunc("GET /stats", s.handleStats)
 	mux.HandleFunc("GET /schema", s.handleSchema)
+	mux.HandleFunc("POST /checkpoint", s.handleCheckpoint)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
 	s.http = &http.Server{
@@ -62,21 +63,18 @@ func (s *Server) ListenAndServe() error {
 	return nil
 }
 
-// Shutdown gracefully drains in-flight requests, then flushes durable
-// state. The ordering — drain, snapshot, close WAL — lets in-flight clients
-// receive their responses and builds the final snapshot from a quiescent
-// graph. Crash-safety no longer depends on this ordering: dataStore.Close
+// Shutdown gracefully drains in-flight requests, then closes the store. The
+// ordering — drain, then close (whose final checkpoint writes every dirty
+// page back before the WAL closes) — lets in-flight clients receive their
+// responses. Crash-safety does not depend on this ordering: dataStore.Close
 // takes the store's exclusive hold itself, so it quiesces any straggler
-// write before releasing the WAL even if shutdown ordering changes. The
-// snapshot is an optimisation; durability is already guaranteed at each
+// write before the store closes even if shutdown ordering changes. The final
+// checkpoint is an optimisation; durability is already guaranteed at each
 // commit.
 func (s *Server) Shutdown(ctx context.Context) error {
 	var errs []error
 	if err := s.http.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("http shutdown: %w", err))
-	}
-	if err := s.ds.snapshotNow(); err != nil {
-		errs = append(errs, fmt.Errorf("final snapshot: %w", err))
 	}
 	if err := s.ds.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("close store: %w", err))

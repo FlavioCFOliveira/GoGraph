@@ -178,9 +178,10 @@ func assertCSROrdering(t *testing.T, out string, facts map[string]int64, cfg con
 		t.Errorf("hub.reverse_expand_rows = %d, want > 0", rows)
 	}
 
-	// The snapshot footprint must be per-arc sane: three uint64 arrays over
-	// Size() arcs plus Order()+1 offsets, so 8 B/arc is the floor and the
-	// offsets push it a little above.
+	// The per-arc footprint is exact: an edge and a handle, one uint64 each. The
+	// offsets array is sized by the store's node-id high-water mark, which is not
+	// a function of the graph, so it is telemetry and not asserted here.
+	mustContain(t, out, "csr.arc_bytes_per_arc=16.0")
 	// Every slot carries a stable identity since rmp #2317, whatever route created
 	// it, so the handle column is present even for a graph built with plain AddEdge.
 	mustContain(t, out, "csr.has_handles=true")

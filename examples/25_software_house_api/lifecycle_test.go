@@ -24,9 +24,9 @@ func writeOne(t *testing.T, ds *dataStore, cypher string) {
 	}
 }
 
-// TestLifecycleSnapshotSurvives proves committed state survives a
-// close/reopen when a snapshot is taken before closing.
-func TestLifecycleSnapshotSurvives(t *testing.T) {
+// TestLifecycleCheckpointSurvives proves committed state survives a
+// close/reopen when a checkpoint is forced before closing.
+func TestLifecycleCheckpointSurvives(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 
@@ -38,8 +38,8 @@ func TestLifecycleSnapshotSurvives(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	writeOne(t, ds1, "CREATE (d:Developer:People {key:'dev:zoe', name:'Zoe'})")
-	if err := ds1.snapshotNow(); err != nil {
-		t.Fatalf("snapshot: %v", err)
+	if _, err := ds1.checkpointNow(ctx); err != nil {
+		t.Fatalf("checkpoint: %v", err)
 	}
 	if err := ds1.Close(); err != nil {
 		t.Fatalf("close #1: %v", err)
@@ -51,16 +51,18 @@ func TestLifecycleSnapshotSurvives(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ds2.Close() })
 	if !hasSeed(ds2.graph) {
-		t.Error("seed did not survive snapshot reopen")
+		t.Error("seed did not survive checkpoint reopen")
 	}
 	if n, _ := queryRows(t, ds2, "MATCH (n:Developer) RETURN n", nil); n != 7 {
-		t.Errorf("Developer count after snapshot reopen = %d, want 7", n)
+		t.Errorf("Developer count after checkpoint reopen = %d, want 7", n)
 	}
 }
 
 // TestLifecycleWALReplaySurvives proves committed state survives a
-// close/reopen with NO explicit snapshot: recovery replays the WAL on top
-// of the initial empty snapshot.
+// close/reopen with NO explicit checkpoint: only the close's final
+// checkpoint and the WAL carry the seed and the write. (Recovery that redoes
+// the WAL after a kill -9, with no final checkpoint, is proven by the
+// cross-process test.)
 func TestLifecycleWALReplaySurvives(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -73,7 +75,8 @@ func TestLifecycleWALReplaySurvives(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	writeOne(t, ds1, "CREATE (d:Developer:People {key:'dev:zoe', name:'Zoe'})")
-	// No snapshotNow: only the WAL carries the seed + the write.
+	// No checkpointNow: the close's final checkpoint and the WAL carry the
+	// seed and the write.
 	if err := ds1.Close(); err != nil {
 		t.Fatalf("close #1: %v", err)
 	}
