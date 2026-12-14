@@ -2,9 +2,11 @@ package undo
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime/pprof"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1079,7 +1081,7 @@ func (p *Purger) loadPage(ctx context.Context, page uint64, i int, fresh bool) (
 func (p *Purger) frameAt(page uint64, off, lower int) (int, Kind, error) {
 	w := p.img[off/8]
 	n := int(w >> 32)
-	if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off || p.img[(off+n)/8-1] != uint64(n) { //nolint:gosec // G115: n > 0.
+	if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off || p.img[(off+n)/8-1] != uint64(n) {
 		return 0, 0, p.s.fail(corruptPage(page, "undo record frame out of range"))
 	}
 	return n, Kind(w), nil //nolint:gosec // G115: kind byte extraction by design.
@@ -1090,10 +1092,7 @@ func (p *Purger) frameAt(page uint64, off, lower int) (int, Kind, error) {
 func (p *Purger) decodeAt(page uint64, off, n, i int) (Record, error) {
 	b := p.recBytes[:n]
 	for k := range n / 8 {
-		v := p.img[off/8+k]
-		for j := range 8 {
-			b[8*k+j] = byte(v >> (8 * j))
-		}
+		binary.LittleEndian.PutUint64(b[8*k:], p.img[off/8+k])
 	}
 	r, err := decodeRecord(b, MakePtr(page, uint16(off)), uint32(i)) //nolint:gosec // G115: off < PageSize, i < MaxStreams.
 	if err != nil {
@@ -1177,7 +1176,7 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 	if err != nil {
 		return err
 	}
-	ptr := MakePtr(hdrPage, uint16(hdrOff)) //nolint:gosec // G115: hdrOff < PageSize.
+	ptr := MakePtr(hdrPage, uint16(hdrOff))
 	if ps.tx != ptr || ps.txid != r.TxID {
 		ps.tx, ps.txid, ps.walk, ps.end, ps.endSeq, ps.done = ptr, r.TxID, 0, 0, 0, false
 	}
@@ -1454,11 +1453,7 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 		if !ok {
 			return 0, s.fail(corruptPage(page, "undo page outside the space map"))
 		}
-		known := false
-		for k := range nmaps {
-			known = known || maps[k] == mapPage
-		}
-		if !known {
+		if !slices.Contains(maps[:nmaps], mapPage) {
 			if nmaps == advanceMaxMaps {
 				break
 			}
@@ -1489,7 +1484,7 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 	if n > 0 {
 		ps.freeFrom, ps.freeSeq = page, seq
 		s.addLivePages(-int64(n))
-		p.pagesFreed.Add(uint64(n)) //nolint:gosec // G115: n > 0.
+		p.pagesFreed.Add(uint64(n))
 		metrics.IncCounter("undo.purge.pages_freed", uint64(n))
 	}
 	if newHead != 0 {
@@ -1506,6 +1501,9 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 // exclusive latches of the directory page (when newHead is set) and the
 // space-map pages of frees, taken in ascending page order (format §15.1).
 func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr, newSeq uint64, frees []freePage, maps []uint64) error {
+	if i < 0 || i >= MaxStreams {
+		return fmt.Errorf("%w: undo stream %d out of range", ErrInvalidConfig, i)
+	}
 	s, ps := p.s, &p.streams[i]
 	dirPage, dirOff := DirLocation(i)
 	var pages [1 + advanceMaxMaps]uint64
@@ -1597,9 +1595,9 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		o.Reset()
 		if pages[k] == dirPage && newHead != 0 {
 			var b [8]byte
-			putLE64(b[:], uint64(newHead))
+			binary.LittleEndian.PutUint64(b[:], uint64(newHead))
 			o.Put(uint16(dirOff), b[:]) //nolint:gosec // G115: dirOff < PageSize.
-			putLE64(b[:], newSeq)
+			binary.LittleEndian.PutUint64(b[:], newSeq)
 			o.Put(uint16(dirOff+16), b[:]) //nolint:gosec // G115: dirOff+16 < PageSize.
 			continue
 		}
@@ -1618,11 +1616,10 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		p.changes = append(p.changes, pagecache.PageChange{Ops: ob, Frame: frames[k]})
 	}
 	var body [advanceBodyBytes]byte
-	body[0], body[1] = byte(i), byte(i>>8)
-	nf := uint32(len(frees)) //nolint:gosec // G115: len(frees) <= advanceMaxPages.
-	body[4], body[5], body[6], body[7] = byte(nf), byte(nf>>8), byte(nf>>16), byte(nf>>24)
-	putLE64(body[8:], uint64(newHead))
-	putLE64(body[16:], newSeq)
+	binary.LittleEndian.PutUint16(body[0:], uint16(i))
+	binary.LittleEndian.PutUint32(body[4:], uint32(len(frees))) //nolint:gosec // G115: len(frees) <= advanceMaxPages.
+	binary.LittleEndian.PutUint64(body[8:], uint64(newHead))
+	binary.LittleEndian.PutUint64(body[16:], newSeq)
 	p.main = wal.AppendPurgeMain(p.main[:0], wal.PurgeAdvance, body[:])
 
 	// Apply and log.
@@ -1650,14 +1647,6 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	}
 	crashpoint.Breakpoint(CrashpointAdvanceLogged)
 	return nil
-}
-
-// putLE64 stores v little-endian in b[:8].
-func putLE64(b []byte, v uint64) {
-	_ = b[7]
-	for k := range 8 {
-		b[k] = byte(v >> (8 * k))
-	}
 }
 
 // The heap of streams with an ended head transaction, keyed by ps.key (then

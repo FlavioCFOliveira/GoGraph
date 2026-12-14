@@ -63,12 +63,15 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v lpg.PropertyValue, 
 	if err != nil {
 		return err
 	}
-	if err := w.begin(ctx, p.x, undo.IndexInsertBytes(len(key))); err != nil {
+	if err := w.begin(ctx, undo.IndexInsertBytes(len(key))); err != nil {
 		return err
 	}
 	defer w.end(p.x)
 	mu := p.x.lockEntity(p.def.Entity, id)
 	defer mu.Unlock()
+	if err := w.takeCredits(ctx, p.x); err != nil {
+		return err
+	}
 	w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: key}
 	err = p.tree.Insert(ctx, btree.Entry{Key: key, Flags: flags}, &w.log)
 	w.log.AbandonFill()

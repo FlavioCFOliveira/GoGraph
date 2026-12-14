@@ -35,7 +35,8 @@ import (
 // entry runs under one of freeIDStripes mutexes per id kind, chosen by the
 // entry key, held from the read of the entry until its record is logged. No
 // page latch is held when a stripe is taken, so stripes never form a cycle
-// with the latch order (§15.1). Returned never-live ids are logged as SYS
+// with the latch order (§15.1), and a taker or returner takes its WAL credits
+// after its stripe, so no stripe waiter holds credits. Returned never-live ids are logged as SYS
 // ID_RETURN (sysKind 8; storage format amendment, sprint 382 DECISION 542,
 // task 3436), distinct from ID_TAKE; redo is generic over the blocks.
 
@@ -260,13 +261,16 @@ func (f *FreeIDs) firstEntry(ctx context.Context, ki int, from uint64) (uint64, 
 // record and appends their ids to dst. took is false when the entry is empty
 // by now.
 func (f *FreeIDs) takeEntry(ctx context.Context, ki int, entry uint64, maxIDs int, dst []uint64) ([]uint64, uint64, bool, error) {
+	// The stripe before the credits: no taker waits for a stripe while it
+	// holds credits (the stripe/credit inversion of sprint 382 task 3484,
+	// FINDINGs 5344 and 5362).
+	mu := f.lockEntry(ki, entry)
+	defer mu.Unlock()
 	r, err := f.sysLogger(ctx, wal.SysIDTake)
 	if err != nil {
 		return dst, 0, false, err
 	}
 	defer f.done(r)
-	mu := f.lockEntry(ki, entry)
-	defer mu.Unlock()
 	set, present, err := f.bitset(ctx, ki, entry)
 	if err != nil || !present {
 		return dst, 0, false, err
@@ -319,13 +323,13 @@ func (f *FreeIDs) Return(ctx context.Context, kind pagefile.IDKind, ids []uint64
 
 // returnEntry sets the bits add of entry in one SYS ID_RETURN record.
 func (f *FreeIDs) returnEntry(ctx context.Context, ki int, entry, add uint64) error {
+	mu := f.lockEntry(ki, entry) // before the credits, as in takeEntry
+	defer mu.Unlock()
 	r, err := f.sysLogger(ctx, wal.SysIDReturn)
 	if err != nil {
 		return err
 	}
 	defer f.done(r)
-	mu := f.lockEntry(ki, entry)
-	defer mu.Unlock()
 	set, present, err := f.bitset(ctx, ki, entry)
 	if err != nil {
 		return err

@@ -13,8 +13,10 @@ package mvccwrite
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // coalesceFloor is how much lower syncs-per-commit must be at [gateWriters] than
@@ -69,7 +71,11 @@ func TestWALGroupCommit_FsyncsPerCommitFall(t *testing.T) {
 
 	measure := func(writers int) float64 {
 		t.Helper()
-		r := newRig(t, wiringWAL)
+		// A fixed 2 ms fsync: coalescing needs committers to arrive during a
+		// leader's fsync, a window the RAM drive's ~12 µs fsync removes —
+		// under the race detector the arms then measured ~1.0 fsyncs per
+		// commit with the mechanism intact (task 3484, FINDING 5408).
+		r := newWALRig(t, wal.NewSyncLatency(1, 2*time.Millisecond, 2*time.Millisecond))
 		defer func() { _ = r.close() }()
 		if r.wr == nil {
 			t.Fatal("the WAL wiring did not expose its writer")

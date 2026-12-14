@@ -232,7 +232,13 @@ type CursorSource[W any] struct {
 	trav *kernel.RelTraversalCursor
 	rel  *kernel.RelCursor // weight reads without the D18 copy; nil otherwise
 
-	ctx  context.Context // of the open iteration
+	// ctx is the context of the iteration opened by the last Out or In: start
+	// sets it and walk, which runs synchronously inside the caller's range
+	// loop, reads it. It is a field rather than a parameter because the
+	// iterator s.seq is built once, so that an Out or In call allocates no
+	// closure on the search hot path; the source is single-goroutine, so no
+	// other call observes it.
+	ctx  context.Context //nolint:containedctx // per-iteration context of a single-goroutine source; see the field comment
 	node graph.NodeID
 	dir  record.Direction
 	busy bool

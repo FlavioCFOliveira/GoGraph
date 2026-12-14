@@ -186,26 +186,34 @@ func newRig(tb testing.TB, w wiring) *rig {
 	case wiringMem:
 		return &rig{eng: cypher.NewEngine(fixture.TestStringGraph(tb)), close: func() error { return nil }}
 	case wiringWAL:
-		o, err := store.OpenPagedCtx(context.Background(), filepath.Join(tb.TempDir(), "db"), fixture.StoreOptions(nil), nil)
-		if err != nil {
-			tb.Fatalf("store.OpenPagedCtx: %v", err)
-		}
-		var once sync.Once
-		var cerr error
-		closeDB := func() error {
-			once.Do(func() { cerr = o.Close() })
-			return cerr
-		}
-		tb.Cleanup(func() { // close before the directory is removed (rmp #3095)
-			if err := closeDB(); err != nil {
-				tb.Errorf("store close: %v", err)
-			}
-		})
-		return &rig{eng: cypher.NewEngine(o.Graph()), close: closeDB, wr: o.WAL()}
+		return newWALRig(tb, nil)
 	default:
 		tb.Fatalf("unknown wiring %q", w)
 		return nil
 	}
+}
+
+// newWALRig is the wiringWAL rig whose WAL fsyncs are delayed by lat (nil for
+// none): a test of fsync coalescing needs the fsync window of a real device,
+// which the RAM drive's microsecond fsync removes.
+func newWALRig(tb testing.TB, lat *wal.SyncLatency) *rig {
+	tb.Helper()
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(tb.TempDir(), "db"), fixture.StoreOptions(lat), nil)
+	if err != nil {
+		tb.Fatalf("store.OpenPagedCtx: %v", err)
+	}
+	var once sync.Once
+	var cerr error
+	closeDB := func() error {
+		once.Do(func() { cerr = o.Close() })
+		return cerr
+	}
+	tb.Cleanup(func() { // close before the directory is removed (rmp #3095)
+		if err := closeDB(); err != nil {
+			tb.Errorf("store close: %v", err)
+		}
+	})
+	return &rig{eng: cypher.NewEngine(o.Graph()), close: closeDB, wr: o.WAL()}
 }
 
 // createStmt is the unit of work: one autocommit transaction that appends one

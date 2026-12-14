@@ -42,12 +42,15 @@ func (t *TokenIndex) Entity() Entity { return t.entity }
 // the stripe of id's range, page I/O, undo space and WAL credits, honouring
 // ctx; it fails with the errors of the undo handle, the tree and the WAL.
 func (t *TokenIndex) Add(ctx context.Context, w *Writer, token uint32, id uint64) error {
-	if err := w.begin(ctx, t.x, undo.IndexBitBytes); err != nil {
+	if err := w.begin(ctx, undo.IndexBitBytes); err != nil {
 		return err
 	}
 	defer w.end(t.x)
 	mu := t.x.lockEntity(t.entity, id)
 	defer mu.Unlock()
+	if err := w.takeCredits(ctx, t.x); err != nil {
+		return err
+	}
 	key := TokenKey(&w.tok, token, id)
 	cur, found, err := t.bitset(ctx, key, &w.val)
 	if err != nil {

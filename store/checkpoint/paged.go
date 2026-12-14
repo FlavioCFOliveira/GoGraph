@@ -118,6 +118,14 @@ const (
 	DefaultPagedInterval = time.Second
 	// minPagedInterval bounds the derived poll interval from below.
 	minPagedInterval = time.Millisecond
+	// sizePollInterval bounds the derived poll interval from above while the
+	// size trigger is armed (WALBytes > 0): the trigger is a check of the
+	// WAL insert position, so it must not wait for the age trigger's pace —
+	// MaxAge/4 is 75 s at the default 5-minute MaxAge, long enough for the
+	// log to grow GiBs past WALBytes (sprint 382 task 3484, FINDING 5349). At
+	// this pace the log overshoots WALBytes by at most what it grows in
+	// 100 ms; an idle poll is one atomic load.
+	sizePollInterval = 100 * time.Millisecond
 	// paceSlack is the lead over the rate limit tolerated before the flush
 	// sleeps: shorter sleeps cost more in timer overhead than they smooth.
 	paceSlack = time.Millisecond
@@ -176,7 +184,8 @@ type PagedConfig struct {
 	// trigger.
 	WALBytes int64
 	// Interval is the trigger poll interval; 0 selects MaxAge/4 (at least
-	// 1 ms) or [DefaultPagedInterval] when MaxAge is 0.
+	// 1 ms) or [DefaultPagedInterval] when MaxAge is 0, and at most 100 ms
+	// when WALBytes is set, so the size trigger fires promptly.
 	Interval time.Duration
 	// RateBytesPerSec bounds the page write-back rate of a background
 	// checkpoint (D27, CheckpointRateBytesPerSec; sprint DECISION 553): one
@@ -309,6 +318,9 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 		interval = DefaultPagedInterval
 		if cfg.MaxAge > 0 {
 			interval = max(cfg.MaxAge/4, minPagedInterval)
+		}
+		if cfg.WALBytes > 0 {
+			interval = min(interval, sizePollInterval)
 		}
 	}
 	label := cfg.Label

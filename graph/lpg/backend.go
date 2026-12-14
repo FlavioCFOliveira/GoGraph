@@ -52,8 +52,9 @@ type Backend[N comparable, W any] interface {
 	// EndRead releases a snapshot BeginRead returned; nil is ignored.
 	EndRead(s *Snapshot)
 	// PagedView returns the backend's read view bound to s — a value that
-	// implements the Cypher paged read seam — or, for a nil s, a view that
-	// reads the newest committed state at each call. For a snapshot its
+	// implements the Cypher paged read seam — or nil for a nil s: a view of
+	// the newest committed state would read without a registered snapshot,
+	// which the backend's reclamation may overtake. For a snapshot its
 	// BeginRead opened it returns the same view at every call, so the read
 	// failures recorded through it and the snapshot's revocation are seen by
 	// every reader of s.
@@ -105,9 +106,10 @@ func (g *Graph[N, W]) AttachBackend(b Backend[N, W]) error {
 // [New]. Safe for concurrent use.
 func (g *Graph[N, W]) Backend() Backend[N, W] { return g.backend }
 
-// Paged returns the backend's read view of the newest committed state (see
-// [Backend.PagedView]), or nil for a graph without a backend. Safe for
-// concurrent use.
+// Paged returns what the backend's [Backend.PagedView] returns for a nil
+// snapshot — nil, since a view needs a registered snapshot — and nil for a
+// graph without a backend. A reader that needs a view opens a snapshot and
+// uses [ReadView.Paged]. Safe for concurrent use.
 func (g *Graph[N, W]) Paged() any {
 	if g.backend == nil {
 		return nil

@@ -336,7 +336,7 @@ func aStarSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, d
 			}
 			cand := g + a.Weight
 			e, known := m[a.To]
-			if known && !(cand < e.dist) {
+			if known && cand >= e.dist {
 				continue
 			}
 			hNb := h(a.To)

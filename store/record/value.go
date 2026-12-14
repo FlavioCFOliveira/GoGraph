@@ -176,9 +176,9 @@ func appendList(dst []byte, v lpg.PropertyValue) ([]byte, error) {
 // prefixLength inserts, at dst[mark], the uvarint length of dst[mark:], moving
 // those bytes up. It allocates only when dst must grow by the prefix.
 func prefixLength(dst []byte, mark int) []byte {
-	n := len(dst) - mark
+	n := len(dst[mark:])
 	var hdr [binary.MaxVarintLen64]byte
-	h := binary.PutUvarint(hdr[:], uint64(n))
+	h := binary.PutUvarint(hdr[:], uint64(len(dst[mark:])))
 	dst = append(dst, hdr[:h]...)
 	copy(dst[mark+h:], dst[mark:mark+n])
 	copy(dst[mark:], hdr[:h])
@@ -270,10 +270,10 @@ func lengthPrefixed(b []byte) (body []byte, n int, err error) {
 	if h <= 0 {
 		return nil, 0, corrupt("malformed length")
 	}
-	if l > MaxValueBytes || l > uint64(len(b)-h) {
+	if l > MaxValueBytes || l > uint64(len(b[h:])) {
 		return nil, 0, corrupt("length overruns its buffer")
 	}
-	end := h + int(l) //nolint:gosec // G115: l <= len(b)-h checked above
+	end := h + int(l)
 	return b[h:end:end], end, nil
 }
 
@@ -307,7 +307,7 @@ func parseList(b []byte, build bool) (lpg.PropertyValue, int, error) {
 	if off <= 0 {
 		return lpg.PropertyValue{}, 0, corrupt("malformed list count")
 	}
-	if count > uint64(len(b)-off)/minListElemBytes {
+	if count > uint64(len(b[off:]))/minListElemBytes {
 		return lpg.PropertyValue{}, 0, corrupt("list count overruns its buffer")
 	}
 	var elems []lpg.PropertyValue

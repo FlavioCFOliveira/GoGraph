@@ -18098,7 +18098,15 @@ type nodeScalarUse struct {
 	//                carrying Labels; the property map is skipped.
 	// needsKeyNames— keys(x): reads only the property KEY set, never the values, so
 	//                the key-only placeholder map is built and value boxing skipped.
-	needsIDOnly    bool
+	needsIDOnly bool
+	// identityCmp and idExtract record which use set needsIDOnly: a bare
+	// operand of `=` / `<>` (identityCmp) or the argument of id() /
+	// elementId() (idExtract), which type-switch on a concrete entity. A node
+	// read only through identityCmp is bound, on the pooled predicate path, to
+	// a lazy node from the row arena instead of a boxed minimal NodeValue
+	// ([nodeScalarUse.identityOnly]).
+	identityCmp    bool
+	idExtract      bool
 	needsType      bool
 	needsEndpoint  bool
 	needsLabelList bool
@@ -18142,6 +18150,20 @@ type nodeScalarUse struct {
 // functions (fnLabels/fnKeys/fnID) type-switch on a concrete Node/Relationship.
 func (u *nodeScalarUse) hasScalarFnNeed() bool {
 	return u.needsIDOnly || u.needsType || u.needsEndpoint || u.needsLabelList || u.needsKeyNames
+}
+
+// identityOnly reports whether the expression reads the variable only as a bare
+// operand of `=` / `<>` (rmp #3319). Such an operand is read only through
+// Equal, and [expr.LazyNodeValue.Equal] answers exactly as [expr.NodeValue.Equal]
+// for every operand kind (node, lazy node, integer id, anything else, null), so
+// a lazy node drawn from the pooled row arena replaces the boxed minimal
+// NodeValue, whose interface conversion allocated once per operand per row
+// (sprint 382 task 3484, FINDING 5411: two allocations per row of the
+// triangle query's closing-node filter).
+func (u *nodeScalarUse) identityOnly() bool {
+	return u.identityCmp && !u.idExtract && !u.needsWholeNode && !u.needsLabels &&
+		!u.needsType && !u.needsEndpoint && !u.needsLabelList && !u.needsKeyNames &&
+		len(u.keys) == 0 && len(u.presenceKeys) == 0
 }
 
 // analyseNodeScalarUse walks a read-only expression and classifies how each
@@ -18259,7 +18281,8 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 				// it as a minimal boxed entity, never as a raw id: see the field.
 				for _, op := range [2]ast.Expression{v.Left, v.Right} {
 					if rv, ok := op.(*ast.Variable); ok {
-						get(rv.Name).needsIDOnly = true
+						u := get(rv.Name)
+						u.needsIDOnly, u.identityCmp = true, true
 						continue
 					}
 					walk(op)
@@ -18561,7 +18584,8 @@ func classifyFieldExtractor(v *ast.FunctionInvocation, get func(string) *nodeSca
 	}
 	switch strings.ToLower(v.Name) {
 	case "id", "elementid":
-		get(rv.Name).needsIDOnly = true
+		u := get(rv.Name)
+		u.needsIDOnly, u.idExtract = true, true
 	case "type":
 		get(rv.Name).needsType = true
 	case "startnode", "endnode":
@@ -19634,6 +19658,10 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 			// cannot enumerate labels or keys, and fnLabels/fnKeys/fnID
 			// type-switch on a concrete Node anyway. Build a concrete partial
 			// NodeValue carrying exactly the requested fields instead.
+			if arena != nil && use.identityOnly() && b.kind&bindEntityKinds == 0 {
+				slots[i] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
+				continue
+			}
 			if !use.needsWholeNode && use.hasScalarFnNeed() {
 				if pv, ok := buildPartialNodeValueForFn(row[colIdx], g, use); ok {
 					slots[i] = pv

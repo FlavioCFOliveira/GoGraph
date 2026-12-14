@@ -354,19 +354,29 @@ type Writer struct {
 	val     [tokenValueBytes]byte
 }
 
-// begin takes the record's undo reservation of n bytes and its WAL credits,
-// holding no latch and no stripe (§15.1, 3390 C8).
-func (w *Writer) begin(ctx context.Context, x *Indexes, n int) error {
+// begin takes the record's undo reservation of n bytes, holding no latch and
+// no stripe (§15.1). A reservation that links a new undo page takes and
+// returns the transaction's own WAL credits inside it, so begin returns
+// holding no credits.
+func (w *Writer) begin(ctx context.Context, n int) error {
 	if w == nil || w.Tx == nil {
 		return fmt.Errorf("%w: an index write needs the transaction's undo handle", ErrInvalidConfig)
 	}
-	if err := w.Tx.Reserve(ctx, n); err != nil {
-		return err
-	}
+	return w.Tx.Reserve(ctx, n)
+}
+
+// takeCredits takes the record's WAL credits. The caller holds the stripes of
+// the write and no latch (§15.1, 3390 C8). Credits are taken after the
+// stripe, never before it, as rollback ([Indexes.UndoBit],
+// [Indexes.UndoInsert]) and purge ([Purger]) take theirs: no goroutine then
+// waits for a stripe while it holds credits. Taken before the stripe, they
+// formed a cycle with the bounded credit pool — every holder waiting for the
+// stripe whose holder, splitting a leaf, waited for credits to come back —
+// and hung the writers at 1024 goroutines (sprint 382 task 3484, FINDINGs
+// 5344 and 5362).
+func (w *Writer) takeCredits(ctx context.Context, x *Indexes) error {
 	if need := recordCredits - w.credits.Bytes(); need > 0 {
-		if err := x.wal.AcquireCredits(ctx, &w.credits, need); err != nil {
-			return err
-		}
+		return x.wal.AcquireCredits(ctx, &w.credits, need)
 	}
 	return nil
 }

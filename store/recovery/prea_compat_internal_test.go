@@ -148,6 +148,15 @@ func (s *slotMissingCounter) IncCounter(name string, d uint64) {
 	s.n[name] += d
 	s.mu.Unlock()
 }
+
+// get reads the count of name under the lock: the vacuum goroutine of the
+// graph the refused commits woke may still be incrementing counters.
+func (s *slotMissingCounter) get(name string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n[name]
+}
+
 func (*slotMissingCounter) ObserveLatency(string, time.Duration) {}
 func (*slotMissingCounter) SetGauge(string, float64)             {}
 
@@ -219,7 +228,7 @@ func TestReplay_ByHandleFrameWithoutSlot_IsCountedNoOp(t *testing.T) {
 	if !res.IsClean() {
 		t.Fatalf("recovery not clean: %v", res.TailErr)
 	}
-	if got := cnt.n["store.recovery.applyOp.byHandleSlotMissing"]; got != 0 {
+	if got := cnt.get("store.recovery.applyOp.byHandleSlotMissing"); got != 0 {
 		t.Fatalf("byHandleSlotMissing = %d, want 0: a refused commit logs nothing", got)
 	}
 	got := res.Graph.EdgePropertiesByHandle("a", "b", h)
@@ -244,7 +253,7 @@ func TestReplay_ByHandleFrameWithoutSlot_IsCountedNoOp(t *testing.T) {
 	if !applyOpCodec[string, int64](res.Graph, frame(txn.OpSetEdgePropertyByHandle, "ghost", &ghost, h+7), codec, nil, newTouchSet(), nil) {
 		t.Fatal("a Set frame naming no slot was refused; it must be a counted no-op")
 	}
-	if got := cnt.n["store.recovery.applyOp.byHandleSlotMissing"]; got != 1 {
+	if got := cnt.get("store.recovery.applyOp.byHandleSlotMissing"); got != 1 {
 		t.Fatalf("byHandleSlotMissing = %d after the Set frame, want 1", got)
 	}
 	if next := res.Graph.NextEdgeHandle(); next <= h+7 {
@@ -253,7 +262,7 @@ func TestReplay_ByHandleFrameWithoutSlot_IsCountedNoOp(t *testing.T) {
 	if !applyOpCodec[string, int64](res.Graph, frame(txn.OpDelEdgePropertyByHandle, "k", nil, h+9), codec, nil, newTouchSet(), nil) {
 		t.Fatal("a Del frame naming no slot was refused; it must be a counted no-op")
 	}
-	if got := cnt.n["store.recovery.applyOp.byHandleSlotMissing"]; got != 2 {
+	if got := cnt.get("store.recovery.applyOp.byHandleSlotMissing"); got != 2 {
 		t.Fatalf("byHandleSlotMissing = %d after the Del frame, want 2", got)
 	}
 	if got := res.Graph.EdgePropertiesByHandle("a", "b", h); len(got) != 2 {

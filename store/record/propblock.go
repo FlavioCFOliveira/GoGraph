@@ -47,11 +47,13 @@ type ChainLoader interface {
 // and are released by its rollback.
 func EncodeProps(ctx context.Context, dst []byte, props []Prop, sp Spiller) ([]byte, error) {
 	base := len(dst)
+	var prev uint32
 	for i := range props {
 		p := &props[i]
-		if i > 0 && p.Key <= props[i-1].Key {
+		if i > 0 && p.Key <= prev {
 			return dst[:base], ErrInvalidProps
 		}
+		prev = p.Key
 		dst = binary.AppendUvarint(dst, uint64(p.Key))
 		start := len(dst)
 		var err error
@@ -205,7 +207,7 @@ func parseEntry(b []byte) (PropEntry, int, error) {
 	if off >= len(b) {
 		return PropEntry{}, 0, corrupt("property entry without a value")
 	}
-	e := PropEntry{Key: uint32(key)} //nolint:gosec // G115: key <= MaxUint32 checked above
+	e := PropEntry{Key: uint32(key)}
 	kb := b[off]
 	off++
 	e.Kind = Kind(kb &^ outOfLine)

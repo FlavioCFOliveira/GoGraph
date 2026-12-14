@@ -370,7 +370,7 @@ func bellmanFordSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], 
 			cand := dv + w
 			assertNoRelaxOverflow(dv, w, cand)
 			e, known := m[a.To]
-			if known && !(cand < e.dist) {
+			if known && cand >= e.dist {
 				continue
 			}
 			if !known {

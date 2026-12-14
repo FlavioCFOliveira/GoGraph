@@ -424,6 +424,14 @@ func TestPagedTriggers(t *testing.T) {
 			commitNodes(t, s.g, 40, 2000)
 			waitFor(t, 10*time.Second, "the WAL-size trigger", func() bool { return cp.Stats().Checkpoints > 0 })
 		}},
+		{"wal bytes with the default age", checkpoint.PagedConfig{WALBytes: 64 << 10, MaxAge: 5 * time.Minute}, func(t *testing.T, s *store, cp *checkpoint.Paged) {
+			// No Interval: the poll derived from MaxAge alone was MaxAge/4
+			// = 75 s, so the size trigger waited that long whatever the log
+			// grew (task 3484 FINDING 5349). It must fire within the size
+			// poll interval of the log crossing WALBytes.
+			commitNodes(t, s.g, 40, 2000)
+			waitFor(t, 5*time.Second, "the WAL-size trigger at the default age", func() bool { return cp.Stats().Checkpoints > 0 })
+		}},
 		{"max age", checkpoint.PagedConfig{MaxAge: 30 * time.Millisecond}, func(t *testing.T, s *store, cp *checkpoint.Paged) {
 			commitNodes(t, s.g, 2, 10)
 			waitFor(t, 10*time.Second, "the age trigger", func() bool { return cp.Stats().Checkpoints > 0 })

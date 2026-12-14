@@ -307,7 +307,7 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		degHist := degreeHistogram(t, g)
+		degHist := lfrDegreeHistogram(t, g)
 		gamma, ok := fitTruncatedPowerLawMLE(degHist, degKMin, maxDeg)
 		if ok {
 			t.Logf("seed=%d: gamma_hat = %.3f (target %.3f, |diff| = %.3f)", s, gamma, gammaTarget, math.Abs(gamma-gammaTarget))
@@ -334,6 +334,28 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 	if betaPasses < 4 {
 		t.Fatalf("beta fit within +/- 5%% of %.2f held for only %d/%d seeds, want >= 4", betaTarget, betaPasses, seeds)
 	}
+}
+
+// lfrDegreeHistogram returns hist[k] = number of nodes of LFR degree k. LFR
+// is an undirected model, and the store keeps each realised pair as one
+// directed relationship (min, max) (every stored graph is a directed
+// multigraph), so a node's LFR degree is its out-degree plus its in-degree:
+// every unique undirected pair counts once at each endpoint. Counting
+// out-neighbours alone ([degreeHistogram]) keeps only the neighbours with a
+// larger id — a thinning that depends on the node id and on nothing in the
+// model — and measured gamma 3.42–3.60 on a degree sequence whose own fit is
+// 2.96–3.07 (sprint 382 task 3505).
+func lfrDegreeHistogram(t fataler, g *lpg.Graph[int, int64]) map[int]int {
+	deg := make([]int, len(nodeKeys(t, g, 0)))
+	for p := range uniqueUndirectedPairs(t, g) {
+		deg[p[0]]++
+		deg[p[1]]++
+	}
+	hist := make(map[int]int)
+	for _, k := range deg {
+		hist[k]++
+	}
+	return hist
 }
 
 // fitTruncatedPowerLawMLE estimates the exponent alpha of a
@@ -555,7 +577,7 @@ func lfrCountInterEdges(t fataler, g *lpg.Graph[int, int64], n int) (edges, inte
 // soak-layer extensions (P50, P95 degree, etc.) can reuse the
 // degree-sorted slice without rebuilding it from scratch.
 func lfrDegreeSliceSummary(t fataler, g *lpg.Graph[int, int64]) (minDeg, maxDeg, count int) {
-	hist := degreeHistogram(t, g)
+	hist := lfrDegreeHistogram(t, g)
 	if len(hist) == 0 {
 		return 0, 0, 0
 	}
