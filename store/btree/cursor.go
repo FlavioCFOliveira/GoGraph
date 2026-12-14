@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 )
@@ -122,6 +123,15 @@ func copyFrame(r *fref, img *[PageSize]byte) {
 	}
 }
 
+// copyWords copies words [from, to) of a frame into img at the same offsets,
+// with atomic loads (§1.3); the range is clamped to the page.
+func copyWords(w []uint64, img *[PageSize]byte, from, to int) {
+	from, to = max(from, 0), min(to, pageWords)
+	for i := from; i < to; i++ {
+		le.PutUint64(img[8*i:], atomic.LoadUint64(&w[i]))
+	}
+}
+
 // ---- cursor ----
 
 // Cursor iterates the entries of a tree in ascending key order over a range
@@ -131,6 +141,14 @@ func copyFrame(r *fref, img *[PageSize]byte) {
 // concurrent split or merge) it re-descends from the last key returned. Every
 // entry it returns was present in the tree when its leaf was copied; entries
 // inserted or deleted concurrently may or may not be seen.
+//
+// The leaf a seek lands on is not copied whole (sprint 382 decision D594): the
+// seek searches it in place with atomic loads, as [Tree.Get] does, and Next
+// copies one entry at a time into the private image, at its page offset,
+// validating the leaf's frame version after each copy. A copy that fails
+// validation (the leaf changed or was evicted since the seek) re-seeks from
+// the last key returned, and the cursor then copies whole leaves, as it does
+// for every leaf it reaches by moving right, so a hot leaf cannot starve it.
 //
 // A Cursor is owned by one goroutine and is not safe for concurrent use. Key,
 // Value and Flags are valid until the next call to Next or Close. Next
@@ -147,6 +165,12 @@ type Cursor struct {
 	val   []byte
 	n     node
 	page  uint64
+	// lw is the frame of the current leaf while lazy is set: its entries
+	// are copied on demand and validated against v (see loadEntry). eager
+	// makes every later seek copy its leaf whole, once a lazy copy failed.
+	lw    []uint64
+	lazy  bool
+	eager bool
 	// f and v are the frame and version the current leaf was copied
 	// from: a right sibling whose left link does not name the leaf is
 	// corruption only if the leaf is still unchanged (see moveRight).
@@ -184,6 +208,7 @@ func (t *Tree) Seek(ctx context.Context, lo, hi []byte) *Cursor {
 	c.ctx, c.t, c.err, c.key, c.val, c.flags = ctx, t, nil, nil, nil, 0
 	c.state, c.page, c.idx, c.lastN = cursorStart, 0, 0, 0
 	c.f, c.v = pagecache.UnmappedFrame, 0
+	c.lw, c.lazy, c.eager = nil, false, false
 	c.hasLo, c.hasHi = lo != nil, hi != nil
 	if lo != nil {
 		if err := t.checkKey(lo); err != nil {
@@ -229,6 +254,17 @@ func (c *Cursor) Next() bool {
 			return false
 		}
 		if c.idx < int(c.n.count) {
+			if c.lazy && !c.loadEntry(c.idx) {
+				// The leaf changed since the seek: re-seek, copying whole
+				// leaves from now on.
+				c.lazy, c.eager, c.lw = false, true, nil
+				if c.hasLastKey() {
+					c.state = cursorReseek
+				} else {
+					c.state = cursorStart
+				}
+				continue
+			}
 			k, v, f, ok := t.imgEntry(&c.img, &c.n, c.idx)
 			if !ok {
 				return c.fail(corrupt(t.env.kind, c.page, "B+tree leaf entry invalid"))
@@ -242,10 +278,39 @@ func (c *Cursor) Next() bool {
 			c.lastN = copy(c.last[:], k)
 			return true
 		}
+		c.lazy, c.lw = false, nil
 		if err := c.moveRight(); err != nil {
 			return c.fail(err)
 		}
 	}
+}
+
+// loadEntry copies entry i of the lazily read leaf — its slot word and entry
+// (SLOTTED) or its fixed-width entry (FIXED) — into the private image at its
+// page offsets, and reports whether the leaf's frame is still at the version
+// the seek read: only then is the copy the entry of that leaf version. A torn
+// read can only produce offsets the clamps keep inside the page; it then fails
+// the validation.
+func (c *Cursor) loadEntry(i int) bool {
+	t := c.t
+	if t.desc.Layout == LayoutFixed {
+		w := t.desc.widthAt(c.n.level)
+		at := HeaderBytes + i*w
+		copyWords(c.lw, &c.img, at/8, (at+w+7)/8)
+	} else {
+		sw := (HeaderBytes + 2*i) / 8
+		copyWords(c.lw, &c.img, sw, sw+1)
+		if HeaderBytes+2*i+2 <= PageSize {
+			off := int(le.Uint16(c.img[HeaderBytes+2*i:]))
+			if off%8 == 0 && off >= HeaderBytes && off <= PageSize-entryHeaderBytes {
+				copyWords(c.lw, &c.img, off/8, off/8+1)
+				h := le.Uint64(c.img[off:])
+				size := min(slottedEntrySize(int(lo16(h)), int(lo16(h>>16))), PageSize-off)
+				copyWords(c.lw, &c.img, off/8, (off+size+7)/8)
+			}
+		}
+	}
+	return t.env.frames.Validate(c.f, c.v)
 }
 
 // fail records err and ends the cursor.
@@ -280,6 +345,29 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 			}
 			failed = p.holder.f
 			err = errRestart
+		case err == nil && !c.eager:
+			// Search the leaf in place; Next copies the entries it returns
+			// (D594).
+			leaf := p.last()
+			idx, found, ok := t.leafSearch(&leaf.r, &leaf.n, key)
+			if !ok {
+				err = e.failOrRestart(&leaf.r, &failed, "B+tree leaf entry invalid")
+				e.releasePath(&p)
+				break
+			}
+			valid := e.valid(&leaf.r)
+			page, n := leaf.r.page, leaf.n
+			c.f, c.v, c.lw = leaf.r.f, e.versionOf(&leaf.r), leaf.r.w
+			e.releasePath(&p)
+			if !valid {
+				failed, err = c.f, errRestart
+				break
+			}
+			if after && found {
+				idx++
+			}
+			c.page, c.n, c.idx, c.state, c.lazy = page, n, idx, cursorOnLeaf, true
+			return nil
 		case err == nil:
 			leaf := p.last()
 			copyFrame(&leaf.r, &c.img)

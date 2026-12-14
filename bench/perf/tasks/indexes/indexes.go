@@ -360,9 +360,26 @@ func (s *state) read(ctx context.Context) (reader, error) {
 // seek runs one seek of the index of kind at q and returns its hit count and
 // order-free digest (sum of mixed entity ids).
 func (s *state) seek(ctx context.Context, kind string, eq bool, q int) (int64, uint64, error) {
+	ids, err := s.seekIDs(ctx, kind, eq, q, nil)
+	return int64(len(ids)), digestIDs(ids), err
+}
+
+// digestIDs is the order-free digest of a set of entity ids: the sum of their
+// mixed values.
+func digestIDs(ids []uint64) uint64 {
+	var d uint64
+	for _, id := range ids {
+		d += mix(id)
+	}
+	return d
+}
+
+// seekIDs runs one seek of the index of kind at q and appends its hits to
+// dst: the measured call, whose output Verify digests (rmp #3277 F5).
+func (s *state) seekIDs(ctx context.Context, kind string, eq bool, q int, dst []uint64) ([]uint64, error) {
 	r, err := s.read(ctx)
 	if err != nil {
-		return 0, 0, err
+		return dst, err
 	}
 	defer r.view.Close()
 	snap := r.view.PagedSnapshot()
@@ -372,7 +389,7 @@ func (s *state) seek(ctx context.Context, kind string, eq bool, q int) (int64, u
 	}
 	idx, ok := r.k.FindIndex(snap, ent, token, key)
 	if !ok {
-		return 0, 0, fmt.Errorf("%w: %s", ErrNotBuilt, kind)
+		return dst, fmt.Errorf("%w: %s", ErrNotBuilt, kind)
 	}
 	c := r.k.IndexSeekCursor()
 	defer c.Close()
@@ -384,13 +401,10 @@ func (s *state) seek(ctx context.Context, kind string, eq bool, q int) (int64, u
 	default:
 		c.SeekRange(ctx, snap, idx, &index.Bound{Value: lpg.Int64Value(s.ranges[q].lo)}, &index.Bound{Value: lpg.Int64Value(s.ranges[q].hi)})
 	}
-	var n int64
-	var d uint64
 	for c.Next() {
-		n++
-		d += mix(c.ID())
+		dst = append(dst, c.ID())
 	}
-	return n, d, c.Err()
+	return dst, c.Err()
 }
 
 // expected returns the naive digest of a seek.
@@ -602,8 +616,9 @@ func (f *family) newSeek(eq bool) func(perf.Params) (perf.Task, error) {
 			salt ^= 0xA11
 		}
 		var (
-			s *state
-			q int
+			s   *state
+			q   int
+			ids []uint64
 		)
 		return &task{
 			setup: func(_ context.Context, rc *perf.RunContext) error {
@@ -613,14 +628,16 @@ func (f *family) newSeek(eq bool) func(perf.Params) (perf.Task, error) {
 			},
 			do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
 				q = s.pick(w, salt)
-				n, d, err := s.seek(ctx, kind, eq, q)
-				return perf.Result{Count: n, Digest: d}, err
+				var err error
+				ids, err = s.seekIDs(ctx, kind, eq, q, ids[:0])
+				return perf.Result{Count: int64(len(ids))}, err
 			},
-			verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-				if want := s.expected(kind, eq, q); res.Digest != want {
-					return 0, fmt.Errorf("%w: seek %s query %d: digest %016x, naive %016x", ErrVerify, kind, q, res.Digest, want)
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				d := digestIDs(ids)
+				if want := s.expected(kind, eq, q); d != want {
+					return 0, fmt.Errorf("%w: seek %s query %d: digest %016x, naive %016x", ErrVerify, kind, q, d, want)
 				}
-				return res.Digest, nil
+				return d, nil
 			},
 		}, nil
 	}
@@ -630,7 +647,10 @@ func (f *family) newSeek(eq bool) func(perf.Params) (perf.Task, error) {
 // (kernel.LabelScanCursor) at a pinned snapshot; Verify requires the naive
 // set.
 func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
-	var s *state
+	var (
+		s   *state
+		ids []uint64
+	)
 	return &task{
 		setup: func(_ context.Context, rc *perf.RunContext) error {
 			var err error
@@ -646,19 +666,17 @@ func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
 			c := r.k.LabelScanCursor()
 			defer c.Close()
 			c.InitLabel(ctx, r.view.PagedSnapshot(), s.lItem, 0, 0)
-			var n int64
-			var d uint64
+			ids = ids[:0]
 			for c.Next() {
-				n++
-				d += mix(c.ID())
+				ids = append(ids, c.ID())
 			}
-			return perf.Result{Count: n, Digest: d}, c.Err()
+			return perf.Result{Count: int64(len(ids))}, c.Err()
 		},
-		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-			if res.Count != int64(len(s.items)) || res.Digest != s.itemSum {
-				return 0, fmt.Errorf("%w: label scan %d nodes (digest %016x), naive %d (%016x)", ErrVerify, res.Count, res.Digest, len(s.items), s.itemSum)
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			if d := digestIDs(ids); len(ids) != len(s.items) || d != s.itemSum {
+				return 0, fmt.Errorf("%w: label scan %d nodes (digest %016x), naive %d (%016x)", ErrVerify, len(ids), d, len(s.items), s.itemSum)
 			}
-			return res.Digest, nil
+			return s.itemSum, nil
 		},
 	}, nil
 }
@@ -668,8 +686,9 @@ func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
 // the answer must be exact and equal the naive one.
 func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 	var (
-		s *state
-		q countQuery
+		s   *state
+		q   countQuery
+		got int64
 	)
 	return &task{
 		setup: func(_ context.Context, rc *perf.RunContext) error {
@@ -700,13 +719,14 @@ func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 			if !exact {
 				return perf.Result{}, fmt.Errorf("%w: count %+v not exact", ErrVerify, q)
 			}
-			return perf.Result{Count: 1, Digest: uint64(n)}, nil //nolint:gosec // G115: count >= 0
+			got = n
+			return perf.Result{Count: 1}, nil
 		},
-		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-			if int64(res.Digest) != q.expected { //nolint:gosec // G115: count bit pattern
-				return 0, fmt.Errorf("%w: count %+v = %d, naive %d", ErrVerify, q, res.Digest, q.expected)
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			if got != q.expected || got < 0 {
+				return 0, fmt.Errorf("%w: count %+v = %d, naive %d", ErrVerify, q, got, q.expected)
 			}
-			return mix(res.Digest), nil
+			return mix(uint64(got)), nil
 		},
 	}, nil
 }
@@ -721,7 +741,10 @@ func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s *state
+	var (
+		s     *state
+		wrote uint64
+	)
 	return &task{
 		setup: func(ctx context.Context, rc *perf.RunContext) error {
 			var err error
@@ -740,14 +763,26 @@ func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 			return nil
 		},
 		do: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			width := max(w.Width, 1)
-			slot := int((w.Iter*int64(width) + int64(w.Index)) % int64(len(s.items)))
+			// Worker Index owns items Index, Index+width, …: per of them, so
+			// concurrent writers never touch one node whatever the item count
+			// (the former (Iter·width + Index) mod len(items) collided across
+			// workers when len(items) is not a multiple of width).
+			width := int64(max(w.Width, 1))
+			per := int64(len(s.items)) / width
+			if per < 1 {
+				return perf.Result{}, fmt.Errorf("indexes: %d Item nodes cannot give each of %d workers its own node; raise %s", len(s.items), width, perf.PropScale)
+			}
+			slot := int(int64(w.Index) + (w.Iter%per)*width)
 			id := s.items[slot]
 			u := int64(mix(uint64(rc.Round())<<32^uint64(slot)) % 1024) //nolint:gosec // G115: bit patterns; < 1024
 			err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
 				return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(u))
 			})
-			return perf.Result{Count: 1, Digest: mix(id ^ uint64(u))}, err
+			wrote = id ^ uint64(u)
+			return perf.Result{Count: 1}, err
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			return mix(wrote), nil
 		},
 	}, nil
 }

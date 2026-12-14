@@ -356,15 +356,23 @@ func TestRandom_BarabasiAlbert_PowerLawExponent(t *testing.T) {
 // is package-local because the random family is the only one that
 // reasons about empirical degree distributions; other families pin
 // closed-form invariants on Order/Size.
+//
+// The random family generates undirected simple graphs, and the store keeps
+// each realised pair as one directed relationship (every stored graph is a
+// directed multigraph, fec95062), so a node's undirected degree is its
+// out-degree plus its in-degree: every unique undirected pair counts once at
+// each endpoint. Counting out-neighbours alone kept only one end of each pair
+// — the neighbours with a larger id for LFR, the earlier targets for
+// Barabási–Albert — and broke both soak fits (sprint 382 task 3505).
 func degreeHistogram(t fataler, g *lpg.Graph[int, int64]) map[int]int {
-	maxID := len(nodeKeys(t, g, 0))
+	deg := make([]int, len(nodeKeys(t, g, 0)))
+	for p := range uniqueUndirectedPairs(t, g) {
+		deg[p[0]]++
+		deg[p[1]]++
+	}
 	hist := make(map[int]int)
-	for u := 0; u < maxID; u++ {
-		deg := 0
-		for range mustNeighbours(t, g, u) {
-			deg++
-		}
-		hist[deg]++
+	for _, k := range deg {
+		hist[k]++
 	}
 	return hist
 }
