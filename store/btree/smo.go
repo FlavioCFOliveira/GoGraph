@@ -195,12 +195,22 @@ func (t *Tree) split(ctx context.Context, key []byte, lvl, need int) error {
 	}
 }
 
-// splitPoint returns the index of the first entry that moves right: half the
-// entries (FIXED) or half the live bytes (SLOTTED), in [1, count-1].
-func (t *Tree) splitPoint(pe *pageEdit, n *node) (int, error) {
+// splitPoint returns the index of the first entry that moves right, in
+// [1, count-1], for a split made to insert key: half the entries (FIXED) or
+// half the live bytes (SLOTTED), except for an append (see appendSplitPoint).
+func (t *Tree) splitPoint(pe *pageEdit, n *node, key []byte) (int, error) {
 	count := int(n.count)
 	if count < 2 {
 		return 0, corrupt(t.env.kind, pe.r.page, "B+tree page to split holds fewer than two entries")
+	}
+	if n.isLeaf() && n.right == 0 {
+		idx, _, ok := t.imgSearch(&pe.img, n, key, false)
+		if !ok {
+			return 0, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+		}
+		if idx == count {
+			return t.appendSplitPoint(pe, n)
+		}
 	}
 	if n.layout == LayoutFixed {
 		return count / 2, nil
@@ -218,6 +228,37 @@ func (t *Tree) splitPoint(pe *pageEdit, n *node) (int, error) {
 		_ = off
 		acc += slottedEntrySize(klen, vlen)
 		if 2*acc >= live {
+			return min(max(i, 1), count-1), nil
+		}
+	}
+	return count - 1, nil
+}
+
+// appendSplitPoint is the split point of the rightmost leaf when the key to
+// insert sorts after all its keys (ascending ids, commit timestamps): the
+// left page keeps the longest prefix that fits the bulk-load leaf fill
+// (bulkLeafFill, 90 % of the body), the right page takes the rest and the new
+// entry. A 50/50 split would freeze every left page of an append-only tree at
+// half full (PostgreSQL REL_18_1 nbtsplitloc.c _bt_findsplitloc, rightmost
+// page: "we will end up with a tree whose pages are about fillfactor% full";
+// task 3518). The 10 % left free absorbs later SLOTTED updates that grow an
+// entry and inserts of reused keys without an immediate split. The right page
+// always fits the new entry: it holds under 10 % of the body plus one entry
+// that crossed the fill, and MaxEntryBytes is under a quarter of the body.
+// The result is in [1, count-1].
+func (t *Tree) appendSplitPoint(pe *pageEdit, n *node) (int, error) {
+	count := int(n.count)
+	if n.layout == LayoutFixed {
+		return min(max(bulkLeafFill/int(n.entryWidth), 1), count-1), nil
+	}
+	acc := 0
+	for i := range count {
+		_, klen, vlen, _, ok := imgSlotted(&pe.img, n, i)
+		if !ok {
+			return 0, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+		}
+		acc += slottedEntrySize(klen, vlen) + 2
+		if acc > bulkLeafFill {
 			return min(max(i, 1), count-1), nil
 		}
 	}
@@ -370,7 +411,7 @@ func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
 		} else if fits {
 			return errDone
 		}
-		at, err := t.splitPoint(npe, &n)
+		at, err := t.splitPoint(npe, &n, key)
 		if err != nil {
 			return err
 		}
