@@ -22,6 +22,9 @@ func BenchmarkReadBody(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	// Registered before the engine's cleanup, so it runs after it (LIFO):
+	// closes the store and deletes its temporary directory.
+	b.Cleanup(func() { _ = f.Close() })
 	e := cypher.NewEngine(f.Graph())
 	b.Cleanup(func() { _ = e.Close() })
 	qs, err := loadQueries(DefaultReadQueryDir, "ic2,ic9")
