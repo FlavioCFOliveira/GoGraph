@@ -145,7 +145,8 @@ type BackendWriter[N comparable, W any] interface {
 	// RemoveNodeProperty removes property key of node id; a no-op when absent.
 	RemoveNodeProperty(ctx context.Context, id graph.NodeID, key string) error
 	// CreateRel creates a relationship of relType from src to dst with weight
-	// w and props, and returns its handle.
+	// w and props, and returns its handle. props is read during the call
+	// only: the caller may reuse it once CreateRel returns.
 	CreateRel(ctx context.Context, src, dst graph.NodeID, w W, relType string, props []BackendProp) (uint64, error)
 	// DeleteRel deletes relationship rel.
 	DeleteRel(ctx context.Context, rel uint64) error
@@ -671,6 +672,48 @@ func relLabels(rel BackendRel, found bool) []string {
 func (g *Graph[N, W]) bw(op func(ctx context.Context, w BackendWriter[N, W]) error) error {
 	ctx := context.Background()
 	return g.bdata.WriteImplicit(ctx, func(w BackendWriter[N, W]) error { return op(ctx, w) })
+}
+
+// edgePropOp is the operation of [Graph.AddEdgeLabeledWithProperty] on a
+// backend. It is pooled per graph (Graph.edgeOps) and its fn is bound to run
+// once, when the op is created, so a call passes a long-lived func value and
+// a one-element property array to [BackendData.WriteImplicit] instead of
+// allocating two closures and a []BackendProp (task 3530). An op belongs to
+// one call between get and put; WriteImplicit may run fn more than once
+// within that call, which run supports because it only reads the op.
+type edgePropOp[N comparable, W any] struct {
+	src, dst N
+	w        W
+	relType  string
+	props    [1]BackendProp
+	fn       func(BackendWriter[N, W]) error
+}
+
+// run creates the relationship the op describes.
+func (o *edgePropOp[N, W]) run(w BackendWriter[N, W]) error {
+	_, err := bwAddEdge(context.Background(), w, o.src, o.dst, o.w, o.relType, o.props[:])
+	return err
+}
+
+// addEdgePropBackend is [Graph.AddEdgeLabeledWithProperty] on a backend: one
+// implicit storage transaction creating the relationship with its property.
+// [BackendWriter.CreateRel] reads the property slice during the call only, so
+// the op is reused after WriteImplicit returns.
+func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, value PropertyValue) error {
+	o, _ := g.edgeOps.Get().(*edgePropOp[N, W])
+	if o == nil {
+		o = new(edgePropOp[N, W])
+		o.fn = o.run
+	}
+	o.src, o.dst, o.w, o.relType = src, dst, w, relType
+	o.props[0] = BackendProp{Key: key, Value: value}
+	err := g.bdata.WriteImplicit(context.Background(), o.fn)
+	// Drop the references the op holds before pooling it: keys, weight and
+	// property value belong to the caller.
+	fn := o.fn
+	*o = edgePropOp[N, W]{fn: fn}
+	g.edgeOps.Put(o)
+	return err
 }
 
 // bwSetNodeLabel adds label name to the node keyed n, creating the node.

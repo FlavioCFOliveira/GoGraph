@@ -239,10 +239,16 @@ type CountsStats struct {
 // nothing is latched in a write's critical section (3390 C16). The counter
 // index is sharded, and its shared hold is striped per P. Fold and Trim
 // serialise with each other; they hold a counter's stripe mutexes only to
-// drop chunks or evict it. Counts spawns no goroutine.
+// drop chunks or evict it. A dropped chunk is reused for a later append only
+// after a grace period in which every reader that could hold it has finished
+// (durable_reclaim.go); readers register in per-P slots and never wait.
+// Counts spawns no goroutine.
 type Counts struct {
 	shards [countShards]countShard
 	tokens sync.Pool
+	// rcl reuses the chunks trims drop once no reader can hold them
+	// (durable_reclaim.go).
+	rcl *chunkReclaimer
 
 	tree    *btree.Tree
 	logger  *pagecache.PageLogger
@@ -290,6 +296,7 @@ func NewCounts(cfg CountsConfig) (*Counts, error) {
 		c.shards[i].m = make(map[Key]*cell)
 		c.shards[i].mu = newRBMutex(slots, &c.tokens)
 	}
+	c.rcl = newChunkReclaimer(slots, &c.tokens)
 	c.rec = btree.RecordLogger{
 		Logger: cfg.Logger,
 		Main:   wal.AppendSysMain(nil, wal.SysCountFold, nil),
@@ -307,11 +314,19 @@ func (c *Counts) shardOf(k Key) *countShard {
 
 // lookup returns k's cell, or nil.
 func (c *Counts) lookup(k Key) *cell {
+	cl, _ := c.lookupHint(k)
+	return cl
+}
+
+// lookupHint is lookup that also returns the per-P slot the shard's shared
+// hold used, or -1 when it took the fallback: a slot hint for
+// [chunkReclaimer.pinAt] that spares a second token draw.
+func (c *Counts) lookupHint(k Key) (*cell, int) {
 	sh := c.shardOf(k)
 	slot := sh.mu.rlock()
 	cl := sh.m[k]
 	sh.mu.runlock(slot)
-	return cl
+	return cl, slot
 }
 
 // cellFor returns k's cell, creating it when absent; created reports a
@@ -361,11 +376,11 @@ func (c *Counts) trimLimit() (limit, frontier uint64) {
 }
 
 // trimLocked drops the leading chunks of st whose deltas all have commit ts
-// <= limit into the view's base, and returns the bytes freed. The caller holds
-// st.mu. Only a prefix is dropped: chunks are in publication order, which
-// follows commit order closely, so a chunk holding a newer delta delays the
-// ones after it until a later trim.
-func (st *stripe) trimLocked(limit uint64) int64 {
+// <= limit into the view's base, retires them to rcl, and returns the bytes
+// freed. The caller holds st.mu. Only a prefix is dropped: chunks are in
+// publication order, which follows commit order closely, so a chunk holding a
+// newer delta delays the ones after it until a later trim.
+func (st *stripe) trimLocked(limit uint64, rcl *chunkReclaimer) int64 {
 	v := st.view.Load()
 	base, floor := v.base, v.floor
 	i, dropped := 0, 0
@@ -386,6 +401,9 @@ func (st *stripe) trimLocked(limit uint64) int64 {
 		return 0
 	}
 	st.view.Store(&stripeView{base: base, floor: floor, chunks: slices.Clone(v.chunks[i:])})
+	// Retired only after the new view is published: the reclaimer's grace
+	// period starts at the unlink (durable_reclaim.go).
+	rcl.retire(v.chunks[:i])
 	st.live -= dropped
 	return int64(i) * chunkBytes
 }
@@ -398,15 +416,15 @@ func (c *Counts) appendLocked(st *stripe, ts uint64, delta int64) (charged, free
 	if t == nil || t.n.Load() == chunkEntries {
 		if t != nil {
 			limit, frontier := c.trimLimit()
-			freed += st.trimLocked(limit)
+			freed += st.trimLocked(limit, c.rcl)
 			if st.live >= stripeMaxEntries && frontier > limit {
-				if f := st.trimLocked(frontier); f > 0 {
+				if f := st.trimLocked(frontier, c.rcl); f > 0 {
 					freed += f
 					c.forcedTrims.Add(1)
 				}
 			}
 		}
-		t = new(chunk)
+		t = c.rcl.get()
 		charged += chunkBytes
 		v := st.view.Load()
 		chunks := make([]*chunk, len(v.chunks)+1)
@@ -597,6 +615,28 @@ func sumAt(v *stripeView, s uint64) int64 {
 	return r
 }
 
+// sumStripes returns base plus every stripe's value of cl at snapshot s, or
+// false when a stripe's log was trimmed above s. It pins the reclaimer for
+// the whole read, on slot hint when it is one: no chunk of a view it loads is
+// reused under it.
+func (c *Counts) sumStripes(cl *cell, base int64, s uint64, hint int) (int64, bool) {
+	p := c.rcl.pinAt(hint)
+	defer c.rcl.unpin(p)
+	r := base
+	for i := range cl.stripes {
+		st := cl.stripes[i].Load()
+		if st == nil {
+			continue
+		}
+		v := st.view.Load()
+		if s < v.floor {
+			return 0, false
+		}
+		r += sumAt(v, s)
+	}
+	return r, true
+}
+
 // Count returns counter k at the snapshot whose start timestamp is
 // snapshotTS, plus own's delta of k (the reader transaction's uncommitted
 // changes; nil for none), and true; or false when the count cannot be given
@@ -607,7 +647,7 @@ func sumAt(v *stripeView, s uint64) int64 {
 // the COUNTS tree and ctx's error.
 func (c *Counts) Count(ctx context.Context, k Key, snapshotTS uint64, own *TxDeltas) (int64, bool, error) {
 	for {
-		cl := c.lookup(k)
+		cl, hint := c.lookupHint(k)
 		if cl == nil {
 			// No RAM state: every published delta of k is folded on disk.
 			// A fold racing this read can only have folded deltas newer than
@@ -633,18 +673,10 @@ func (c *Counts) Count(ctx context.Context, k Key, snapshotTS uint64, own *TxDel
 			c.declines.Add(1)
 			return 0, false, nil
 		}
-		r := ds.base
-		for i := range cl.stripes {
-			st := cl.stripes[i].Load()
-			if st == nil {
-				continue
-			}
-			v := st.view.Load()
-			if snapshotTS < v.floor {
-				c.declines.Add(1)
-				return 0, false, nil
-			}
-			r += sumAt(v, snapshotTS)
+		r, ok := c.sumStripes(cl, ds.base, snapshotTS, hint)
+		if !ok {
+			c.declines.Add(1)
+			return 0, false, nil
 		}
 		return r + own.Get(k), true, nil
 	}

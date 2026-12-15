@@ -80,34 +80,10 @@ func (c *Counts) foldCell(ctx context.Context, cl *cell, frontier uint64) error 
 		return err
 	}
 	// The views are read without the stripe mutexes: every delta at or below
-	// at is already published, and the views loaded here are each a
-	// consistent state of their stripe.
-	var views [countStripes]*stripeView
-	at := frontier
-	for i := range cl.stripes {
-		if st := cl.stripes[i].Load(); st != nil {
-			views[i] = st.view.Load()
-			at = max(at, views[i].floor)
-		}
-	}
-	var rel int64
-	var last uint64
-	for _, v := range views {
-		if v == nil {
-			continue
-		}
-		rel += v.base
-		last = max(last, v.floor)
-		for _, ch := range v.chunks {
-			n := int(ch.n.Load())
-			for i := range n {
-				if e := &ch.e[i]; e.ts <= at {
-					rel += e.delta
-					last = max(last, e.ts)
-				}
-			}
-		}
-	}
+	// the fold timestamp is already published, and the views loaded are each
+	// a consistent state of their stripe. foldSum pins the reclaimer, so
+	// their chunks are not reused while they are summed (durable_reclaim.go).
+	rel, last := c.foldSum(cl, frontier)
 	if rel == cl.folded {
 		// Nothing new, or deltas that cancel out: recovery replays the
 		// latter, unfolded, to the same net value.
@@ -126,6 +102,38 @@ func (c *Counts) foldCell(ctx context.Context, cl *cell, frontier uint64) error 
 	cl.folded = rel
 	c.folds.Add(1)
 	return nil
+}
+
+// foldSum returns cl's RAM-relative value at max(frontier, every stripe's
+// floor) and the largest commit ts folded into it, under a reclaimer pin.
+func (c *Counts) foldSum(cl *cell, frontier uint64) (rel int64, last uint64) {
+	p := c.rcl.pin()
+	defer c.rcl.unpin(p)
+	var views [countStripes]*stripeView
+	at := frontier
+	for i := range cl.stripes {
+		if st := cl.stripes[i].Load(); st != nil {
+			views[i] = st.view.Load()
+			at = max(at, views[i].floor)
+		}
+	}
+	for _, v := range views {
+		if v == nil {
+			continue
+		}
+		rel += v.base
+		last = max(last, v.floor)
+		for _, ch := range v.chunks {
+			n := int(ch.n.Load())
+			for i := range n {
+				if e := &ch.e[i]; e.ts <= at {
+					rel += e.delta
+					last = max(last, e.ts)
+				}
+			}
+		}
+	}
+	return rel, last
 }
 
 // writeEntry stores (count, last) as k's COUNTS entry in one SYS COUNT_FOLD
@@ -187,9 +195,9 @@ func (c *Counts) Trim(ctx context.Context) error {
 				continue
 			}
 			st.mu.Lock()
-			freed += st.trimLocked(limit)
+			freed += st.trimLocked(limit, c.rcl)
 			if st.live >= stripeMaxEntries && frontier > limit {
-				if f := st.trimLocked(frontier); f > 0 {
+				if f := st.trimLocked(frontier, c.rcl); f > 0 {
 					freed += f
 					c.forcedTrims.Add(1)
 				}

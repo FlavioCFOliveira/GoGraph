@@ -446,6 +446,9 @@ type Graph[N comparable, W any] struct {
 	// bdata is backend as a [BackendData] when it is one (set with backend by
 	// [Graph.AttachBackend]); nil otherwise. See backend_data.go.
 	bdata BackendData[N, W]
+	// edgeOps pools the *edgePropOp of [Graph.AddEdgeLabeledWithProperty] on a
+	// backend, so the write allocates no closure per call (task 3530).
+	edgeOps sync.Pool
 
 	adj     *adjlist.AdjList[N, W]
 	reg     *LabelRegistry
@@ -3266,11 +3269,7 @@ func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
 // implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
 	if g.bdata != nil {
-		wt := w
-		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
-			_, err := bwAddEdge(ctx, w, src, dst, wt, relType, []BackendProp{{Key: key, Value: value}})
-			return err
-		})
+		return g.addEdgePropBackend(src, dst, w, relType, key, value)
 	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err

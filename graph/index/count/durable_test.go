@@ -41,7 +41,7 @@ type rig struct {
 	n       int
 }
 
-func newRig(t *testing.T) *rig {
+func newRig(t testing.TB) *rig {
 	t.Helper()
 	ctx := context.Background()
 	g, err := paged.OpenInMemory(ctx, paged.Config[int, float64]{Codec: txn.NewIntCodec(), Weightless: true}, &paged.Options{PageCacheBytes: 8 << 20})
@@ -62,7 +62,7 @@ func newRig(t *testing.T) *rig {
 	return r
 }
 
-func (r *rig) reopen(t *testing.T) {
+func (r *rig) reopen(t testing.TB) {
 	t.Helper()
 	comp := r.g.Components()
 	tree, err := comp.Directory.Open(context.Background(), btree.TreeCounts)
@@ -81,7 +81,7 @@ func (r *rig) reopen(t *testing.T) {
 }
 
 // apply publishes delta on k at commit ts through Prepare and Apply.
-func (r *rig) apply(t *testing.T, stream int, ts uint64, k count.Key, delta int64) {
+func (r *rig) apply(t testing.TB, stream int, ts uint64, k count.Key, delta int64) {
 	t.Helper()
 	var td count.TxDeltas
 	td.Add(k, delta)
@@ -92,7 +92,7 @@ func (r *rig) apply(t *testing.T, stream int, ts uint64, k count.Key, delta int6
 }
 
 // count reads k at s, failing on error.
-func (r *rig) count(t *testing.T, k count.Key, s uint64, own *count.TxDeltas) (int64, bool) {
+func (r *rig) count(t testing.TB, k count.Key, s uint64, own *count.TxDeltas) (int64, bool) {
 	t.Helper()
 	n, ok, err := r.c.Count(context.Background(), k, s, own)
 	if err != nil {
