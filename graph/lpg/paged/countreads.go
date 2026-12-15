@@ -94,62 +94,91 @@ func (t *Tx[N, W]) validateCountReads(ctx context.Context) error {
 	if len(t.creads.labels) == 0 {
 		return nil
 	}
-	txid := t.txid.Load()
-	g := t.g
 	for id, want := range t.creads.labels {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rec, err := g.c.Nodes.Read(ctx, id, &t.nbuf)
+		rec, err := t.g.c.Nodes.Read(ctx, id, &t.nbuf)
 		if err != nil {
 			return err
 		}
-		stamp := rec.Slot.Header.Stamp
-		ts, err := g.c.Status.StampTS(stamp, txid)
-		if err != nil {
+		if err := t.validateCountRead(ctx, id, want, rec); err != nil {
 			return err
 		}
-		if ts == txid {
-			continue // own version: ruled on by ownLabelWrite
-		}
-		inFlight := ts >= mvcc.TxIDBase && ts != mvcc.AbortedTS
-		if !rec.InUse() || rec.Slot.Header.Has(record.FlagDeleted) {
-			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
-		}
-		body, err := rec.Parse(g.c.Nodes.EntryBytes())
-		if err != nil {
-			return err
-		}
-		if _, chained := body.LabelChain(); inFlight && chained {
-			// A rollback may free an in-flight version's label chain while
-			// it is read: refuse rather than read it.
-			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
-		}
-		spec := body.Spec(t.scratch.labels[:0], t.scratch.dense[:0])
-		got, err := t.nodeLabels(ctx, id, &body, &spec, t.scratch.oldLbl[:0])
-		if err != nil {
-			return err
-		}
+	}
+	return nil
+}
+
+// validateCountRead is [Tx.validateCountReads] for node id, whose count
+// deltas were computed from the sorted labels want, given rec, the node's
+// newest version as [record.NodeStore.Read] copied it. The stamp is resolved
+// after the copy, so the version may have ended in between.
+func (t *Tx[N, W]) validateCountRead(ctx context.Context, id uint64, want []uint32, rec *record.NodeRecord) error {
+	txid := t.txid.Load()
+	g := t.g
+	ts, err := g.c.Status.StampTS(rec.Slot.Header.Stamp, txid)
+	if err != nil {
+		return err
+	}
+	if ts == txid {
+		return nil // own version: ruled on by ownLabelWrite
+	}
+	if ts == mvcc.AbortedTS {
+		// The copied version was withdrawn after the copy: a writer's
+		// rollback ended between the read and the stamp resolution (the
+		// status is ABORTED only once every version is restored), so the
+		// node carries the committed version the rollback restored. Judge
+		// that version; the copy's labels are not the node's, and its label
+		// chain may already be freed.
+		return t.checkCommittedLabels(ctx, id, want, ts)
+	}
+	inFlight := ts >= mvcc.TxIDBase
+	if !rec.InUse() || rec.Slot.Header.Has(record.FlagDeleted) {
+		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
+	}
+	body, err := rec.Parse(g.c.Nodes.EntryBytes())
+	if err != nil {
+		return err
+	}
+	if _, chained := body.LabelChain(); inFlight && chained {
+		// A rollback may free an in-flight version's label chain while
+		// it is read: refuse rather than read it.
+		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
+	}
+	spec := body.Spec(t.scratch.labels[:0], t.scratch.dense[:0])
+	got, err := t.nodeLabels(ctx, id, &body, &spec, t.scratch.oldLbl[:0])
+	if err != nil {
+		return err
+	}
+	t.scratch.oldLbl = got
+	if !sameLabels(want, got) {
+		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
+	}
+	if !inFlight {
+		return nil
+	}
+	// An in-flight version that keeps the labels (a property write, a
+	// relabel reverted) is no conflict, whether it commits or rolls back,
+	// provided the committed version it replaces carries them too: a
+	// rollback restores that version. A label write the holder makes
+	// later is ruled on by the holder's own checks, which see this
+	// transaction's write (written before this validation).
+	return t.checkCommittedLabels(ctx, id, want, ts)
+}
+
+// checkCommittedLabels dooms the transaction with a serialization conflict
+// on ts unless node id's newest committed version carries the sorted labels
+// want.
+func (t *Tx[N, W]) checkCommittedLabels(ctx context.Context, id uint64, want []uint32, ts uint64) error {
+	got, err := t.committedLabels(ctx, id, t.scratch.oldLbl[:0])
+	if err != nil {
+		return err
+	}
+	if got != nil {
 		t.scratch.oldLbl = got
-		if !sameLabels(want, got) {
-			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
-		}
-		if !inFlight {
-			continue
-		}
-		// An in-flight version that keeps the labels (a property write, a
-		// relabel reverted) is no conflict, whether it commits or rolls back,
-		// provided the committed version it replaces carries them too: a
-		// rollback restores that version. A label write the holder makes
-		// later is ruled on by the holder's own checks, which see this
-		// transaction's write (written before this validation).
-		if got, err = t.committedLabels(ctx, id, t.scratch.oldLbl[:0]); err != nil {
-			return err
-		}
-		t.scratch.oldLbl = got
-		if got == nil || !sameLabels(want, got) {
-			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
-		}
+	}
+	if got == nil || !sameLabels(want, got) {
+		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, t.txid.Load()))
 	}
 	return nil
 }

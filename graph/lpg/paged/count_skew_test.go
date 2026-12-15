@@ -266,3 +266,104 @@ func TestCountSkew_DenseInsertVsRevertingRelabel(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+// beginOrFatal begins an explicit transaction on g.
+func beginOrFatal(t *testing.T, g *paged.Graph[int, float64]) *paged.Tx[int, float64] {
+	t.Helper()
+	tx, err := g.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// TestCountSkew_WithdrawnRevertingRelabel: the commit-time re-check copies
+// the hub while a writer reverting a committed relabel is in flight, and the
+// writer's rollback ends before the copy's stamp is resolved (ABORTED). The
+// copy carries the recorded labels ({H}), but the node now carries the
+// restored committed version ({H, L}): the insert's D(H, R, OUT) delta misses
+// D(L, R, OUT), so the check must refuse it.
+func TestCountSkew_WithdrawnRevertingRelabel(t *testing.T) {
+	ctx := context.Background()
+	g := openSkewGraph(t)
+	hub, last := openDenseHub(t, g)
+	ins := beginOrFatal(t, g)
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		_, err := tx.AddLabel(ctx, hub, "L")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev := beginOrFatal(t, g)
+	if _, err := rev.RemoveLabel(ctx, hub, "L"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ins.CreateRel(ctx, hub, last, "R", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	check, err := paged.CountReadCheckForTest(ctx, ins, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rev.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("check over a withdrawn version reverting a committed relabel = %v, want a serialization conflict", err)
+	}
+	if err := ins.Commit(ctx); !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("doomed insert commit = %v, want a serialization conflict", err)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		if _, err := tx.RemoveLabel(ctx, hub, "L"); err != nil {
+			return err
+		}
+		_, err := tx.RemoveLabel(ctx, hub, "H")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestCountSkew_WithdrawnRelabel: as above, but the withdrawn version is an
+// uncommitted relabel ({H, L}) over the committed version the insert read
+// ({H}). The rollback restored {H}: the insert's delta is exact, so the check
+// accepts it and the commit succeeds with the counters exact.
+func TestCountSkew_WithdrawnRelabel(t *testing.T) {
+	ctx := context.Background()
+	g := openSkewGraph(t)
+	hub, last := openDenseHub(t, g)
+	ins := beginOrFatal(t, g)
+	rel := beginOrFatal(t, g)
+	if _, err := rel.AddLabel(ctx, hub, "L"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ins.CreateRel(ctx, hub, last, "R", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	check, err := paged.CountReadCheckForTest(ctx, ins, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rel.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatalf("check over a withdrawn relabel of the recorded labels = %v, want nil", err)
+	}
+	if err := ins.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		_, err := tx.RemoveLabel(ctx, hub, "H")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
