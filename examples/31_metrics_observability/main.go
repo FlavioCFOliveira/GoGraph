@@ -784,9 +784,13 @@ func driveCountStore(ctx context.Context, w io.Writer, eng *cypher.Engine) error
 // same way), and closing it would need per-value bookkeeping
 // docs/statistics-design.md §2 deliberately does not maintain.
 //
-// The cohort is a fixed COUNT and not a fraction of `-services` so the demonstration
-// holds at every scale the example advertises: at `-services 200000` the same 9
-// services leave a fleet of 200001, and the miss is still 4x.
+// The cohort is a fixed COUNT and not a fraction of `-services` so the miss is 4x at
+// every scale: at `-services 200000` the same 9 services leave a fleet of 200001.
+// Whether the miss is SCORED depends on the scale all the same. Above about 130 000
+// nodes the statistics refresh reads a page sample, the most-common-value count is
+// scaled from it, and the planner tags the estimate heuristic, which is never scored
+// (rmp #3526, user decision D623); the step then states that reason instead of a
+// sample.
 // cypher/plan_qerror_test.go's seedStaleMCVGraph builds the same case, for the same
 // reason and with the same arithmetic.
 const (
@@ -906,10 +910,22 @@ func drivePlannerStatistics(ctx context.Context, w io.Writer, eng *cypher.Engine
 		return fmt.Errorf("count live services after decommission: %w", err)
 	}
 
+	stalePredicate := fmt.Sprintf("MATCH (s:SERVICE) WHERE s.%s = '%s' RETURN s", propTier, staleTier)
+	// The provenance of the planner's estimate, read from the EXPLAIN of the same
+	// query (it executes nothing and scores nothing). A HEURISTIC estimate is never
+	// scored, by design: on a store larger than the statistics refresh's page
+	// sample (about 130 000 nodes) a most-common-value count is scaled from the
+	// sample, so it is tagged heuristic, and a refresh cannot remove its sampling
+	// error (cypher/plan_qerror.go, qErrorQualifies; rmp #3526, user decision D623).
+	plan, err := eng.ExplainCtx(ctx, stalePredicate, nil)
+	if err != nil {
+		return fmt.Errorf("explain stale predicate: %w", err)
+	}
+	heuristic := strings.Contains(plan, " heuristic")
+
 	// PROFILE the stale predicate. This is the ONLY surface that emits a q-error:
 	// the comparison needs a measurement, and only a profiled build has one.
-	profile, err := eng.ProfileTable(ctx, fmt.Sprintf(
-		"MATCH (s:SERVICE) WHERE s.%s = '%s' RETURN s", propTier, staleTier), nil)
+	profile, err := eng.ProfileTable(ctx, stalePredicate, nil)
 	if err != nil {
 		return fmt.Errorf("profile stale predicate: %w", err)
 	}
@@ -931,28 +947,40 @@ func drivePlannerStatistics(ctx context.Context, w io.Writer, eng *cypher.Engine
 	}
 	// Second: the stale estimate must really have been SCORED. A trustworthy
 	// estimate wrong by at least statsQErrorHighFactor is counted; an estimate the
-	// planner has demoted contributes no sample at all, and then
-	// `cypher.stats.qerror.high` never fires and this workload demonstrates nothing.
+	// planner has demoted, or one it tags heuristic, contributes no sample at all,
+	// and then `cypher.stats.qerror.high` never fires and this workload
+	// demonstrates nothing.
 	//
 	// The condition is what this run ACHIEVED and not the configured scale, so it
-	// holds at every -services value, and it has two halves. The miss must be large
-	// enough for the engine to count it at all; and the decommission must have stayed
+	// holds at every -services value, and it has three parts. The miss must be large
+	// enough for the engine to count it at all; the decommission must have stayed
 	// inside the staleness screen's firing region, because outside it the estimate is
-	// demoted BY DESIGN (rmp #2785) and demanding a sample would be demanding the
-	// screen be wrong. Both are measured against this run's own numbers, so a small
-	// run reports honestly instead of failing. See [staleFreshRegion].
+	// demoted BY DESIGN (rmp #2785); and the estimate must not be heuristic, because
+	// a sampled statistic's estimate is unscored BY DESIGN (rmp #3526). Each is
+	// measured against this run's own numbers, so a run outside them reports the
+	// reason instead of failing. See [staleFreshRegion].
 	miss := float64(before) / float64(max(after, 1))
 	shrinkage := float64(before-after) / float64(max(liveAfter, 1))
-	if miss >= statsQErrorHighFactor && shrinkage < staleFreshRegion && misestimated == 0 {
-		return fmt.Errorf("PROFILE scored no misestimate: the planner predicted %d "+
-			"rows for s.%s = '%s' and the query returned %d, a %.0fx miss, and the "+
-			"decommission removed only %.1f%% of the %d live services — inside the "+
-			"staleness screen's %.1f%% firing region — yet no tracked (label, property) "+
-			"statistic was caught. The estimate was demoted rather than trusted, so this "+
-			"step emits no cypher.stats.qerror.high sample: the screen now closes this "+
-			"route too and [staleTier] needs a new one (rmp #2795, rmp #2785)",
-			before, propTier, staleTier, after, miss, shrinkage*100, liveAfter,
-			staleFreshRegion*100)
+	skipReason := ""
+	switch {
+	case miss < statsQErrorHighFactor:
+		skipReason = fmt.Sprintf("miss %.1fx is below the %dx scoring factor", miss, statsQErrorHighFactor)
+	case shrinkage >= staleFreshRegion:
+		skipReason = fmt.Sprintf("shrinkage %.1f%% is outside the staleness screen's %.1f%% "+
+			"firing region, so the estimate is demoted", shrinkage*100, staleFreshRegion*100)
+	case heuristic:
+		skipReason = "the planner's estimate is heuristic (a statistic built from the " +
+			"refresh's page sample, or a value outside the most-common-value list), and a " +
+			"heuristic estimate is not scored"
+	}
+	if skipReason == "" && misestimated == 0 {
+		return fmt.Errorf("PROFILE scored no misestimate: the tier held %d services when "+
+			"the statistics were refreshed and the query returned %d, a %.0fx miss; the "+
+			"decommission removed %.1f%% of the %d live services — inside the staleness "+
+			"screen's %.1f%% firing region — and the estimate is not heuristic, yet no "+
+			"tracked (label, property) statistic was caught, so this step emits no "+
+			"cypher.stats.qerror.high sample (rmp #2795, rmp #2785, rmp #3526). Plan:\n%s",
+			before, after, miss, shrinkage*100, liveAfter, staleFreshRegion*100, profile)
 	}
 
 	// A successful refresh clears the observation, because every reading in it was
@@ -972,6 +1000,9 @@ func drivePlannerStatistics(ctx context.Context, w io.Writer, eng *cypher.Engine
 	// Est.Rows / Rows pair is the q-error's two inputs.
 	fmt.Fprintf(w, "# stats.tracked_pairs=%d\n", trackedPairs)
 	fmt.Fprintf(w, "# stats.tier_before_decommission=%d\n", before)
+	if skipReason != "" {
+		fmt.Fprintf(w, "# stats.misestimate_not_expected=%s\n", skipReason)
+	}
 	for _, line := range strings.Split(strings.TrimRight(profile, "\n"), "\n") {
 		fmt.Fprintf(w, "# stats.profile| %s\n", line)
 	}

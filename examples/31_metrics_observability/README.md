@@ -262,6 +262,15 @@ and pinned by the test; the observed values behind them are telemetry.
   9/93 = 9.68%) the largest at which it does not. The second premise guard is
   conditional on both the achieved miss and the achieved shrinkage for exactly
   that reason, so a small run reports honestly instead of failing.
+- **What changes at large scale** (rmp #3526) — above 50 000 live services the
+  query runs on the morsel-parallel tier, and the `Est.Rows = 12` sits on the
+  single `ParallelScanProject` line instead of a `Filter` line; it is scored the
+  same way. Above about 130 000 nodes the statistics refresh reads a page
+  sample, the most-common-value count is scaled from it, and the planner tags
+  the estimate **heuristic** (`~19` with the observable-scale command above). A
+  heuristic estimate is never scored, because a refresh cannot remove its
+  sampling error, so such a run reports `stats.misestimated_pairs=0` and states the reason in the
+  telemetry line `# stats.misestimate_not_expected=…`.
 - **The MVCC substrate under concurrent writers** — `mvcc.commits.delta`
   counts the storage transactions that committed, `mvcc.conflicts.observed`
   proves the conflict path was actually taken rather than hoped for,

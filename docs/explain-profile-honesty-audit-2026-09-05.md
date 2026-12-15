@@ -751,7 +751,9 @@ on their own trees; where they describe a mapping gap, this section says what no
 * **Morsel-parallel leaves: unchanged, `-` on purpose.** They are claimed by the
   `ir.Projection` or `ir.EagerAggregation` they replace, which carry no estimate. Their
   serial plan (rmp #2125) is built lazily at run time with the collector cleared, and is
-  never rendered.
+  never rendered. *Superseded in part by rmp #3526 (user decision D622): a
+  `ParallelScanProject` that fuses a Selection is now claimed for that Selection, so it
+  carries its estimate and PROFILE scores its q-error.*
 
 ### The census, re-run
 

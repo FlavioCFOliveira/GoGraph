@@ -14768,6 +14768,17 @@ func tryBuildParallelScanProject(
 		// over through a bounded, in-order window of morsels (rmp #3228).
 		op = op.WithStreamWindow()
 	}
+	// The leaf emits exactly the rows of the Selection it fuses: the Projection is
+	// scalar-only and carries no DISTINCT, SKIP or LIMIT, so it maps rows one to one.
+	// Claiming the leaf for that Selection — before the funnel claims it for the
+	// Projection, which carries no estimate — is what lets EXPLAIN and PROFILE show
+	// the planner's figure and lets PROFILE score its q-error, as the columnar chain
+	// does for its ColumnarFilter (rmp #2788; rmp #3526, user decision D622). With no
+	// Selection left (none written, or subsumed by the intersected bitmap) there is
+	// no fused filter and the Projection's empty claim stands.
+	if sel != nil {
+		claimFused(bopts, sel, op, walker, params)
+	}
 	return op, true, nil
 }
 

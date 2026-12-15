@@ -1657,8 +1657,11 @@ for both, and the physical plans carry the same figure on the operator, computed
 by the same estimate helper. The count-store leaves (`LabelCountScan`,
 `AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
 one row by construction — while the logical aggregation they replace carries no
-estimate. The morsel-parallel leaves render `-`: they replace a projection or an
-aggregation, and neither carries an estimate on this surface either.
+estimate. A `ParallelScanProject` that fuses a `WHERE` filter carries that
+filter's estimate on the physical plans, because it emits exactly the filter's
+rows, and PROFILE scores its q-error. The other morsel-parallel leaves render `-`:
+they replace a projection or an aggregation, and neither carries an estimate on
+this surface either.
 
 Reach for this when a plan looks wrong and you suspect the estimate that drove it,
 or when the provenance or the error term is what you need.

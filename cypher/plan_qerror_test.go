@@ -195,6 +195,12 @@ const (
 // with every cold value and its retention would rest on the heap's hash tie-break.
 func seedStaleMCVGraph(t *testing.T) (e *Engine, hotAfter int64) {
 	t.Helper()
+	return seedStaleMCVGraphWith(t, &EngineOptions{})
+}
+
+// seedStaleMCVGraphWith is [seedStaleMCVGraph] on an engine built with opts.
+func seedStaleMCVGraphWith(t *testing.T, opts *EngineOptions) (e *Engine, hotAfter int64) {
+	t.Helper()
 	const (
 		hot    = staleMCVHot
 		cold   = staleMCVCold
@@ -229,7 +235,7 @@ func seedStaleMCVGraph(t *testing.T) (e *Engine, hotAfter int64) {
 	for i := 0; i < 3; i++ {
 		add(fmt.Sprintf("city%d", i), "City", "c", -1)
 	}
-	e = NewEngine(g)
+	e = NewEngineWithOptions(g, *opts)
 	t.Cleanup(func() { _ = e.Close() })
 	ctx := context.Background()
 	if err := e.RefreshStatistics(ctx); err != nil {
