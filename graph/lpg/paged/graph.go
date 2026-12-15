@@ -641,7 +641,7 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 		return 0, err
 	}
 	if err := fn(tx); err != nil {
-		return 0, errors.Join(err, tx.Rollback(context.WithoutCancel(ctx)))
+		return 0, g.stopIfFatal(errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))))
 	}
 	return tx.CommitTS(ctx)
 }

@@ -53,10 +53,11 @@ import (
 //     its file (pagefile.Allocator.Cover; FINDING 4952 on task 3448).
 //  3. The clock floor and the per-stream txid sequences are restored
 //     ([mvcc.CommitStatus.RestoreFloor]).
-//  4. Count replay: every kept COMMIT delta goes through [count.Counts.Replay]
-//     (which admits it iff its commit ts is above the counter's
-//     lastChangeTS), after redo brought the COUNTS tree to its pre-crash
-//     state.
+//  4. Count replay: the count store is opened ([PagedConfig.OpenCounts]) only
+//     now, after redo brought the COUNTS tree and the root-directory page that
+//     locates it to their pre-crash state; every kept COMMIT delta then goes
+//     through [count.Counts.Replay] (which admits it iff its commit ts is
+//     above the counter's lastChangeTS).
 //  5. Every loser — an entry of the reconstructed table — is recorded ABORTING
 //     in the active-transaction table, registered ABORTING in the
 //     commit-status table ([mvcc.CommitStatus.RegisterLoser]) and queued to
@@ -116,8 +117,12 @@ type PagedConfig struct {
 	// Rollback is the background rollback pool losers are queued to; it is
 	// started by the caller after RecoverPaged returns.
 	Rollback *undo.RollbackPool
-	// Counts is the count store whose RAM deltas are replayed.
-	Counts *count.Counts
+	// OpenCounts returns the count store the kept COMMIT deltas are replayed
+	// into. RecoverPaged calls it once, at the count-replay step, after redo:
+	// the store reaches the COUNTS tree through the root-directory page, which
+	// a torn write may have left unreadable until redo installs its full-page
+	// image. An error fails RecoverPaged.
+	OpenCounts func(ctx context.Context) (*count.Counts, error)
 	// Directory is index.bin's root directory; Reclaimer the page reclaimer
 	// of dense.bin and index.bin.
 	Directory *btree.Directory
@@ -159,8 +164,8 @@ func (c *PagedConfig) validate() error {
 		return fmt.Errorf("%w: commit-status table and clock required", ErrPagedConfig)
 	case c.ATT == nil || c.Rollback == nil:
 		return fmt.Errorf("%w: active-transaction table and rollback pool required", ErrPagedConfig)
-	case c.Counts == nil:
-		return fmt.Errorf("%w: count store required", ErrPagedConfig)
+	case c.OpenCounts == nil:
+		return fmt.Errorf("%w: count store opener required", ErrPagedConfig)
 	case c.Directory == nil || c.Reclaimer == nil:
 		return fmt.Errorf("%w: root directory and page reclaimer required", ErrPagedConfig)
 	}
@@ -289,8 +294,13 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err := cfg.Status.RestoreFloor(cfg.Clock, out.MaxCommitTS, out.StreamHighWater); err != nil {
 		return nil, fmt.Errorf("%w: restore floors: %w", ErrPagedCorrupt, err)
 	}
-	// Step 6: count replay, after redo.
-	if err := sc.replayCounts(ctx); err != nil {
+	// Step 6: count replay, after redo. The count store is opened only now:
+	// its tree is reached through pages redo may just have repaired.
+	counts, err := cfg.OpenCounts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recovery: open count store: %w", err)
+	}
+	if err := sc.replayCounts(ctx, counts); err != nil {
 		return nil, err
 	}
 	// Step 7: losers.

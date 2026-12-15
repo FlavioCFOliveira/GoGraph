@@ -44,7 +44,8 @@ type synthBlock struct {
 // caller writes the key only after the store's synthetic-key high-water covers
 // the value (Graph.SynthKeys().Reserve). It fails with the errors of the
 // transaction's first write.
-func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *lpg.KeySequence) (uint64, error) {
+func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *lpg.KeySequence) (_ uint64, err error) {
+	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if t.utx == nil {
 		if err := t.ensureWriter(ctx); err != nil {
 			return 0, err

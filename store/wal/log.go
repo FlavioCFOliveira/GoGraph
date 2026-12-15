@@ -155,6 +155,17 @@ func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segLi
 	case start >= 0:
 	case framed:
 		return out, fmt.Errorf("%w: no retained segment holds position %d", ErrSegmentGap, or)
+	case fam == familyPaged && c.Flags&ControlPrefixTruncated != 0:
+		// A paged log whose control file names a checkpoint keeps that
+		// checkpoint's CHECKPOINT record, at or after its redo position, in
+		// a retained segment: a store creation checkpoints before its commit
+		// point, and a checkpoint reclaims only the segments below the one
+		// holding its redo position. No frame at all means the segments
+		// holding them, and every acknowledged commit after them, are gone;
+		// opening an empty log over them would lose those commits silently
+		// (storage format §3.3: lost data is corruption).
+		return out, fmt.Errorf("%w: no retained segment holds a frame, but the control file names checkpoint redo position %d",
+			ErrSegmentGap, c.CheckpointRedoPos)
 	default:
 		start = 0
 	}

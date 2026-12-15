@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -266,7 +267,7 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 		aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
 		g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
 		t.leaveWaits(txid)
-		return errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr)
+		return g.stopIfFatal(errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr))
 	}
 	t.txid.Store(txid)
 	t.info, t.utx = info, utx
@@ -360,7 +361,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	lsn, err := t.utx.LogCommit(ctx, ts, t.walDeltas)
 	if err != nil {
 		g.c.Clock.AbandonCommit(t.info, ts)
-		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
 	}
 	if err := g.c.WAL.SyncGroup(lsn); err != nil {
 		g.c.Clock.AbandonCommit(t.info, ts)
@@ -399,7 +400,8 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 // duplicate committed or written by this transaction is an
 // index.ConstraintError (ReasonDuplicate); one held by a transaction still in
 // flight is a *mvcc.Conflict, which [Graph.Update] waits out and re-runs.
-func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v lpg.PropertyValue, id uint64) error {
+func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v lpg.PropertyValue, id uint64) (err error) {
+	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -443,11 +445,32 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 		// the store has failed). Release it; the store refuses further work.
 		utx.Release()
 		err = g.failStop(err)
+	} else {
+		err = g.stopIfFatal(err)
 	}
 	t.leaveWaits(txid)
 	g.counters.Abort(txid)
 	g.counters.EndWriter(txid)
 	g.c.Purger.Notify()
+	return err
+}
+
+// stopIfFatal fail-stops the store ([Graph.failStop]) when err reports a
+// store-level failure — a poisoned WAL (wal.ErrDurabilityFailed), a stopped
+// page cache (pagefile.ErrStoreUnavailable) or a failed undo store
+// (undo.ErrFailed) — and returns the error every later operation is refused
+// with, which wraps pagefile.ErrStoreUnavailable. Any other error (nil, a
+// context end, a conflict, a transient exhaustion, a full data device) is
+// returned unchanged: it does not stop the store. Every exported write
+// operation of a [Tx] defers it on its named error result (D606), so the
+// first store-level failure a write meets stops the store at that operation.
+func (g *Graph[N, W]) stopIfFatal(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, pagefile.ErrStoreUnavailable) || errors.Is(err, undo.ErrFailed) {
+		return g.failStop(err)
+	}
 	return err
 }
 

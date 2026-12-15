@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -547,9 +548,9 @@ func (sc *pagedScan) highWaters() []uint64 {
 	return hw
 }
 
-// replayCounts replays the kept COMMIT deltas into the count store, in log
-// order (§15.7 step 6).
-func (sc *pagedScan) replayCounts(ctx context.Context) error {
+// replayCounts replays the kept COMMIT deltas into counts, in log order
+// (§15.7 step 6).
+func (sc *pagedScan) replayCounts(ctx context.Context, counts *count.Counts) error {
 	off := 0
 	for _, n := range sc.deltaLens {
 		main := sc.deltas[off : off+int(n)]
@@ -558,7 +559,7 @@ func (sc *pagedScan) replayCounts(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("%w: kept COMMIT main data: %w", ErrPagedCorrupt, err)
 		}
-		if err := sc.cfg.Counts.Replay(ctx, v); err != nil {
+		if err := counts.Replay(ctx, v); err != nil {
 			return fmt.Errorf("recovery: replay count deltas of commit %d: %w", v.CommitTS(), err)
 		}
 		sc.stats.CountReplays++

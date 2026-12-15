@@ -69,7 +69,8 @@ func treeDefOf(def *record.SchemaDef) (index.PropDef, bool) {
 // index is registered (index.Indexes.Register) when it is ONLINE. A
 // POPULATING property index is registered by its build ([Graph.CreateIndex],
 // [Graph.PopulateIndex]); a FAILED definition by nothing.
-func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (uint32, error) {
+func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ uint32, err error) {
+	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if def.TreeID != 0 {
 		return 0, fmt.Errorf("%w: tree id %d: backing trees are allocated by the store", record.ErrInvalidSchema, def.TreeID)
 	}
@@ -116,7 +117,8 @@ func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, err
 // clears the populating mark of the backing index (index.Indexes.MarkOnline),
 // so readers use it; FAILED takes the constraint out of force and unregisters
 // the backing index. Errors are those of record.SchemaStore.SetState.
-func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.SchemaState) error {
+func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.SchemaState) (err error) {
+	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -141,7 +143,8 @@ func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.Sche
 // version); once the transaction commits, the constraint is taken out of force
 // and the property index unregistered. Purge of the committed drop
 // (record.SchemaPurger) releases the backing tree and frees the text chain.
-func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) error {
+func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) (err error) {
+	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}

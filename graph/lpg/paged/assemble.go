@@ -196,10 +196,12 @@ type Components struct {
 //  2. The six data files are opened and every page 0 validated against the
 //     control file's store id.
 //  3. The page cache is built (evictor → pager → evictor start), then the
-//     transaction machinery, the count store and the rollback pool.
+//     transaction machinery and the rollback pool. A store whose log holds no
+//     frame also builds its count store here; any other store builds it inside
+//     recovery, after redo (no page of a data file is read before redo).
 //  4. When the log holds a frame, recovery runs
 //     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the clock
-//     and stream floors, count replay, losers recorded ABORTING and queued to
+//     and stream floors, the count store opened and the count deltas replayed, losers recorded ABORTING and queued to
 //     the rollback pool, interrupted tree releases completed, the
 //     statistics cleanup (record.StatsStore.Recover) and the RETIRED pages
 //     queued. Any recovery error fails Assemble, and the components are
@@ -393,13 +395,34 @@ func (c *Components) assembleTx(o *Options) error {
 }
 
 // assembleRecoveryInputs builds what recovery writes through besides the
-// page cache: the count store over the COUNTS tree and the rollback pool
-// (its goroutines labelled store=label), whose router is filled once the
-// record stores exist. Before recovery the COUNTS tree is only opened, never
-// created (fresh is false): every committed store holds its system trees in
-// its data files (the creation of a store writes and checkpoints them before
-// its commit point).
+// page cache: the rollback pool (its goroutines labelled store=label), whose
+// router is filled once the record stores exist, and, for a fresh store only,
+// the count store. A committed store's count store is opened by recovery at
+// its count-replay step, after redo ([Components.openCounts]): the COUNTS
+// tree is reached through the root-directory page (index.bin page 3), which a
+// torn write may leave unreadable until redo installs its full-page image.
 func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool, label string) error {
+	if fresh {
+		if _, err := c.openCounts(ctx, true); err != nil {
+			return err
+		}
+	}
+	var err error
+	c.router = &record.RollbackRouter{}
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: label}); err != nil {
+		return fmt.Errorf("paged: rollback pool: %w", err)
+	}
+	c.add(func() error { c.Rollback.Close(); return nil })
+	return nil
+}
+
+// openCounts opens the COUNTS tree and builds c.Counts over it. A fresh store
+// (no WAL frame) creates the tree when absent; a committed store only opens
+// it, never creates it: every committed store holds its system trees in its
+// data files (the creation of a store writes and checkpoints them before its
+// commit point), so its absence is corruption. For a committed store it runs
+// after redo, as recovery's [recovery.PagedConfig.OpenCounts].
+func (c *Components) openCounts(ctx context.Context, fresh bool) (*count.Counts, error) {
 	var (
 		countsTree *btree.Tree
 		err        error
@@ -410,21 +433,16 @@ func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool, lab
 		err = fmt.Errorf("%w: committed store without its COUNTS tree: %w", pagefile.ErrCorrupt, err)
 	}
 	if err != nil {
-		return fmt.Errorf("paged: counts tree: %w", err)
+		return nil, fmt.Errorf("paged: counts tree: %w", err)
 	}
 	cacct, err := c.account("count.deltas")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if c.Counts, err = count.NewCounts(count.CountsConfig{Tree: countsTree, Logger: c.Logger, WAL: c.WAL, Clock: c.Clock, Horizon: c.Horizon, Account: cacct}); err != nil {
-		return fmt.Errorf("paged: count store: %w", err)
+		return nil, fmt.Errorf("paged: count store: %w", err)
 	}
-	c.router = &record.RollbackRouter{}
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: label}); err != nil {
-		return fmt.Errorf("paged: rollback pool: %w", err)
-	}
-	c.add(func() error { c.Rollback.Close(); return nil })
-	return nil
+	return c.Counts, nil
 }
 
 // recover runs the paged recovery (format §15.7 steps 3–7a) over the cache,
@@ -439,8 +457,9 @@ func (c *Components) recover(ctx context.Context) error {
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
 		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback, Counts: c.Counts,
-		Directory: c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
+		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback,
+		OpenCounts: func(ctx context.Context) (*count.Counts, error) { return c.openCounts(ctx, false) },
+		Directory:  c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
 		BeforeReclaim: c.recoverStats, Allocators: c.Allocs[:],
 	})
 	if err != nil {
