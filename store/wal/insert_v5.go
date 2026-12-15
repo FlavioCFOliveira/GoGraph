@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,8 +49,14 @@ import (
 //     writeMu, writes the completed prefix, switches segments where the
 //     reservations planned them (fsyncing the old segment first, so every
 //     non-tail segment is durable before its successor receives a byte), and
-//     fsyncs when durability was asked for. Concurrent syncers coalesce on
-//     writeMu: group commit. Inserters never take writeMu.
+//     fsyncs when durability was asked for. Inserters never take writeMu.
+//   - Group commit. A syncer that finds writeMu taken parks in a wait list
+//     with its target position instead of queueing on writeMu. Every release
+//     of writeMu wakes exactly the parked syncers whose target is now durable,
+//     plus one other as the next round's leader; a poisoned or closing writer
+//     wakes them all. A durable syncer so never waits behind a later round's
+//     fsync (task 3521; MariaDB group_commit_lock::release,
+//     storage/innobase/log/log0sync.cc).
 //   - Buffer space (credits). The WAL buffer is a fixed ring. A frame's ring
 //     bytes are taken from the free pool before it is reserved, and returned
 //     when the bytes are written, so the copy never waits. A page writer takes
@@ -134,7 +141,11 @@ type epochStripe struct {
 // pagedLog is the insertion state of a [PagedVersion] writer. Lock order:
 // writeMu, then resMu, then credMu; segMu, ctlMu and spareMu of the Writer are
 // taken under writeMu only. Inserters take resMu and credMu, never writeMu
-// (except for a frame that bypasses the buffer).
+// (except for a frame that bypasses the buffer). waitMu is a leaf: it is taken
+// with no other lock held.
+//
+// Concurrency: safe for concurrent use under the locks above; the Writer
+// methods that reach it state their own contracts.
 type pagedLog struct {
 	w *Writer
 
@@ -174,7 +185,24 @@ type pagedLog struct {
 	ringWritten int64 // ring cursor of the next byte to write
 	shut        bool
 
+	// Group-commit wait list, guarded by waitMu: the syncTo callers parked
+	// until a release of writeMu covers their target or elects them. Its
+	// length is bounded by the number of goroutines inside syncTo.
+	waitMu   sync.Mutex
+	syncWait []*syncWaiter
+	// waiterPool recycles syncWaiters, so parking allocates nothing in the
+	// steady state.
+	waiterPool sync.Pool
+
 	failed atomic.Pointer[error]
+}
+
+// syncWaiter is one syncTo caller parked in the wait list. ch has capacity 1
+// and is sent to only under waitMu, by the release that removes the waiter
+// from the list, so a send never blocks.
+type syncWaiter struct {
+	target int64
+	ch     chan struct{}
 }
 
 // newPagedLog returns the insertion state of w, whose open-time scan has set
@@ -191,6 +219,7 @@ func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
 		free:         bufBytes,
 		written:      w.appendedPos,
 	}
+	p.waiterPool.New = func() any { return &syncWaiter{ch: make(chan struct{}, 1)} }
 	w.durableAt.Store(w.durablePos)
 	return p
 }
@@ -297,7 +326,7 @@ func (p *pagedLog) tryFlush() bool {
 		return false
 	}
 	if p.shut || p.err() != nil {
-		p.writeMu.Unlock()
+		p.releaseWrite()
 		return false
 	}
 	before := p.written
@@ -307,7 +336,7 @@ func (p *pagedLog) tryFlush() bool {
 	p.resMu.Lock()
 	more := p.resPos > upto
 	p.resMu.Unlock()
-	p.writeMu.Unlock()
+	p.releaseWrite()
 	if (progressed || more) && p.waiters.Load() > 0 {
 		p.notify()
 	}
@@ -317,10 +346,66 @@ func (p *pagedLog) tryFlush() bool {
 // unlockWrite releases writeMu and wakes credit waiters, so a waiter that found
 // writeMu taken writes the prefix that accumulated meanwhile.
 func (p *pagedLog) unlockWrite() {
-	p.writeMu.Unlock()
+	p.releaseWrite()
 	if p.waiters.Load() > 0 {
 		p.notify()
 	}
+}
+
+// releaseWrite releases writeMu and wakes the parked syncers it concerns. Every
+// release of writeMu goes through it: a syncer parks only after it failed to
+// take writeMu, so a release that skipped the wake could strand it.
+func (p *pagedLog) releaseWrite() {
+	p.writeMu.Unlock()
+	p.wakeSyncers()
+}
+
+// wakeSyncers wakes, and removes from the wait list, every parked syncer whose
+// target is durable and the oldest other one, which leads the next round
+// (MariaDB main 3527e3bc, storage/innobase/log/log0sync.cc
+// group_commit_lock::release, l. 285-399). On a poisoned or closed writer it
+// wakes every parked syncer: each then returns its outcome itself. The caller
+// holds no lock.
+func (p *pagedLog) wakeSyncers() {
+	p.waitMu.Lock()
+	if len(p.syncWait) == 0 {
+		p.waitMu.Unlock()
+		return
+	}
+	durable := p.w.durableAt.Load()
+	all := p.w.closed.Load() || p.err() != nil
+	keep := p.syncWait[:0]
+	led := false
+	for _, sw := range p.syncWait {
+		switch {
+		case all || sw.target <= durable:
+			sw.ch <- struct{}{}
+		case !led:
+			led = true
+			sw.ch <- struct{}{}
+		default:
+			keep = append(keep, sw)
+		}
+	}
+	clear(p.syncWait[len(keep):])
+	p.syncWait = keep
+	p.waitMu.Unlock()
+}
+
+// park appends sw to the wait list.
+func (p *pagedLog) park(sw *syncWaiter) {
+	p.waitMu.Lock()
+	p.syncWait = append(p.syncWait, sw)
+	p.waitMu.Unlock()
+}
+
+// unpark removes sw from the wait list when a release has not already done so.
+func (p *pagedLog) unpark(sw *syncWaiter) {
+	p.waitMu.Lock()
+	if i := slices.Index(p.syncWait, sw); i >= 0 {
+		p.syncWait = slices.Delete(p.syncWait, i, i+1)
+	}
+	p.waitMu.Unlock()
 }
 
 // reservation is one reserved frame.
@@ -628,7 +713,17 @@ func (p *pagedLog) poison(cause error) error {
 	return p.err()
 }
 
-// syncTo makes the log durable at least up to target: group commit on writeMu.
+// syncTo makes the log durable at least up to target: group commit. The caller
+// that takes writeMu leads a round: it writes every completed frame and fsyncs.
+// A caller that finds writeMu taken parks in the wait list until a release
+// either covers its target — it then returns without touching writeMu — or
+// elects it to lead the next round (see [pagedLog.wakeSyncers]).
+//
+// A parked caller registers BEFORE it re-checks the durable position and tries
+// writeMu, and every release of writeMu wakes from the list after the round's
+// durable position is published, so no wake-up is lost: a release either
+// precedes the registration, and the re-check or TryLock then sees its effect,
+// or it finds the caller listed.
 func (p *pagedLog) syncTo(target int64) error {
 	w := p.w
 	if w.closed.Load() {
@@ -636,7 +731,7 @@ func (p *pagedLog) syncTo(target int64) error {
 	}
 	if target <= w.durableAt.Load() {
 		// Another round's fsync already covered target: a coalesced follower,
-		// counted as on the under-lock path below.
+		// counted as on the parked path below.
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 		return nil
 	}
@@ -646,7 +741,47 @@ func (p *pagedLog) syncTo(target int64) error {
 	if end := w.insertPos.Load(); target > end {
 		return fmt.Errorf("%w: %d > %d", ErrLSNBeyondLog, target, end)
 	}
-	p.writeMu.Lock()
+	if p.writeMu.TryLock() {
+		return p.leadLocked(target)
+	}
+	sw, _ := p.waiterPool.Get().(*syncWaiter)
+	sw.target = target
+	defer p.recycle(sw)
+	for {
+		p.park(sw)
+		if target <= w.durableAt.Load() {
+			// Durability is tested before the poison (rmp #2322): a round that
+			// fails after the one that covered target does not fail this caller.
+			p.unpark(sw)
+			metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
+			return nil
+		}
+		if err := p.err(); err != nil {
+			p.unpark(sw)
+			return err
+		}
+		if p.writeMu.TryLock() {
+			p.unpark(sw)
+			return p.leadLocked(target)
+		}
+		<-sw.ch
+	}
+}
+
+// recycle returns sw, no longer listed, to the pool, consuming the wake a
+// release may have sent between its last registration and its removal.
+func (p *pagedLog) recycle(sw *syncWaiter) {
+	select {
+	case <-sw.ch:
+	default:
+	}
+	p.waiterPool.Put(sw)
+}
+
+// leadLocked runs one group-commit round for target. The caller holds writeMu;
+// leadLocked releases it.
+func (p *pagedLog) leadLocked(target int64) error {
+	w := p.w
 	defer p.unlockWrite()
 	if target <= w.durableAt.Load() {
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)

@@ -1441,10 +1441,13 @@ func (w *Writer) SyncCtx(ctx context.Context) error {
 // # On a PagedVersion writer
 //
 // A target already durable returns nil after one atomic load, without any
-// lock. Otherwise the caller takes the write lock (concurrent callers coalesce
-// on it), waits for the frames reserved so far to finish their copies, writes
-// them, and fsyncs. A target beyond every reserved frame returns an error
-// wrapping [ErrLSNBeyondLog].
+// lock. Otherwise a caller that takes the write lock leads a round: it waits
+// for the frames reserved so far to finish their copies, writes them, and
+// fsyncs. A caller that finds the write lock taken parks until a round's
+// release either makes its target durable — it then returns at once, without
+// waiting for a later round — or elects it to lead the next round; a poisoned
+// or closed writer releases every parked caller. A target beyond every
+// reserved frame returns an error wrapping [ErrLSNBeyondLog].
 func (w *Writer) SyncGroup(target int64) error {
 	if p := w.pl; p != nil {
 		return p.syncTo(target)
