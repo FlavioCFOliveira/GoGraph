@@ -10,7 +10,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snapstream"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -371,7 +371,7 @@ type handleSink[N comparable, W any] struct {
 // EdgeHandle implements snaprestore.EdgeHandleSink: the record joins its
 // handle's group in the pair sort, and its first type, the one the old
 // restore wrote into the slot's cell, joins the pair's cell types.
-func (s handleSink[N, W]) EdgeHandle(src, dst graph.NodeID, handle uint64, labels []string, props []lpgrestore.EdgeHandleProperty[lpg.PropertyValue]) error {
+func (s handleSink[N, W]) EdgeHandle(src, dst graph.NodeID, handle uint64, labels []string, props []snaprestore.EdgeHandleProperty) error {
 	p := s.p
 	if len(labels) == 0 && len(props) == 0 {
 		return nil // the old restore ignores such a record

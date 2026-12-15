@@ -3,7 +3,7 @@ package kernel
 import (
 	"context"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -198,9 +198,9 @@ func (c *PropertyCursor) Text() ([]byte, bool) { return c.ent.Text() }
 // Value builds the current property value; an out-of-line value is read from
 // its overflow chain. Strings and byte arrays are copied, so the value never
 // aliases the cursor.
-func (c *PropertyCursor) Value() (lpg.PropertyValue, error) {
+func (c *PropertyCursor) Value() (value.PropertyValue, error) {
 	if !c.positioned {
-		return lpg.PropertyValue{}, ErrNoPosition
+		return value.PropertyValue{}, ErrNoPosition
 	}
 	return c.ent.Value(c.ctx, c.owner, c.k.chains)
 }

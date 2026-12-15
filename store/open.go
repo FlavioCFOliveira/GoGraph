@@ -158,16 +158,10 @@ type Opened[N comparable, W any] struct {
 // (store/txn/pagedcommit), carrying the codecs the store was opened with.
 func (o *Opened[N, W]) Store() *txn.Store[N, W] { return o.store }
 
-// Graph returns the lpg skeleton of the store-backed graph ([Opened.Paged]);
-// every read and write through it routes to the paged engine. It is the same
+// Graph returns the graph over the store-backed paged graph ([Opened.Paged]);
+// every read and write through it reaches the paged engine. It is the same
 // graph as Store().Graph().
 func (o *Opened[N, W]) Graph() *lpg.Graph[N, W] { return o.store.Graph() }
-
-// Recovery returns the zero [recovery.Result]: a paged store is recovered by
-// the paged engine, whose outcome is [Opened.PagedRecovery]. The method
-// remains because callers still read it (internal/sim); the result carries
-// no schema, payload or counter.
-func (o *Opened[N, W]) Recovery() recovery.Result[N, W] { return recovery.Result[N, W]{} }
 
 // WAL returns the WAL writer of the paged engine. Do not close it directly:
 // the embedded [DB] owns it through the engine's shutdown.

@@ -9,7 +9,7 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -21,7 +21,7 @@ import (
 // on every input (fuzzed).
 
 // keyOf is AppendKey failing t.
-func keyOf(t interface{ Fatalf(string, ...any) }, v lpg.PropertyValue) []byte {
+func keyOf(t interface{ Fatalf(string, ...any) }, v value.PropertyValue) []byte {
 	b, err := AppendKey(nil, v)
 	if err != nil {
 		t.Fatalf("AppendKey(%v): %v", v, err)
@@ -37,16 +37,16 @@ func keyOf(t interface{ Fatalf(string, ...any) }, v lpg.PropertyValue) []byte {
 func TestKeyOrderProperty(t *testing.T) {
 	str := rapid.StringOfN(rapid.SampledFrom([]rune{0, 'a', 'b', 0xFF, 'é'}), 0, 4, -1)
 	rapid.Check(t, func(t *rapid.T) {
-		var a, b lpg.PropertyValue
+		var a, b value.PropertyValue
 		var want int
 		switch rapid.IntRange(0, 3).Draw(t, "class") {
 		case 0:
 			x, y := rapid.Int64().Draw(t, "x"), rapid.Int64().Draw(t, "y")
-			a, b, want = lpg.Int64Value(x), lpg.Int64Value(y), cmp.Compare(x, y)
+			a, b, want = value.Int64Value(x), value.Int64Value(y), cmp.Compare(x, y)
 		case 1:
 			fl := rapid.OneOf(rapid.Float64(), rapid.SampledFrom([]float64{0, math.Copysign(0, -1), math.NaN(), math.Inf(1), math.Inf(-1)}))
 			x, y := fl.Draw(t, "x"), fl.Draw(t, "y")
-			a, b = lpg.Float64Value(x), lpg.Float64Value(y)
+			a, b = value.Float64Value(x), value.Float64Value(y)
 			switch {
 			case math.IsNaN(x) && math.IsNaN(y):
 				want = 0
@@ -59,16 +59,16 @@ func TestKeyOrderProperty(t *testing.T) {
 			}
 		case 2:
 			x, y := str.Draw(t, "x"), str.Draw(t, "y")
-			a, b, want = lpg.StringValue(x), lpg.StringValue(y), strings.Compare(x, y)
+			a, b, want = value.StringValue(x), value.StringValue(y), strings.Compare(x, y)
 		default:
 			xs := rapid.SliceOfN(str, 0, 3).Draw(t, "xs")
 			ys := rapid.SliceOfN(str, 0, 3).Draw(t, "ys")
-			list := func(ss []string) lpg.PropertyValue {
-				out := make([]lpg.PropertyValue, len(ss))
+			list := func(ss []string) value.PropertyValue {
+				out := make([]value.PropertyValue, len(ss))
 				for i, s := range ss {
-					out[i] = lpg.StringValue(s)
+					out[i] = value.StringValue(s)
 				}
-				return lpg.ListValue(out)
+				return value.ListValue(out)
 			}
 			a, b = list(xs), list(ys)
 			want = cmpStrings(xs, ys)
@@ -108,7 +108,7 @@ func TestEntryKeyForms(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			v := lpg.StringValue(strings.Repeat("x", tc.bodyLen))
+			v := value.StringValue(strings.Repeat("x", tc.bodyLen))
 			key, f, err := AppendEntryKey(nil, v, 42)
 			if err != nil {
 				t.Fatal(err)
@@ -127,7 +127,7 @@ func TestEntryKeyForms(t *testing.T) {
 			if !formMatches(part, f, enc) {
 				t.Fatal("formMatches refused the entry's own value")
 			}
-			other := keyOf(t, lpg.StringValue(strings.Repeat("x", tc.bodyLen-1)+"y"))
+			other := keyOf(t, value.StringValue(strings.Repeat("x", tc.bodyLen-1)+"y"))
 			if formMatches(part, f, other) {
 				t.Fatal("formMatches accepted another value")
 			}
@@ -149,10 +149,10 @@ func TestEntryKeyForms(t *testing.T) {
 // appendEnc accepts them and yields that value's AppendKey encoding. The key
 // helpers never panic on the result.
 func FuzzAppendEnc(f *testing.F) {
-	for _, v := range []lpg.PropertyValue{
-		lpg.Int64Value(-5), lpg.Float64Value(math.Copysign(0, -1)), lpg.Float64Value(math.NaN()),
-		lpg.StringValue("a\x00b"), lpg.BytesValue([]byte{0, 1}), lpg.BoolValue(true),
-		lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1), lpg.StringValue("x")}),
+	for _, v := range []value.PropertyValue{
+		value.Int64Value(-5), value.Float64Value(math.Copysign(0, -1)), value.Float64Value(math.NaN()),
+		value.StringValue("a\x00b"), value.BytesValue([]byte{0, 1}), value.BoolValue(true),
+		value.ListValue([]value.PropertyValue{value.Int64Value(1), value.StringValue("x")}),
 	} {
 		b, err := record.AppendValue(nil, v)
 		if err != nil {

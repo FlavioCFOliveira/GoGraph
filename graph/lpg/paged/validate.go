@@ -4,25 +4,24 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// Schema validator hook (task 3435; graph/lpg validator.go).
+// Schema validator hook (task 3435).
 //
-// The validator is the one installed on the graph's lpg skeleton
-// (lpg.Graph.SetValidator on [Graph.LPG]), so code holding the *lpg.Graph
-// installs it exactly as on the current engine. Every property write of a
+// The validator is installed with [Graph.SetValidator] (lpg.Graph.SetValidator
+// forwards to it). Every property write of a
 // [Tx] — SetNodeProperty, SetRelProperty, and the properties of CreateNode
 // and CreateRel — runs the per-value check before the transaction writes
 // anything for it (writer start, token creation, claim, undo append, in-place
 // write), so a refused value leaves nothing to roll back. Whole-node
 // invariants (required properties) are checked at node finalisation by
-// [Tx.ValidateNode], as lpg.Graph.ValidateNode does on the current engine.
+// [Tx.ValidateNode], as lpg.Graph.ValidateNode does.
 
 // validateProp runs the installed validator on one property value.
-func (t *Tx[N, W]) validateProp(key string, v lpg.PropertyValue) error {
-	return t.g.skel.ValidateProperty(key, v)
+func (t *Tx[N, W]) validateProp(key string, v value.PropertyValue) error {
+	return t.g.validateProperty(key, v)
 }
 
 // validateProps runs the installed validator on every property of props, in
@@ -37,15 +36,15 @@ func (t *Tx[N, W]) validateProps(props []Property) error {
 }
 
 // ValidateNode enforces the installed validator's whole-node invariants
-// (lpg.NodeValidator, such as required properties) on node id as the
+// (value.NodeValidator, such as required properties) on node id as the
 // transaction sees it, own writes included. It is the node-finalisation hook:
 // a caller building a node (CreateNode, then any AddLabel and SetNodeProperty)
 // calls it once the node is complete and, on a non-nil return, rolls the
 // transaction back. It returns nil when no validator is installed, when the
-// installed validator does not implement lpg.NodeValidator, or when the node
+// installed validator does not implement value.NodeValidator, or when the node
 // does not exist at the transaction's view. It writes nothing.
 func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) error {
-	nv, ok := t.g.skel.Validator().(lpg.NodeValidator)
+	nv, ok := t.g.Validator().(value.NodeValidator)
 	if !ok {
 		return nil
 	}
@@ -73,7 +72,7 @@ func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) error {
 	if ok, err := pc.InitNode(ctx, t.Snapshot(), id); err != nil || !ok {
 		return err
 	}
-	props := make(map[string]lpg.PropertyValue)
+	props := make(map[string]value.PropertyValue)
 	for pc.Next() {
 		key := pc.Key()
 		name, found, err := toks.Resolve(ctx, record.TokenPropKey, key)
@@ -93,4 +92,35 @@ func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) error {
 		return err
 	}
 	return nv.ValidateNode(labels, props)
+}
+
+// validatorHolder boxes a [value.SchemaValidator] for an atomic swap.
+type validatorHolder struct{ v value.SchemaValidator }
+
+// SetValidator installs v as the schema validator of every later write; nil
+// clears it. It implements [BackendValidation]. Safe for concurrent use.
+func (g *Graph[N, W]) SetValidator(v value.SchemaValidator) {
+	if v == nil {
+		g.validator.Store(nil)
+		return
+	}
+	g.validator.Store(&validatorHolder{v: v})
+}
+
+// Validator returns the installed schema validator, or nil. Safe for
+// concurrent use.
+func (g *Graph[N, W]) Validator() value.SchemaValidator {
+	if h := g.validator.Load(); h != nil {
+		return h.v
+	}
+	return nil
+}
+
+// validateProperty runs the installed validator on one property value; nil
+// when none is installed.
+func (g *Graph[N, W]) validateProperty(key string, v value.PropertyValue) error {
+	if h := g.validator.Load(); h != nil {
+		return h.v.Validate(key, v)
+	}
+	return nil
 }

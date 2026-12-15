@@ -63,12 +63,6 @@ const ManifestVersion = 6
 // [ManifestVersion].
 const ManifestVersionSlotProps = 6
 
-// manifestVersionV2 is the schema version that builds before rmp #3072
-// stamped on a [WriteSnapshotFull] manifest without mapper.bin. This
-// build writes no such manifest; the constant remains so tests can
-// construct one and pin that it still loads.
-const manifestVersionV2 = 2
-
 // CurrentIndexBuilderEpoch identifies the secondary-index BUILDER this build
 // ships, and is what [WriteSnapshotFull] stamps into
 // [Manifest.IndexBuilderEpoch] on every full snapshot it writes. A reader
@@ -98,12 +92,6 @@ const manifestVersionV2 = 2
 // before this one, and which therefore includes every payload the two defects
 // above could have fabricated.
 const CurrentIndexBuilderEpoch uint64 = 1
-
-// manifestVersionLegacy is the schema version that builds before
-// rmp #3072 stamped on a [WriteSnapshotCSR] manifest. This build writes
-// no such manifest; the constant remains so tests can construct one and
-// pin that it still loads.
-const manifestVersionLegacy = 1
 
 // ErrManifestUnsupported is returned by [LoadManifest] when the
 // manifest version is newer than this build understands.

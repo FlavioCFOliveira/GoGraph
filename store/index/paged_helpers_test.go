@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -88,7 +88,7 @@ func drain(c *index.PropCursor) ([]uint64, error) {
 }
 
 // seekEq is PropIndex.SeekEqual collected into sorted ids.
-func seekEq(ctx context.Context, p *index.PropIndex, v lpg.PropertyValue, s mvcc.Snapshot) ([]uint64, error) {
+func seekEq(ctx context.Context, p *index.PropIndex, v value.PropertyValue, s mvcc.Snapshot) ([]uint64, error) {
 	c, err := p.SeekEqual(ctx, v, s)
 	if err != nil {
 		return nil, err
@@ -107,7 +107,7 @@ func seekRange(ctx context.Context, p *index.PropIndex, lo, hi *index.Bound, s m
 
 // rawEntry reports whether the tree of p holds the entry (v, id), whatever
 // its visibility: the candidate a recheck filters (D9a).
-func rawEntry(ctx context.Context, t tbh, g *graphT, p *index.PropIndex, v lpg.PropertyValue, id uint64) bool {
+func rawEntry(ctx context.Context, t tbh, g *graphT, p *index.PropIndex, v value.PropertyValue, id uint64) bool {
 	t.Helper()
 	tr, err := g.Components().Directory.Open(ctx, p.Def().TreeID)
 	if err != nil {
@@ -142,11 +142,11 @@ func awaitPurged(t tbh, g *graphT, ts uint64) {
 // --- an exact openCypher oracle, independent of the code under test ---
 
 // isNum reports whether v is an integer or a non-NaN float.
-func isNum(v lpg.PropertyValue) bool {
+func isNum(v value.PropertyValue) bool {
 	switch v.Kind() {
-	case lpg.PropInt64:
+	case value.PropInt64:
 		return true
-	case lpg.PropFloat64:
+	case value.PropFloat64:
 		f, _ := v.Float64()
 		return !math.IsNaN(f)
 	}
@@ -154,7 +154,7 @@ func isNum(v lpg.PropertyValue) bool {
 }
 
 // bigOf returns the exact value of a numeric v (no NaN).
-func bigOf(v lpg.PropertyValue) *big.Float {
+func bigOf(v value.PropertyValue) *big.Float {
 	if i, ok := v.Int64(); ok {
 		return new(big.Float).SetInt64(i)
 	}
@@ -165,11 +165,11 @@ func bigOf(v lpg.PropertyValue) *big.Float {
 // cmpValues compares a and b under openCypher ordering when they are
 // comparable (both numeric, both strings, both booleans); ok is false
 // otherwise.
-func cmpValues(a, b lpg.PropertyValue) (int, bool) {
+func cmpValues(a, b value.PropertyValue) (int, bool) {
 	switch {
 	case isNum(a) && isNum(b):
 		return bigOf(a).Cmp(bigOf(b)), true
-	case a.Kind() == lpg.PropString && b.Kind() == lpg.PropString:
+	case a.Kind() == value.PropString && b.Kind() == value.PropString:
 		x, _ := a.String()
 		y, _ := b.String()
 		switch {
@@ -179,7 +179,7 @@ func cmpValues(a, b lpg.PropertyValue) (int, bool) {
 			return 1, true
 		}
 		return 0, true
-	case a.Kind() == lpg.PropBool && b.Kind() == lpg.PropBool:
+	case a.Kind() == value.PropBool && b.Kind() == value.PropBool:
 		x, _ := a.Bool()
 		y, _ := b.Bool()
 		switch {
@@ -196,16 +196,16 @@ func cmpValues(a, b lpg.PropertyValue) (int, bool) {
 // equalValues is openCypher equality for the kinds the suites generate:
 // numbers by value (NaN equal to nothing), strings, booleans, byte arrays,
 // and lists of strings element-wise.
-func equalValues(a, b lpg.PropertyValue) bool {
+func equalValues(a, b value.PropertyValue) bool {
 	if c, ok := cmpValues(a, b); ok {
 		return c == 0
 	}
 	switch {
-	case a.Kind() == lpg.PropBytes && b.Kind() == lpg.PropBytes:
+	case a.Kind() == value.PropBytes && b.Kind() == value.PropBytes:
 		x, _ := a.Bytes()
 		y, _ := b.Bytes()
 		return bytes.Equal(x, y)
-	case a.Kind() == lpg.PropList && b.Kind() == lpg.PropList:
+	case a.Kind() == value.PropList && b.Kind() == value.PropList:
 		x, _ := a.List()
 		y, _ := b.List()
 		return slices.EqualFunc(x, y, equalValues)
@@ -215,7 +215,7 @@ func equalValues(a, b lpg.PropertyValue) bool {
 
 // inRange reports whether v lies between lo and hi (nil = unbounded) under
 // openCypher ordering; a value not comparable with a bound is outside.
-func inRange(v lpg.PropertyValue, lo, hi *index.Bound) bool {
+func inRange(v value.PropertyValue, lo, hi *index.Bound) bool {
 	if lo == nil && hi == nil {
 		return true
 	}
@@ -235,7 +235,7 @@ func inRange(v lpg.PropertyValue, lo, hi *index.Bound) bool {
 }
 
 // modelIDs returns, sorted, the ids of vals whose value satisfies keep.
-func modelIDs(vals map[uint64]lpg.PropertyValue, keep func(lpg.PropertyValue) bool) []uint64 {
+func modelIDs(vals map[uint64]value.PropertyValue, keep func(value.PropertyValue) bool) []uint64 {
 	var out []uint64
 	for id, v := range vals {
 		if keep(v) {

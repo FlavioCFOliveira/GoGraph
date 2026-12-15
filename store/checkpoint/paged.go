@@ -786,3 +786,9 @@ func (c *Paged) record(p0 uint64) (int64, error) {
 	}
 	return lsn, nil
 }
+
+// ErrCheckpointerStopped is returned by Trigger and TriggerCtx when the
+// checkpointer has stopped: its background loop has exited because Stop was
+// called or because the context passed to Start was cancelled. It is a clean
+// terminal signal, not a failure.
+var ErrCheckpointerStopped = errors.New("checkpoint: checkpointer stopped")

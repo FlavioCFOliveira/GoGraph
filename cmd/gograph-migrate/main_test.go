@@ -10,22 +10,19 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // TestMain runs the suite under goleak: a migration starts and stops the
@@ -87,54 +84,33 @@ func TestRunMissingStore(t *testing.T) {
 	}
 }
 
-// writeLegacyStore writes, with the previous engine, a store holding three
-// nodes and two relationships under a snapshot, then a WAL tail adding a
-// node and a relationship and updating a property.
+// writeLegacyStore copies into dir the committed store of the previous engine
+// under testdata/legacy: three nodes and two relationships under a snapshot,
+// then a WAL tail adding a node and a relationship and updating a property.
+// It was written once by the previous engine (the release at commit
+// 70a5c5ac), which is no longer part of the module (D641, D642).
 func writeLegacyStore(t *testing.T, dir string) {
 	t.Helper()
-	ctx := context.Background()
-	codec, wcodec := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	o, err := legacystore.OpenCtx(ctx, dir, legacystore.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
+	err := filepath.WalkDir(filepath.Join("testdata", "legacy"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(filepath.Join("testdata", "legacy"), p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // G304: a committed fixture file
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, b, 0o600) //nolint:gosec // G703: a copy under t.TempDir
+	})
 	if err != nil {
-		t.Fatalf("open legacy store: %v", err)
-	}
-	commit := func(fn func(tx *txn.Tx[string, float64]) error) {
-		t.Helper()
-		tx := o.Store().Begin()
-		if err := fn(tx); err != nil {
-			t.Fatalf("legacy op: %v", err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("legacy commit: %v", err)
-		}
-	}
-	rel := func(tx *txn.Tx[string, float64], src, dst, typ string, w float64) error {
-		h := o.Graph().NextEdgeHandle()
-		return errors.Join(tx.AddEdgeWithHandle(src, dst, w, h), tx.SetEdgeLabelByHandle(src, dst, h, typ))
-	}
-	commit(func(tx *txn.Tx[string, float64]) error {
-		return errors.Join(
-			tx.AddNode("a"), tx.SetNodeLabel("a", "Person"), tx.SetNodeProperty("a", "n", lpg.Int64Value(1)),
-			tx.AddNode("b"), tx.SetNodeLabel("b", "Person"),
-			tx.AddNode("c"),
-			rel(tx, "a", "b", "KNOWS", 1.5), rel(tx, "b", "c", "OWNS", 2))
-	})
-	var unused sync.Mutex
-	cp := checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, o.Graph(), o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](codec),
-		checkpoint.WithWeightCodec[string, float64](wcodec))
-	if err := cp.RunCheckpoint(); err != nil {
-		t.Fatalf("legacy checkpoint: %v", err)
-	}
-	commit(func(tx *txn.Tx[string, float64]) error {
-		return errors.Join(tx.AddNode("d"), rel(tx, "d", "a", "KNOWS", 3), tx.SetNodeProperty("a", "n", lpg.Int64Value(2)))
-	})
-	if err := o.CloseCtx(ctx); err != nil {
-		t.Fatalf("close legacy store: %v", err)
+		t.Fatalf("copy the legacy fixture: %v", err)
 	}
 }
 
@@ -158,7 +134,7 @@ func TestRunMigratesStore(t *testing.T) {
 		t.Fatalf("step log lacks the publication: %q", logw.String())
 	}
 
-	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()},
+	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, float64]{Codec: codec.String(), WeightCodec: codec.Float64Weight()},
 		&paged.Options{PageCacheBytes: 8 << 20, CheckpointInterval: 1000 * time.Hour, CheckpointWALBytes: 1 << 40})
 	if err != nil {
 		t.Fatalf("open the migrated store: %v", err)

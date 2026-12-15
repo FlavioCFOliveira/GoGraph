@@ -12,15 +12,15 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func TestReadViewTopologyReadsTheStore(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	pg, err := paged.OpenInMemory(ctx, paged.Config[int, int64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec()},
+	pg, err := paged.OpenInMemory(ctx, paged.Config[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()},
 		&paged.Options{PageCacheBytes: 4 << 20, Streams: 4})
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +32,7 @@ func TestReadViewTopologyReadsTheStore(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	}()
-	g := pg.LPG()
+	g := lpgOf(pg)
 	ids := map[int]graph.NodeID{}
 	var first uint64
 	if err := pg.WriteImplicit(ctx, func(bw lpg.BackendWriter[int, int64]) error {

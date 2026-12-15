@@ -32,7 +32,7 @@ func TestCreateIndexUnderSmallBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { closeGraph(t, pg.LPG()) })
+	t.Cleanup(func() { closeGraph(t, lpgOf(pg)) })
 	if free := pg.SharedMemoryBudget().Pool().Limit() - pg.SharedMemoryBudget().Pool().Used(); free >= 32<<20 {
 		t.Fatalf("free shared memory %d bytes: the test needs less than 32 MiB", free)
 	}

@@ -14,7 +14,7 @@
 // normalisation, through the previous engine's recovery, of the tails only it
 // can replay. It owns no record layout: snapshot
 // components are decoded by store/snapshot (through internal/snapstream),
-// frames and op bodies by store/recovery ([recovery.ScanTail]); the paged
+// frames and op bodies by store/recovery ([legacylog.ScanTail]); the paged
 // store is written by store/bulk and graph/lpg/paged, and every replayed
 // transaction is applied and made durable by the paged commit path
 // (store/txn/pagedcommit). Node and relationship ids are not preserved (user

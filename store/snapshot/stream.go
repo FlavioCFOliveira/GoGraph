@@ -127,22 +127,6 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 	return nil
 }
 
-// init registers the streamed restore and the streamed verification with
-// internal/snaprestore, the module-private route by which store/recovery and
-// the simulator reach them (rmp #3134, #3139, #3140).
-func init() {
-	snaprestore.Register(
-		func(fsys any, dir string) (any, error) { return loadSnapshotStreamedWith(seamFS(fsys), dir) },
-		func(fsys any, dir string) (any, error) { return verifyPublishedWith(seamFS(fsys), dir) },
-		func(ls any, sink snaprestore.PropertySink) (int, error) {
-			return restoreProperties(mustLoaded(ls), sink)
-		},
-		func(ls any, sink snaprestore.EdgeHandleSink) error {
-			return restoreEdgeHandles(mustLoaded(ls), sink)
-		},
-	)
-}
-
 // seamFS returns the fileSystem a caller of internal/snaprestore passed: nil
 // selects the OS backend; any other value must implement this package's
 // fileSystem seam (the simulator's in-memory disk does), and anything else is a
@@ -156,16 +140,6 @@ func seamFS(fsys any) fileSystem {
 		panic(fmt.Sprintf("snapshot: snaprestore passed filesystem %T, which does not implement the snapshot seam", fsys))
 	}
 	return f
-}
-
-// mustLoaded returns ls as the *LoadedSnapshot every caller of
-// internal/snaprestore passes; anything else is a programming error and panics.
-func mustLoaded(ls any) *LoadedSnapshot {
-	p, ok := ls.(*LoadedSnapshot)
-	if !ok {
-		panic(fmt.Sprintf("snapshot: snaprestore passed %T, want *snapshot.LoadedSnapshot", ls))
-	}
-	return p
 }
 
 // loadSnapshotStreamedWith is [LoadSnapshotFullFS] for a caller that restores

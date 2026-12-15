@@ -17,12 +17,12 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // propsUsage is the occupancy of props.bin: pages the space map marks other
@@ -96,7 +96,7 @@ func openSpaceGraph(t *testing.T) *paged.Graph[string, int64] {
 	opts := smallPaged()
 	opts.PageCacheBytes = 64 << 20
 	g, err := paged.OpenInMemory[string, int64](t.Context(), paged.Config[string, int64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+		Codec: codec.String(), WeightCodec: codec.Int64Weight(),
 	}, opts)
 	if err != nil {
 		t.Fatalf("paged.OpenInMemory: %v", err)

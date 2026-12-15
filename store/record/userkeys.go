@@ -11,11 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -24,7 +24,7 @@ import (
 // docs/storage-format-v1.md §7.1, §12.1 trees 4 and 5, §12.4, §12.6 D21 form,
 // §13.3; decisions D5b, D21, D23 and the user decisions of 2026-12-11). It is
 // the paged engine's successor of graph.Mapper for stored graphs: a user key
-// of generic type N, encoded with its txn.Codec[N], maps to a dense node id
+// of generic type N, encoded with its codec.Codec[N], maps to a dense node id
 // from the node id allocator, and the node id maps back to the key.
 //
 //   - ID_BY_KEY (tree 5): key = 0x00 ‖ the encoded user key when its entry
@@ -1248,14 +1248,14 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 }
 
 // UserKeys is the typed view of a [UserKeyStore] for user keys of type N,
-// encoded with a [txn.Codec] (§12.1 tree 5: ID_BY_KEY keys are txn.Codec[N]
+// encoded with a [codec.Codec] (§12.1 tree 5: ID_BY_KEY keys are codec.Codec[N]
 // bytes behind the form marker).
 //
 // UserKeys is safe for concurrent use by any number of goroutines when its
 // codec is (the codecs of store/txn are stateless).
 type UserKeys[N comparable] struct {
 	s     *UserKeyStore
-	codec txn.Codec[N]
+	codec codec.Codec[N]
 	bufs  sync.Pool
 }
 
@@ -1263,11 +1263,11 @@ type UserKeys[N comparable] struct {
 type userKeyBuf struct{ b []byte }
 
 // NewUserKeys returns the typed view of s for keys encoded with codec.
-func NewUserKeys[N comparable](s *UserKeyStore, codec txn.Codec[N]) (*UserKeys[N], error) {
-	if s == nil || codec == nil {
+func NewUserKeys[N comparable](s *UserKeyStore, c codec.Codec[N]) (*UserKeys[N], error) {
+	if s == nil || c == nil {
 		return nil, fmt.Errorf("%w: typed user keys need a store and a codec", ErrInvalidConfig)
 	}
-	u := &UserKeys[N]{s: s, codec: codec}
+	u := &UserKeys[N]{s: s, codec: c}
 	u.bufs.New = func() any { return new(userKeyBuf) }
 	return u, nil
 }

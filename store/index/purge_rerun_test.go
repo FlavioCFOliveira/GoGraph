@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -38,7 +38,7 @@ func TestIndexPurgeRerunAfterRecordPurge(t *testing.T) {
 	var id uint64
 	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
 		var err error
-		id, err = tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: lpg.StringValue(strings.Repeat("a", 200))}})
+		id, err = tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: value.StringValue(strings.Repeat("a", 200))}})
 		return err
 	})
 
@@ -47,7 +47,7 @@ func TestIndexPurgeRerunAfterRecordPurge(t *testing.T) {
 	// T grows the body past its run: the head moves to a new run and V0's run
 	// is what T's purge frees.
 	ts, err := g.UpdateTS(ctx, func(tx *paged.Tx[int, float64]) error {
-		return tx.SetNodeProperty(ctx, id, "q", lpg.StringValue(strings.Repeat("b", 300)))
+		return tx.SetNodeProperty(ctx, id, "q", value.StringValue(strings.Repeat("b", 300)))
 	})
 	if err != nil {
 		g.EndRead(snap)
@@ -76,7 +76,7 @@ func TestIndexPurgeRerunAfterRecordPurge(t *testing.T) {
 	// freed. A later node reuses the space.
 	awaitPurged(t, g, ts)
 	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
-		_, err := tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: lpg.StringValue(strings.Repeat("c", 200))}})
+		_, err := tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: value.StringValue(strings.Repeat("c", 200))}})
 		return err
 	})
 

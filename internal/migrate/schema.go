@@ -3,9 +3,9 @@ package migrate
 import (
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -19,10 +19,10 @@ import (
 // type in Label.
 
 // constraintRecords converts the snapshot's constraints.bin definitions.
-func constraintRecords(specs []snapshot.ConstraintSpec) []recovery.ConstraintRecord {
-	out := make([]recovery.ConstraintRecord, len(specs))
+func constraintRecords(specs []snapshot.ConstraintSpec) []legacylog.ConstraintRecord {
+	out := make([]legacylog.ConstraintRecord, len(specs))
 	for i, s := range specs {
-		out[i] = recovery.ConstraintRecord{
+		out[i] = legacylog.ConstraintRecord{
 			Label: s.Label, Property: s.Property, Name: s.Name,
 			PropertyType: s.PropertyType, Kind: txn.ConstraintKind(s.Kind),
 		}
@@ -31,35 +31,16 @@ func constraintRecords(specs []snapshot.ConstraintSpec) []recovery.ConstraintRec
 }
 
 // indexRecords converts the snapshot's indexdefs.bin definitions.
-func indexRecords(specs []snapshot.IndexDefSpec) []recovery.IndexRecord {
-	out := make([]recovery.IndexRecord, len(specs))
+func indexRecords(specs []snapshot.IndexDefSpec) []legacylog.IndexRecord {
+	out := make([]legacylog.IndexRecord, len(specs))
 	for i, s := range specs {
-		out[i] = recovery.IndexRecord{Name: s.Name, Label: s.Label, Property: s.Property, Kind: txn.IndexKind(s.Kind)}
-	}
-	return out
-}
-
-// constraintSpecs converts recovered constraint records to snapshot specs
-// (the normalisation's capture).
-func constraintSpecs(rs []recovery.ConstraintRecord) []snapshot.ConstraintSpec {
-	out := make([]snapshot.ConstraintSpec, len(rs))
-	for i, r := range rs {
-		out[i] = snapshot.ConstraintSpec{Label: r.Label, Property: r.Property, Name: r.Name, Kind: uint8(r.Kind), PropertyType: r.PropertyType}
-	}
-	return out
-}
-
-// indexSpecs converts recovered index records to snapshot specs.
-func indexSpecs(rs []recovery.IndexRecord) []snapshot.IndexDefSpec {
-	out := make([]snapshot.IndexDefSpec, len(rs))
-	for i, r := range rs {
-		out[i] = snapshot.IndexDefSpec{Name: r.Name, Label: r.Label, Property: r.Property, Kind: uint8(r.Kind)}
+		out[i] = legacylog.IndexRecord{Name: s.Name, Label: s.Label, Property: s.Property, Kind: txn.IndexKind(s.Kind)}
 	}
 	return out
 }
 
 // buildConstraints converts the final constraint set for the bulk build.
-func buildConstraints(rs []recovery.ConstraintRecord) ([]bulk.ConstraintDef, error) {
+func buildConstraints(rs []legacylog.ConstraintRecord) ([]bulk.ConstraintDef, error) {
 	out := make([]bulk.ConstraintDef, 0, len(rs))
 	for _, r := range rs {
 		d := bulk.ConstraintDef{Name: r.Name, Token: r.Label, PropKey: r.Property, Entity: index.EntityNode}
@@ -79,7 +60,7 @@ func buildConstraints(rs []recovery.ConstraintRecord) ([]bulk.ConstraintDef, err
 }
 
 // buildIndexes converts the final index set for the bulk build.
-func buildIndexes(rs []recovery.IndexRecord) ([]bulk.IndexDef, error) {
+func buildIndexes(rs []legacylog.IndexRecord) ([]bulk.IndexDef, error) {
 	out := make([]bulk.IndexDef, 0, len(rs))
 	for _, r := range rs {
 		d := bulk.IndexDef{Name: r.Name, Token: r.Label, PropKey: r.Property}

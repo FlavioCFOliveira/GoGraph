@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -55,7 +55,7 @@ const (
 	classString   byte = 0x30
 	classBytes    byte = 0x31
 	classTime     byte = 0x40
-	classTemporal byte = 0x50 // + lpg.TemporalKind (1–6)
+	classTemporal byte = 0x50 // + value.TemporalKind (1–6)
 	classPoint    byte = 0x60
 	classList     byte = 0x70
 )
@@ -65,12 +65,12 @@ const (
 	signBit32 = uint32(1) << 31
 	// canonicalNaN is the bit pattern every NaN is encoded as (§12.6).
 	canonicalNaN = uint64(0x7FF8_0000_0000_0000)
-	// temporal binary lengths (lpg.Temporal.AppendBinary), kind byte included.
+	// temporal binary lengths (value.Temporal.AppendBinary), kind byte included.
 	temporalDateBytes     = 1 + 8
 	temporalTimeBytes     = 1 + 8 + 4
 	temporalDateTimeFixed = 1 + 8 + 4 + 4 + 1
 	temporalDurationBytes = 1 + 8 + 8 + 8 + 4
-	// point binary lengths (lpg.Point.AppendBinary).
+	// point binary lengths (value.Point.AppendBinary).
 	point2DBytes = 24
 	point3DBytes = 32
 	// nanosPerSecond converts a Time offset to nanoseconds.
@@ -82,7 +82,7 @@ const (
 // record.ErrInvalidValue for a value the property store refuses (an unknown
 // kind, a nested list, an invalid temporal or point); dst is then returned
 // unchanged in length.
-func AppendKey(dst []byte, v lpg.PropertyValue) ([]byte, error) {
+func AppendKey(dst []byte, v value.PropertyValue) ([]byte, error) {
 	var stack [64]byte
 	ve, err := record.AppendValue(stack[:0], v)
 	if err != nil {
@@ -104,7 +104,7 @@ func AppendKey(dst []byte, v lpg.PropertyValue) ([]byte, error) {
 // prefix of v. Errors are those of [AppendKey]; dst is then returned
 // unchanged in length. The key is built in place: nothing is allocated beyond
 // the growth of dst.
-func AppendEntryKey(dst []byte, v lpg.PropertyValue, id uint64) ([]byte, btree.EntryFlags, error) {
+func AppendEntryKey(dst []byte, v value.PropertyValue, id uint64) ([]byte, btree.EntryFlags, error) {
 	mark := len(dst)
 	out, err := AppendKey(dst, v)
 	if err != nil {
@@ -354,38 +354,38 @@ func appendEscaped(dst, b []byte) []byte {
 	return append(dst, 0x00, 0x01)
 }
 
-// appendTemporal appends enc of an lpg.Temporal binary encoding (kind byte,
+// appendTemporal appends enc of an value.Temporal binary encoding (kind byte,
 // then little-endian fields; graph/lpg/temporal.go AppendBinary) without
 // building the value: class 0x50 + kind, then the fields of §12.6.
 func appendTemporal(dst, b []byte) ([]byte, error) {
 	if len(b) < 1 {
 		return dst, errMalformed("empty temporal")
 	}
-	k := lpg.TemporalKind(b[0])
+	k := value.TemporalKind(b[0])
 	i64 := func(off int) int64 { return int64(binary.LittleEndian.Uint64(b[off:])) } //nolint:gosec // G115: reinterpretation of the stored field
 	i32 := func(off int) int32 { return int32(binary.LittleEndian.Uint32(b[off:])) } //nolint:gosec // G115: reinterpretation of the stored field
 	u32 := func(off int) int64 { return int64(binary.LittleEndian.Uint32(b[off:])) }
 	dst = append(dst, classTemporal+b[0])
 	switch k {
-	case lpg.TemporalDate, lpg.TemporalLocalTime:
+	case value.TemporalDate, value.TemporalLocalTime:
 		if len(b) != temporalDateBytes {
 			return dst, errMalformed("temporal length")
 		}
 		return appendSigned(dst, i64(1)), nil
-	case lpg.TemporalTime:
+	case value.TemporalTime:
 		if len(b) != temporalTimeBytes {
 			return dst, errMalformed("temporal length")
 		}
 		off := i32(9)
 		dst = appendSigned(dst, i64(1)-int64(off)*nanosPerSecond)
 		return appendSigned32(dst, off), nil
-	case lpg.TemporalLocalDateTime:
+	case value.TemporalLocalDateTime:
 		if len(b) != temporalTimeBytes {
 			return dst, errMalformed("temporal length")
 		}
 		dst = appendSigned(dst, i64(1))
 		return appendSigned(dst, u32(9)), nil
-	case lpg.TemporalDateTime:
+	case value.TemporalDateTime:
 		if len(b) < temporalDateTimeFixed || len(b) != temporalDateTimeFixed+int(b[17]) {
 			return dst, errMalformed("temporal length")
 		}
@@ -393,7 +393,7 @@ func appendTemporal(dst, b []byte) ([]byte, error) {
 		dst = appendSigned(dst, u32(9))
 		dst = appendSigned32(dst, i32(13))
 		return appendEscaped(dst, b[temporalDateTimeFixed:]), nil
-	case lpg.TemporalDuration:
+	case value.TemporalDuration:
 		if len(b) != temporalDurationBytes {
 			return dst, errMalformed("temporal length")
 		}
@@ -406,7 +406,7 @@ func appendTemporal(dst, b []byte) ([]byte, error) {
 	}
 }
 
-// appendPoint appends enc of an lpg.Point binary encoding (SRID i64, x, y and,
+// appendPoint appends enc of an value.Point binary encoding (SRID i64, x, y and,
 // for a 3D SRID, z, little-endian; graph/lpg/point.go AppendBinary).
 func appendPoint(dst, b []byte) ([]byte, error) {
 	if len(b) != point2DBytes && len(b) != point3DBytes {

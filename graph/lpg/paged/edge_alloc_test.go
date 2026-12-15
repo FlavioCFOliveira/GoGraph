@@ -15,7 +15,7 @@ func TestAddEdgeAllocs(t *testing.T) {
 	if raceEnabled {
 		t.Skip("sync.Pool drops items at random under the race detector")
 	}
-	g := openKeyed(t).LPG()
+	g := lpgOf(openKeyed(t))
 	for _, k := range []string{"a", "b"} {
 		if err := g.SetNodeLabel(k, "U"); err != nil {
 			t.Fatal(err)

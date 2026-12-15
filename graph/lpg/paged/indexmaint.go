@@ -4,7 +4,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -91,7 +91,7 @@ func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, t
 // indexValue maintains the property indexes after a version of entity id of
 // kind e was written carrying tokens and holding property key = v: it
 // inserts (v, id) into every index on one of tokens over key.
-func (t *Tx[N, W]) indexValue(ctx context.Context, e index.Entity, id uint64, tokens []uint32, key uint32, v lpg.PropertyValue) error {
+func (t *Tx[N, W]) indexValue(ctx context.Context, e index.Entity, id uint64, tokens []uint32, key uint32, v value.PropertyValue) error {
 	x := t.g.c.Indexes
 	for _, tok := range tokens {
 		for _, p := range x.Indexed(e, tok) {
@@ -168,7 +168,7 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 // insertEntry inserts (v, id) into p as a write of t: through the UNIQUE
 // insert when p backs a UNIQUE constraint, through p.Insert otherwise. The
 // caller has written the record version that holds v and holds no latch.
-func (t *Tx[N, W]) insertEntry(ctx context.Context, p *index.PropIndex, v lpg.PropertyValue, id uint64) error {
+func (t *Tx[N, W]) insertEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) error {
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}

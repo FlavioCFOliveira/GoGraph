@@ -13,7 +13,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // relations.go — step 4 (identity) and the relationship stream of the build.
@@ -44,7 +43,7 @@ import (
 // none. Two directions that both hold a value and disagree (a cell type, a
 // record's type set, the overflow set, a property of one relationship, or,
 // for a history written before rmp #3138, a pair property) fail the
-// migration with an error wrapping recovery.ErrLegacyMirrorConflict, as that
+// migration with an error wrapping ErrLegacyMirrorConflict, as that
 // recovery refuses the store. A self-loop has one direction.
 //
 // Endpoints are translated to paged ids by walking the identity file twice:
@@ -265,7 +264,7 @@ func (p *pipeline[N, W]) resolveSources(ctx context.Context) (s *sorter, err err
 		if more := p.nConflicts - len(p.conflicts); more > 0 {
 			msg = fmt.Sprintf("%s; and %d more", msg, more)
 		}
-		return nil, fmt.Errorf("migrate: %w: %d conflicts: %s", recovery.ErrLegacyMirrorConflict, p.nConflicts, msg)
+		return nil, fmt.Errorf("migrate: %w: %d conflicts: %s", ErrLegacyMirrorConflict, p.nConflicts, msg)
 	}
 	return out, nil
 }

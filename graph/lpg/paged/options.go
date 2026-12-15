@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -168,19 +167,6 @@ type Options struct {
 	Weight *pagefile.WeightEncoding
 	// Label names the store in goroutine labels; empty selects "paged".
 	Label string
-}
-
-// OptionsFromConfig returns the options that the storage-neutral cfg selects
-// (D30): the page cache, memory budget, page size and eviction reserve. The
-// weight encoding (cfg.Weightless) is carried by [Config] instead. Every
-// other field is zero, selecting its default.
-func OptionsFromConfig(cfg lpg.Config) *Options {
-	return &Options{
-		PageCacheBytes:    cfg.PageCacheBytes,
-		MemoryBudgetBytes: cfg.MemoryBudgetBytes,
-		PageSize:          cfg.PageSize,
-		EvictionReserve:   cfg.EvictionReserve,
-	}
 }
 
 // Validate reports whether every field of o is in range, with an error

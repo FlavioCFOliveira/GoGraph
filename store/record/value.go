@@ -5,12 +5,12 @@ import (
 	"math"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // Kind is the VE1 kind tag of a property value (§10.4). Its value is the
-// [lpg.PropertyKind] enum value, which lpg never reorders or reuses; the
+// [value.PropertyKind] enum value, which lpg never reorders or reuses; the
 // guards below fail compilation if that enum ever moves.
 //
 // Kind is a plain value and safe for concurrent use.
@@ -18,15 +18,15 @@ type Kind uint8
 
 // The VE1 kinds (§10.4).
 const (
-	KindString   = Kind(lpg.PropString)
-	KindInt64    = Kind(lpg.PropInt64)
-	KindFloat64  = Kind(lpg.PropFloat64)
-	KindBool     = Kind(lpg.PropBool)
-	KindTime     = Kind(lpg.PropTime)
-	KindBytes    = Kind(lpg.PropBytes)
-	KindList     = Kind(lpg.PropList)
-	KindTemporal = Kind(lpg.PropTemporal)
-	KindPoint    = Kind(lpg.PropPoint)
+	KindString   = Kind(value.PropString)
+	KindInt64    = Kind(value.PropInt64)
+	KindFloat64  = Kind(value.PropFloat64)
+	KindBool     = Kind(value.PropBool)
+	KindTime     = Kind(value.PropTime)
+	KindBytes    = Kind(value.PropBytes)
+	KindList     = Kind(value.PropList)
+	KindTemporal = Kind(value.PropTemporal)
+	KindPoint    = Kind(value.PropPoint)
 )
 
 // Compile-time guards: the VE1 tags of §10.4 are fixed numbers (3394 c4289).
@@ -70,7 +70,7 @@ const (
 // unknown kind, a nested list, an invalid temporal or point, a time outside the
 // int64-nanosecond range, and any length above [MaxValueBytes]; dst is then
 // returned unchanged in length.
-func AppendValue(dst []byte, v lpg.PropertyValue) ([]byte, error) {
+func AppendValue(dst []byte, v value.PropertyValue) ([]byte, error) {
 	k := Kind(v.Kind())
 	if !k.Valid() {
 		return dst, invalid("unknown property kind")
@@ -85,7 +85,7 @@ func AppendValue(dst []byte, v lpg.PropertyValue) ([]byte, error) {
 
 // appendValueBytes appends the value bytes of v (no kind byte). list reports
 // whether a PropList is allowed (false for a list element).
-func appendValueBytes(dst []byte, v lpg.PropertyValue, list bool) ([]byte, error) {
+func appendValueBytes(dst []byte, v value.PropertyValue, list bool) ([]byte, error) {
 	switch Kind(v.Kind()) {
 	case KindString:
 		s, _ := v.String()
@@ -148,7 +148,7 @@ func appendValueBytes(dst []byte, v lpg.PropertyValue, list bool) ([]byte, error
 // appendList appends the value bytes of a flat list: uvarint count, then per
 // element its kind byte, uvarint payload length and payload — the element's
 // value bytes of §10.4.
-func appendList(dst []byte, v lpg.PropertyValue) ([]byte, error) {
+func appendList(dst []byte, v value.PropertyValue) ([]byte, error) {
 	elems, _ := v.List()
 	if uint64(len(elems)) > MaxValueBytes {
 		return dst, invalid("list longer than MaxValueBytes")
@@ -189,13 +189,13 @@ func prefixLength(dst []byte, mark int) []byte {
 // for an out-of-line value, the bytes its chain holds). data must be exactly
 // one encoding. Strings and byte arrays are copied, so the result never aliases
 // data. A malformed encoding returns an error wrapping [ErrCorrupt].
-func DecodeValue(k Kind, data []byte) (lpg.PropertyValue, error) {
+func DecodeValue(k Kind, data []byte) (value.PropertyValue, error) {
 	v, n, err := parseValue(k, data, true, true)
 	if err != nil {
-		return lpg.PropertyValue{}, err
+		return value.PropertyValue{}, err
 	}
 	if n != len(data) {
-		return lpg.PropertyValue{}, corrupt("trailing bytes after a value")
+		return value.PropertyValue{}, corrupt("trailing bytes after a value")
 	}
 	return v, nil
 }
@@ -210,56 +210,56 @@ func valueLen(k Kind, b []byte) (int, error) {
 // parseValue parses the value bytes of kind k at the head of b and returns the
 // value (when build) and the bytes consumed. list reports whether a list is
 // allowed at this level.
-func parseValue(k Kind, b []byte, list, build bool) (lpg.PropertyValue, int, error) {
+func parseValue(k Kind, b []byte, list, build bool) (value.PropertyValue, int, error) {
 	switch k {
 	case KindString, KindBytes, KindTemporal, KindPoint:
 		body, n, err := lengthPrefixed(b)
 		if err != nil || !build {
-			return lpg.PropertyValue{}, n, err
+			return value.PropertyValue{}, n, err
 		}
 		v, err := buildPrefixed(k, body)
 		return v, n, err
 	case KindInt64:
 		i, n := binary.Varint(b)
 		if n <= 0 {
-			return lpg.PropertyValue{}, 0, corrupt("malformed integer")
+			return value.PropertyValue{}, 0, corrupt("malformed integer")
 		}
 		if !build {
-			return lpg.PropertyValue{}, n, nil
+			return value.PropertyValue{}, n, nil
 		}
-		return lpg.Int64Value(i), n, nil
+		return value.Int64Value(i), n, nil
 	case KindFloat64:
 		if len(b) < 8 {
-			return lpg.PropertyValue{}, 0, corrupt("short float")
+			return value.PropertyValue{}, 0, corrupt("short float")
 		}
 		if !build {
-			return lpg.PropertyValue{}, 8, nil
+			return value.PropertyValue{}, 8, nil
 		}
-		return lpg.Float64Value(math.Float64frombits(binary.LittleEndian.Uint64(b))), 8, nil
+		return value.Float64Value(math.Float64frombits(binary.LittleEndian.Uint64(b))), 8, nil
 	case KindBool:
 		if len(b) < 1 || b[0] > 1 {
-			return lpg.PropertyValue{}, 0, corrupt("malformed boolean")
+			return value.PropertyValue{}, 0, corrupt("malformed boolean")
 		}
 		if !build {
-			return lpg.PropertyValue{}, 1, nil
+			return value.PropertyValue{}, 1, nil
 		}
-		return lpg.BoolValue(b[0] == 1), 1, nil
+		return value.BoolValue(b[0] == 1), 1, nil
 	case KindTime:
 		ns, n := binary.Varint(b)
 		if n <= 0 {
-			return lpg.PropertyValue{}, 0, corrupt("malformed time")
+			return value.PropertyValue{}, 0, corrupt("malformed time")
 		}
 		if !build {
-			return lpg.PropertyValue{}, n, nil
+			return value.PropertyValue{}, n, nil
 		}
-		return lpg.TimeValue(time.Unix(0, ns).UTC()), n, nil
+		return value.TimeValue(time.Unix(0, ns).UTC()), n, nil
 	case KindList:
 		if !list {
-			return lpg.PropertyValue{}, 0, corrupt("nested list")
+			return value.PropertyValue{}, 0, corrupt("nested list")
 		}
 		return parseList(b, build)
 	default:
-		return lpg.PropertyValue{}, 0, corrupt("unknown value kind")
+		return value.PropertyValue{}, 0, corrupt("unknown value kind")
 	}
 }
 
@@ -278,57 +278,57 @@ func lengthPrefixed(b []byte) (body []byte, n int, err error) {
 }
 
 // buildPrefixed builds the value of a length-prefixed kind from its body.
-func buildPrefixed(k Kind, body []byte) (lpg.PropertyValue, error) {
+func buildPrefixed(k Kind, body []byte) (value.PropertyValue, error) {
 	switch k {
 	case KindString:
-		return lpg.StringValue(string(body)), nil
+		return value.StringValue(string(body)), nil
 	case KindBytes:
-		return lpg.BytesValue(append([]byte(nil), body...)), nil
+		return value.BytesValue(append([]byte(nil), body...)), nil
 	case KindTemporal:
-		var t lpg.Temporal
+		var t value.Temporal
 		if err := t.UnmarshalBinary(body); err != nil {
-			return lpg.PropertyValue{}, corrupt("malformed temporal")
+			return value.PropertyValue{}, corrupt("malformed temporal")
 		}
-		return lpg.TemporalValue(t), nil
+		return value.TemporalValue(t), nil
 	default: // KindPoint
-		var p lpg.Point
+		var p value.Point
 		if err := p.UnmarshalBinary(body); err != nil {
-			return lpg.PropertyValue{}, corrupt("malformed point")
+			return value.PropertyValue{}, corrupt("malformed point")
 		}
-		return lpg.PointValue(p), nil
+		return value.PointValue(p), nil
 	}
 }
 
 // parseList parses the value bytes of a flat list. The element count sizes the
 // result only after it is checked against the bytes present: every element
 // takes at least minListElemBytes.
-func parseList(b []byte, build bool) (lpg.PropertyValue, int, error) {
+func parseList(b []byte, build bool) (value.PropertyValue, int, error) {
 	count, off := binary.Uvarint(b)
 	if off <= 0 {
-		return lpg.PropertyValue{}, 0, corrupt("malformed list count")
+		return value.PropertyValue{}, 0, corrupt("malformed list count")
 	}
 	if count > uint64(len(b[off:]))/minListElemBytes {
-		return lpg.PropertyValue{}, 0, corrupt("list count overruns its buffer")
+		return value.PropertyValue{}, 0, corrupt("list count overruns its buffer")
 	}
-	var elems []lpg.PropertyValue
+	var elems []value.PropertyValue
 	if build {
-		elems = make([]lpg.PropertyValue, 0, int(count)) //nolint:gosec // G115: count <= len(b)/3 checked above
+		elems = make([]value.PropertyValue, 0, int(count)) //nolint:gosec // G115: count <= len(b)/3 checked above
 	}
 	for range count {
 		if off >= len(b) {
-			return lpg.PropertyValue{}, 0, corrupt("list element overruns its buffer")
+			return value.PropertyValue{}, 0, corrupt("list element overruns its buffer")
 		}
 		k := Kind(b[off])
 		payload, n, err := lengthPrefixed(b[off+1:])
 		if err != nil {
-			return lpg.PropertyValue{}, 0, err
+			return value.PropertyValue{}, 0, err
 		}
 		v, used, err := parseValue(k, payload, false, build)
 		if err != nil {
-			return lpg.PropertyValue{}, 0, err
+			return value.PropertyValue{}, 0, err
 		}
 		if used != len(payload) {
-			return lpg.PropertyValue{}, 0, corrupt("list element length mismatch")
+			return value.PropertyValue{}, 0, corrupt("list element length mismatch")
 		}
 		if build {
 			elems = append(elems, v)
@@ -336,7 +336,7 @@ func parseList(b []byte, build bool) (lpg.PropertyValue, int, error) {
 		off += 1 + n
 	}
 	if !build {
-		return lpg.PropertyValue{}, off, nil
+		return value.PropertyValue{}, off, nil
 	}
-	return lpg.ListValue(elems), off, nil
+	return value.ListValue(elems), off, nil
 }

@@ -1,7 +1,7 @@
 package index
 
 import (
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 // bulkkeys.go — the UNIQUE equality key of the paged bulk builder (store/bulk,
@@ -17,7 +17,7 @@ import (
 // are equal under openCypher equality (1 = 1.0, −0.0 = 0, NaN = NaN) exactly
 // when their folded encodings are equal. Errors are those of [AppendKey]; dst
 // is then returned unchanged in length.
-func AppendFoldedKey(dst []byte, v lpg.PropertyValue) ([]byte, error) {
+func AppendFoldedKey(dst []byte, v value.PropertyValue) ([]byte, error) {
 	mark := len(dst)
 	out, err := AppendKey(dst, v)
 	if err != nil {

@@ -17,11 +17,11 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // backedEngine opens a paged-backed lpg.Graph and its paged.Graph.
@@ -35,12 +35,12 @@ func backedEngines() []backedEngine {
 	return []backedEngine{
 		{name: "paged.OpenInMemory", open: func(t *testing.T) (*lpg.Graph[int, int64], *paged.Graph[int, int64]) {
 			pg, err := paged.OpenInMemory(t.Context(), paged.Config[int, int64]{
-				Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+				Codec: codec.Int(), WeightCodec: codec.Int64Weight(),
 			}, smallPaged())
 			if err != nil {
 				t.Fatalf("OpenInMemory: %v", err)
 			}
-			g := pg.LPG()
+			g := lpgOf(pg)
 			t.Cleanup(func() { closeGraph(t, g) })
 			return g, pg
 		}},
@@ -56,7 +56,7 @@ func backedEngines() []backedEngine {
 func openDurable(t *testing.T, dir string) *store.Opened[int, int64] {
 	t.Helper()
 	o, err := store.OpenPaged(dir, store.Options[int, int64]{
-		Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+		Codec: codec.Int(), WeightCodec: codec.Int64Weight(),
 	}, smallPaged())
 	if err != nil {
 		t.Fatalf("OpenPaged: %v", err)
@@ -537,12 +537,12 @@ func second[T any](_ T, err error) error { return err }
 func TestLPGData_ReadersAfterClose(t *testing.T) {
 	t.Parallel()
 	pg, err := paged.OpenInMemory(t.Context(), paged.Config[int, int64]{
-		Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+		Codec: codec.Int(), WeightCodec: codec.Int64Weight(),
 	}, smallPaged())
 	if err != nil {
 		t.Fatalf("OpenInMemory: %v", err)
 	}
-	g := pg.LPG()
+	g := lpgOf(pg)
 	mustNil(t, "SetNodeLabel", g.SetNodeLabel(1, "A"))
 	closeGraph(t, g)
 	if _, err := g.NodeLabelsCtx(context.Background(), 1); !errors.Is(err, paged.ErrClosed) {

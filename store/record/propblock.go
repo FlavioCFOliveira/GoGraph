@@ -5,15 +5,15 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 // Prop is one property of a record: a property-key token id and its value.
 //
 // Prop is a plain value; it is safe for concurrent reads under the
-// [lpg.PropertyValue] rules (its slice-bearing values must not be mutated).
+// [value.PropertyValue] rules (its slice-bearing values must not be mutated).
 type Prop struct {
-	Value lpg.PropertyValue
+	Value value.PropertyValue
 	Key   uint32
 }
 
@@ -136,16 +136,16 @@ func (e PropEntry) Text() ([]byte, bool) {
 
 // Value builds the entry's value. An out-of-line value is read through cl from
 // the chain owned by record owner; a nil cl then fails with [ErrNoChainStore].
-func (e PropEntry) Value(ctx context.Context, owner uint64, cl ChainLoader) (lpg.PropertyValue, error) {
+func (e PropEntry) Value(ctx context.Context, owner uint64, cl ChainLoader) (value.PropertyValue, error) {
 	if !e.OutOfLine {
 		return DecodeValue(e.Kind, e.Data)
 	}
 	if cl == nil {
-		return lpg.PropertyValue{}, ErrNoChainStore
+		return value.PropertyValue{}, ErrNoChainStore
 	}
 	data, err := cl.ReadChain(ctx, e.Chain, owner, nil)
 	if err != nil {
-		return lpg.PropertyValue{}, err
+		return value.PropertyValue{}, err
 	}
 	return DecodeValue(e.Kind, data)
 }

@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // benchValueSizes are an inline value, values packed whole into a run, and a
@@ -21,7 +21,7 @@ var benchValueSizes = []int{512, 1740, 4200, 20000}
 func openBenchGraph(b *testing.B) *paged.Graph[string, int64] {
 	b.Helper()
 	g, err := paged.OpenInMemory[string, int64](b.Context(), paged.Config[string, int64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+		Codec: codec.String(), WeightCodec: codec.Int64Weight(),
 	}, &paged.Options{PageCacheBytes: 256 << 20, Streams: 4})
 	if err != nil {
 		b.Fatal(err)

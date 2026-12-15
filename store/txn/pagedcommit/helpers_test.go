@@ -26,9 +26,10 @@ type (
 
 // env is one open in-memory paged store with its backend and txn.Store.
 type env struct {
-	g *pGraph
-	b *pagedcommit.Backend[string, int64]
-	s *pStore
+	g  *pGraph
+	lg *lpg.Graph[string, int64]
+	b  *pagedcommit.Backend[string, int64]
+	s  *pStore
 }
 
 // pagedOptions keeps a test store small and its checkpointer idle.
@@ -66,11 +67,15 @@ func newEnv(t *testing.T, g *pGraph) *env {
 	if err != nil {
 		t.Fatalf("pagedcommit.New: %v", err)
 	}
-	s, err := pagedcommit.NewStore(g, storeOptions(), 0)
+	lg, err := lpg.NewWithBackend[string, int64](g)
+	if err != nil {
+		t.Fatalf("lpg.NewWithBackend: %v", err)
+	}
+	s, err := pagedcommit.NewStore(lg, storeOptions(), 0)
 	if err != nil {
 		t.Fatalf("pagedcommit.NewStore: %v", err)
 	}
-	return &env{g: g, b: b, s: s}
+	return &env{g: g, lg: lg, b: b, s: s}
 }
 
 func closeGraph(t *testing.T, g *pGraph) {

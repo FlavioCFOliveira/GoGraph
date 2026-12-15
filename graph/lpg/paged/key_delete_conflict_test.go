@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func TestNodeDeleteOverInFlightKeyDeleteConflicts(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	g, err := OpenInMemory(ctx, Config[int, int64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec()},
+	g, err := OpenInMemory(ctx, Config[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()},
 		&Options{PageCacheBytes: 4 << 20, Streams: 4})
 	if err != nil {
 		t.Fatal(err)

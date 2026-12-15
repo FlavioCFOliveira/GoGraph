@@ -1,46 +1,5 @@
 package lpg
 
-// backend_data.go — labels, properties, keyed writes and write transactions
-// of a Graph with a storage backend (sprint 382 decisions D563, D564, D565).
-//
-// # What routes here
-//
-// On a Graph whose backend implements [BackendData] (the paged engine), every
-// label and property mutator, every edge mutator, the batch brackets
-// ([Graph.ApplyVersioned], [Graph.ApplyVersionedCtx], [Graph.ApplyAtomicallyTx],
-// [Graph.ApplyDurable], [Graph.BeginVersionedTx] with [Graph.ApplyInVersionedTx]
-// and [Graph.EndVersionedTx]), the [WriteView] mutators and the label and
-// property readers of Graph and [ReadView] reach the store; the in-memory
-// skeleton is neither read nor written by them. A Graph built by [New] has no
-// backend and every method behaves exactly as before (D16a).
-//
-// # Writes
-//
-// A direct mutator runs as one implicit storage transaction
-// ([BackendData.WriteImplicit]): durable and atomic, re-run on a fresh
-// snapshot when a conflict a new attempt may cure refused it. A batch bracket
-// runs as ONE storage transaction that commits when its function returns nil
-// and is rolled back — leaving nothing — when it returns an error, is
-// abandoned ([WriteTx.Abandon]) or panics. The composition of the lpg
-// semantics (a node is created by the first label or property write to it, a
-// pair-addressed edge write applies to every parallel relationship of the
-// pair, a handle is a relationship id) is implemented once, in this file, over
-// the backend's primitives.
-//
-// A relationship's type is fixed when it is created: changing it returns
-// [ErrRelTypeImmutable]. Writes addressed by a CREATE ordinal (the *At forms)
-// and an insert with a caller-chosen handle cannot be expressed in the store
-// and return [ErrBackendUnsupported].
-//
-// # Reads
-//
-// The error-returning readers (NodeLabelsCtx, NodePropertyCtx,
-// NodePropertiesCtx, EdgePropertiesCtx, EdgePropertyCtx) report storage
-// failures. The error-less readers also read the store but are LOSSY: a
-// storage failure (I/O, memory budget, a closed store, a revoked snapshot)
-// yields the empty result. A caller that must tell "absent" from "unreadable"
-// uses the Ctx forms (D2b, D564).
-
 import (
 	"context"
 	"errors"
@@ -66,151 +25,10 @@ var ErrRelTypeImmutable = errors.New("lpg: the type of an existing relationship 
 // (the store assigns relationship ids itself). Nothing is written.
 var ErrBackendUnsupported = errors.New("lpg: operation not supported by the graph's storage backend")
 
-// BackendRel is one relationship read from a storage backend: its handle (the
-// relationship id, which [Graph.AddEdgeH] returns on such a graph), its
-// endpoints and its type name (empty for an untyped edge).
-type BackendRel struct {
-	Handle uint64
-	Source graph.NodeID
-	Target graph.NodeID
-	Type   string
-}
-
-// BackendProp is one property of a relationship created through a
-// [BackendWriter].
-type BackendProp struct {
-	Key   string
-	Value PropertyValue
-}
-
-// BackendReader reads the labels and properties of a storage backend at one
-// snapshot. Node ids are the backend's (graph.NodeID); relationships are
-// addressed by handle. A missing node or relationship reads as empty (nil),
-// never as an error; an error is a failed read.
-//
-// Implementations are safe for concurrent use when the snapshot they read is
-// (a reader's view), and are driven by one goroutine when they belong to a
-// write transaction.
-type BackendReader[N comparable] interface {
-	// NodeIDOf returns the id of the node keyed n.
-	NodeIDOf(ctx context.Context, n N) (graph.NodeID, bool, error)
-	// NodeLabelsOf returns the label names of node id, nil when none.
-	NodeLabelsOf(ctx context.Context, id graph.NodeID) ([]string, error)
-	// NodePropertiesOf returns the properties of node id, nil when none.
-	NodePropertiesOf(ctx context.Context, id graph.NodeID) (map[string]PropertyValue, error)
-	// NodePropertyOf returns property key of node id.
-	NodePropertyOf(ctx context.Context, id graph.NodeID, key string) (PropertyValue, bool, error)
-	// RelsBetween returns the relationships from src to dst, in a stable
-	// traversal order.
-	RelsBetween(ctx context.Context, src, dst graph.NodeID) ([]BackendRel, error)
-	// RelsFrom returns the outgoing relationships of src, in a stable
-	// traversal order.
-	RelsFrom(ctx context.Context, src graph.NodeID) ([]BackendRel, error)
-	// RelsTo returns the incoming relationships of dst, in a stable
-	// traversal order.
-	RelsTo(ctx context.Context, dst graph.NodeID) ([]BackendRel, error)
-	// NodeExists reports whether node id exists.
-	NodeExists(ctx context.Context, id graph.NodeID) (bool, error)
-	// NodeKeyOf returns the user key of node id; ok is false when it has
-	// none.
-	NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, error)
-	// RelPropertiesOf returns the properties of relationship rel, nil when
-	// none.
-	RelPropertiesOf(ctx context.Context, rel uint64) (map[string]PropertyValue, error)
-	// LabelsInUse returns the sorted names of the labels some node carries;
-	// the result is non-nil.
-	LabelsInUse(ctx context.Context) ([]string, error)
-	// PropertyKeysInUse returns the sorted names of the property keys some
-	// node or relationship carries; the result is non-nil.
-	PropertyKeysInUse(ctx context.Context) ([]string, error)
-}
-
-// BackendWriter is one write transaction of a storage backend: its reads see
-// the transaction's own writes. A failed write may leave the transaction
-// unable to commit; the transaction's owner then rolls it back.
-//
-// Implementations are driven by one goroutine.
-type BackendWriter[N comparable, W any] interface {
-	BackendReader[N]
-	// MergeNode returns the id of the node keyed n, creating it when absent.
-	MergeNode(ctx context.Context, n N) (graph.NodeID, error)
-	// DeleteNode deletes node id, which must have no relationship.
-	DeleteNode(ctx context.Context, id graph.NodeID) error
-	// AddLabel adds label name to node id; a no-op when present.
-	AddLabel(ctx context.Context, id graph.NodeID, name string) error
-	// RemoveLabel removes label name from node id; a no-op when absent.
-	RemoveLabel(ctx context.Context, id graph.NodeID, name string) error
-	// SetNodeProperty sets property key of node id to v.
-	SetNodeProperty(ctx context.Context, id graph.NodeID, key string, v PropertyValue) error
-	// RemoveNodeProperty removes property key of node id; a no-op when absent.
-	RemoveNodeProperty(ctx context.Context, id graph.NodeID, key string) error
-	// CreateRel creates a relationship of relType from src to dst with weight
-	// w and props, and returns its handle. props is read during the call
-	// only: the caller may reuse it once CreateRel returns.
-	CreateRel(ctx context.Context, src, dst graph.NodeID, w W, relType string, props []BackendProp) (uint64, error)
-	// DeleteRel deletes relationship rel.
-	DeleteRel(ctx context.Context, rel uint64) error
-	// SetRelProperty sets property key of relationship rel to v.
-	SetRelProperty(ctx context.Context, rel uint64, key string, v PropertyValue) error
-	// RemoveRelProperty removes property key of relationship rel; a no-op
-	// when absent.
-	RemoveRelProperty(ctx context.Context, rel uint64, key string) error
-}
-
-// BackendTxInfo is the part of a [BackendTx] that does not depend on the key
-// and weight types.
-type BackendTxInfo interface {
-	// StartTS returns the transaction's snapshot timestamp (0 once ended).
-	StartTS() uint64
-	// CreatedNodes appends the ids of the nodes the transaction created, in
-	// creation order, to dst.
-	CreatedNodes(dst []graph.NodeID) []graph.NodeID
-	// View returns a [BackendReader] of the transaction that sees every write
-	// it made ([Graph.WriterViewOf] reads through it), nil once ended.
-	View() any
-	// Commit makes the transaction durable and visible and returns its commit
-	// timestamp (0 when it wrote nothing); it ends the transaction whatever
-	// it returns.
-	Commit(ctx context.Context) (uint64, error)
-	// Rollback ends the transaction leaving nothing of it.
-	Rollback(ctx context.Context) error
-}
-
-// BackendTx is an explicit write transaction of a storage backend, ended by
-// exactly one Commit or Rollback.
-//
-// Implementations are driven by one goroutine.
-type BackendTx[N comparable, W any] interface {
-	BackendWriter[N, W]
-	BackendTxInfo
-}
-
-// BackendData is the optional capability of a storage [Backend] that stores
-// labels and properties and runs keyed write transactions. A Graph whose
-// backend implements it routes its label, property and edge mutators, its
-// batch brackets and its label and property readers to it (see this file's
-// header).
-//
-// Implementations are safe for concurrent use by any number of goroutines.
-type BackendData[N comparable, W any] interface {
-	// ReadData runs fn on a reader at s: the backend's view of s when the
-	// backend opened s ([Backend.BeginRead]), else the newest committed state,
-	// registered for the duration of fn. s may be nil.
-	ReadData(ctx context.Context, s *Snapshot, fn func(BackendReader[N]) error) error
-	// WriteImplicit runs fn in one implicit transaction that commits when fn
-	// returns nil and leaves nothing otherwise. fn may run more than once.
-	WriteImplicit(ctx context.Context, fn func(BackendWriter[N, W]) error) error
-	// BeginWrite opens an explicit transaction.
-	BeginWrite(ctx context.Context) (BackendTx[N, W], error)
-}
-
-// ── error-returning readers (D564) ───────────────────────────────────────────
-
 // NodeLabelsCtx returns the label names of the node keyed n, in unspecified
 // order, nil when it has none or does not exist. On a graph with a storage
 // backend it reads the newest committed state of the store and returns its
-// read failures; on an in-memory graph it is [Graph.NodeLabels] with a nil
-// error.
+// read failures.
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) NodeLabelsCtx(ctx context.Context, n N) ([]string, error) {
@@ -226,8 +44,8 @@ func (g *Graph[N, W]) NodeLabelsCtx(ctx context.Context, n N) ([]string, error) 
 }
 
 // NodePropertiesCtx returns the properties of the node keyed n, nil when it
-// has none or does not exist. Storage backend and in-memory behaviour as
-// [Graph.NodeLabelsCtx]; on an in-memory graph it is [Graph.NodeProperties].
+// has none or does not exist. Read failures as
+// [Graph.NodeLabelsCtx].
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) NodePropertiesCtx(ctx context.Context, n N) (map[string]PropertyValue, error) {
@@ -243,8 +61,7 @@ func (g *Graph[N, W]) NodePropertiesCtx(ctx context.Context, n N) (map[string]Pr
 }
 
 // NodePropertyCtx returns property key of the node keyed n and whether it is
-// present. Storage backend and in-memory behaviour as [Graph.NodeLabelsCtx];
-// on an in-memory graph it is [Graph.GetNodeProperty].
+// present. Read failures as [Graph.NodeLabelsCtx].
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) NodePropertyCtx(ctx context.Context, n N, key string) (PropertyValue, bool, error) {
@@ -266,8 +83,7 @@ func (g *Graph[N, W]) NodePropertyCtx(ctx context.Context, n N, key string) (Pro
 // EdgePropertiesCtx returns the properties of the directed edge (src, dst),
 // nil when it has none or does not exist; for parallel edges the union of
 // their properties, a later relationship in traversal order winning a key.
-// Storage backend and in-memory behaviour as [Graph.NodeLabelsCtx]; on an
-// in-memory graph it is [Graph.EdgeProperties].
+// Read failures as [Graph.NodeLabelsCtx].
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) EdgePropertiesCtx(ctx context.Context, src, dst N) (map[string]PropertyValue, error) {
@@ -287,8 +103,7 @@ func (g *Graph[N, W]) EdgePropertiesCtx(ctx context.Context, src, dst N) (map[st
 }
 
 // EdgePropertyCtx returns property key of the directed edge (src, dst) as
-// [Graph.EdgePropertiesCtx] coalesces it, and whether it is present. On an
-// in-memory graph it is [Graph.GetEdgeProperty].
+// [Graph.EdgePropertiesCtx] coalesces it, and whether it is present.
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) EdgePropertyCtx(ctx context.Context, src, dst N, key string) (PropertyValue, bool, error) {
@@ -303,8 +118,6 @@ func (g *Graph[N, W]) EdgePropertyCtx(ctx context.Context, src, dst N, key strin
 	v, ok := m[key]
 	return v, ok, nil
 }
-
-// ── backend read composition ─────────────────────────────────────────────────
 
 // bNodeLabels returns the labels of the node keyed n.
 func bNodeLabels[N comparable](ctx context.Context, r BackendReader[N], n N) ([]string, error) {
@@ -402,8 +215,6 @@ func bRelByHandle[N comparable](ctx context.Context, r BackendReader[N], s, d gr
 	return BackendRel{}, false, nil
 }
 
-// ── lossy readers' seam ──────────────────────────────────────────────────────
-
 // bread runs fn on the backend reader for s: pv when it is one (a [ReadView]'s
 // backend view), else the backend's reader of s. It returns fn's or the
 // read's error; the lossy readers drop it.
@@ -412,18 +223,8 @@ func (g *Graph[N, W]) bread(s *Snapshot, pv any, fn func(ctx context.Context, r 
 	if r, ok := pv.(BackendReader[N]); ok {
 		return fn(ctx, r)
 	}
-	// A copy of s, made only on this backed path, crosses the interface call:
-	// passing s itself would make it escape in every caller, so the in-memory
-	// readers' stack-allocated snapshots would move to the heap
-	// (TestLPG_NodeLabel/HasNodeLabel_ZeroAlloc).
-	var bs *Snapshot
-	if st := s.BackendState(); st != nil {
-		bs = NewBackendSnapshot(s.startTS, s.txID, st)
-	}
-	return g.bdata.ReadData(ctx, bs, func(r BackendReader[N]) error { return fn(ctx, r) })
+	return g.bdata.ReadData(ctx, s, func(r BackendReader[N]) error { return fn(ctx, r) })
 }
-
-// ── topology reads of a ReadView (task 3488) ────────────────────────────────
 
 // bInNeighbours returns the keys of the distinct nodes other than n holding a
 // relationship into n, in traversal order.
@@ -665,8 +466,6 @@ func relLabels(rel BackendRel, found bool) []string {
 	}
 	return []string{rel.Type}
 }
-
-// ── backend write composition ────────────────────────────────────────────────
 
 // bw runs op as one implicit storage transaction of a direct mutator.
 func (g *Graph[N, W]) bw(op func(ctx context.Context, w BackendWriter[N, W]) error) error {
@@ -963,8 +762,6 @@ func unsupportedAt(op string) error {
 	return fmt.Errorf("%w: %s addresses an edge by CREATE ordinal", ErrBackendUnsupported, op)
 }
 
-// ── batch transactions ───────────────────────────────────────────────────────
-
 // backendWriteTx is the storage transaction a [WriteTx] carries on a graph
 // with a storage backend. tx is the [BackendTx]; err is the failure that
 // opened or ended it (a failed BeginWrite, a failed commit), reported by
@@ -1088,16 +885,6 @@ func (g *Graph[N, W]) bApply(ctx context.Context, fn func(WriteTx) error, durabl
 	return b.bEnd(ctx, nil)
 }
 
-// bStringOf is the string view of a property read: the string when the value
-// is one, isString false for another kind, ok false when absent.
-func bStringOf(pv PropertyValue, ok bool) (str string, isString, present bool) {
-	if !ok {
-		return "", false, false
-	}
-	s, isStr := pv.String()
-	return s, isStr, true
-}
-
 // bScalars is the lossy multi-key scalar read of node id: out[i] and
 // present[i] receive keys[i]'s value.
 func (g *Graph[N, W]) bScalars(s *Snapshot, pv any, id graph.NodeID, keys []string, out []PropertyScalar, present []bool) {
@@ -1105,7 +892,7 @@ func (g *Graph[N, W]) bScalars(s *Snapshot, pv any, id graph.NodeID, keys []stri
 	for i, k := range keys {
 		v, ok := m[k]
 		if ok {
-			out[i], present[i] = scalarOf(v), true
+			out[i], present[i] = ScalarOf(v), true
 		} else {
 			out[i], present[i] = PropertyScalar{}, false
 		}
@@ -1130,3 +917,7 @@ func (g *Graph[N, W]) bInUse(props bool) []string {
 	}
 	return out
 }
+
+// errImplicitPanic reports an implicit storage write whose function panicked;
+// the panic is re-raised after the transaction is rolled back.
+var errImplicitPanic = errors.New("lpg: direct write panicked")

@@ -1,6 +1,6 @@
 package record
 
-import "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+import "github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 
 // DecodeValuePrefix decodes the VE1 value at the head of b — its kind byte,
 // then its value bytes (§10.4) — and returns the value and the number of bytes
@@ -11,17 +11,17 @@ import "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 // truncated encoding returns an error wrapping [ErrCorrupt].
 //
 // DecodeValuePrefix is a pure function, safe for concurrent use.
-func DecodeValuePrefix(b []byte) (lpg.PropertyValue, int, error) {
+func DecodeValuePrefix(b []byte) (value.PropertyValue, int, error) {
 	if len(b) < 1 {
-		return lpg.PropertyValue{}, 0, corrupt("missing value kind")
+		return value.PropertyValue{}, 0, corrupt("missing value kind")
 	}
 	k := Kind(b[0])
 	if !k.Valid() {
-		return lpg.PropertyValue{}, 0, corrupt("unknown or out-of-line value kind")
+		return value.PropertyValue{}, 0, corrupt("unknown or out-of-line value kind")
 	}
 	v, n, err := parseValue(k, b[1:], true, true)
 	if err != nil {
-		return lpg.PropertyValue{}, 0, err
+		return value.PropertyValue{}, 0, err
 	}
 	return v, 1 + n, nil
 }

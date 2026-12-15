@@ -564,7 +564,10 @@ func TestPagedRateLimit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStore(t)
-			commitNodes(t, s.g, 50, 2000)
+			// Values over half a page cannot share a page (format 1.1 packs
+			// smaller ones together), so each node dirties its own page and
+			// the checkpoint writes back at least the 32 pages measured below.
+			commitNodes(t, s.g, 50, 9000)
 			var (
 				mu     sync.Mutex
 				stamps []time.Time

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 )
@@ -33,7 +33,7 @@ type IndexSeekCursor struct {
 // property equals v at snapshot s. Errors — a nil idx (ErrInvalidArgument),
 // index.ErrUnsupportedSeek, a value the property store refuses — surface
 // through Next and Err.
-func (c *IndexSeekCursor) SeekEqual(ctx context.Context, s mvcc.Snapshot, idx *index.PropIndex, v lpg.PropertyValue) {
+func (c *IndexSeekCursor) SeekEqual(ctx context.Context, s mvcc.Snapshot, idx *index.PropIndex, v value.PropertyValue) {
 	c.release()
 	if idx == nil {
 		c.err = fmt.Errorf("%w: nil property index", ErrInvalidArgument)

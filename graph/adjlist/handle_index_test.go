@@ -3,8 +3,6 @@ package adjlist
 import (
 	"fmt"
 	"testing"
-
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 )
 
 // TestSlotOfHandle_IndexAndScan: the by-handle lookups answer the same through
@@ -54,38 +52,6 @@ func TestSlotOfHandle_IndexAndScan(t *testing.T) {
 		}
 		if _, ok := a.SlotLabelOfHandle(src, v.Neighbours[1], v.Handles[0]); ok {
 			t.Fatalf("deg %d: SlotLabelOfHandle matched a slot of another destination", deg)
-		}
-	}
-}
-
-// TestMergeSlotLabel pins the cell rule of the restore write (rmp #3305).
-func TestMergeSlotLabel(t *testing.T) {
-	t.Parallel()
-	const T, U = uint32(5), uint32(7)
-	I, C := LabelInstanceBit, LabelColumnBit
-	cases := []struct {
-		cur, v, next uint32
-		out          lpgrestore.LabelSlotOutcome
-	}{
-		// instance writes
-		{0, T | I, T | I, lpgrestore.LabelSlotWritten},
-		{T, T | I, T | I | C, lpgrestore.LabelSlotWritten},
-		{U, T | I, U, lpgrestore.LabelSlotOccupied},
-		{T | I, T | I, T | I, lpgrestore.LabelSlotHeld},
-		{U | I, T | I, U | I, lpgrestore.LabelSlotOccupied},
-		// column writes
-		{0, T, T, lpgrestore.LabelSlotWritten},
-		{T, T, T, lpgrestore.LabelSlotHeld},
-		{U, T, U, lpgrestore.LabelSlotOccupied},
-		{T | I, T, T | I | C, lpgrestore.LabelSlotWritten},
-		{U | I, T, T, lpgrestore.LabelSlotDemoted},
-		{T | I | C, T, T | I | C, lpgrestore.LabelSlotHeld},
-		{U | I | C, T, U | I | C, lpgrestore.LabelSlotOccupied},
-	}
-	for _, c := range cases {
-		next, out := mergeSlotLabel(c.cur, c.v)
-		if next != c.next || out != c.out {
-			t.Errorf("merge(%#x, %#x) = (%#x, %d), want (%#x, %d)", c.cur, c.v, next, out, c.next, c.out)
 		}
 	}
 }

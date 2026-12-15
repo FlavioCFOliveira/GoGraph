@@ -7,7 +7,6 @@ import (
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
@@ -22,11 +21,7 @@ func TestReader_ZeroCopyRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	// Build Grid(10, 10, false): undirected, 100 nodes.
-	g, err := shapegen.Grid(10, 10, false).Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("Grid.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(10, 10, false)))
 
 	path := filepath.Join(t.TempDir(), "grid.csr")
 	if _, err := WriteToFile[int64](path, c); err != nil {

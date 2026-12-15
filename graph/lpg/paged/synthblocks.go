@@ -3,14 +3,14 @@ package paged
 import (
 	"context"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // Synthetic node-key values in per-writer blocks (sprint 382 decision D599).
 //
 // The Cypher engine gives every node a CREATE or MERGE makes a hidden key
-// "__cx_<hex>" from the graph's key sequence (graph/lpg.KeySequence). Drawn
+// "__cx_<hex>" from the graph's key sequence (graph/value.KeySequence). Drawn
 // one value at a time from the shared sequence, the keys of concurrent
 // writers are consecutive, so every insert lands in, and every lookup reads,
 // the rightmost leaf of the user-key tree, and the writers queue on its
@@ -44,7 +44,7 @@ type synthBlock struct {
 // caller writes the key only after the store's synthetic-key high-water covers
 // the value (Graph.SynthKeys().Reserve). It fails with the errors of the
 // transaction's first write.
-func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *lpg.KeySequence) (_ uint64, err error) {
+func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *value.KeySequence) (_ uint64, err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if t.utx == nil {
 		if err := t.ensureWriter(ctx); err != nil {

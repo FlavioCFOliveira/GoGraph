@@ -5,10 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // Regression tests of the count-store write skew (sprint 382 task 3484,
@@ -23,7 +23,7 @@ import (
 // openSkewGraph opens an in-memory store; the caller closes it.
 func openSkewGraph(t *testing.T) *paged.Graph[int, float64] {
 	t.Helper()
-	cfg := paged.Config[int, float64]{Codec: txn.NewIntCodec(), Weightless: true}
+	cfg := paged.Config[int, float64]{Codec: codec.Int(), Weightless: true}
 	g, err := paged.OpenInMemory(context.Background(), cfg, &paged.Options{PageCacheBytes: 8 << 20})
 	if err != nil {
 		t.Fatal(err)

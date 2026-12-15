@@ -259,7 +259,7 @@ func verifySNAPChecksum(path, want string) error {
 // directed adjacency list. The header (lines starting with `#`) is
 // discarded; remaining lines are split on the first run of tab/space
 // characters and parsed as a pair of int64 endpoints.
-func parseSNAPArchive(path string) (*lpg.Graph[int64, struct{}], error) {
+func parseSNAPArchive(path string) (_ *lpg.Graph[int64, struct{}], err error) {
 	f, err := os.Open(path) // #nosec G304 -- path is the resolved cache path constructed inside this package.
 	if err != nil {
 		return nil, err
@@ -270,7 +270,11 @@ func parseSNAPArchive(path string) (*lpg.Graph[int64, struct{}], error) {
 		return nil, fmt.Errorf("shapegen: SNAP gzip header: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
-	g := lpg.New[int64, struct{}](adjlist.Config{})
+	g, err := newGraph[int64, struct{}](adjlist.Config{})
+	if err != nil {
+		return nil, err
+	}
+	defer closeOnError(g, &err)
 	sc := bufio.NewScanner(gz)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	lineNo := 0

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 func time0(ns int64) time.Time { return time.Unix(0, ns).UTC() }
@@ -19,24 +19,24 @@ func TestVE1GoldenVectors(t *testing.T) {
 	f15 := []byte{0, 0, 0, 0, 0, 0, 0xF8, 0x3F} // 1.5 = 0x3FF8000000000000 LE
 	tests := []struct {
 		name string
-		v    lpg.PropertyValue
+		v    value.PropertyValue
 		want []byte
 	}{
-		{"string", lpg.StringValue("héllo"), append([]byte{1, 6}, "héllo"...)},
-		{"int64 -1 zigzag", lpg.Int64Value(-1), []byte{2, 0x01}},
-		{"int64 300 zigzag", lpg.Int64Value(300), []byte{2, 0xD8, 0x04}},
-		{"float64 1.5", lpg.Float64Value(1.5), append([]byte{3}, f15...)},
-		{"bool true", lpg.BoolValue(true), []byte{4, 1}},
-		{"bool false", lpg.BoolValue(false), []byte{4, 0}},
-		{"time 1ns", lpg.TimeValue(time0(1)), []byte{5, 0x02}},
-		{"time -1ns", lpg.TimeValue(time0(-1)), []byte{5, 0x01}},
-		{"bytes", lpg.BytesValue([]byte{0xFF, 0x00}), []byte{6, 2, 0xFF, 0x00}},
-		{"list [1, \"a\", true]", lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1), lpg.StringValue("a"), lpg.BoolValue(true)}),
+		{"string", value.StringValue("héllo"), append([]byte{1, 6}, "héllo"...)},
+		{"int64 -1 zigzag", value.Int64Value(-1), []byte{2, 0x01}},
+		{"int64 300 zigzag", value.Int64Value(300), []byte{2, 0xD8, 0x04}},
+		{"float64 1.5", value.Float64Value(1.5), append([]byte{3}, f15...)},
+		{"bool true", value.BoolValue(true), []byte{4, 1}},
+		{"bool false", value.BoolValue(false), []byte{4, 0}},
+		{"time 1ns", value.TimeValue(time0(1)), []byte{5, 0x02}},
+		{"time -1ns", value.TimeValue(time0(-1)), []byte{5, 0x01}},
+		{"bytes", value.BytesValue([]byte{0xFF, 0x00}), []byte{6, 2, 0xFF, 0x00}},
+		{"list [1, \"a\", true]", value.ListValue([]value.PropertyValue{value.Int64Value(1), value.StringValue("a"), value.BoolValue(true)}),
 			[]byte{7, 3, 2, 1, 0x02, 1, 2, 1, 'a', 4, 1, 1}},
-		{"empty list", lpg.ListValue(nil), []byte{7, 0}},
-		{"temporal date", lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDate, Days: 3}),
-			[]byte{8, 9, byte(lpg.TemporalDate), 3, 0, 0, 0, 0, 0, 0, 0}},
-		{"point 2D", lpg.PointValue(lpg.Point{SRID: 7203, X: 1.5, Y: 1.5}),
+		{"empty list", value.ListValue(nil), []byte{7, 0}},
+		{"temporal date", value.TemporalValue(value.Temporal{Kind: value.TemporalDate, Days: 3}),
+			[]byte{8, 9, byte(value.TemporalDate), 3, 0, 0, 0, 0, 0, 0, 0}},
+		{"point 2D", value.PointValue(value.Point{SRID: 7203, X: 1.5, Y: 1.5}),
 			append(append(append([]byte{9, 24}, le64b(7203)...), f15...), f15...)},
 	}
 	for _, tt := range tests {
@@ -63,7 +63,7 @@ func TestVE1GoldenVectors(t *testing.T) {
 func le64b(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
 
 func TestVE1RoundTripEveryKind(t *testing.T) {
-	seen := map[lpg.PropertyKind]bool{}
+	seen := map[value.PropertyKind]bool{}
 	for _, v := range sampleValues(t) {
 		seen[v.Kind()] = true
 		enc, err := AppendValue(nil, v)
@@ -88,14 +88,14 @@ func TestVE1RoundTripEveryKind(t *testing.T) {
 			}
 		}
 	}
-	for k := lpg.PropString; k <= lpg.PropPoint; k++ {
+	for k := value.PropString; k <= value.PropPoint; k++ {
 		if !seen[k] {
-			t.Fatalf("lpg.PropertyKind %d not covered", k)
+			t.Fatalf("value.PropertyKind %d not covered", k)
 		}
 	}
 }
 
-func mustDecode(t *testing.T, enc []byte) lpg.PropertyValue {
+func mustDecode(t *testing.T, enc []byte) value.PropertyValue {
 	t.Helper()
 	v, err := DecodeValue(Kind(enc[0]), enc[1:])
 	if err != nil {
@@ -107,13 +107,13 @@ func mustDecode(t *testing.T, enc []byte) lpg.PropertyValue {
 func TestVE1EncoderRefusals(t *testing.T) {
 	tests := []struct {
 		name string
-		v    lpg.PropertyValue
+		v    value.PropertyValue
 	}{
-		{"zero value", lpg.PropertyValue{}},
-		{"nested list", lpg.ListValue([]lpg.PropertyValue{lpg.ListValue(nil)})},
-		{"invalid temporal", lpg.TemporalValue(lpg.Temporal{Kind: 99})},
-		{"invalid point", lpg.PointValue(lpg.Point{SRID: 1})},
-		{"list with invalid element", lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1), {}})},
+		{"zero value", value.PropertyValue{}},
+		{"nested list", value.ListValue([]value.PropertyValue{value.ListValue(nil)})},
+		{"invalid temporal", value.TemporalValue(value.Temporal{Kind: 99})},
+		{"invalid point", value.PointValue(value.Point{SRID: 1})},
+		{"list with invalid element", value.ListValue([]value.PropertyValue{value.Int64Value(1), {}})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,10 +197,10 @@ func TestVE1HostileLengthNotAllocated(t *testing.T) {
 }
 
 func TestTimeRange(t *testing.T) {
-	if _, err := AppendValue(nil, lpg.TimeValue(time.Unix(0, math.MaxInt64).Add(time.Nanosecond))); !errors.Is(err, ErrInvalidValue) {
+	if _, err := AppendValue(nil, value.TimeValue(time.Unix(0, math.MaxInt64).Add(time.Nanosecond))); !errors.Is(err, ErrInvalidValue) {
 		t.Fatalf("time after the int64-ns range: %v", err)
 	}
-	if _, err := AppendValue(nil, lpg.TimeValue(time.Unix(0, math.MinInt64).Add(-time.Nanosecond))); !errors.Is(err, ErrInvalidValue) {
+	if _, err := AppendValue(nil, value.TimeValue(time.Unix(0, math.MinInt64).Add(-time.Nanosecond))); !errors.Is(err, ErrInvalidValue) {
 		t.Fatalf("time before the int64-ns range: %v", err)
 	}
 }

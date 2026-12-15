@@ -220,16 +220,3 @@ func (p *edgeHandlesPayload) release() {
 	}
 	p.r, p.groups, p.labels, p.keys, p.scratch = nil, nil, nil, nil, nil
 }
-
-// byteCountWriter counts the bytes written through it to w.
-type byteCountWriter struct {
-	w io.Writer
-	n int64
-}
-
-// Write writes p to w and counts what w accepted.
-func (c *byteCountWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}

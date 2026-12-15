@@ -34,17 +34,19 @@ func assertAbsent(t testing.TB, path string) {
 func TestMigrateRoundTrip(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		kind       legacyKind
-		dense      bool
-		normalized bool
+		kind  legacyKind
+		dense bool
+		// needsOld: the tail needs the previous engine's recovery, which the
+		// migration no longer embeds (D641): it is refused and the source kept.
+		needsOld bool
 	}{
-		{kind: legacyKind{name: "v4 tail", frameVersion: 4, snapshot: true, tail: true}},
-		{kind: legacyKind{name: "v3 tail", frameVersion: 3, snapshot: true, tail: true}},
-		{kind: legacyKind{name: "snapshot only", frameVersion: 4, snapshot: true}, dense: true},
+		{kind: legacyKind{name: "v4 tail", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true}},
+		{kind: legacyKind{name: "v3 tail", slug: "v3-tail", frameVersion: 3, snapshot: true, tail: true}},
+		{kind: legacyKind{name: "snapshot only", slug: "snapshot-only", frameVersion: 4, snapshot: true}, dense: true},
 		// The base history creates a constraint: without a snapshot it is part
-		// of the tail, which the migration normalises.
-		{kind: legacyKind{name: "WAL only", frameVersion: 4, tail: true}, normalized: true},
-		{kind: legacyKind{name: "tail changes constraints", frameVersion: 4, snapshot: true, tail: true, tailConstraint: true}, normalized: true},
+		// of the tail, which only the previous engine's recovery could replay.
+		{kind: legacyKind{name: "WAL only", slug: "wal-only", frameVersion: 4, tail: true}, needsOld: true},
+		{kind: legacyKind{name: "tail changes constraints", slug: "tail-changes-constraints", frameVersion: 4, snapshot: true, tail: true, tailConstraint: true}, needsOld: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.kind.name, func(t *testing.T) {
@@ -52,17 +54,23 @@ func TestMigrateRoundTrip(t *testing.T) {
 			ctx := context.Background()
 			dir := filepath.Join(t.TempDir(), "store")
 			m := writeLegacy(t, dir, tc.kind)
-			checkOldEngine(t, dir, m)
 			source := treeDigest(t, dir)
 
 			rep, err := migrateDir(ctx, dir)
+			if tc.needsOld {
+				if !errors.Is(err, migrate.ErrTailNeedsOldRecovery) {
+					t.Fatalf("Migrate = %v, want ErrTailNeedsOldRecovery", err)
+				}
+				assertSameTree(t, "refused source", dir, source)
+				return
+			}
 			if err != nil {
 				t.Fatalf("Migrate: %v", err)
 			}
-			if rep.Normalized != tc.normalized || rep.Resumed {
-				t.Fatalf("report: normalized %v resumed %v, want normalized %v", rep.Normalized, rep.Resumed, tc.normalized)
+			if rep.Resumed {
+				t.Fatal("report: resumed, want a full migration")
 			}
-			if tc.kind.tail && !tc.normalized && rep.TailTxns == 0 {
+			if tc.kind.tail && rep.TailTxns == 0 {
 				t.Fatal("report: no tail transaction replayed")
 			}
 			if !tc.kind.tail && rep.TailTxns != 0 {
@@ -105,7 +113,7 @@ func TestMigrateCompletesInterruptedPublication(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "store")
-	m := writeLegacy(t, dir, legacyKind{name: "v4", frameVersion: 4, snapshot: true, tail: true})
+	m := writeLegacy(t, dir, legacyKind{name: "v4", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true})
 	source := treeDigest(t, dir)
 	if _, err := migrateDir(ctx, dir); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -137,7 +145,7 @@ func TestMigrateCompletesInterruptedPublication(t *testing.T) {
 func TestMigrateRejectsCorruptComponent(t *testing.T) {
 	t.Parallel()
 	template := filepath.Join(t.TempDir(), "template")
-	writeLegacy(t, template, legacyKind{name: "v4", frameVersion: 4, snapshot: true, tail: true})
+	writeLegacy(t, template, legacyKind{name: "v4", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true})
 	for _, needle := range []string{"needle-key-alpha", "NeedleLabel", "needle-prop-value", "NEEDLE_TYPE"} {
 		t.Run(needle, func(t *testing.T) {
 			t.Parallel()

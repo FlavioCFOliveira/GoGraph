@@ -110,17 +110,6 @@ func (s *Session[N, W]) observe(ts uint64) {
 	}
 }
 
-// BackendFrontier is the optional capability of a storage [Backend] whose commits
-// publish on a frontier of their own: a [Session] over a graph with such a backend
-// waits on it for the session's commits instead of on the in-memory clock.
-//
-// Implementations are safe for concurrent use.
-type BackendFrontier interface {
-	// AwaitVisible blocks until every commit at or below ts is visible to a snapshot
-	// taken next, or until ctx finishes (ctx's error). A ts of zero returns at once.
-	AwaitVisible(ctx context.Context, ts uint64) error
-}
-
 // await blocks until this session's own commits are visible, or ctx finishes.
 func (s *Session[N, W]) await(ctx context.Context) error {
 	floor := s.floor.Load()
@@ -133,9 +122,6 @@ func (s *Session[N, W]) await(ctx context.Context) error {
 	// session's next operation forever (rmp #3490).
 	if bf, ok := s.g.backend.(BackendFrontier); ok {
 		return bf.AwaitVisible(ctx, floor)
-	}
-	if s.g.mvccArmed {
-		return s.g.mvccClock.AwaitVisible(ctx, floor)
 	}
 	return nil
 }

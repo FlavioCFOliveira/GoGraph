@@ -5,7 +5,6 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
@@ -28,11 +27,7 @@ func TestReinterpret_ZeroCopy(t *testing.T) {
 
 	// Build a small grid graph so both vertex and edge sections are
 	// populated in the written file.
-	g, err := shapegen.Grid(5, 5, false).Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("Grid.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(5, 5, false)))
 	if c.Size() == 0 {
 		t.Fatal("csr Size = 0; need at least one edge for this test")
 	}

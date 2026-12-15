@@ -38,7 +38,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 // ErrInvalidType is wrapped by every [Parse] error.
@@ -103,16 +103,16 @@ func (t Type) String() string {
 func (t Type) IsZero() bool { return t.scalars == 0 && t.lists == 0 }
 
 // Accepts reports whether the stored value v conforms to t. The absent value
-// (the zero lpg.PropertyValue) always conforms: a type constraint does not
+// (the zero value.PropertyValue) always conforms: a type constraint does not
 // require existence. A list conforms to LIST<T NOT NULL> when every element
-// is a T; the empty list conforms to every list type. lpg.PropTime and
-// lpg.PropBytes, which have no Cypher type (Cypher reads them as null), never
+// is a T; the empty list conforms to every list type. value.PropTime and
+// value.PropBytes, which have no Cypher type (Cypher reads them as null), never
 // conform.
-func (t Type) Accepts(v lpg.PropertyValue) bool {
+func (t Type) Accepts(v value.PropertyValue) bool {
 	if v.Kind() == 0 {
 		return true
 	}
-	if v.Kind() == lpg.PropList {
+	if v.Kind() == value.PropList {
 		elems, _ := v.List()
 		if len(elems) == 0 {
 			return t.lists != 0
@@ -135,8 +135,8 @@ func (t Type) Accepts(v lpg.PropertyValue) bool {
 // ValueTypeName returns the canonical Cypher type name of a stored value, for
 // a violation message. Lists report LIST<T NOT NULL> when homogeneous and
 // "LIST<ANY>" otherwise.
-func ValueTypeName(v lpg.PropertyValue) string {
-	if v.Kind() == lpg.PropList {
+func ValueTypeName(v value.PropertyValue) string {
+	if v.Kind() == value.PropList {
 		elems, _ := v.List()
 		if len(elems) == 0 {
 			return "LIST<NOTHING>"
@@ -159,32 +159,32 @@ func ValueTypeName(v lpg.PropertyValue) string {
 }
 
 // scalarOf maps a non-list stored value to its scalar Cypher type.
-func scalarOf(v lpg.PropertyValue) (base, bool) {
+func scalarOf(v value.PropertyValue) (base, bool) {
 	switch v.Kind() {
-	case lpg.PropBool:
+	case value.PropBool:
 		return tBoolean, true
-	case lpg.PropString:
+	case value.PropString:
 		return tString, true
-	case lpg.PropInt64:
+	case value.PropInt64:
 		return tInteger, true
-	case lpg.PropFloat64:
+	case value.PropFloat64:
 		return tFloat, true
-	case lpg.PropPoint:
+	case value.PropPoint:
 		return tPoint, true
-	case lpg.PropTemporal:
+	case value.PropTemporal:
 		tv, _ := v.Temporal()
 		switch tv.Kind {
-		case lpg.TemporalDate:
+		case value.TemporalDate:
 			return tDate, true
-		case lpg.TemporalLocalTime:
+		case value.TemporalLocalTime:
 			return tLocalTime, true
-		case lpg.TemporalTime:
+		case value.TemporalTime:
 			return tZonedTime, true
-		case lpg.TemporalLocalDateTime:
+		case value.TemporalLocalDateTime:
 			return tLocalDateTime, true
-		case lpg.TemporalDateTime:
+		case value.TemporalDateTime:
 			return tZonedDateTime, true
-		case lpg.TemporalDuration:
+		case value.TemporalDuration:
 			return tDuration, true
 		}
 	}

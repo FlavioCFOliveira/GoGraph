@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
@@ -91,11 +90,7 @@ func TestCSRFile_CrossProc_MmapNeighbours(t *testing.T) {
 
 	// Build the csrfile.
 	shape := shapegen.BarabasiAlbert(200, 3, 42)
-	g, err := shape.Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("shapegen.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shape))
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "graph.csrfile")

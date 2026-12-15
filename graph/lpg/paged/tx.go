@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -435,7 +435,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 // duplicate committed or written by this transaction is an
 // index.ConstraintError (ReasonDuplicate); one held by a transaction still in
 // flight is a *mvcc.Conflict, which [Graph.Update] waits out and re-runs.
-func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v lpg.PropertyValue, id uint64) (err error) {
+func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v value.PropertyValue, id uint64) (err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if err := t.ensureWriter(ctx); err != nil {
 		return err

@@ -71,7 +71,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -220,7 +220,7 @@ func (c *Constraints) putScratch(sc *uniqueScratch) {
 //
 // It waits for the value stripe, page I/O, undo space and WAL credits,
 // honouring ctx.
-func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer, cl *mvcc.Claimant, v lpg.PropertyValue, id uint64) error {
+func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer, cl *mvcc.Claimant, v value.PropertyValue, id uint64) error {
 	if k == nil || k.Kind != ConstraintUnique || k.Index == nil || w == nil || cl == nil {
 		return fmt.Errorf("%w: a UNIQUE insert needs a UNIQUE constraint, the writer and the claimant", ErrInvalidConfig)
 	}
@@ -308,7 +308,7 @@ func (c *Constraints) valueHash(sc *uniqueScratch) uint64 {
 // resolve gathers the candidates of sc.enc in k's index and classifies each
 // at the present state seen by me: it returns the violation of a holder, the
 // doom of a blocker, or nil with sc.ok holding the dead candidates.
-func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScratch, cl *mvcc.Claimant, me mvcc.Snapshot, v lpg.PropertyValue, id uint64) error {
+func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScratch, cl *mvcc.Claimant, me mvcc.Snapshot, v value.PropertyValue, id uint64) error {
 	if err := c.gather(ctx, k.Index, sc); err != nil {
 		return err
 	}
@@ -507,10 +507,10 @@ func twinEqual(a, enc []byte, tw []uqTwin) bool {
 // equal to v, when v is a number that has one: an integer exactly
 // representable as a float, or a float that is an integer in the int64 range
 // (−0.0 included). NaN and infinities have none.
-func numericTwin(v lpg.PropertyValue) ([numEncBytes]byte, bool) {
+func numericTwin(v value.PropertyValue) ([numEncBytes]byte, bool) {
 	var alt [numEncBytes]byte
 	switch v.Kind() {
-	case lpg.PropInt64:
+	case value.PropInt64:
 		i, _ := v.Int64()
 		f := float64(i)
 		if f >= -twoTo63 && f < twoTo63 && int64(f) == i {
@@ -518,7 +518,7 @@ func numericTwin(v lpg.PropertyValue) ([numEncBytes]byte, bool) {
 			binary.BigEndian.PutUint64(alt[1:], floatKey(f))
 			return alt, true
 		}
-	case lpg.PropFloat64:
+	case value.PropFloat64:
 		f, _ := v.Float64()
 		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < -twoTo63 || f >= twoTo63 {
 			break
@@ -538,14 +538,14 @@ func numericTwin(v lpg.PropertyValue) ([numEncBytes]byte, bool) {
 // (§12.6: a list is its class byte, each element's encoding, then 0x00). An
 // element layout that does not account for enc exactly is corruption of the
 // encoder's invariant and fails stop.
-func appendTwins(dst []uqTwin, v lpg.PropertyValue, enc []byte, elem *[]byte) ([]uqTwin, error) {
+func appendTwins(dst []uqTwin, v value.PropertyValue, enc []byte, elem *[]byte) ([]uqTwin, error) {
 	switch v.Kind() {
-	case lpg.PropInt64, lpg.PropFloat64:
+	case value.PropInt64, value.PropFloat64:
 		if alt, ok := numericTwin(v); ok {
 			dst = append(dst, uqTwin{off: 0, alt: alt})
 		}
 		return dst, nil
-	case lpg.PropList:
+	case value.PropList:
 	default:
 		return dst, nil
 	}
@@ -565,7 +565,7 @@ func appendTwins(dst []uqTwin, v lpg.PropertyValue, enc []byte, elem *[]byte) ([
 		n := numEncBytes
 		if alt, ok := numericTwin(e); ok {
 			dst = append(dst, uqTwin{off: off, alt: alt})
-		} else if k := e.Kind(); k != lpg.PropInt64 && k != lpg.PropFloat64 {
+		} else if k := e.Kind(); k != value.PropInt64 && k != value.PropFloat64 {
 			b, err := AppendKey((*elem)[:0], e)
 			*elem = b
 			if err != nil {

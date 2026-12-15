@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -36,7 +36,7 @@ func createConstraint(ctx context.Context, t tbh, g *graphT, name, label, prop s
 
 // createWith creates one node labelled label with prop = v in its own
 // transaction and returns the commit's error.
-func createWith(ctx context.Context, g *graphT, label, prop string, v lpg.PropertyValue) error {
+func createWith(ctx context.Context, g *graphT, label, prop string, v value.PropertyValue) error {
 	return g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
 		_, err := tx.CreateNode(ctx, []string{label}, []paged.Property{{Key: prop, Value: v}})
 		return err
@@ -60,12 +60,12 @@ func violation(err error) *index.ConstraintError {
 func TestUniqueEquality(t *testing.T) {
 	ctx := context.Background()
 	g := openGraph(t)
-	list := func(vs ...lpg.PropertyValue) lpg.PropertyValue { return lpg.ListValue(vs) }
-	f := lpg.Float64Value
-	s := lpg.StringValue
+	list := func(vs ...value.PropertyValue) value.PropertyValue { return value.ListValue(vs) }
+	f := value.Float64Value
+	s := value.StringValue
 	tests := []struct {
 		name       string
-		first, dup lpg.PropertyValue
+		first, dup value.PropertyValue
 		violates   bool
 	}{
 		{"int then integral float", iv(1), f(1), true},
@@ -79,7 +79,7 @@ func TestUniqueEquality(t *testing.T) {
 		{"string and number", s("1"), iv(1), false},
 		{"oversize equal", s(bigA), s(bigA), true},
 		{"oversize same prefix", s(bigA), s(bigC), false},
-		{"bool", lpg.BoolValue(true), lpg.BoolValue(true), true},
+		{"bool", value.BoolValue(true), value.BoolValue(true), true},
 		{"list order matters", list(iv(1), iv(2)), list(iv(2), iv(1)), false},
 	}
 	for i, tc := range tests {
@@ -119,7 +119,7 @@ func TestUniqueDeadCandidates(t *testing.T) {
 			return err
 		}},
 		{"holder changed value", func(tx *paged.Tx[int, float64], id uint64) error {
-			return tx.SetNodeProperty(ctx, id, "k", lpg.StringValue("other"))
+			return tx.SetNodeProperty(ctx, id, "k", value.StringValue("other"))
 		}},
 		{"holder removed property", func(tx *paged.Tx[int, float64], id uint64) error {
 			_, err := tx.RemoveNodeProperty(ctx, id, "k")
@@ -181,7 +181,7 @@ func TestUniqueConcurrentCreators(t *testing.T) {
 		for w := range writers {
 			v := iv(int64(r))
 			if w%2 == 1 {
-				v = lpg.Float64Value(float64(r))
+				v = value.Float64Value(float64(r))
 			}
 			wg.Go(func() {
 				<-start
@@ -322,13 +322,13 @@ func TestConstraintChecks(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	pk := uint32(key) + 1
-	if ce := violation(c.CheckSet(index.EntityNode, []uint32{nn}, pk, lpg.PropertyValue{}, 1)); ce == nil || ce.Reason != index.ReasonNullValue {
+	if ce := violation(c.CheckSet(index.EntityNode, []uint32{nn}, pk, value.PropertyValue{}, 1)); ce == nil || ce.Reason != index.ReasonNullValue {
 		t.Fatal("CheckSet accepted a null write under NOT NULL")
 	}
 	if err := c.CheckSet(index.EntityNode, []uint32{nn}, pk, iv(1), 1); err != nil {
 		t.Fatalf("CheckSet refused a value: %v", err)
 	}
-	if err := c.CheckSet(index.EntityNode, []uint32{ty}, pk, lpg.PropertyValue{}, 1); err != nil {
+	if err := c.CheckSet(index.EntityNode, []uint32{ty}, pk, value.PropertyValue{}, 1); err != nil {
 		t.Fatalf("CheckSet refused null under PROPERTY TYPE: %v", err)
 	}
 	ids := map[string]uint64{}
@@ -344,11 +344,11 @@ func TestConstraintChecks(t *testing.T) {
 			props  []paged.Property
 		}{
 			{"nn-missing", []string{"NN"}, nil},
-			{"nn-ok", []string{"NN"}, []paged.Property{{Key: "p", Value: lpg.StringValue("x")}}},
-			{"ty-string", []string{"TY"}, []paged.Property{{Key: "p", Value: lpg.StringValue("x")}}},
+			{"nn-ok", []string{"NN"}, []paged.Property{{Key: "p", Value: value.StringValue("x")}}},
+			{"ty-string", []string{"TY"}, []paged.Property{{Key: "p", Value: value.StringValue("x")}}},
 			{"ty-int", []string{"TY"}, []paged.Property{{Key: "p", Value: iv(3)}}},
 			{"ty-absent", []string{"TY"}, nil},
-			{"ty-float", []string{"TY"}, []paged.Property{{Key: "p", Value: lpg.Float64Value(3)}}},
+			{"ty-float", []string{"TY"}, []paged.Property{{Key: "p", Value: value.Float64Value(3)}}},
 			{"unlabelled", nil, nil},
 		} {
 			if err := mk(n.name, n.labels, n.props); err != nil {
@@ -401,9 +401,9 @@ func TestCreateConstraintOverViolatingData(t *testing.T) {
 		typ   string
 		props [][]paged.Property
 	}{
-		{"unique over duplicates", index.ConstraintUnique, "", [][]paged.Property{{{Key: "p", Value: iv(1)}}, {{Key: "p", Value: lpg.Float64Value(1)}}}},
+		{"unique over duplicates", index.ConstraintUnique, "", [][]paged.Property{{{Key: "p", Value: iv(1)}}, {{Key: "p", Value: value.Float64Value(1)}}}},
 		{"not null over a missing value", index.ConstraintNotNull, "", [][]paged.Property{{{Key: "p", Value: iv(1)}}, nil}},
-		{"type over a string", index.ConstraintPropertyType, "INTEGER", [][]paged.Property{{{Key: "p", Value: lpg.StringValue(strings.Repeat("s", 3))}}}},
+		{"type over a string", index.ConstraintPropertyType, "INTEGER", [][]paged.Property{{{Key: "p", Value: value.StringValue(strings.Repeat("s", 3))}}}},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

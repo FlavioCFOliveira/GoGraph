@@ -76,13 +76,10 @@ import (
 	"math"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ErrTxFinished is returned by operations on a transaction that has
@@ -592,34 +589,12 @@ type Store[N comparable, W any] struct {
 	// is removed by the successor's wake or consumed by its own fast path.
 	applyWaiters map[uint64]chan struct{}
 
-	g   *lpg.Graph[N, W]
-	wal *wal.Writer // nil when readOnly or paged
+	g *lpg.Graph[N, W]
 
 	// paged is the paged storage engine the store commits through
 	// ([NewPagedStore], task 3445); nil for an in-memory store. Fixed at
 	// construction, so it is read without synchronisation.
 	paged PagedBackend[N, W]
-
-	// ids records the graph mapper's node id reservations in the WAL (WAL v2
-	// step 4, idreserve.go). nil for a store without a WAL or a graph.
-	ids *idReserver[N]
-
-	// readOnly is set by [NewReadOnlyStore]: the store has no WAL, and every
-	// commit that buffered an op is refused with [ErrReadOnlyStore]. Fixed at
-	// construction, so it is read without synchronisation.
-	readOnly bool
-
-	// recordCountCap overrides [maxSnapshotPerRecordCount] for this store; 0,
-	// the value every constructor leaves, selects the constant. Only tests set
-	// it, once, before the store is shared, so the boundary tests can run at a
-	// small cap instead of staging a million ops (rmp #3169). Read without
-	// synchronisation, like readOnly.
-	recordCountCap int
-
-	// valueCap overrides [maxSnapshotValueLen] for this store on the same terms
-	// as recordCountCap: 0 selects the constant, and only tests set it, once,
-	// before the store is shared (rmp #3169).
-	valueCap int64
 
 	inflightCond *sync.Cond
 
@@ -664,17 +639,6 @@ type Store[N comparable, W any] struct {
 	// transaction whose append or fsync failed — so a failed transaction never
 	// wedges the chain behind it.
 	appliedSeq uint64
-
-	// txnSeq is the last assigned transaction sequence number. A
-	// Commit/CommitWALOnly increments it once and stamps the
-	// value into every v3 op frame and the trailing [OpCommit] marker, so
-	// recovery can group a transaction's frames and apply them atomically.
-	// Concurrent committers increment it at the same time since rmp #2306, so the
-	// atomic type carries genuine contended access and is no longer merely for
-	// safe publication. Add is what makes the sequence space dense and unique
-	// without any lock, which is the property the apply gate needs
-	// ([Tx.waitApplyTurn]).
-	txnSeq atomic.Uint64
 
 	// inflight counts ADMITTED WRITERS: incremented in [Store.enterWriter] when a
 	// transaction is admitted at Begin, decremented in [Store.exitWriter] when its
@@ -739,192 +703,10 @@ func resolveMaxTxnOps(maxTxnOps int) int {
 	}
 }
 
-// NewStoreWithCodec returns a Store wrapping g and wal that encodes
-// node identifiers via the supplied typed [Codec]. Each transaction is
-// emitted as v3-tagged frames: a one-byte version tag ([OpRecordV3]),
-// the [OpKind], the per-transaction sequence, then the codec-encoded
-// src and dst values inline, then a uint16 little-endian label length
-// and the label bytes — one frame per op, followed by an [OpCommit]
-// marker so recovery applies the transaction atomically. The body is
-// the dual of the v3 branch in [store/recovery.Decode], which detects
-// the version tag and walks the body back through the same codec.
-//
-// codec must not be nil.
-//
-// The returned store has no [WeightCodec]; [Tx.AddEdge] called with a
-// non-zero weight returns [ErrNoWeightCodec]. Callers that need
-// durable weighted edges should use [NewStoreWithOptions].
-func NewStoreWithCodec[N comparable, W any](g *lpg.Graph[N, W], wlog *wal.Writer, codec Codec[N]) *Store[N, W] {
-	defer metrics.Time("store.txn.NewStoreWithCodec").Stop()
-	return NewStoreWithCodecCapped(g, wlog, codec, 0)
-}
-
-// NewStoreWithCodecCapped is [NewStoreWithCodec] with an explicit
-// per-transaction op cap. maxTxnOps follows the standard convention: 0
-// selects [DefaultMaxTxnOps], [MaxTxnOpsUnlimited] disables the cap, and any
-// other positive value is the cap verbatim. A transaction buffering more
-// than the resolved cap is rejected by [Tx.Commit] / [Tx.CommitWALOnly] with
-// [ErrTransactionTooLarge] before any WAL frame is written.
-//
-// maxTxnOps MUST NOT resolve looser than the recovery-side bound
-// ([store/recovery.Options.MaxTxnOps]). A transaction that is over the replay
-// bound but under this one is not rejected: it is acknowledged DURABLE, and the
-// next reopen then fails with [store/recovery.ErrTransactionTooLarge] for the
-// WHOLE directory — stranding every earlier committed transaction behind that
-// fail-stop and discarding every later one. Reopening through
-// [store/recovery.Result.NewStoreCapped] enforces this for you by clamping the
-// producer bound to the replay bound; a caller wiring the two sides
-// independently owns the invariant. See [DefaultMaxTxnOps].
-//
-// codec must not be nil. The returned store has no [WeightCodec]; see
-// [NewStoreWithCodec] for the weight-handling contract.
-func NewStoreWithCodecCapped[N comparable, W any](g *lpg.Graph[N, W], wlog *wal.Writer, codec Codec[N], maxTxnOps int) *Store[N, W] {
-	defer metrics.Time("store.txn.NewStoreWithCodecCapped").Stop()
-	s := &Store[N, W]{
-		g:         g,
-		wal:       wlog,
-		codec:     codec,
-		maxTxnOps: resolveMaxTxnOps(maxTxnOps),
-	}
-	s.applyWaiters = make(map[uint64]chan struct{}, 64)
-	s.inflightCond = sync.NewCond(&s.inflightMu)
-	s.installIDReserver()
-	return s
-}
-
-// NewStoreWithOptions returns a Store wrapping g and wal that encodes
-// node identifiers via opts.Codec and edge weights via opts.WeightCodec.
-// Each WAL payload is emitted in the v2 format. Weighted [Tx.AddEdge]
-// calls produce [OpAddEdgeWeighted] frames whose body is laid out as:
-//
-//	uint8  version  ([OpRecordV2])
-//	uint8  kind     ([OpAddEdgeWeighted])
-//	codec  src
-//	codec  dst
-//	wcodec w
-//	uint16 labelLen (always 0 for AddEdge)
-//
-// Calls to [Tx.AddEdge] that pass the zero value of W still buffer an
-// [OpAddEdge] record (without a weight payload), which preserves
-// backwards-compatible replay under readers that predate
-// [OpAddEdgeWeighted].
-//
-// opts.Codec must not be nil; opts.WeightCodec must not be nil.
-// Passing the legacy fmt codec via opts.Codec is undefined behaviour.
-func NewStoreWithOptions[N comparable, W any](g *lpg.Graph[N, W], wlog *wal.Writer, opts Options[N, W]) *Store[N, W] {
-	defer metrics.Time("store.txn.NewStoreWithOptions").Stop()
-	return NewStoreWithOptionsCapped(g, wlog, opts, 0)
-}
-
-// NewStoreWithOptionsCapped is [NewStoreWithOptions] with an explicit
-// per-transaction op cap. maxTxnOps follows the standard convention: 0
-// selects [DefaultMaxTxnOps], [MaxTxnOpsUnlimited] disables the cap, and any
-// other positive value is the cap verbatim. A transaction buffering more
-// than the resolved cap is rejected by [Tx.Commit] / [Tx.CommitWALOnly] with
-// [ErrTransactionTooLarge] before any WAL frame is written.
-//
-// maxTxnOps MUST NOT resolve looser than the recovery-side bound
-// ([store/recovery.Options.MaxTxnOps]). A transaction that is over the replay
-// bound but under this one is not rejected: it is acknowledged DURABLE, and the
-// next reopen then fails with [store/recovery.ErrTransactionTooLarge] for the
-// WHOLE directory — stranding every earlier committed transaction behind that
-// fail-stop and discarding every later one. Reopening through
-// [store/recovery.Result.NewStoreCapped] enforces this for you by clamping the
-// producer bound to the replay bound; a caller wiring the two sides
-// independently owns the invariant. See [DefaultMaxTxnOps].
-//
-// opts.Codec and opts.WeightCodec must not be nil.
-func NewStoreWithOptionsCapped[N comparable, W any](g *lpg.Graph[N, W], wlog *wal.Writer, opts Options[N, W], maxTxnOps int) *Store[N, W] {
-	defer metrics.Time("store.txn.NewStoreWithOptionsCapped").Stop()
-	s := &Store[N, W]{
-		g:         g,
-		wal:       wlog,
-		codec:     opts.Codec,
-		wcodec:    opts.WeightCodec,
-		maxTxnOps: resolveMaxTxnOps(maxTxnOps),
-	}
-	// Resume rather than restart, so a sequence already spent in this WAL is
-	// never minted a second time. See [Options.ResumeTxnSeq].
-	//
-	// The apply gate has to be seeded TOO, and the reason is a deadlock this test
-	// found rather than a tidiness argument: waitApplyTurn parks until
-	// appliedSeq == seq-1, and the predecessor of a resumed store's FIRST
-	// transaction was applied by the previous store instance, which no longer
-	// exists to advance anything. Left at zero, the first commit after a resume
-	// waits for a sequence nobody will ever complete. Seeding both makes the
-	// resumed store's first transaction its own chain head, exactly as sequence 1
-	// is for a fresh store.
-	s.txnSeq.Store(opts.ResumeTxnSeq)
-	s.appliedSeq = opts.ResumeTxnSeq
-	s.applyWaiters = make(map[uint64]chan struct{}, 64)
-	s.inflightCond = sync.NewCond(&s.inflightMu)
-	s.installIDReserver()
-	return s
-}
-
-// installIDReserver installs the store's id reserver on its graph's mapper when
-// the store has both a WAL and a graph (WAL v2 step 4). From then on every new
-// node id the mapper issues is covered by a ReserveIDs record logged ahead of any
-// transaction that can use it.
-func (s *Store[N, W]) installIDReserver() {
-	if s.wal == nil || s.g == nil {
-		return
-	}
-	m := s.g.AdjList().Mapper()
-	s.ids = newIDReserver(m, s.wal)
-	m.SetIDReserver(s.ids)
-}
-
-// Close records the end of the store's node id reservations (WAL v2 step 4): it
-// appends the mapper's exact per-shard high-water marks (a NextIDsExact record)
-// to the WAL, once, so the next recovery resumes at those marks and a clean
-// restart wastes no id. It owns no goroutine and stops none: every reservation
-// is appended synchronously by the transaction that needs it. It does not close
-// the WAL and does not refuse later transactions: a node created after Close
-// still reserves as before, and its reservation is logged after the exact marks.
-//
-// Call it with writers quiesced, before the WAL is closed — [store.Opened]'s
-// close does so inside [Store.RunUnderCommitLock]. Without a call the next
-// recovery falls back to the logged reservations and wastes at most one batch
-// per shard. Close is idempotent; it returns the WAL's append error, if any. A
-// store without a WAL has nothing to close.
-//
-// Concurrency: safe for concurrent use with every other Store method.
-func (s *Store[N, W]) Close() error {
-	if s.ids == nil {
-		return nil
-	}
-	return s.ids.close()
-}
-
-// NewReadOnlyStore returns a Store over g that has no WAL and refuses every
-// write: a transaction may be begun and may buffer ops, but [Tx.Commit],
-// [Tx.CommitCtx] and [Tx.CommitWALOnly] return [ErrReadOnlyStore] for any
-// transaction that buffered at least one op, before a sequence is minted and
-// before anything is applied. A transaction that buffered nothing commits as a
-// no-op, so a read-only statement that opens and closes a transaction still
-// succeeds. Rollback behaves as on any store.
-//
-// It exists for a directory whose recovery did not complete cleanly and that
-// the caller has chosen to open for reading (store.Options.AllowUnclean):
-// appending to such a WAL would be discarded by every later recovery, so no
-// WAL writer is opened at all.
-//
-// opts.Codec must not be nil; opts.WeightCodec may be nil.
-// opts.ResumeTxnSeq is ignored, because no sequence is ever minted.
-//
-// Concurrency: as for any [Store]; [Store.ReadOnly] is safe from any
-// goroutine.
-func NewReadOnlyStore[N comparable, W any](g *lpg.Graph[N, W], opts Options[N, W]) *Store[N, W] {
-	defer metrics.Time("store.txn.NewReadOnlyStore").Stop()
-	s := NewStoreWithOptionsCapped(g, nil, Options[N, W]{Codec: opts.Codec, WeightCodec: opts.WeightCodec}, 0)
-	s.readOnly = true
-	return s
-}
-
-// ReadOnly reports whether the store was built by [NewReadOnlyStore] and
-// therefore refuses every commit that would write.
-func (s *Store[N, W]) ReadOnly() bool { return s.readOnly }
+// Close releases nothing and returns nil: a paged store owns no resource of
+// its own (the graph and its engine are closed by their owner). It exists so
+// the store's owner can close it unconditionally. Safe for concurrent use.
+func (s *Store[N, W]) Close() error { return nil }
 
 // Codec returns the [Codec] installed on the Store. The returned value
 // is the same one passed to [NewStoreWithCodec] or [NewStoreWithOptions].
@@ -1192,11 +974,6 @@ type Op[N comparable, W any] struct {
 	// schema-DDL op (rmp #2202), e.g. "INTEGER | FLOAT". It is the empty
 	// string for every other op.
 	PropertyType string
-	// noEffect marks an op the latest in-memory apply of [Tx.Commit] found to
-	// change nothing, so the durable step leaves it out of the WAL (rmp #2965,
-	// round 5). It occupies the struct's existing tail padding, so an op costs
-	// no more memory for it, and neither does the [Tx].
-	noEffect bool
 }
 
 // Tx is an in-progress transaction. It is registered as an admitted writer from
@@ -1239,11 +1016,6 @@ type Tx[N comparable, W any] struct {
 	// per Tx no matter which of the three terminal paths gets there first.
 	writerReleased bool
 	finished       bool
-	// wtx is the lpg write transaction that applied the ops, when known: set by
-	// [Tx.Commit] from its final apply attempt, or by [Tx.AttachWriteTx]. Its
-	// created ids become the commit marker's id annex (WAL v2 step 3).
-	wtx         lpg.WriteTx
-	wtxAttached bool
 	// localHandles counts the edge handles minted by this transaction of a
 	// paged store ([Tx.nextEdgeHandle]).
 	localHandles uint64
@@ -1325,71 +1097,6 @@ func (t *Tx[N, W]) releaseWriter() {
 func (t *Tx[N, W]) finishCommit() {
 	t.closeApplyGate()
 	t.releaseWriter()
-}
-
-// AddEdge buffers an AddEdge(src, dst, w) operation on the graph.
-//
-// The operation is always recorded as a handle-bearing [OpAddEdgeH]
-// frame, so the edge keeps a stable per-edge identity across recovery
-// and replays idempotently over a snapshot that already restored it
-// (no doubled parallel edge on a multigraph). If the store was
-// constructed with a [WeightCodec] (via [NewStoreWithOptions]) the
-// frame carries w; a store without a weight codec (built with
-// [NewStoreWithCodec]) accepts only a zero-value w — the frame omits
-// the weight bytes and replay produces a zero-weight edge — and AddEdge
-// returns [ErrNoWeightCodec] for any non-zero w. Callers needing
-// durable weighted edges must use [NewStoreWithOptions].
-func (t *Tx[N, W]) AddEdge(src, dst N, w W) error {
-	if t.finished {
-		return ErrTxFinished
-	}
-	// The handle is minted now, from the graph's monotone counter, so the
-	// value is fixed in the WAL frame before the commit fsync; replay
-	// re-inserts it via AddEdgeHIfAbsent (idempotent against a snapshot
-	// that already loaded it).
-	//
-	// # Handle order does NOT track WAL order, and nothing needs it to
-	//
-	// Audit finding E19 (docs/audit-mvcc-sole-cc-2026-08-02.md), resolved by
-	// rmp #2304 as a documented non-dependency rather than by moving the mint.
-	//
-	// Handles are minted at BUFFER time, here, while the transaction's WAL
-	// sequence is minted later, in [Tx.appendOnly]. With one writer at a time the
-	// two agreed; with concurrent writers they do not —
-	// a transaction can buffer a higher handle and take a lower sequence. The
-	// question the finding raises is whether anything reads that correspondence.
-	// Nothing does, and the two reasons are structural rather than incidental:
-	//
-	//   - the handle travels IN the frame ([Op.Handle]), so recovery and snapshot
-	//     replay use the RECORDED value and never re-mint one. Frame order cannot
-	//     change which handle an edge gets.
-	//   - restoring the counter is a HIGH-WATER operation
-	//     ([lpg.Graph.SeedEdgeHandle] CASes upward and returns early if the
-	//     counter is already past the target), and every caller passes
-	//     handle+1 — store/recovery/recovery.go, store/snapshot/apply.go and
-	//     store/snapshot/edgehandles.go. A maximum is order-independent.
-	//
-	// What the handle contract actually promises is uniqueness and monotonicity of
-	// ISSUE (edge_handle.go), and both survive: the counter is an
-	// atomic.Uint64.Add, so two concurrent minters cannot collide. It never
-	// promised a correlation with commit order, and no code compares two handles
-	// to order them.
-	//
-	// So the mint stays here. Moving it under the semaphore would buy the
-	// correspondence at the cost of holding the semaphore across the buffering
-	// loop — which is the opposite of what rmp #2306 needs — for a property with
-	// no reader.
-	if t.store.wcodec == nil {
-		if !isZero(w) {
-			return ErrNoWeightCodec
-		}
-		handle := t.nextEdgeHandle()
-		t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Handle: handle})
-		return nil
-	}
-	handle := t.nextEdgeHandle()
-	t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Weight: w, Handle: handle})
-	return nil
 }
 
 // SetNodeLabel buffers a SetNodeLabel(node, label) operation.
@@ -2010,322 +1717,9 @@ func (t *Tx[N, W]) CommitCtx(ctx context.Context) error {
 	// in-flight count while a commit still owes the gate an advance.
 	defer t.finishCommit()
 
-	if t.store.readOnly {
-		// No WAL exists: refuse a commit that would write, before anything is
-		// minted or applied; an empty one is a no-op.
-		t.markFinished()
-		if len(t.ops) == 0 {
-			return nil
-		}
-		metrics.IncCounter("store.txn.Commit.errors", 1)
-		return ErrReadOnlyStore
-	}
-
-	if t.store.paged != nil {
-		// A paged store applies and commits through its backend (task 3445);
-		// no sequence is minted and no WAL frame of this package is written.
-		if err := t.commitPaged(ctx); err != nil {
-			metrics.IncCounter("store.txn.Commit.errors", 1)
-			return err
-		}
-		return nil
-	}
-
-	if len(t.ops) == 0 {
-		// Empty commit: no sequence is minted and nothing is applied. It still
-		// flushes any prior buffered tail. SyncBuffered, not SyncGroup: this
-		// commit appended nothing, so it has no watermark of its own to
-		// acknowledge — only a courtesy flush of whatever tail another committer
-		// left buffered.
-		t.markFinished()
-		if syncErr := t.store.wal.SyncBuffered(); syncErr != nil {
-			metrics.IncCounter("store.txn.Commit.errors", 1)
-			return syncErr
-		}
-		return nil
-	}
-	// The cap and the foldable-record bound refuse before anything is applied:
-	// they need no claim and cost nothing to undo.
-	if err := t.precheckCommit(); err != nil {
+	if err := t.commitPaged(ctx); err != nil {
 		metrics.IncCounter("store.txn.Commit.errors", 1)
 		return err
-	}
-
-	// CLAIMS BEFORE THE COMMIT RECORD. [lpg.Graph.ApplyDurable] runs the apply
-	// first, as one write transaction whose versions stay UNCOMMITTED: each is
-	// this transaction's claim on what it writes, so every other writer is
-	// refused by it and every reader steps back over it. Only with every claim
-	// held does the durable step append and fsync the WAL; only after the fsync
-	// does the transaction publish. A conflict, or any other refusal by the
-	// in-memory apply, therefore refuses the commit while NOTHING is durable,
-	// and a commit whose record is durable can no longer be refused. Until the
-	// ACID audit of rmp #2965 the order was the reverse — fsync, then apply —
-	// and a concurrent writer's claim refused 161 of 493 durable commits with
-	// [ErrCommittedNotApplied].
-	//
-	// The apply may run more than once: an attempt refused by a direct write or
-	// by another store commit is aborted and rerun from the top, bounded; see
-	// [lpg.Graph.ApplyDurable]. applyOp is a pure function of the buffered op and
-	// the graph, so a rerun applies the same ops to the latest committed state,
-	// which is what the post-fsync apply used to see. The store-direct schema
-	// counts are not versioned, so they are applied once, in the durable step,
-	// after the fsync.
-	//
-	// EFFECTS, NOT REQUESTS. Each op's version count is sampled around its
-	// apply; an op that wrote none changed nothing and is marked, so the durable
-	// step leaves it out of the WAL. The mark is rewritten by every attempt, because
-	// a rerun applies the ops to a newer state, where a no-op may take effect.
-	err := t.store.g.ApplyDurable(ctx, func(wtx lpg.WriteTx) error {
-		// The FINAL attempt's transaction is the one commitDurable sees; its
-		// created ids are the commit marker's id annex (WAL v2 step 3).
-		t.AttachWriteTx(wtx)
-		wv := t.store.g.Writer(wtx)
-		for i := 0; i < len(t.ops); i++ {
-			op := &t.ops[i]
-			before, counted := wtx.Versions()
-			if i+1 < len(t.ops) && fusesTypedEdge(op, &t.ops[i+1]) {
-				// The relationship's type lands in its slot's cell in the
-				// append that creates the slot (rmp #3305). Both ops keep
-				// their own WAL frame; neither is left out unless the pair
-				// changed nothing.
-				next := &t.ops[i+1]
-				if _, aerr := lpgrestore.TypedAppenderOf[N, W](wv).AddEdgeHTyped(op.Src, op.Dst, op.Weight, op.Handle, next.Label); aerr != nil {
-					return aerr
-				}
-				after, _ := wtx.Versions()
-				op.noEffect = counted && after == before
-				next.noEffect = op.noEffect
-				i++
-				continue
-			}
-			if aerr := applyOp(wv, *op); aerr != nil {
-				return aerr
-			}
-			after, _ := wtx.Versions()
-			op.noEffect = counted && !isSchemaCountOp(op.Kind) && after == before
-		}
-		return nil
-	}, t.commitDurable)
-	// Every outcome ends the transaction, as every other Commit error does: a
-	// refused commit is retried by beginning a new one.
-	t.markFinished()
-	if err != nil {
-		metrics.IncCounter("store.txn.Commit.errors", 1)
-		return err
-	}
-	return nil
-}
-
-// commitDurable is the durable step of [Tx.Commit], run by
-// [lpg.Graph.ApplyDurable] once the in-memory apply holds every claim: append
-// the transaction's frames and [OpCommit] marker, wait for the coalesced fsync
-// that covers them, and take the apply-gate turn, so transactions publish in
-// sequence order. A nil return means the transaction is durable; an error means
-// it is not, and the caller aborts the in-memory apply.
-//
-// The gate turn is taken on every path once a sequence is minted, and the
-// matching advance is the caller's deferred [Tx.finishCommit], so a failure or
-// a panic here cannot leave a hole in the dense sequence chain.
-func (t *Tx[N, W]) commitDurable() error {
-	// Drop the ops the apply found to take no effect (see [Tx.Commit]). The
-	// durable step runs once, after the attempt whose apply succeeded, so the
-	// marks describe exactly the ops that attempt applied.
-	if t.dropNoEffectOps() {
-		if len(t.ops) == 0 {
-			// Nothing took effect: there is nothing to make durable and no
-			// sequence to mint, exactly as for an empty commit.
-			return t.store.wal.SyncBuffered()
-		}
-	}
-	// Group-commit phase 1 — APPEND. Contiguity of a transaction's frames is
-	// enforced by [wal.Writer.AppendRun], which holds the writer's own mutex for
-	// the framing only (rmp #2306). commitTS is 0 — "no MVCC timestamp"
-	// (rmp #2309): this path mints no commit instant before the fsync, and
-	// recovery treats a zero timestamp as contributing nothing to the derived
-	// clock floor. The MVCC path is [Tx.CommitWALOnly].
-	_, mark, appendErr := t.appendChecked(0)
-	// Group-commit phase 2 — DURABILITY: one coalesced fsync covers this
-	// marker and every other concurrently-buffered committer's frames, and
-	// fails the whole group on a sync error (poison fails all). If the append
-	// itself failed SyncGroup still runs, so a poisoned writer surfaces its
-	// sticky error to this committer too.
-	syncErr := t.store.wal.SyncGroup(mark)
-	// Group-commit phase 3 — ORDER. Wait until every lower-sequence transaction
-	// has published (or been skipped), so transactions become visible in WAL
-	// order. No lower-sequence committer waits for this one's claims: each
-	// minted its sequence only after its own apply had taken all of its claims.
-	t.takeApplyTurn()
-	if appendErr != nil {
-		// No durable, fully-marked transaction exists: recovery discards frames
-		// that no durable marker follows.
-		return appendErr
-	}
-	if syncErr != nil {
-		// The shared fsync failed: the writer discarded this transaction's
-		// frames, so it is NOT durable.
-		return syncErr
-	}
-	// Durable. The store-direct schema counts the apply skipped are applied
-	// now; they cannot fail.
-	for _, op := range t.ops {
-		if isSchemaCountOp(op.Kind) {
-			applySchemaCountOp(t.store.g, op)
-		}
-	}
-	return nil
-}
-
-// dropNoEffectOps compacts t.ops in place to the ops the apply did not mark
-// noEffect, preserving their order, and clears the vacated tail so the dropped
-// values are not retained. It reports whether it dropped anything.
-func (t *Tx[N, W]) dropNoEffectOps() bool {
-	j := 0
-	for i := range t.ops {
-		if t.ops[i].noEffect {
-			continue
-		}
-		t.ops[j] = t.ops[i]
-		j++
-	}
-	if j == len(t.ops) {
-		return false
-	}
-	clear(t.ops[j:])
-	t.ops = t.ops[:j]
-	return true
-}
-
-// isSchemaCountOp reports whether kind is a schema-DDL op, whose only in-memory
-// effect is the graph's unversioned store-direct constraint or index count.
-// These ops are always logged; see "The WAL records effects" on [Tx.Commit]
-// for why memory and replay still cannot diverge.
-func isSchemaCountOp(kind OpKind) bool {
-	switch kind {
-	case OpCreateConstraint, OpDropConstraint, OpCreateIndex, OpDropIndex:
-		return true
-	}
-	return false
-}
-
-// applySchemaCountOp applies the in-memory effect of a schema-DDL op — see the
-// matching cases of [applyOp] for why each count exists. It is unversioned, so
-// [Tx.Commit] applies it only once the transaction is durable.
-func applySchemaCountOp[N comparable, W any](g *lpg.Graph[N, W], op Op[N, W]) {
-	switch op.Kind {
-	case OpCreateConstraint:
-		// The store keeps no constraint registry of its own (constraint
-		// enforcement lives in the cypher engine), so the only in-memory effect
-		// is to drive the graph's store-direct constraint count. That count
-		// makes Graph.HasConstraints true for a txn.Store-direct embedder that
-		// never goes through the engine's SetActiveConstraintCount, so a
-		// WAL-truncating checkpoint correctly judges its snapshot NOT
-		// self-sufficient and retains the OpCreateConstraint frame (#1756).
-		g.AddStoreConstraintTyped(uint8(op.ConstraintKind), op.Label, op.Key, op.PropertyType)
-	case OpDropConstraint:
-		// Mirror the create: drop the store-direct constraint slot so the count
-		// falls back to zero once the last constraint is removed.
-		g.RemoveStoreConstraint(uint8(op.ConstraintKind), op.Label, op.Key)
-	case OpCreateIndex:
-		// As with constraints, the store keeps no index registry of its own
-		// (index maintenance lives in the cypher engine), so the only in-memory
-		// effect is to drive the graph's store-direct index count. That count
-		// makes Graph.HasIndexes true for a txn.Store-direct embedder that never
-		// goes through the engine's index-def registry, so a WAL-truncating
-		// checkpoint correctly judges its snapshot NOT self-sufficient and
-		// retains the OpCreateIndex frame (#1755). ConstraintName carries the
-		// index name for the index ops (see Tx.CreateIndex / Tx.DropIndex).
-		g.AddStoreIndex(op.ConstraintName)
-	case OpDropIndex:
-		// Mirror the create: drop the store-direct index slot so the count falls
-		// back to zero once the last index is removed.
-		g.RemoveStoreIndex(op.ConstraintName)
-	}
-}
-
-// CommitWALOnly durably appends every buffered op to the WAL but does NOT
-// apply the ops to the in-memory graph. Use this when the caller has
-// already applied mutations eagerly (e.g. [walMutatorAdapter]) and only
-// needs WAL durability without a second in-memory pass. It uses the same
-// atomic v3 framing as [Tx.Commit] for typed stores.
-//
-// It performs no in-memory apply of its own, but it STILL advances the
-// sequence-ordered apply gate for the sequence it mints. The gate tracks the
-// dense per-store transaction sequence shared by [Tx.Commit] and CommitWALOnly;
-// if CommitWALOnly minted a sequence without advancing the gate, a later
-// [Tx.Commit] on the same store would wait on appliedSeq forever. Taking the
-// turn and advancing it (applying nothing) keeps the chain dense whether or not
-// the two commit paths are mixed on one store — and both halves happen on EVERY
-// exit, panic included, because the advance is deferred through
-// [Tx.finishCommit] before the sequence is minted (rmp #2727). The caller (the
-// Cypher engine's commitUnderBarrier, #1281) has already applied the mutations
-// eagerly inside the visibility barrier, and CommitWALOnly returning only after
-// the covering fsync preserves durable-before-visible.
-//
-// It refuses an unencodable field exactly as [Tx.Commit] does, with
-// [ErrFieldTooLong], and for the same reason is now the backstop rather than
-// the primary refusal. An eager caller must still undo its in-memory writes on
-// that error; the Cypher engine's commitUnderBarrier already does, through
-// rollbackUnderBarrier, so an over-long label rejects the whole statement
-// atomically rather than leaving visible a label the WAL never recorded
-// (rmp #2742). Since rmp #2747 that adapter also refuses the field BEFORE the
-// in-memory write, so the undo path is no longer the first line of defence for
-// a field the caller supplied.
-func (t *Tx[N, W]) CommitWALOnly(commitTS uint64) error {
-	defer metrics.Time("store.txn.CommitWALOnly").Stop()
-	if t.finished {
-		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-		return ErrTxFinished
-	}
-
-	// See [Tx.Commit] for why this is registered before the mint.
-	defer t.finishCommit()
-
-	if t.store.readOnly {
-		// See the same guard in [Tx.CommitCtx].
-		t.markFinished()
-		if len(t.ops) == 0 {
-			return nil
-		}
-		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-		return ErrReadOnlyStore
-	}
-
-	if t.store.paged != nil {
-		// The paged engine logs page records at modification time and has no
-		// WAL-only commit of an eagerly applied buffer. An empty one is a no-op.
-		t.markFinished()
-		if len(t.ops) == 0 {
-			return nil
-		}
-		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-		return ErrNotSupportedByPagedStore
-	}
-
-	hasSeq, mark, appendErr := t.appendOnly(commitTS)
-	if !hasSeq {
-		if appendErr != nil {
-			metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-			return appendErr
-		}
-		// Nothing of our own to acknowledge; see the same branch in [Tx.Commit].
-		if err := t.store.wal.SyncBuffered(); err != nil {
-			metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-			return err
-		}
-		return nil
-	}
-	syncErr := t.store.wal.SyncGroup(mark)
-	// A sequence was minted: take its apply-gate turn, applying nothing, so the
-	// dense chain stays intact for any Commit on this store. The advance is
-	// [Tx.finishCommit]'s, deferred above.
-	t.takeApplyTurn()
-	if appendErr != nil {
-		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-		return appendErr
-	}
-	if syncErr != nil {
-		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
-		return syncErr
 	}
 	return nil
 }
@@ -2405,210 +1799,6 @@ func acquireApplySlot() chan struct{} {
 func releaseApplySlot(ch chan struct{}) {
 	metrics.IncCounter("store.pool.apply_slot.put", 1)
 	applySlotPool.Put(ch)
-}
-
-// appendOnly performs group-commit phase 1: it encodes and appends every
-// buffered op to the WAL (without fsyncing), leaving the fsync to a separate,
-// coalesced step ([wal.Writer.SyncGroup]) so one fsync amortises across every
-// transaction that appended while it was pending. It is the append half of the
-// old appendAndSync.
-//
-// It releases no writer lock, because since rmp #2306 there is none to release:
-// concurrent appenders are admitted freely and the WAL writer serialises the
-// appends themselves. Before that, this function's release of the capacity-one
-// semaphore is what let the next transaction append while this one fsynced —
-// which is why group commit was already reachable here, and why retiring the
-// semaphore measured throughput-neutral.
-//
-// Every op is encoded as a v3 frame carrying a fresh per-transaction sequence
-// ([Store.txnSeq]), and an [OpCommit] marker frame
-// for the same sequence is appended after the last op. The on-disk frame order
-// is therefore unchanged from the per-commit path — each transaction's ops are
-// contiguous in sequence order, followed by its marker — so recovery's
-// all-or-nothing replay is unaffected.
-//
-// The minted sequence is NOT returned. It is recorded on the Tx
-// ([Tx.applyGateSeq]) at the instant of the mint, because the obligation it
-// creates outlives this call: the caller's deferred [Tx.finishCommit], which is
-// registered before this function is entered, is what discharges it, and on a
-// panic unwinding out of here there are no return values for it to read (rmp
-// #2727).
-//
-// The return values:
-//   - hasSeq is true once a sequence has been MINTED (txnSeq.Add, inside the WAL
-//     writer's append critical section) — true for any non-empty transaction
-//     whose run the writer began, even one whose encode/append then failed. A
-//     minted sequence MUST take its turn in the apply gate and advance it, or a
-//     gap in the dense sequence chain would wedge every higher-sequence
-//     committer; the caller therefore enters the gate whenever hasSeq is true
-//     and decides whether to apply based on err and the SyncGroup result.
-//     hasSeq is false for an empty commit, for the cap-check rejection, and for
-//     a run the writer refused before it began (closed or poisoned writer),
-//     none of which mints a sequence.
-//   - watermark is the run's own durability watermark, to be handed to
-//     [wal.Writer.SyncGroup]; it is returned even on error, for the reason that
-//     function documents.
-//   - err is non-nil when the cap check, encoding, or append failed.
-//
-// The Tx is marked finished on every path out of this function, so a second
-// Commit / CommitWALOnly / Rollback is rejected with [ErrTxFinished].
-//
-// The store's admitted-writer registration is NOT touched here. It is taken in
-// [Store.BeginCtx] and released by [Tx.releaseWriter], which the caller's
-// deferred [Tx.finishCommit] runs after the apply gate has been advanced — so a
-// draining [Store.RunUnderCommitLock] (#1507 quiesce boundary) observes the
-// count reach zero only once every commit it was waiting for has finished both
-// its fsync and its gate turn.
-func (t *Tx[N, W]) appendOnly(commitTS uint64) (hasSeq bool, watermark int64, err error) {
-	if len(t.ops) == 0 {
-		// Empty commit: mint no sequence and write no marker. The caller still
-		// runs SyncGroup to flush any prior buffered tail (the historical
-		// no-op-with-Sync behaviour), then applies nothing.
-		t.markFinished()
-		return false, 0, nil
-	}
-	// Bounded resources / Durability: reject an over-cap transaction BEFORE
-	// minting a sequence or writing any frame, so a transaction recovery could
-	// not replay without unbounded buffering is never made durable and never
-	// consumes a sequence slot. The producer cap is <= the recovery cap, so
-	// every transaction that passes here is guaranteed to fit recovery's buffer
-	// (see [ErrTransactionTooLarge], [DefaultMaxTxnOps]).
-	//
-	// Bounded resources / Durability: reject, on the same terms and for the same
-	// reason, a transaction that would leave an edge handle carrying more labels
-	// or properties than store/snapshot can capture — a record that commits and
-	// then blocks every checkpoint for ever while the WAL grows without bound
-	// (rmp #2784). Like the cap check above it runs BEFORE a sequence is minted
-	// and before any frame is written, so a refusal costs nothing durable. See
-	// [Tx.checkFoldableHandleRecords] for why this bound cannot be enforced by
-	// the encoder the way rmp #2750's value bound is.
-	if err := t.precheckCommit(); err != nil {
-		return false, 0, err
-	}
-	return t.appendChecked(commitTS)
-}
-
-// precheckCommit is the refusal half of [Tx.appendOnly] for a transaction with
-// at least one op: the op cap and the foldable-handle-record bound, checked
-// before anything is applied, minted or written. A refusal marks the
-// transaction finished and returns the same error appendOnly would.
-func (t *Tx[N, W]) precheckCommit() error {
-	if t.store.maxTxnOps > 0 && len(t.ops) > t.store.maxTxnOps {
-		metrics.IncCounter("store.txn.appendOnly.txnTooLarge", 1)
-		t.markFinished()
-		return fmt.Errorf("%w: %d ops > cap %d", ErrTransactionTooLarge, len(t.ops), t.store.maxTxnOps)
-	}
-	if err := t.checkFoldableHandleRecords(); err != nil {
-		metrics.IncCounter("store.txn.appendOnly.handleRecordTooLarge", 1)
-		t.markFinished()
-		return err
-	}
-	return nil
-}
-
-// appendChecked is the minting half of [Tx.appendOnly], for a transaction with
-// at least one op that has passed [Tx.precheckCommit]. hasSeq reports whether a
-// sequence was minted: true on every return except a run the WAL writer refused
-// before it began (closed or poisoned), which mints nothing and owes nothing.
-func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64, err error) {
-	// One scratch buffer, borrowed from the pool, is reused for every op frame
-	// and the trailing OpCommit marker. wal.Append copies each encoded payload
-	// into its bufio buffer synchronously, so the scratch is safe to reset and
-	// reuse for the next op (see encodeScratchPool). The buffer is returned to
-	// the pool on every exit path, including encode/append failures.
-	scratch := getEncodeScratch()
-	defer putEncodeScratch(scratch)
-	// The id annex (WAL v2 step 3) is resolved and encoded BEFORE the run, so the
-	// WAL writer's critical section does no mapper lookups. A failure here writes
-	// nothing and mints nothing.
-	annex, anErr := t.resolveAnnex()
-	var annexBytes []byte
-	if anErr == nil {
-		annexBuf := getEncodeScratch()
-		defer putEncodeScratch(annexBuf)
-		// Encoded here with refs by op index, so a key the codec refuses fails
-		// the commit before a sequence is minted; the run re-encodes it with
-		// frame indices only when it coalesced a run of ops (rmp #3154).
-		annexBytes, anErr = t.appendAnnex((*annexBuf)[:0], annex, nil)
-		*annexBuf = annexBytes
-	}
-	if anErr != nil {
-		t.markFinished()
-		return false, 0, anErr
-	}
-	frames := getOpFrames()
-	defer putOpFrames(frames)
-	// ONE contiguous run, not a loop of independent appends (rmp #2302, audit
-	// finding E5). Recovery commits the ops carrying a marker's own TxnSeq and
-	// discards the buffered prefix as orphaned, which is correct only while a
-	// transaction's frames cannot interleave with another's. That property used to
-	// rest on the store semaphore that used to be held here; it now rests on the
-	// WAL writer itself, which is the component that owns the file. See
-	// [wal.Writer.AppendRun] and docs/design-wal-transaction-contiguity.md.
-	//
-	// The per-op encoding happens INSIDE the run, so the pooled scratch buffer is
-	// still reused for every frame and the commit allocates no more than before.
-	valueLimit := t.store.snapshotValueCap()
-	mark, aerr := t.store.wal.AppendRun(func(emit func([]byte) error) error {
-		// MINT THE SEQUENCE INSIDE THE APPEND CRITICAL SECTION (rmp #2965,
-		// round 5). The WAL writer holds its mutex for the whole run, so a
-		// sequence minted here is ordered exactly as the records are in the file:
-		// sequence order, which is the apply gate's publication order, IS WAL
-		// order. Minted before the run, two committers could take sequences in
-		// one order and append in the other. PostgreSQL reserves a record's
-		// position the same way — inside the WAL insertion lock, in
-		// ReserveXLogInsertLocation called from XLogInsertRecord, so position
-		// order is byte order in the log (postgres/postgres commit
-		// 50d6e533e4d9a0f70d798c534254007c83c0d428; src/backend/access/transam/xlog.c).
-		//
-		// RECORDED ON THE Tx in the same step: from here the sequence is consumed,
-		// so the apply gate must be advanced past it even if an append below fails
-		// (a gap would deadlock the dense sequence chain). A partial append is
-		// harmless on disk — recovery discards frames no durable matching OpCommit
-		// marker follows. The caller's deferred [Tx.finishCommit] can only
-		// discharge an obligation it can SEE, which is what makes a panic between
-		// the mint and the apply-gate turn survivable (rmp #2727).
-		seq := t.store.txnSeq.Add(1)
-		t.applyGateSeq, t.applyGateMinted = seq, true
-		for i := 0; i < len(t.ops); {
-			// A run of by-handle property sets on one relationship is written as
-			// one OpSetEdgePropertiesByHandle frame (rmp #3154); n reports how
-			// many ops it carries, 0 when the run is a single op or its first two
-			// entries do not fit one frame, which are then written one per frame.
-			payload, n, enErr := encodeEdgePropertiesRunV3Into((*scratch)[:0], t.ops[i:], seq, t.store.codec, valueLimit)
-			if enErr != nil {
-				return enErr
-			}
-			if n == 0 {
-				payload, enErr = encodeOpTypedV3Into((*scratch)[:0], t.ops[i], seq, t.store.codec, t.store.wcodec, valueLimit)
-				if enErr != nil {
-					return enErr
-				}
-				n = 1
-			}
-			*scratch = payload // retain the (possibly grown) backing array for reuse
-			if err := emit(payload); err != nil {
-				return err
-			}
-			if n > 1 {
-				frames.add(uint64(i), n)
-			}
-			i += n
-		}
-		marker := encodeCommitV3Into((*scratch)[:0], seq, commitTS)
-		if len(frames.starts) == 0 {
-			marker = append(marker, annexBytes...)
-		} else {
-			var err error
-			if marker, err = t.appendAnnex(marker, annex, frames); err != nil {
-				return err
-			}
-		}
-		*scratch = marker
-		return emit(marker)
-	})
-	t.markFinished()
-	return t.applyGateMinted, mark, aerr
 }
 
 // Rollback discards buffered ops without touching the WAL or graph.
@@ -3325,15 +2515,6 @@ func checkSnapshotFoldableLen(what string, n, limit int64) error {
 		return errFieldTooLongN(ErrValueTooLong, what, n, uint64(limit)) //nolint:gosec // G115: limit is a positive cap (maxSnapshotValueLen or a smaller test cap)
 	}
 	return nil
-}
-
-// snapshotValueCap is the property-value fold bound this store enforces:
-// [maxSnapshotValueLen] unless a test lowered it through valueCap (rmp #3169).
-func (s *Store[N, W]) snapshotValueCap() int64 {
-	if s.valueCap > 0 {
-		return s.valueCap
-	}
-	return maxSnapshotValueLen
 }
 
 // checkFlatPropertyList refuses a [lpg.PropList] that contains a PropList
@@ -4098,168 +3279,6 @@ func decodeTxnTimeProp(buf []byte) (lpg.PropertyValue, []byte, error) {
 	return lpg.TimeValue(time.Unix(0, nanos).UTC()), buf[n:], nil
 }
 
-// fusesTypedEdge reports whether add and label are an [OpAddEdgeH] and the
-// [OpSetEdgeLabelByHandle] of the same relationship (same endpoints and handle),
-// which [Tx.Commit] applies as one typed append (rmp #3305).
-func fusesTypedEdge[N comparable, W any](add, label *Op[N, W]) bool {
-	return add.Kind == OpAddEdgeH && label.Kind == OpSetEdgeLabelByHandle &&
-		add.Handle != 0 && add.Handle == label.Handle && add.Src == label.Src && add.Dst == label.Dst
-}
-
-// applyOp dispatches one buffered Op against the in-memory LPG, inside the
-// transaction [Tx.Commit] applies BEFORE its WAL record is written. It returns
-// any error surfaced by the graph — a serialization conflict, an installed
-// validator's refusal, [adjlist.ErrShardFull] under a
-// [adjlist.Config.MaxShardCapacity] cap — and any such error refuses the
-// commit with nothing durable. The schema-DDL ops change no versioned state and
-// are applied by [applySchemaCountOp] once the transaction is durable.
-func applyOp[N comparable, W any](wv lpg.WriteView[N, W], op Op[N, W]) error {
-	switch op.Kind {
-	case OpAddEdge:
-		// rmp #1871: bump the cache-invalidation generation counter on
-		// success. Unconditional (no "already existed" signal available from
-		// plain AddEdge) rather than gated: an extra bump past a genuine
-		// topology change is unobservable (any later reader sees the same
-		// final counter value regardless), so unconditional is the safe
-		// default here, never a source of a false cache hit.
-		var zero W
-		if err := wv.AddEdge(op.Src, op.Dst, zero); err != nil {
-			return err
-		}
-		wv.Graph().BumpTopoGeneration()
-	case OpAddEdgeWeighted:
-		if err := wv.AddEdge(op.Src, op.Dst, op.Weight); err != nil {
-			return err
-		}
-		wv.Graph().BumpTopoGeneration()
-	case OpAddEdgeH:
-		// Handle-bearing add: idempotent against a slot already carrying
-		// this handle (the snapshot loaded it, or an earlier frame applied
-		// it), so snapshot + full-WAL recovery does not double the edge.
-		// Only bump on a genuine insert (rmp #1871): a Cypher-driven write
-		// already applied this edge eagerly and bumped the generation once,
-		// through the engine's own adapter, before ever reaching this
-		// replay-time call — inserted is false here for that case, so this
-		// does not double-bump (harmless either way, but pointless).
-		inserted, err := wv.AddEdgeHIfAbsent(op.Src, op.Dst, op.Weight, op.Handle)
-		if err != nil {
-			return err
-		}
-		if inserted {
-			wv.Graph().BumpTopoGeneration()
-		}
-	case OpSetEdgeLabelByHandle:
-		if err := wv.SetEdgeLabelByHandle(op.Src, op.Dst, op.Handle, op.Label); err != nil {
-			return err
-		}
-	case OpSetEdgePropertyByHandle:
-		return wv.SetEdgePropertyByHandle(op.Src, op.Dst, op.Handle, op.Key, op.Value)
-	case OpDelEdgePropertyByHandle:
-		if err := wv.DelEdgePropertyByHandle(op.Src, op.Dst, op.Handle, op.Key); err != nil {
-			return err
-		}
-	case OpRemoveEdgeInstanceByHandle:
-		if err := wv.RemoveEdgeInstanceByHandle(op.Src, op.Dst, op.Handle); err != nil {
-			return err
-		}
-		wv.Graph().BumpTopoGeneration() // rmp #1871; unconditional, see OpAddEdge above
-	case OpRemoveEdgeByHandle:
-		// Instance-precise removal: retire the exact parallel slot carrying the
-		// handle plus its per-handle metadata (rmp #2018). Unconditional
-		// generation bump mirrors OpRemoveEdge.
-		wv.RemoveEdgeByHandle(op.Src, op.Dst, op.Handle)
-		wv.Graph().BumpTopoGeneration()
-	case OpSetNodeLabel:
-		return wv.SetNodeLabel(op.Src, op.Label)
-	case OpSetEdgeLabel:
-		if err := wv.SetEdgeLabel(op.Src, op.Dst, op.Label); err != nil {
-			return err
-		}
-	case OpAddNode:
-		return wv.AddNode(op.Src)
-	case OpRemoveNode:
-		// Logical removal: the mapper entry is permanent, so removal is a
-		// tombstone. Strip all labels and properties so the node is
-		// unreachable via label/property queries, then tombstone it so it
-		// is excluded from live scans and counts. Tombstoning here keeps
-		// the in-memory state applied by a committed Tx identical to the
-		// state reconstructed by WAL replay (recovery.applyOpCodec does the
-		// same), so live and recovered graphs agree. A later OpAddNode for
-		// the same key revives it (g.AddNode clears the tombstone).
-		// Enumerated through the TRANSACTION'S OWN view (rmp #2320), not through
-		// the present: this apply overlaps other writers' applies, so the present
-		// carries their uncommitted labels and properties. Stripping those would
-		// tear another transaction apart, and missing this transaction's own
-		// earlier ops would leave the tombstoned node still label-reachable.
-		//
-		// The strip runs AGAIN after the removal (ACID audit round 6). The first
-		// pass reads before this transaction holds any claim on the node, so a
-		// label or property another transaction commits between that read and
-		// the removal's claim is neither stripped nor refused, while replay,
-		// which strips what the log holds at this op's position, strips it:
-		// memory kept a label recovery did not. From the claim on, no other
-		// transaction can commit a label or property on the node, so the second
-		// pass sees every one committed before it.
-		//
-		// The second pass reads a FRESH latest-committed view, never rv (rmp
-		// #3030). rv's snapshot pins the verdict of every version it first read
-		// in flight, for repeatable reads: a peer write the first pass saw
-		// uncommitted stays invisible to rv after the peer commits. The claim's
-		// cross-check reads the head's stamp, sees that commit, and passes, so a
-		// second pass through rv skipped a value replay strips. A view built
-		// after the claim classifies the peer anew. Everything it sees committed
-		// precedes this transaction in the log: a peer publishes only after its
-		// sequence is minted, and this transaction mints its own after this apply.
-		rv := wv.Read()
-		strip := func() error {
-			for _, lbl := range rv.NodeLabels(op.Src) {
-				if err := wv.RemoveNodeLabel(op.Src, lbl); err != nil {
-					return err
-				}
-			}
-			for k := range rv.NodeProperties(op.Src) {
-				if err := wv.DelNodeProperty(op.Src, k); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if err := strip(); err != nil {
-			return err
-		}
-		if ok, err := wv.RemoveNode(op.Src); !ok {
-			return err
-		}
-		rv = wv.Graph().LatestViewOf(wv.Tx(), true)
-		if err := strip(); err != nil {
-			return err
-		}
-	case OpRemoveNodeLabel:
-		if err := wv.RemoveNodeLabel(op.Src, op.Label); err != nil {
-			return err
-		}
-	case OpSetNodeProperty:
-		return wv.SetNodeProperty(op.Src, op.Key, op.Value)
-	case OpDelNodeProperty:
-		if err := wv.DelNodeProperty(op.Src, op.Key); err != nil {
-			return err
-		}
-	case OpRemoveEdge:
-		// Use the LPG edge removal so a fully-disconnected pair also sheds
-		// its per-pair edge labels/properties (matching recovery replay),
-		// preventing a later re-add from resurrecting them.
-		wv.RemoveEdge(op.Src, op.Dst)
-		wv.Graph().BumpTopoGeneration() // rmp #1871; unconditional, see OpAddEdge above
-	case OpSetEdgeProperty:
-		return wv.SetEdgeProperty(op.Src, op.Dst, op.Key, op.Value)
-	case OpDelEdgeProperty:
-		if err := wv.DelEdgeProperty(op.Src, op.Dst, op.Key); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // isZero reports whether w equals the zero value of W. W is not
 // constrained to be comparable (the type parameter is `any`), so the
 // canonical equality test goes through reflect. The check is on the
@@ -4269,4 +3288,82 @@ func applyOp[N comparable, W any](wv lpg.WriteView[N, W], op Op[N, W]) error {
 func isZero[W any](w W) bool {
 	var zero W
 	return reflect.DeepEqual(w, zero)
+}
+
+// AddEdge buffers an AddEdge(src, dst, w) operation on the graph.
+//
+// The operation is always recorded as a handle-bearing [OpAddEdgeH]
+// frame, so the edge keeps a stable per-edge identity across recovery
+// and replays idempotently over a snapshot that already restored it
+// (no doubled parallel edge on a multigraph). If the store was
+// constructed with a [WeightCodec] (via [NewStoreWithOptions]) the
+// frame carries w; a store without a weight codec (built with
+// [NewStoreWithCodec]) accepts only a zero-value w — the frame omits
+// the weight bytes and replay produces a zero-weight edge — and AddEdge
+// returns [ErrNoWeightCodec] for any non-zero w. Callers needing
+// durable weighted edges must use [NewStoreWithOptions].
+func (t *Tx[N, W]) AddEdge(src, dst N, w W) error {
+	if t.finished {
+		return ErrTxFinished
+	}
+	// The handle is minted now, from the graph's monotone counter, so the
+	// value is fixed in the WAL frame before the commit fsync; replay
+	// re-inserts it via AddEdgeHIfAbsent (idempotent against a snapshot
+	// that already loaded it).
+	//
+	// # Handle order does NOT track WAL order, and nothing needs it to
+	//
+	// Audit finding E19 (docs/audit-mvcc-sole-cc-2026-08-02.md), resolved by
+	// rmp #2304 as a documented non-dependency rather than by moving the mint.
+	//
+	// Handles are minted at BUFFER time, here, while the transaction's WAL
+	// sequence is minted later, in [Tx.appendOnly]. With one writer at a time the
+	// two agreed; with concurrent writers they do not —
+	// a transaction can buffer a higher handle and take a lower sequence. The
+	// question the finding raises is whether anything reads that correspondence.
+	// Nothing does, and the two reasons are structural rather than incidental:
+	//
+	//   - the handle travels IN the frame ([Op.Handle]), so recovery and snapshot
+	//     replay use the RECORDED value and never re-mint one. Frame order cannot
+	//     change which handle an edge gets.
+	//   - restoring the counter is a HIGH-WATER operation
+	//     ([lpg.Graph.SeedEdgeHandle] CASes upward and returns early if the
+	//     counter is already past the target), and every caller passes
+	//     handle+1 — store/recovery/recovery.go, store/snapshot/apply.go and
+	//     store/snapshot/edgehandles.go. A maximum is order-independent.
+	//
+	// What the handle contract actually promises is uniqueness and monotonicity of
+	// ISSUE (edge_handle.go), and both survive: the counter is an
+	// atomic.Uint64.Add, so two concurrent minters cannot collide. It never
+	// promised a correlation with commit order, and no code compares two handles
+	// to order them.
+	//
+	// So the mint stays here. Moving it under the semaphore would buy the
+	// correspondence at the cost of holding the semaphore across the buffering
+	// loop — which is the opposite of what rmp #2306 needs — for a property with
+	// no reader.
+	if t.store.wcodec == nil {
+		if !isZero(w) {
+			return ErrNoWeightCodec
+		}
+		handle := t.nextEdgeHandle()
+		t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Handle: handle})
+		return nil
+	}
+	handle := t.nextEdgeHandle()
+	t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Weight: w, Handle: handle})
+	return nil
+}
+
+// NodeKeySlots reports which key slots of an op of kind k can CREATE a node
+// when applied — the op interns its key. Every op body begins with the src and
+// dst keys (codec-encoded); only the kinds reported here intern them.
+func (k OpKind) NodeKeySlots() (src, dst bool) {
+	switch k {
+	case OpAddNode, OpSetNodeLabel, OpSetNodeProperty:
+		return true, false
+	case OpAddEdge, OpAddEdgeWeighted, OpAddEdgeH:
+		return true, true
+	}
+	return false, false
 }

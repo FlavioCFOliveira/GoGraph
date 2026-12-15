@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -38,21 +38,21 @@ const (
 type relModel struct {
 	start, end uint64
 	typ        string
-	val        lpg.PropertyValue // zero Kind: no property w
+	val        value.PropertyValue // zero Kind: no property w
 }
 
 // genRelValue draws the property value of a relationship: the kinds relprop
 // projects (numbers, strings) plus a boolean it does not index.
-func genRelValue(t *rapid.T, label string) lpg.PropertyValue {
+func genRelValue(t *rapid.T, label string) value.PropertyValue {
 	switch rapid.IntRange(0, 6).Draw(t, label+"k") {
 	case 0, 1:
-		return lpg.Int64Value(rapid.SampledFrom(genInts).Draw(t, label+"i"))
+		return value.Int64Value(rapid.SampledFrom(genInts).Draw(t, label+"i"))
 	case 2, 3:
-		return lpg.Float64Value(rapid.SampledFrom(genFlts).Draw(t, label+"f"))
+		return value.Float64Value(rapid.SampledFrom(genFlts).Draw(t, label+"f"))
 	case 4, 5:
-		return lpg.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"s"))
+		return value.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"s"))
 	}
-	return lpg.BoolValue(true)
+	return value.BoolValue(true)
 }
 
 // relRef builds the current engine's relationship indexes over the model:
@@ -73,11 +73,11 @@ func relRef(rels map[uint64]relModel, typ string) (prop, lookup *relprop.Index) 
 		}
 	}
 	project := func(v any) (string, float64, bool, bool) {
-		pv, ok := v.(lpg.PropertyValue)
+		pv, ok := v.(value.PropertyValue)
 		if !ok {
 			return "", 0, false, false
 		}
-		if s, ok := pv.String(); ok && pv.Kind() == lpg.PropString {
+		if s, ok := pv.String(); ok && pv.Kind() == value.PropString {
 			return s, 0, true, true
 		}
 		if f, ok := projectNumeric(pv); ok {
@@ -113,7 +113,7 @@ func relHits(c *index.RelCursor) ([]index.RelHit, error) {
 
 // oldHits converts relprop hits to the paged form (handle id+1 → id), keeping
 // those whose model value satisfies keep (nil keeps all), sorted.
-func oldHits(hs []relprop.Hit, rels map[uint64]relModel, tok uint32, keep func(lpg.PropertyValue) bool) []index.RelHit {
+func oldHits(hs []relprop.Hit, rels map[uint64]relModel, tok uint32, keep func(value.PropertyValue) bool) []index.RelHit {
 	var out []index.RelHit
 	seen := map[uint64]bool{}
 	for _, h := range hs {
@@ -206,7 +206,7 @@ func TestRelIndexParity(t *testing.T) {
 				r.val = v
 				rels[id] = r
 			case 1:
-				r.val = lpg.PropertyValue{}
+				r.val = value.PropertyValue{}
 				rels[id] = r
 			default:
 				delete(rels, id)
@@ -240,10 +240,10 @@ func TestRelIndexParity(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("SeekEqual(%v): %v", v, err)
 			}
-			keep := func(x lpg.PropertyValue) bool { return x.Kind() != 0 && equalValues(x, v) }
+			keep := func(x value.PropertyValue) bool { return x.Kind() != 0 && equalValues(x, v) }
 			var old []relprop.Hit
 			switch {
-			case v.Kind() == lpg.PropString:
+			case v.Kind() == value.PropString:
 				sv, _ := v.String()
 				old = ref.SeekString(sv, nil)
 			case isNum(v):
@@ -253,7 +253,7 @@ func TestRelIndexParity(t *testing.T) {
 				old = nil // relprop does not index booleans
 			}
 			want := oldHits(old, rels, tok, keep)
-			if v.Kind() == lpg.PropBool {
+			if v.Kind() == value.PropBool {
 				want = nil
 				for id, r := range rels {
 					if r.typ == typ && keep(r.val) {
@@ -275,7 +275,7 @@ func TestRelIndexParity(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("SeekRange: %v", err)
 			}
-			keep := func(x lpg.PropertyValue) bool { return x.Kind() != 0 && inRange(x, lo, hi) }
+			keep := func(x value.PropertyValue) bool { return x.Kind() != 0 && inRange(x, lo, hi) }
 			var old []relprop.Hit
 			if isNumBounds(lo, hi) {
 				l, h := math.Inf(-1), math.Inf(1)
@@ -311,17 +311,17 @@ func TestRelIndexParity(t *testing.T) {
 func genNumOrStrBounds(t *rapid.T, q int) (lo, hi *index.Bound) {
 	str := rapid.Bool().Draw(t, fmt.Sprintf("str%d", q))
 	bound := func(name string) *index.Bound {
-		var v lpg.PropertyValue
+		var v value.PropertyValue
 		if str {
-			v = lpg.StringValue(rapid.SampledFrom(genStrs).Draw(t, name))
+			v = value.StringValue(rapid.SampledFrom(genStrs).Draw(t, name))
 		} else if rapid.Bool().Draw(t, name+"int") {
-			v = lpg.Int64Value(rapid.SampledFrom(genInts).Draw(t, name))
+			v = value.Int64Value(rapid.SampledFrom(genInts).Draw(t, name))
 		} else {
 			f := rapid.SampledFrom(genFlts).Draw(t, name)
 			if math.IsNaN(f) {
 				f = 0.5
 			}
-			v = lpg.Float64Value(f)
+			v = value.Float64Value(f)
 		}
 		return &index.Bound{Value: v, Exclusive: rapid.Bool().Draw(t, name+"x")}
 	}
@@ -363,7 +363,7 @@ func TestRelIndexHashKindAndEndpoints(t *testing.T) {
 		if r1, err = tx.CreateRel(ctx, a, b, "R", 0, []paged.Property{{Key: "w", Value: iv(1)}}); err != nil {
 			return err
 		}
-		r2, err = tx.CreateRel(ctx, b, b, "R", 0, []paged.Property{{Key: "w", Value: lpg.Float64Value(1)}})
+		r2, err = tx.CreateRel(ctx, b, b, "R", 0, []paged.Property{{Key: "w", Value: value.Float64Value(1)}})
 		return err
 	})
 	old, closeOld := newestSnapshot(ctx, t, g)
@@ -416,17 +416,17 @@ func TestBSIParity(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		label := fmt.Sprintf("S%d", iter.Add(1))
 		_, p := createIndex(ctx, rt, g, label, label, "v", record.SchemaNodes, kindBSI)
-		vals := map[uint64]lpg.PropertyValue{}
+		vals := map[uint64]value.PropertyValue{}
 		var outside []uint64 // nodes with the property but not the label
 		type drawnNode struct {
-			v        lpg.PropertyValue
+			v        value.PropertyValue
 			labelled bool
 		}
 		drawn := make([]drawnNode, rapid.IntRange(0, 24).Draw(rt, "n")) // outside the transaction: fn may re-run
 		for i := range drawn {
 			drawn[i].v = genRelValue(rt, fmt.Sprintf("v%d", i))
 			if rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("int%d", i)) > 0 {
-				drawn[i].v = lpg.Int64Value(rapid.Int64Range(-40, 40).Draw(rt, fmt.Sprintf("small%d", i)))
+				drawn[i].v = value.Int64Value(rapid.Int64Range(-40, 40).Draw(rt, fmt.Sprintf("small%d", i)))
 			}
 			drawn[i].labelled = rapid.IntRange(0, 5).Draw(rt, fmt.Sprintf("lab%d", i)) > 0
 		}
@@ -500,13 +500,13 @@ func TestBSIParity(t *testing.T) {
 			rt.Fatalf("IntAggregate count %d, bsi %d", agg.Sums.Count, view.Count(inRangeBM))
 		}
 		// Range seek: bsi's superset plus the residual equals the paged seek.
-		loB := &index.Bound{Value: lpg.Float64Value(float64(lo) - 0.5)}
-		hiB := &index.Bound{Value: lpg.Int64Value(hi)}
+		loB := &index.Bound{Value: value.Float64Value(float64(lo) - 0.5)}
+		hiB := &index.Bound{Value: value.Int64Value(hi)}
 		got, err := seekRange(ctx, p, loB, hiB, s)
 		if err != nil {
 			rt.Fatal(err)
 		}
-		want := filterIDs(ref.Range(float64(lo)-0.5, float64(hi)).ToArray(), vals, func(v lpg.PropertyValue) bool { return inRange(v, loB, hiB) })
+		want := filterIDs(ref.Range(float64(lo)-0.5, float64(hi)).ToArray(), vals, func(v value.PropertyValue) bool { return inRange(v, loB, hiB) })
 		if !slices.Equal(got, want) {
 			rt.Fatalf("SeekRange(%v, %v) = %v, bsi (filtered) %v", loB, hiB, got, want)
 		}

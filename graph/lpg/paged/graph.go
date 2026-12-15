@@ -12,16 +12,14 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -59,17 +57,17 @@ const DefaultRelType = ""
 type Config[N comparable, W any] struct {
 	// Codec encodes the user keys of type N (the user-key store, D23);
 	// required.
-	Codec txn.Codec[N]
+	Codec codec.Codec[N]
 	// WeightCodec encodes edge weights of type W; nil for a weightless store.
 	// It must match the store's weight encoding (fixed at creation).
-	WeightCodec txn.WeightCodec[W]
-	// Weightless builds the lpg skeleton weightless (adjlist.Config
-	// Weightless); it must agree with a nil WeightCodec.
+	WeightCodec codec.WeightCodec[W]
+	// Weightless declares a weightless graph; it must agree with a nil
+	// WeightCodec.
 	Weightless bool
 }
 
 // Graph is the store-backed graph of the paged engine: the storage backend of
-// the [lpg.Graph] returned by [Graph.LPG]. It implements graph.GraphV2 over
+// an lpg.Graph (lpg.NewWithBackend). It implements graph.GraphV2 over
 // store/kernel, the snapshot lifecycle of that lpg.Graph, and the write
 // transactions ([Graph.Begin], [Graph.Update]).
 //
@@ -78,11 +76,12 @@ type Config[N comparable, W any] struct {
 // task 3522): writers past the limit wait in arrival order, bounded by their
 // context. It must not be copied.
 type Graph[N comparable, W any] struct {
-	c      *Components
-	skel   *lpg.Graph[N, W]
-	keys   *record.UserKeys[N]
-	wcodec txn.WeightCodec[W]
-	weight pagefile.WeightEncoding
+	c    *Components
+	keys *record.UserKeys[N]
+	// validator is the installed schema validator (validate.go), nil when none.
+	validator atomic.Pointer[validatorHolder]
+	wcodec    codec.WeightCodec[W]
+	weight    pagefile.WeightEncoding
 
 	// counters counts write outcomes; each doomed transaction counts its
 	// conflict once (Claimant.Doomed). It is the components' Writes, which
@@ -131,13 +130,13 @@ type Graph[N comparable, W any] struct {
 
 // lpg.Graph's backend contract, and the session frontier capability.
 var (
-	_ lpg.Backend[string, float64] = (*Graph[string, float64])(nil)
-	_ lpg.BackendFrontier          = (*Graph[string, float64])(nil)
-	_ lpg.BackendRevocation        = (*Graph[string, float64])(nil)
+	_ Backend[string, float64] = (*Graph[string, float64])(nil)
+	_ BackendFrontier          = (*Graph[string, float64])(nil)
+	_ BackendRevocation        = (*Graph[string, float64])(nil)
+	_ BackendValidation        = (*Graph[string, float64])(nil)
 )
 
-// New builds the store-backed graph over the started components c and
-// attaches it as the backend of a new lpg.Graph skeleton ([Graph.LPG]). The
+// New builds the store-backed graph over the started components c. The
 // graph owns c from then on: [Graph.Close] closes it.
 func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], error) {
 	if c == nil || cfg.Codec == nil {
@@ -168,7 +167,6 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	}
 	g := &Graph[N, W]{
 		c:        c,
-		skel:     lpg.New[N, W](adjlist.Config{Weightless: cfg.Weightless}),
 		keys:     keys,
 		wcodec:   cfg.WeightCodec,
 		weight:   weight,
@@ -183,9 +181,6 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		g.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
 	}
 	g.txPool.New = func() any { return newTx(g) }
-	if err := g.skel.AttachBackend(g); err != nil {
-		return nil, err
-	}
 	g.startResume()
 	return g, nil
 }
@@ -255,9 +250,6 @@ func createAndAssemble(ctx context.Context, dir string, weight pagefile.WeightEn
 	return Assemble(ctx, dir, &o)
 }
 
-// LPG returns the lpg.Graph this graph is the backend of.
-func (g *Graph[N, W]) LPG() *lpg.Graph[N, W] { return g.skel }
-
 // Components returns the store's components.
 func (g *Graph[N, W]) Components() *Components { return g.c }
 
@@ -280,10 +272,10 @@ func (g *Graph[N, W]) UserKeys() *record.UserKeys[N] { return g.keys }
 // WriteCounts returns the store's write-transaction counters.
 func (g *Graph[N, W]) WriteCounts() mvcc.WriteCounts { return g.counters.Load() }
 
-// SharedMemoryBudget implements lpg.Backend: the store's one budget (D17a).
+// SharedMemoryBudget implements Backend: the store's one budget (D17a).
 func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget }
 
-// Close closes the store (format §15.8) and the lpg skeleton's vacuum; it is
+// Close closes the store (format §15.8) and the store; it is
 // [lpg.Graph.CloseCtx]'s backend half and is idempotent. It first waits for
 // every reader and write transaction to end, bounded by ctx: a ctx without a
 // deadline waits for an explicit transaction the caller never ends. When ctx
@@ -346,21 +338,21 @@ func (g *Graph[N, W]) unpin(slot int) {
 	g.c.Purger.Notify()
 }
 
-// BeginRead implements lpg.Backend: a snapshot of the newest committed state,
+// BeginRead implements Backend: a snapshot of the newest committed state,
 // registered in the horizon until [Graph.EndRead], with its one shared read
 // view.
-func (g *Graph[N, W]) BeginRead() *lpg.Snapshot {
+func (g *Graph[N, W]) BeginRead() *Snapshot {
 	slot, s := g.pin()
 	st := &readState[N, W]{slot: slot}
 	st.view = &ReadView[N, W]{g: g, snap: s, slot: slot}
-	return lpg.NewBackendSnapshot(s.StartTS, 0, st)
+	return NewSnapshot(s.StartTS, 0, st)
 }
 
-// EndRead implements lpg.Backend. A snapshot not opened by BeginRead is
+// EndRead implements Backend. A snapshot not opened by BeginRead is
 // ignored; a second EndRead of one snapshot releases nothing. The snapshot's
 // view refuses every read from then on (graph.ErrViewClosed), so a late read
 // can never consult a horizon slot another reader has taken since.
-func (g *Graph[N, W]) EndRead(s *lpg.Snapshot) {
+func (g *Graph[N, W]) EndRead(s *Snapshot) {
 	st, ok := s.BackendState().(*readState[N, W])
 	if !ok || !st.released.CompareAndSwap(false, true) {
 		return
@@ -369,37 +361,37 @@ func (g *Graph[N, W]) EndRead(s *lpg.Snapshot) {
 	g.unpin(st.slot)
 }
 
-// MarkRevocable implements lpg.BackendRevocation: it opts the reader of s, a
+// MarkRevocable implements BackendRevocation: it opts the reader of s, a
 // snapshot opened by [Graph.BeginRead], in to revocation (see
 // [ReadView.MarkRevocable]). Any other snapshot is ignored. It must be called
 // by the snapshot's owner before the snapshot is shared.
-func (g *Graph[N, W]) MarkRevocable(s *lpg.Snapshot) {
+func (g *Graph[N, W]) MarkRevocable(s *Snapshot) {
 	if st, ok := s.BackendState().(*readState[N, W]); ok {
 		st.view.MarkRevocable()
 	}
 }
 
-// CheckSnapshot implements lpg.BackendRevocation: mvcc.ErrSnapshotTooOld when
+// CheckSnapshot implements BackendRevocation: mvcc.ErrSnapshotTooOld when
 // the revocable reader of s has been revoked (recorded as the read failure of
 // s's view as well), nil otherwise and for a snapshot not opened by
 // [Graph.BeginRead]. One atomic load.
-func (g *Graph[N, W]) CheckSnapshot(s *lpg.Snapshot) error {
+func (g *Graph[N, W]) CheckSnapshot(s *Snapshot) error {
 	if st, ok := s.BackendState().(*readState[N, W]); ok {
 		return st.view.checkRevoked()
 	}
 	return nil
 }
 
-// PagedView implements lpg.Backend: the read view of s. For a snapshot opened
+// PagedView implements Backend: the read view of s. For a snapshot opened
 // by [Graph.BeginRead] it is the snapshot's one shared view (its lifetime is
-// s's). For another non-nil snapshot (one built by lpg.NewBackendSnapshot
+// s's). For another non-nil snapshot (one built by NewSnapshot
 // elsewhere) it is a fresh view at s's instant that owns no horizon slot and
 // detects no revocation: its reader must hold the instant registered by
 // other means. For a nil s it returns nil: a view of "the newest state" would
 // read unregistered in the horizon, which purge may overtake, so the callers
 // that hold only the graph keep their old-engine path until they carry a
 // snapshot (NOTE on task 3434 for task 3450).
-func (g *Graph[N, W]) PagedView(s *lpg.Snapshot) any {
+func (g *Graph[N, W]) PagedView(s *Snapshot) any {
 	if s == nil {
 		return nil
 	}
@@ -701,7 +693,7 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 // AwaitVisible blocks until every commit at or below ts is visible — until a
 // snapshot taken next observes it — or until ctx finishes, and returns ctx's
 // error then. A ts of 0, or one the frontier has passed, returns at once
-// after one atomic load. It implements lpg.BackendFrontier: an lpg.Session
+// after one atomic load. It implements BackendFrontier: an lpg.Session
 // over this graph waits here for its own commits (read-your-own-writes)
 // before its next operation takes a snapshot.
 //

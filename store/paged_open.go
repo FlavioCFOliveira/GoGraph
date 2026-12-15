@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
@@ -326,7 +327,11 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("store: open %q: graph: %w", dir, err), c.Close(closeCtx))
 	}
-	st, err := pagedcommit.NewStore(g, txn.Options[N, W]{
+	lg, err := lpg.NewWithBackend[N, W](g)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("store: open %q: graph: %w", dir, err), g.Close(closeCtx))
+	}
+	st, err := pagedcommit.NewStore(lg, txn.Options[N, W]{
 		Codec:       opts.Codec,
 		WeightCodec: opts.WeightCodec,
 	}, opts.MaxTxnOps)
@@ -334,7 +339,7 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 		return nil, errors.Join(fmt.Errorf("store: open %q: transactional store: %w", dir, err), g.Close(closeCtx))
 	}
 	return &Opened[N, W]{
-		DB:       &DB{closeFn: g.Close},
+		DB:       &DB{closeFn: lg.CloseCtx},
 		store:    st,
 		wlog:     c.WAL,
 		pg:       g,
@@ -364,8 +369,8 @@ func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding
 // [Opened] is: it reports true.
 func (o *Opened[N, W]) IsPaged() bool { return o.pg != nil }
 
-// Paged returns the store-backed graph. Its lpg skeleton is [Opened.Graph]; it is owned by the
-// embedded [DB], which closes it.
+// Paged returns the store-backed graph, the backend of [Opened.Graph]; it is
+// owned by the embedded [DB], which closes it.
 func (o *Opened[N, W]) Paged() *paged.Graph[N, W] { return o.pg }
 
 // PagedRecovery returns the outcome of the recovery the paged open ran: the

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/quick"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -170,7 +170,7 @@ func TestPropBlockRoundTripAndSpill(t *testing.T) {
 	if out, err := EncodeProps(ctx, []byte{1}, props, nil); !errors.Is(err, ErrNoChainStore) || len(out) != 1 {
 		t.Fatalf("EncodeProps without spiller = %v", err)
 	}
-	if _, err := EncodeProps(ctx, nil, []Prop{{Key: 2, Value: lpg.BoolValue(true)}, {Key: 2, Value: lpg.BoolValue(true)}}, nil); !errors.Is(err, ErrInvalidProps) {
+	if _, err := EncodeProps(ctx, nil, []Prop{{Key: 2, Value: value.BoolValue(true)}, {Key: 2, Value: value.BoolValue(true)}}, nil); !errors.Is(err, ErrInvalidProps) {
 		t.Fatalf("duplicate keys = %v", err)
 	}
 	e, found, err := FindProp(block, props[3].Key)
@@ -185,10 +185,10 @@ func TestPropBlockRoundTripAndSpill(t *testing.T) {
 func TestPropBlockGoldenAndAccessors(t *testing.T) {
 	ctx := context.Background()
 	block, err := EncodeProps(ctx, nil, []Prop{
-		{Key: 1, Value: lpg.Int64Value(-2)},
-		{Key: 200, Value: lpg.StringValue("ab")},
-		{Key: 201, Value: lpg.Float64Value(1.5)},
-		{Key: 202, Value: lpg.BoolValue(true)},
+		{Key: 1, Value: value.Int64Value(-2)},
+		{Key: 200, Value: value.StringValue("ab")},
+		{Key: 201, Value: value.Float64Value(1.5)},
+		{Key: 202, Value: value.BoolValue(true)},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -159,8 +159,6 @@ type Report struct {
 	TailTxns int
 	// Duration is the wall time.
 	Duration time.Duration
-	// Normalized reports a store first recovered by the previous engine.
-	Normalized bool
 	// Resumed reports a run that only completed an interrupted publication.
 	Resumed bool
 }
@@ -254,8 +252,8 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	if err != nil {
 		return nil, err
 	}
-	rep.Normalized, rep.TailTxns = g.normalized, g.tail.Txns
-	cfg.Logger.Info("migrate: gate passed", "dir", dir, "normalized", g.normalized, "tail_txns", g.tail.Txns)
+	rep.TailTxns = g.tail.Txns
+	cfg.Logger.Info("migrate: gate passed", "dir", dir, "tail_txns", g.tail.Txns)
 	crashpoint.Breakpoint(CrashpointGate)
 
 	// Steps 2–5: stream, sort, identity, build.
@@ -352,10 +350,9 @@ func isPaged(dir string) bool {
 // gate is the outcome of step 1: the snapshot to stream and the tail to
 // replay.
 type gate[N comparable, W any] struct {
-	src        snapstream.Source
-	tcfg       TailConfig[N, W]
-	tail       TailReport
-	normalized bool
+	src  snapstream.Source
+	tcfg TailConfig[N, W]
+	tail TailReport
 }
 
 // openGate runs step 1.
@@ -402,25 +399,20 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 			why = "the WAL tail changes the constraint set"
 		}
 	}
-	if err := checkSpace(dir, work, m, why != ""); err != nil {
+	if why != "" {
+		// D641: the tails only the previous engine's recovery could replay are
+		// no longer normalised here. The store must be opened and closed
+		// cleanly once by the last release that ships both engines, which
+		// checkpoints the tail under the snapshot; it then migrates.
+		if !errors.Is(err, ErrTailNeedsOldRecovery) {
+			err = fmt.Errorf("%w: %s", ErrTailNeedsOldRecovery, why)
+		}
+		return nil, fmt.Errorf("%w; open and close the store cleanly with the last release that ships both engines, then migrate", err)
+	}
+	if err := checkSpace(dir, work, m); err != nil {
 		return nil, err
 	}
-	if why == "" {
-		return g, nil
-	}
-	cfg.Logger.Info("migrate: normalising through the previous engine's recovery", "reason", why)
-	nz, err := normalize(ctx, cfg, dir, work)
-	if err != nil {
-		return nil, err
-	}
-	src, _, err = openSnapshot(nz.snapDir)
-	if err != nil {
-		return nil, err
-	}
-	if src == nil {
-		return nil, fmt.Errorf("%w: the normalised snapshot is missing", ErrScratchCorrupt)
-	}
-	return &gate[N, W]{src: src, tail: nz.gate, normalized: true}, nil
+	return g, nil
 }
 
 // hasWAL reports whether dir holds a previous-engine WAL: the single-file
@@ -479,7 +471,7 @@ func seedSchema[N comparable, W any](src snapstream.Source, tcfg *TailConfig[N, 
 // fresh snapshot when it is normalised; staging ≈ 2× the snapshot plus the WAL
 // (the paged store and the replayed tail). The figures are estimates; a
 // platform that cannot measure free space skips the check.
-func checkSpace(dir, work string, m *snapshot.Manifest, normalise bool) error {
+func checkSpace(dir, work string, m *snapshot.Manifest) error {
 	var snapBytes uint64
 	if m != nil {
 		for _, f := range m.Files {
@@ -493,9 +485,6 @@ func checkSpace(dir, work string, m *snapshot.Manifest, normalise bool) error {
 		return err
 	}
 	scratchNeed := 3 * snapBytes
-	if normalise {
-		scratchNeed += 2*snapBytes + walBytes
-	}
 	stagingNeed := 2*snapBytes + walBytes
 	sFree, sDev, sKnown, err := freeSpace(work)
 	if err != nil {

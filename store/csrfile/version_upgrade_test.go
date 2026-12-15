@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
@@ -61,11 +60,7 @@ func TestCSRFile_FutureVersionRejected(t *testing.T) {
 	t.Parallel()
 
 	// Build and write a valid csrfile first.
-	g, err := shapegen.Grid(3, 3, false).Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("Grid.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(3, 3, false)))
 	path := filepath.Join(t.TempDir(), "future.csr")
 	if _, err := WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)

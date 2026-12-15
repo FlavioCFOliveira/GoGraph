@@ -12,17 +12,17 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // openKeyed opens an in-memory paged graph keyed by strings.
 func openKeyed(t *testing.T) *paged.Graph[string, int64] {
 	t.Helper()
 	g, err := paged.OpenInMemory[string, int64](t.Context(), paged.Config[string, int64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+		Codec: codec.String(), WeightCodec: codec.Int64Weight(),
 	}, smallPaged())
 	if err != nil {
 		t.Fatalf("paged.OpenInMemory: %v", err)

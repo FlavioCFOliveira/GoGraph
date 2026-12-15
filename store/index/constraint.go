@@ -50,7 +50,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -147,7 +147,7 @@ type ConstraintError struct {
 	Constraint *Constraint
 	// Value is the offending value: the duplicate value (ReasonDuplicate),
 	// the value of the wrong type (ReasonType); null otherwise.
-	Value lpg.PropertyValue
+	Value value.PropertyValue
 	// EntityID is the entity whose write or final state violates it.
 	EntityID uint64
 	// Holder is the entity that already holds the value (ReasonDuplicate);
@@ -541,7 +541,7 @@ func (c *Constraints) Since(gen uint64, dst []*Constraint) []*Constraint {
 // [ConstraintError] with ReasonNullValue — the current engine's write-time
 // "value is null". UNIQUE is enforced by [Constraints.InsertUnique] and the
 // final state by [Constraints.CheckEntity]. It allocates only when it fails.
-func (c *Constraints) CheckSet(e Entity, tokens []uint32, key uint32, v lpg.PropertyValue, id uint64) error {
+func (c *Constraints) CheckSet(e Entity, tokens []uint32, key uint32, v value.PropertyValue, id uint64) error {
 	if v.Kind() != 0 || !e.valid() {
 		return nil
 	}

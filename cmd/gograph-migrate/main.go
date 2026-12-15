@@ -83,9 +83,9 @@ func run(ctx context.Context, args []string, out, logw io.Writer) error {
 	_, err = fmt.Fprintf(out,
 		"migrated %s in %v: %d nodes, %d relationships, %d tail transactions replayed; "+
 			"%d relationships without a live endpoint dropped, %d multi-typed relationships split into one per type (%d added); "+
-			"normalised through the previous engine: %t; backup %s\n",
+			"backup %s\n",
 		rep.Dir, rep.Duration, rep.Nodes, rep.Rels, rep.TailTxns, rep.DroppedRels, rep.SplitRels, rep.SplitAddedRels,
-		rep.Normalized, rep.BackupDir)
+		rep.BackupDir)
 	return err
 }
 

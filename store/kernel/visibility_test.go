@@ -32,8 +32,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -469,7 +469,7 @@ func (d *driver) createNode() {
 	for _, k := range mKeys {
 		if d.r.IntN(2) == 0 {
 			v := d.r.Int64N(1000)
-			props = append(props, paged.Property{Key: k, Value: lpg.Int64Value(v)})
+			props = append(props, paged.Property{Key: k, Value: value.Int64Value(v)})
 			n.props[k] = v
 		}
 	}
@@ -485,7 +485,7 @@ func (d *driver) createRel(typ string, src, dst uint64) {
 	var pp []paged.Property
 	if d.r.IntN(2) == 0 {
 		props["p"] = d.r.Int64N(1000)
-		pp = append(pp, paged.Property{Key: "p", Value: lpg.Int64Value(props["p"])})
+		pp = append(pp, paged.Property{Key: "p", Value: value.Int64Value(props["p"])})
 	}
 	id, err := d.tx.CreateRel(d.t.Context(), src, dst, typ, w, pp)
 	d.must(err, "CreateRel")
@@ -543,7 +543,7 @@ func (d *driver) step() {
 			return
 		}
 		k, v := mKeys[d.r.IntN(len(mKeys))], d.r.Int64N(1000)
-		d.must(d.tx.SetNodeProperty(ctx, id, k, lpg.Int64Value(v)), "SetNodeProperty")
+		d.must(d.tx.SetNodeProperty(ctx, id, k, value.Int64Value(v)), "SetNodeProperty")
 		d.m.nodes[id].props[k] = v
 	case 6:
 		id, ok := d.pickNode(false)
@@ -563,7 +563,7 @@ func (d *driver) step() {
 			return
 		}
 		v := d.r.Int64N(1000)
-		d.must(d.tx.SetRelProperty(ctx, id, "q", lpg.Int64Value(v)), "SetRelProperty")
+		d.must(d.tx.SetRelProperty(ctx, id, "q", value.Int64Value(v)), "SetRelProperty")
 		d.m.rels[id].props["q"] = v
 	case 8:
 		id, ok := d.pickRel()
@@ -612,7 +612,7 @@ func seedBase(t *testing.T, g *pGraph, r *rand.Rand) (*model, map[uint64]bool, u
 	for range 10 {
 		d.createNode()
 	}
-	hub, err := tx.CreateNode(ctx, []string{"A", "B", "C"}, []paged.Property{{Key: "p", Value: lpg.Int64Value(1)}, {Key: "q", Value: lpg.Int64Value(2)}})
+	hub, err := tx.CreateNode(ctx, []string{"A", "B", "C"}, []paged.Property{{Key: "p", Value: value.Int64Value(1)}, {Key: "q", Value: value.Int64Value(2)}})
 	d.must(err, "hub")
 	d.m.nodes[hub] = &mNode{labels: map[string]bool{"A": true, "B": true, "C": true}, props: map[string]int64{"p": 1, "q": 2}}
 	d.all[hub], d.hub = true, hub

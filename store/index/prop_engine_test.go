@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	oldbtree "github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	oldhash "github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -47,22 +47,22 @@ var (
 )
 
 // genValue draws one property value.
-func genValue(t *rapid.T, label string) lpg.PropertyValue {
+func genValue(t *rapid.T, label string) value.PropertyValue {
 	switch rapid.IntRange(0, 9).Draw(t, label+"kind") {
 	case 0, 1:
-		return lpg.Int64Value(rapid.SampledFrom(genInts).Draw(t, label+"int"))
+		return value.Int64Value(rapid.SampledFrom(genInts).Draw(t, label+"int"))
 	case 2, 3:
-		return lpg.Float64Value(rapid.SampledFrom(genFlts).Draw(t, label+"float"))
+		return value.Float64Value(rapid.SampledFrom(genFlts).Draw(t, label+"float"))
 	case 4, 5:
-		return lpg.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"str"))
+		return value.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"str"))
 	case 6:
-		return lpg.StringValue(rapid.SampledFrom([]string{bigA, bigB, bigC}).Draw(t, label+"big"))
+		return value.StringValue(rapid.SampledFrom([]string{bigA, bigB, bigC}).Draw(t, label+"big"))
 	case 7:
-		return lpg.BoolValue(rapid.Bool().Draw(t, label+"bool"))
+		return value.BoolValue(rapid.Bool().Draw(t, label+"bool"))
 	case 8:
-		return lpg.ListValue([]lpg.PropertyValue{lpg.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"elem"))})
+		return value.ListValue([]value.PropertyValue{value.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"elem"))})
 	default:
-		return lpg.BytesValue([]byte(rapid.SampledFrom(genStrs).Draw(t, label+"bytes")))
+		return value.BytesValue([]byte(rapid.SampledFrom(genStrs).Draw(t, label+"bytes")))
 	}
 }
 
@@ -84,10 +84,10 @@ type oldRef struct {
 	num      *oldbtree.Index[float64]
 }
 
-func newOldRef(vals map[uint64]lpg.PropertyValue) *oldRef {
+func newOldRef(vals map[uint64]value.PropertyValue) *oldRef {
 	r := &oldRef{strEq: oldhash.New[string](), strRange: oldbtree.New[string](), num: oldbtree.New[float64]()}
 	for id, v := range vals {
-		if s, ok := v.String(); ok && v.Kind() == lpg.PropString {
+		if s, ok := v.String(); ok && v.Kind() == value.PropString {
 			r.strEq.Insert(s, graph.NodeID(id))
 			r.strRange.Insert(s, graph.NodeID(id))
 		}
@@ -99,7 +99,7 @@ func newOldRef(vals map[uint64]lpg.PropertyValue) *oldRef {
 }
 
 // projectNumeric is the current engine's numeric projection.
-func projectNumeric(v lpg.PropertyValue) (float64, bool) {
+func projectNumeric(v value.PropertyValue) (float64, bool) {
 	if i, ok := v.Int64(); ok {
 		return float64(i), true
 	}
@@ -113,8 +113,8 @@ func projectNumeric(v lpg.PropertyValue) (float64, bool) {
 // candidatesEq returns the current engine's equality answer for v: the ids
 // its index returns (a superset for numbers beyond 2^53) — ok false for a
 // kind it does not index.
-func (r *oldRef) candidatesEq(v lpg.PropertyValue) ([]uint64, bool) {
-	if s, ok := v.String(); ok && v.Kind() == lpg.PropString {
+func (r *oldRef) candidatesEq(v value.PropertyValue) ([]uint64, bool) {
+	if s, ok := v.String(); ok && v.Kind() == value.PropString {
 		return r.strEq.LookupAppend(s, nil), true
 	}
 	if f, ok := projectNumeric(v); ok {
@@ -127,7 +127,7 @@ func (r *oldRef) candidatesEq(v lpg.PropertyValue) ([]uint64, bool) {
 // [lo, hi] of one group; ok false for a group it does not index.
 func (r *oldRef) candidatesRange(lo, hi *index.Bound) ([]uint64, bool) {
 	numeric := func(b *index.Bound) bool { return b == nil || isNum(b.Value) }
-	str := func(b *index.Bound) bool { return b == nil || b.Value.Kind() == lpg.PropString }
+	str := func(b *index.Bound) bool { return b == nil || b.Value.Kind() == value.PropString }
 	switch {
 	case (lo != nil || hi != nil) && numeric(lo) && numeric(hi):
 		l, h := math.Inf(-1), math.Inf(1)
@@ -153,7 +153,7 @@ func (r *oldRef) candidatesRange(lo, hi *index.Bound) ([]uint64, bool) {
 }
 
 // filterIDs keeps the ids whose value satisfies keep, sorted and deduplicated.
-func filterIDs(ids []uint64, vals map[uint64]lpg.PropertyValue, keep func(lpg.PropertyValue) bool) []uint64 {
+func filterIDs(ids []uint64, vals map[uint64]value.PropertyValue, keep func(value.PropertyValue) bool) []uint64 {
 	var out []uint64
 	for _, id := range ids {
 		if v, ok := vals[id]; ok && keep(v) {
@@ -181,9 +181,9 @@ func TestPropIndexDifferential(t *testing.T) {
 		label := fmt.Sprintf("D%d", iter.Add(1))
 		_, pMaint := createIndex(ctx, rt, g, label+"p", label, "p", record.SchemaNodes, kindBTree)
 		n := rapid.IntRange(1, 24).Draw(rt, "n")
-		vals := make(map[uint64]lpg.PropertyValue, n)
+		vals := make(map[uint64]value.PropertyValue, n)
 		var ids []uint64
-		drawn := make([]lpg.PropertyValue, n) // drawn outside the transaction: fn may re-run
+		drawn := make([]value.PropertyValue, n) // drawn outside the transaction: fn may re-run
 		for i := range drawn {
 			drawn[i] = genValue(rt, fmt.Sprintf("v%d", i))
 		}
@@ -255,13 +255,13 @@ func TestPropIndexDifferential(t *testing.T) {
 }
 
 // checkEqual compares one equality seek with the oracle and the reference.
-func checkEqual(ctx context.Context, t *rapid.T, p *index.PropIndex, v lpg.PropertyValue, s mvcc.Snapshot, vals map[uint64]lpg.PropertyValue, ref *oldRef) {
+func checkEqual(ctx context.Context, t *rapid.T, p *index.PropIndex, v value.PropertyValue, s mvcc.Snapshot, vals map[uint64]value.PropertyValue, ref *oldRef) {
 	t.Helper()
 	got, err := seekEq(ctx, p, v, s)
-	if v.Kind() == lpg.PropList {
+	if v.Kind() == value.PropList {
 		elems, _ := v.List()
-		if slices.ContainsFunc(elems, func(e lpg.PropertyValue) bool {
-			return e.Kind() == lpg.PropInt64 || e.Kind() == lpg.PropFloat64
+		if slices.ContainsFunc(elems, func(e value.PropertyValue) bool {
+			return e.Kind() == value.PropInt64 || e.Kind() == value.PropFloat64
 		}) {
 			if !isUnsupported(err) {
 				t.Fatalf("SeekEqual(%v): err %v, want ErrUnsupportedSeek", v, err)
@@ -272,7 +272,7 @@ func checkEqual(ctx context.Context, t *rapid.T, p *index.PropIndex, v lpg.Prope
 	if err != nil {
 		t.Fatalf("SeekEqual(%v): %v", v, err)
 	}
-	keep := func(x lpg.PropertyValue) bool { return equalValues(x, v) }
+	keep := func(x value.PropertyValue) bool { return equalValues(x, v) }
 	if want := modelIDs(vals, keep); !slices.Equal(got, want) {
 		t.Fatalf("SeekEqual(%v) = %v, oracle %v", v, got, want)
 	}
@@ -284,7 +284,7 @@ func checkEqual(ctx context.Context, t *rapid.T, p *index.PropIndex, v lpg.Prope
 }
 
 // checkRange compares one range seek with the oracle and the reference.
-func checkRange(ctx context.Context, t *rapid.T, p *index.PropIndex, lo, hi *index.Bound, s mvcc.Snapshot, vals map[uint64]lpg.PropertyValue, ref *oldRef) {
+func checkRange(ctx context.Context, t *rapid.T, p *index.PropIndex, lo, hi *index.Bound, s mvcc.Snapshot, vals map[uint64]value.PropertyValue, ref *oldRef) {
 	t.Helper()
 	got, err := seekRange(ctx, p, lo, hi, s)
 	unordered := func(b *index.Bound) bool {
@@ -292,7 +292,7 @@ func checkRange(ctx context.Context, t *rapid.T, p *index.PropIndex, lo, hi *ind
 			return false
 		}
 		k := b.Value.Kind()
-		return k == lpg.PropBytes || k == lpg.PropList
+		return k == value.PropBytes || k == value.PropList
 	}
 	if unordered(lo) || unordered(hi) {
 		if !isUnsupported(err) {
@@ -303,9 +303,9 @@ func checkRange(ctx context.Context, t *rapid.T, p *index.PropIndex, lo, hi *ind
 	if err != nil {
 		t.Fatalf("SeekRange(%v, %v): %v", lo, hi, err)
 	}
-	keep := func(x lpg.PropertyValue) bool { return inRange(x, lo, hi) }
+	keep := func(x value.PropertyValue) bool { return inRange(x, lo, hi) }
 	if lo == nil && hi == nil {
-		keep = func(lpg.PropertyValue) bool { return true } // every holder, NaN included
+		keep = func(value.PropertyValue) bool { return true } // every holder, NaN included
 	}
 	if want := modelIDs(vals, keep); !slices.Equal(got, want) {
 		t.Fatalf("SeekRange(%v, %v) = %v, oracle %v", lo, hi, got, want)
@@ -325,9 +325,9 @@ func TestPropIndexEqualitySemantics(t *testing.T) {
 	ctx := context.Background()
 	g := openGraph(t)
 	_, p := createIndex(ctx, t, g, "eq", "E", "v", record.SchemaNodes, kindHash)
-	values := []lpg.PropertyValue{
-		lpg.Int64Value(1), lpg.Float64Value(1), lpg.Float64Value(math.Copysign(0, -1)), lpg.Int64Value(0),
-		lpg.Float64Value(math.NaN()), lpg.Int64Value(1<<53 + 1), lpg.Float64Value(1 << 53), lpg.StringValue("1"),
+	values := []value.PropertyValue{
+		value.Int64Value(1), value.Float64Value(1), value.Float64Value(math.Copysign(0, -1)), value.Int64Value(0),
+		value.Float64Value(math.NaN()), value.Int64Value(1<<53 + 1), value.Float64Value(1 << 53), value.StringValue("1"),
 	}
 	ids := make([]uint64, len(values))
 	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
@@ -344,18 +344,18 @@ func TestPropIndexEqualitySemantics(t *testing.T) {
 	defer done()
 	tests := []struct {
 		name  string
-		probe lpg.PropertyValue
+		probe value.PropertyValue
 		want  []int // indexes into values
 	}{
-		{"int 1 finds 1 and 1.0", lpg.Int64Value(1), []int{0, 1}},
-		{"float 1.0 finds 1 and 1.0", lpg.Float64Value(1), []int{0, 1}},
-		{"negative zero equals zero", lpg.Float64Value(math.Copysign(0, -1)), []int{2, 3}},
-		{"int zero equals negative zero", lpg.Int64Value(0), []int{2, 3}},
-		{"NaN equals nothing", lpg.Float64Value(math.NaN()), nil},
-		{"2^53+1 is exact", lpg.Int64Value(1<<53 + 1), []int{5}},
-		{"2^53 float excludes 2^53+1", lpg.Float64Value(1 << 53), []int{6}},
-		{"string 1 is not the number 1", lpg.StringValue("1"), []int{7}},
-		{"absent value", lpg.Int64Value(42), nil},
+		{"int 1 finds 1 and 1.0", value.Int64Value(1), []int{0, 1}},
+		{"float 1.0 finds 1 and 1.0", value.Float64Value(1), []int{0, 1}},
+		{"negative zero equals zero", value.Float64Value(math.Copysign(0, -1)), []int{2, 3}},
+		{"int zero equals negative zero", value.Int64Value(0), []int{2, 3}},
+		{"NaN equals nothing", value.Float64Value(math.NaN()), nil},
+		{"2^53+1 is exact", value.Int64Value(1<<53 + 1), []int{5}},
+		{"2^53 float excludes 2^53+1", value.Float64Value(1 << 53), []int{6}},
+		{"string 1 is not the number 1", value.StringValue("1"), []int{7}},
+		{"absent value", value.Int64Value(42), nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -384,10 +384,10 @@ func TestPropIndexRangeBounds(t *testing.T) {
 	ctx := context.Background()
 	g := openGraph(t)
 	_, p := createIndex(ctx, t, g, "rng", "R", "v", record.SchemaNodes, kindBTree)
-	values := []lpg.PropertyValue{
-		lpg.Int64Value(1), lpg.Float64Value(1.5), lpg.Int64Value(2), lpg.Float64Value(2),
-		lpg.Float64Value(math.NaN()), lpg.Float64Value(math.Inf(1)), lpg.Float64Value(math.Inf(-1)),
-		lpg.Int64Value(math.MaxInt64), lpg.StringValue("b"), lpg.StringValue("bb"),
+	values := []value.PropertyValue{
+		value.Int64Value(1), value.Float64Value(1.5), value.Int64Value(2), value.Float64Value(2),
+		value.Float64Value(math.NaN()), value.Float64Value(math.Inf(1)), value.Float64Value(math.Inf(-1)),
+		value.Int64Value(math.MaxInt64), value.StringValue("b"), value.StringValue("bb"),
 	}
 	ids := make([]uint64, len(values))
 	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
@@ -402,28 +402,28 @@ func TestPropIndexRangeBounds(t *testing.T) {
 	})
 	s, done := newestSnapshot(ctx, t, g)
 	defer done()
-	in := func(v lpg.PropertyValue) *index.Bound { return &index.Bound{Value: v} }
-	ex := func(v lpg.PropertyValue) *index.Bound { return &index.Bound{Value: v, Exclusive: true} }
+	in := func(v value.PropertyValue) *index.Bound { return &index.Bound{Value: v} }
+	ex := func(v value.PropertyValue) *index.Bound { return &index.Bound{Value: v, Exclusive: true} }
 	tests := []struct {
 		name   string
 		lo, hi *index.Bound
 		want   []int
 	}{
-		{"closed int bounds", in(lpg.Int64Value(1)), in(lpg.Int64Value(2)), []int{0, 1, 2, 3}},
-		{"open int bounds", ex(lpg.Int64Value(1)), ex(lpg.Int64Value(2)), []int{1}},
-		{"float bound against ints", ex(lpg.Float64Value(1)), in(lpg.Float64Value(2)), []int{1, 2, 3}},
-		{"fractional bounds", in(lpg.Float64Value(1.2)), in(lpg.Float64Value(1.9)), []int{1}},
-		{"unbounded above excludes NaN", in(lpg.Int64Value(2)), nil, []int{2, 3, 5, 7}},
-		{"unbounded below", nil, ex(lpg.Int64Value(1)), []int{6}},
-		{"to +Inf inclusive", in(lpg.Float64Value(math.Inf(1))), nil, []int{5}},
-		{"above +Inf is empty", ex(lpg.Float64Value(math.Inf(1))), nil, nil},
-		{"NaN bound admits nothing", in(lpg.Float64Value(math.NaN())), nil, nil},
-		{"MaxInt64 exclusive lower", ex(lpg.Int64Value(math.MaxInt64)), nil, []int{5}},
-		{"inverted bounds", in(lpg.Int64Value(3)), in(lpg.Int64Value(1)), nil},
-		{"equal bounds one open", in(lpg.Int64Value(2)), ex(lpg.Int64Value(2)), nil},
-		{"mixed groups admit nothing", in(lpg.Int64Value(1)), in(lpg.StringValue("z")), nil},
-		{"string prefix bounds", in(lpg.StringValue("b")), ex(lpg.StringValue("bb")), []int{8}},
-		{"string unbounded above", ex(lpg.StringValue("b")), nil, []int{9}},
+		{"closed int bounds", in(value.Int64Value(1)), in(value.Int64Value(2)), []int{0, 1, 2, 3}},
+		{"open int bounds", ex(value.Int64Value(1)), ex(value.Int64Value(2)), []int{1}},
+		{"float bound against ints", ex(value.Float64Value(1)), in(value.Float64Value(2)), []int{1, 2, 3}},
+		{"fractional bounds", in(value.Float64Value(1.2)), in(value.Float64Value(1.9)), []int{1}},
+		{"unbounded above excludes NaN", in(value.Int64Value(2)), nil, []int{2, 3, 5, 7}},
+		{"unbounded below", nil, ex(value.Int64Value(1)), []int{6}},
+		{"to +Inf inclusive", in(value.Float64Value(math.Inf(1))), nil, []int{5}},
+		{"above +Inf is empty", ex(value.Float64Value(math.Inf(1))), nil, nil},
+		{"NaN bound admits nothing", in(value.Float64Value(math.NaN())), nil, nil},
+		{"MaxInt64 exclusive lower", ex(value.Int64Value(math.MaxInt64)), nil, []int{5}},
+		{"inverted bounds", in(value.Int64Value(3)), in(value.Int64Value(1)), nil},
+		{"equal bounds one open", in(value.Int64Value(2)), ex(value.Int64Value(2)), nil},
+		{"mixed groups admit nothing", in(value.Int64Value(1)), in(value.StringValue("z")), nil},
+		{"string prefix bounds", in(value.StringValue("b")), ex(value.StringValue("bb")), []int{8}},
+		{"string unbounded above", ex(value.StringValue("b")), nil, []int{9}},
 		{"every holder", nil, nil, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}},
 	}
 	for _, tc := range tests {
@@ -446,17 +446,17 @@ func TestPropIndexRangeBounds(t *testing.T) {
 		name string
 		do   func() error
 	}{
-		{"range over bytes", func() error { _, err := seekRange(ctx, p, in(lpg.BytesValue([]byte("a"))), nil, s); return err }},
+		{"range over bytes", func() error { _, err := seekRange(ctx, p, in(value.BytesValue([]byte("a"))), nil, s); return err }},
 		{"range over a list", func() error {
-			_, err := seekRange(ctx, p, nil, in(lpg.ListValue([]lpg.PropertyValue{lpg.StringValue("a")})), s)
+			_, err := seekRange(ctx, p, nil, in(value.ListValue([]value.PropertyValue{value.StringValue("a")})), s)
 			return err
 		}},
 		{"range over a duration", func() error {
-			_, err := seekRange(ctx, p, in(lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDuration})), nil, s)
+			_, err := seekRange(ctx, p, in(value.TemporalValue(value.Temporal{Kind: value.TemporalDuration})), nil, s)
 			return err
 		}},
 		{"equality on a list of numbers", func() error {
-			_, err := seekEq(ctx, p, lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)}), s)
+			_, err := seekEq(ctx, p, value.ListValue([]value.PropertyValue{value.Int64Value(1)}), s)
 			return err
 		}},
 	}
@@ -486,7 +486,7 @@ func TestPropIndexOversizeKeys(t *testing.T) {
 	ids := make([]uint64, len(values))
 	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
 		for i, v := range values {
-			id, err := tx.CreateNode(ctx, []string{"B"}, []paged.Property{{Key: "v", Value: lpg.StringValue(v)}})
+			id, err := tx.CreateNode(ctx, []string{"B"}, []paged.Property{{Key: "v", Value: value.StringValue(v)}})
 			if err != nil {
 				return err
 			}
@@ -495,7 +495,7 @@ func TestPropIndexOversizeKeys(t *testing.T) {
 		return nil
 	})
 	for i, v := range values {
-		_, flags, err := index.AppendEntryKey(nil, lpg.StringValue(v), ids[i])
+		_, flags, err := index.AppendEntryKey(nil, value.StringValue(v), ids[i])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,20 +503,20 @@ func TestPropIndexOversizeKeys(t *testing.T) {
 		if got := flags != 0; got != wantOver {
 			t.Fatalf("value %d (%d bytes): oversize flag %v, want %v", i, len(v), got, wantOver)
 		}
-		if !rawEntry(ctx, t, g, p, lpg.StringValue(v), ids[i]) {
+		if !rawEntry(ctx, t, g, p, value.StringValue(v), ids[i]) {
 			t.Fatalf("value %d: no raw entry", i)
 		}
 	}
 	s, done := newestSnapshot(ctx, t, g)
 	defer done()
 	for i, v := range values {
-		got, err := seekEq(ctx, p, lpg.StringValue(v), s)
+		got, err := seekEq(ctx, p, value.StringValue(v), s)
 		if err != nil || !slices.Equal(got, []uint64{ids[i]}) {
 			t.Fatalf("SeekEqual(value %d) = %v, %v; want [%d]", i, got, err, ids[i])
 		}
 	}
-	in := func(v string) *index.Bound { return &index.Bound{Value: lpg.StringValue(v)} }
-	ex := func(v string) *index.Bound { return &index.Bound{Value: lpg.StringValue(v), Exclusive: true} }
+	in := func(v string) *index.Bound { return &index.Bound{Value: value.StringValue(v)} }
+	ex := func(v string) *index.Bound { return &index.Bound{Value: value.StringValue(v), Exclusive: true} }
 	tests := []struct {
 		name   string
 		lo, hi *index.Bound

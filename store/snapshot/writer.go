@@ -29,11 +29,6 @@ const (
 	componentBufMax = 1 << 20
 	// componentBufMin is the smallest staging buffer: bufio's own default.
 	componentBufMin = 4 << 10
-	// captureBufSize is the staging buffer for a component serialised into
-	// memory at capture time (captureComponent's bytes.Buffer). The destination
-	// is already a buffer, so a larger staging buffer saves no syscall: it
-	// only allocates. It was 1 MiB per component per checkpoint before #3083.
-	captureBufSize = componentBufMin
 )
 
 // componentBufSize returns the staging-buffer size for a file component whose

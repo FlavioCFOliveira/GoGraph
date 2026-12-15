@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -79,9 +79,9 @@ func FuzzPropBlock(f *testing.F) {
 	ctx := context.Background()
 	mc := newMemChains()
 	block, err := EncodeProps(ctx, nil, []Prop{
-		{Key: 1, Value: lpg.Int64Value(7)}, {Key: 3, Value: lpg.StringValue("x")},
-		{Key: 9, Value: lpg.ListValue([]lpg.PropertyValue{lpg.BoolValue(true)})},
-		{Key: 12, Value: lpg.StringValue(string(bytes.Repeat([]byte{'y'}, 1500)))},
+		{Key: 1, Value: value.Int64Value(7)}, {Key: 3, Value: value.StringValue("x")},
+		{Key: 9, Value: value.ListValue([]value.PropertyValue{value.BoolValue(true)})},
+		{Key: 12, Value: value.StringValue(string(bytes.Repeat([]byte{'y'}, 1500)))},
 	}, mc)
 	if err != nil {
 		f.Fatal(err)

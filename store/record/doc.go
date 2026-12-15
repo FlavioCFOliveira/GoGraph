@@ -7,7 +7,7 @@
 // The package implements, exactly as the storage format fixes them:
 //
 //   - the property value encoding VE1 (§10.4): [AppendValue], [DecodeValue],
-//     one on-disk kind tag per [lpg.PropertyKind] ([Kind]);
+//     one on-disk kind tag per [value.PropertyKind] ([Kind]);
 //   - the property block (§8.4) shared by node and relationship records:
 //     [EncodeProps] writes it, spilling every value whose VE1 encoding exceeds
 //     [BigValueBytes] to an overflow chain; [PropIter], [FindProp] and

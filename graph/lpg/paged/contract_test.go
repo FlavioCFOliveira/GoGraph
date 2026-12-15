@@ -22,11 +22,10 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // contractEngine is one constructor of the suite. open returns the graph
@@ -61,25 +60,28 @@ func closeGraph(t *testing.T, g *lpg.Graph[int, int64]) {
 
 func contractEngines() []contractEngine {
 	return []contractEngine{
-		{name: "lpg.New", open: func(t *testing.T) *lpg.Graph[int, int64] {
-			g := lpg.New[int, int64](adjlist.Config{})
+		{name: "lpg.NewCtx", backed: true, open: func(t *testing.T) *lpg.Graph[int, int64] {
+			g, err := lpg.NewCtx[int, int64](t.Context(), lpg.Config{PageCacheBytes: 4 << 20}, codec.Int(), codec.Int64Weight())
+			if err != nil {
+				t.Fatalf("NewCtx: %v", err)
+			}
 			t.Cleanup(func() { closeGraph(t, g) })
 			return g
 		}},
 		{name: "paged.OpenInMemory", backed: true, open: func(t *testing.T) *lpg.Graph[int, int64] {
 			pg, err := paged.OpenInMemory(t.Context(), paged.Config[int, int64]{
-				Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+				Codec: codec.Int(), WeightCodec: codec.Int64Weight(),
 			}, smallPaged())
 			if err != nil {
 				t.Fatalf("OpenInMemory: %v", err)
 			}
-			g := pg.LPG()
+			g := lpgOf(pg)
 			t.Cleanup(func() { closeGraph(t, g) })
 			return g
 		}},
 		{name: "store.OpenPaged", backed: true, open: func(t *testing.T) *lpg.Graph[int, int64] {
 			o, err := store.OpenPaged(filepath.Join(t.TempDir(), "db"), store.Options[int, int64]{
-				Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+				Codec: codec.Int(), WeightCodec: codec.Int64Weight(),
 			}, smallPaged())
 			if err != nil {
 				t.Fatalf("OpenPaged: %v", err)

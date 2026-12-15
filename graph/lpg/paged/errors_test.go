@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
@@ -29,16 +30,15 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 func intConfig() paged.Config[int, int64] {
-	return paged.Config[int, int64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec()}
+	return paged.Config[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()}
 }
 
 func intStoreOptions() store.Options[int, int64] {
-	return store.Options[int, int64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec()}
+	return store.Options[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()}
 }
 
 // invalidOptions lists one out-of-range value per validated field family.
@@ -142,13 +142,13 @@ func TestSchemaValidatorRejectsWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { closeGraph(t, pg.LPG()) })
+	t.Cleanup(func() { closeGraph(t, lpgOf(pg)) })
 	s := schema.New(lpg.NewLabelRegistry(), lpg.NewPropertyKeyRegistry())
 	if _, err := s.RegisterProperty("age", lpg.Int64Value(0).Kind()); err != nil {
 		t.Fatal(err)
 	}
 	s.RequireProperty("Person", "age")
-	pg.LPG().SetValidator(s)
+	lpgOf(pg).SetValidator(s)
 
 	ctx := t.Context()
 	var a, b uint64
@@ -204,7 +204,7 @@ func TestSchemaValidatorRejectsWrites(t *testing.T) {
 			if err := pg.Update(ctx, c.fn); !errors.Is(err, c.want) {
 				t.Fatalf("Update: %v, want %v", err, c.want)
 			}
-			mustCount(t, pg.LPG(), 2, 0)
+			mustCount(t, lpgOf(pg), 2, 0)
 		})
 	}
 }

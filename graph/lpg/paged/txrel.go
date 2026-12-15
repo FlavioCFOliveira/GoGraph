@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -207,7 +207,7 @@ func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) (err error)
 
 // SetRelProperty sets property key of relationship id to v. The installed
 // schema validator (validate.go) runs before anything is written.
-func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) (err error) {
+func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) (err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
@@ -237,7 +237,7 @@ func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string)
 	if err != nil || !ok {
 		return false, err
 	}
-	return t.writeRelProps(ctx, id, tok, lpg.PropertyValue{}, false)
+	return t.writeRelProps(ctx, id, tok, value.PropertyValue{}, false)
 }
 
 // writeRelProps writes a version of relationship id with property key set
@@ -245,7 +245,7 @@ func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string)
 // writeNode it reads and rules on the newest version holding no latch,
 // prepares the new block (and any chain), and writes with a plan that accepts
 // only that version.
-func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v lpg.PropertyValue, set bool) (bool, error) {
+func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v value.PropertyValue, set bool) (bool, error) {
 	g := t.g
 	rbuf, charged := g.work.relBufs.get()
 	defer g.work.relBufs.put(rbuf, charged)

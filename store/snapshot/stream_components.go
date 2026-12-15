@@ -964,11 +964,11 @@ func (r *mapperStream) Read(dst []snapstream.MapperRecord) (int, error) {
 // one goroutine; it is not safe for concurrent use.
 type labelsStream struct {
 	singleStream
-	info                snapstream.LabelsInfo
-	nodes, nodesRead    uint64
-	edges, edgesRead    uint64
-	edgesStarted        bool
-	nodesDone, edgesEOF bool
+	info             snapstream.LabelsInfo
+	nodes, nodesRead uint64
+	edges, edgesRead uint64
+	edgesStarted     bool
+	nodesDone        bool
 }
 
 func (s *streamSource) Labels() (snapstream.LabelsReader, error) {

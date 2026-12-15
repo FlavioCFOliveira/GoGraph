@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -43,10 +43,10 @@ func openGraphOpts(t *testing.T, opts *paged.Options) *graphT {
 }
 
 // iv is an integer property value.
-func iv(i int64) lpg.PropertyValue { return lpg.Int64Value(i) }
+func iv(i int64) value.PropertyValue { return value.Int64Value(i) }
 
 // mustSeek is seekEq failing t on error.
-func mustSeek(ctx context.Context, t *testing.T, p *index.PropIndex, v lpg.PropertyValue, s mvcc.Snapshot) []uint64 {
+func mustSeek(ctx context.Context, t *testing.T, p *index.PropIndex, v value.PropertyValue, s mvcc.Snapshot) []uint64 {
 	t.Helper()
 	got, err := seekEq(ctx, p, v, s)
 	if err != nil {

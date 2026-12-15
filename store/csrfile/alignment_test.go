@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
@@ -18,11 +17,7 @@ func TestCSRFile_SectionAlignment(t *testing.T) {
 
 	// Build a small directed graph so the edge and vertex sections are
 	// both non-empty and the writer must actually lay them out.
-	g, err := shapegen.Grid(4, 4, true).Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("Grid.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(4, 4, true)))
 
 	path := filepath.Join(t.TempDir(), "alignment.csr")
 	if _, err := WriteToFile[int64](path, c); err != nil {

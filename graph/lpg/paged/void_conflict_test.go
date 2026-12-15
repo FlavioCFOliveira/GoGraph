@@ -39,7 +39,7 @@ func TestVoidPrimitiveConflictDoomsTransaction(t *testing.T) {
 				o := openDurable(t, filepath.Join(t.TempDir(), "db"))
 				defer mustCloseOpened(t, o)
 				pg := o.Paged()
-				g := pg.LPG()
+				g := lpgOf(pg)
 				var h uint64
 				if err := pg.WriteImplicit(ctx, func(bw lpg.BackendWriter[int, int64]) error {
 					a, err := bw.MergeNode(ctx, 1)

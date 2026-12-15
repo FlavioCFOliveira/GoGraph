@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
@@ -279,7 +279,7 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
 	if err := g.awaitSnapshotsFrom(ctx, ts); err != nil {
 		return err
 	}
-	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v lpg.PropertyValue) error {
+	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
 		return tx.insertEntry(ctx, p, v, ent)
 	}); err != nil {
 		return err
@@ -387,7 +387,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		}
 	}()
 	var key []byte
-	err = g.scanEntities(ctx, pd, snap, 0, 0, func(id uint64, v lpg.PropertyValue) error {
+	err = g.scanEntities(ctx, pd, snap, 0, 0, func(id uint64, v value.PropertyValue) error {
 		var flags btree.EntryFlags
 		var kerr error
 		key, flags, kerr = index.AppendEntryKey(key[:0], v, id)
@@ -429,7 +429,7 @@ func sortChunk(pool *memtrack.Pool) int64 {
 // [from, to) (to = 0: no bound), that carries pd's token and holds pd's
 // property at snapshot s, in ascending id order. Nodes and relationships
 // are read through the kernel's scan cursors (BulkRead ring).
-func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc.Snapshot, from, to uint64, fn func(id uint64, v lpg.PropertyValue) error) error {
+func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc.Snapshot, from, to uint64, fn func(id uint64, v value.PropertyValue) error) error {
 	k := g.c.Kernel
 	pc := k.PropertyCursor()
 	defer pc.Close()
@@ -503,7 +503,7 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 // belongs to a transaction that started after the caller's wait, whose own
 // maintenance covers it). A batch Update re-runs scans its range again at
 // its new snapshot.
-func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn func(ctx context.Context, tx *Tx[N, W], id uint64, v lpg.PropertyValue) error) error {
+func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn func(ctx context.Context, tx *Tx[N, W], id uint64, v value.PropertyValue) error) error {
 	hw := g.c.Kernel.NodeIDHighWater()
 	if pd.Entity == index.EntityRel {
 		hw = g.c.RelIDs.HighWater()
@@ -511,7 +511,7 @@ func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn 
 	for from := uint64(0); from < hw; from += buildBatchIDs {
 		to := min(from+buildBatchIDs, hw)
 		if err := g.Update(ctx, func(tx *Tx[N, W]) error {
-			return g.scanEntities(ctx, pd, tx.Snapshot(), from, to, func(id uint64, v lpg.PropertyValue) error {
+			return g.scanEntities(ctx, pd, tx.Snapshot(), from, to, func(id uint64, v value.PropertyValue) error {
 				return fn(ctx, tx, id, v)
 			})
 		}); err != nil {
@@ -629,7 +629,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	pd := index.PropDef{Token: k.Token, PropKey: k.PropKey, Entity: k.Entity}
 	if k.Kind == index.ConstraintUnique {
 		pd.TreeID = k.Index.Def().TreeID
-		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v lpg.PropertyValue) error {
+		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
 			return tx.insertEntry(ctx, k.Index, v, ent)
 		}); err != nil {
 			return err

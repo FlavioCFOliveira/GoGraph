@@ -379,8 +379,6 @@ func TestStore_RefusesWhatThePagedModelCannotExpress(t *testing.T) {
 		{"CreatePropertyTypeConstraint", func(tx *txn.Tx[string, int64]) error {
 			return tx.CreatePropertyTypeConstraint("A", "v", "t", "INTEGER")
 		}, nil},
-		{"CommitWALOnly", func(*txn.Tx[string, int64]) error { return nil },
-			func(tx *txn.Tx[string, int64]) error { return tx.CommitWALOnly(1) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -400,10 +398,6 @@ func TestStore_RefusesWhatThePagedModelCannotExpress(t *testing.T) {
 			}
 			sameLines(t, c.name, want, readState(t, e.g).lines)
 		})
-	}
-	// An empty WAL-only commit has nothing to refuse.
-	if err := e.s.Begin().CommitWALOnly(1); err != nil {
-		t.Fatalf("empty CommitWALOnly = %v, want nil", err)
 	}
 }
 
@@ -605,14 +599,14 @@ func TestNewStore_Wiring(t *testing.T) {
 		t.Fatal("NewStore(nil) = nil error")
 	}
 	e := openEnv(t)
-	if _, err := pagedcommit.NewStore(e.g, txn.Options[string, int64]{}, 0); err == nil {
+	if _, err := pagedcommit.NewStore(e.lg, txn.Options[string, int64]{}, 0); err == nil {
 		t.Fatal("NewStore without a codec = nil error")
 	}
 	if !e.s.IsPaged() {
 		t.Fatal("IsPaged = false")
 	}
-	if e.s.Graph() != e.g.LPG() {
-		t.Fatal("Store.Graph is not the paged graph's lpg skeleton")
+	if e.s.Graph() != e.lg {
+		t.Fatal("Store.Graph is not the graph the store was built over")
 	}
 	if err := e.b.CommitOps(t.Context(), nil); err != nil {
 		t.Fatalf("empty CommitOps = %v", err)

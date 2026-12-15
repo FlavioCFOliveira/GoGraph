@@ -84,15 +84,23 @@ func New[N comparable, W any](g *paged.Graph[N, W]) (*Backend[N, W], error) {
 	return &Backend[N, W]{g: g}, nil
 }
 
-// NewStore returns a paged [txn.Store] over g: [txn.NewPagedStore] with g's
-// lpg skeleton, a [Backend] over g and opts. maxTxnOps follows the convention
-// of [txn.NewStoreWithOptionsCapped].
-func NewStore[N comparable, W any](g *paged.Graph[N, W], opts txn.Options[N, W], maxTxnOps int) (*txn.Store[N, W], error) {
-	b, err := New(g)
+// NewStore returns a paged [txn.Store] over g, whose backend must be a
+// *paged.Graph: [txn.NewPagedStore] with g, a [Backend] over that paged graph
+// and opts. maxTxnOps is [txn.DefaultMaxTxnOps] for 0, no cap for
+// [txn.MaxTxnOpsUnlimited], and the cap otherwise.
+func NewStore[N comparable, W any](g *lpg.Graph[N, W], opts txn.Options[N, W], maxTxnOps int) (*txn.Store[N, W], error) {
+	if g == nil {
+		return nil, errNilGraph
+	}
+	pg, ok := g.Backend().(*paged.Graph[N, W])
+	if !ok {
+		return nil, fmt.Errorf("pagedcommit: graph backend %T is not a paged graph", g.Backend())
+	}
+	b, err := New(pg)
 	if err != nil {
 		return nil, err
 	}
-	return txn.NewPagedStore(g.LPG(), b, opts, maxTxnOps)
+	return txn.NewPagedStore(g, b, opts, maxTxnOps)
 }
 
 // CommitOps implements [txn.PagedBackend]: it applies ops in one bounded

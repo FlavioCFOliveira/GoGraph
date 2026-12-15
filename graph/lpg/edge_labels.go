@@ -26,11 +26,9 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabels(src, dst N) []string {
-	if g.bdata != nil {
-		return g.bEdgeLabels(nil, nil, src, dst)
-	}
-	var cs Snapshot // the read position: newest committed (rmp #2965)
-	return g.EdgeLabelsAsOf(src, dst, g.latestCommitted(&cs))
+
+	return g.bEdgeLabels(nil, nil, src, dst)
+
 }
 
 // EdgeLabelsAsOf is [Graph.EdgeLabels] as the edge stood at s. A nil snapshot
@@ -42,18 +40,9 @@ func (g *Graph[N, W]) EdgeLabels(src, dst N) []string {
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsAsOf(src, dst N, s *Snapshot) []string {
-	if g.bdata != nil {
-		return g.bEdgeLabels(s, nil, src, dst)
-	}
-	srcID, ok := g.adj.Mapper().Lookup(src)
-	if !ok {
-		return nil
-	}
-	dstID, ok := g.adj.Mapper().Lookup(dst)
-	if !ok {
-		return nil
-	}
-	return g.EdgeLabelsByIDAsOf(srcID, dstID, s)
+
+	return g.bEdgeLabels(s, nil, src, dst)
+
 }
 
 // EdgeLabelsByID is the NodeID-keyed counterpart of [Graph.EdgeLabels]: it
@@ -78,11 +67,9 @@ func (g *Graph[N, W]) EdgeLabelsAsOf(src, dst N, s *Snapshot) []string {
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
-	if g.bdata != nil {
-		return g.bEdgeLabelsByID(nil, nil, srcID, dstID)
-	}
-	var cs Snapshot // the read position: newest committed (rmp #2965)
-	return g.EdgeLabelsByIDAsOf(srcID, dstID, g.latestCommitted(&cs))
+
+	return g.bEdgeLabelsByID(nil, nil, srcID, dstID)
+
 }
 
 // EdgeLabelsByIDAsOf is [Graph.EdgeLabelsByID] as the edge stood at s.
@@ -92,117 +79,9 @@ func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot) []string {
-	if g.bdata != nil {
-		return g.bEdgeLabelsByID(snap, nil, srcID, dstID)
-	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeLabelShardFor(k)
-	sh.mu.RLock()
-	// Collect the distinct label ids from the inline slots and the overflow
-	// under the shard RLock, then resolve names. A small set deduplicates the
-	// two sources; the common single-label case touches it once.
-	// A pair carries a handful of distinct types; the stack buffer holds the
-	// common case without a per-read allocation (rmp #3106).
-	var idBuf [4]LabelID
-	ids := idBuf[:0]
-	seen := func(lid LabelID) bool {
-		for _, x := range ids {
-			if x == lid {
-				return true
-			}
-		}
-		return false
-	}
-	g.slotLabelsForPair(srcID, dstID, snap, func(lid LabelID) {
-		if !seen(lid) {
-			ids = append(ids, lid)
-		}
-	})
-	for _, lid := range g.overflowLabelsAsOf(sh, k, snap) {
-		if !seen(lid) {
-			ids = append(ids, lid)
-		}
-	}
-	sh.mu.RUnlock()
-	if len(ids) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(ids))
-	for _, lid := range ids {
-		if name, ok := g.reg.Resolve(lid); ok {
-			out = append(out, name)
-		}
-	}
-	return out
-}
 
-// ForEachSlotRelTypeByID streams the relationship types carried by ONE
-// column-typed adjacency slot of the directed pair (srcID → dstID) — the slot
-// whose own label column entry is encoded — invoking visit once per resolved type
-// name. encoded is the raw column value: 0 means the slot carries no inline type.
-//
-// It is the per-SLOT counterpart of [Graph.ForEachEdgeLabelByID], which streams
-// the pair's whole derived union. A caller that must decide what ONE parallel edge
-// is typed as cannot use the union: on a multigraph pair holding one :K edge and
-// one untyped edge the union reports :K for both, so a pattern `()-[r:K]->()`
-// matched twice where once was correct (rmp #2258).
-//
-// A column-typed slot carries its own inline type plus every type in the pair's
-// overflow list. Overflow holds a type [Graph.SetEdgeLabel] could not place
-// per-slot because no slot was free; SetEdgeLabel names the PAIR, so such a type
-// belongs to every column-typed slot of it. Nothing else is visited — in
-// particular, no sibling slot's inline type — which is what makes the answer
-// per-slot.
-//
-// This is the accessor for a slot whose type is NOT recorded against a stable
-// per-edge handle. When a handle record exists it is authoritative for that slot
-// and [Graph.EdgeLabelsByHandleID] is the accessor to use; see
-// [Graph.slotCarriesType], which applies the same precedence.
-//
-// Names are resolved and visited after the edge-label shard read lock is
-// released, exactly as ForEachEdgeLabelByID does, so visit may safely read the
-// graph. It allocates nothing when the pair has no overflow, which is the case for
-// every Cypher-built graph.
-//
-// ForEachSlotRelTypeByID is safe for concurrent use.
-//
-// It reads the newest COMMITTED state: a version no transaction has published
-// is stepped back over (rmp #2965, round 5). A transaction reads its own
-// writes through [Graph.WriterViewOf].
-func (g *Graph[N, W]) ForEachSlotRelTypeByID(srcID, dstID graph.NodeID, encoded uint32, visit func(name string)) {
-	var cs Snapshot // the read position: newest committed (rmp #2965)
-	g.ForEachSlotRelTypeByIDAsOf(srcID, dstID, encoded, g.latestCommitted(&cs), visit)
-}
+	return g.bEdgeLabelsByID(snap, nil, srcID, dstID)
 
-// ForEachSlotRelTypeByIDAsOf is [Graph.ForEachSlotRelTypeByID] as the pair's
-// overflow stood at snap.
-//
-// Safe for concurrent use.
-func (g *Graph[N, W]) ForEachSlotRelTypeByIDAsOf(srcID, dstID graph.NodeID, encoded uint32, snap *Snapshot, visit func(name string)) {
-	own, hasOwn := decodeSlotLabel(encoded)
-	var extra []LabelID
-	if g.edgeLabelOverflowActive.Load() != 0 || (snap != nil && g.edgeLabelVersionActive.Load() != 0) {
-		k := edgeKey{src: srcID, dst: dstID}
-		sh := g.edgeLabelShardFor(k)
-		sh.mu.RLock()
-		for _, lid := range g.overflowLabelsAsOf(sh, k, snap) {
-			if hasOwn && lid == own {
-				continue
-			}
-			extra = append(extra, lid)
-		}
-		sh.mu.RUnlock()
-	}
-	if hasOwn {
-		if name, ok := g.reg.Resolve(own); ok {
-			visit(name)
-		}
-	}
-	for _, lid := range extra {
-		if name, ok := g.reg.Resolve(lid); ok {
-			visit(name)
-		}
-	}
 }
 
 // ForEachEdgeLabelByID streams the distinct labels of the directed edge (src,
@@ -224,12 +103,9 @@ func (g *Graph[N, W]) ForEachSlotRelTypeByIDAsOf(srcID, dstID graph.NodeID, enco
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func(name string)) {
-	if g.bdata != nil {
-		bVisitLabels(g.bEdgeLabelsByID(nil, nil, srcID, dstID), visit)
-		return
-	}
-	var cs Snapshot // the read position: newest committed (rmp #2965)
-	g.ForEachEdgeLabelByIDAsOf(srcID, dstID, g.latestCommitted(&cs), visit)
+
+	bVisitLabels(g.bEdgeLabelsByID(nil, nil, srcID, dstID), visit)
+
 }
 
 // ForEachEdgeLabelByIDAsOf is [Graph.ForEachEdgeLabelByID] as the edge stood at
@@ -240,36 +116,7 @@ func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgeLabelByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string)) {
-	if g.bdata != nil {
-		bVisitLabels(g.bEdgeLabelsByID(snap, nil, srcID, dstID), visit)
-		return
-	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeLabelShardFor(k)
-	sh.mu.RLock()
-	var ids []LabelID
-	seen := func(lid LabelID) bool {
-		for _, x := range ids {
-			if x == lid {
-				return true
-			}
-		}
-		return false
-	}
-	g.slotLabelsForPair(srcID, dstID, snap, func(lid LabelID) {
-		if !seen(lid) {
-			ids = append(ids, lid)
-		}
-	})
-	for _, lid := range g.overflowLabelsAsOf(sh, k, snap) {
-		if !seen(lid) {
-			ids = append(ids, lid)
-		}
-	}
-	sh.mu.RUnlock()
-	for _, lid := range ids {
-		if name, ok := g.reg.Resolve(lid); ok {
-			visit(name)
-		}
-	}
+
+	bVisitLabels(g.bEdgeLabelsByID(snap, nil, srcID, dstID), visit)
+
 }

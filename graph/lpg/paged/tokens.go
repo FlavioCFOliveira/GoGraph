@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // Tokens maps names to the identifiers the in-memory engine's registries use
-// (lpg.LabelID, lpg.PropertyKeyID), delegating to the store's token store
+// (value.LabelID, value.PropertyKeyID), delegating to the store's token store
 // (task 3417, NOTE 4552): token ids start at 1 (record.FirstTokenID) and lpg
-// ids at 0, so lpg id = token id − 1. Relationship types use lpg.LabelID, as
+// ids at 0, so lpg id = token id − 1. Relationship types use value.LabelID, as
 // the in-memory engine's edge labels do. Unlike the in-memory registries,
 // every method takes a context and returns the store's errors.
 //
@@ -69,56 +69,56 @@ func (t Tokens) name(ctx context.Context, kind record.TokenKind, id uint32) (str
 }
 
 // Label returns the lpg id of label name; false when it was never created.
-func (t Tokens) Label(ctx context.Context, name string) (lpg.LabelID, bool, error) {
+func (t Tokens) Label(ctx context.Context, name string) (value.LabelID, bool, error) {
 	id, ok, err := t.lookup(ctx, record.TokenLabel, name)
-	return lpg.LabelID(id), ok, err
+	return value.LabelID(id), ok, err
 }
 
 // InternLabel returns the lpg id of label name, creating it when new.
-func (t Tokens) InternLabel(ctx context.Context, name string) (lpg.LabelID, error) {
+func (t Tokens) InternLabel(ctx context.Context, name string) (value.LabelID, error) {
 	id, err := t.intern(ctx, record.TokenLabel, name)
-	return lpg.LabelID(id), err
+	return value.LabelID(id), err
 }
 
 // LabelName returns the name of label id.
-func (t Tokens) LabelName(ctx context.Context, id lpg.LabelID) (string, bool, error) {
+func (t Tokens) LabelName(ctx context.Context, id value.LabelID) (string, bool, error) {
 	return t.name(ctx, record.TokenLabel, uint32(id))
 }
 
 // RelType returns the lpg id of relationship type name; false when it was
 // never created.
-func (t Tokens) RelType(ctx context.Context, name string) (lpg.LabelID, bool, error) {
+func (t Tokens) RelType(ctx context.Context, name string) (value.LabelID, bool, error) {
 	id, ok, err := t.lookup(ctx, record.TokenRelType, name)
-	return lpg.LabelID(id), ok, err
+	return value.LabelID(id), ok, err
 }
 
 // InternRelType returns the lpg id of relationship type name, creating it
 // when new.
-func (t Tokens) InternRelType(ctx context.Context, name string) (lpg.LabelID, error) {
+func (t Tokens) InternRelType(ctx context.Context, name string) (value.LabelID, error) {
 	id, err := t.intern(ctx, record.TokenRelType, name)
-	return lpg.LabelID(id), err
+	return value.LabelID(id), err
 }
 
 // RelTypeName returns the name of relationship type id.
-func (t Tokens) RelTypeName(ctx context.Context, id lpg.LabelID) (string, bool, error) {
+func (t Tokens) RelTypeName(ctx context.Context, id value.LabelID) (string, bool, error) {
 	return t.name(ctx, record.TokenRelType, uint32(id))
 }
 
 // PropertyKey returns the lpg id of property key name; false when it was
 // never created.
-func (t Tokens) PropertyKey(ctx context.Context, name string) (lpg.PropertyKeyID, bool, error) {
+func (t Tokens) PropertyKey(ctx context.Context, name string) (value.PropertyKeyID, bool, error) {
 	id, ok, err := t.lookup(ctx, record.TokenPropKey, name)
-	return lpg.PropertyKeyID(id), ok, err
+	return value.PropertyKeyID(id), ok, err
 }
 
 // InternPropertyKey returns the lpg id of property key name, creating it when
 // new.
-func (t Tokens) InternPropertyKey(ctx context.Context, name string) (lpg.PropertyKeyID, error) {
+func (t Tokens) InternPropertyKey(ctx context.Context, name string) (value.PropertyKeyID, error) {
 	id, err := t.intern(ctx, record.TokenPropKey, name)
-	return lpg.PropertyKeyID(id), err
+	return value.PropertyKeyID(id), err
 }
 
 // PropertyKeyName returns the name of property key id.
-func (t Tokens) PropertyKeyName(ctx context.Context, id lpg.PropertyKeyID) (string, bool, error) {
+func (t Tokens) PropertyKeyName(ctx context.Context, id value.PropertyKeyID) (string, bool, error) {
 	return t.name(ctx, record.TokenPropKey, uint32(id))
 }

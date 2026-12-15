@@ -9,7 +9,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -20,7 +20,7 @@ import (
 // and value. It is a plain value.
 type Property struct {
 	Key   string
-	Value lpg.PropertyValue
+	Value value.PropertyValue
 }
 
 // maxRetainedScratch bounds the bytes a pooled transaction keeps in one
@@ -102,7 +102,7 @@ type nodeEdit struct {
 	addLabel    uint32
 	removeLabel uint32
 	propKey     uint32
-	propVal     lpg.PropertyValue
+	propVal     value.PropertyValue
 	setProp     bool
 	removeProp  bool
 }
@@ -395,7 +395,7 @@ func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e 
 // spliceBlock is the body of spliceProps: dst receives the new block of old
 // with key set to v (set) or removed (!set); keep receives dst's final
 // buffer for reuse. replaced reports that old held key.
-func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v lpg.PropertyValue, set bool, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
+func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v value.PropertyValue, set bool, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
 	it := record.NewPropIter(old)
 	inserted := false
 	for it.Next() {
@@ -665,7 +665,7 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 
 // SetNodeProperty sets property key of node id to v. The installed schema
 // validator (validate.go) runs before anything is written.
-func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) (err error) {
+func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) (err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
@@ -678,7 +678,7 @@ func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v
 
 // setNodeProperty is SetNodeProperty after validation; it still refuses a
 // zero value (CreateNode's properties reach it directly).
-func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
+func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) error {
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}

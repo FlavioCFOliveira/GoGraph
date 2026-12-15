@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 func TestParse_CanonicalAndSynonyms(t *testing.T) {
@@ -69,34 +69,34 @@ func TestParse_Rejected(t *testing.T) {
 
 func TestType_Accepts(t *testing.T) {
 	t.Parallel()
-	ints := lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1), lpg.Int64Value(2)})
-	mixed := lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1), lpg.StringValue("x")})
-	empty := lpg.ListValue(nil)
-	date := lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDate, Days: 3})
-	dur := lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDuration, Days: 3})
+	ints := value.ListValue([]value.PropertyValue{value.Int64Value(1), value.Int64Value(2)})
+	mixed := value.ListValue([]value.PropertyValue{value.Int64Value(1), value.StringValue("x")})
+	empty := value.ListValue(nil)
+	date := value.TemporalValue(value.Temporal{Kind: value.TemporalDate, Days: 3})
+	dur := value.TemporalValue(value.Temporal{Kind: value.TemporalDuration, Days: 3})
 	cases := []struct {
 		typ  string
-		v    lpg.PropertyValue
+		v    value.PropertyValue
 		want bool
 	}{
-		{"INTEGER", lpg.Int64Value(1), true},
-		{"INTEGER", lpg.Float64Value(1), false},
-		{"INTEGER", lpg.StringValue("1"), false},
-		{"INTEGER", lpg.PropertyValue{}, true},
-		{"INTEGER | FLOAT", lpg.Float64Value(1.5), true},
-		{"STRING", lpg.StringValue(""), true},
-		{"BOOLEAN", lpg.BoolValue(false), true},
+		{"INTEGER", value.Int64Value(1), true},
+		{"INTEGER", value.Float64Value(1), false},
+		{"INTEGER", value.StringValue("1"), false},
+		{"INTEGER", value.PropertyValue{}, true},
+		{"INTEGER | FLOAT", value.Float64Value(1.5), true},
+		{"STRING", value.StringValue(""), true},
+		{"BOOLEAN", value.BoolValue(false), true},
 		{"DATE", date, true},
 		{"DATE", dur, false},
 		{"DURATION", dur, true},
-		{"POINT", lpg.PointValue(lpg.Point{}), true},
+		{"POINT", value.PointValue(value.Point{}), true},
 		{"LIST<INTEGER NOT NULL>", ints, true},
 		{"LIST<INTEGER NOT NULL>", mixed, false},
 		{"LIST<STRING NOT NULL>", ints, false},
 		{"LIST<STRING NOT NULL>", empty, true},
 		{"INTEGER", empty, false},
 		{"INTEGER", ints, false},
-		{"STRING", lpg.BytesValue([]byte("x")), false},
+		{"STRING", value.BytesValue([]byte("x")), false},
 	}
 	for _, tc := range cases {
 		if got := MustParse(tc.typ).Accepts(tc.v); got != tc.want {
@@ -108,15 +108,15 @@ func TestType_Accepts(t *testing.T) {
 func TestValueTypeName(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		v    lpg.PropertyValue
+		v    value.PropertyValue
 		want string
 	}{
-		{lpg.Int64Value(1), "INTEGER"},
-		{lpg.StringValue("s"), "STRING"},
-		{lpg.ListValue([]lpg.PropertyValue{lpg.Float64Value(1)}), "LIST<FLOAT NOT NULL>"},
-		{lpg.ListValue([]lpg.PropertyValue{lpg.Float64Value(1), lpg.Int64Value(1)}), "LIST<ANY>"},
-		{lpg.ListValue(nil), "LIST<NOTHING>"},
-		{lpg.BytesValue(nil), "ANY"},
+		{value.Int64Value(1), "INTEGER"},
+		{value.StringValue("s"), "STRING"},
+		{value.ListValue([]value.PropertyValue{value.Float64Value(1)}), "LIST<FLOAT NOT NULL>"},
+		{value.ListValue([]value.PropertyValue{value.Float64Value(1), value.Int64Value(1)}), "LIST<ANY>"},
+		{value.ListValue(nil), "LIST<NOTHING>"},
+		{value.BytesValue(nil), "ANY"},
 	}
 	for _, tc := range cases {
 		if got := ValueTypeName(tc.v); got != tc.want {

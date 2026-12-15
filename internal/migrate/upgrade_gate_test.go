@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -83,14 +84,15 @@ func restampControl(t *testing.T, dir string, v uint16) {
 func TestMigrateUpgradeGate(t *testing.T) {
 	t.Parallel()
 	kinds := []struct {
-		kind  legacyKind
-		dense bool
+		kind     legacyKind
+		dense    bool
+		needsOld bool // refused with ErrTailNeedsOldRecovery (D641)
 	}{
-		{kind: legacyKind{name: "v4 tail", frameVersion: 4, snapshot: true, tail: true}},
-		{kind: legacyKind{name: "v3 tail", frameVersion: 3, snapshot: true, tail: true}},
-		{kind: legacyKind{name: "snapshot only", frameVersion: 4, snapshot: true}, dense: true},
-		{kind: legacyKind{name: "WAL only", frameVersion: 4, tail: true}},
-		{kind: legacyKind{name: "tail changes constraints", frameVersion: 4, snapshot: true, tail: true, tailConstraint: true}},
+		{kind: legacyKind{name: "v4 tail", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true}},
+		{kind: legacyKind{name: "v3 tail", slug: "v3-tail", frameVersion: 3, snapshot: true, tail: true}},
+		{kind: legacyKind{name: "snapshot only", slug: "snapshot-only", frameVersion: 4, snapshot: true}, dense: true},
+		{kind: legacyKind{name: "WAL only", slug: "wal-only", frameVersion: 4, tail: true}, needsOld: true},
+		{kind: legacyKind{name: "tail changes constraints", slug: "tail-changes-constraints", frameVersion: 4, snapshot: true, tail: true, tailConstraint: true}, needsOld: true},
 	}
 	for _, tc := range kinds {
 		t.Run(tc.kind.name, func(t *testing.T) {
@@ -98,7 +100,14 @@ func TestMigrateUpgradeGate(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "store")
 			m := writeLegacy(t, dir, tc.kind)
 			openLegacyRefused(t, dir, wal.ControlVersion)
-			if _, err := migrateDir(context.Background(), dir); err != nil {
+			_, err := migrateDir(context.Background(), dir)
+			if tc.needsOld {
+				if !errors.Is(err, migrate.ErrTailNeedsOldRecovery) {
+					t.Fatalf("Migrate = %v, want ErrTailNeedsOldRecovery", err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("Migrate: %v", err)
 			}
 			assertMigrated(t, dir, m, tc.dense)
@@ -107,14 +116,14 @@ func TestMigrateUpgradeGate(t *testing.T) {
 	t.Run("control version 1", func(t *testing.T) {
 		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "store")
-		writeLegacy(t, dir, legacyKind{name: "v4", frameVersion: 4, snapshot: true, tail: true})
+		writeLegacy(t, dir, legacyKind{name: "v4", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true})
 		restampControl(t, dir, wal.ControlVersionLegacy)
 		openLegacyRefused(t, dir, wal.ControlVersionLegacy)
 	})
 	t.Run("WAL without a control file", func(t *testing.T) {
 		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "store")
-		writeLegacy(t, dir, legacyKind{name: "v4", frameVersion: 4, snapshot: true, tail: true})
+		writeLegacy(t, dir, legacyKind{name: "v4", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true})
 		if err := os.Remove(controlPath(dir)); err != nil {
 			t.Fatal(err)
 		}

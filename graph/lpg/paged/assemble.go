@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -712,7 +711,7 @@ func (c *Components) assembleMetrics(o *Options) error {
 			budget.Publish,
 			func() {
 				w := writes.Load()
-				lpg.PublishWriteCounts(&w)
+				publishWriteCounts(&w)
 			},
 			admit.publish,
 		},

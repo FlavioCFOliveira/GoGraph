@@ -8,7 +8,7 @@ package record
 //
 // The Cypher engine gives every node a CREATE or MERGE makes a hidden key
 // "__cx_<infix><hex>" whose value it draws from a per-graph sequence
-// (graph/lpg.KeySequence). A sequence that restarts from the live keys after a
+// (graph/value.KeySequence). A sequence that restarts from the live keys after a
 // reopen hands a deleted node's key out again. This counter makes the
 // sequence's bound durable: no value above [SynthKeyCounter.HighWater] has been
 // handed out, and a value is handed out only after a record raising the

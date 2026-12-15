@@ -9,7 +9,6 @@ import (
 	"io"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -62,20 +61,6 @@ var ErrTombstonesCorrupted = errors.New("snapshot: tombstones.bin corrupted")
 // live [lpg.Graph] via [ApplyTombstonesToGraph].
 type TombstonesReadback struct {
 	IDs []graph.NodeID
-}
-
-// WriteTombstones serialises g's current tombstone set (the NodeIDs removed
-// via [lpg.Graph.RemoveNode]) into w in the tombstones.bin format. It
-// returns the number of bytes written and the CRC32C of the serialised
-// payload — both stored in the manifest's [FileEntry] for the component so
-// [LoadSnapshotFull] can verify integrity at load time.
-//
-// The CRC32C covers the entire on-disk file, including the magic header,
-// matching the labels.bin / properties.bin discipline. The id list is
-// emitted in ascending order ([lpg.Graph.TombstonedIDs] sorts it) so the
-// component is deterministic across writes of the same logical state.
-func WriteTombstones[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, err error) {
-	return WriteTombstonesFrom(w, g.TombstonedIDsAsOf(at))
 }
 
 // WriteTombstonesFrom is [WriteTombstones] over an ALREADY-COMPUTED dead set.
@@ -189,27 +174,4 @@ func ReadTombstones(r io.Reader) (TombstonesReadback, error) {
 		ids = append(ids, graph.NodeID(id))
 	}
 	return TombstonesReadback{IDs: ids}, nil
-}
-
-// ApplyTombstonesToGraph replays rb into a live g, re-tombstoning every
-// NodeID the snapshot recorded as removed. It must run AFTER the snapshot
-// nodes are loaded (mapper + CSR) so the ids it restores reference the same
-// stable slots; it re-tombstones by id directly via
-// [lpg.Graph.RestoreTombstones] and so does not require the natural keys to
-// be resolvable.
-//
-// A later WAL re-create (OpAddNode) for any of these ids still revives it,
-// preserving the chronology of a delete→recreate cycle that straddles the
-// snapshot boundary.
-//
-// It returns the error [lpg.Graph.RestoreTombstones] reports —
-// [lpg.ErrIndexedRawWrite] when g already has a secondary index registered,
-// which recovery never does because it applies the snapshot to a graph it has
-// just constructed.
-func ApplyTombstonesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb TombstonesReadback) error {
-	defer metrics.Time("store.snapshot.ApplyTombstonesToGraph").Stop()
-	if len(rb.IDs) == 0 {
-		return nil
-	}
-	return g.RestoreTombstones(rb.IDs)
 }

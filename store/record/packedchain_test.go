@@ -9,7 +9,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 func TestPackedHeadBytes(t *testing.T) {
@@ -107,8 +107,8 @@ func (s *fakeSpiller) SpillValue(_ context.Context, data []byte) (ChainRef, erro
 
 func TestCountPackedChainsAndBudget(t *testing.T) {
 	ctx := context.Background()
-	big := lpg.StringValue(string(make([]byte, 2000)))
-	props := []Prop{{Key: 1, Value: big}, {Key: 2, Value: lpg.Int64Value(4)}, {Key: 3, Value: big}, {Key: 4, Value: big}}
+	big := value.StringValue(string(make([]byte, 2000)))
+	props := []Prop{{Key: 1, Value: big}, {Key: 2, Value: value.Int64Value(4)}, {Key: 3, Value: big}, {Key: 4, Value: big}}
 	block, err := EncodeProps(ctx, nil, props, &fakeSpiller{})
 	if err != nil {
 		t.Fatal(err)

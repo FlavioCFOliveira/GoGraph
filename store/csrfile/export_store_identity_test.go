@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
@@ -16,7 +16,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // identityStore is a paged store holding a shape, with labels "Even" and
@@ -32,13 +31,9 @@ type identityStore struct {
 func openIdentityStore(t *testing.T, sh shapegen.Shape[int, int64], weighted bool, wc record.WeightCopy) identityStore {
 	t.Helper()
 	ctx := context.Background()
-	lg, err := sh.Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("%s: %v", sh.Name(), err)
-	}
-	cfg := paged.Config[int, int64]{Codec: txn.NewIntCodec(), Weightless: !weighted}
+	cfg := paged.Config[int, int64]{Codec: codec.Int(), Weightless: !weighted}
 	if weighted {
-		cfg.WeightCodec = txn.NewInt64WeightCodec()
+		cfg.WeightCodec = codec.Int64Weight()
 	}
 	g, err := paged.OpenInMemory(ctx, cfg, &paged.Options{WeightCopy: wc, PageCacheBytes: 4 << 20})
 	if err != nil {
@@ -49,7 +44,7 @@ func openIdentityStore(t *testing.T, sh shapegen.Shape[int, int64], weighted boo
 			t.Errorf("Close: %v", err)
 		}
 	})
-	adj := lg.AdjList()
+	adj := shapeAdj(t, sh)
 	m := adj.Mapper()
 	err = g.Update(ctx, func(tx *paged.Tx[int, int64]) error {
 		ids := map[graph.NodeID]uint64{}
@@ -203,7 +198,7 @@ func TestExportFromStoreIdentity(t *testing.T) {
 		{name: "label-three-type-B", labels: []string{"Three"}, types: []string{"B"}},
 		{name: "unknown", labels: []string{"Missing"}},
 	}
-	int64Dec := txn.NewInt64WeightCodec()
+	int64Dec := codec.Int64Weight()
 	buildDec := func(b []byte) (int64, error) { w, _, err := int64Dec.Decode(b); return w, err }
 	for _, sh := range shapes {
 		for _, mode := range []struct {

@@ -114,9 +114,10 @@ type constructorBuilder[N comparable, W any] interface {
 	buildWith(newGraph GraphConstructor[N, W], cfg adjlist.Config) (*lpg.Graph[N, W], error)
 }
 
-// newLPG is the default [GraphConstructor]: the in-memory engine of [lpg.New].
+// newLPG is the default [GraphConstructor]: [lpg.New] with the codec of the
+// key and weight types (newgraph.go).
 func newLPG[N comparable, W any](cfg adjlist.Config) (*lpg.Graph[N, W], error) {
-	return lpg.New[N, W](cfg), nil
+	return newGraph[N, W](cfg)
 }
 
 // BuildWith builds s exactly as s.Build(cfg) does, but into the graph that
@@ -286,7 +287,7 @@ func (NilShape) Name() string { return "nil" }
 
 // Build returns an empty LPG specialised on (string, int64).
 func (NilShape) Build(cfg adjlist.Config) (*lpg.Graph[string, int64], error) {
-	return lpg.New[string, int64](cfg), nil
+	return newGraph[string, int64](cfg)
 }
 
 // buildWith returns the empty graph newGraph constructs; see [BuildWith].

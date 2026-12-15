@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -39,7 +39,7 @@ func sameStatementChain(ctx context.Context, t *testing.T, g *paged.Graph[int, f
 			return err
 		}
 		tx.NextStatement()
-		return tx.SetNodeProperty(ctx, id, "p", lpg.Int64Value(0))
+		return tx.SetNodeProperty(ctx, id, "p", value.Int64Value(0))
 	})
 	if err != nil {
 		t.Fatalf("base commit: %v", err)
@@ -67,8 +67,8 @@ func sameStatementChain(ctx context.Context, t *testing.T, g *paged.Graph[int, f
 }
 
 // sameStatementValue is an out-of-line string value depending on i.
-func sameStatementValue(i int) lpg.PropertyValue {
-	return lpg.StringValue(strconv.Itoa(i) + strings.Repeat("v", record.BigValueBytes))
+func sameStatementValue(i int) value.PropertyValue {
+	return value.StringValue(strconv.Itoa(i) + strings.Repeat("v", record.BigValueBytes))
 }
 
 // newestProps returns a copy of the property block of node id's newest

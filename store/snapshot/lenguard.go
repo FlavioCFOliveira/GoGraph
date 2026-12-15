@@ -72,38 +72,6 @@ const maxStringTableLen = 1 << 20
 // the backstop for any path that reaches capture without passing store/txn.
 const maxPerRecordCount = 1 << 20
 
-// checkSnapshotValueLen rejects an encoded property value whose byte length
-// exceeds what the matching reader accepts ([maxValueLen], 1 GiB).
-//
-// The bound is the READER's cap, not the uint32 prefix's capacity. Aligning on
-// the prefix — the pre-#2743 behaviour — let the writer emit values in
-// [1 GiB, 4 GiB) that no reader in this package would ever load.
-func checkSnapshotValueLen(what string, n int) error {
-	if n > maxValueLen {
-		return errFieldTooLong(what, n, maxValueLen)
-	}
-	return nil
-}
-
-// checkSnapshotStringLen is [checkSnapshotValueLen] for a string-table entry,
-// bounded by [maxStringTableLen] (1 MiB).
-func checkSnapshotStringLen(what string, n int) error {
-	if n > maxStringTableLen {
-		return errFieldTooLong(what, n, maxStringTableLen)
-	}
-	return nil
-}
-
-// checkSnapshotPerRecordCount rejects a per-edge-handle label or property count
-// above [maxPerRecordCount], keeping the writer symmetric with the reader check
-// that replaced the vacuous 1<<40 comparison.
-func checkSnapshotPerRecordCount(what string, n int) error {
-	if n > maxPerRecordCount {
-		return errFieldTooLong(what, n, maxPerRecordCount)
-	}
-	return nil
-}
-
 // errFieldTooLong builds the refusal.
 //
 // It is a separate function, and not the body of the three checks above, so

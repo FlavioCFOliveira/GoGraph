@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -120,8 +120,8 @@ const (
 // Errors of the token store.
 var (
 	// ErrInvalidToken reports an invalid token kind, or a name the store
-	// refuses: longer than lpg.MaxTokenLen bytes (the error also wraps
-	// lpg.ErrTokenTooLong) or not valid UTF-8.
+	// refuses: longer than value.MaxTokenLen bytes (the error also wraps
+	// value.ErrTokenTooLong) or not valid UTF-8.
 	ErrInvalidToken = errors.New("record: invalid token")
 	// ErrTokenSpace reports a kind whose ids are exhausted (MaxTokenID).
 	ErrTokenSpace = errors.New("record: token id space exhausted")
@@ -359,7 +359,7 @@ func (s *TokenStore) Create(ctx context.Context, kind TokenKind, name string) (u
 	if err != nil {
 		return 0, err
 	}
-	if err := lpg.CheckToken(kind.String(), name); err != nil {
+	if err := value.CheckToken(kind.String(), name); err != nil {
 		return 0, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if !utf8.ValidString(name) {
@@ -416,7 +416,7 @@ func (s *TokenStore) create(ctx context.Context, tok Token, hw, newHW uint64) er
 		}
 	}
 	tkey := tokenKey(tok.Kind, tok.ID)
-	value := appendTokenValue(make([]byte, 0, TokenValueHeaderBytes+min(len(tok.Name), TokenNameInlineMaxBytes)+ChainRefBytes), tok, chain, long)
+	tval := appendTokenValue(make([]byte, 0, TokenValueHeaderBytes+min(len(tok.Name), TokenNameInlineMaxBytes)+ChainRefBytes), tok, chain, long)
 	nkey, oversize := tokenNameKey(nil, tok.Kind, tok.Name, tok.ID)
 	var nval [tokenNamesValueBytes]byte
 	binary.LittleEndian.PutUint32(nval[:], tok.ID)
@@ -449,7 +449,7 @@ func (s *TokenStore) create(ctx context.Context, tok Token, hw, newHW uint64) er
 		newHW:   newHW,
 		main:    wal.AppendSysMain(nil, wal.SysTokenCreate, body[:]),
 	}
-	err := s.tokens.Insert(ctx, btree.Entry{Key: tkey[:], Value: value}, lg)
+	err := s.tokens.Insert(ctx, btree.Entry{Key: tkey[:], Value: tval}, lg)
 	switch {
 	case err == nil:
 		return nil
@@ -523,7 +523,7 @@ func (l *tokenCreateLog) LogLeaf(c pagecache.PageChange) error {
 // lookupTree resolves kind/name through TOKEN_NAMES, rechecking the name
 // through TOKENS.
 func (s *TokenStore) lookupTree(ctx context.Context, kind TokenKind, name string) (Token, bool, error) {
-	if len(name) > lpg.MaxTokenLen {
+	if len(name) > value.MaxTokenLen {
 		return Token{}, false, nil
 	}
 	if 1+len(name) > btree.MaxKeyBytes {
@@ -733,7 +733,7 @@ func tokenPrefixSuccessor(p []byte) []byte {
 // 16-byte header, then the name, or its chain reference when chained.
 func appendTokenValue(dst []byte, tok Token, chain ChainRef, chained bool) []byte {
 	var h [TokenValueHeaderBytes]byte
-	binary.LittleEndian.PutUint32(h[0:], uint32(len(tok.Name))) //nolint:gosec // G115: len <= lpg.MaxTokenLen
+	binary.LittleEndian.PutUint32(h[0:], uint32(len(tok.Name))) //nolint:gosec // G115: len <= value.MaxTokenLen
 	if chained {
 		binary.LittleEndian.PutUint16(h[4:], tokenFlagNameChain)
 	}
@@ -782,7 +782,7 @@ func decodeTokenValue(kind TokenKind, v []byte) (tokenValue, error) {
 		return tokenValue{}, corrupt("non-relationship token carries adjacency fields")
 	}
 	rest := v[TokenValueHeaderBytes:]
-	if n > lpg.MaxTokenLen {
+	if n > value.MaxTokenLen {
 		return tokenValue{}, corrupt("token name length above the token limit")
 	}
 	if flags&tokenFlagNameChain != 0 {

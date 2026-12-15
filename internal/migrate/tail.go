@@ -9,7 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
@@ -38,6 +38,11 @@ var (
 	// scan read (another transaction count or end position): the source
 	// changed between the two passes. The paged store must be discarded.
 	ErrTailChanged = errors.New("migrate: the old WAL tail changed after the gate scan")
+	// ErrLegacyMirrorConflict reports a legacy undirected store whose two
+	// directions of one edge hold different values (a property key with two
+	// values, or two different relationship types): a directed relationship has
+	// one value, so the migration refuses the store and leaves it unchanged.
+	ErrLegacyMirrorConflict = errors.New("migrate: legacy undirected edge holds different values in its two directions")
 )
 
 // localHandleBit marks a handle the replay gives a relationship created by the
@@ -76,8 +81,8 @@ type TailConfig[N comparable, W any] struct {
 	Manifest    *snapshot.Manifest
 	WALPath     string
 	SnapshotDir string
-	Constraints []recovery.ConstraintRecord
-	Indexes     []recovery.IndexRecord
+	Constraints []legacylog.ConstraintRecord
+	Indexes     []legacylog.IndexRecord
 	MaxTxnOps   int
 	Legacy      snapshot.LegacyShape
 }
@@ -105,8 +110,8 @@ type TailConfig[N comparable, W any] struct {
 // A TailReport is a plain value; Refs is not safe for concurrent mutation.
 type TailReport struct {
 	Refs             map[uint64][]RelRef
-	Constraints      []recovery.ConstraintRecord
-	Indexes          []recovery.IndexRecord
+	Constraints      []legacylog.ConstraintRecord
+	Indexes          []legacylog.IndexRecord
 	End              int64
 	Txns             int
 	Ops              int
@@ -140,7 +145,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 	refs := make(map[uint64][]RelRef)
 	created := make(map[uint64]struct{})
 	ddl := 0
-	rep, err := scan(ctx, &cfg, func(_ context.Context, t *recovery.TailTxn[N, W]) error {
+	rep, err := scan(ctx, &cfg, func(_ context.Context, t *legacylog.TailTxn[N, W]) error {
 		for i := range t.Ops {
 			op := &t.Ops[i]
 			switch op.Kind {
@@ -254,13 +259,13 @@ func (cfg *TailConfig[N, W]) check() error {
 	return nil
 }
 
-// scan runs one [recovery.ScanTail] over cfg's tail, calling fn per committed
+// scan runs one [legacylog.ScanTail] over cfg's tail, calling fn per committed
 // transaction after the old-semantics check, and classifies the outcome.
-func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn func(context.Context, *recovery.TailTxn[N, W]) error) (TailReport, error) {
-	src, err := recovery.OpenTail(cfg.WALPath, cfg.SnapshotDir, cfg.Manifest)
+func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn func(context.Context, *legacylog.TailTxn[N, W]) error) (TailReport, error) {
+	src, err := legacylog.OpenTail(cfg.WALPath, cfg.SnapshotDir, cfg.Manifest)
 	if err != nil {
-		if errors.Is(err, recovery.ErrForeignSnapshot) || errors.Is(err, recovery.ErrSnapshotTooOld) ||
-			errors.Is(err, recovery.ErrMissingSnapshot) {
+		if errors.Is(err, legacylog.ErrForeignSnapshot) || errors.Is(err, legacylog.ErrSnapshotTooOld) ||
+			errors.Is(err, legacylog.ErrMissingSnapshot) {
 			return TailReport{}, fmt.Errorf("%w: %w", ErrTailNotClean, err)
 		}
 		return TailReport{}, fmt.Errorf("migrate: open old WAL: %w", err)
@@ -278,10 +283,10 @@ func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn fu
 	case cfg.Manifest != nil && !positioned:
 		needsOld = "snapshot records no WAL redo position"
 	}
-	res, err := recovery.ScanTail(ctx, src, recovery.TailOptions[N, W]{
+	res, err := legacylog.ScanTail(ctx, src, legacylog.TailOptions[N, W]{
 		Codec: cfg.Codec, WeightCodec: cfg.WeightCodec, MaxTxnOps: cfg.MaxTxnOps,
 		Constraints: cfg.Constraints, Indexes: cfg.Indexes,
-	}, func(ctx context.Context, t *recovery.TailTxn[N, W]) error {
+	}, func(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
 		if needsOld != "" {
 			return fmt.Errorf("%w: %s, committed transaction at WAL frame %d", ErrTailNeedsOldRecovery, needsOld, t.Frame)
 		}
@@ -328,7 +333,7 @@ type replayer[N comparable, W any] struct {
 }
 
 // commit replays one old committed transaction as one paged transaction.
-func (r *replayer[N, W]) commit(ctx context.Context, t *recovery.TailTxn[N, W]) error {
+func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

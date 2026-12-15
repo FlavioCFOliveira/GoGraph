@@ -103,17 +103,6 @@ func NewPagedStore[N comparable, W any](g *lpg.Graph[N, W], backend PagedBackend
 // ([NewPagedStore]). It is fixed at construction and safe from any goroutine.
 func (s *Store[N, W]) IsPaged() bool { return s.paged != nil }
 
-// nextEdgeHandle mints the handle [Tx.AddEdge] records: from the graph's
-// monotone counter on an in-memory store, a transaction-local handle
-// ([localHandleBit]) on a paged store.
-func (t *Tx[N, W]) nextEdgeHandle() uint64 {
-	if t.store.paged != nil {
-		t.localHandles++
-		return localHandleBit | t.localHandles
-	}
-	return t.store.g.NextEdgeHandle()
-}
-
 // commitPaged is the commit of a paged store: refuse an over-cap buffer, then
 // hand the buffer to the backend, which applies and commits it as one storage
 // transaction. The caller has marked nothing; the transaction ends here
@@ -133,4 +122,12 @@ func (t *Tx[N, W]) commitPaged(ctx context.Context) error {
 	clear(t.ops)
 	t.ops = t.ops[:0]
 	return err
+}
+
+// nextEdgeHandle returns a transaction-local handle for a relationship this
+// transaction creates: the high bit marks it local, and the paged commit maps
+// it to the record id the store assigns.
+func (t *Tx[N, W]) nextEdgeHandle() uint64 {
+	t.localHandles++
+	return localHandleBit | t.localHandles
 }

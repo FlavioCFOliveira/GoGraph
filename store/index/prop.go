@@ -7,7 +7,7 @@ import (
 	"math"
 	"sync/atomic"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -51,7 +51,7 @@ func (p *PropIndex) Def() PropDef { return p.def }
 // fails with an error wrapping record.ErrInvalidValue for a value the property
 // store refuses, btree.ErrTreeDropped once the index is dropped, and the
 // errors of the undo handle, the tree and the WAL.
-func (p *PropIndex) Insert(ctx context.Context, w *Writer, v lpg.PropertyValue, id uint64) error {
+func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue, id uint64) error {
 	if w == nil {
 		return ErrInvalidConfig
 	}
@@ -86,7 +86,7 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v lpg.PropertyValue, 
 //
 // A Bound is a plain value and safe for concurrent reads.
 type Bound struct {
-	Value     lpg.PropertyValue
+	Value     value.PropertyValue
 	Exclusive bool
 }
 
@@ -124,19 +124,19 @@ const (
 // seekGroup returns the group of v and the temporal kind of a temporal; ok is
 // false for a kind openCypher does not order (byte arrays, lists, points,
 // durations).
-func seekGroup(v lpg.PropertyValue) (group, lpg.TemporalKind, bool) {
+func seekGroup(v value.PropertyValue) (group, value.TemporalKind, bool) {
 	switch v.Kind() {
-	case lpg.PropInt64, lpg.PropFloat64:
+	case value.PropInt64, value.PropFloat64:
 		return groupNumeric, 0, true
-	case lpg.PropString:
+	case value.PropString:
 		return groupString, 0, true
-	case lpg.PropBool:
+	case value.PropBool:
 		return groupBool, 0, true
-	case lpg.PropTime:
+	case value.PropTime:
 		return groupTime, 0, true
-	case lpg.PropTemporal:
+	case value.PropTemporal:
 		t, _ := v.Temporal()
-		if t.Kind == lpg.TemporalDuration {
+		if t.Kind == value.TemporalDuration {
 			return groupNone, 0, false
 		}
 		return groupTemporal, t.Kind, true
@@ -151,17 +151,17 @@ func seekGroup(v lpg.PropertyValue) (group, lpg.TemporalKind, bool) {
 // (D9a). Ids come in ascending order within each numeric kind. It fails with
 // ErrUnsupportedSeek for a list holding numbers and with an error wrapping
 // record.ErrInvalidValue for a value the property store refuses.
-func (p *PropIndex) SeekEqual(ctx context.Context, v lpg.PropertyValue, s mvcc.Snapshot) (*PropCursor, error) {
+func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*PropCursor, error) {
 	c := p.cursor(ctx, s)
 	var err error
 	switch v.Kind() {
-	case lpg.PropInt64:
+	case value.PropInt64:
 		i, _ := v.Int64()
 		c.addIntRange(i, i)
 		if f := float64(i); f >= -twoTo63 && f < twoTo63 && int64(f) == i {
 			c.addFloatRange(f, f)
 		}
-	case lpg.PropFloat64:
+	case value.PropFloat64:
 		f, _ := v.Float64()
 		if math.IsNaN(f) {
 			break
@@ -170,10 +170,10 @@ func (p *PropIndex) SeekEqual(ctx context.Context, v lpg.PropertyValue, s mvcc.S
 		if f >= -twoTo63 && f < twoTo63 && f == math.Trunc(f) {
 			c.addIntRange(int64(f), int64(f))
 		}
-	case lpg.PropList:
+	case value.PropList:
 		elems, _ := v.List()
 		for _, e := range elems {
-			if k := e.Kind(); k == lpg.PropInt64 || k == lpg.PropFloat64 {
+			if k := e.Kind(); k == value.PropInt64 || k == value.PropFloat64 {
 				c.Close()
 				return nil, ErrUnsupportedSeek
 			}
@@ -206,7 +206,7 @@ func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapsho
 		return c, nil
 	}
 	var g group
-	var tk lpg.TemporalKind
+	var tk value.TemporalKind
 	for _, b := range []*Bound{lo, hi} {
 		if b == nil {
 			continue
@@ -331,7 +331,7 @@ func (c *PropCursor) addFloatRange(lo, hi float64) {
 }
 
 // addPoint adds the equality range of v's encoding.
-func (c *PropCursor) addPoint(v lpg.PropertyValue) error {
+func (c *PropCursor) addPoint(v value.PropertyValue) error {
 	mark := len(c.buf)
 	enc, err := AppendKey(c.buf, v)
 	if err != nil {
@@ -436,7 +436,7 @@ func (c *PropCursor) addNumericRange(lo, hi *Bound) {
 }
 
 // numeric returns the integer or float of a numeric value.
-func numeric(v lpg.PropertyValue) (i int64, f float64, isInt bool) {
+func numeric(v value.PropertyValue) (i int64, f float64, isInt bool) {
 	if i, ok := v.Int64(); ok {
 		return i, 0, true
 	}
@@ -445,7 +445,7 @@ func numeric(v lpg.PropertyValue) (i int64, f float64, isInt bool) {
 }
 
 // intLower returns the smallest int64 a lower bound admits; false when none.
-func intLower(v lpg.PropertyValue, excl bool) (int64, bool) {
+func intLower(v value.PropertyValue, excl bool) (int64, bool) {
 	i, f, isInt := numeric(v)
 	if isInt {
 		if excl {
@@ -474,7 +474,7 @@ func intLower(v lpg.PropertyValue, excl bool) (int64, bool) {
 }
 
 // intUpper returns the largest int64 an upper bound admits; false when none.
-func intUpper(v lpg.PropertyValue, excl bool) (int64, bool) {
+func intUpper(v value.PropertyValue, excl bool) (int64, bool) {
 	i, f, isInt := numeric(v)
 	if isInt {
 		if excl {
@@ -503,7 +503,7 @@ func intUpper(v lpg.PropertyValue, excl bool) (int64, bool) {
 }
 
 // floatLower returns the smallest float a lower bound admits; false when none.
-func floatLower(v lpg.PropertyValue, excl bool) (float64, bool) {
+func floatLower(v value.PropertyValue, excl bool) (float64, bool) {
 	i, f, isInt := numeric(v)
 	if !isInt {
 		switch {
@@ -522,7 +522,7 @@ func floatLower(v lpg.PropertyValue, excl bool) (float64, bool) {
 }
 
 // floatUpper returns the largest float an upper bound admits; false when none.
-func floatUpper(v lpg.PropertyValue, excl bool) (float64, bool) {
+func floatUpper(v value.PropertyValue, excl bool) (float64, bool) {
 	i, f, isInt := numeric(v)
 	if !isInt {
 		switch {

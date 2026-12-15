@@ -5,7 +5,7 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -100,7 +100,7 @@ func (c *RelCursor) Lookup(ctx context.Context, x *Indexes, relType uint32, from
 // holding numbers, and with an error wrapping record.ErrInvalidValue for a
 // value the property store refuses; c is then closed. An iteration c was
 // running is closed first.
-func (c *RelCursor) SeekEqual(ctx context.Context, p *PropIndex, v lpg.PropertyValue, s mvcc.Snapshot) error {
+func (c *RelCursor) SeekEqual(ctx context.Context, p *PropIndex, v value.PropertyValue, s mvcc.Snapshot) error {
 	c.Close()
 	if err := relIndex(p); err != nil {
 		return err

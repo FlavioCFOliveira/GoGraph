@@ -6,9 +6,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // TestSynthKeyBlocks_ConcurrentWritersDisjoint proves D599 (sprint 382, task
@@ -22,7 +22,7 @@ func TestSynthKeyBlocks_ConcurrentWritersDisjoint(t *testing.T) {
 		draws   = 200
 	)
 	ctx := context.Background()
-	cfg := paged.Config[int, float64]{Codec: txn.NewIntCodec(), Weightless: true}
+	cfg := paged.Config[int, float64]{Codec: codec.Int(), Weightless: true}
 	g, err := paged.OpenInMemory(ctx, cfg, &paged.Options{PageCacheBytes: 8 << 20, Streams: writers})
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +32,7 @@ func TestSynthKeyBlocks_ConcurrentWritersDisjoint(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	}()
-	seq := g.LPG().KeySequence()
+	seq := lpgOf(g).KeySequence()
 	txs := make([]*paged.Tx[int, float64], writers)
 	for i := range txs {
 		if txs[i], err = g.Begin(ctx); err != nil {

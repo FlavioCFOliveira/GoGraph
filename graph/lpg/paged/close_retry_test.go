@@ -9,10 +9,10 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // Close bounded by its ctx and implicit single writes retried on a fresh
@@ -23,7 +23,7 @@ import (
 // w52Open opens an in-memory int-keyed store with int64 weights.
 func w52Open(t *testing.T, opts *paged.Options) *paged.Graph[int, int64] {
 	t.Helper()
-	g, err := paged.OpenInMemory(context.Background(), paged.Config[int, int64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewInt64WeightCodec()}, opts)
+	g, err := paged.OpenInMemory(context.Background(), paged.Config[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()}, opts)
 	if err != nil {
 		t.Fatalf("OpenInMemory: %v", err)
 	}

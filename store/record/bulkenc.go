@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -208,13 +208,13 @@ func SchemaChainOwner(id uint32) uint64 { return schemaChainOwner(id) }
 func UserKeyChainOwner(id uint64) uint64 { return userKeyChainOwner(id) }
 
 // CheckTokenName validates a token name as [TokenStore.Create] does: a known
-// kind, at most lpg.MaxTokenLen bytes, valid UTF-8. It returns an error
+// kind, at most value.MaxTokenLen bytes, valid UTF-8. It returns an error
 // wrapping [ErrInvalidToken].
 func CheckTokenName(kind TokenKind, name string) error {
 	if !kind.Valid() {
 		return fmt.Errorf("%w: kind %d", ErrInvalidToken, kind)
 	}
-	if err := lpg.CheckToken(kind.String(), name); err != nil {
+	if err := value.CheckToken(kind.String(), name); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if !utf8.ValidString(name) {

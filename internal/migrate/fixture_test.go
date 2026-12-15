@@ -11,7 +11,6 @@ package migrate_test
 // key, type, target key, weight, properties), and the ids are checked apart.
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -23,23 +22,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // testMemory is the migration budget of the tests: the accepted minimum.
@@ -69,6 +63,8 @@ type model struct {
 	cons  map[string]snapshot.ConstraintSpec
 	// keys is every node key the script ever named, live or deleted.
 	keys map[string]bool
+	// lastHandle is the last relationship handle the script minted.
+	lastHandle uint64
 }
 
 func newModel() *model {
@@ -79,41 +75,22 @@ func newModel() *model {
 	}
 }
 
-func (m *model) indexSpecs() []snapshot.IndexDefSpec {
-	return slices.SortedFunc(maps.Values(m.idx), func(a, b snapshot.IndexDefSpec) int { return strings.Compare(a.Name, b.Name) })
-}
-
-func (m *model) constraintSpecs() []snapshot.ConstraintSpec {
-	return slices.SortedFunc(maps.Values(m.cons), func(a, b snapshot.ConstraintSpec) int { return strings.Compare(a.Name, b.Name) })
-}
-
-// oldTx is the writing side of one script transaction: the previous engine's
-// transaction, its graph (for handle minting) and the model it keeps in step.
+// oldTx is one transaction of the fixture script, replayed on the model only:
+// the store it describes is the committed fixture under testdata/legacy,
+// written once by the previous engine (D641).
 type oldTx struct {
-	t  testing.TB
-	tx *txn.Tx[string, float64]
-	g  *lpg.Graph[string, float64]
-	m  *model
-}
-
-func (o *oldTx) must(err error) {
-	o.t.Helper()
-	if err != nil {
-		o.t.Fatalf("legacy op: %v", err)
-	}
+	t testing.TB
+	m *model
 }
 
 // node creates key with labels and properties.
 func (o *oldTx) node(key string, labels []string, props map[string]lpg.PropertyValue) {
 	o.t.Helper()
-	o.must(o.tx.AddNode(key))
 	n := &mNode{labels: map[string]bool{}, props: map[string]lpg.PropertyValue{}}
 	for _, l := range labels {
-		o.must(o.tx.SetNodeLabel(key, l))
 		n.labels[l] = true
 	}
 	for _, k := range slices.Sorted(maps.Keys(props)) {
-		o.must(o.tx.SetNodeProperty(key, k, props[k]))
 		n.props[k] = props[k]
 	}
 	o.m.nodes[key], o.m.keys[key] = n, true
@@ -121,32 +98,27 @@ func (o *oldTx) node(key string, labels []string, props map[string]lpg.PropertyV
 
 func (o *oldTx) setNodeProp(key, k string, v lpg.PropertyValue) {
 	o.t.Helper()
-	o.must(o.tx.SetNodeProperty(key, k, v))
 	o.m.nodes[key].props[k] = v
 }
 
 func (o *oldTx) delNodeProp(key, k string) {
 	o.t.Helper()
-	o.must(o.tx.DelNodeProperty(key, k))
 	delete(o.m.nodes[key].props, k)
 }
 
 func (o *oldTx) addLabel(key, l string) {
 	o.t.Helper()
-	o.must(o.tx.SetNodeLabel(key, l))
 	o.m.nodes[key].labels[l] = true
 }
 
 func (o *oldTx) removeLabel(key, l string) {
 	o.t.Helper()
-	o.must(o.tx.RemoveNodeLabel(key, l))
 	delete(o.m.nodes[key].labels, l)
 }
 
 // delNode removes key; the script removes its relationships first.
 func (o *oldTx) delNode(key string) {
 	o.t.Helper()
-	o.must(o.tx.RemoveNode(key))
 	delete(o.m.nodes, key)
 }
 
@@ -155,17 +127,15 @@ func (o *oldTx) delNode(key string) {
 // handle.
 func (o *oldTx) rel(name, src, dst string, w float64, types []string, props map[string]lpg.PropertyValue) {
 	o.t.Helper()
-	h := o.g.NextEdgeHandle()
-	o.must(o.tx.AddEdgeWithHandle(src, dst, w, h))
+	o.m.lastHandle++ // the previous engine minted handles 1, 2, 3, … in creation order
+	h := o.m.lastHandle
 	r := &mRel{src: src, dst: dst, w: w, handle: h, props: map[string]lpg.PropertyValue{}}
 	for _, ty := range types {
-		o.must(o.tx.SetEdgeLabelByHandle(src, dst, h, ty))
 		if !slices.Contains(r.types, ty) {
 			r.types = append(r.types, ty)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(props)) {
-		o.must(o.tx.SetEdgePropertyByHandle(src, dst, h, k, props[k]))
 		r.props[k] = props[k]
 	}
 	o.m.rels[name] = r
@@ -174,39 +144,35 @@ func (o *oldTx) rel(name, src, dst string, w float64, types []string, props map[
 func (o *oldTx) setRelProp(name, k string, v lpg.PropertyValue) {
 	o.t.Helper()
 	r := o.m.rels[name]
-	o.must(o.tx.SetEdgePropertyByHandle(r.src, r.dst, r.handle, k, v))
 	r.props[k] = v
 }
 
 func (o *oldTx) delRelProp(name, k string) {
 	o.t.Helper()
 	r := o.m.rels[name]
-	o.must(o.tx.DelEdgePropertyByHandle(r.src, r.dst, r.handle, k))
 	delete(r.props, k)
 }
 
 func (o *oldTx) delRel(name string) {
 	o.t.Helper()
-	r := o.m.rels[name]
-	o.must(o.tx.RemoveEdgeByHandle(r.src, r.dst, r.handle))
 	delete(o.m.rels, name)
 }
 
 func (o *oldTx) index(kind txn.IndexKind, label, prop, name string) {
 	o.t.Helper()
-	o.must(o.tx.CreateIndex(kind, label, prop, name))
 	o.m.idx[name] = snapshot.IndexDefSpec{Name: name, Label: label, Property: prop, Kind: uint8(kind)}
 }
 
 func (o *oldTx) constraint(kind txn.ConstraintKind, label, prop, name string) {
 	o.t.Helper()
-	o.must(o.tx.CreateConstraint(kind, label, prop, name))
 	o.m.cons[name] = snapshot.ConstraintSpec{Name: name, Label: label, Property: prop, Kind: uint8(kind)}
 }
 
 // legacyKind selects a fixture's shape.
 type legacyKind struct {
 	name string
+	// slug names the committed fixture directory under testdata/legacy.
+	slug string
 	// frameVersion is the WAL frame version of the tail: 4 (as written) or 3
 	// (every frame re-stamped; the script then writes no point value).
 	frameVersion uint16
@@ -216,7 +182,7 @@ type legacyKind struct {
 	// tail runs the tail transactions after the checkpoint.
 	tail bool
 	// tailConstraint adds a CREATE CONSTRAINT to the tail, which the
-	// migration normalises through the previous engine's recovery.
+	// migration refuses with ErrTailNeedsOldRecovery (D641).
 	tailConstraint bool
 }
 
@@ -230,30 +196,21 @@ func testDate(t testing.TB, s string) lpg.PropertyValue {
 	return lpg.TemporalValue(d)
 }
 
-// writeLegacy writes the fixture store of kind k into dir with the previous
-// engine and returns its model. Needles of the corruption tests: the node key
-// "needle-key-alpha", the label "NeedleLabel", the property string
-// "needle-prop-value" and the relationship type "NEEDLE_TYPE".
+// writeLegacy copies the committed fixture store of kind k into dir and
+// returns its model. The fixtures under testdata/legacy were written once by
+// the previous engine (the release at commit 70a5c5ac, through this script),
+// because that engine is no longer part of the module (D641, D642); the
+// script below is replayed on the model only. Needles of the corruption
+// tests: the node key "needle-key-alpha", the label "NeedleLabel", the
+// property string "needle-prop-value" and the relationship type
+// "NEEDLE_TYPE".
 func writeLegacy(t testing.TB, dir string, k legacyKind) *model {
 	t.Helper()
-	ctx := context.Background()
-	codec, wcodec := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	o, err := legacystore.OpenCtx(ctx, dir, legacystore.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
-	if err != nil {
-		t.Fatalf("open legacy store: %v", err)
-	}
+	copyTree(t, filepath.Join("testdata", "legacy", k.slug), dir)
 	m := newModel()
-	g, st := o.Graph(), o.Store()
 	commit := func(fn func(*oldTx)) {
 		t.Helper()
-		tx := st.Begin()
-		fn(&oldTx{t: t, tx: tx, g: g, m: m})
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("legacy commit: %v", err)
-		}
+		fn(&oldTx{t: t, m: m})
 	}
 	point := k.frameVersion != 3
 	s := lpg.StringValue
@@ -298,19 +255,6 @@ func writeLegacy(t testing.TB, dir string, k legacyKind) *model {
 		o.delNode("ghost")
 	})
 
-	if k.snapshot {
-		var unused sync.Mutex
-		cp := checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, g, o.WAL(), &unused,
-			checkpoint.WithCommitSerialiser[string, float64](st.RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](codec),
-			checkpoint.WithWeightCodec[string, float64](wcodec),
-			checkpoint.WithConstraintSpecs[string, float64](m.constraintSpecs),
-			checkpoint.WithIndexSpecs[string, float64](m.indexSpecs))
-		if err := cp.RunCheckpoint(); err != nil {
-			t.Fatalf("legacy checkpoint: %v", err)
-		}
-	}
-
 	if k.tail {
 		// Tail: new nodes and relationships, writes by handle to snapshot
 		// relationships (one of them split), deletions, a schema change.
@@ -342,57 +286,7 @@ func writeLegacy(t testing.TB, dir string, k legacyKind) *model {
 		}
 	}
 
-	if err := o.CloseCtx(ctx); err != nil {
-		t.Fatalf("close legacy store: %v", err)
-	}
-	if k.frameVersion == 3 {
-		restampWAL(t, filepath.Join(dir, "wal"), 3)
-	}
 	return m
-}
-
-// restampWAL rewrites every frame of the segmented log at walPath with
-// version v, keeping its position, predecessor distance, store id and
-// payload: the log a release writing version-v frames would have left.
-func restampWAL(t testing.TB, walPath string, v uint16) {
-	t.Helper()
-	segs, err := filepath.Glob(filepath.Join(wal.SegmentDir(walPath), "*.wal"))
-	if err != nil || len(segs) == 0 {
-		t.Fatalf("no WAL segments under %s: %v", wal.SegmentDir(walPath), err)
-	}
-	const segHeader = 32 // store/wal FORMAT.md, segment header
-	frames := 0
-	for _, seg := range segs {
-		b, err := os.ReadFile(seg) //nolint:gosec // G304: a fixture file under t.TempDir
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := bytes.NewBuffer(slices.Clone(b[:segHeader]))
-		r := bytes.NewReader(b[segHeader:])
-		for r.Len() > 0 {
-			f, err := wal.Decode(r)
-			if err != nil {
-				t.Fatalf("decode %s: %v", seg, err)
-			}
-			if f.Version != wal.CurrentVersion {
-				t.Fatalf("frame version %d in %s, want %d", f.Version, seg, wal.CurrentVersion)
-			}
-			f.Version = v
-			if _, err := wal.Encode(out, f); err != nil {
-				t.Fatal(err)
-			}
-			frames++
-		}
-		if out.Len() != len(b) {
-			t.Fatalf("re-stamped %s is %d bytes, was %d", seg, out.Len(), len(b))
-		}
-		if err := os.WriteFile(seg, out.Bytes(), 0o600); err != nil { //nolint:gosec // G703: a fixture segment under t.TempDir
-			t.Fatal(err)
-		}
-	}
-	if frames == 0 {
-		t.Fatal("no WAL frame re-stamped")
-	}
 }
 
 // copyTree copies the directory src to the new directory dst.
@@ -569,76 +463,6 @@ func (m *model) entries(token, prop string, rels bool) int {
 		}
 	}
 	return n
-}
-
-// checkOldEngine cross-checks the model against the previous engine's
-// recovery of a copy of dir: every node the model holds with its labels and
-// properties, every key it deleted absent, and per ordered pair of keys the
-// same relationship handles with the same types and properties. A failure
-// here is a defect of the fixture model, not of the migration.
-func checkOldEngine(t testing.TB, dir string, m *model) {
-	t.Helper()
-	ctx := context.Background()
-	cp := filepath.Join(t.TempDir(), "oldcopy")
-	copyTree(t, dir, cp)
-	res, err := recovery.OpenCtx(ctx, cp, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if res.Graph != nil {
-		defer func() { _ = res.Graph.CloseCtx(context.Background()) }() // a scratch graph; Close only joins its vacuum goroutine
-	}
-	if err != nil || !res.IsClean() {
-		t.Fatalf("previous-engine recovery of the fixture: %v (clean %v, tail %v)", err, res.IsClean(), res.TailErr)
-	}
-	g := res.Graph
-	mp := g.AdjList().Mapper()
-	for _, key := range slices.Sorted(maps.Keys(m.keys)) {
-		id, ok := mp.Lookup(key)
-		live := ok && g.NodeExistsAsOf(id, nil)
-		n, want := m.nodes[key]
-		if live != want {
-			t.Fatalf("old engine: node %q live=%v, model %v", key, live, want)
-		}
-		if !want {
-			continue
-		}
-		if got, wantL := slices.Sorted(slices.Values(g.NodeLabels(key))), slices.Sorted(maps.Keys(n.labels)); !slices.Equal(got, wantL) {
-			t.Fatalf("old engine: labels of %q = %v, model %v", key, got, wantL)
-		}
-		if got, wantP := renderProps(t, g.NodeProperties(key)), renderProps(t, n.props); got != wantP {
-			t.Fatalf("old engine: properties of %q = %s, model %s", key, got, wantP)
-		}
-	}
-	order, err := g.Order(ctx)
-	if err != nil || order != uint64(len(m.nodes)) {
-		t.Fatalf("old engine: order %d (%v), model %d", order, err, len(m.nodes))
-	}
-	byPair := map[[2]string][]*mRel{}
-	for _, r := range m.rels {
-		byPair[[2]string{r.src, r.dst}] = append(byPair[[2]string{r.src, r.dst}], r)
-	}
-	for src := range m.nodes {
-		for dst := range m.nodes {
-			handles := slices.Sorted(slices.Values(g.AppendEdgeHandles(src, dst, nil)))
-			pair := byPair[[2]string{src, dst}]
-			want := make([]uint64, 0, len(pair))
-			for _, r := range pair {
-				want = append(want, r.handle)
-			}
-			slices.Sort(want)
-			if !slices.Equal(handles, want) {
-				t.Fatalf("old engine: handles %q->%q = %v, model %v", src, dst, handles, want)
-			}
-		}
-	}
-	for name, r := range m.rels {
-		if got, want := slices.Sorted(slices.Values(g.EdgeLabelsByHandle(r.src, r.dst, r.handle))), slices.Sorted(slices.Values(r.types)); !slices.Equal(got, want) {
-			t.Fatalf("old engine: types of %s = %v, model %v", name, got, want)
-		}
-		if got, want := renderProps(t, g.EdgePropertiesByHandle(r.src, r.dst, r.handle)), renderProps(t, r.props); got != want {
-			t.Fatalf("old engine: properties of %s = %s, model %s", name, got, want)
-		}
-	}
 }
 
 // pagedOptions are the engine options of the tests' opens: a small page

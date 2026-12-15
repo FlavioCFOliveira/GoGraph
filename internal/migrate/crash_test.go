@@ -46,7 +46,7 @@ func init() {
 
 func TestMigrateCrashpoints(t *testing.T) {
 	// Not parallel: t.Setenv arms the child's crashpoint.
-	kind := legacyKind{name: "v4", frameVersion: 4, snapshot: true, tail: true}
+	kind := legacyKind{name: "v4", slug: "v4-tail", frameVersion: 4, snapshot: true, tail: true}
 	template := filepath.Join(t.TempDir(), "template")
 	m := writeLegacy(t, template, kind)
 	source := treeDigest(t, template)
