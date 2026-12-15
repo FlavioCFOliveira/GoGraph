@@ -729,6 +729,12 @@ type DirEntry struct {
 	TailPage uint64
 	// HeadPageSeq is the page sequence of Head's page.
 	HeadPageSeq uint64
+	// FreeFrom is the oldest page of the stream not yet freed by purge: Head's
+	// page when every page before it is free, an earlier page of the stream
+	// while purge still has pages to free (§13.2, D614). 0 in an entry written
+	// before the field existed: the pages to free are then found by the walk
+	// back from Head's page ([Purger.Start]).
+	FreeFrom uint64
 }
 
 // DirLocation returns the UNDO_DIRECTORY page holding stream's entry and the
@@ -739,18 +745,17 @@ func DirLocation(stream int) (page uint64, off int) {
 }
 
 // DecodeDirEntry decodes a directory entry from its four little-endian words
-// and checks its shape: reserved word zero, an empty stream entirely zero, a
-// non-empty stream with a shaped head and a non-zero head sequence. It returns
-// a *[CorruptError] naming dirPage.
+// and checks its shape: an empty stream entirely zero, a non-empty stream with
+// a shaped head, a non-zero head sequence and a free-from page that is 0
+// (written before the field existed) or a page number in range. It returns a
+// *[CorruptError] naming dirPage.
 func DecodeDirEntry(w [4]uint64, dirPage uint64) (DirEntry, error) {
-	e := DirEntry{Head: Ptr(w[0]), TailPage: w[1], HeadPageSeq: w[2]}
+	e := DirEntry{Head: Ptr(w[0]), TailPage: w[1], HeadPageSeq: w[2], FreeFrom: w[3]}
 	switch {
-	case w[3] != 0:
-		return DirEntry{}, corruptPage(dirPage, "directory entry reserved word set")
-	case e.TailPage == 0 && (e.Head != 0 || e.HeadPageSeq != 0):
+	case e.TailPage == 0 && (e.Head != 0 || e.HeadPageSeq != 0 || e.FreeFrom != 0):
 		return DirEntry{}, corruptPage(dirPage, "directory entry of an empty stream is not zero")
-	case e.TailPage != 0 && (!e.Head.shapeOK() || e.HeadPageSeq == 0 || e.TailPage > maxPageNo):
-		return DirEntry{}, corruptPage(dirPage, "directory entry head or tail out of range")
+	case e.TailPage != 0 && (!e.Head.shapeOK() || e.HeadPageSeq == 0 || e.TailPage > maxPageNo || e.FreeFrom > maxPageNo):
+		return DirEntry{}, corruptPage(dirPage, "directory entry head, tail or free-from page out of range")
 	}
 	return e, nil
 }

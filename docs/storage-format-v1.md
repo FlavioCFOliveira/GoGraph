@@ -736,9 +736,11 @@ Entry for stream s at page `3 + (32·s)/(PageSize − 32)`, offset `32 + (32·s)
 | 0 | 8 | u64 | `headPtr` PagePtr of the oldest unpurged TXHDR (0 = empty stream) |
 | 8 | 8 | u64 | `tailPage` |
 | 16 | 8 | u64 | `headPageSeq` |
-| 24 | 8 | — | reserved 0 |
+| 24 | 8 | u64 | `freeFromPage`: the oldest page of the stream not yet freed by purge (the head's page when none is left to free) [D614, 3523] |
 
 Capacity is always 4 096 streams; purge visits every non-empty entry.
+
+`freeFromPage` [D614, 3523] is set to the stream's first page by its first `UNDO_PAGE_INIT` and moved only by `PURGE ADVANCE`, in the same record as the `MAP_SET FREE` of the pages before it, so redo restores both or neither: after a crash the entry names exactly the pages still to free. Open reads that page's header and space-map code instead of walking the pages before the head, so its cost does not grow with a lagging purge (D29). Compatibility: an entry written before the field existed holds 0 there; open then finds the pages to free by the walk back from the head's page through `prevPage` while each page is ALLOCATED, of the stream and in sequence, and the stream's next `PURGE ADVANCE` sets the field. No format version changes: 0 was the only value the word could hold.
 
 ### 13.3 Undo records
 Common frame: header u64 = `kind u8 | flags u8 | reserved u16 | bytes u32` (total bytes, multiple of 8), body, trailer u64 = `bytes u32 | reserved u32` (backward walk). Kinds:
@@ -852,7 +854,7 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x06 | UNDO_PAGE_INIT | T | new undo page (`INIT`), previous tail (`PUT nextPage`), directory page, space map | `stream u16` |
 | 0x07 | SMO | 0 | every page of the modification + space map + root directory/meta | `treeID u32`, `smoKind u8` (1 split, 2 merge, 3 redistribute, 4 root grow, 5 root shrink, 6 sub-tree create, 7 sub-tree drop) |
 | 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT (STATS leaf insert or delete; for a chained bundle's insert also the props.bin meta page clearing `statsPendingChain`, §12.8) [D545, 3443], 6 OVF_WRITE (chain pages, `INIT` with payload; for a statistics chain also the props.bin meta page moving `statsPendingChain`, §12.8 [D545, 3443]), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED, in dense.bin, index.bin, and props.bin for statistics chains [D545, 3443]; empty body) [D542, 3436]. Every statistics record has an empty body |
-| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit (with the free slot's `epoch` increment for a rolled-back insert, §15.6 [D558, 3436]), run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry + freed undo pages) |
+| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit (with the free slot's `epoch` increment for a rolled-back insert, §15.6 [D558, 3436]), run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry — `headPtr` and `headPageSeq` when the head moves, `freeFromPage` always [D614, 3523] — + freed undo pages) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
 
 ### 14.6 CHECKPOINT main data

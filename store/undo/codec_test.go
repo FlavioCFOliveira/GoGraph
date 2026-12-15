@@ -343,21 +343,27 @@ func TestPageInfoAndDirectory(t *testing.T) {
 		}
 	}
 	e, err := DecodeDirEntry([4]uint64{uint64(MakePtr(40, 64)), 41, 3, 0}, 3)
-	if err != nil || e.Head != MakePtr(40, 64) || e.TailPage != 41 || e.HeadPageSeq != 3 {
+	if err != nil || e.Head != MakePtr(40, 64) || e.TailPage != 41 || e.HeadPageSeq != 3 || e.FreeFrom != 0 {
 		t.Fatalf("DecodeDirEntry = %+v, %v", e, err)
+	}
+	// D614: word 3 is the free-from page (0 in an entry written before it).
+	e, err = DecodeDirEntry([4]uint64{uint64(MakePtr(40, 64)), 41, 3, 37}, 3)
+	if err != nil || e.FreeFrom != 37 {
+		t.Fatalf("DecodeDirEntry with free-from = %+v, %v", e, err)
 	}
 	if e, err := DecodeDirEntry([4]uint64{}, 3); err != nil || e != (DirEntry{}) {
 		t.Fatalf("empty directory entry: %+v, %v", e, err)
 	}
 	for name, w := range map[string][4]uint64{
-		"reserved":            {uint64(MakePtr(40, 64)), 41, 3, 1},
-		"empty with head":     {uint64(MakePtr(40, 64)), 0, 0, 0},
-		"empty with seq":      {0, 0, 1, 0},
-		"head unaligned":      {uint64(MakePtr(40, 65)), 41, 3, 0},
-		"head null":           {0, 41, 3, 0},
-		"head seq 0":          {uint64(MakePtr(40, 64)), 41, 0, 0},
-		"tail above 48 bits":  {uint64(MakePtr(40, 64)), 1 << 48, 3, 0},
-		"head past frame end": {uint64(MakePtr(40, pagefile.PageSize-8)), 41, 3, 0},
+		"empty with free-from":    {0, 0, 0, 1},
+		"free-from above 48 bits": {uint64(MakePtr(40, 64)), 41, 3, 1 << 48},
+		"empty with head":         {uint64(MakePtr(40, 64)), 0, 0, 0},
+		"empty with seq":          {0, 0, 1, 0},
+		"head unaligned":          {uint64(MakePtr(40, 65)), 41, 3, 0},
+		"head null":               {0, 41, 3, 0},
+		"head seq 0":              {uint64(MakePtr(40, 64)), 41, 0, 0},
+		"tail above 48 bits":      {uint64(MakePtr(40, 64)), 1 << 48, 3, 0},
+		"head past frame end":     {uint64(MakePtr(40, pagefile.PageSize-8)), 41, 3, 0},
 	} {
 		if _, err := DecodeDirEntry(w, 3); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("directory %s: %v", name, err)

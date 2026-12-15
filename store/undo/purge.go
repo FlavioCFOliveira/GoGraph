@@ -84,12 +84,20 @@ const (
 // at most two distinct space-map pages, so the record fits the WAL credits of
 // one own record (ownRecordCredits: three blocks, each at most one page image).
 // The pages of a larger transaction are freed by further ADVANCE records that
-// carry no directory change. After a crash between them, the pages still to
-// free are exactly the chain reached backward from the head page through
-// prevPage links while each page is ALLOCATED in the space map, belongs to
-// the stream and carries the expected sequence; [Purger.Start] finds them and
-// frees them. A freed page reallocated since breaks the backward chain at the
-// first check that fails, so nothing is freed twice.
+// move only the free-from page. Every ADVANCE sets the directory entry's
+// free-from page (§13.2 word 3, D614) to the oldest page it leaves allocated,
+// in the same record as the MAP_SET FREE of the pages before it: redo restores
+// both or neither, so after a crash the entry names exactly the pages still to
+// free — none freed twice, none leaked — and [Purger.Start] reads one page
+// header to resume, however many pages a lagging purge left.
+//
+// An entry written before the free-from page existed holds 0 there. For such
+// a stream Start falls back to the walk backward from the head page through
+// prevPage links while each page is ALLOCATED in the space map, belongs to the
+// stream and carries the expected sequence; a freed page reallocated since
+// breaks the chain at the first check that fails. The stream's next ADVANCE
+// writes the free-from page, so the walk runs until purge first frees pages
+// of that stream.
 //
 // # Head positions
 //
@@ -403,6 +411,10 @@ type Purger struct {
 	// released, as between a commit's publication and its stream release.
 	// Nil outside tests.
 	readyFault atomic.Pointer[func(txid uint64) bool]
+	// holdFrees is a test seam (export_test.go): when set and it returns true
+	// for a stream, the pass skips that stream's leftover frees, as a purge
+	// that lags behind its head advances. Nil outside tests.
+	holdFrees atomic.Pointer[func(stream int) bool]
 }
 
 // freePage is one page an ADVANCE frees.
@@ -489,8 +501,12 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 // Start must run at open, after recovery and before the first transaction
 // writes (format §15.7): the live page count it adds would otherwise double
 // count a page linked concurrently. It reads one directory entry per stream
-// and the head and tail page of every non-empty stream. It returns
-// [ErrPurgeClosed] after Close and does nothing when already started.
+// and, for every non-empty stream, its head and tail page and, while purge
+// has pages left to free, its free-from page and that page's space-map page:
+// a bounded number of pages per stream, whatever purge left behind (D29,
+// D614). A stream whose entry predates the free-from page is walked instead
+// (see purge.go). It returns [ErrPurgeClosed] after Close and does nothing
+// when already started.
 func (p *Purger) Start(ctx context.Context) error {
 	p.lifeMu.Lock()
 	defer p.lifeMu.Unlock()
@@ -760,6 +776,9 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 		ps := &p.streams[i]
 		if ps.freeFrom != 0 && ps.freeFrom != ps.head.Page() {
+			if f := p.holdFrees.Load(); f != nil && (*f)(i) {
+				continue
+			}
 			n, err := p.freeChunk(ctx, i, 0, 0)
 			if err != nil {
 				return progress, false, err
@@ -874,9 +893,10 @@ func (p *Purger) publish(horizon, frontier uint64) {
 	}
 }
 
-// load reads stream i's directory entry, finds the undo pages a crash left to
-// free, resolves the head transaction, and returns the stream's live undo
-// pages (head page through tail, plus the leftovers).
+// load reads stream i's directory entry, finds the undo pages purge left to
+// free (from the entry's free-from page, or by the walk of an entry that
+// predates it), resolves the head transaction, and returns the stream's live
+// undo pages (free-from page through tail).
 func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 	s, ps := p.s, &p.streams[i]
 	e, err := p.readDirEntry(ctx, i)
@@ -908,9 +928,24 @@ func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 	ps.head, ps.headSeq = e.Head, e.HeadPageSeq
 	ps.freeFrom, ps.freeSeq = headPage, hp.Seq
 	live := int64(tail.Seq - hp.Seq + 1) //nolint:gosec // G115: bounded by the file's extent.
+	if e.FreeFrom != 0 {
+		if e.FreeFrom != headPage {
+			fp, err := p.freeFromPage(ctx, i, e.FreeFrom, hp.Seq)
+			if err != nil {
+				return 0, err
+			}
+			ps.freeFrom, ps.freeSeq = e.FreeFrom, fp.Seq
+			live += int64(hp.Seq - fp.Seq) //nolint:gosec // G115: fp.Seq < hp.Seq, checked.
+		}
+		if err := p.refresh(ctx, i); err != nil {
+			return 0, err
+		}
+		return live, nil
+	}
 
-	// Leftover pages: walk back from the head page while each page is still
-	// ALLOCATED, of this stream, and chained with the expected sequence.
+	// An entry written before the free-from page existed (word 3 is 0): walk
+	// back from the head page while each page is still ALLOCATED, of this
+	// stream, and chained with the expected sequence.
 	succ, succSeq, prev := headPage, hp.Seq, hp.Prev
 	for steps := uint64(0); prev != 0; steps++ {
 		if steps > s.alloc.Extent() {
@@ -944,6 +979,33 @@ func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 		return 0, err
 	}
 	return live, nil
+}
+
+// freeFromPage reads and checks the free-from page of stream i, whose head
+// page has sequence headSeq: an undo page of the stream, ALLOCATED in the space
+// map, with a sequence below headSeq and a successor. A failed check is
+// corruption: the free-from page and the frees before it are logged in one
+// record.
+func (p *Purger) freeFromPage(ctx context.Context, i int, page, headSeq uint64) (PageInfo, error) {
+	s := p.s
+	if err := s.checkPage(page); err != nil {
+		return PageInfo{}, s.fail(err)
+	}
+	code, err := p.spaceCode(ctx, page)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if code != pagefile.SpaceAllocated {
+		return PageInfo{}, s.fail(corruptPage(page, "undo free-from page is not ALLOCATED in the space map"))
+	}
+	fp, err := p.pageHeader(ctx, page, i)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if fp.Seq >= headSeq || fp.Next == 0 {
+		return PageInfo{}, s.fail(corruptPage(page, "undo free-from page does not precede the directory head"))
+	}
+	return fp, nil
 }
 
 // readDirEntry copies and decodes stream i's directory entry.
@@ -1478,7 +1540,13 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 	if newHead == 0 || txid == 0 {
 		txid = p.frees[0].txid
 	}
-	if err := p.logAdvance(ctx, i, txid, newHead, newSeq, p.frees[:n], maps[:nmaps]); err != nil {
+	// The free-from page after the record: the first page this chunk leaves
+	// allocated.
+	newFree := ps.freeFrom
+	if n > 0 {
+		newFree = page
+	}
+	if err := p.logAdvance(ctx, i, txid, newHead, newSeq, newFree, p.frees[:n], maps[:nmaps]); err != nil {
 		return 0, err
 	}
 	for k := range n {
@@ -1505,20 +1573,18 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 }
 
 // logAdvance applies and logs one PURGE ADVANCE record of stream i under the
-// exclusive latches of the directory page (when newHead is set) and the
-// space-map pages of frees, taken in ascending page order (format §15.1).
-func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr, newSeq uint64, frees []freePage, maps []uint64) error {
+// exclusive latches of the directory page and the space-map pages of frees,
+// taken in ascending page order (format §15.1). The record sets the directory
+// entry's free-from page to newFree and, when newHead is set, its head.
+func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr, newSeq, newFree uint64, frees []freePage, maps []uint64) error {
 	if i < 0 || i >= MaxStreams {
 		return fmt.Errorf("%w: undo stream %d out of range", ErrInvalidConfig, i)
 	}
 	s, ps := p.s, &p.streams[i]
 	dirPage, dirOff := DirLocation(i)
 	var pages [1 + advanceMaxMaps]uint64
-	np := 0
-	if newHead != 0 {
-		pages[np] = dirPage
-		np++
-	}
+	pages[0] = dirPage
+	np := 1
 	for _, m := range maps {
 		pages[np] = m
 		np++
@@ -1561,22 +1627,20 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		return pagecache.UnmappedFrame
 	}
 
-	// Validate under the latches.
-	if newHead != 0 {
-		df := frameOf(dirPage)
-		h := pagefile.HeaderFromWords(s.loadWords(df, 0))
-		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
-			release(np)
-			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
-		}
-		e, err := DecodeDirEntry(s.loadWords(df, dirOff/8), dirPage)
-		if err == nil && (e.TailPage == 0 || e.Head != ps.head) {
-			err = corruptPage(dirPage, "directory head disagrees with purge's state")
-		}
-		if err != nil {
-			release(np)
-			return s.fail(err)
-		}
+	// Validate under the latches. A free-from page of 0 is an entry written
+	// before the field existed (D614); this record sets it.
+	df := frameOf(dirPage)
+	if h := pagefile.HeaderFromWords(s.loadWords(df, 0)); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+		release(np)
+		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
+	}
+	e, err := DecodeDirEntry(s.loadWords(df, dirOff/8), dirPage)
+	if err == nil && (e.TailPage == 0 || e.Head != ps.head || e.FreeFrom != 0 && e.FreeFrom != ps.freeFrom) {
+		err = corruptPage(dirPage, "directory head or free-from page disagrees with purge's state")
+	}
+	if err != nil {
+		release(np)
+		return s.fail(err)
 	}
 	for _, fp := range frees {
 		h := pagefile.HeaderFromWords(s.loadWords(frameOf(fp.mapPage), 0))
@@ -1600,12 +1664,16 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	for k := range np {
 		o := &p.ops[k]
 		o.Reset()
-		if pages[k] == dirPage && newHead != 0 {
+		if pages[k] == dirPage {
 			var b [8]byte
-			binary.LittleEndian.PutUint64(b[:], uint64(newHead))
-			o.Put(uint16(dirOff), b[:]) //nolint:gosec // G115: dirOff < PageSize.
-			binary.LittleEndian.PutUint64(b[:], newSeq)
-			o.Put(uint16(dirOff+16), b[:]) //nolint:gosec // G115: dirOff+16 < PageSize.
+			if newHead != 0 {
+				binary.LittleEndian.PutUint64(b[:], uint64(newHead))
+				o.Put(uint16(dirOff), b[:]) //nolint:gosec // G115: dirOff < PageSize.
+				binary.LittleEndian.PutUint64(b[:], newSeq)
+				o.Put(uint16(dirOff+16), b[:]) //nolint:gosec // G115: dirOff+16 < PageSize.
+			}
+			binary.LittleEndian.PutUint64(b[:], newFree)
+			o.Put(uint16(dirOff+24), b[:]) //nolint:gosec // G115: dirOff+24 < PageSize.
 			continue
 		}
 		for _, fp := range frees {
@@ -1633,11 +1701,12 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	for k := range np {
 		s.logger.BeginChange(frames[k])
 	}
+	dw := s.arena.Words(df)
 	if newHead != 0 {
-		dw := s.arena.Words(frameOf(dirPage))
 		atomic.StoreUint64(&dw[dirOff/8], uint64(newHead))
 		atomic.StoreUint64(&dw[dirOff/8+2], newSeq)
 	}
+	atomic.StoreUint64(&dw[dirOff/8+3], newFree)
 	for _, fp := range frees {
 		mw := s.arena.Words(frameOf(fp.mapPage))
 		word, shift, _ := pagefile.SpaceMapField(fp.idx)
@@ -1645,7 +1714,7 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		atomic.StoreUint64(&mw[word], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceFree))
 	}
 	p.prec = pagecache.PageRecord{Main: p.main, Changes: p.changes, TxID: txid, Type: wal.RecPurge}
-	_, err := s.logger.LogWith(&p.credits, &p.log, &p.prec)
+	_, err = s.logger.LogWith(&p.credits, &p.log, &p.prec)
 	clear(p.changes)
 	release(np)
 	p.imgPage = 0

@@ -1003,11 +1003,19 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		opsTail.Put(offNextPage, nb[:])
 	}
 	opsDir.Reset()
-	var eb [24]byte
+	// The first page of a stream also sets the entry's free-from page (word
+	// 3, D614): nothing before it is left to free. A later page leaves it to
+	// purge.
+	var eb [DirEntryBytes]byte
 	binary.LittleEndian.PutUint64(eb[0:], uint64(head))
 	binary.LittleEndian.PutUint64(eb[8:], al.Page)
 	binary.LittleEndian.PutUint64(eb[16:], headSeq)
-	opsDir.Put(uint16(dirOff), eb[:]) //nolint:gosec // G115: dirOff < PageSize.
+	entry := eb[:24]
+	if !hasTail {
+		binary.LittleEndian.PutUint64(eb[24:], al.Page)
+		entry = eb[:]
+	}
+	opsDir.Put(uint16(dirOff), entry) //nolint:gosec // G115: dirOff < PageSize.
 	opsMap.Reset()
 	opsMap.MapSet(al.PageInGroup, uint8(pagefile.SpaceAllocated))
 	tx.changes = tx.changes[:0]
@@ -1046,6 +1054,9 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	atomic.StoreUint64(&dirWords[dirOff/8], uint64(head))
 	atomic.StoreUint64(&dirWords[dirOff/8+1], al.Page)
 	atomic.StoreUint64(&dirWords[dirOff/8+2], headSeq)
+	if !hasTail {
+		atomic.StoreUint64(&dirWords[dirOff/8+3], al.Page)
+	}
 	if mapZero {
 		h := pagefile.SpaceMapHeader(al.Group).Words()
 		for i := 1; i < len(h); i++ {

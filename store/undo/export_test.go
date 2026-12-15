@@ -22,3 +22,15 @@ func SetPurgeReadyFault(p *Purger, f func(txid uint64) bool) {
 	}
 	p.readyFault.Store(&f)
 }
+
+// SetPurgeHoldFrees installs f as the purge worker's leftover-free hold: a
+// pass skips the leftover frees of every stream f reports true for, as a purge
+// that lags behind its head advances. A nil f removes it. Test-only seam (task
+// 3523).
+func SetPurgeHoldFrees(p *Purger, f func(stream int) bool) {
+	if f == nil {
+		p.holdFrees.Store(nil)
+		return
+	}
+	p.holdFrees.Store(&f)
+}
