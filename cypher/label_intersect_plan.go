@@ -65,6 +65,7 @@ package cypher
 // DisableMinLabelScan so the differential can vary exactly one thing.
 
 import (
+	"context"
 	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -267,6 +268,24 @@ func pickLabelIntersection(
 	//
 	// A resolver that cannot produce the per-label bitmaps declines: nothing about
 	// the conjunction is then known, and the shipped plan is the honest answer.
+	//
+	// The paged engine (task 3531) answers from its token index: the population
+	// of the AND of every label's candidate bitsets, an upper bound that never
+	// under-counts (stale candidates await purge), at the cost of the labels'
+	// token-index entries and no record read. Its gate is NOT strict: a
+	// conjunction that removes no row still removes a record read per row. The
+	// alternative plan scans the smallest label, reading each candidate's record
+	// for the token recheck, and its residual label filter reads the record
+	// again; the intersection rechecks each candidate once for every label. So
+	// the paged gate admits whenever the bound does not exceed the smallest
+	// label, and vetoes only when stale candidates push the bound above it.
+	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+		inter, gateOK := pagedLabelsCountBound(ps, names)
+		if !gateOK || inter > uint64(cands[0].count) {
+			return "", nil, false
+		}
+		return nodeVar, commit(), true
+	}
 	if bmSrc == nil {
 		return "", nil, false
 	}
@@ -355,8 +374,9 @@ func buildLabelIntersectionIfEnabled(
 	// Bind the node at the next free schema slot — identical to what the default
 	// NodeByLabelScan build leaves, so anything above reads the same column.
 	schema[nodeVar] = schemaWidth(schema)
-	// The paged engine (task 3451): the smallest label drives a token-index scan
-	// and every candidate is rechecked for the other labels at the snapshot.
+	// The paged engine (tasks 3451, 3531): a token-index scan over the AND of
+	// the labels' candidate bitsets, each survivor rechecked once at the
+	// snapshot.
 	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
 		labelIntersectBuildCount.Add(1)
 		return exec.NewPagedLabelScan(ps, ordered), true, nil
@@ -401,11 +421,23 @@ func parallelIntersectionSource(
 	if bopts == nil || !bopts.bitmapIntersectEnabled || sel == nil {
 		return nil, 0, false
 	}
-	// The paged engine (task 3451) has no exact conjunction cardinality to gate a
-	// parallel leaf on without scanning the conjunction; it keeps the serial
-	// PagedNodeScan conjunction.
-	if pagedOfLabelSrc(labelSrc) != nil {
-		return nil, 0, false
+	// The paged engine (task 3531): the same gate, then the conjunction is
+	// materialised through the AND of the labels' token-index bitsets, each
+	// survivor rechecked at the statement's snapshot, so the caller's parallel
+	// threshold judges the EXACT conjunction. Below it the statement stays
+	// serial and its Selection build takes the PagedNodeScan conjunction; above
+	// it the workers divide the conjunction's ids, never one label's.
+	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+		nodeVar, ordered, picked := pickLabelIntersection(sel, labelSrc, nil)
+		if !picked || nodeVar != leafVar {
+			return nil, 0, false
+		}
+		bm, err := pagedLabelBitmap(context.Background(), ps, ordered)
+		if err != nil {
+			return nil, 0, false
+		}
+		card := bm.GetCardinality()
+		return &lpgLabelWalker{bm: bm, card: int(card)}, card, true
 	}
 	counter, canCount := labelSrc.(labelCardinalitySource)
 	if !canCount {

@@ -143,6 +143,35 @@ func (l *lookup) hasToken(ctx context.Context, x *Indexes, e Entity, id uint64, 
 	return nodeHasLabel(ctx, x.chains, &body, id, token, &l.chain)
 }
 
+// hasTokens reports whether the version of entity id of kind e visible to s
+// exists and carries every token of tokens: one visibility read, then one
+// test per token.
+func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64, tokens []uint32, s mvcc.Snapshot) (bool, error) {
+	if e == EntityRel {
+		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
+		if err != nil || !ok {
+			return false, err
+		}
+		for _, t := range tokens {
+			if rec.Slot.Type != t {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	body, ok, err := l.visibleNode(ctx, x, id, s)
+	if err != nil || !ok {
+		return false, err
+	}
+	for _, t := range tokens {
+		has, err := nodeHasLabel(ctx, x.chains, &body, id, t, &l.chain)
+		if err != nil || !has {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // value appends to l.enc the full encoding of the indexed property of def in
 // the version of entity id visible to s, and reports whether that version
 // exists, carries def's token and holds the property.

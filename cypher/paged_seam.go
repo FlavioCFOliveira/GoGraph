@@ -624,10 +624,42 @@ func pagedNodeCount(ctx context.Context, ps exec.PagedSource, label string) (int
 	return n, true
 }
 
+// pagedLabelsCountBound is the label-intersection gate's cardinality on the
+// paged engine: an upper bound of the nodes carrying every label of names,
+// from the token index alone ([kernel.Kernel.LabelsCountBound]). A label never
+// created makes the conjunction empty, (0, true); ok is false when the token
+// lookup or the index read fails, and the planner then keeps its default
+// plan. At most 8 names are read (the gate's own limit); more decline.
+func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
+	var buf [8]uint32
+	if len(names) > len(buf) {
+		return 0, false
+	}
+	ctx := context.Background()
+	ts := ps.PagedTokens()
+	toks := buf[:0]
+	for _, l := range names {
+		t, ok, err := ts.Lookup(ctx, record.TokenLabel, l)
+		if err != nil {
+			return 0, false
+		}
+		if !ok {
+			return 0, true
+		}
+		toks = append(toks, t)
+	}
+	n, err := ps.PagedKernel().LabelsCountBound(ctx, toks)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 // pagedLabelBitmap returns the nodes carrying every label of labels at ps's
 // current snapshot as a bitmap: the paged answer of the label resolver for the
-// consumers that still take a bitmap. The first label drives a token-index scan
-// and the others are rechecked per candidate.
+// consumers that still take a bitmap. One label is a token-index scan; several
+// are the AND of their token-index bitsets, rechecked once per surviving node
+// ([kernel.LabelScanCursor.InitLabels]).
 func pagedLabelBitmap(ctx context.Context, ps exec.PagedSource, labels []string) (*roaring64.Bitmap, error) {
 	bm := roaring64.New()
 	if len(labels) == 0 {
@@ -646,37 +678,13 @@ func pagedLabelBitmap(ctx context.Context, ps exec.PagedSource, labels []string)
 		toks = append(toks, t)
 	}
 	k := ps.PagedKernel()
-	snap := ps.PagedSnapshot()
 	lc := k.LabelScanCursor()
 	defer lc.Close()
-	var nc *kernel.NodeCursor
-	if len(toks) > 1 {
-		nc = k.NodeCursor()
-		defer nc.Close()
-	}
-	lc.InitLabel(ctx, snap, toks[0], 0, 0)
-next:
+	// The labels' token-index bitsets are ANDed before any recheck, so a
+	// conjunction rechecks only the nodes that carry every label's bit.
+	lc.InitLabels(ctx, ps.PagedSnapshot(), toks, 0, 0)
 	for lc.Next() {
-		id := lc.ID()
-		if nc != nil {
-			ok, err := nc.Single(ctx, snap, id)
-			if err != nil {
-				return nil, fmt.Errorf("cypher: paged label conjunction: %w", err)
-			}
-			if !ok {
-				continue
-			}
-			for _, t := range toks[1:] {
-				has, herr := nc.HasLabel(t)
-				if herr != nil {
-					return nil, fmt.Errorf("cypher: paged label conjunction: %w", herr)
-				}
-				if !has {
-					continue next
-				}
-			}
-		}
-		bm.Add(id)
+		bm.Add(lc.ID())
 	}
 	if err := lc.Err(); err != nil {
 		return nil, fmt.Errorf("cypher: paged label scan: %w", err)

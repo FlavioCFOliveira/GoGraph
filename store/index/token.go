@@ -156,6 +156,102 @@ func (t *TokenIndex) Scan(ctx context.Context, token uint32, from, to uint64, s 
 	return c
 }
 
+// ScanAll returns a cursor over the entities that carry EVERY token of tokens
+// at snapshot s, among the ids in [from, to), in ascending id order: the
+// set-at-a-time conjunction of a multi-label node pattern. One token is
+// [TokenIndex.Scan].
+//
+// The bitsets of the tokens are walked in lockstep by id range and ANDed word
+// by word, so only an id whose bit is set for every token is rechecked (D9a),
+// once, against the version s sees. This is sound because a bit is cleared
+// only by purge or by the rollback of its own set: each token's bitsets are a
+// superset of its carriers at every snapshot a reader may hold, so their AND
+// is a superset of the conjunction, and the recheck removes the rest. The
+// cost is the token-index entries of the ranges plus one recheck per
+// surviving id, where a scan of one token with a per-candidate test of the
+// others pays one recheck per carrier of the first token.
+//
+// tokens is copied; an empty tokens yields an empty cursor. to = 0 or
+// math.MaxUint64 means no upper bound. Close returns the cursor to the pool.
+func (t *TokenIndex) ScanAll(ctx context.Context, tokens []uint32, from, to uint64, s mvcc.Snapshot) *TokenCursor {
+	if len(tokens) == 1 {
+		return t.Scan(ctx, tokens[0], from, to, s)
+	}
+	c, _ := t.x.tokCursors.Get().(*TokenCursor)
+	if c == nil {
+		c = new(TokenCursor)
+	}
+	lk, _ := t.x.lookups.Get().(*lookup)
+	if lk == nil {
+		lk = new(lookup)
+	}
+	legs, toks := c.legs[:0], c.toks[:0]
+	*c = TokenCursor{t: t, ctx: ctx, s: s, lk: lk, from: from, to: to}
+	if to == 0 {
+		c.to = math.MaxUint64
+	}
+	if len(tokens) == 0 || from >= c.to {
+		c.legs, c.toks, c.done = legs, toks, true
+		return c
+	}
+	// Every leg is appended before any Seek, so the lo/hi arrays the tree
+	// cursors keep referencing do not move under them.
+	for _, tok := range tokens {
+		var lg tokenLeg
+		lg.token = tok
+		binary.LittleEndian.PutUint64(lg.lo[0:], tokenWord(tok))
+		binary.LittleEndian.PutUint64(lg.lo[8:], from>>6)
+		if c.to == math.MaxUint64 {
+			binary.LittleEndian.PutUint64(lg.hi[0:], tokenWord(tok)|1)
+			binary.LittleEndian.PutUint64(lg.hi[8:], 0)
+		} else {
+			binary.LittleEndian.PutUint64(lg.hi[0:], tokenWord(tok))
+			binary.LittleEndian.PutUint64(lg.hi[8:], (c.to-1)>>6+1)
+		}
+		legs = append(legs, lg)
+		toks = append(toks, tok)
+	}
+	for i := range legs {
+		legs[i].bc = t.tree.Seek(ctx, legs[i].lo[:], legs[i].hi[:])
+	}
+	c.legs, c.toks = legs, toks
+	return c
+}
+
+// CountAllBound returns an upper bound of the number of entities that carry
+// every token of tokens at any snapshot a reader may hold: the population of
+// the AND of the tokens' bitsets, with no recheck. A bit is cleared only by
+// purge or by the rollback of its own set, so the bound never under-counts;
+// it over-counts by the stale candidates purge has not yet cleared. The cost
+// is the token-index entries of the tokens' id ranges and no record read. An
+// empty tokens counts 0.
+func (t *TokenIndex) CountAllBound(ctx context.Context, tokens []uint32) (uint64, error) {
+	if len(tokens) == 0 {
+		return 0, nil
+	}
+	var none mvcc.Snapshot
+	c := t.ScanAll(ctx, tokens, 0, 0, none)
+	defer c.Close()
+	var n uint64
+	for !c.done && c.advance() {
+		n += uint64(bits.OnesCount64(c.bits)) //nolint:gosec // G115: a population count is in [0, 64]
+		c.bits = 0
+	}
+	return n, c.err
+}
+
+// tokenLeg is one token's walk of a [TokenIndex.ScanAll] conjunction: its
+// tree cursor, its key bounds, and the id range (w1) and bitset of its
+// current entry.
+type tokenLeg struct {
+	bc    *btree.Cursor
+	w1    uint64
+	bits  uint64
+	lo    [tokenKeyBytes]byte
+	hi    [tokenKeyBytes]byte
+	token uint32
+}
+
 // TokenCursor iterates the entities a [TokenIndex.Scan] admits.
 //
 // A TokenCursor is owned by one goroutine and is not safe for concurrent use.
@@ -176,6 +272,10 @@ type TokenCursor struct {
 	lo    [tokenKeyBytes]byte
 	hi    [tokenKeyBytes]byte
 	done  bool
+	// legs and toks are set by ScanAll (two or more tokens) and empty for
+	// Scan.
+	legs []tokenLeg
+	toks []uint32
 }
 
 // Next advances to the next entity that carries the token at the snapshot
@@ -198,7 +298,13 @@ func (c *TokenCursor) Next() bool {
 		if id < c.from || id >= c.to {
 			continue
 		}
-		ok, err := c.lk.hasToken(c.ctx, c.t.x, c.t.entity, id, c.token, c.s)
+		var ok bool
+		var err error
+		if len(c.legs) == 0 {
+			ok, err = c.lk.hasToken(c.ctx, c.t.x, c.t.entity, id, c.token, c.s)
+		} else {
+			ok, err = c.lk.hasTokens(c.ctx, c.t.x, c.t.entity, id, c.toks, c.s)
+		}
 		if err != nil {
 			return c.fail(err)
 		}
@@ -210,25 +316,112 @@ func (c *TokenCursor) Next() bool {
 	return false
 }
 
-// advance loads the next bitset of the range.
+// advance loads the next bitset of the range: the token's next entry, or for
+// a conjunction the AND of the next id range every leg holds.
 func (c *TokenCursor) advance() bool {
-	if !c.bc.Next() {
-		if err := c.bc.Err(); err != nil {
-			return c.fail(err)
-		}
-		c.done = true
+	if len(c.legs) != 0 {
+		return c.advanceAll()
+	}
+	w1, b, ok := c.step(c.bc, c.token)
+	if !ok {
 		return false
 	}
-	k, v := c.bc.Key(), c.bc.Value()
-	if len(k) != tokenKeyBytes || len(v) != tokenValueBytes || binary.LittleEndian.Uint64(k) != tokenWord(c.token) {
-		return c.fail(corrupt("token-index entry outside its scan range or of the wrong shape"))
-	}
-	w1 := binary.LittleEndian.Uint64(k[8:])
-	if w1 > math.MaxUint64>>6 {
-		return c.fail(corrupt("token-index id range out of bounds"))
-	}
-	c.base, c.bits = w1<<6, binary.LittleEndian.Uint64(v)
+	c.base, c.bits = w1<<6, b
 	return true
+}
+
+// step moves bc to its next entry and decodes it as token's bitset. At the
+// end of the range or on an error it ends the iteration and returns false.
+func (c *TokenCursor) step(bc *btree.Cursor, token uint32) (w1, b uint64, ok bool) {
+	if !bc.Next() {
+		if err := bc.Err(); err != nil {
+			return 0, 0, c.fail(err)
+		}
+		c.done = true
+		return 0, 0, false
+	}
+	k, v := bc.Key(), bc.Value()
+	if len(k) != tokenKeyBytes || len(v) != tokenValueBytes || binary.LittleEndian.Uint64(k) != tokenWord(token) {
+		return 0, 0, c.fail(corrupt("token-index entry outside its scan range or of the wrong shape"))
+	}
+	w1 = binary.LittleEndian.Uint64(k[8:])
+	if w1 > math.MaxUint64>>6 {
+		return 0, 0, c.fail(corrupt("token-index id range out of bounds"))
+	}
+	return w1, binary.LittleEndian.Uint64(v), true
+}
+
+// stepLeg moves leg i to its next entry.
+func (c *TokenCursor) stepLeg(i int) bool {
+	lg := &c.legs[i]
+	w1, b, ok := c.step(lg.bc, lg.token)
+	if ok {
+		lg.w1, lg.bits = w1, b
+	}
+	return ok
+}
+
+// legSeekAfter is the number of entries a lagging leg steps through before it
+// re-seeks to the target id range: a few steps are cheaper than a descent
+// when the gap is short, and the descent bounds the cost of a long one.
+const legSeekAfter = 4
+
+// reachLeg moves leg i to its first entry at or after id range target.
+func (c *TokenCursor) reachLeg(i int, target uint64) bool {
+	lg := &c.legs[i]
+	for n := 0; lg.w1 < target; n++ {
+		if n == legSeekAfter {
+			// Re-seek: a new tree cursor from (token, target) to the leg's
+			// unchanged upper bound.
+			lg.bc.Close()
+			binary.LittleEndian.PutUint64(lg.lo[8:], target)
+			lg.bc = c.t.tree.Seek(c.ctx, lg.lo[:], lg.hi[:])
+		}
+		if !c.stepLeg(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// advanceAll loads the AND of the next id range present in every leg: a
+// leapfrog over the legs' entries, each leg moved forward until it reaches the
+// largest range any leg holds. A range absent from one leg has no id in the
+// conjunction. The iteration ends when any leg is exhausted.
+func (c *TokenCursor) advanceAll() bool {
+	// Every leg leaves its last aligned range (or, on the first call, loads
+	// its first entry).
+	for i := range c.legs {
+		if !c.stepLeg(i) {
+			return false
+		}
+	}
+	for {
+		if err := c.ctx.Err(); err != nil {
+			return c.fail(err)
+		}
+		target := c.legs[0].w1
+		for i := 1; i < len(c.legs); i++ {
+			target = max(target, c.legs[i].w1)
+		}
+		aligned := true
+		for i := range c.legs {
+			if !c.reachLeg(i, target) {
+				return false
+			}
+			if c.legs[i].w1 != target {
+				aligned = false
+			}
+		}
+		if aligned {
+			b := c.legs[0].bits
+			for i := 1; i < len(c.legs); i++ {
+				b &= c.legs[i].bits
+			}
+			c.base, c.bits = target<<6, b
+			return true
+		}
+	}
 }
 
 // fail ends the iteration with err.
@@ -250,9 +443,17 @@ func (c *TokenCursor) Close() {
 	if c.bc != nil {
 		c.bc.Close()
 	}
+	legs := c.legs
+	for i := range legs {
+		if legs[i].bc != nil {
+			legs[i].bc.Close()
+		}
+		legs[i] = tokenLeg{}
+	}
+	toks := c.toks
 	c.lk.trim()
 	x.lookups.Put(c.lk)
-	*c = TokenCursor{}
+	*c = TokenCursor{legs: legs[:0], toks: toks[:0]}
 	x.tokCursors.Put(c)
 }
 

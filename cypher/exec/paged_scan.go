@@ -14,13 +14,12 @@ package exec
 //   - one label: a kernel.LabelScanCursor over the token index. Token entries
 //     are candidates; the cursor rechecks each against the version the reader's
 //     snapshot sees (D9a);
-//   - a conjunction of labels: the first label (the planner orders them by
-//     ascending cardinality) drives a LabelScanCursor, and every candidate is
-//     rechecked for the other labels on a NodeCursor positioned at the same
-//     snapshot. The kernel exposes rechecked ids, not raw 64-node bitsets, so the
-//     intersection is a driving scan plus a per-candidate label test; its cost is
-//     O(|smallest label|) record reads, the cost of ANDing the bitsets and
-//     rechecking every surviving candidate.
+//   - a conjunction of labels: a LabelScanCursor over the AND of the labels'
+//     token-index bitsets ([kernel.LabelScanCursor.InitLabels]); only a node
+//     whose bit is set for every label is rechecked, once, at the snapshot. Its
+//     cost is the labels' token-index entries plus one record read per
+//     surviving candidate (task 3531), where a driving scan with a per-candidate
+//     test paid one record read per node of the driving label.
 //
 // Every form accepts an id range [from, to) (to = 0: unbounded), so disjoint
 // ranges can be scanned by distinct cursors. [PagedNodeRanges] is that split
@@ -73,9 +72,8 @@ type PagedNodeScan struct {
 
 	ctx  context.Context //nolint:containedctx // stored for the per-Next ctx check
 	snap mvcc.Snapshot
-	nc   *kernel.NodeCursor      // the scan (all nodes) or the conjunction recheck
+	nc   *kernel.NodeCursor      // the all-nodes form
 	lc   *kernel.LabelScanCursor // label and conjunction forms
-	rest []uint32                // the conjunction's labels after the driving one
 	toks []uint32                // token scratch, reused across Inits
 	buf  [1]expr.Value
 	box  idBoxer
@@ -90,8 +88,8 @@ func NewPagedAllNodesScan(src PagedSource) *PagedNodeScan {
 }
 
 // NewPagedLabelScan returns a scan of the nodes carrying every label of labels
-// (one label: a label scan; more: a conjunction driven by labels[0], which
-// should be the label with the fewest nodes). labels must not be empty.
+// (one label: a label scan; more: a conjunction over the AND of the labels'
+// token-index bitsets). labels must not be empty.
 func NewPagedLabelScan(src PagedSource, labels []string) *PagedNodeScan {
 	return &PagedNodeScan{src: src, labels: labels}
 }
@@ -108,7 +106,6 @@ func (op *PagedNodeScan) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.rows = 0
 	op.done = false
-	op.rest = op.rest[:0]
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -134,12 +131,10 @@ func (op *PagedNodeScan) Init(ctx context.Context) error {
 	if op.lc == nil {
 		op.lc = k.LabelScanCursor()
 	}
-	op.lc.InitLabel(ctx, op.snap, toks[0], op.from, op.to)
-	if len(toks) > 1 {
-		op.rest = append(op.rest, toks[1:]...)
-		if op.nc == nil {
-			op.nc = k.NodeCursor()
-		}
+	if len(toks) == 1 {
+		op.lc.InitLabel(ctx, op.snap, toks[0], op.from, op.to)
+	} else {
+		op.lc.InitLabels(ctx, op.snap, toks, op.from, op.to)
 	}
 	return nil
 }
@@ -159,47 +154,14 @@ func (op *PagedNodeScan) advance() (uint64, bool, error) {
 		}
 		return 0, false, nil
 	}
-	for op.lc.Next() {
-		id := op.lc.ID()
-		if len(op.rest) == 0 {
-			return id, true, nil
-		}
-		keep, err := op.carriesRest(id)
-		if err != nil {
-			op.done = true
-			return 0, false, err
-		}
-		if keep {
-			return id, true, nil
-		}
+	if op.lc.Next() {
+		return op.lc.ID(), true, nil
 	}
 	op.done = true
 	if err := op.lc.Err(); err != nil {
 		return 0, false, fmt.Errorf("exec: paged label scan: %w", err)
 	}
 	return 0, false, nil
-}
-
-// carriesRest reports whether node id carries every label of the conjunction
-// after the driving one, at the scan's snapshot.
-func (op *PagedNodeScan) carriesRest(id uint64) (bool, error) {
-	ok, err := op.nc.Single(op.ctx, op.snap, id)
-	if err != nil {
-		return false, fmt.Errorf("exec: paged label conjunction: %w", err)
-	}
-	if !ok {
-		return false, nil
-	}
-	for _, l := range op.rest {
-		has, herr := op.nc.HasLabel(l)
-		if herr != nil {
-			return false, fmt.Errorf("exec: paged label conjunction: %w", herr)
-		}
-		if !has {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // Next emits the next node id. It returns (false, nil) at end-of-stream.

@@ -32,6 +32,24 @@ func (c *LabelScanCursor) InitLabel(ctx context.Context, s mvcc.Snapshot, label 
 	c.tc = c.k.idx.Labels().Scan(ctx, label, from, to, s)
 }
 
+// InitLabels starts an iteration over the nodes that carry EVERY label of
+// labels at snapshot s, among the ids in [from, to); to = 0 means no upper
+// bound. The labels' token-index bitsets are ANDed before any recheck
+// ([index.TokenIndex.ScanAll]), so a node is rechecked only when its bit is
+// set for every label. labels is copied. Errors surface through Next and Err.
+func (c *LabelScanCursor) InitLabels(ctx context.Context, s mvcc.Snapshot, labels []uint32, from, to uint64) {
+	c.release()
+	c.tc = c.k.idx.Labels().ScanAll(ctx, labels, from, to, s)
+}
+
+// LabelsCountBound returns an upper bound of the number of nodes that carry
+// every label of labels at any live snapshot, from the token index alone: the
+// population of the AND of the labels' bitsets, no record read
+// ([index.TokenIndex.CountAllBound]). It never under-counts.
+func (k *Kernel) LabelsCountBound(ctx context.Context, labels []uint32) (uint64, error) {
+	return k.idx.Labels().CountAllBound(ctx, labels)
+}
+
 // InitRelType starts an iteration over the relationships of type relType at
 // snapshot s, among the ids in [from, to); to = 0 means no upper bound.
 // Errors surface through Next and Err.
