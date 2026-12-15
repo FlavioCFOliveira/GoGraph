@@ -28,6 +28,7 @@ import (
 // builder is the state of one build. It is owned by the build goroutine and is
 // not safe for concurrent use.
 type builder struct {
+	packs     int // packed chains the record being encoded may still take
 	in        *Input
 	cfg       *buildConfig
 	log       *slog.Logger
@@ -384,7 +385,8 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 			return nil, fmt.Errorf("%w: record %d sets property %q twice", ErrInvalidInput, owner, b.tokens[record.TokenPropKey].names[b.props[i].Key-1])
 		}
 	}
-	block, err := record.EncodeProps(ctx, b.blockBuf[:0], b.props, spiller{e: b.env, owner: owner})
+	b.packs = record.MaxPackedChains
+	block, err := record.EncodeProps(ctx, b.blockBuf[:0], b.props, spiller{e: b.env, owner: owner, packs: &b.packs})
 	if err != nil {
 		if errors.Is(err, record.ErrInvalidValue) {
 			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, owner, err)
@@ -396,15 +398,34 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 }
 
 // spiller writes the out-of-line property values of one record (§8.4) as
-// chains owned by the record.
+// chains owned by the record, packed (§10.5) while *packs is above zero; each
+// packed chain takes one from it.
 type spiller struct {
 	e     *env
+	packs *int
 	owner uint64
 }
 
 // SpillValue implements record.Spiller.
 func (s spiller) SpillValue(ctx context.Context, data []byte) (record.ChainRef, error) {
-	return s.e.writeChain(ctx, s.owner, data)
+	if *s.packs <= 0 {
+		return s.e.writeChain(ctx, s.owner, data)
+	}
+	ref, err := s.e.writePackedChain(ctx, s.owner, data)
+	if err == nil && ref.Packed() {
+		*s.packs--
+	}
+	return ref, err
+}
+
+// writeBlockChain stores the property block block of record owner whole in a
+// chain (PROPS_CHAIN), packed while the record stays within
+// record.MaxPackedChains packed chains (its values' packed chains count).
+func (e *env) writeBlockChain(ctx context.Context, owner uint64, block []byte) (record.ChainRef, error) {
+	if record.PackBudget(block) == 0 {
+		return e.writeChain(ctx, owner, block)
+	}
+	return e.writePackedChain(ctx, owner, block)
 }
 
 // ixAdd appends one record to the index stream: tag u16 BE, key length u16
@@ -653,7 +674,7 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 		rec.labelsChained = true
 	}
 	if record.NeedsBlockChain(len(block)) {
-		if rec.propsChain, err = b.env.writeChain(ctx, id, block); err != nil {
+		if rec.propsChain, err = b.env.writeBlockChain(ctx, id, block); err != nil {
 			return err
 		}
 		rec.propsChained = true

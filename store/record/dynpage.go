@@ -56,6 +56,9 @@ const (
 	OwnerNode OwnerKind = 1
 	// OwnerRel is a relationship body.
 	OwnerRel OwnerKind = 2
+	// OwnerChain is the head run of a packed chain (§10.5, format 1.1): the
+	// ownerID is the chain's owner.
+	OwnerChain OwnerKind = 3
 )
 
 // RunUnits returns the number of units a run with payload bytes occupies.
@@ -112,7 +115,7 @@ func decodeRunHeader(w0, w1 uint64, unit int) (runHeader, error) {
 	switch {
 	case w1>>40 != 0:
 		return runHeader{}, corrupt("run header reserved bytes set")
-	case h.kind != OwnerNode && h.kind != OwnerRel:
+	case h.kind != OwnerNode && h.kind != OwnerRel && h.kind != OwnerChain:
 		return runHeader{}, corrupt("run owner kind unknown")
 	case h.payload > MaxRunPayloadBytes:
 		return runHeader{}, corrupt("run payload above the record image cap")

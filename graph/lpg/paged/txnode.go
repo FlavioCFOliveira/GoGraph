@@ -169,7 +169,7 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if errors.Is(err, record.ErrBodyTooLarge) && len(spec.Props) > 0 {
 		// The inline property block does not fit beside the adjacency:
 		// store it whole in a chain (PROPS_CHAIN) and encode again.
-		if spec.PropsChain, err = t.writeChain(ctx, id, spec.Props); err != nil {
+		if spec.PropsChain, err = t.writeBlockChain(ctx, id, spec.Props); err != nil {
 			return false, err
 		}
 		spec.Props = nil
@@ -313,7 +313,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			purge = true
 		}
 		if record.NeedsLabelChain(len(sc.newLbl)) {
-			if spec.LabelChain, err = t.writeChain(ctx, id, record.AppendLabelList(nil, sc.newLbl)); err != nil {
+			if spec.LabelChain, err = t.writeChain(ctx, id, record.AppendLabelList(nil, sc.newLbl), false); err != nil {
 				return false, false, err
 			}
 			spec.Labels, spec.LabelCount = nil, len(sc.newLbl)
@@ -325,7 +325,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 		// The initial property block of a created or revived node: the version
 		// carries its labels and properties together (one record write).
 		if record.NeedsBlockChain(len(e.props)) {
-			if spec.PropsChain, err = t.writeChain(ctx, id, e.props); err != nil {
+			if spec.PropsChain, err = t.writeBlockChain(ctx, id, e.props); err != nil {
 				return false, false, err
 			}
 			spec.Props = nil
@@ -353,7 +353,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 				purge = true
 			}
 			if record.NeedsBlockChain(len(nb)) {
-				if spec.PropsChain, err = t.writeChain(ctx, id, nb); err != nil {
+				if spec.PropsChain, err = t.writeBlockChain(ctx, id, nb); err != nil {
 					return false, false, err
 				}
 				spec.Props = nil
@@ -389,7 +389,7 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
 func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
-	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner), &t.scratch.block)
+	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner, old), &t.scratch.block)
 }
 
 // spliceBlock is the body of spliceProps: dst receives the new block of old
@@ -449,9 +449,19 @@ func appendRawEntry(dst []byte, ent record.PropEntry) []byte {
 }
 
 // writeChain writes data as a new overflow chain owned by owner in this
-// transaction (its pages are freed by rollback, CHAINALLOC undo).
-func (t *Tx[N, W]) writeChain(ctx context.Context, owner uint64, data []byte) (record.ChainRef, error) {
-	return t.g.c.Chains.WriteChain(ctx, t.chainWrite(owner), data)
+// transaction (its pages and head run are freed by rollback, CHAINALLOC
+// undo); pack asks for a packed chain (format §10.5).
+func (t *Tx[N, W]) writeChain(ctx context.Context, owner uint64, data []byte, pack bool) (record.ChainRef, error) {
+	w := t.chainWrite(owner)
+	w.Pack = pack
+	return t.g.c.Chains.WriteChain(ctx, w, data)
+}
+
+// writeBlockChain stores the property block block whole in a chain owned by
+// owner (PROPS_CHAIN), packed while the version stays within
+// record.MaxPackedChains: the block's own packed values count.
+func (t *Tx[N, W]) writeBlockChain(ctx context.Context, owner uint64, block []byte) (record.ChainRef, error) {
+	return t.writeChain(ctx, owner, block, record.PackBudget(block) > 0)
 }
 
 // token returns the token of name of kind, creating it (D22: never undone).

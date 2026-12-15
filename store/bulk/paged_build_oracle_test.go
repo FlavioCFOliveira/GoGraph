@@ -85,6 +85,14 @@ func runOracle[W any](t *testing.T, k weightKit[W], random int) {
 	want := renderStore(t, to)
 	bo := mustOpen(t, bulkDir, k)
 	got := renderStore(t, bo)
+	// Both builds pack chain remainders (format 1.1): the oracle compares
+	// stores that hold head runs, and the bulk store respects the cap.
+	for name, o := range map[string]*store.Opened[string, W]{"transactional": to, "bulk": bo} {
+		heads, maxPerOwner := headRuns(t, o.Paged().Components())
+		if heads == 0 || maxPerOwner > record.MaxPackedChains {
+			t.Errorf("%s store: %d head runs, at most %d per record (cap %d)", name, heads, maxPerOwner, record.MaxPackedChains)
+		}
+	}
 
 	for _, kind := range []record.TokenKind{record.TokenLabel, record.TokenRelType, record.TokenPropKey} {
 		diffLines(t, fmt.Sprintf("tokens %v", kind), want.tokens[kind], got.tokens[kind])

@@ -336,7 +336,7 @@ func TestFileHeaderRejections(t *testing.T) {
 	}{
 		{"bad magic", func(p *[PageSize]byte) { p[32] = 'X'; reseal(p) }, ErrFormat},
 		{"major 2", func(p *[PageSize]byte) { p[36] = 2; reseal(p) }, ErrFormat},
-		{"minor 1", func(p *[PageSize]byte) { p[38] = 1; reseal(p) }, ErrFormat},
+		{"minor 2", func(p *[PageSize]byte) { p[38] = 2; reseal(p) }, ErrFormat},
 		{"page size 8 KiB", func(p *[PageSize]byte) { binary.LittleEndian.PutUint32(p[40:], 8192); reseal(p) }, ErrFormat},
 		{"file kind mismatch", func(p *[PageSize]byte) { p[44] = byte(FileKindDense); reseal(p) }, ErrFormat},
 		{"reserved 45", func(p *[PageSize]byte) { p[46] = 1; reseal(p) }, ErrFormat},

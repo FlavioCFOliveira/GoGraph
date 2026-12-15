@@ -4,7 +4,7 @@ rmp task 3394 (catalogue need N11), sprint 382, target R1. Status: **DRAFT — a
 
 This document is normative for every Phase 1 encoder and decoder of the paged engine: page cache arena (3395), page header codec (3398), data files (3408), page allocator (3409), WAL payload v5 (3410), FPI (3412), commit-status table (3413), undo pages (3414), B+tree (3415), records (3416–3424), indexes (3437–3442), checkpoint (3446) and recovery (3447). Decisions are recorded on task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
-**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422), DECISION 544 (user, 2026-12-11; task 3424) and DECISION 545 (user, 2026-12-12; task 3443), decision D558 (user, 2026-12-12; tasks 3436, 3428) and decision D570 (user, 2026-12-12; task 3426) amend this format; each amended item cites `[D542]`, `[D543]`, `[D544]`, `[D545]`, `[D558]` or `[D570]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422), DECISION 544 (user, 2026-12-11; task 3424) and DECISION 545 (user, 2026-12-12; task 3443), decision D558 (user, 2026-12-12; tasks 3436, 3428), decision D570 (user, 2026-12-12; task 3426) and decision D629 (user, 2026-12-15; task 3524) amend this format; each amended item cites `[D542]`, `[D543]`, `[D544]`, `[D545]`, `[D558]`, `[D570]` or `[D629]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
 
 Out of scope: Go code; final documentation (task "Finalise storage format v1"); the WAL control file and frame header, which are reused unchanged from `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
@@ -62,7 +62,7 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Sourc
 |---|---|---|
 | `PageSize` | **16 384 B (16 KiB)**, compile-time | 3387 DECISION 4267 (D15b); [c4275] |
 | `PageHeaderBytes` | 32 | 3394 [c4276] |
-| `FormatMajor` / `FormatMinor` | 1 / 0 | 3394 |
+| `FormatMajor` / `FormatMinor` | 1 / 1: stores are created as 1.1 (packed chains, §10.5); Open accepts minors 0 and 1 [D629, 3524] | 3394 |
 | `PageFormatVersion` (header byte) | 1 | 3394 |
 | `WALFrameVersion` | 5 | 3394 [c4280]; 3410 |
 | `ControlVersionPaged` | 3 | 3394 [c4279] |
@@ -233,7 +233,7 @@ Written once before the creation commit point; never rewritten. Common header wi
 |---|---|---|---|---|
 | 32 | 4 | [4]u8 | `magic` | ASCII `GGPF` |
 | 36 | 2 | u16 | `formatMajor` | 1 |
-| 38 | 2 | u16 | `formatMinor` | 0 |
+| 38 | 2 | u16 | `formatMinor` | 1 for a store created by this format; 0 for a store created before packed chains (§10.5) [D629, 3524]. Open accepts 0 and 1 and requires every file to carry the same value; a 1.0 store is read and written with whole-page chains only. A reader that knows only 1.0 refuses a 1.1 store with a format error |
 | 40 | 4 | u32 | `pageSize` | 16 384; must equal `PageSize` (3392 R3) |
 | 44 | 1 | u8 | `fileKind` | 1–6 (§3.1) |
 | 45 | 3 | — | reserved | 0 |
@@ -459,7 +459,7 @@ Run header (16 B):
 | 0 | 8 | u64 | `ownerID` (node or relationship id); readers verify it equals the referencing record's id |
 | 8 | 2 | u16 | `unitCount` |
 | 10 | 2 | u16 | `payloadBytes` |
-| 12 | 1 | u8 | `ownerKind` (1 node body, 2 relationship body) |
+| 12 | 1 | u8 | `ownerKind` (1 node body, 2 relationship body, 3 head run of a packed chain, §10.5 [D629, 3524]) |
 | 13 | 3 | — | reserved 0 |
 
 RETIRED dynamic page [D542, 3436]: bitmap bit 255 = 1 with every unit bit 0, `itemCount` = 0, header still DYNAMIC (a written page must keep a valid page type, §4.4). It is set only by `DYN_RETIRE` (§14.4) in the `PURGE REMOVE` record that frees the page's last run and sets its space-map field to FREE (§6). A run reference to a RETIRED page is corruption; a writer that latches one through a stale home or reservation retries elsewhere; the allocator re-initialises the page (`INIT`) when it hands it out again.
@@ -478,7 +478,7 @@ A dynamic page is `OPEN` in the space map while ≥ 64 units are free, else `ALL
 | 40 | 8 | u64 | `totalBytes` (value length; first page only, 0 elsewhere) |
 | 48 | ≤ 16 336 | — | payload |
 
-Chains are copy-on-write: written once by the creating transaction after a `CHAINALLOC` undo record (§13.3), never modified, freed by purge after the version that references them is purged (or by rollback of the creator). Long labels, property blocks, big values, schema text, statistics bundles and long user keys use chains.
+Chains are copy-on-write: written once by the creating transaction after a `CHAINALLOC` undo record (§13.3), never modified, freed by purge after the version that references them is purged (or by rollback of the creator). Long labels, property blocks, big values, schema text, statistics bundles and long user keys use chains. In a 1.1 store big values and chained property blocks may be packed chains (§10.5).
 
 System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per page, last page first, no `CHAINALLOC`) for data no transaction rolls back: long token names (§12.2, never freed) and statistics bundles [D545, 3443] (owner `1<<61 | generation`; freed by retirement, §12.8). Owner bit 61 is set by no other chain owner (node and relationship ids < 2^56, tokens `kind<<32 | id`, schema `1<<40 | id`, user keys `1<<62 | nodeID`).
 
@@ -497,6 +497,18 @@ System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per 
 | 9 | Point | `uvarint len` + `lpg.Point.AppendBinary` (`graph/lpg/point.go:98-109`: SRID u64, x, y[, z] f64 LE) |
 
 Kind `| 0x80` = out of line: `chainRef u64` + `totalBytes u64` follow; the chain holds the VE1 value bytes without the kind byte.
+
+### 10.5 Packed chains (format 1.1) [D629, 3524]
+
+A whole-page chain gives the remainder that does not fill a page a page of its own: a 1.7 KiB value took 16 KiB. In a 1.1 store a chain may instead keep that remainder in a dynamic run shared with other records (PostgreSQL REL_18_1 stores TOAST chunks as heap tuples sharing pages, `toast_internals.c` `toast_save_datum`; SQLite 3.56.0 keeps the overflow remainder in the b-tree cell, `btree.c` `btreeParseCellAdjustSizeForOverflow`).
+
+* **Head.** For a chain of `totalBytes` T, `r = T mod 16 336` (the chain payload per page). The chain is packed when `1 ≤ r ≤ MaxChainHeadBytes` = 16 120 (`MaxRecordImageBytes − 8`); otherwise it is a whole-page chain (§10.3).
+* **Layout.** The first `r` bytes are the payload of a **head run** (§10.1, `ownerKind` 3, `ownerID` = the chain's owner): `nextPage u64` then the `r` bytes, `payloadBytes = 8 + r`. The other `T − r` bytes, when any, form an ordinary whole-page chain (§10.3) whose first page carries `totalBytes = T − r`; `nextPage` names its first page, 0 when `T = r`. A reader checks the run's owner, owner kind, payload length and that `nextPage` is 0 exactly when `T = r`.
+* **Reference.** The `chainRef` of a packed chain is the head run's `dynRef` (byte offset ≥ 64, a unit start); a whole-page chain's has offset 0. `totalBytes` is unchanged.
+* **Use.** Only out-of-line property values (§8.4) and chained property blocks (`PROPS_CHAIN`, §8.3, §9.1) of nodes and relationships are packed. Label lists, user keys, token names, schema text and statistics chains stay whole-page.
+* **Write.** The whole pages are written first (§10.3), then the head run in one `SYS OVF_WRITE` record (txid T): the run's `UNITS_SET`, `PUT` and `HDR` (with `INIT` on a fresh page), its space-class `MAP_SET` when the class changes, and the undo tail's `APPEND` of a `CHAINALLOC` whose `firstPage` is the run's `dynRef` (`pageCount` 1). The run goes to the writer's undo-stream home page (or an adopted OPEN page, or a fresh page) as a record body's run does; latch order dynamic page → undo tail → space map (§15.1).
+* **Bound.** A record version references at most `MaxPackedChains` = 16 packed chains (values and its chained block together); a writer that reaches the bound writes whole-page chains. Purge frees the head runs of both versions it visits with the body runs in one `PURGE REMOVE` record, so a record frees at most 2 + 2 × 16 = 34 runs and its space-map blocks stay within the 255 blocks of a WAL record (`255 − 2 − 34`).
+* **Free.** Rollback of the `CHAINALLOC` frees the run (§15.5); purge frees it with the chain's pages (§15.6). A run is never rewritten.
 
 ---
 
@@ -774,7 +786,7 @@ Back-link cut [D542, 3436]: `prevHeader.undoPtr` (record offset 40) is the one f
 
 **4 IDXBIT** (48 B): `txid` @8, `treeID u32 | bit u8 | reserved` @16, key words w0 @24, w1 @32, trailer @40. Written only on a 0 → 1 flip; rollback clears the bit.
 
-**5 CHAINALLOC** (40 B): `txid` @8, `firstPage PagePtr` @16, `pageCount u32 | reserved` @24, trailer @32. Appended before chain pages are written; rollback frees the chain; purge of a committed transaction ignores it.
+**5 CHAINALLOC** (40 B): `txid` @8, `firstPage PagePtr` @16, `pageCount u32 | reserved` @24, trailer @32. Appended before chain pages are written; rollback frees the chain; purge of a committed transaction ignores it. A `firstPage` with a byte offset other than 0 names the head run of a packed chain (`pageCount` 1, §10.5) [D629, 3524].
 
 Token creation writes no undo (D22).
 
@@ -853,7 +865,7 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x05 | END | T | TXHDR page (`PUT` state ROLLED_BACK) | `txHdrPtr u64` |
 | 0x06 | UNDO_PAGE_INIT | T | new undo page (`INIT`), previous tail (`PUT nextPage`), directory page, space map | `stream u16` |
 | 0x07 | SMO | 0 | every page of the modification + space map + root directory/meta | `treeID u32`, `smoKind u8` (1 split, 2 merge, 3 redistribute, 4 root grow, 5 root shrink, 6 sub-tree create, 7 sub-tree drop) |
-| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT (STATS leaf insert or delete; for a chained bundle's insert also the props.bin meta page clearing `statsPendingChain`, §12.8) [D545, 3443], 6 OVF_WRITE (chain pages, `INIT` with payload; for a statistics chain also the props.bin meta page moving `statsPendingChain`, §12.8 [D545, 3443]), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED, in dense.bin, index.bin, and props.bin for statistics chains [D545, 3443]; empty body) [D542, 3436]. Every statistics record has an empty body |
+| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT (STATS leaf insert or delete; for a chained bundle's insert also the props.bin meta page clearing `statsPendingChain`, §12.8) [D545, 3443], 6 OVF_WRITE (chain pages, `INIT` with payload; for a statistics chain also the props.bin meta page moving `statsPendingChain`, §12.8 [D545, 3443]; the head run of a packed chain with its dynamic page's run ops and space-class `MAP_SET`, §10.5 [D629, 3524]), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED, in dense.bin, index.bin, and props.bin for statistics chains [D545, 3443]; empty body) [D542, 3436]. Every statistics record has an empty body |
 | 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit (with the free slot's `epoch` increment for a rolled-back insert, §15.6 [D558, 3436]), run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry — `headPtr` and `headPageSeq` when the head moves, `freeFromPage` always [D614, 3523] — + freed undo pages) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
 
@@ -899,7 +911,7 @@ After step 2, min recLSN over dirty frames ≥ P0, so 3390 C7's `min(P0, min rec
 Commit ts allocated before the WAL force; COMMIT record (with count deltas) appended; `SyncGroup`; commit-status entry stored COMMITTED(ts) with one atomic store; `PublishCommit`. A commit never waits after the force (3390 C9 back-pressure points are stream acquisition and before `AllocateCommitTS`).
 
 ### 15.5 Rollback
-Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists) or `lastUndoPtr`, walk back; for each UPDATE restore `prevHeader` + before-image (or clear the slot when `INSERTED`; free the new run when `NEW_RUN`), IDXINS delete, IDXBIT clear, CHAINALLOC free — each as a CLR with `undoNxtPtr` = predecessor; at the TXHDR emit END. Rollback never allocates. Cancellation hands the rest to the bounded rollback pool (3390 C14).
+Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists) or `lastUndoPtr`, walk back; for each UPDATE restore `prevHeader` + before-image (or clear the slot when `INSERTED`; free the new run when `NEW_RUN`), IDXINS delete, IDXBIT clear, CHAINALLOC free (a chain page: `MAP_SET` FREE; a packed chain's head run [D629, 3524]: the run's units zeroed and cleared, `itemCount` decremented and the page's space class set, the page staying DYNAMIC) — each as a CLR with `undoNxtPtr` = predecessor; at the TXHDR emit END. Rollback never allocates. Cancellation hands the rest to the bounded rollback pool (3390 C14).
 
 ### 15.6 Purge and reuse (3390 C10, 3436, 3391 change 5) [c4315]
 * Committed T is purged when `T.commitTS ≤ horizon`, in per-stream commit order (undo design §4).
@@ -907,6 +919,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 * Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it (an insert into a free slot must carry `epoch + 1`, nodes and relationships alike).
 * Rolled-back insert [D558, 3436]: purge of a rolled-back T visits each node and relationship UPDATE record with `INSERTED`. Guard: the slot is free and its `epoch` is the one rollback left, `epoch(prevHeader) + 1` (mod 2^24). One `PURGE REMOVE` record, txid T, holds the free-id leaf (bit set) and the record page (the free slot zeroed except `epoch`, which is incremented), in that latch order. The `epoch` increment is the idempotency marker: a re-walk of T after a restart (the record durable, the stream head's `ADVANCE` not) finds another `epoch` and changes nothing, even when an allocator has already taken the id again (`ID_TAKE` cleared the bit) and not yet written its slot. A set free bit with the guard true changes nothing either.
 * Superseded versions [D542, 3436]: when the head no longer carries the version T's UPDATE R produced, purge walks the undo chain from the head (bounded) to the UPDATE R2 whose `prevHeader.undoPtr` is R, frees what R's before-image references and R2's before-image does not, and cuts R2's back-link in the same `PURGE REMOVE` record (§13.3).
+* Packed chains [D629, 3524]: purge frees a packed chain's head run like a body run, in the same `PURGE REMOVE` record as its whole pages and the record's body runs (§10.5: at most 34 runs per record).
 * Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages and the retired chain pages of a statistics generation [D545, 3443] are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6, §12.8).
 * Rolled-back schema CREATE [D548, 3436]: purge of a rolled-back T visits each SCHEMA `INSERTED` record that carries an image (§12.3). Guard: no SCHEMA entry exists for its `schemaID` (rollback removed it; schema ids are never reused, so a present entry is corruption). Unless another SCHEMA entry names the image's `treeID`, purge drops the tree (`SMO`, DROPPED; already DROPPED accepted) and releases it as §12.1 describes; a cleared directory entry means an earlier run completed it, so a re-run after a crash is idempotent. Tree id reuse: an id is handed out only when its directory entry is clear and no SCHEMA entry names it, and the SCHEMA entry naming a new tree is written before the tree is created, so a re-run never drops a tree another definition owns.
 * User keys [D544, 3424]: a long key's KEY_BY_ID chain is freed by several `PURGE REMOVE` records whose progress is the KEY_BY_ID purge cursor (§12.4); purge of one delete stamp logs them in order before it moves to the next undo record. A delete superseded by a revival (§12.4) frees nothing, and node purge's head guard keeps the revived id allocated.

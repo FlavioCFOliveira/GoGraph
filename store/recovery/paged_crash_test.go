@@ -689,7 +689,10 @@ func TestPagedRecovery_RedoOverWrittenPages(t *testing.T) {
 	live := filepath.Join(root, "live")
 	o := mustOpenPaged(t, live, pagedOpts(paged.MinPageCacheBytes))
 	w := newWorkload(o.Paged(), 9)
-	w.run(t, 250)
+	// 800 transactions outgrow the 64-frame cache: packed chains (task 3524)
+	// keep the workload's long strings in shared dynamic pages, where 250
+	// transactions no longer evicted (91 evictions at 800, 25 at 500).
+	w.run(t, 800)
 	ev := o.Paged().Components().Evictor.Stats()
 	img := filepath.Join(root, "img")
 	crashCopy(t, live, img)

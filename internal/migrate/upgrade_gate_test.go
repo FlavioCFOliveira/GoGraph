@@ -145,7 +145,10 @@ func TestPagedOpenRefusesUnknownVersions(t *testing.T) {
 		{"WAL control version 4", func(t *testing.T, dir string) { restampControl(t, dir, wal.ControlVersionPaged+1) }, wal.ErrControlCorrupt},
 		{"WAL control version 65535", func(t *testing.T, dir string) { restampControl(t, dir, 0xffff) }, wal.ErrControlCorrupt},
 		{"data-file format major 2", func(t *testing.T, dir string) { restampHeader(t, dir, 36, 2) }, pagefile.ErrFormat},
-		{"data-file format minor 1", func(t *testing.T, dir string) { restampHeader(t, dir, 38, 1) }, pagefile.ErrFormat},
+		// Format 1.1 (packed chains, task 3524) is the newest minor; 1.0 is
+		// accepted only when every data file carries it.
+		{"data-file format minor 2", func(t *testing.T, dir string) { restampHeader(t, dir, 38, pagefile.FormatMinor+1) }, pagefile.ErrFormat},
+		{"data-file format minor 0 in one file", func(t *testing.T, dir string) { restampHeader(t, dir, 38, pagefile.FormatMinorWholeChains) }, pagefile.ErrFormat},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {

@@ -21,11 +21,11 @@ import (
 )
 
 // Store geometry. The serving cache is the smallest the acceptance criterion
-// admits (32 MiB); the paper count is the smallest whose data files are at
-// least minRatio times it on disk, measured at about 18 KiB per paper (most of
-// it the abstract's page in props.bin, task 3486 FINDING 5586). The run fails
-// below that ratio rather than pass a cache-resident workload as an
-// out-of-cache one.
+// admits (32 MiB); the paper count and the abstract size (gen_test.go) give
+// data files at least minRatio times it on disk: about 19 KiB per paper, most
+// of it the abstract's packed chain in props.bin (one whole page and a head
+// run, task 3524). The run fails below that ratio rather than pass a
+// cache-resident workload as an out-of-cache one.
 const (
 	cacheBytes = 32 << 20
 	// budgetBytes is the store's one memory budget B (D17a): the page cache

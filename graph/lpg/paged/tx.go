@@ -316,12 +316,15 @@ func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
 }
 
 // spiller returns the transaction's chain spiller for values owned by owner,
-// valid until the next spiller call. It is a field of the pooled Tx rather
+// valid until the next spiller call. A version written from scratch may take
+// record.MaxPackedChains packed chains (keeps nil); one that keeps the
+// out-of-line values of the block keeps takes what that block leaves
+// (record.ChainTx.Keeps). It is a field of the pooled Tx rather
 // than a composite literal: a &record.ChainTx{} literal escapes through the
 // record.Spiller interface and cost one allocation per property write
 // (task 3527). finish clears it.
-func (t *Tx[N, W]) spiller(owner uint64) *record.ChainTx {
-	t.spill = record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)}
+func (t *Tx[N, W]) spiller(owner uint64, keeps []byte) *record.ChainTx {
+	t.spill = record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner), Packs: record.MaxPackedChains, Keeps: keeps}
 	return &t.spill
 }
 

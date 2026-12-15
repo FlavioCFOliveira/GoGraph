@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -25,11 +26,29 @@ const (
 	ChainPayloadBytes = pagefile.PageSize - ChainHeaderBytes
 	// pageWords is the number of 8-byte words of a page.
 	pageWords = pagefile.PageSize / 8
+	// MaxChainHeadBytes is the longest head of a packed chain (§10.5): a run
+	// payload less the 8-byte nextPage that precedes the head bytes.
+	MaxChainHeadBytes = MaxRunPayloadBytes - 8
+	// MaxPackedChains bounds the packed chains one record version references
+	// (§10.5): purge frees their head runs with the record's body runs in one
+	// PURGE REMOVE record, whose blocks are bounded by the WAL (255). A writer
+	// that reaches the bound writes whole-page chains.
+	MaxPackedChains = 16
 )
 
-// ChainPages returns the number of pages a chain of total bytes occupies.
+// ChainPages returns the number of pages a whole-page chain of total bytes
+// occupies.
 func ChainPages(total uint64) uint64 {
 	return (total + ChainPayloadBytes - 1) / ChainPayloadBytes
+}
+
+// PackedHeadBytes returns the head length of a packed chain of total bytes —
+// the bytes that do not fill a whole chain page — and whether total can be
+// packed: the head is not empty and fits a run with its nextPage (§10.5).
+// The head is the first bytes of the chain; the whole pages hold the rest.
+func PackedHeadBytes(total uint64) (int, bool) {
+	r := total % ChainPayloadBytes
+	return int(r), r > 0 && r <= MaxChainHeadBytes
 }
 
 // ChainUndo records, in the writing transaction's undo stream, the allocation
@@ -57,11 +76,16 @@ func ChainPages(total uint64) uint64 {
 //     logged, fail-stops with cause and releases the tail latch
 //     (undo.Tx.Finish).
 //
+// The head run of a packed chain (§10.5) follows the same protocol with
+// AppendRunAlloc, holding the dynamic page's exclusive latch, which appends
+// CHAINALLOC{firstPage: the run's dynRef, pageCount: 1}.
+//
 // An implementation is owned by the transaction that writes the chain; it is
 // not required to be safe for concurrent use.
 type ChainUndo interface {
 	PrepareChainAlloc(ctx context.Context) error
 	AppendChainAlloc(ctx context.Context, page uint64) error
+	AppendRunAlloc(ctx context.Context, run uint64) error
 	LogChainAlloc(c *wal.Credits, typ wal.RecordType, main []byte, data []pagecache.PageChange) error
 	AbandonChainAlloc(cause error) error
 }
@@ -78,11 +102,18 @@ type ChainWrite struct {
 	// every chain page header and checked by every read.
 	Owner uint64
 	// Hint selects the space-map group the allocator prefers, normally the
-	// transaction's undo stream id (3390 C16).
+	// transaction's undo stream id (3390 C16). With Pack it must be the
+	// writer's undo stream id: the head run goes to that stream's home page
+	// (§15.1), which only that stream allocates in.
 	Hint uint32
+	// Pack asks for a packed chain (§10.5) when the store packs chains and
+	// the length leaves a head that fits a run; the caller keeps each record
+	// version within [MaxPackedChains] packed chains.
+	Pack bool
 }
 
-// ChainStoreConfig configures [NewChainStore]. Every field is required.
+// ChainStoreConfig configures [NewChainStore]. Every field is required except
+// Dyn and Pack.
 //
 // A ChainStoreConfig is a plain value; NewChainStore keeps the pointers, not
 // the struct.
@@ -100,6 +131,14 @@ type ChainStoreConfig struct {
 	// WAL is the paged write-ahead log Logger appends to: each chain page's
 	// record takes its credits from it before any latch (§15.1, 3390 C8).
 	WAL *wal.Writer
+	// Dyn is the dynamic-run store of props.bin; it reads, writes, rolls back
+	// and walks the head runs of packed chains (§10.5). Without it a packed
+	// chain fails with an error wrapping [ErrInvalidConfig].
+	Dyn *DynStore
+	// Pack enables packed chains for writes that ask for them
+	// ([ChainWrite.Pack]): the store's format is 1.1
+	// ([pagefile.FileHeader.PacksChains]). It requires Dyn.
+	Pack bool
 }
 
 // ChainStore writes, reads and walks the overflow chains of props.bin
@@ -118,17 +157,22 @@ type ChainStore struct {
 	logger *pagecache.PageLogger
 	alloc  *pagefile.Allocator
 	wal    *wal.Writer
+	dyn    *DynStore // nil: packed chains refused
+	pack   bool      // new chains may be packed (format 1.1)
 	pool   sync.Pool
 }
 
 // chainScratch is the per-call working memory of a ChainStore: one page image
-// in byte and word form and the buffers of one WAL record.
+// in byte and word form, one run, and the buffers of one WAL record.
 type chainScratch struct {
 	credits wal.Credits // the current page record's WAL credits
 	log     pagecache.LogBuffer
 	main    []byte
+	head    []byte // a packed chain's head run payload
 	changes [3]pagecache.PageChange
 	ops     [2]wal.OpBuffer
+	space   runSpace
+	run     runScratch
 	words   [pageWords]uint64
 	page    [pagefile.PageSize]byte
 }
@@ -146,7 +190,10 @@ func NewChainStore(cfg ChainStoreConfig) (*ChainStore, error) {
 	if cfg.Arena.PageSize() != pagefile.PageSize {
 		return nil, fmt.Errorf("%w: arena page size %d is not %d", ErrInvalidConfig, cfg.Arena.PageSize(), pagefile.PageSize)
 	}
-	s := &ChainStore{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, logger: cfg.Logger, alloc: cfg.Alloc, wal: cfg.WAL}
+	if cfg.Pack && cfg.Dyn == nil {
+		return nil, fmt.Errorf("%w: packed chains need the dynamic-run store", ErrInvalidConfig)
+	}
+	s := &ChainStore{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, logger: cfg.Logger, alloc: cfg.Alloc, wal: cfg.WAL, dyn: cfg.Dyn, pack: cfg.Pack}
 	s.pool.New = func() any { return new(chainScratch) }
 	return s, nil
 }
@@ -167,9 +214,16 @@ func (s *ChainStore) scratch() *chainScratch {
 // append of w.Undo and the space-map MAP_SET, which makes allocation, content
 // and undo atomic.
 //
-// On error the pages already written stay allocated and are freed by the
-// rollback of w.TxID through their CHAINALLOC records. An error returned after
-// a page's change was applied but not logged (a WAL failure, or a space-map
+// With w.Pack, in a store that packs chains, a length whose remainder modulo
+// [ChainPayloadBytes] is 1 to [MaxChainHeadBytes] bytes is written as a
+// packed chain (§10.5): the whole pages of the tail first, then the head run
+// in a dynamic page of w.Hint's home, in one SYS OVF_WRITE record with its
+// CHAINALLOC (the run's dynRef) and space-class change. The reference then
+// names the run.
+//
+// On error the pages and runs already written stay allocated and are freed by
+// the rollback of w.TxID through their CHAINALLOC records. An error returned
+// after a change was applied but not logged (a WAL failure, or a space-map
 // field that is not FREE) is fail-stop, as [pagecache.PageLogger.Log] states.
 func (s *ChainStore) WriteChain(ctx context.Context, w ChainWrite, data []byte) (ChainRef, error) {
 	if w.TxID == 0 || w.Undo == nil {
@@ -186,6 +240,47 @@ func (s *ChainStore) WriteChain(ctx context.Context, w ChainWrite, data []byte) 
 	// waits after it ignore cancellation (they are short: the space-map
 	// page's latch is held only for one bit change).
 	nc := context.WithoutCancel(ctx)
+	head, packed := 0, false
+	if w.Pack && s.pack {
+		head, packed = PackedHeadBytes(total)
+	}
+	if !packed {
+		first, err := s.writePages(ctx, nc, sc, &w, data)
+		if err != nil {
+			return ChainRef{}, err
+		}
+		return s.pageRef(first, total)
+	}
+	var next uint64
+	if int(total) > head {
+		var err error
+		if next, err = s.writePages(ctx, nc, sc, &w, data[head:]); err != nil {
+			return ChainRef{}, err
+		}
+	}
+	sc.head = binary.LittleEndian.AppendUint64(sc.head[:0], next)
+	sc.head = append(sc.head, data[:head]...)
+	ref, err := s.writeHead(ctx, nc, sc, &w)
+	if err != nil {
+		return ChainRef{}, err
+	}
+	return ChainRef{Ptr: ref, Total: total}, nil
+}
+
+// pageRef returns the reference of the whole-page chain of total bytes whose
+// first page is first.
+func (s *ChainStore) pageRef(first, total uint64) (ChainRef, error) {
+	ptr, ok := MakePagePtr(first, 0)
+	if !ok {
+		return ChainRef{}, chainCorrupt(first, "allocated page exceeds the PagePtr range")
+	}
+	return ChainRef{Ptr: ptr, Total: total}, nil
+}
+
+// writePages writes data as a whole-page chain, last page first, and returns
+// its first page.
+func (s *ChainStore) writePages(ctx, nc context.Context, sc *chainScratch, w *ChainWrite, data []byte) (uint64, error) {
+	total := uint64(len(data))
 	n := ChainPages(total)
 	var next uint64
 	for i := n; i > 0; i-- {
@@ -197,28 +292,153 @@ func (s *ChainStore) WriteChain(ctx context.Context, w ChainWrite, data []byte) 
 		}
 		payload := data[start:end]
 		if err := w.Undo.PrepareChainAlloc(ctx); err != nil {
-			return ChainRef{}, err
+			return 0, err
 		}
 		// The page record's WAL credits, taken holding no latch and no
 		// other credits, before the allocation (§15.1, 3390 C8; FINDING
 		// 4653 on task 3436).
 		if err := s.wal.AcquireCredits(ctx, &sc.credits, chainRecordCredits); err != nil {
-			return ChainRef{}, fmt.Errorf("record: chain page record credits: %w", err)
+			return 0, fmt.Errorf("record: chain page record credits: %w", err)
 		}
 		page, err := s.alloc.Alloc(ctx, w.Hint, func(a pagefile.Allocation) error {
-			return s.writePage(ctx, nc, sc, &w, a, next, pageTotal, payload)
+			return s.writePage(ctx, nc, sc, w, a, next, pageTotal, payload)
 		})
 		s.wal.ReleaseCredits(&sc.credits)
 		if err != nil {
-			return ChainRef{}, err
+			return 0, err
 		}
 		next = page
 	}
-	ptr, ok := MakePagePtr(next, 0)
-	if !ok {
-		return ChainRef{}, chainCorrupt(next, "allocated page exceeds the PagePtr range")
+	return next, nil
+}
+
+// writeHead writes sc.head — nextPage and the head bytes — as the head run of
+// a packed chain owned by w.Owner (§10.5) and returns its dynRef. The run goes
+// to the home page of undo stream w.Hint, an adopted OPEN page, or a fresh
+// page, chosen holding no latch as a record body's run is
+// ([DynStore.reserve]); a place lost before the latch is chosen again.
+func (s *ChainStore) writeHead(ctx, nc context.Context, sc *chainScratch, w *ChainWrite) (PagePtr, error) {
+	if err := w.Undo.PrepareChainAlloc(ctx); err != nil {
+		return 0, err
 	}
-	return ChainRef{Ptr: ptr, Total: total}, nil
+	if err := s.wal.AcquireCredits(ctx, &sc.credits, chainRecordCredits); err != nil {
+		return 0, fmt.Errorf("record: chain head record credits: %w", err)
+	}
+	defer s.wal.ReleaseCredits(&sc.credits)
+	sp := &sc.space
+	defer s.dyn.unreserve(sp)
+	stream := w.Hint
+	for {
+		if err := s.dyn.reserve(ctx, stream, RunUnits(len(sc.head)), sp); err != nil {
+			return 0, err
+		}
+		var ref PagePtr
+		var err error
+		if sp.fresh {
+			var page uint64
+			page, err = s.alloc.Alloc(ctx, stream, func(a pagefile.Allocation) error {
+				// Make the space-map page resident while holding nothing
+				// (§15.1).
+				if _, err := s.pager.Fault(ctx, pagefile.FileKindProps, a.MapPage); err != nil {
+					return err
+				}
+				sp.page, sp.mapPage, sp.first = a.Page, a.MapPage, 0
+				var lerr error
+				ref, lerr = s.writeHeadLatched(ctx, nc, sc, w, true)
+				return lerr
+			})
+			if err == nil {
+				s.dyn.adoptFresh(stream, page)
+			}
+		} else {
+			ref, err = s.writeHeadLatched(ctx, nc, sc, w, false)
+		}
+		if errors.Is(err, errSpaceLost) {
+			continue
+		}
+		return ref, err
+	}
+}
+
+// writeHeadLatched writes the head run at the place reserved in sc.space:
+// it latches the dynamic page (binding a fresh one), appends the CHAINALLOC
+// of the run under that latch, sets the page's space class when it changes,
+// stores the run and logs one SYS OVF_WRITE record (§15.1 order: dynamic
+// page, undo tail, space map).
+func (s *ChainStore) writeHeadLatched(ctx, nc context.Context, sc *chainScratch, w *ChainWrite, fresh bool) (PagePtr, error) {
+	sp := &sc.space
+	var df uint32
+	var dh dynHead
+	var err error
+	if fresh {
+		df, err = s.pager.NewPage(ctx, pagefile.FileKindProps, sp.page)
+	} else {
+		df, dh, err = s.dyn.latchPlace(ctx, sp)
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer s.frames.ExclusiveRelease(df)
+	units := RunUnits(len(sc.head))
+	free := DynUnitsPerPage - units
+	needMap := true
+	if !fresh {
+		free = dh.bm.freeUnits() - units
+		c, err := s.dyn.classOf(ctx, sp.page)
+		if err != nil {
+			return 0, err
+		}
+		needMap = c != SpaceClass(free)
+	}
+	ref := makeRunRef(sp.page, sp.first)
+	if err := w.Undo.AppendRunAlloc(ctx, uint64(ref)); err != nil {
+		return 0, err
+	}
+	// The undo tail is changed: the record must now complete, or the
+	// transaction's undo side fail-stops.
+	abandon := func(cause error) error {
+		if aerr := w.Undo.AbandonChainAlloc(cause); aerr != nil {
+			return aerr
+		}
+		return cause
+	}
+	ops := &sc.ops
+	ops[0].Reset()
+	ops[1].Reset()
+	mf := pagecache.UnmappedFrame
+	if needMap {
+		var changed bool
+		mf, changed, err = s.dyn.SetSpaceClass(nc, sp.page, SpaceClass(free), fresh, &ops[1])
+		if err != nil {
+			return 0, abandon(err)
+		}
+		if !changed {
+			mf = pagecache.UnmappedFrame
+		} else {
+			defer s.frames.ExclusiveRelease(mf)
+		}
+	}
+	s.logger.BeginChange(df)
+	s.dyn.applyNewRun(df, sp.page, &dh, fresh, sp.first, w.Owner, OwnerChain, sc.head, &sc.run, &ops[0])
+	dynOps, oerr := ops[0].Bytes()
+	sc.changes = [3]pagecache.PageChange{{Frame: df, Ops: dynOps, WillInit: fresh}}
+	n := 1
+	if mf != pagecache.UnmappedFrame {
+		mapOps, err := ops[1].Bytes()
+		oerr = errors.Join(oerr, err)
+		sc.changes[1] = pagecache.PageChange{Frame: mf, Ops: mapOps}
+		n = 2
+	}
+	if oerr != nil {
+		return 0, abandon(oerr)
+	}
+	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysOvfWrite, nil)
+	err = w.Undo.LogChainAlloc(&sc.credits, wal.RecSys, sc.main, sc.changes[:n])
+	sc.changes = [3]pagecache.PageChange{}
+	if err != nil {
+		return 0, err
+	}
+	return ref, nil
 }
 
 // writePage is the allocator's apply step for one chain page (Allocator.Alloc
@@ -352,13 +572,18 @@ func (s *ChainStore) latchExclusive(ctx context.Context, k pagefile.FileKind, pa
 // and returns the extended slice. Every page is read as a consistent image
 // ([pagecache.Pager.ReadPage]) and validated before its payload is used: page
 // type, format version, owner, length fields, hole bounds and the link to the
-// next page, which must lie inside the file. dst grows one validated page at a
-// time, never by the length the reference announces. A failed check returns
-// an error satisfying errors.Is(err, pagefile.ErrCorrupt).
+// next page, which must lie inside the file. The head run of a packed chain
+// is read as a consistent copy and validated the same way (owner, owner kind
+// CHAIN, payload length, link). dst grows one validated page at a time, never
+// by the length the reference announces. A failed check returns an error
+// satisfying errors.Is(err, pagefile.ErrCorrupt).
 func (s *ChainStore) ReadChain(ctx context.Context, ref ChainRef, owner uint64, dst []byte) ([]byte, error) {
 	sc := s.scratch()
 	defer s.pool.Put(sc)
-	err := s.walk(ctx, sc, ref, owner, func(_ uint64, used int) bool {
+	err := s.walkParts(ctx, sc, ref, owner, func(head []byte) bool {
+		dst = append(dst, head...)
+		return true
+	}, func(_ uint64, used int) bool {
 		words := sc.words[ChainHeaderBytes/8:]
 		full := used / 8
 		for _, w := range words[:full] {
@@ -374,14 +599,57 @@ func (s *ChainStore) ReadChain(ctx context.Context, ref ChainRef, owner uint64, 
 	return dst, err
 }
 
-// WalkChain calls yield with every page of the chain ref owned by record
-// owner, first to last, after validating each page as [ChainStore.ReadChain]
-// does; it stops early when yield returns false. Purge and rollback use it to
-// free a chain page by page.
+// WalkChain calls yield with every chain page of ref owned by record owner,
+// first to last, after validating each page as [ChainStore.ReadChain] does;
+// it stops early when yield returns false. The head run of a packed chain is
+// read and validated first but not yielded: its dynRef is ref.Ptr. Purge and
+// rollback use it to free a chain page by page.
 func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, yield func(page uint64) bool) error {
 	sc := s.scratch()
 	defer s.pool.Put(sc)
-	return s.walk(ctx, sc, ref, owner, func(page uint64, _ int) bool { return yield(page) })
+	return s.walkParts(ctx, sc, ref, owner, nil, func(page uint64, _ int) bool { return yield(page) })
+}
+
+// walkParts walks the chain ref: for a packed chain (§10.5) it reads and
+// validates the head run, calls head with the head bytes (aliasing sc; nil
+// head skips it; false stops the walk) and then walks the whole pages that
+// follow; for a whole-page chain it is walk.
+func (s *ChainStore) walkParts(ctx context.Context, sc *chainScratch, ref ChainRef, owner uint64,
+	head func([]byte) bool, visit func(page uint64, used int) bool,
+) error {
+	if !ref.Packed() {
+		return s.walk(ctx, sc, ref, owner, visit)
+	}
+	if err := ref.check(); err != nil {
+		return err
+	}
+	if s.dyn == nil {
+		return fmt.Errorf("%w: packed chain without a dynamic-run store", ErrInvalidConfig)
+	}
+	n, _ := PackedHeadBytes(ref.Total)
+	var dh [dynHeadWords]uint64
+	if _, err := s.dyn.readRun(ctx, nil, ref.Ptr, owner, OwnerChain, 8+n, &dh, sc.run.words[:]); err != nil {
+		return err
+	}
+	next := sc.run.words[DynRunHeaderBytes/8]
+	rest := ref.Total - uint64(n) //nolint:gosec // G115: n < ChainPayloadBytes
+	if (rest == 0) != (next == 0) {
+		return chainCorrupt(ref.Page(), "chain head run link does not match its length")
+	}
+	if head != nil {
+		sc.run.bytes = wordsToBytes(sc.run.bytes[:0], sc.run.words[DynRunHeaderBytes/8+1:], n)
+		if !head(sc.run.bytes) {
+			return nil
+		}
+	}
+	if rest == 0 {
+		return nil
+	}
+	tail, err := s.pageRef(next, rest)
+	if err != nil {
+		return err
+	}
+	return s.walk(ctx, sc, tail, owner, visit)
 }
 
 // walk reads and validates the pages of ref into sc.words one at a time and
@@ -446,12 +714,19 @@ func checkChainPage(words *[pageWords]uint64, page, owner uint64, first, last bo
 
 // ChainTx is the [Spiller] of one transaction writing one record's properties:
 // [EncodeProps] spills each big value to a new chain through Store with W.
+// While Packs is above zero a spill asks for a packed chain (§10.5), and each
+// packed chain written takes one from it: the caller sets it so that the
+// record version stays within [MaxPackedChains]. When Keeps is not nil the
+// first spill sets Packs to [PackBudget](Keeps) — the block whose values the
+// new version keeps — so a write that spills nothing never parses it.
 //
 // A ChainTx is owned by the goroutine of its transaction; it is not safe for
 // concurrent use (its ChainUndo is not).
 type ChainTx struct {
 	Store *ChainStore
+	Keeps []byte
 	W     ChainWrite
+	Packs int
 }
 
 // SpillValue implements [Spiller].
@@ -459,7 +734,41 @@ func (t *ChainTx) SpillValue(ctx context.Context, data []byte) (ChainRef, error)
 	if t.Store == nil {
 		return ChainRef{}, ErrNoChainStore
 	}
-	return t.Store.WriteChain(ctx, t.W, data)
+	if t.Keeps != nil {
+		t.Packs, t.Keeps = PackBudget(t.Keeps), nil
+	}
+	w := t.W
+	w.Pack = t.Packs > 0
+	ref, err := t.Store.WriteChain(ctx, w, data)
+	if err == nil && ref.Packed() {
+		t.Packs--
+	}
+	return ref, err
+}
+
+// CountPackedChains returns the number of packed chains (§10.5) the
+// out-of-line values of the property block block reference. A malformed
+// entry returns an error wrapping [ErrCorrupt].
+func CountPackedChains(block []byte) (int, error) {
+	n := 0
+	it := NewPropIter(block)
+	for it.Next() {
+		if e := it.Entry(); e.OutOfLine && e.Chain.Packed() {
+			n++
+		}
+	}
+	return n, it.Err()
+}
+
+// PackBudget returns how many more packed chains a record version may take
+// when it keeps the out-of-line values of block (§10.5: at most
+// [MaxPackedChains]); 0 when block cannot be parsed.
+func PackBudget(block []byte) int {
+	n, err := CountPackedChains(block)
+	if err != nil || n >= MaxPackedChains {
+		return 0
+	}
+	return MaxPackedChains - n
 }
 
 var (

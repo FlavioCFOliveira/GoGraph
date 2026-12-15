@@ -28,8 +28,10 @@ const (
 	highlightEvery = 97
 	firstYear      = 1970
 	papersPerYear  = 1000
-	// abstractSentences sizes the abstract (about 200 bytes each).
-	abstractSentences = 8
+	// abstractSentences sizes the abstract (about 187 bytes each; 90
+	// sentences, about 16.8 KiB: one whole chain page and a head run of a
+	// packed chain, storage format §10.5).
+	abstractSentences = 90
 )
 
 // paperKey is the node key of paper i.
@@ -44,8 +46,10 @@ func title(i int) string {
 }
 
 // abstract is the abstract of paper i: abstractSentences sentences of about
-// 200 bytes each, about 4 KiB, so that a paper's record carries the bulk of a
-// real one and the store reaches sixteen times the cache with few papers.
+// 187 bytes each, about 16.8 KiB, so that the store reaches sixteen times the
+// cache with few papers. Before packed chains (task 3524) a 1.5 KiB abstract
+// took a whole 16 KiB page and gave the same size; a packed chain costs about
+// its bytes, so the abstract itself now carries the size.
 func abstract(i int) string {
 	var b strings.Builder
 	b.Grow(abstractSentences * 220)

@@ -44,16 +44,27 @@ const ChainRefBytes = 16
 // 16-byte form stored for an out-of-line value (§8.4) and for a chained label
 // list or property block (§8.3).
 //
+// A packed chain (§10.5, format 1.1) is referenced by the dynRef of its head
+// run instead (a byte offset other than 0): the run holds the first
+// Total mod [ChainPayloadBytes] bytes and the page that continues the chain;
+// see [ChainRef.Packed].
+//
 // ChainRef is a plain value and safe for concurrent use.
 type ChainRef struct {
-	// Ptr is PagePtr(firstPage, 0).
+	// Ptr is PagePtr(firstPage, 0), or the head run's dynRef of a packed
+	// chain.
 	Ptr PagePtr
 	// Total is the number of bytes the chain holds.
 	Total uint64
 }
 
-// Page returns the chain's first page.
+// Page returns the chain's first page, or the page of a packed chain's head
+// run.
 func (r ChainRef) Page() uint64 { return r.Ptr.Page() }
+
+// Packed reports whether r names a packed chain: a head run in a dynamic page
+// followed by whole chain pages (§10.5).
+func (r ChainRef) Packed() bool { return r.Ptr.Offset() != 0 }
 
 // AppendChainRef appends the 16-byte encoding of r (chainRef u64, totalBytes
 // u64, little-endian) to dst.
@@ -63,8 +74,10 @@ func AppendChainRef(dst []byte, r ChainRef) []byte {
 }
 
 // DecodeChainRef decodes the 16-byte chain reference at the head of b and
-// checks its form: byte offset 0, a first page that is not a reserved position
-// of props.bin (§5.3), and a length in [1, [MaxValueBytes]]. Whether the page
+// checks its form: a length in [1, [MaxValueBytes]] and either byte offset 0
+// with a first page that is not a reserved position of props.bin (§5.3), or —
+// a packed chain — a run start whose length leaves a head of 1 to
+// [MaxChainHeadBytes] bytes (§10.5). Whether the page
 // lies inside the file is checked when the chain is read. A failed check
 // returns an error wrapping [ErrCorrupt].
 func DecodeChainRef(b []byte) (ChainRef, error) {
@@ -83,7 +96,19 @@ func DecodeChainRef(b []byte) (ChainRef, error) {
 
 // check validates the form of r (see [DecodeChainRef]).
 func (r ChainRef) check() error {
-	if r.Ptr.Offset() != 0 || r.Ptr.IsNull() || pagefile.IsReservedPage(pagefile.FileKindProps, r.Page()) {
+	if r.Packed() {
+		if _, unit, ok := runLocation(r.Ptr); !ok || unit >= DynUnitsPerPage {
+			return corrupt("packed chain reference does not name a run")
+		}
+		if r.Total > MaxValueBytes {
+			return corrupt("chain length out of range")
+		}
+		if _, ok := PackedHeadBytes(r.Total); !ok {
+			return corrupt("packed chain length leaves no head run")
+		}
+		return nil
+	}
+	if r.Ptr.IsNull() || pagefile.IsReservedPage(pagefile.FileKindProps, r.Page()) {
 		return corrupt("chain reference does not name a chain page")
 	}
 	if r.Total == 0 || r.Total > MaxValueBytes {

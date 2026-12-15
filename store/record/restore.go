@@ -518,14 +518,19 @@ func (s *RelStore) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRLo
 // version whose stamp is not visible to it.
 //
 // Format v1 writers allocate one page per CHAINALLOC ([ChainStore.WriteChain]);
-// a record with another page count, a firstPage that is not the start of a
-// page, or a page whose space-map field is not ALLOCATED is corruption.
+// a record with another page count, a firstPage that is neither the start of
+// a page nor a run start, or a page whose space-map field is not ALLOCATED is
+// corruption. A firstPage that names a run is the head run of a packed chain
+// (§10.5): rollbackRun frees it.
 // RollbackAlloc never allocates and never writes undo.
 func (s *ChainStore) RollbackAlloc(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error {
 	if rec == nil || rec.Kind != undo.KindChainAlloc {
 		return fmt.Errorf("%w: not a CHAINALLOC undo record", ErrInvalidConfig)
 	}
 	first := PagePtr(rec.ChainFirst)
+	if rec.ChainPages == 1 && first.Offset() != 0 {
+		return s.rollbackRun(ctx, first, lg)
+	}
 	if rec.ChainPages != 1 || first.IsNull() || first.Offset() != 0 {
 		return corrupt("CHAINALLOC undo record does not name one chain page")
 	}
@@ -572,6 +577,75 @@ func (s *ChainStore) RollbackAlloc(ctx context.Context, rec *undo.Record, lg *un
 		// fail-stops the undo store, which stops every writer.
 		return lg.LogChanges(sc.changes[:1])
 	})
+	sc.changes = [3]pagecache.PageChange{}
+	return err
+}
+
+// rollbackRun undoes the CHAINALLOC of a packed chain's head run (§10.5,
+// §15.5): it latches the run's dynamic page, checks that the run is a CHAIN
+// run, latches the space-map page when the page's space class changes, frees
+// the run and logs both in one CLR through lg. The run's units are zeroed, as
+// purge's are; the page stays DYNAMIC even when it becomes empty (purge
+// retires empty pages). No committed version references the run, and a reader
+// never follows the chain of a version whose stamp it does not see.
+func (s *ChainStore) rollbackRun(ctx context.Context, run PagePtr, lg *undo.CLRLogger) error {
+	if s.dyn == nil {
+		return fmt.Errorf("%w: rollback of a chain head run without a dynamic-run store", ErrInvalidConfig)
+	}
+	page, unit, ok := runLocation(run)
+	if !ok {
+		return corrupt("CHAINALLOC undo record names a malformed run")
+	}
+	if err := s.dyn.checkRunPage(page); err != nil {
+		return err
+	}
+	io := &s.dyn.io
+	df, err := io.latchX(ctx, pagefile.FileKindProps, page)
+	if err != nil {
+		return err
+	}
+	defer s.frames.ExclusiveRelease(df)
+	var head [dynHeadWords]uint64
+	var rw [2]uint64
+	io.arena.CopyWords(df, 0, head[:])
+	io.arena.CopyWords(df, runWord(unit), rw[:])
+	dh, h, err := checkRun(&head, page, unit, rw[0], rw[1])
+	if err != nil {
+		return err
+	}
+	if h.kind != OwnerChain {
+		return dynCorrupt(page, "rolled-back chain head is not a CHAIN run")
+	}
+	sc := s.scratch()
+	defer s.pool.Put(sc)
+	ops := &sc.ops
+	ops[0].Reset()
+	ops[1].Reset()
+	mf, changed, err := s.dyn.SetSpaceClass(ctx, page, SpaceClass(dh.bm.freeUnits()+h.units), false, &ops[1])
+	if err != nil {
+		return err
+	}
+	if changed {
+		defer s.frames.ExclusiveRelease(mf)
+	}
+	// From here a failure leaves a frame changed without its record: the
+	// CLR logger fail-stops the undo store.
+	s.logger.BeginChange(df)
+	if _, err := s.dyn.FreeRun(df, run, h.owner, OwnerChain, &ops[0]); err != nil {
+		return err
+	}
+	dynOps, oerr := ops[0].Bytes()
+	changes := sc.changes[:0]
+	changes = append(changes, pagecache.PageChange{Frame: df, Ops: dynOps})
+	if changed {
+		mapOps, err := ops[1].Bytes()
+		oerr = errors.Join(oerr, err)
+		changes = append(changes, pagecache.PageChange{Frame: mf, Ops: mapOps})
+	}
+	if oerr != nil {
+		return oerr
+	}
+	err = lg.LogChanges(changes)
 	sc.changes = [3]pagecache.PageChange{}
 	return err
 }

@@ -52,6 +52,22 @@ func (c *ChainUndo) AppendChainAlloc(ctx context.Context, page uint64) error {
 	return err
 }
 
+// AppendRunAlloc latches the undo tail exclusively (after the dynamic page
+// holding the run, format §15.1) and appends CHAINALLOC{firstPage: run,
+// pageCount: 1} in memory for the head run of a packed chain (§10.5): run is
+// the run's dynRef, a props.bin PagePtr whose byte offset is not 0. On error
+// nothing changed and no undo latch is held.
+func (c *ChainUndo) AppendRunAlloc(ctx context.Context, run uint64) error {
+	if run>>16 == 0 || run>>16 > maxPageNo || run&0xFFFF == 0 {
+		return fmt.Errorf("%w: chain head run %#x", ErrInvalidRecord, run)
+	}
+	if _, err := c.tx.PrepareChainAlloc(ctx, run, 1); err != nil {
+		return err
+	}
+	_, err := c.tx.ApplyPrepared()
+	return err
+}
+
 // LogChainAlloc logs the applied CHAINALLOC with the chain store's blocks as
 // one record of type typ and releases the undo tail's latch ([Tx.LogApplied]).
 func (c *ChainUndo) LogChainAlloc(cr *wal.Credits, typ wal.RecordType, main []byte, data []pagecache.PageChange) error {

@@ -135,7 +135,7 @@ func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlot
 	}
 	spec := record.RelSlotSpec{Header: frozenHeader(0), Src: r.Src, Dst: r.Dst, Type: t, Weight: r.Weight}
 	if record.NeedsBlockChain(len(block)) {
-		if spec.PropsChain, err = b.env.writeChain(ctx, id, block); err != nil {
+		if spec.PropsChain, err = b.env.writeBlockChain(ctx, id, block); err != nil {
 			return err
 		}
 	} else {

@@ -155,7 +155,7 @@ func (p *DynPageImage) Words() *[pagefile.PageSize / 8]uint64 { return &p.words 
 // returns its dynRef. ok is false, leaving the image unchanged, when the run
 // does not fit the free units or payload exceeds [MaxRunPayloadBytes].
 func (p *DynPageImage) AddRun(owner uint64, kind OwnerKind, payload []byte) (ref PagePtr, ok bool) {
-	if len(payload) > MaxRunPayloadBytes || (kind != OwnerNode && kind != OwnerRel) {
+	if len(payload) > MaxRunPayloadBytes || (kind != OwnerNode && kind != OwnerRel && kind != OwnerChain) {
 		return 0, false
 	}
 	units := RunUnits(len(payload))

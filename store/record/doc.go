@@ -62,6 +62,14 @@
 // frees it (PostgreSQL REL_18_7 TOAST, toast_save_datum,
 // src/backend/access/common/toast_internals.c:120).
 //
+// In a store of format 1.1 such a chain is packed (§10.5, task 3524): the
+// bytes that do not fill a whole chain page — all of them for a value under
+// one page — go to a head run of owner kind [OwnerChain] in a dynamic page
+// shared with other records, and the [ChainRef] names that run
+// ([ChainRef.Packed]). A record version references at most [MaxPackedChains]
+// packed chains, so purge frees their head runs with the record's body runs
+// in one PURGE REMOVE record.
+//
 // # Decoder rules
 //
 // Every decoder follows §1.4: each field is read once, every offset and length

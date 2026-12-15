@@ -13,8 +13,17 @@ const (
 	FileMagic = "GGPF"
 	// FormatMajor and FormatMinor are the data-file format version (§2.1).
 	FormatMajor = 1
-	// FormatMinor is the minor format version; v1 readers accept only 0.
-	FormatMinor = 0
+	// FormatMinor is the minor format version this code creates stores with:
+	// [FormatMinorPackedChains]. Open accepts every minor from
+	// [FormatMinorWholeChains] to FormatMinor (§2.1, §5.1).
+	FormatMinor = FormatMinorPackedChains
+	// FormatMinorWholeChains is format 1.0: every overflow chain is made of
+	// whole pages (§10.3).
+	FormatMinorWholeChains = 0
+	// FormatMinorPackedChains is format 1.1 (task 3524, decision D629): a
+	// property value or property block chain may keep the remainder that does
+	// not fill a page in a dynamic run shared with other records (§10.5).
+	FormatMinorPackedChains = 1
 	// NodeSlotBytes is the node record slot size (§8.2).
 	NodeSlotBytes = 128
 	// RelSlotBytes is the relationship record slot size (§9.1).
@@ -150,16 +159,28 @@ type FileHeader struct {
 	CreatedUnixNano int64
 	// Weight is the store's weight encoding.
 	Weight WeightEncoding
+	// FormatMinor is the store's minor format version, from
+	// [FormatMinorWholeChains] to [FormatMinor]; the zero value is format
+	// 1.0.
+	FormatMinor uint16
 }
+
+// PacksChains reports whether the store's format packs chain remainders into
+// dynamic runs ([FormatMinorPackedChains]).
+func (h FileHeader) PacksChains() bool { return h.FormatMinor >= FormatMinorPackedChains }
 
 // EncodeFileHeader writes h as page 0 of a file of kind h.Kind into page:
 // the whole page is overwritten (common header with pageType FILE_HEADER and
 // pageLSN 0, the §5.1 fields, zero reserved bytes) and its checksum is set.
 // It fails, writing nothing, when h.Kind is not a data-file kind, StoreID is
-// 0, or the weight encoding violates §9.2.
+// 0, the weight encoding violates §9.2, or FormatMinor is above
+// [FormatMinor].
 func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	if !h.Kind.Valid() {
 		return errInvalidFileKind
+	}
+	if h.FormatMinor > FormatMinor {
+		return formatMismatch(h.Kind, "unsupported format version")
 	}
 	if h.StoreID == 0 {
 		return formatMismatch(h.Kind, "store id is zero")
@@ -174,7 +195,7 @@ func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	le := binary.LittleEndian
 	copy(page[fhMagic:fhMagic+4], FileMagic)
 	le.PutUint16(page[fhFormatMajor:], FormatMajor)
-	le.PutUint16(page[fhFormatMinor:], FormatMinor)
+	le.PutUint16(page[fhFormatMinor:], h.FormatMinor)
 	le.PutUint32(page[fhPageSize:], PageSize)
 	page[fhFileKind] = byte(h.Kind)
 	le.PutUint64(page[fhStoreID:], h.StoreID)
@@ -233,7 +254,8 @@ func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 	if string(page[fhMagic:fhMagic+4]) != FileMagic {
 		return FileHeader{}, formatMismatch(k, "bad magic")
 	}
-	if le.Uint16(page[fhFormatMajor:]) != FormatMajor || le.Uint16(page[fhFormatMinor:]) != FormatMinor {
+	minor := le.Uint16(page[fhFormatMinor:])
+	if le.Uint16(page[fhFormatMajor:]) != FormatMajor || minor > FormatMinor {
 		return FileHeader{}, formatMismatch(k, "unsupported format version")
 	}
 	if le.Uint32(page[fhPageSize:]) != PageSize {
@@ -269,6 +291,7 @@ func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 		Kind:            k,
 		StoreID:         le.Uint64(page[fhStoreID:]),
 		CreatedUnixNano: int64(le.Uint64(page[fhCreated:])), //nolint:gosec // G115: i64 field decoded from its two's-complement bits (§5.1).
+		FormatMinor:     minor,
 	}
 	if out.StoreID == 0 {
 		return FileHeader{}, formatMismatch(k, "store id is zero")

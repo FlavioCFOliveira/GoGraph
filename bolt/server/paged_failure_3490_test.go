@@ -491,11 +491,14 @@ func TestPagedDiskFull_ResourceExhaustion_3490(t *testing.T) {
 	dir := seedPagedStore(t)
 	s := openPagedBolt(t, dir)
 	c := s.connect(t)
-	// Each out-of-line value takes its own overflow page; more of them than
-	// one growth chunk holds forces props.bin to grow.
-	nodes := pagefile.FileGrowthBytes/pagefile.PageSize + 16
+	// Each out-of-line value costs at least its bytes in props.bin (a packed
+	// chain keeps only its remainder in a shared run, storage format §10.5,
+	// task 3524): values of one page and more, more of them than one growth
+	// chunk holds, force props.bin to grow.
+	big := strings.Repeat("c", pagefile.PageSize)
+	nodes := pagefile.FileGrowthBytes/len(big) + 16
 	query := "UNWIND range(1, $n) AS i CREATE (:Bulk {i: i, big: $big})"
-	params := map[string]any{"n": int64(nodes), "big": bigValue('c')}
+	params := map[string]any{"n": int64(nodes), "big": big}
 
 	s.fs.setDiskFull(true)
 	c.sendRequest(t, &proto.Run{Query: query, Parameters: params, Extra: map[string]any{}})

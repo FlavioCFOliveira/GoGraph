@@ -90,8 +90,9 @@ const (
 	// frees (1 GiB of chain payload).
 	MaxPurgeChainPages = 1 << 16
 	// maxPurgeRuns is the most runs one record frees: the tombstone's and the
-	// before-image's.
-	maxPurgeRuns = 2
+	// before-image's bodies, and the head runs of the packed chains of both
+	// versions (§10.5: at most MaxPackedChains each).
+	maxPurgeRuns = 2 + 2*MaxPackedChains
 	// maxPurgeMapPages bounds the space-map blocks of one record: the WAL
 	// block count minus the leaf, record and dynamic pages.
 	maxPurgeMapPages = wal.MaxBlocks - 2 - maxPurgeRuns
@@ -244,7 +245,7 @@ type SlotPurger struct {
 	head, prev PurgeVersion
 	freeChains []ChainRef
 	chainPages []uint64
-	runs       [maxPurgeRuns]PagePtr
+	runs       [maxPurgeRuns]purgeRun
 	nruns      int
 	maps       []purgeMap
 	ops        []wal.OpBuffer
@@ -260,6 +261,13 @@ type SlotPurger struct {
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
 	retiredN, cuts, walkLimit, denseRemoved, hinted          atomic.Uint64
+}
+
+// purgeRun is one run a PURGE REMOVE record frees: a record body (the
+// target's owner kind) or a packed chain's head run (OwnerChain).
+type purgeRun struct {
+	ref  PagePtr
+	kind OwnerKind
 }
 
 // purgeMap is one props.bin SPACE_MAP page of a PURGE REMOVE record: the
@@ -406,7 +414,7 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 		if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		if err := p.collect(ctx, id, deleting); err != nil {
+		if err := p.collect(ctx, t, id, deleting); err != nil {
 			return undo.ReleasedID{}, err
 		}
 		if !deleting && p.nruns == 0 && len(p.chainPages) == 0 {
@@ -528,33 +536,47 @@ func (p *SlotPurger) takeCredits(ctx context.Context, blocks int) error {
 // everything the head and the before-image reference; for an overwrite what
 // the before-image references and the head does not. Chain pages are walked
 // holding no latch and grouped by space-map page.
-func (p *SlotPurger) collect(ctx context.Context, id uint64, deleting bool) error {
+func (p *SlotPurger) collect(ctx context.Context, t PurgeTarget, id uint64, deleting bool) error {
 	p.nruns = 0
-	addRun := func(r PagePtr) {
+	_, _, bodyKind := t.PurgeKinds()
+	var rerr error
+	addRun := func(r PagePtr, kind OwnerKind) {
 		if r.IsNull() {
 			return
 		}
 		for i := range p.nruns {
-			if p.runs[i] == r {
+			if p.runs[i].ref == r {
 				return
 			}
 		}
-		p.runs[p.nruns] = r
+		if p.nruns == maxPurgeRuns {
+			rerr = fmt.Errorf("%w: more than %d runs", ErrPurgeTooLarge, maxPurgeRuns)
+			return
+		}
+		p.runs[p.nruns] = purgeRun{ref: r, kind: kind}
 		p.nruns++
 	}
 	p.freeChains = p.freeChains[:0]
 	if deleting {
-		addRun(p.head.Run)
-		addRun(p.prev.Run)
+		addRun(p.head.Run, bodyKind)
+		addRun(p.prev.Run, bodyKind)
 		p.freeChains = appendChainSet(p.freeChains, p.head.Chains, nil)
 		p.freeChains = appendChainSet(p.freeChains, p.prev.Chains, nil)
 	} else {
 		if p.prev.Run != p.head.Run {
-			addRun(p.prev.Run)
+			addRun(p.prev.Run, bodyKind)
 		}
 		p.freeChains = appendChainSet(p.freeChains, p.prev.Chains, p.head.Chains)
 	}
-	slices.SortFunc(p.runs[:p.nruns], func(a, b PagePtr) int { return cmpU64(uint64(a), uint64(b)) })
+	for _, c := range p.freeChains {
+		if c.Packed() {
+			addRun(c.Ptr, OwnerChain)
+		}
+	}
+	if rerr != nil {
+		return rerr
+	}
+	slices.SortFunc(p.runs[:p.nruns], func(a, b purgeRun) int { return cmpU64(uint64(a.ref), uint64(b.ref)) })
 
 	p.chainPages = p.chainPages[:0]
 	var werr error
@@ -620,7 +642,7 @@ func (p *SlotPurger) groupMaps() error {
 		}
 	}
 	for i := range p.nruns {
-		if err := add(p.runs[i].Page(), -1); err != nil {
+		if err := add(p.runs[i].ref.Page(), -1); err != nil {
 			return err
 		}
 	}
@@ -630,10 +652,14 @@ func (p *SlotPurger) groupMaps() error {
 
 // distinctRunPages returns the number of distinct dynamic pages of p.runs.
 func (p *SlotPurger) distinctRunPages() int {
-	if p.nruns == 2 && p.runs[0].Page() == p.runs[1].Page() {
-		return 1
+	n := 0
+	for i := range p.nruns {
+		// p.runs is sorted by reference, so the runs of a page are adjacent.
+		if i == 0 || p.runs[i].ref.Page() != p.runs[i-1].ref.Page() {
+			n++
+		}
 	}
-	return p.nruns
+	return n
 }
 
 // purgeLeafLogger is the btree.Logger of a free-id leaf change that leads a
@@ -702,7 +728,7 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 		return err
 	}
-	if err := p.collect(ctx, id, false); err != nil {
+	if err := p.collect(ctx, t, id, false); err != nil {
 		return err
 	}
 	if p.nruns == 0 && len(p.chainPages) == 0 {
@@ -734,7 +760,7 @@ type purgeRunPage struct {
 // the page frees, and logs one PURGE REMOVE record, led by leaf when non-nil.
 // Every latch it takes is released before it returns.
 func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, id uint64, mode applyMode, leaf *pagecache.PageChange, cut *cutSpec) error {
-	fk, _, ownerKind := t.PurgeKinds()
+	fk, _, _ := t.PurgeKinds()
 	page, word, words, ok := t.PurgeSlot(id)
 	if !ok || words > NodeSlotWords || (mode != applySuperseded && words != p.head.Words) {
 		return fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
@@ -762,7 +788,7 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 
 	// 2. The dynamic pages of the freed runs, ascending; every run checked.
 	var rpBuf [maxPurgeRuns]purgeRunPage
-	rps, err := p.latchRunPages(ctx, id, ownerKind, rpBuf[:0])
+	rps, err := p.latchRunPages(ctx, id, rpBuf[:0])
 	if err != nil {
 		return err
 	}
@@ -805,7 +831,7 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 		opi++
 	}
 	for _, r := range rps {
-		if err := p.applyRunPage(r, id, ownerKind, &p.ops[opi]); err != nil {
+		if err := p.applyRunPage(r, id, &p.ops[opi]); err != nil {
 			return err
 		}
 		opi++
@@ -847,13 +873,14 @@ func (p *SlotPurger) releaseAll() {
 }
 
 // latchRunPages latches the dynamic pages of p.runs, ascending, checks every
-// run against record id and owner kind, and returns the pages with their free
+// run against record id and its owner kind (the record's body kind, or CHAIN
+// for a packed chain's head run), and returns the pages with their free
 // units after the frees; a page left empty is marked for retirement.
-func (p *SlotPurger) latchRunPages(ctx context.Context, id uint64, ownerKind OwnerKind, rps []purgeRunPage) ([]purgeRunPage, error) {
+func (p *SlotPurger) latchRunPages(ctx context.Context, id uint64, rps []purgeRunPage) ([]purgeRunPage, error) {
 	io := &p.nodes.io
 	dyn := p.nodes.dyn
 	for i := range p.nruns {
-		ref := p.runs[i]
+		ref, ownerKind := p.runs[i].ref, p.runs[i].kind
 		rpage, unit, ok := runLocation(ref)
 		if !ok {
 			return rps, corrupt("run reference malformed")
@@ -980,15 +1007,15 @@ func (p *SlotPurger) applySlot(df uint32, word, words int, mode applyMode, ops *
 
 // applyRunPage frees the runs of p.runs on dynamic page r and retires the
 // page when they leave it empty (DYN_RETIRE).
-func (p *SlotPurger) applyRunPage(r purgeRunPage, id uint64, ownerKind OwnerKind, ops *wal.OpBuffer) error {
+func (p *SlotPurger) applyRunPage(r purgeRunPage, id uint64, ops *wal.OpBuffer) error {
 	dyn := p.nodes.dyn
 	ops.Reset()
 	p.nodes.logger.BeginChange(r.frame)
 	for _, run := range p.runs[:p.nruns] {
-		if run.Page() != r.page {
+		if run.ref.Page() != r.page {
 			continue
 		}
-		if _, err := dyn.FreeRun(r.frame, run, id, ownerKind, ops); err != nil {
+		if _, err := dyn.FreeRun(r.frame, run.ref, id, run.kind, ops); err != nil {
 			return p.nodes.fail(err)
 		}
 		p.runsFreed.Add(1)
@@ -1261,7 +1288,11 @@ func (s *ChainStore) AppendChainedBlockChains(ctx context.Context, ref ChainRef,
 		off = 0
 		return true
 	}
-	err := s.walk(ctx, sc, ref, owner, func(_ uint64, used int) bool {
+	err := s.walkParts(ctx, sc, ref, owner, func(head []byte) bool {
+		n += copy(win[n:], head)
+		consumed += uint64(len(head))
+		return parse(consumed == ref.Total)
+	}, func(_ uint64, used int) bool {
 		var b [8]byte
 		words := sc.words[ChainHeaderBytes/8:]
 		for i := 0; i < used; i += 8 {

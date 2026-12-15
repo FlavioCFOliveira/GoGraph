@@ -289,7 +289,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	}
 	c.add(func() error { return cache.Close(context.Background()) })
 	c.Arena, c.Frames, c.Pages, c.Evictor, c.Pager, c.Logger = cache.Arena, cache.Frames, cache.Pages, cache.Evictor, cache.Pager, cache.Logger
-	c.Allocs, c.Reclaimer, c.Directory, c.Forest, c.Chains = cache.Allocs, cache.Reclaimer, cache.Directory, cache.Forest, cache.Chains
+	c.Allocs, c.Reclaimer, c.Directory, c.Forest, c.Dyn, c.Chains = cache.Allocs, cache.Reclaimer, cache.Directory, cache.Forest, cache.Dyn, cache.Chains
 
 	if err := c.assembleTx(o); err != nil {
 		return err
@@ -516,11 +516,7 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 		return err
 	}
 	weight := c.Files.Weight()
-	propsAlloc := c.Allocs[pagefile.FileKindProps]
 	var err error
-	if c.Dyn, err = record.NewDynStore(record.DynStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, Alloc: propsAlloc}); err != nil {
-		return fmt.Errorf("paged: dynamic store: %w", err)
-	}
 	if c.Nodes, err = record.NewNodeStore(record.NodeStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: c.WAL, Dyn: c.Dyn, EntryBytes: record.EntryBytesFor(weight)}); err != nil {
 		return fmt.Errorf("paged: node store: %w", err)
 	}
@@ -805,6 +801,7 @@ type Cache struct {
 	Reclaimer *record.PageReclaimer
 	Directory *btree.Directory
 	Forest    *btree.Forest
+	Dyn       *record.DynStore
 	Chains    *record.ChainStore
 
 	closeOnce sync.Once
@@ -886,9 +883,15 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Forest, err = btree.NewForest(bt, btree.DenseDescriptor(cfg.Files.Weight().Copy)); err != nil {
 		return fmt.Errorf("paged: dense forest: %w", err)
 	}
+	if c.Dyn, err = record.NewDynStore(record.DynStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, Alloc: c.Allocs[pagefile.FileKindProps]}); err != nil {
+		return fmt.Errorf("paged: dynamic store: %w", err)
+	}
 	if c.Chains, err = record.NewChainStore(record.ChainStoreConfig{
 		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger,
 		Alloc: c.Allocs[pagefile.FileKindProps], WAL: cfg.WAL,
+		// Format 1.1 stores pack chain remainders into dynamic runs (task
+		// 3524, D629); format 1.0 stores keep whole-page chains.
+		Dyn: c.Dyn, Pack: cfg.Files.PacksChains(),
 	}); err != nil {
 		return fmt.Errorf("paged: chain store: %w", err)
 	}

@@ -2,6 +2,7 @@ package bulk
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -43,6 +44,7 @@ import (
 // goroutine; the components it holds are safe for concurrent use with the
 // background goroutines they own.
 type env struct {
+	headBuf   []byte // a packed chain's head run payload (writePackedChain)
 	budget    *memtrack.Budget
 	cache     *paged.Cache
 	acctSort  *memtrack.Account
@@ -289,6 +291,34 @@ func (e *env) writeChain(ctx context.Context, owner uint64, data []byte) (record
 		return record.ChainRef{}, &pagefile.CorruptError{File: pagefile.FileKindProps, Page: next, Reason: "chain page beyond the PagePtr range"}
 	}
 	return record.ChainRef{Ptr: ptr, Total: total}, nil
+}
+
+// writePackedChain writes data as a chain owned by owner that is packed
+// (§10.5) when the store packs chains and the length leaves a head that fits a
+// run: the whole pages of the tail first, then the head run — nextPage and the
+// head bytes — packed with the other runs. Otherwise it is writeChain. The
+// caller keeps each record within record.MaxPackedChains packed chains.
+func (e *env) writePackedChain(ctx context.Context, owner uint64, data []byte) (record.ChainRef, error) {
+	total := uint64(len(data))
+	head, packed := record.PackedHeadBytes(total)
+	if !packed || !e.files.PacksChains() || total > record.MaxValueBytes {
+		return e.writeChain(ctx, owner, data)
+	}
+	var next uint64
+	if int(total) > head {
+		tail, err := e.writeChain(ctx, owner, data[head:])
+		if err != nil {
+			return record.ChainRef{}, err
+		}
+		next = tail.Page()
+	}
+	e.headBuf = binary.LittleEndian.AppendUint64(e.headBuf[:0], next)
+	e.headBuf = append(e.headBuf, data[:head]...)
+	ref, err := e.writeRun(ctx, owner, record.OwnerChain, e.headBuf)
+	if err != nil {
+		return record.ChainRef{}, err
+	}
+	return record.ChainRef{Ptr: ref, Total: total}, nil
 }
 
 // writeRun stores payload as a dynamic run of owner (§10.1) and returns its

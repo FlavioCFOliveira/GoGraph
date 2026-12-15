@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"maps"
 	"os"
@@ -411,12 +412,37 @@ func simFmtProps(p map[string]lpg.PropertyValue) string {
 		if i, ok := v.Int64(); ok {
 			fmt.Fprintf(&b, "%s=i%d,", k, i)
 		} else if s, ok := v.String(); ok {
-			fmt.Fprintf(&b, "%s=s%d:%x,", k, len(s), s[:min(len(s), 4)])
+			// Length, head and a hash of every byte: a large value that
+			// lost or garbled a chain page or head run differs.
+			h := fnv.New64a()
+			_, _ = h.Write([]byte(s)) // hash.Hash.Write never fails
+			fmt.Fprintf(&b, "%s=s%d:%x:%x,", k, len(s), s[:min(len(s), 4)], h.Sum64())
+		} else if l, ok := v.List(); ok {
+			h := fnv.New64a()
+			for _, e := range l {
+				i, _ := e.Int64()
+				_, _ = fmt.Fprintf(h, "%d;", i) // hash.Hash.Write never fails
+			}
+			fmt.Fprintf(&b, "%s=l%d:%x,", k, len(l), h.Sum64())
 		} else {
 			fmt.Fprintf(&b, "%s=?%v,", k, v.Kind())
 		}
 	}
 	return b.String()
+}
+
+// simLargeValues counts the committed values whose VE1 encoding is out of
+// line (above record.BigValueBytes).
+func simLargeValues(m *simModel) int {
+	n := 0
+	for _, nd := range m.nodes {
+		for _, v := range nd.props {
+			if b, err := record.AppendValue(nil, v); err == nil && len(b) > record.BigValueBytes {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func (m *simModel) lines() []string {
@@ -432,11 +458,28 @@ func (m *simModel) lines() []string {
 }
 
 // simWorkload commits seeded transactions and keeps the committed model.
+// With large, string values reach 40 KiB and list values are written too, so
+// the workload drives packed chains (storage format 1.1 §10.5): head runs,
+// whole chain pages, their rollback and their purge.
 type simWorkload struct {
-	g    *simPGraph
-	m    *simModel
-	seed *Seed
-	next int
+	g     *simPGraph
+	m     *simModel
+	seed  *Seed
+	next  int
+	large bool
+}
+
+// simLargeSizes are the string sizes of a large workload: out of line with a
+// head only, with whole pages and a head, and with a whole-page remainder.
+var simLargeSizes = [...]int{1100, 1740, 4200, 9000, 16400, 20000, 2*16336 - 4, 40000}
+
+// largeString returns a string of n bytes drawn from the workload's seed.
+func (w *simWorkload) largeString(n int) string {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('a' + w.seed.IntN(26))
+	}
+	return string(b)
 }
 
 func (w *simWorkload) commit(t *testing.T, n int) {
@@ -471,6 +514,9 @@ func (w *simWorkload) op(ctx context.Context, tx *paged.Tx[string, float64], m *
 	if len(keys) < 2 {
 		kind = 0
 	}
+	if w.large && kind == 2 {
+		kind = 3 // a large workload writes large values twice as often
+	}
 	switch kind {
 	case 0, 1:
 		key := fmt.Sprintf("k%04d", w.next)
@@ -492,10 +538,23 @@ func (w *simWorkload) op(ctx context.Context, tx *paged.Tx[string, float64], m *
 		// A string long enough to need the dynamic store now and then.
 		k := keys[w.seed.IntN(len(keys))]
 		v := lpg.StringValue(strings.Repeat(string(rune('a'+w.seed.IntN(26))), 1+w.seed.IntN(600)))
-		if err := tx.SetNodeProperty(ctx, m.nodes[k].id, "s", v); err != nil {
-			return fmt.Errorf("set %s.s: %w", k, err)
+		key := "s"
+		if w.large {
+			switch w.seed.IntN(3) {
+			case 0:
+				v = lpg.StringValue(w.largeString(simLargeSizes[w.seed.IntN(len(simLargeSizes))]))
+			case 1:
+				elems := make([]lpg.PropertyValue, 150+w.seed.IntN(2000))
+				for i := range elems {
+					elems[i] = lpg.Int64Value(int64(w.seed.IntN(1 << 30)))
+				}
+				key, v = "l", lpg.ListValue(elems)
+			}
 		}
-		m.nodes[k].props["s"] = v
+		if err := tx.SetNodeProperty(ctx, m.nodes[k].id, key, v); err != nil {
+			return fmt.Errorf("set %s.%s: %w", k, key, err)
+		}
+		m.nodes[k].props[key] = v
 	case 4:
 		k := keys[w.seed.IntN(len(keys))]
 		n := m.nodes[k]
@@ -754,6 +813,24 @@ func closeClean(t *testing.T, g *simPGraph) {
 // store's Close leave no goroutine.
 func TestSimPagedCrashRecovery(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	runSimPagedCrashRecovery(t, false)
+}
+
+// TestSimPagedCrashRecoveryLargeValues is TestSimPagedCrashRecovery over a
+// workload of large values (task 3524): packed chains — head runs in shared
+// dynamic pages and whole chain pages — survive every crash mode, a loser
+// that wrote them is rolled back, and the recovered store keeps writing them.
+//
+// Not parallel, as TestSimPagedCrashRecovery.
+func TestSimPagedCrashRecoveryLargeValues(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	runSimPagedCrashRecovery(t, true)
+}
+
+// runSimPagedCrashRecovery is the body of the crash-recovery tests; large
+// selects the large-value workload.
+func runSimPagedCrashRecovery(t *testing.T, large bool) {
+	t.Helper()
 	type mode int
 	const (
 		dirtyInCache mode = iota
@@ -779,12 +856,22 @@ func TestSimPagedCrashRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				g := openSimPagedT(t, d)
-				w := &simWorkload{g: g, m: &simModel{nodes: map[string]*simMNode{}, rels: map[string]bool{}}, seed: NewSeed(seed)}
+				w := &simWorkload{g: g, m: &simModel{nodes: map[string]*simMNode{}, rels: map[string]bool{}}, seed: NewSeed(seed), large: large}
 				w.commit(t, 12)
 				if err := g.Components().Checkpoint.RunOnce(ctx); err != nil {
 					t.Fatalf("checkpoint: %v", err)
 				}
 				w.commit(t, 8)
+				if large {
+					if !g.Components().Files.PacksChains() {
+						t.Fatal("the store does not pack chains: the large-value scenario is vacuous")
+					}
+					n := simLargeValues(w.m)
+					if n == 0 {
+						t.Fatal("no committed value is out of line: the large-value scenario is vacuous")
+					}
+					t.Logf("committed out-of-line values: %d", n)
+				}
 
 				var loser *paged.Tx[string, float64]
 				if tc.mode == tornWriteBack {
@@ -803,7 +890,16 @@ func TestSimPagedCrashRecovery(t *testing.T) {
 						}
 						break
 					}
-					if _, _, err := loser.CreateKeyedNode(ctx, "loser", []string{"A"}, nil); err != nil {
+					var props []paged.Property
+					if large {
+						// Packed chains of a loser: a head run alone, and
+						// whole pages with a head run.
+						props = []paged.Property{
+							{Key: "s", Value: lpg.StringValue(w.largeString(3000))},
+							{Key: "t", Value: lpg.StringValue(w.largeString(20000))},
+						}
+					}
+					if _, _, err := loser.CreateKeyedNode(ctx, "loser", []string{"A"}, props); err != nil {
 						t.Fatalf("loser create: %v", err)
 					}
 				}

@@ -637,6 +637,15 @@ func exampleGraph(threshold, random int) *gGraph {
 	for j := range record.MaxInlineLabels + 3 {
 		g.nodes[21].labels = append(g.nodes[21].labels, fmt.Sprintf("L%03d", j))
 	}
+	// Packed chains (format 1.1 §10.5, task 3524): a head run with whole
+	// pages, a list, and more out-of-line values than record.MaxPackedChains
+	// in a chained block.
+	g.nodes[17].props = append(g.nodes[17].props,
+		paged.Property{Key: "essay", Value: lpg.StringValue(longString(17, 20000))},
+		paged.Property{Key: "refs", Value: lpg.ListValue(slices.Repeat([]lpg.PropertyValue{lpg.Int64Value(1 << 40)}, 300))})
+	for j := range record.MaxPackedChains + 4 {
+		g.nodes[13].props = append(g.nodes[13].props, paged.Property{Key: fmt.Sprintf("big%02d", j), Value: lpg.StringValue(longString(j, 2000))})
+	}
 
 	add := func(src, dst int, typ string, w int64, props ...paged.Property) {
 		g.rels = append(g.rels, gRel{src: src, dst: dst, typ: typ, w: w, props: props})
@@ -676,6 +685,7 @@ func exampleGraph(threshold, random int) *gGraph {
 		}
 	}
 	add(11, 12, "VISITS", 7, paged.Property{Key: "note", Value: lpg.StringValue(longString(11, 3000))})
+	add(13, 17, "LIKES", 9, paged.Property{Key: "blob", Value: lpg.BytesValue([]byte(longString(13, 17000)))})
 	add(12, 11, "VISITS", 8, paged.Property{Key: "note", Value: lpg.StringValue(longString(12, 700))},
 		paged.Property{Key: "since", Value: lpg.Int64Value(1)})
 	rng.Shuffle(len(g.rels), func(i, j int) { g.rels[i], g.rels[j] = g.rels[j], g.rels[i] })

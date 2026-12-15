@@ -65,8 +65,8 @@ func TestDynPageImageAndRunHeader(t *testing.T) {
 	if _, ok := p.AddRun(1, OwnerNode, make([]byte, MaxRunPayloadBytes+1)); ok {
 		t.Fatal("payload above MaxRunPayloadBytes accepted")
 	}
-	if _, ok := p.AddRun(1, OwnerKind(3), nil); ok {
-		t.Fatal("owner kind 3 accepted")
+	if _, ok := p.AddRun(1, OwnerKind(4), nil); ok {
+		t.Fatal("owner kind 4 accepted")
 	}
 	if RunUnits(MaxRunPayloadBytes) != 253 || (MaxRunPayloadBytes+DynRunHeaderBytes+63)/64 > DynUnitsPerPage {
 		t.Fatalf("largest run takes %d units", RunUnits(MaxRunPayloadBytes))

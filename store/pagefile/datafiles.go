@@ -103,7 +103,7 @@ func Create(storeDir string, opts CreateOptions) error {
 	page0 := (*[PageSize]byte)(buf[:PageSize])
 	page1 := (*[PageSize]byte)(buf[PageSize:])
 	for _, k := range FileKinds() {
-		hdr := FileHeader{Kind: k, StoreID: opts.StoreID, CreatedUnixNano: created, Weight: opts.Weight}
+		hdr := FileHeader{Kind: k, StoreID: opts.StoreID, CreatedUnixNano: created, Weight: opts.Weight, FormatMinor: FormatMinor}
 		if err := EncodeFileHeader(hdr, page0); err != nil {
 			return fmt.Errorf("pagefile: create: %w", err)
 		}
@@ -280,6 +280,8 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 			d.header = h
 		} else if h.Weight != d.header.Weight {
 			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(k, "weight encoding differs between data files")))
+		} else if h.FormatMinor != d.header.FormatMinor {
+			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(k, "format version differs between data files")))
 		}
 	}
 	if opts.Weight != nil && *opts.Weight != d.header.Weight {
@@ -317,6 +319,14 @@ func (d *DataFiles) StoreID() uint64 { return d.header.StoreID }
 
 // Weight returns the store's weight encoding.
 func (d *DataFiles) Weight() WeightEncoding { return d.header.Weight }
+
+// FormatMinor returns the store's minor format version (§5.1), equal in every
+// file header.
+func (d *DataFiles) FormatMinor() uint16 { return d.header.FormatMinor }
+
+// PacksChains reports whether the store packs chain remainders into dynamic
+// runs ([FormatMinorPackedChains]).
+func (d *DataFiles) PacksChains() bool { return d.header.PacksChains() }
 
 // CreatedUnixNano returns the creation time recorded in nodes.bin.
 func (d *DataFiles) CreatedUnixNano() int64 { return d.header.CreatedUnixNano }
