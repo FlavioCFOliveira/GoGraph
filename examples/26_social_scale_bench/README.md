@@ -964,19 +964,23 @@ What the build still allocates at `-users 4000` (1,071 MB):
 
 ## Key APIs
 
-- `graph/lpg.New` / `Graph.AddNode` / `Graph.SetNodeLabel` / `Graph.SetNodeProperty` — build the labelled property graph in memory.
-- `graph/lpg.Graph.AddEdgeLabeledWithProperty` — add a typed `FRIEND` / `LIKE` relationship **and** its mandatory `since` / `when` date in one call: the edge, its relationship type, and the date property are all written into the new adjacency slot at insertion time, so the bulk build stays O(degree) amortised per source. This fuses the relationship-type inline label column and the columnar edge-property tier in a single append, avoiding the per-edge column copy a separate `SetEdgeProperty` would pay (which made a bulk property-carrying build O(degree²) per source). `Graph.AddEdgeLabeled` / `Graph.AddEdge` / `Graph.SetEdgeLabel` remain for the untyped and re-labelling cases.
-- `graph/lpg.Graph.SetEdgeProperty` — set or mutate a relationship property on a pair after the edge exists (a pair-level property, which is unambiguous here because every endpoint pair carries one edge; it is the tier the Cypher engine reads as `r.since` / `r.when`). The bulk build uses the fused `AddEdgeLabeledWithProperty` instead; `SetEdgeProperty` is the general single-property path used by the untyped branch.
-- `graph/lpg.DateValue` — wrap the mandatory `since` / `when` relationship dates as native Cypher `Date` values; folds into the compact `int32` epoch-day column (~4 bytes/value) and reads back as a `Date` (`#1649`).
-- `graph/lpg.StringValue` — wrap string property values (node `id` / `name`, article `title`).
-- `graph/adjlist.Config{Weightless: true}` (passed through `lpg.New`) — build a graph with no per-edge weight column, for a workload queried only by relationship/property; `AddEdge`'s weight argument is ignored and reads return the zero weight. Persisted in the snapshot manifest so a recovered graph stays weightless (`#1650`).
-- `cypher.NewEngine` / `Engine.Run` — query the in-memory graph.
-- `cypher.Engine.RefreshStatistics` — build the planner statistics (HyperLogLog NDV, exact MCV, equi-depth histograms) off the write path in one consistent scan; the single, explicit, caller-driven rebuild.
-- `cypher.Engine.Explain` — render the physical plan, each operator annotated with its estimated row count and provenance (`exact` / `heuristic` / `stats` + certified error); the estimates are display-only and never change the executed plan.
-- `cypher.Engine.StatsTrackedPairs` — the statistics footprint: the number of `(label, property)` pairs currently tracked (the size indicator the metrics backend cannot express as a gauge).
-- `cypher.Result.Next` / `Result.Record` / `Result.Err` / `Result.Close` — iterate result rows and read columns.
-- `cypher/expr.StringValue` / `expr.IntegerValue` / `expr.FloatValue` / `expr.ListValue` — typed query parameters and result cells (the list is the `$ids` parameter of the `UNWIND` batch read).
-- `runtime.ReadMemStats` — capture the Go heap footprint of the build.
+- `graph/lpg/paged.OpenInMemory` with `paged.Config{Codec: txn.NewStringCodec(), Weightless: true}` and `paged.Options{PageCacheBytes}` — open the paged engine's in-memory mode: a private temporary store with no fsync, deleted when the graph closes. The cyclic ring is the one graph opened with weights (`Weightless: false`, `WeightCodec: txn.NewFloat64WeightCodec()`).
+- `paged.Graph.LPG` — the `lpg.Graph` façade that the build and the Cypher engine use; its records live in the store's data files, cached in the off-heap page-cache arena.
+- `lpg.Graph.CloseCtx` — close the graph and its store under a deadline.
+- `lpg.Graph.AddNode` / `SetNodeLabel` / `SetNodeProperty` — create a node, its label, and its `id` / `name` / `title` / `reputation` properties.
+- `lpg.Graph.AddEdgeLabeledWithProperty` — add a typed `FRIEND` / `LIKE` relationship and its `since` / `when` date in one call (the `-rel-types=true` build).
+- `lpg.Graph.AddEdge` + `lpg.Graph.SetEdgeProperty` — add an untyped relationship, then its date (the `-rel-types=false` build).
+- `lpg.Graph.AddEdgeLabeled` — add the typed edges of the cyclic-join ring.
+- `lpg.StringValue` / `lpg.DateValue` / `lpg.Int64Value` — property values; the relationship dates are native Cypher `Date` values.
+- `paged.Graph.Components` — the store directory, whose size gives `store.disk_bytes` and `store.bytes_per_edge`.
+- `paged.Graph.SharedMemoryBudget().Account` / `BeginRead` / `EndRead` / `PagedView` / `Kernel`, `paged.ReadView.PagedSnapshot`, and `graph/csr/storecsr.Build` — project one read snapshot of the store into a forward `csr.CSR`, charged to a memory account; `csr.CSR.Release` returns it.
+- `cypher.NewEngine` / `cypher.NewEngineWithOptions` with `cypher.EngineOptions{DisableHashJoin, ParallelScanThreshold, DisableParallelScan, EnableCyclicIntersect}` — query the graph, and pin the planner choices each exercise compares.
+- `cypher.Engine.Run` and `cypher.Result.Next` / `Record` / `Err` / `Close` — run a query and iterate its rows.
+- `cypher.Engine.RefreshStatistics` / `StatsTrackedPairs` / `ExplainLogical` — build the planner statistics, report their footprint, and read each operator's estimated row count from the annotated logical plan.
+- `cypher/expr.StringValue` / `IntegerValue` / `FloatValue` / `ListValue` — typed query parameters and result cells (the list is the `$ids` parameter of the `UNWIND` batch read).
+- `internal/metrics.SetBackend` and `cypher/exec.MetricExpandIntersectEngaged` — capture the engine's execution counters for the columnar and cyclic-join exercises.
+- `examples/internal/exprof.Bind` / `Run` — the optional `-profile-dir`, `-trace`, and `-contention` profiling flags.
+- `runtime.ReadMemStats` — the Go heap footprint of the build.
 
 ### Cypher language features exercised by the query battery
 

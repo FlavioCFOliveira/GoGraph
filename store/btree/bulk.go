@@ -97,7 +97,10 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 		return err
 	}
 	b := &bulk{t: t}
-	var buf [maxEditStack]byte
+	// Pooled: a stack array captured by the range-over-func loop body moves
+	// to the heap, one ~4 KiB allocation per load.
+	buf := t.env.getBuf()
+	defer t.env.putBuf(buf)
 	for ent, serr := range src {
 		if serr != nil {
 			err = serr
