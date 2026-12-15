@@ -1,7 +1,9 @@
 package btree
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -196,20 +198,38 @@ func (t *Tree) split(ctx context.Context, key []byte, lvl, need int) error {
 }
 
 // splitPoint returns the index of the first entry that moves right, in
-// [1, count-1], for a split made to insert key: half the entries (FIXED) or
-// half the live bytes (SLOTTED), except for an append (see appendSplitPoint).
-func (t *Tree) splitPoint(pe *pageEdit, n *node, key []byte) (int, error) {
+// [1, count-1], for a split made to insert key, an entry of need bytes. A leaf
+// split for an absent key tries, in order, the dense-id range split
+// (rangeSplitPoint, KEY_BY_ID only), the append split of the rightmost leaf
+// (appendSplitPoint) and the run-tail split (runSplitPoint, ID_BY_KEY only);
+// every other split keeps half the entries (FIXED) or half the live bytes
+// (SLOTTED). The two tree-specific rules are applied only where their gain was
+// measured (task 3528).
+func (t *Tree) splitPoint(pe *pageEdit, n *node, key []byte, need int) (int, error) {
 	count := int(n.count)
 	if count < 2 {
 		return 0, corrupt(t.env.kind, pe.r.page, "B+tree page to split holds fewer than two entries")
 	}
-	if n.isLeaf() && n.right == 0 {
-		idx, _, ok := t.imgSearch(&pe.img, n, key, false)
+	if n.isLeaf() {
+		idx, found, ok := t.imgSearch(&pe.img, n, key, false)
 		if !ok {
 			return 0, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
 		}
-		if idx == count {
+		// need within the 10 % of the body bulkLeafFill leaves free keeps the
+		// side the key goes to able to take it (see each rule).
+		shaped := !found && need <= bodyBytes-bulkLeafFill
+		if shaped && t.where == rootInDirectory && t.id == TreeKeyByID {
+			if at, ok, err := t.rangeSplitPoint(pe, n, need); err != nil || ok {
+				return at, err
+			}
+		}
+		if idx == count && n.right == 0 {
 			return t.appendSplitPoint(pe, n)
+		}
+		if shaped && idx > 0 && t.where == rootInDirectory && t.id == TreeIDByKey {
+			if at, ok, err := t.runSplitPoint(pe, n, key, idx); err != nil || ok {
+				return at, err
+			}
 		}
 	}
 	if n.layout == LayoutFixed {
@@ -221,17 +241,166 @@ func (t *Tree) splitPoint(pe *pageEdit, n *node, key []byte) (int, error) {
 	}
 	acc := 0
 	for i := range count {
-		off, klen, vlen, _, ok := imgSlotted(&pe.img, n, i)
+		_, klen, vlen, _, ok := imgSlotted(&pe.img, n, i)
 		if !ok {
 			return 0, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
 		}
-		_ = off
 		acc += slottedEntrySize(klen, vlen)
 		if 2*acc >= live {
 			return min(max(i, 1), count-1), nil
 		}
 	}
 	return count - 1, nil
+}
+
+// rangeSplitPoint is the split point of a KEY_BY_ID leaf (8-byte big-endian
+// node ids, task 3528): the separator is the largest key k with
+// k - first <= the ids a leaf holds at bulkLeafFill (by the page's average
+// entry size), so the left leaf's key range holds about 90 % of a leaf once
+// its holes fill. Node ids are dense — creators take them from per-stream
+// extents of 127 ids, and an aborted creation returns its id to
+// FREE_NODE_IDS for reuse — so every hole fills. Splitting by entry bytes
+// instead leaves ranges larger than a leaf wherever other streams' runs are
+// still open, and those leaves later split into a full leaf and a remainder
+// that never grows (measured, CREATE load: KEY_BY_ID middle leaves 54-57 %
+// full at one writer and 65 % at eight; with this rule 87-89 % and 80-81 %,
+// 85-86 % on leaves without unfilled ids). ok is false, and the
+// caller falls back, when a key is not 8 bytes or a side could not take the
+// new entry of need bytes.
+func (t *Tree) rangeSplitPoint(pe *pageEdit, n *node, need int) (at int, ok bool, err error) {
+	if n.layout != LayoutSlotted {
+		return 0, false, nil
+	}
+	count := int(n.count)
+	live, err := slottedLive(&pe.img, count, int(n.upper))
+	if err != nil {
+		return 0, false, corrupt(t.env.kind, pe.r.page, err.Error())
+	}
+	total := live + 2*count
+	ids := uint64(bulkLeafFill / max(total/count, 1))
+	var v0 uint64
+	left, acc := 0, 0
+	for i := range count {
+		_, klen, vlen, _, eok := imgSlotted(&pe.img, n, i)
+		k, _, _, kok := t.imgEntry(&pe.img, n, i)
+		if !eok || !kok {
+			return 0, false, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+		}
+		if len(k) != 8 {
+			return 0, false, nil
+		}
+		v := binary.BigEndian.Uint64(k)
+		if i == 0 {
+			v0 = v
+		} else {
+			if v-v0 > ids {
+				break
+			}
+			at, left = i, acc
+		}
+		acc += slottedEntrySize(klen, vlen) + 2
+	}
+	if at < 1 || at > count-1 || left+need > bodyBytes || total-left+need > bodyBytes {
+		return 0, false, nil
+	}
+	return at, true, nil
+}
+
+// maxRunKeyBytes bounds the keys runSplitPoint considers: two 64-bit words,
+// the widest ordinal key PostgreSQL's "split after new item" rule
+// (nbtsplitloc.c _bt_afternewitemoff, REL_18_1) applies to.
+const maxRunKeyBytes = 16
+
+// runSplitPoint is the split point of a leaf when key extends an ascending
+// run inside it (task 3528): key is the immediate successor of its left
+// neighbour (entry idx-1, the run's last key) and its right neighbour is not
+// key's own successor, so the run's next keys follow key. Concurrent creators
+// insert several such runs (ids from per-stream extents, synthetic keys from
+// per-writer blocks), and a 50/50 split freezes leaves about half full. The
+// split cuts at idx-1: the run's last key, key and the run's future keys go
+// right, and the left leaf's range closes with what it holds. When that left
+// part exceeds bulkLeafFill the bulk-load fill split is used instead (key
+// still goes right); when it is under half the body the rule does not apply
+// (ok false). Measured on ID_BY_KEY middle leaves, whose synthetic keys come
+// in per-stream blocks of record.SynthKeyBlock (1024): 55-57 % -> 70-74 %.
+// It is not applied to other trees: with many short runs per leaf it lowers
+// fill (KEY_BY_ID without the range rule, eight writers: 67-69 % -> 58-62 %;
+// interleaved 127-key runs: 70.6 % -> 65.1 %, BenchmarkInsertDenseTrees). The
+// side key goes to always fits it: the right part holds at most half the body
+// plus need, or under 10 % plus one entry plus need after a fill split.
+// PostgreSQL's rule (split after the new item, keeping the run on the left)
+// was measured and rejected: it closes a leaf at the end of every 127-id
+// extent and grew KEY_BY_ID by 25 % at eight writers (task 3520).
+func (t *Tree) runSplitPoint(pe *pageEdit, n *node, key []byte, idx int) (at int, ok bool, err error) {
+	count := int(n.count)
+	prev, _, _, eok := t.imgEntry(&pe.img, n, idx-1)
+	if !eok {
+		return 0, false, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+	}
+	if !t.isSuccessor(prev, key) {
+		return 0, false, nil
+	}
+	if idx < count {
+		next, _, _, nok := t.imgEntry(&pe.img, n, idx)
+		if !nok {
+			return 0, false, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+		}
+		if t.isSuccessor(key, next) {
+			return 0, false, nil
+		}
+	}
+	cut := idx - 1
+	left := cut * int(n.entryWidth)
+	if n.layout != LayoutFixed {
+		left = 0
+		for i := range cut {
+			_, klen, vlen, _, sok := imgSlotted(&pe.img, n, i)
+			if !sok {
+				return 0, false, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+			}
+			left += slottedEntrySize(klen, vlen) + 2
+		}
+	}
+	if left > bulkLeafFill {
+		at, err = t.appendSplitPoint(pe, n)
+		return at, err == nil, err
+	}
+	if cut < 1 || 2*left < bodyBytes {
+		return 0, false, nil
+	}
+	return cut, true, nil
+}
+
+// isSuccessor reports whether key is the immediate successor of prev in t's
+// key order among keys of the same width (at most maxRunKeyBytes): prev plus
+// one as a big-endian integer (KeyBytes) or with the last little-endian word
+// incremented, carrying into the previous words (KeyWords).
+func (t *Tree) isSuccessor(prev, key []byte) bool {
+	if len(prev) != len(key) || len(key) == 0 || len(key) > maxRunKeyBytes {
+		return false
+	}
+	var buf [maxRunKeyBytes]byte
+	s := buf[:copy(buf[:], prev)]
+	if t.desc.KeyFormat == KeyBytes {
+		for i := len(s) - 1; i >= 0; i-- {
+			s[i]++
+			if s[i] != 0 {
+				return bytes.Equal(s, key)
+			}
+		}
+		return false
+	}
+	if len(s)%8 != 0 {
+		return false
+	}
+	for j := len(s) - 8; j >= 0; j -= 8 {
+		w := le.Uint64(s[j:]) + 1
+		le.PutUint64(s[j:], w)
+		if w != 0 {
+			return bytes.Equal(s, key)
+		}
+	}
+	return false
 }
 
 // appendSplitPoint is the split point of the rightmost leaf when the key to
@@ -411,7 +580,7 @@ func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
 		} else if fits {
 			return errDone
 		}
-		at, err := t.splitPoint(npe, &n, key)
+		at, err := t.splitPoint(npe, &n, key, need)
 		if err != nil {
 			return err
 		}
