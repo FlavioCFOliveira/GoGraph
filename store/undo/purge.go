@@ -657,6 +657,11 @@ func (p *Purger) run(ctx context.Context) {
 // it calls — is try-acquired (format §15.1; task 3436 DECISION 4660). A busy
 // latch ends the pass with pagecache.ErrWouldBlock, nothing held and every
 // stream at a position it resumes from.
+//
+// Every head the pass finishes is counted when it finishes, and the pass's
+// metric deltas are reported on every return: a pass that ends early on an
+// error (a busy latch included) has still purged the heads it finished before
+// the error, and the next pass does not purge them again.
 func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	ctx = pagecache.TryOnly(ctx)
 	p.passes.Add(1)
@@ -680,6 +685,20 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 
 	budget := p.maxRecs
 	var txs, recs0, actions0, ids0 uint64 = 0, p.recs.Load(), p.actionsN.Load(), p.ids.Load()
+	defer func() {
+		if txs > 0 {
+			metrics.IncCounter("undo.purge.transactions", txs)
+		}
+		if d := p.recs.Load() - recs0; d > 0 {
+			metrics.IncCounter("undo.purge.records", d)
+		}
+		if d := p.actionsN.Load() - actions0; d > 0 {
+			metrics.IncCounter("undo.purge.actions", d)
+		}
+		if d := p.ids.Load() - ids0; d > 0 {
+			metrics.IncCounter("undo.purge.ids_released", d)
+		}
+	}()
 	for int(txs) < p.maxTxs && budget > 0 {
 		if err := ctx.Err(); err != nil {
 			return progress, false, err
@@ -722,6 +741,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			continue
 		}
 		txs++
+		p.txs.Add(1) // counted now: a later error in this pass must not lose it
 		progress = true
 		p.heapRemove(i)
 		if err := p.refresh(ctx, i); err != nil {
@@ -749,20 +769,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 	}
 
-	p.txs.Add(txs)
 	p.publish(horizon, frontier)
-	if txs > 0 {
-		metrics.IncCounter("undo.purge.transactions", txs)
-	}
-	if d := p.recs.Load() - recs0; d > 0 {
-		metrics.IncCounter("undo.purge.records", d)
-	}
-	if d := p.actionsN.Load() - actions0; d > 0 {
-		metrics.IncCounter("undo.purge.actions", d)
-	}
-	if d := p.ids.Load() - ids0; d > 0 {
-		metrics.IncCounter("undo.purge.ids_released", d)
-	}
 	if p.ret != nil && p.ret.enforce() {
 		more = true
 	}
