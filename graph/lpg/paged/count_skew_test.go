@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -141,6 +142,122 @@ func TestCountSkew_DenseInsertVsRelabel(t *testing.T) {
 	commitPair(t, t1, t2)
 	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
 		_, err := tx.RemoveLabel(ctx, hub, "L")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// openDenseHub creates a hub labelled H with a dense R group; it returns the
+// hub and its last neighbour.
+func openDenseHub(t *testing.T, g *paged.Graph[int, float64]) (hub, last uint64) {
+	t.Helper()
+	ctx := context.Background()
+	const fanout = 600 // well past the inline adjacency budget: the hub is dense
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		var err error
+		if hub, err = tx.CreateNode(ctx, []string{"H"}, nil); err != nil {
+			return err
+		}
+		for range fanout {
+			if last, err = tx.CreateNode(ctx, nil, nil); err != nil {
+				return err
+			}
+			if _, err := tx.CreateRel(ctx, hub, last, "R", 0, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return hub, last
+}
+
+// TestCountSkew_DenseInsertVsHubPropertyWrite: a property write on a dense hub
+// in flight while a relationship is inserted at it is no conflict (the insert
+// does not claim the hub, D19): both commit, and the counters stay exact.
+func TestCountSkew_DenseInsertVsHubPropertyWrite(t *testing.T) {
+	ctx := context.Background()
+	g := openSkewGraph(t)
+	hub, last := openDenseHub(t, g)
+	t1, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t1.CreateRel(ctx, hub, last, "R", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := t2.SetNodeProperty(ctx, hub, "p", lpg.Int64Value(1)); err != nil {
+		t.Fatalf("hub property write while a dense insert is in flight: %v", err)
+	}
+	if err := t1.Commit(ctx); err != nil {
+		t.Fatalf("dense insert commit over an in-flight hub property write: %v", err)
+	}
+	if err := t2.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		_, err := tx.RemoveLabel(ctx, hub, "H")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestCountSkew_DenseInsertVsRevertingRelabel: the insert computes D(H, R, OUT)
+// from the hub's labels at its snapshot ({H}); a relabel to {H, L} commits
+// after that snapshot, and a writer in flight reverts the hub to {H}. The
+// in-flight version carries the recorded labels, but the committed version it
+// replaces does not, and a rollback restores it: the insert is refused.
+func TestCountSkew_DenseInsertVsRevertingRelabel(t *testing.T) {
+	ctx := context.Background()
+	g := openSkewGraph(t)
+	hub, last := openDenseHub(t, g)
+	ins, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		_, err := tx.AddLabel(ctx, hub, "L")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rev.RemoveLabel(ctx, hub, "L"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ins.CreateRel(ctx, hub, last, "R", 0, nil)
+	if err == nil {
+		err = ins.Commit(ctx)
+	} else if rbErr := ins.Rollback(ctx); rbErr != nil {
+		t.Fatal(rbErr)
+	}
+	if !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("dense insert over a reverting relabel in flight = %v, want a serialization conflict", err)
+	}
+	if err := rev.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		if _, err := tx.RemoveLabel(ctx, hub, "L"); err != nil {
+			return err
+		}
+		_, err := tx.RemoveLabel(ctx, hub, "H")
 		return err
 	}); err != nil {
 		t.Fatal(err)

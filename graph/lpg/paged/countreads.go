@@ -19,10 +19,13 @@ import (
 // the truth — negative, after a later retraction. So every such read is
 // recorded, and the commit re-checks it ([Tx.validateCountReads]): the node's
 // newest version must carry the labels the delta was computed from, or be the
-// transaction's own; a version of another transaction still in flight, or
-// committed with other labels, refuses the commit with a serialization
-// conflict. Both transactions write before they validate, so of two that read
-// each other's writes at least one sees the other's version.
+// transaction's own; a version with other labels — committed, or of another
+// transaction still in flight, or replacing a committed version with other
+// labels — refuses the commit with a serialization conflict. An in-flight
+// version that keeps the labels (a property write on the node) is no
+// conflict: a dense insert does not claim the hub (D19). Both transactions
+// write before they validate, so of two that read each other's writes at
+// least one sees the other's label write.
 //
 // The relabelled node's own adjacency is the other read: a dense insert does
 // not claim the node header, so [Tx.relabelCounts] rules on the node's dense
@@ -83,9 +86,10 @@ func (t *Tx[N, W]) ownLabelWrite(id uint64, oldL, newL []uint32) error {
 }
 
 // validateCountReads re-checks every recorded read at commit: the node's
-// newest version must be the transaction's own, or carry the recorded labels.
-// Another transaction's version still in flight, or a version with other
-// labels, dooms the transaction with a serialization conflict.
+// newest version must be the transaction's own, or carry the recorded labels;
+// when it is another transaction's version still in flight, the committed
+// version it replaces must carry them too. Otherwise the transaction is
+// doomed with a serialization conflict.
 func (t *Tx[N, W]) validateCountReads(ctx context.Context) error {
 	if len(t.creads.labels) == 0 {
 		return nil
@@ -105,31 +109,68 @@ func (t *Tx[N, W]) validateCountReads(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		switch {
-		case ts == txid:
+		if ts == txid {
 			continue // own version: ruled on by ownLabelWrite
-		case ts >= mvcc.TxIDBase && ts != mvcc.AbortedTS:
+		}
+		inFlight := ts >= mvcc.TxIDBase && ts != mvcc.AbortedTS
+		if !rec.InUse() || rec.Slot.Header.Has(record.FlagDeleted) {
 			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
 		}
-		var got []uint32
-		if rec.InUse() && !rec.Slot.Header.Has(record.FlagDeleted) {
-			body, err := rec.Parse(g.c.Nodes.EntryBytes())
-			if err != nil {
-				return err
-			}
-			spec := body.Spec(t.scratch.labels[:0], t.scratch.dense[:0])
-			if got, err = t.nodeLabels(ctx, id, &body, &spec, t.scratch.oldLbl[:0]); err != nil {
-				return err
-			}
-			t.scratch.oldLbl = got
-		} else {
+		body, err := rec.Parse(g.c.Nodes.EntryBytes())
+		if err != nil {
+			return err
+		}
+		if _, chained := body.LabelChain(); inFlight && chained {
+			// A rollback may free an in-flight version's label chain while
+			// it is read: refuse rather than read it.
 			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
 		}
+		spec := body.Spec(t.scratch.labels[:0], t.scratch.dense[:0])
+		got, err := t.nodeLabels(ctx, id, &body, &spec, t.scratch.oldLbl[:0])
+		if err != nil {
+			return err
+		}
+		t.scratch.oldLbl = got
 		if !sameLabels(want, got) {
+			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
+		}
+		if !inFlight {
+			continue
+		}
+		// An in-flight version that keeps the labels (a property write, a
+		// relabel reverted) is no conflict, whether it commits or rolls back,
+		// provided the committed version it replaces carries them too: a
+		// rollback restores that version. A label write the holder makes
+		// later is ruled on by the holder's own checks, which see this
+		// transaction's write (written before this validation).
+		if got, err = t.committedLabels(ctx, id, t.scratch.oldLbl[:0]); err != nil {
+			return err
+		}
+		t.scratch.oldLbl = got
+		if got == nil || !sameLabels(want, got) {
 			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, ts, t.startTS, txid))
 		}
 	}
 	return nil
+}
+
+// committedLabels returns the labels of node id's newest committed version
+// (the clock's read timestamp), or nil when no committed version exists. A
+// version a writer still in flight replaces is visible at that timestamp:
+// the writer's snapshot saw it, and the read timestamp never moves back.
+func (t *Tx[N, W]) committedLabels(ctx context.Context, id uint64, dst []uint32) ([]uint32, error) {
+	cur := t.g.c.Kernel.NodeCursor()
+	defer cur.Close()
+	s := mvcc.Snapshot{StartTS: t.g.c.Clock.ReadTS(), TxID: t.txid.Load(), CID: mvcc.AllOwnWrites}
+	ok, err := cur.Single(ctx, s, id)
+	if err != nil || !ok {
+		return nil, err
+	}
+	out, err := cur.Labels(dst[:0])
+	if out == nil {
+		out = []uint32{}
+	}
+	return out, err
 }
 
 // sortedLabels returns a sorted copy of labels.
