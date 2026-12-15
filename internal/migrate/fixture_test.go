@@ -29,6 +29,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
@@ -240,12 +241,9 @@ func writeLegacy(t testing.TB, dir string, k legacyKind) *model {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	o, err := store.OpenCtx(ctx, dir, store.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
+	o, err := legacystore.OpenCtx(ctx, dir, legacystore.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
 	if err != nil {
 		t.Fatalf("open legacy store: %v", err)
-	}
-	if o.IsPaged() {
-		t.Fatal("the fixture store opened with the paged engine")
 	}
 	m := newModel()
 	g, st := o.Graph(), o.Store()

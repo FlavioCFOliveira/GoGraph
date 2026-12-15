@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // missing_snapshot_test.go — rmp #2990: a directory whose WAL prefix a
 // checkpoint truncated, and whose snapshot directory is then lost, must be
@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
@@ -28,16 +29,16 @@ import (
 // prefix non-empty so the truncation is real.
 const missingSnapshotCommits = 8
 
-// checkpointedDir builds a store directory through store.Open, commits
+// checkpointedDir builds a store directory through legacystore.Open, commits
 // missingSnapshotCommits nodes, runs one checkpoint wired to the store's commit
 // lock (so it publishes a snapshot and truncates the WAL prefix), and closes it.
 // It returns the directory and the committed keys.
 func checkpointedDir(t *testing.T) (string, []string) {
 	t.Helper()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	keys := make([]string, missingSnapshotCommits)
 	for i := range keys {
@@ -64,10 +65,10 @@ func checkpointedDir(t *testing.T) (string, []string) {
 }
 
 // TestRecovery_RefusesTruncatedWALWithoutSnapshot reproduces rmp #2990 and
-// asserts the refusal on both open paths: recovery.Open and store.Open.
+// asserts the refusal on both open paths: recovery.Open and legacystore.Open.
 //
 // Before the fix recovery.Open returned a nil error with IsClean true and a
-// graph holding none of the folded commits, and store.Open opened that graph
+// graph holding none of the folded commits, and legacystore.Open opened that graph
 // for writing.
 func TestRecovery_RefusesTruncatedWALWithoutSnapshot(t *testing.T) {
 	t.Parallel()
@@ -112,15 +113,14 @@ func TestRecovery_RefusesTruncatedWALWithoutSnapshot(t *testing.T) {
 	}
 
 	walBefore := readWAL(t, dir)
-	_, err = store.Open[string, float64](dir, openOptions())
-	var unclean *store.UncleanRecoveryError[string, float64]
-	if !errors.As(err, &unclean) || !errors.Is(err, store.ErrUncleanRecovery) ||
+	_, err = legacystore.Open[string, float64](dir, openOptions())
+	if !errors.Is(err, store.ErrUncleanRecovery) ||
 		!errors.Is(err, recovery.ErrMissingSnapshot) {
-		t.Fatalf("store.Open error = %v, want an UncleanRecoveryError wrapping %v",
+		t.Fatalf("legacystore.Open error = %v, want an error wrapping store.ErrUncleanRecovery and %v",
 			err, recovery.ErrMissingSnapshot)
 	}
 	if got := readWAL(t, dir); !bytes.Equal(got, walBefore) {
-		t.Error("store.Open modified the WAL of a refused directory")
+		t.Error("legacystore.Open modified the WAL of a refused directory")
 	}
 	requireWALLockFree(t, dir)
 }
@@ -131,9 +131,9 @@ func TestRecovery_RefusesTruncatedWALWithoutSnapshot(t *testing.T) {
 func TestRecovery_UntruncatedWALWithoutSnapshotStillOpens(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	commitNodes(t, o.Store(), "a", "b")
 	if err := o.Close(); err != nil {
@@ -200,9 +200,9 @@ func TestRecovery_PreMarkerStoreGainsRecordOnFirstSnapshotRecovery(t *testing.T)
 func TestCheckpoint_RecordsEveryCheckpointInControl(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	defer func() { _ = o.Close() }()
 	var unused sync.Mutex
@@ -230,13 +230,12 @@ func TestCheckpoint_RecordsEveryCheckpointInControl(t *testing.T) {
 // TestOpen_UncleanRecoveryWritesNoPrefixMarker pins the storage audit's F1 on
 // rmp #3002: the marker is written only by a CLEAN recovery. A checkpointed store
 // without the marker (a pre-marker store) whose last committed transaction holds
-// an undecodable op recovers unclean with a nil error; neither the refused
-// store.Open nor the read-only AllowUnclean open may write a byte, and the
-// corruption must stay visible (F2).
+// an undecodable op recovers unclean with a nil error; the refused open may
+// not write a byte, and the corruption must stay visible (F2).
 func TestOpen_UncleanRecoveryWritesNoPrefixMarker(t *testing.T) {
 	t.Parallel()
 	dir, _ := checkpointedDir(t)
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -272,24 +271,12 @@ func TestOpen_UncleanRecoveryWritesNoPrefixMarker(t *testing.T) {
 		}
 	}
 
-	_, err = store.Open[string, float64](dir, openOptions())
+	_, err = legacystore.Open[string, float64](dir, openOptions())
 	if !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, recovery.ErrCommittedTxnCorruptOp) {
-		t.Fatalf("store.Open = %v, want %v wrapping %v", err, store.ErrUncleanRecovery, recovery.ErrCommittedTxnCorruptOp)
+		t.Fatalf("legacystore.Open = %v, want %v wrapping %v", err, store.ErrUncleanRecovery, recovery.ErrCommittedTxnCorruptOp)
 	}
-	noMarker("the refused store.Open")
+	noMarker("the refused legacystore.Open")
 
-	ro, err := store.Open[string, float64](dir, readOnlyOptions())
-	if err != nil {
-		t.Fatalf("store.Open with AllowUnclean: %v", err)
-	}
-	defer func() { _ = ro.Close() }()
-	if !ro.ReadOnly() {
-		t.Fatal("AllowUnclean open of an unclean recovery is not read-only")
-	}
-	if !errors.Is(ro.Recovery().TailErr, recovery.ErrCommittedTxnCorruptOp) {
-		t.Fatalf("TailErr = %v, want %v", ro.Recovery().TailErr, recovery.ErrCommittedTxnCorruptOp)
-	}
-	noMarker("the AllowUnclean open")
 }
 
 // requirePrefixTruncated asserts the WAL control file of dir records a

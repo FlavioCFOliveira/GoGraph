@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // walv2_audit_fixes_test.go — the storage-engine audit findings on WAL v2 step
 // 2 that recovery decides: a torn legacy tail followed by segment frames, and
@@ -14,8 +14,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -104,7 +104,7 @@ func TestWALv2_LegacyNotSealedIsRefused(t *testing.T) {
 func redoDir(t *testing.T) (dir string, redo uint64, last []waltest.FrameLoc) {
 	t.Helper()
 	dir = t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

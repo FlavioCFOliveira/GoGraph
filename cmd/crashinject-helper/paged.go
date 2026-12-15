@@ -51,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -491,12 +492,9 @@ func runPagedMigrate(ctx context.Context, dir string, e pagedEnv) {
 	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // G703: test-owned directory from the harness, not user input
 		log.Fatalf("mkdir: %v", err)
 	}
-	o, err := store.OpenCtx(ctx, dir, store.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
+	o, err := legacystore.OpenCtx(ctx, dir, legacystore.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
 	if err != nil {
 		log.Fatalf("open legacy store: %v", err)
-	}
-	if o.IsPaged() {
-		log.Fatal("the legacy store opened with the paged engine")
 	}
 	g, st := o.Graph(), o.Store()
 	commit := func(id int64) {

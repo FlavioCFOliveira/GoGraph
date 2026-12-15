@@ -217,10 +217,8 @@ func (e *Engine) registerRecoveredBSIIndex(d IndexDef) {
 	if err != nil {
 		return
 	}
-	e.populateRecoveredIndex(d.Name, d.Label, d.Property, idx, func() {
-		// A background context never cancels, so the backfill cannot fail.
-		_ = e.backfillNodeBSIIndex(context.Background(), e.g.ReadAt(nil), idx, d.Label, d.Property)
-	})
+	// A background context never cancels, so the backfill cannot fail.
+	_ = e.backfillNodeBSIIndex(context.Background(), e.g.ReadAt(nil), idx, d.Label, d.Property)
 	_ = idxMgr.CreateIndex(d.Name, idx) // absorb ErrIndexExists
 }
 

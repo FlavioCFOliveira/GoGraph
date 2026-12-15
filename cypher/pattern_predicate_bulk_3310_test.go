@@ -20,14 +20,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // bulkEngine3310 bulk-imports nodes and edges and returns an engine over the
 // built graph, in memory or, with published set, over the store the builder
-// publishes and store.Open reopens.
+// publishes and legacystore.Open reopens.
 func bulkEngine3310(t *testing.T, nodes []bulkimport.Node, edges []bulkimport.Edge[float64], published bool) *cypher.Engine {
 	t.Helper()
 	b := bulkimport.New[float64](bulkimport.Options{})
@@ -47,16 +47,16 @@ func bulkEngine3310(t *testing.T, nodes []bulkimport.Node, edges []bulkimport.Ed
 	if _, err := bulkimport.Publish(context.Background(), dir, b); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	o, err := store.Open(dir, openedOptions())
+	o, err := legacystore.Open(dir, legacyOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 			t.Errorf("store.Close: %v", err)
 		}
 	})
-	return cypher.NewEngineWithOpened(o)
+	return legacyEngine(o)
 }
 
 // keyed3310 is a bulk node keyed and labelled as given, carrying its key as k.

@@ -22,24 +22,21 @@ import (
 // paged_open.go — the open and close of a paged-engine store (sprint 382 task
 // 3448; docs/storage-format-v1.md §3, §15.7, §15.8; decision D16a).
 //
-// The paged engine is built beside the current one (D16a). The format of the
-// directory selects the engine: a directory whose WAL control file has
-// version 3 is a paged store and [OpenCtx] opens it with the paged engine;
-// every other directory keeps opening with the current engine until that
-// engine is retired. [OpenPagedCtx] opens, or creates, a paged store and
-// refuses a directory of the current engine's format.
+// [OpenCtx] and [OpenPagedCtx] open, or create, a paged store; a directory in
+// the legacy snapshot + WAL format is refused with a [*LegacyFormatError]
+// naming the migration tool (storage format §3.3, sprint decision D632).
 //
 // Opening a paged store reads the WAL control file and the data files' meta
 // pages, recovers the WAL tail that follows the last checkpoint, and starts
 // the engine's goroutines; it never replays the whole store into memory.
 
 // ErrLegacyFormat is wrapped by [*LegacyFormatError]: the directory holds a
-// store in the current engine's snapshot + WAL format, which the paged engine
-// does not open. Test for it with errors.Is.
+// store in the legacy snapshot + WAL format, which the paged engine does not
+// open. Test for it with errors.Is.
 var ErrLegacyFormat = errors.New("store: the directory holds a store in the legacy snapshot+WAL format; convert it to the paged format with cmd/gograph-migrate")
 
-// LegacyFormatError reports that [OpenPagedCtx] refused a directory in the
-// current engine's snapshot + WAL format (storage format §3.3). It wraps
+// LegacyFormatError reports that [OpenCtx] or [OpenPagedCtx] refused a
+// directory in the legacy snapshot + WAL format (storage format §3.3). It wraps
 // [ErrLegacyFormat]. The directory is unchanged.
 //
 // Concurrency: a LegacyFormatError is read-only once returned and safe for
@@ -97,8 +94,7 @@ func (e *UncommittedStoreError) Unwrap() error { return ErrUncommittedStore }
 // wrote nothing: no segment was removed, truncated or created, no page was
 // written and no recovery ran.
 //
-// The paged engine has no read-only open, so the store is refused whatever
-// [Options.AllowUnclean] says.
+// The paged engine has no read-only open.
 //
 // Concurrency: an UncleanPagedError is read-only once returned and safe for
 // concurrent reads.
@@ -125,7 +121,7 @@ const (
 	formatEmpty dirFormat = iota
 	// formatPaged: WAL control file version 3 and pages/.
 	formatPaged
-	// formatLegacy: the current engine's format (control version 1 or 2, or
+	// formatLegacy: the legacy snapshot + WAL format (control version 1 or 2, or
 	// a WAL without a control file).
 	formatLegacy
 	// formatUncommitted: data files, or the bulk staging directory, without
@@ -212,13 +208,11 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // values in both is refused. The merged options are validated before
 // anything is read or written (an error wrapping paged.ErrInvalidOptions).
 // The Weight field is set from opts.WeightCodec and the weight copy choice.
-// Of the other fields of opts, Codec, WeightCodec, MaxTxnOps, AllowUnclean
-// and CloseOptions apply; ReplayMaxTxnOps and ResumeTxnSeq belong to the
-// current engine and are ignored.
+// Of the other fields of opts, Codec, WeightCodec and MaxTxnOps apply.
 //
 // The format gate (storage format §3.3) runs first and writes nothing:
 //   - WAL control file version 3 and pages/: the store is opened;
-//   - a store of the current engine (control version 1 or 2, or a legacy
+//   - a legacy store (control version 1 or 2, or a legacy
 //     WAL): refused with a [*LegacyFormatError] naming cmd/gograph-migrate;
 //   - data files, or the bulk builder's staging directory, without a
 //     control file: refused with an [*UncommittedStoreError] (a creation that
@@ -242,7 +236,7 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // metadata, independent of the store's size.
 //
 // A WAL that does not end cleanly is refused with an [*UncleanPagedError]
-// before anything is written (see its documentation for AllowUnclean). Any
+// before anything is written. Any
 // other failure after the components exist closes them: before the engine
 // started, without a checkpoint or a page write-back.
 //
@@ -258,16 +252,15 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // load; the engine's goroutines live until Close.
 func OpenPagedCtx[N comparable, W any](ctx context.Context, dir string, opts Options[N, W], popts *paged.Options) (*Opened[N, W], error) {
 	defer metrics.Time("store.OpenPaged").Stop()
-	o, err := openPaged(ctx, dir, opts, popts, true)
+	o, err := openPaged(ctx, dir, opts, popts)
 	if err != nil {
 		metrics.IncCounter("store.OpenPaged.errors", 1)
 	}
 	return o, err
 }
 
-// openPaged is the body of [OpenPagedCtx] and of the paged branch of
-// [OpenCtx]; create allows the creation of a new store in an empty dir.
-func openPaged[N comparable, W any](ctx context.Context, dir string, opts Options[N, W], popts *paged.Options, create bool) (*Opened[N, W], error) {
+// openPaged is the body of [OpenPagedCtx] and [OpenCtx].
+func openPaged[N comparable, W any](ctx context.Context, dir string, opts Options[N, W], popts *paged.Options) (*Opened[N, W], error) {
 	if dir == "" {
 		return nil, errors.New("store: open: empty directory")
 	}
@@ -299,9 +292,6 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	case formatLostData:
 		return nil, fmt.Errorf("store: open %q: %w: WAL control file version 3 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
 	default: // formatEmpty
-		if !create {
-			return nil, fmt.Errorf("store: open %q: %w", dir, paged.ErrNotCommitted)
-		}
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
@@ -343,12 +333,8 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("store: open %q: transactional store: %w", dir, err), g.Close(closeCtx))
 	}
-	d := &DB{closeFn: g.Close}
-	for _, opt := range opts.CloseOptions {
-		opt(d)
-	}
 	return &Opened[N, W]{
-		DB:       d,
+		DB:       &DB{closeFn: g.Close},
 		store:    st,
 		wlog:     c.WAL,
 		pg:       g,
@@ -374,17 +360,15 @@ func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding
 	return nil
 }
 
-// IsPaged reports whether the store was opened with the paged engine
-// ([OpenPagedCtx], or [OpenCtx] on a paged directory).
+// IsPaged reports whether the store was opened with the paged engine. Every
+// [Opened] is: it reports true.
 func (o *Opened[N, W]) IsPaged() bool { return o.pg != nil }
 
-// Paged returns the store-backed graph of a paged store, nil for a store of
-// the current engine. Its lpg skeleton is [Opened.Graph]; it is owned by the
+// Paged returns the store-backed graph. Its lpg skeleton is [Opened.Graph]; it is owned by the
 // embedded [DB], which closes it.
 func (o *Opened[N, W]) Paged() *paged.Graph[N, W] { return o.pg }
 
 // PagedRecovery returns the outcome of the recovery the paged open ran: the
 // redo position and end, the losers queued for rollback, the restored floors
-// and the work counters. It is nil for a store of the current engine and for
-// a paged store whose WAL held no frame (nothing to recover).
+// and the work counters. It is nil for a store whose WAL held no frame (nothing to recover).
 func (o *Opened[N, W]) PagedRecovery() *recovery.PagedOutcome { return o.pagedRec }

@@ -56,7 +56,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -239,16 +239,16 @@ func abortReleaseWirings(t *testing.T, f func(t *testing.T, eng *cypher.Engine, 
 	})
 	t.Run("WALStore", func(t *testing.T) {
 		t.Parallel()
-		o, err := store.Open(t.TempDir(), openedOptions())
+		o, err := legacystore.Open(t.TempDir(), legacyOptions())
 		if err != nil {
-			t.Fatalf("store.Open: %v", err)
+			t.Fatalf("legacystore.Open: %v", err)
 		}
 		t.Cleanup(func() {
 			if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 				t.Errorf("store.Close: %v", err)
 			}
 		})
-		f(t, cypher.NewEngineWithOpened(o), o.Graph())
+		f(t, legacyEngine(o), o.Graph())
 	})
 }
 
@@ -442,11 +442,11 @@ func TestAbortReleaseLeavesConcurrentCommitsIntact_3119(t *testing.T) {
 func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open(dir, openedOptions())
+	o, err := legacystore.Open(dir, legacyOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
-	eng := cypher.NewEngineWithOpened(o)
+	eng := legacyEngine(o)
 	ctx := context.Background()
 	mustRun3119(t, eng, `CREATE (:P {k: 1})`, nil)
 	if err := runExpectFailure(ctx, t, eng,
@@ -463,7 +463,7 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	o2, err := store.Open(dir, openedOptions())
+	o2, err := legacystore.Open(dir, legacyOptions())
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 		}
 	}
 	// A creation after the reopen must not reuse an id the failed statement drew.
-	eng2 := cypher.NewEngineWithOpened(o2)
+	eng2 := legacyEngine(o2)
 	mustRun3119(t, eng2, `CREATE (:P {k: 3})`, nil)
 	m2.Walk(func(id graph.NodeID, k string) bool {
 		if _, old := ids[k]; !old && wm.Covers(id) {

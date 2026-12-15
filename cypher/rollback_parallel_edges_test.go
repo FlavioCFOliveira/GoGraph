@@ -33,7 +33,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -248,9 +247,13 @@ func TestRollback_ParallelEdges_Durable_2885(t *testing.T) {
 	cctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cp.Start(cctx)
-	db := store.New(w, store.WithCheckpointer(cp), store.WithFinalCheckpoint())
-	if err := db.Close(); err != nil {
-		t.Fatalf("store.DB.Close: %v", err)
+	// Final checkpoint, then stop the checkpointer before the WAL is closed.
+	if err := cp.Trigger(); err != nil {
+		t.Fatalf("final checkpoint: %v", err)
+	}
+	cp.Stop()
+	if err := w.Close(); err != nil {
+		t.Fatalf("wal.Close: %v", err)
 	}
 	if st := cp.Stats(); st.LastError != "" {
 		t.Fatalf("final checkpoint failed: %v", st.LastError)

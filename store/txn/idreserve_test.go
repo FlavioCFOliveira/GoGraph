@@ -30,20 +30,20 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-func idOpts() store.Options[string, float64] {
-	return store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
+func idOpts() legacystore.Options[string, float64] {
+	return legacystore.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
 }
 
-func idOpen(t testing.TB, dir string, opts store.Options[string, float64]) *store.Opened[string, float64] {
+func idOpen(t testing.TB, dir string, opts legacystore.Options[string, float64]) *legacystore.Opened[string, float64] {
 	t.Helper()
-	o, err := store.Open[string, float64](dir, opts)
+	o, err := legacystore.Open[string, float64](dir, opts)
 	if err != nil {
 		t.Fatalf("open %s: %v", dir, err)
 	}
@@ -67,7 +67,7 @@ func idCommit(t testing.TB, st *txn.Store[string, float64], keys ...string) {
 
 // idEager applies key eagerly through lpg, as the Cypher engine does, then
 // commits it WAL-only (commit true) or rolls it back.
-func idEager(t testing.TB, o *store.Opened[string, float64], key string, commit bool) {
+func idEager(t testing.TB, o *legacystore.Opened[string, float64], key string, commit bool) {
 	t.Helper()
 	g := o.Graph()
 	wtx := g.BeginVersionedTx()
@@ -101,7 +101,7 @@ func idOf(t testing.TB, g *lpg.Graph[string, float64], k string) graph.NodeID {
 }
 
 // idCheckpoint runs one checkpoint of o.
-func idCheckpoint(t testing.TB, o *store.Opened[string, float64], dir string) {
+func idCheckpoint(t testing.TB, o *legacystore.Opened[string, float64], dir string) {
 	t.Helper()
 	var mu sync.Mutex
 	cp := checkpoint.New(checkpoint.Config{Dir: dir}, o.Graph(), o.WAL(), &mu,

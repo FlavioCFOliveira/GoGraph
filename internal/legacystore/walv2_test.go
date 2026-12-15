@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // walv2_test.go — WAL v2 step 2 (docs/design-wal-v2.md §9): the segmented
 // container's typed refusals (#3020), the snapshot-reaches-WAL check (#3014),
@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
@@ -42,7 +43,7 @@ func recoverDir(dir string) (recovery.Result[string, float64], error) {
 	})
 }
 
-// requireRefused asserts recovery and store.Open both refuse dir with want.
+// requireRefused asserts recovery and legacystore.Open both refuse dir with want.
 func requireRefused(t *testing.T, dir string, want error) {
 	t.Helper()
 	res, err := recoverDir(dir)
@@ -52,19 +53,19 @@ func requireRefused(t *testing.T, dir string, want error) {
 	if res.IsClean() {
 		t.Fatalf("IsClean() = true on a refused recovery (%v)", err)
 	}
-	if _, err := store.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, want) {
-		t.Fatalf("store.Open = %v, want ErrUncleanRecovery wrapping %v", err, want)
+	if _, err := legacystore.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, want) {
+		t.Fatalf("legacystore.Open = %v, want ErrUncleanRecovery wrapping %v", err, want)
 	}
 }
 
 // committedDir builds a store with n single-node transactions through
-// store.Open and closes it.
+// legacystore.Open and closes it.
 func committedDir(t *testing.T, n int) string {
 	t.Helper()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	for i := range n {
 		commitNodes(t, o.Store(), "k"+strconv.Itoa(i))
@@ -164,7 +165,7 @@ func readPrefix(t *testing.T, path string, n int) []byte {
 	return b[:n]
 }
 
-// segStore is a store over a WAL of 1 MiB segments, built the way store.Open
+// segStore is a store over a WAL of 1 MiB segments, built the way legacystore.Open
 // builds one, so a test can drive rollovers and checkpoints that reclaim whole
 // segments.
 type segStore struct {
@@ -277,7 +278,7 @@ func TestWALv2_SegmentGapAndTornSegment(t *testing.T) {
 func TestWALv2_OlderGenerationFrameIsRefused(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +336,7 @@ func TestWALv2_SnapshotReachesWAL(t *testing.T) {
 		dir := committedDir(t, 3)
 		old := filepath.Join(t.TempDir(), "old-wal")
 		copyLog(t, dir, old)
-		o, err := store.Open[string, float64](dir, openOptions())
+		o, err := legacystore.Open[string, float64](dir, openOptions())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -377,7 +378,7 @@ func TestWALv2_SnapshotReachesWAL(t *testing.T) {
 		t.Parallel()
 		mk := func() string {
 			dir := t.TempDir()
-			o, err := store.Open[string, float64](dir, openOptions())
+			o, err := legacystore.Open[string, float64](dir, openOptions())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -480,7 +481,7 @@ func fixtureIDs(t *testing.T, path string) map[string]uint64 {
 }
 
 // requireIDs asserts every fixture key resolves to the id the pre-v2 build gave it.
-func requireIDs(t *testing.T, o *store.Opened[string, float64], want map[string]uint64, stage string) {
+func requireIDs(t *testing.T, o *legacystore.Opened[string, float64], want map[string]uint64, stage string) {
 	t.Helper()
 	for k, id := range want {
 		got, ok := o.Graph().AdjList().Mapper().Lookup(k)
@@ -538,9 +539,9 @@ func TestWALv2_LegacyStoreMigratesKeepingIDs(t *testing.T) {
 				t.Fatal("control: the frozen fixture must be readable by the pre-v2 reader")
 			}
 
-			o, err := store.Open[string, float64](dir, openOptions())
+			o, err := legacystore.Open[string, float64](dir, openOptions())
 			if err != nil {
-				t.Fatalf("store.Open on the legacy store: %v", err)
+				t.Fatalf("legacystore.Open on the legacy store: %v", err)
 			}
 			requireIDs(t, o, ids, "after migration")
 			commitNodes(t, o.Store(), "after-migration")
@@ -580,7 +581,7 @@ func TestWALv2_LegacyStoreMigratesKeepingIDs(t *testing.T) {
 				t.Fatalf("after the checkpoint the legacy file holds %d frame(s) (want the 1-frame seal stub) and is refused=%t",
 					frames, legacyReaderRefuses(t, walPath))
 			}
-			o2, err := store.Open[string, float64](dir, openOptions())
+			o2, err := legacystore.Open[string, float64](dir, openOptions())
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
@@ -613,7 +614,7 @@ func TestWALv2_PersistedMultiSegmentRoundTrip(t *testing.T) {
 	}
 	s.close(t)
 	for round := range 2 {
-		o, err := store.Open[string, float64](dir, openOptions())
+		o, err := legacystore.Open[string, float64](dir, openOptions())
 		if err != nil {
 			t.Fatalf("reopen %d: %v", round, err)
 		}

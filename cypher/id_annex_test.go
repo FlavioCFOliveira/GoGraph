@@ -13,23 +13,23 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-func annexOpen(t *testing.T, dir string) (*store.Opened[string, float64], *cypher.Engine) {
+func annexOpen(t *testing.T, dir string) (*legacystore.Opened[string, float64], *cypher.Engine) {
 	t.Helper()
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
+	o, err := legacystore.Open[string, float64](dir, legacystore.Options[string, float64]{
 		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
 	})
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
-	return o, cypher.NewEngineWithOpened(o)
+	return o, legacyEngine(o)
 }
 
-func annexClose(t *testing.T, o *store.Opened[string, float64], eng *cypher.Engine) {
+func annexClose(t *testing.T, o *legacystore.Opened[string, float64], eng *cypher.Engine) {
 	t.Helper()
 	_ = eng.Close()
 	if err := o.Close(); err != nil {

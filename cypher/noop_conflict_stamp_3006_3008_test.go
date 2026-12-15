@@ -13,7 +13,7 @@ package cypher_test
 //     refused with a conflict in node constraint although no constraint names b.
 //
 // Every scenario runs on the in-memory engine and on the persisted store
-// (store.Open), and each false-conflict arm sits beside a control that must stay
+// (legacystore.Open), and each false-conflict arm sits beside a control that must stay
 // refused.
 
 import (
@@ -26,7 +26,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -50,16 +50,16 @@ func noopStampEngines() map[string]func(t *testing.T) (*cypher.Engine, string, f
 		},
 		"persisted": func(t *testing.T) (*cypher.Engine, string, func()) {
 			dir := t.TempDir()
-			o, err := store.Open(dir, openedOptions())
+			o, err := legacystore.Open(dir, legacyOptions())
 			if err != nil {
-				t.Fatalf("store.Open: %v", err)
+				t.Fatalf("legacystore.Open: %v", err)
 			}
 			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
 				if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 					t.Errorf("store.Close: %v", err)
 				}
 			})
-			eng := cypher.NewEngineWithOpened(o)
+			eng := legacyEngine(o)
 			closed := false
 			closeFn := func() {
 				if !closed {

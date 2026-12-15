@@ -232,7 +232,7 @@ func TestConstraintStraddle_R4D_RefusedStraddlerIsNotReplayed(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = wr2.Close() })
-			reopened := NewEngineWithStoreAndRecovery(txn.NewStoreWithOptions[string, float64](rec.Graph, wr2, opts), rec)
+			reopened := NewEngineWithStoreAndSchema(txn.NewStoreWithOptions[string, float64](rec.Graph, wr2, opts), rec.Constraints, rec.Indexes)
 			if n := commitStateCount(t, reopened, `MATCH (n {tag: 'straddler'}) RETURN count(n) AS c`); n != 0 {
 				t.Fatalf("the refused straddler's node was replayed: %d", n)
 			}

@@ -21,7 +21,7 @@ package cypher
 // It makes exactly the calls [Engine.createHashIndexLocked] makes, in its order,
 // with the committing transaction placed between the backfill and the
 // registration — the white-box shape of index_build_replay_test.go, deterministic
-// for the same reason. Both wirings run: the persisted store (store.Open, WAL,
+// for the same reason. Both wirings run: the persisted store (legacystore.Open, WAL,
 // durable commit) and the in-memory engine.
 
 import (
@@ -33,7 +33,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -44,19 +44,19 @@ func hashWindowEngine(t *testing.T, persisted bool) *Engine {
 	t.Helper()
 	var e *Engine
 	if persisted {
-		o, err := store.Open[string, float64](t.TempDir(), store.Options[string, float64]{
+		o, err := legacystore.Open[string, float64](t.TempDir(), legacystore.Options[string, float64]{
 			Codec:       txn.NewStringCodec(),
 			WeightCodec: txn.NewFloat64WeightCodec(),
 		})
 		if err != nil {
-			t.Fatalf("store.Open: %v", err)
+			t.Fatalf("legacystore.Open: %v", err)
 		}
 		t.Cleanup(func() {
 			if err := o.Close(); err != nil {
 				t.Errorf("close: %v", err)
 			}
 		})
-		e = NewEngineWithOpened(o)
+		e = NewEngineWithStoreAndSchema(o.Store(), o.Recovery().Constraints, o.Recovery().Indexes)
 	} else {
 		e = NewEngine(lpg.New[string, float64](adjlist.Config{}))
 	}

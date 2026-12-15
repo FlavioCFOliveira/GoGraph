@@ -7,7 +7,7 @@ package cypher_test
 // temporal is a PropTemporal, and the WAL (frame version 3), properties.bin
 // (version 2) and edgehandles.bin (version 3) say so; rmp #2048 bumped them to 4,
 // 3 and 4 for the PropPoint kind, with the same meaning for temporals. These tests prove the two
-// directions of the compatibility rule end to end, through store.Open:
+// directions of the compatibility rule end to end, through legacystore.Open:
 //
 //   - a store written by an earlier release — WAL frames of version 2, or a
 //     snapshot whose properties.bin is version 1 and edgehandles.bin version 2 —
@@ -33,8 +33,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -42,17 +42,17 @@ import (
 )
 
 type tsfStore struct {
-	o   *store.Opened[string, float64]
+	o   *legacystore.Opened[string, float64]
 	eng *cypher.Engine
 }
 
 func tsfOpen(t *testing.T, dir string) tsfStore {
 	t.Helper()
-	o, err := store.Open(dir, openedOptions())
+	o, err := legacystore.Open(dir, legacyOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
-	return tsfStore{o: o, eng: cypher.NewEngineWithOpened(o)}
+	return tsfStore{o: o, eng: legacyEngine(o)}
 }
 
 func (s tsfStore) close(t *testing.T) {

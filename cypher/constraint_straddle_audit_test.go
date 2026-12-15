@@ -204,7 +204,7 @@ func TestConstraintStraddle_AuditP8_ValidatedStraddlerSurvivesReopen(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = wr2.Close() })
-	reopened := NewEngineWithStoreAndRecovery(txn.NewStoreWithOptions[string, float64](rec.Graph, wr2, opts), rec)
+	reopened := NewEngineWithStoreAndSchema(txn.NewStoreWithOptions[string, float64](rec.Graph, wr2, opts), rec.Constraints, rec.Indexes)
 	straddleAssertUniqueExact(t, reopened, "v")
 }
 

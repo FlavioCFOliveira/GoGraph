@@ -52,7 +52,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -606,9 +605,13 @@ func (d *relIDDurable) closeGracefully(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	d.cp.Start(ctx)
-	db := store.New(d.w, store.WithCheckpointer(d.cp), store.WithFinalCheckpoint())
-	if err := db.Close(); err != nil {
-		t.Fatalf("store.DB.Close: %v", err)
+	// Final checkpoint, then stop the checkpointer before the WAL is closed.
+	if err := d.cp.Trigger(); err != nil {
+		t.Fatalf("final checkpoint: %v", err)
+	}
+	d.cp.Stop()
+	if err := d.w.Close(); err != nil {
+		t.Fatalf("wal.Close: %v", err)
 	}
 	if st := d.cp.Stats(); st.LastError != "" {
 		t.Fatalf("final checkpoint failed: %v", st.LastError)

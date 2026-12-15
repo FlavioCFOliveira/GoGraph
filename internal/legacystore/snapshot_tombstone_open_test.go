@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // snapshot_tombstone_open_test.go — rmp #3137: the tombstone count and node
 // visibility of a store reopened from a snapshot that holds removed nodes.
@@ -10,7 +10,7 @@ package store_test
 // On a versioned graph a node whose life record is still retained would read as
 // alive at the newest committed state although it is tombstoned, which is how
 // BenchmarkBulkNodeDelete's preload under-counted (rmp #3137 comment 1654). This
-// test pins that a reopened store shows no such window: right after store.Open
+// test pins that a reopened store shows no such window: right after legacystore.Open
 // returns, the committed and stored counts agree with the snapshot, and every
 // removed node is invisible at a fresh read snapshot.
 
@@ -19,8 +19,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -37,9 +37,9 @@ func TestOpen_SnapshotTombstones_ExactRightAfterOpen_3137(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprintf("n%04d", i)
 	}
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	tx := o.Store().Begin()
 	for i, k := range keys {
@@ -84,7 +84,7 @@ func TestOpen_SnapshotTombstones_ExactRightAfterOpen_3137(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	r, err := store.Open[string, float64](dir, openOptions())
+	r, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // id_annex_test.go — WAL v2 step 3 (rmp #3021 A, docs/design-wal-v2.md §1.2, §1.3,
 // §5.5): node ids are identical across a restart.
@@ -14,6 +14,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
@@ -48,7 +49,7 @@ type eagerTx struct {
 	tx  *txn.Tx[string, float64]
 }
 
-func beginEager(o *store.Opened[string, float64]) *eagerTx {
+func beginEager(o *legacystore.Opened[string, float64]) *eagerTx {
 	return &eagerTx{g: o.Graph(), wtx: o.Graph().BeginVersionedTx(), tx: o.Store().Begin()}
 }
 
@@ -86,12 +87,12 @@ func lookupID(t *testing.T, g *lpg.Graph[string, float64], k string) graph.NodeI
 	return id
 }
 
-func reopen(t *testing.T, o *store.Opened[string, float64], dir string) *store.Opened[string, float64] {
+func reopen(t *testing.T, o *legacystore.Opened[string, float64], dir string) *legacystore.Opened[string, float64] {
 	t.Helper()
 	if err := o.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	r, err := store.Open[string, float64](dir, openOptions())
+	r, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestAnnex_CommitOrderKeepsIDs(t *testing.T) {
 	t.Parallel()
 	keys := sameShardKeys(t, 2)
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func TestAnnex_RollbackLeavesAHole(t *testing.T) {
 	t.Parallel()
 	keys := sameShardKeys(t, 2)
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +162,7 @@ func TestAnnex_CreateThenDeleteInOneTx(t *testing.T) {
 	t.Parallel()
 	keys := sameShardKeys(t, 3)
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +227,7 @@ func rewriteCommitAnnex(t *testing.T, dir string, n int, annex []byte) {
 
 // TestAnnex_TamperIsRefused pins the fail-stop sentinels: a marker whose annex
 // names an id another key holds is ErrNodeIDMismatch, and one whose annex omits a
-// node its op creates is ErrUnboundNodeKey. Both refuse store.Open.
+// node its op creates is ErrUnboundNodeKey. Both refuse legacystore.Open.
 func TestAnnex_TamperIsRefused(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -248,7 +249,7 @@ func TestAnnex_TamperIsRefused(t *testing.T) {
 			t.Parallel()
 			keys := sameShardKeys(t, 2)
 			dir := t.TempDir()
-			o, err := store.Open[string, float64](dir, openOptions())
+			o, err := legacystore.Open[string, float64](dir, openOptions())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -264,8 +265,8 @@ func TestAnnex_TamperIsRefused(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("recovery.Open = %v, want %v", err, tc.want)
 			}
-			if _, err := store.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, tc.want) {
-				t.Fatalf("store.Open = %v, want ErrUncleanRecovery wrapping %v", err, tc.want)
+			if _, err := legacystore.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, tc.want) {
+				t.Fatalf("legacystore.Open = %v, want ErrUncleanRecovery wrapping %v", err, tc.want)
 			}
 		})
 	}
@@ -276,7 +277,7 @@ func TestAnnex_TamperIsRefused(t *testing.T) {
 func TestAnnex_LegacyMarkerReplaysAsBefore(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,9 +287,9 @@ func TestAnnex_LegacyMarkerReplaysAsBefore(t *testing.T) {
 	}
 	// Strip the annex: the body ends after the commit timestamp, as it did.
 	rewriteCommitAnnex(t, dir, 1, nil)
-	r, err := store.Open[string, float64](dir, openOptions())
+	r, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open on a legacy marker: %v", err)
+		t.Fatalf("legacystore.Open on a legacy marker: %v", err)
 	}
 	defer func() { _ = r.Close() }()
 	if !has(r.Graph().AdjList().Mapper(), "legacy") {
@@ -305,7 +306,7 @@ func TestAnnex_UndoneCreationInCommittedTxn(t *testing.T) {
 	t.Parallel()
 	keys := sameShardKeys(t, 2)
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

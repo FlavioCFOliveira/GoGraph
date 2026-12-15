@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -82,7 +82,7 @@ func TestProcDbRelationshipTypes_BulkImportedMemory_3265(t *testing.T) {
 }
 
 // TestProcDbRelationshipTypes_BulkImportedStore_3265: a bulk-imported graph
-// published as a store and reopened with store.Open lists its three types on
+// published as a store and reopened with legacystore.Open lists its three types on
 // the store-backed engine. Before the fix: no rows.
 func TestProcDbRelationshipTypes_BulkImportedStore_3265(t *testing.T) {
 	t.Parallel()
@@ -90,16 +90,16 @@ func TestProcDbRelationshipTypes_BulkImportedStore_3265(t *testing.T) {
 	if _, err := bulkimport.Publish(context.Background(), dir, bulkBuilder3265(t)); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	o, err := store.Open(dir, openedOptions())
+	o, err := legacystore.Open(dir, legacyOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 			t.Errorf("store.Close: %v", err)
 		}
 	})
-	assertRelTypes3265(t, relationshipTypes3265(t, cypher.NewEngineWithOpened(o)))
+	assertRelTypes3265(t, relationshipTypes3265(t, legacyEngine(o)))
 }
 
 // TestProcDbRelationshipTypes_CypherCreated_3265: the same types created by

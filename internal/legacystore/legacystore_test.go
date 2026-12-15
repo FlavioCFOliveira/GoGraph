@@ -1,27 +1,25 @@
-package store_test
+package legacystore_test
 
-// open_test.go — rmp #2523: the composed open, store.Open.
+// legacystore_test.go — rmp #2523: the composed legacy open, legacystore.Open
+// (legacystore.Open before sprint 382 D632).
 //
 // Layer: short.
 //
 // Three properties are pinned here, each adjudicated against the DURABLE record
 // rather than an in-memory counter:
 //
-//   - The recovered transaction sequence survives a reopen through store.Open
+//   - The recovered transaction sequence survives a reopen through legacystore.Open
 //     (the rmp #2522 class): every sequence a reopened store mints is strictly
 //     above every sequence the WAL already holds.
 //   - A recovery that is not clean is refused with a typed error, leaves the
 //     directory untouched and the WAL lock free; that holds for the
 //     nil-error not-clean outcome and for fail-stop corruption alike.
-//   - With Options.AllowUnclean an unclean recovery opens read-only: the
-//     committed prefix is readable and every commit that would write refuses.
-//   - A SIGKILL, reopen and append cycle through store.Open loses no
+//   - A SIGKILL, reopen and append cycle through legacystore.Open loses no
 //     acknowledged commit.
 
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -35,7 +33,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -45,8 +43,8 @@ import (
 )
 
 // openOptions is the codec pair every test here opens and writes with.
-func openOptions() store.Options[string, float64] {
-	return store.Options[string, float64]{
+func openOptions() legacystore.Options[string, float64] {
+	return legacystore.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
 	}
@@ -115,7 +113,7 @@ func requireStrictlyIncreasing(t testing.TB, seqs []uint64) {
 }
 
 // TestOpen_ResumesTheRecoveredTxnSeq is the rmp #2522-class regression for the
-// composed open: across repeated store.Open epochs on one directory, every
+// composed open: across repeated legacystore.Open epochs on one directory, every
 // sequence minted after a reopen exceeds every sequence the WAL already holds.
 //
 // A hand-written reopen that builds the store with txn.NewStoreWithOptions
@@ -128,9 +126,9 @@ func TestOpen_ResumesTheRecoveredTxnSeq(t *testing.T) {
 	var prior []uint64
 	key := 0
 	for epoch, n := range shape {
-		o, err := store.Open(dir, openOptions())
+		o, err := legacystore.Open(dir, openOptions())
 		if err != nil {
-			t.Fatalf("epoch %d: store.Open: %v", epoch, err)
+			t.Fatalf("epoch %d: legacystore.Open: %v", epoch, err)
 		}
 		keys := make([]string, n)
 		for i := range keys {
@@ -157,9 +155,9 @@ func TestOpen_ResumesTheRecoveredTxnSeq(t *testing.T) {
 	}
 
 	// Every acknowledged key is present after a final reopen.
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err != nil {
-		t.Fatalf("final store.Open: %v", err)
+		t.Fatalf("final legacystore.Open: %v", err)
 	}
 	defer func() {
 		if cerr := o.Close(); cerr != nil {
@@ -180,9 +178,9 @@ func TestOpen_ResumesTheRecoveredTxnSeq(t *testing.T) {
 // plain store and closes the WAL, so the directory holds a WAL-only image.
 func buildCommittedWAL(t *testing.T, dir string, keys ...string) {
 	t.Helper()
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open (build): %v", err)
+		t.Fatalf("legacystore.Open (build): %v", err)
 	}
 	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
@@ -239,7 +237,7 @@ func requireWALLockFree(t *testing.T, dir string) {
 	t.Helper()
 	w, err := wal.Open(filepath.Join(dir, "wal"))
 	if err != nil {
-		t.Fatalf("the WAL is not openable after a refused store.Open: %v", err)
+		t.Fatalf("the WAL is not openable after a refused legacystore.Open: %v", err)
 	}
 	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
 		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
@@ -272,13 +270,13 @@ func TestOpen_UncleanRecovery_Refused(t *testing.T) {
 	}
 	before := readWAL(t, dir)
 
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err == nil {
 		_ = o.Close()
-		t.Fatal("store.Open accepted a recovery that is not clean")
+		t.Fatal("legacystore.Open accepted a recovery that is not clean")
 	}
 	if o != nil {
-		t.Fatalf("store.Open returned a non-nil store with error %v", err)
+		t.Fatalf("legacystore.Open returned a non-nil store with error %v", err)
 	}
 	if !errors.Is(err, store.ErrUncleanRecovery) {
 		t.Fatalf("error %v does not match store.ErrUncleanRecovery", err)
@@ -286,18 +284,8 @@ func TestOpen_UncleanRecovery_Refused(t *testing.T) {
 	if !errors.Is(err, recovery.ErrCommittedTxnCorruptOp) {
 		t.Fatalf("error %v does not carry the recovery's TailErr", err)
 	}
-	var ue *store.UncleanRecoveryError[string, float64]
-	if !errors.As(err, &ue) {
-		t.Fatalf("error %T is not *store.UncleanRecoveryError", err)
-	}
-	if ue.Dir != dir || ue.Result.Graph == nil || !has(ue.Result.Graph.AdjList().Mapper(), "keep") {
-		t.Fatalf("UncleanRecoveryError does not carry the refused recovery: dir=%q graph=%v", ue.Dir, ue.Result.Graph)
-	}
-	if m := ue.Result.Graph.AdjList().Mapper(); has(m, "lost") || has(m, "after") {
-		t.Fatal("the diagnostic graph holds a transaction at or after the corrupt op")
-	}
 	if !bytes.Equal(readWAL(t, dir), before) {
-		t.Fatal("a refused store.Open modified the WAL")
+		t.Fatal("a refused legacystore.Open modified the WAL")
 	}
 	requireWALLockFree(t, dir)
 }
@@ -323,16 +311,16 @@ func TestOpen_FailStopCorruption_Refused(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	raw := readWAL(t, dir)
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err == nil {
 		_ = o.Close()
-		t.Fatal("store.Open accepted a fail-stop corruption")
+		t.Fatal("legacystore.Open accepted a fail-stop corruption")
 	}
 	if !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, wal.ErrCRCMismatch) {
 		t.Fatalf("error %v: want both store.ErrUncleanRecovery and wal.ErrCRCMismatch", err)
 	}
 	if !bytes.Equal(readWAL(t, dir), raw) {
-		t.Fatal("a refused store.Open modified the WAL")
+		t.Fatal("a refused legacystore.Open modified the WAL")
 	}
 	requireWALLockFree(t, dir)
 }
@@ -340,11 +328,11 @@ func TestOpen_FailStopCorruption_Refused(t *testing.T) {
 // TestOpen_RejectsInvalidArguments covers the argument checks.
 func TestOpen_RejectsInvalidArguments(t *testing.T) {
 	t.Parallel()
-	if _, err := store.Open("", openOptions()); err == nil {
-		t.Error("store.Open accepted an empty directory")
+	if _, err := legacystore.Open("", openOptions()); err == nil {
+		t.Error("legacystore.Open accepted an empty directory")
 	}
-	if _, err := store.Open(t.TempDir(), store.Options[string, float64]{}); err == nil {
-		t.Error("store.Open accepted a nil codec")
+	if _, err := legacystore.Open(t.TempDir(), legacystore.Options[string, float64]{}); err == nil {
+		t.Error("legacystore.Open accepted a nil codec")
 	}
 }
 
@@ -354,17 +342,17 @@ func TestOpen_RejectsInvalidArguments(t *testing.T) {
 func TestOpen_WALLockedFailsAndLeaksNothing(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("legacystore.Open: %v", err)
 	}
 	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 			t.Errorf("store.Close: %v", err)
 		}
 	})
-	if _, err := store.Open(dir, openOptions()); !errors.Is(err, wal.ErrWALLocked) {
-		t.Fatalf("second store.Open: got %v, want wal.ErrWALLocked", err)
+	if _, err := legacystore.Open(dir, openOptions()); !errors.Is(err, wal.ErrWALLocked) {
+		t.Fatalf("second legacystore.Open: got %v, want wal.ErrWALLocked", err)
 	}
 	commitNodes(t, o.Store(), "still-writable")
 	if err := o.Close(); err != nil {
@@ -378,7 +366,7 @@ func TestOpen_WALLockedFailsAndLeaksNothing(t *testing.T) {
 const childAppendMode = "store-open-append-loop"
 
 func init() {
-	// The child opens args[0] with store.Open, then commits one AddNode
+	// The child opens args[0] with legacystore.Open, then commits one AddNode
 	// transaction per key "<args[1]>-<i>" for i = 0, 1, ... until it is
 	// killed, printing "ack <key>" to stdout after each Commit returns nil.
 	// A line on stdout is therefore an acknowledged commit.
@@ -387,9 +375,9 @@ func init() {
 			fmt.Fprintln(os.Stderr, "need <dir> <prefix>")
 			return 2
 		}
-		o, err := store.Open(args[0], openOptions())
+		o, err := legacystore.Open(args[0], openOptions())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "store.Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "legacystore.Open: %v\n", err)
 			return 1
 		}
 		st := o.Store()
@@ -458,9 +446,9 @@ func runKilledAppender(t *testing.T, dir, prefix string, want int) []string {
 }
 
 // TestOpen_SIGKILLReopenAppend_LosesNothingAcknowledged runs several cycles of
-// "store.Open, append, SIGKILL" on one directory. Every cycle after the first
+// "legacystore.Open, append, SIGKILL" on one directory. Every cycle after the first
 // reopens a WAL whose tail a SIGKILL may have torn. At the end, a final
-// store.Open must recover cleanly, hold every key any child acknowledged, and
+// legacystore.Open must recover cleanly, hold every key any child acknowledged, and
 // show a strictly increasing durable sequence across every cycle.
 func TestOpen_SIGKILLReopenAppend_LosesNothingAcknowledged(t *testing.T) {
 	dir := t.TempDir()
@@ -471,9 +459,9 @@ func TestOpen_SIGKILLReopenAppend_LosesNothingAcknowledged(t *testing.T) {
 		acked = append(acked, runKilledAppender(t, dir, "c"+strconv.Itoa(c), perCycle)...)
 	}
 
-	o, err := store.Open(dir, openOptions())
+	o, err := legacystore.Open(dir, openOptions())
 	if err != nil {
-		t.Fatalf("final store.Open: %v", err)
+		t.Fatalf("final legacystore.Open: %v", err)
 	}
 	defer func() {
 		if cerr := o.Close(); cerr != nil {
@@ -499,219 +487,4 @@ func TestOpen_SIGKILLReopenAppend_LosesNothingAcknowledged(t *testing.T) {
 	requireStrictlyIncreasing(t, walCommitSeqs(t, dir))
 	t.Logf("%d cycles, %d acknowledged commits, all recovered; WALEnd=%d",
 		cycles, len(acked), o.Recovery().WALEnd)
-}
-
-// ─── AllowUnclean: read-only open ───────────────────────────────────────────
-
-// corruptCRCInTxn flips the last byte of the first data frame of transaction
-// txnSeq in dir/wal, leaving every other byte as it was. The frame's CRC no
-// longer matches and a commit marker still follows it, so recovery reports a
-// fail-stop [wal.ErrCRCMismatch] and keeps every transaction before txnSeq.
-func corruptCRCInTxn(t *testing.T, dir string, txnSeq uint64) {
-	t.Helper()
-	locs, err := waltest.LocateFrames(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("locate WAL frames: %v", err)
-	}
-	for _, l := range locs {
-		op, oerr := recovery.Decode(l.Frame.Payload)
-		if oerr != nil {
-			t.Fatalf("recovery.Decode: %v", oerr)
-		}
-		if op.Version == txn.OpRecordV3 && op.TxnSeq == txnSeq && op.Kind != txn.OpCommit {
-			raw, err := os.ReadFile(l.Path)
-			if err != nil {
-				t.Fatalf("ReadFile: %v", err)
-			}
-			raw[l.Offset+l.Size-1] ^= 0xFF
-			if err := os.WriteFile(l.Path, raw, 0o600); err != nil { //nolint:gosec // G703: path under t.TempDir
-				t.Fatalf("WriteFile: %v", err)
-			}
-			return
-		}
-	}
-	t.Fatalf("no data frame of transaction %d in the WAL", txnSeq)
-}
-
-// uncleanShapes are the two not-clean outcomes, each built over the keys
-// keep1, keep2, gone and with transaction 3 (gone) damaged.
-var uncleanShapes = []struct {
-	name   string
-	damage func(t *testing.T, dir string)
-	want   error
-}{
-	{"committed-txn-corrupt-op", func(t *testing.T, dir string) { injectUndecodableBodyInCommittedTxn(t, dir, 3) }, recovery.ErrCommittedTxnCorruptOp},
-	{"crc-mismatch", func(t *testing.T, dir string) { corruptCRCInTxn(t, dir, 3) }, wal.ErrCRCMismatch},
-}
-
-// readOnlyOptions is openOptions with AllowUnclean set.
-func readOnlyOptions() store.Options[string, float64] {
-	o := openOptions()
-	o.AllowUnclean = true
-	return o
-}
-
-// requirePrefix fails unless o's graph holds keep1 and keep2 and not gone.
-func requirePrefix(t *testing.T, o *store.Opened[string, float64]) {
-	t.Helper()
-	m := o.Graph().AdjList().Mapper()
-	if !has(m, "keep1") || !has(m, "keep2") {
-		t.Fatal("the committed prefix (keep1, keep2) is not readable")
-	}
-	for _, k := range []string{"gone", "ro-1", "ro-2", "ro-3"} {
-		if has(m, k) {
-			t.Fatalf("node %q is present: a damaged or refused transaction was applied", k)
-		}
-	}
-}
-
-// TestOpen_AllowUnclean_OpensReadOnly pins the read-only mode: an unclean
-// recovery with the opt-in opens, the committed prefix is readable, every
-// write path refuses with ErrReadOnlyStore, the WAL is not opened (lock free,
-// bytes unchanged), and a reopen sees exactly the same prefix.
-func TestOpen_AllowUnclean_OpensReadOnly(t *testing.T) {
-	t.Parallel()
-	for _, shape := range uncleanShapes {
-		t.Run(shape.name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			buildCommittedWAL(t, dir, "keep1", "keep2", "gone")
-			shape.damage(t, dir)
-			before := readWAL(t, dir)
-
-			o, err := store.Open(dir, readOnlyOptions())
-			if err != nil {
-				t.Fatalf("store.Open with AllowUnclean: %v", err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("store.Close: %v", err)
-				}
-			})
-			if !o.ReadOnly() || !o.Store().ReadOnly() || o.WAL() != nil {
-				t.Fatalf("ReadOnly()=%t Store().ReadOnly()=%t WAL()=%v: want a read-only open with no WAL writer",
-					o.ReadOnly(), o.Store().ReadOnly(), o.WAL())
-			}
-			if o.Recovery().IsClean() || !errors.Is(o.Recovery().TailErr, shape.want) {
-				t.Fatalf("Recovery(): IsClean=%t TailErr=%v, want not clean with %v",
-					o.Recovery().IsClean(), o.Recovery().TailErr, shape.want)
-			}
-			requirePrefix(t, o)
-			// No lock is held while the read-only store is open.
-			requireWALLockFree(t, dir)
-
-			st := o.Store()
-			mustRefuse := func(path string, err error) {
-				t.Helper()
-				if !errors.Is(err, store.ErrReadOnlyStore) || !errors.Is(err, txn.ErrReadOnlyStore) {
-					t.Fatalf("%s: got %v, want store.ErrReadOnlyStore", path, err)
-				}
-			}
-			tx := st.Begin()
-			if err := tx.AddNode("ro-1"); err != nil {
-				t.Fatalf("AddNode buffers before the commit is refused: %v", err)
-			}
-			mustRefuse("Commit", tx.Commit())
-			if err := tx.Rollback(); err != nil && !errors.Is(err, txn.ErrTxFinished) {
-				t.Fatalf("Rollback after a refused Commit: %v", err)
-			}
-			tx, err = st.BeginCtx(context.Background())
-			if err != nil {
-				t.Fatalf("BeginCtx: %v", err)
-			}
-			if err := tx.SetNodeProperty("ro-2", "p", lpg.StringValue("v")); err != nil {
-				t.Fatalf("SetNodeProperty: %v", err)
-			}
-			mustRefuse("CommitCtx", tx.CommitCtx(context.Background()))
-			tx = st.Begin()
-			if err := tx.AddEdge("ro-3", "keep1", 1); err != nil {
-				t.Fatalf("AddEdge: %v", err)
-			}
-			mustRefuse("CommitWALOnly", tx.CommitWALOnly(0))
-			// A transaction that buffered nothing writes nothing and succeeds,
-			// so a read that opens and closes a transaction is unaffected.
-			if err := st.Begin().Commit(); err != nil {
-				t.Fatalf("empty Commit on a read-only store: %v", err)
-			}
-			// Begin/Rollback leave no writer registered: the quiesce drains.
-			tx = st.Begin()
-			if err := tx.Rollback(); err != nil {
-				t.Fatalf("Rollback: %v", err)
-			}
-			if err := st.RunUnderCommitLock(func() error { return nil }); err != nil {
-				t.Fatalf("RunUnderCommitLock: %v", err)
-			}
-			requirePrefix(t, o)
-
-			if err := o.Close(); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-			if err := o.Close(); err != nil {
-				t.Fatalf("second Close: %v", err)
-			}
-			if !bytes.Equal(readWAL(t, dir), before) {
-				t.Fatal("a read-only open modified the WAL")
-			}
-			requireWALLockFree(t, dir)
-			if !bytes.Equal(readWAL(t, dir), before) {
-				t.Fatal("the WAL changed after the read-only store was closed")
-			}
-
-			// A reopen sees exactly the committed prefix: nothing lost, nothing added.
-			o2, err := store.Open(dir, readOnlyOptions())
-			if err != nil {
-				t.Fatalf("reopen: %v", err)
-			}
-			defer func() {
-				if cerr := o2.Close(); cerr != nil {
-					t.Errorf("Close: %v", cerr)
-				}
-			}()
-			requirePrefix(t, o2)
-			if got, want := o2.Recovery().WALOps, o.Recovery().WALOps; got != want {
-				t.Fatalf("reopen replayed %d WAL ops, the first open %d", got, want)
-			}
-			if got, want := o2.Graph().LiveOrderStored(), o.Graph().LiveOrderStored(); got != want {
-				t.Fatalf("reopen holds %d live nodes, the first open %d", got, want)
-			}
-		})
-	}
-}
-
-// TestOpen_AllowUnclean_CleanRecoveryOpensForWriting pins that the opt-in
-// changes nothing on a clean directory: it opens for writing, and a commit is
-// durable across a reopen.
-func TestOpen_AllowUnclean_CleanRecoveryOpensForWriting(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	buildCommittedWAL(t, dir, "a")
-	o, err := store.Open(dir, readOnlyOptions())
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("store.Close: %v", err)
-		}
-	})
-	if o.ReadOnly() || o.Store().ReadOnly() || o.WAL() == nil {
-		t.Fatalf("a clean recovery with AllowUnclean opened read-only (ReadOnly=%t, WAL=%v)", o.ReadOnly(), o.WAL())
-	}
-	commitNodes(t, o.Store(), "b")
-	if _, err := wal.Open(filepath.Join(dir, "wal")); !errors.Is(err, wal.ErrWALLocked) {
-		t.Fatalf("a writable open does not hold the WAL lock: %v", err)
-	}
-	if err := o.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	o2, err := store.Open(dir, openOptions())
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = o2.Close() }()
-	m := o2.Graph().AdjList().Mapper()
-	if !has(m, "a") || !has(m, "b") {
-		t.Fatal("a commit through a clean AllowUnclean open did not survive the reopen")
-	}
-	requireStrictlyIncreasing(t, walCommitSeqs(t, dir))
 }

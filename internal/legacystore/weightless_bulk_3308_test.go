@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // weightless_bulk_3308_test.go — a weightless bulk import (rmp #3308) publishes a
 // csr.bin without a weight column, and the store stays weightless through open,
@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -95,9 +95,9 @@ func TestBulkImport_WeightlessRoundTrip(t *testing.T) {
 		t.Fatalf("manifest graph config %+v, want weightless", m.GraphConfig)
 	}
 
-	open := func() *store.Opened[string, float64] {
+	open := func() *legacystore.Opened[string, float64] {
 		t.Helper()
-		o, err := store.Open[string, float64](dir, openOptions())
+		o, err := legacystore.Open[string, float64](dir, openOptions())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +174,7 @@ func TestBulkImport_WeightedUnchanged(t *testing.T) {
 	if m.GraphConfig != nil && m.GraphConfig.Weightless {
 		t.Fatal("weighted import recorded as weightless")
 	}
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

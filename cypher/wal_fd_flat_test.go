@@ -67,7 +67,7 @@ func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		// A recovered graph reopened through NewEngineWithStoreAndRecovery,
+		// A recovered graph reopened through NewEngineWithStoreAndSchema,
 		// written, and closed.
 		"recovered-engine": func(t *testing.T, dir string) {
 			rec, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{Codec: opts.Codec, WeightCodec: opts.WeightCodec})
@@ -85,7 +85,7 @@ func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
 			})
 			st := txn.NewStoreWithOptions[string, float64](rec.Graph, wr, opts)
 			db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-			if err := straddleRun(NewEngineWithStoreAndRecovery(st, rec), `CREATE (:L {s: 'w'})`); err != nil {
+			if err := straddleRun(NewEngineWithStoreAndSchema(st, rec.Constraints, rec.Indexes), `CREATE (:L {s: 'w'})`); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.Close(); err != nil {

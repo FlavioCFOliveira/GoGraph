@@ -1,4 +1,4 @@
-package store_test
+package legacystore_test
 
 // id_reserve_test.go — WAL v2 step 4 (rmp #3021 B, docs/design-wal-v2.md §4 item
 // 9): the fail-stop sentinels of the node id records.
@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
@@ -27,8 +28,8 @@ func requireIDRefusal(t *testing.T, dir string, want error) {
 	if !errors.Is(err, want) {
 		t.Fatalf("recovery.Open = %v, want %v", err, want)
 	}
-	if _, err := store.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, want) {
-		t.Fatalf("store.Open = %v, want ErrUncleanRecovery wrapping %v", err, want)
+	if _, err := legacystore.Open[string, float64](dir, openOptions()); !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, want) {
+		t.Fatalf("legacystore.Open = %v, want ErrUncleanRecovery wrapping %v", err, want)
 	}
 }
 
@@ -38,7 +39,7 @@ func requireIDRefusal(t *testing.T, dir string, want error) {
 func TestIDReserve_AnnexBeyondReservationIsRefused(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestIDReserve_AnnexBeyondReservationIsRefused(t *testing.T) {
 func TestIDReserve_CorruptRecordIsRefused(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open[string, float64](dir, openOptions())
+	o, err := legacystore.Open[string, float64](dir, openOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

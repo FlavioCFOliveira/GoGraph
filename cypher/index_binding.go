@@ -1141,10 +1141,8 @@ func (e *Engine) forgetIndexDef(name string) {
 // [NewEngineWithOptions]. An empty slice is a no-op (store-less or fresh engine).
 //
 // Both index kinds are reconstructed as BOUND indexes — so they self-maintain
-// from the commit-time change fan-out — and POPULATED before registration,
-// either by hydrating the snapshot payload recovery certified for the name or by
-// backfilling from the recovered graph (see index_hydration.go for the
-// preconditions and the corruption contract). Populate-then-register is what
+// from the commit-time change fan-out — and POPULATED before registration by
+// backfilling from the recovered graph. Populate-then-register is what
 // guarantees no index is ever seekable while still empty.
 //
 // A name already claimed by an earlier registration in this same constructor —
@@ -1189,24 +1187,21 @@ func (e *Engine) registerRecoveredIndexes(defs []IndexDef) {
 			continue
 		}
 		if d.Hash {
-			// Build a bound hash index and POPULATE it from the recovered
-			// state — the snapshot payload when recovery certified it usable,
-			// otherwise a backfill of the recovered graph — so index seeks on
+			// Build a bound hash index and POPULATE it by backfilling the
+			// recovered graph, so index seeks on
 			// the re-opened engine return the correct rows. Binding failures
 			// (e.g. an empty graph) fall back to an unbound index; the index
 			// will be correct for future writes but empty for pre-existing
 			// data — the worst outcome is a NodeByIndexSeek miss that is
 			// equivalent to the pre-fix behaviour.
 			if boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), d.Label, d.Property); bidxErr == nil {
-				e.populateRecoveredIndex(d.Name, d.Label, d.Property, boundIdx, func() {
-					// Recovery must complete: a background context never
-					// cancels, so the backfill never returns an error here.
-					// Live view, not a snapshot: recovery runs inside
-					// NewEngineWithOptions before the engine is published, so no
-					// transaction can be open against this graph and the live
-					// state IS the committed state (rmp #2778).
-					_ = e.backfillNodeHashIndex(context.Background(), e.g.ReadAt(nil), boundIdx, d.Label, d.Property, nil)
-				})
+				// Recovery must complete: a background context never
+				// cancels, so the backfill never returns an error here.
+				// Live view, not a snapshot: recovery runs inside
+				// NewEngineWithOptions before the engine is published, so no
+				// transaction can be open against this graph and the live
+				// state IS the committed state (rmp #2778).
+				_ = e.backfillNodeHashIndex(context.Background(), e.g.ReadAt(nil), boundIdx, d.Label, d.Property, nil)
 				_ = idxMgr.CreateIndex(d.Name, boundIdx) // absorb ErrIndexExists
 			} else {
 				sub := indexhash.New[string]()
@@ -1222,12 +1217,10 @@ func (e *Engine) registerRecoveredIndexes(defs []IndexDef) {
 			// (BoundNode reports false) — the worst outcome is a scan+filter,
 			// never wrong rows.
 			if boundIdx, bidxErr := newBoundNodeBTreeIndex(e.g.ReadAt(nil), d.Label, d.Property); bidxErr == nil {
-				e.populateRecoveredIndex(d.Name, d.Label, d.Property, boundIdx, func() {
-					// Recovery must complete: a background context never
-					// cancels, so the backfill never returns an error here.
-					// Live view for the reason given on the hash arm above.
-					_ = e.backfillNodeBTreeIndex(context.Background(), e.g.ReadAt(nil), boundIdx, d.Label, d.Property)
-				})
+				// Recovery must complete: a background context never
+				// cancels, so the backfill never returns an error here.
+				// Live view for the reason given on the hash arm above.
+				_ = e.backfillNodeBTreeIndex(context.Background(), e.g.ReadAt(nil), boundIdx, d.Label, d.Property)
 				_ = idxMgr.CreateIndex(d.Name, boundIdx) // absorb ErrIndexExists
 			} else {
 				sub := indexbtree.New[string]()
@@ -1256,9 +1249,7 @@ func (e *Engine) registerRecoveredIndexes(defs []IndexDef) {
 // class of defect as an index that reports ONLINE while holding no entries.
 //
 // The companion is populated before registration like every other recovered
-// index: hydrated from its own snapshot payload (it is a registered index, so a
-// checkpoint persisted it under its own deterministic internal name) or
-// backfilled from the recovered graph.
+// index: backfilled from the recovered graph.
 //
 // When two user defs cover the same (label, property) they share ONE companion,
 // so the second call finds the name already taken and returns without building a
@@ -1280,12 +1271,10 @@ func (e *Engine) registerNumericCompanion(idxMgr *index.Manager, label, property
 	if nerr != nil {
 		return
 	}
-	e.populateRecoveredIndex(numName, label, property, numIdx, func() {
-		// Recovery must complete: a background context never cancels, so the
-		// backfill never returns an error here. Live view for the reason given
-		// in [Engine.registerRecoveredIndexes] (rmp #2778).
-		_ = e.backfillNodeBTreeIndexNumeric(context.Background(), e.g.ReadAt(nil), numIdx, label, property)
-	})
+	// Recovery must complete: a background context never cancels, so the
+	// backfill never returns an error here. Live view for the reason given
+	// in [Engine.registerRecoveredIndexes] (rmp #2778).
+	_ = e.backfillNodeBTreeIndexNumeric(context.Background(), e.g.ReadAt(nil), numIdx, label, property)
 	_ = idxMgr.CreateIndex(numName, numIdx) // absorb ErrIndexExists
 }
 

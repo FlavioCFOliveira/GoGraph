@@ -27,13 +27,9 @@ func acid3378Open(t *testing.T, dir string) (*cypher.Engine, func()) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	rec := o.Recovery()
 	eng := cypher.NewEngineWithOptions(o.Store().Graph(), cypher.EngineOptions{
-		Store:                  o.Store(),
-		RecoveredConstraints:   cypher.ConstraintDefsFromRecovery(rec.Constraints),
-		RecoveredIndexes:       cypher.IndexDefsFromRecovery(rec.Indexes),
-		RecoveredIndexPayloads: rec,
-		MaxStatementMemory:     1 << 20,
+		Store:              o.Store(),
+		MaxStatementMemory: 1 << 20,
 	})
 	return eng, func() {
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {

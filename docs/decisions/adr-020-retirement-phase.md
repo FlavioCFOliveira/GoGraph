@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (D20, 2026-12-11). In progress: the retirement tasks have not started.
+Accepted (D20, 2026-12-11). In progress: the persistence retirement is done (3466/3497 under D637: paged-only `store.OpenCtx`, snapshot checkpointer wiring and cypher index hydration removed); the in-memory engine retirement is task 3532 (D638), and migration normalisation is dropped (D641).
 
 ## Context
 
@@ -22,7 +22,7 @@ Refinement D580: retirement starts after every in-progress task on the paged eng
 ## Consequences
 
 * Until retirement the old engine, its tests and its snapshot/checkpoint path ship and are maintained.
-* At the time of writing 3466, 3497, 3469 and 3470 are open; 3483 and 3480 are completed; 3484 and 3488 are in progress.
+* 3483, 3480, 3484 and 3488 are completed. 3466 and 3497 deliver the persistence retirement (D637); 3532, 3469 and 3470 are open.
 
 ## References
 
