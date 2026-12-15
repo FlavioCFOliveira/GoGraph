@@ -38,3 +38,14 @@ func CountReadCheckForTest[N comparable, W any](ctx context.Context, t *Tx[N, W]
 	}
 	return func() error { return t.validateCountRead(ctx, id, want, rec) }, nil
 }
+
+// AdmissionForTest returns the write-admission limit of g and the slots held now.
+func AdmissionForTest[N comparable, W any](g *Graph[N, W]) (limit, held int) {
+	return g.admit.limit, g.admit.held()
+}
+
+// AdmissionLimitForTest is admissionLimit.
+func AdmissionLimitForTest(streams int, shared int64) int { return admissionLimit(streams, shared) }
+
+// WriterMemoryEstimate is writerMemoryEstimate.
+const WriterMemoryEstimate = writerMemoryEstimate

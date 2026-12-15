@@ -94,11 +94,13 @@ func (t *Tx[N, W]) validateCountReads(ctx context.Context) error {
 	if len(t.creads.labels) == 0 {
 		return nil
 	}
+	nbuf, charged := t.g.work.nodeBufs.get()
+	defer t.g.work.nodeBufs.put(nbuf, charged)
 	for id, want := range t.creads.labels {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rec, err := t.g.c.Nodes.Read(ctx, id, &t.nbuf)
+		rec, err := t.g.c.Nodes.Read(ctx, id, nbuf)
 		if err != nil {
 			return err
 		}

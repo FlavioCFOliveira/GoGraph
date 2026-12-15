@@ -146,6 +146,9 @@ type Components struct {
 
 	// commitHooks is Options.CommitHooks (test seam, D591).
 	commitHooks *commithold.Hooks
+	// admit is the write-admission gate of the graph built over these
+	// components (admission.go, task 3522).
+	admit *admission
 	// quiesceWait overrides DefaultCloseQuiesceWait; set only by tests.
 	quiesceWait time.Duration
 	// purgeActions is the record purger chain (index → user keys → dense →
@@ -375,6 +378,7 @@ func (c *Components) assembleTx(o *Options) error {
 		return fmt.Errorf("paged: commit-status table: %w", err)
 	}
 	c.add(func() error { c.Status.Close(); return nil })
+	c.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
 	c.Waits = &mvcc.WaitTable{}
 	if c.ATT, err = checkpoint.NewATT(0); err != nil {
 		return fmt.Errorf("paged: active-transaction table: %w", err)
@@ -704,7 +708,7 @@ func (c *Components) assembleMetrics(o *Options) error {
 		return fmt.Errorf("paged: page-cache metrics: %w", err)
 	}
 	c.Writes = new(mvcc.WriteCounters)
-	exp, logger, budget, writes := c.Exporter, c.Logger, c.Budget, c.Writes
+	exp, logger, budget, writes, admit := c.Exporter, c.Logger, c.Budget, c.Writes, c.admit
 	if c.Publisher, err = metrics.NewPublisher(&metrics.PublisherConfig{
 		Sources: []func(){
 			func() { exp.Publish() },
@@ -714,6 +718,7 @@ func (c *Components) assembleMetrics(o *Options) error {
 				w := writes.Load()
 				lpg.PublishWriteCounts(&w)
 			},
+			admit.publish,
 		},
 		Label: o.Label,
 	}); err != nil {
@@ -1134,6 +1139,11 @@ func (c *Components) doClose(ctx context.Context) error {
 		// still ran (§15.8): publish their goroutine gauges again now that
 		// both have stopped, so the gauges read zero after Close.
 		c.Exporter.PublishGoroutines()
+	}
+	if c.admit != nil {
+		// Every transaction has ended (§15.8 step 2): publish the
+		// admission gauges again so in-use and waiting read zero after Close.
+		c.admit.publish()
 	}
 	if err := removeTempDir(c.tempDir); err != nil {
 		errs = append(errs, fmt.Errorf("paged: remove in-memory directory: %w", err))

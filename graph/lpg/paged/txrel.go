@@ -83,7 +83,10 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 			nr.Props = block
 		}
 	}
-	if err := t.g.c.RelWriter.Create(ctx, &t.rc, id, &nr); err != nil {
+	rc, charged := t.getRelChange()
+	err = t.g.c.RelWriter.Create(ctx, rc, id, &nr)
+	t.putRelChange(rc, charged)
+	if err != nil {
 		return 0, err
 	}
 	if err := t.g.c.Indexes.RelTypes().Add(ctx, &t.iw, tok, id); err != nil {
@@ -174,7 +177,10 @@ func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := t.g.c.RelWriter.Delete(ctx, &t.rc, id); err != nil {
+	rc, charged := t.getRelChange()
+	err = t.g.c.RelWriter.Delete(ctx, rc, id)
+	t.putRelChange(rc, charged)
+	if err != nil {
 		return err
 	}
 	for k := range relCountKeys(srcL, rt, dstL, true) {
@@ -194,7 +200,9 @@ func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) (err error)
 	if err != nil {
 		return fmt.Errorf("paged: encode weight: %w", err)
 	}
-	return t.g.c.RelWriter.SetWeight(ctx, &t.rc, id, weight)
+	rc, charged := t.getRelChange()
+	defer t.putRelChange(rc, charged)
+	return t.g.c.RelWriter.SetWeight(ctx, rc, id, weight)
 }
 
 // SetRelProperty sets property key of relationship id to v. The installed
@@ -239,7 +247,9 @@ func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string)
 // only that version.
 func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v lpg.PropertyValue, set bool) (bool, error) {
 	g := t.g
-	rec, err := g.c.Rels.Read(ctx, id, &t.rbuf)
+	rbuf, charged := g.work.relBufs.get()
+	defer g.work.relBufs.put(rbuf, charged)
+	rec, err := g.c.Rels.Read(ctx, id, rbuf)
 	if err != nil {
 		return false, err
 	}
@@ -293,7 +303,12 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 		next.Weight, next.Src, next.Dst, next.Type = cur.Weight, cur.Slot.Src, cur.Slot.Dst, cur.Slot.Type
 		return nil
 	}
-	if _, err := g.c.Rels.Write(ctx, &t.rw, id, plan); err != nil {
+	rw, wcharged := g.work.relWrites.get()
+	rw.Tx, rw.CID = t.utx, t.cid.Load()
+	_, err = g.c.Rels.Write(ctx, rw, id, plan)
+	rw.Tx = nil
+	g.work.relWrites.put(rw, wcharged)
+	if err != nil {
 		return false, err
 	}
 	if set {

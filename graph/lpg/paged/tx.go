@@ -66,15 +66,15 @@ type Tx[N comparable, W any] struct {
 	// the transaction cannot commit once it is set.
 	readErr atomic.Pointer[error]
 
-	nw  record.NodeWrite
-	rw  record.RelWrite
-	rc  record.RelChange
+	// admitted reports that the transaction holds a slot of the write
+	// admission ([admission]), returned when it ends.
+	admitted bool
+
+	// The record working buffers (NodeBuffer, NodeWrite, RelChange, …) are
+	// not held here: each record operation takes them from the graph's
+	// budget-charged pools for its duration (workbufs.go, task 3522).
 	ukw record.UserKeyWrite
 	iw  index.Writer
-	vb  record.VisBuffer
-
-	nbuf record.NodeBuffer
-	rbuf record.RelBuffer
 
 	scratch    scratch
 	walDeltas  []wal.CountDelta
@@ -253,6 +253,14 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 		return nil
 	}
 	g := t.g
+	if !t.admitted {
+		// An explicit transaction's first write (D618); the slot is kept
+		// until the transaction ends, even when the begin below fails.
+		if err := g.admit.acquire(ctx); err != nil {
+			return err
+		}
+		t.admitted = true
+	}
 	txid, info, err := g.c.Status.Begin(ctx, t.flags&(mvcc.ImplicitTxBit|mvcc.BoundedTxBit))
 	if err != nil {
 		return fmt.Errorf("paged: begin write transaction: %w", err)
@@ -274,18 +282,31 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 	t.claimant.Bind(txid)
 	g.counters.BeginWriter(txid)
 	stream := uint32(utx.Stream())
-	t.nw.Tx, t.rw.Tx = utx, utx
-	t.rc.Tx, t.rc.RelClaim, t.rc.NodeClaim, t.rc.Degrees = utx, t.claims.RelClaim(), t.claims.NodeClaim(), t
 	t.ukw = record.UserKeyWrite{Tx: utx, Claims: &t.claimant, Chain: utx.ChainUndo(), Hint: stream}
 	t.iw.Tx = utx
 	t.setCID()
 	return nil
 }
 
-// setCID stamps the current cid on every working write.
+// setCID stamps the current cid on the transaction's own working writes;
+// the pooled record writes take it when an operation acquires them.
 func (t *Tx[N, W]) setCID() {
 	cid := t.cid.Load()
-	t.nw.CID, t.rw.CID, t.rc.CID, t.ukw.CID, t.iw.CID = cid, cid, cid, cid, cid
+	t.ukw.CID, t.iw.CID = cid, cid
+}
+
+// getRelChange returns a pooled relationship change bound to the
+// transaction's current statement, for one operation; putRelChange ends it.
+func (t *Tx[N, W]) getRelChange() (*record.RelChange, bool) {
+	rc, charged := t.g.work.relChanges.get()
+	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees, rc.CID = t.utx, t.claims.RelClaim(), t.claims.NodeClaim(), t, t.cid.Load()
+	return rc, charged
+}
+
+// putRelChange returns rc, taken by getRelChange, to the pool.
+func (t *Tx[N, W]) putRelChange(rc *record.RelChange, charged bool) {
+	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees = nil, nil, nil, nil
+	t.g.work.relChanges.put(rc, charged)
 }
 
 // chainWrite names a chain written for record owner in this transaction.
@@ -474,13 +495,17 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 	return err
 }
 
-// finish releases the snapshot, hands an unused inherited wait queue on and
-// returns the transaction to the pool.
+// finish releases the snapshot, hands an unused inherited wait queue on,
+// returns the admission slot and returns the transaction to the pool.
 func (t *Tx[N, W]) finish() {
 	t.done = true
 	t.g.c.Waits.HandOff(t.inherited)
 	t.inherited = mvcc.WaitQueue{}
 	t.g.unpin(t.slot)
+	if t.admitted {
+		t.admitted = false
+		t.g.admit.release()
+	}
 	t.scratch.trim()
 	t.g.txPool.Put(t)
 }

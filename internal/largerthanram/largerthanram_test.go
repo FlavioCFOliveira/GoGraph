@@ -439,6 +439,17 @@ func (s *suite) concurrency(t *testing.T) {
 				}
 				ckErr <- ck.TriggerCtx(ctx)
 			}()
+			midDone := make(chan struct{})
+			go func() {
+				defer close(midDone)
+				if os.Getenv(heapProfileEnv) == "" {
+					return
+				}
+				for done.Load() < int64(g*per/2) && ctx.Err() == nil && errs.err() == nil {
+					time.Sleep(time.Millisecond)
+				}
+				writeHeapProfile(t, strconv.Itoa(g)+"-mid")
+			}()
 			for w := range g {
 				wg.Go(func() {
 					rng := newRand(uint64(li), uint64(w))
@@ -458,6 +469,7 @@ func (s *suite) concurrency(t *testing.T) {
 				})
 			}
 			wg.Wait()
+			<-midDone
 			if err := <-ckErr; err != nil {
 				errs.add(fmt.Errorf("checkpoint under load: %w", err))
 			}
@@ -468,6 +480,7 @@ func (s *suite) concurrency(t *testing.T) {
 			t.Logf("%d goroutines: %d ops in %v; checkpoints %d→%d, pages flushed %d", g, done.Load(),
 				time.Since(start).Round(time.Millisecond), before.Checkpoints, after.Checkpoints, after.PagesFlushed-before.PagesFlushed)
 			logMemory(t, fmt.Sprintf("%d goroutines", g), s.mem)
+			writeHeapProfile(t, strconv.Itoa(g))
 			if after.Checkpoints <= before.Checkpoints || after.Failures != before.Failures {
 				t.Fatalf("checkpoint under load: checkpoints %d→%d, failures %d→%d (%s)",
 					before.Checkpoints, after.Checkpoints, before.Failures, after.Failures, after.LastError)
@@ -884,8 +897,8 @@ func logMemory(t *testing.T, phase string, mem *sampler) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	m, _ := Footprint() // zero on a platform without a probe
-	t.Logf("memory after %s: current %d MiB, sampled peak %d MiB, heap in use %d MiB, Go sys %d MiB",
-		phase, m.Current>>20, mem.peak.Load()>>20, ms.HeapInuse>>20, ms.Sys>>20)
+	t.Logf("memory after %s: current %d MiB, sampled peak %d MiB, heap in use %d MiB, Go sys %d MiB, stack %d MiB, idle-unreleased %d MiB",
+		phase, m.Current>>20, mem.peak.Load()>>20, ms.HeapInuse>>20, ms.Sys>>20, ms.StackInuse>>20, (ms.HeapIdle-ms.HeapReleased)>>20)
 }
 
 // sampler records the largest process memory it observes, every 10 ms, from

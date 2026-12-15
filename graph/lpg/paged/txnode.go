@@ -47,7 +47,6 @@ type scratch struct {
 
 // init pre-sizes the scratch for the common record.
 func (s *scratch) init() {
-	s.body = make([]byte, 0, record.MaxNodeBodyBytes)
 	s.labels = make([]uint32, 0, record.MaxInlineLabels)
 	s.dense = make([]uint32, 0, 2*record.MaxDenseTypes)
 }
@@ -113,7 +112,9 @@ type nodeEdit struct {
 // node's label sets before and after.
 func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *nodeEdit) (bool, error) {
 	g := t.g
-	rec, err := g.c.Nodes.Read(ctx, id, &t.nbuf)
+	nbuf, charged := g.work.nodeBufs.get()
+	defer g.work.nodeBufs.put(nbuf, charged)
+	rec, err := g.c.Nodes.Read(ctx, id, nbuf)
 	if err != nil {
 		return false, err
 	}
@@ -200,7 +201,12 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 		next.Body, next.Desc, next.Flags, next.Epoch, next.UndoFlags = bodyBytes, desc, flags, epoch, undoFlags
 		return nil
 	}
-	if _, err := g.c.Nodes.Write(ctx, &t.nw, id, plan); err != nil {
+	nw, wcharged := g.work.nodeWrites.get()
+	nw.Tx, nw.CID = t.utx, t.cid.Load()
+	_, err = g.c.Nodes.Write(ctx, nw, id, plan)
+	nw.Tx = nil
+	g.work.nodeWrites.put(nw, wcharged)
+	if err != nil {
 		return false, err
 	}
 	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
@@ -587,7 +593,9 @@ func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
 	if t.done {
 		return 0, false, ErrTxDone
 	}
-	return t.g.keys.Resolve(ctx, key, t.Snapshot(), &t.vb)
+	vb, charged := t.g.work.visBufs.get()
+	defer t.g.work.visBufs.put(vb, charged)
+	return t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
 }
 
 // NodeKey returns the user key of node id, or false for a node without one.

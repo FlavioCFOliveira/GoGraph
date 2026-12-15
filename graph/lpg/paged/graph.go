@@ -73,8 +73,10 @@ type Config[N comparable, W any] struct {
 // store/kernel, the snapshot lifecycle of that lpg.Graph, and the write
 // transactions ([Graph.Begin], [Graph.Update]).
 //
-// Graph is safe for concurrent use by any number of goroutines. It must not be
-// copied.
+// Graph is safe for concurrent use by any number of goroutines. The write
+// transactions alive at once are bounded by the write admission (admission.go,
+// task 3522): writers past the limit wait in arrival order, bounded by their
+// context. It must not be copied.
 type Graph[N comparable, W any] struct {
 	c      *Components
 	skel   *lpg.Graph[N, W]
@@ -116,6 +118,12 @@ type Graph[N comparable, W any] struct {
 	// (synthblocks.go, D599), indexed by stream.
 	synthBlocks []synthBlock
 
+	// admit bounds the bounded transactions alive at once to the number of
+	// undo streams (admission.go, task 3522); work holds the budget-charged
+	// pools of their record working buffers (workbufs.go).
+	admit *admission
+	work  workBuffers
+
 	txPool    sync.Pool // *Tx[N, W]
 	closeOnce sync.Once
 	closeErr  error
@@ -152,6 +160,12 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		// Components assembled without metrics still count write outcomes.
 		c.Writes = new(mvcc.WriteCounters)
 	}
+	var workAcct *memtrack.Account
+	if c.Budget != nil {
+		if workAcct, err = c.account(txBuffersAccount); err != nil {
+			return nil, err
+		}
+	}
 	g := &Graph[N, W]{
 		c:        c,
 		skel:     lpg.New[N, W](adjlist.Config{Weightless: cfg.Weightless}),
@@ -161,6 +175,12 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		counters: c.Writes,
 		// One block per undo stream: a writer transaction always holds one.
 		synthBlocks: make([]synthBlock, c.Status.Streams()),
+		work:        newWorkBuffers(workAcct),
+	}
+	g.admit = c.admit
+	if g.admit == nil {
+		// Components assembled outside Assemble carry no gate.
+		g.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
 	}
 	g.txPool.New = func() any { return newTx(g) }
 	if err := g.skel.AttachBackend(g); err != nil {
@@ -535,12 +555,32 @@ func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) e
 // exactly once. A writer it blocks is refused at once rather than parked
 // (mvcc.CommitStatus.MayWait): an explicit transaction may run caller code
 // across round-trips.
+//
+// Begin itself never waits for write admission; the transaction's first write
+// takes a slot (admission.go, D618), waiting in arrival order while the
+// admission limit of write transactions is alive, bounded by that write's
+// context, and keeps it until Commit or Rollback. A read-only transaction
+// takes none. A caller holding several written transactions at once may wait
+// there until one of them, or another writer, ends, or its context ends.
 func (g *Graph[N, W]) Begin(ctx context.Context) (*Tx[N, W], error) {
 	return g.begin(ctx, 0, mvcc.WaitQueue{})
 }
 
+// budgetShared returns the shared part of b, 0 for none.
+func budgetShared(b *memtrack.Budget) int64 {
+	if b == nil {
+		return 0
+	}
+	return b.Shared()
+}
+
 // begin takes a pooled transaction and starts it with txid flags and the
-// wait queue it inherited.
+// wait queue it inherited. A bounded transaction is admitted first
+// ([admission]): it waits, in arrival order and bounded by ctx, while the
+// admission limit of write transactions is alive, so that excess writers hold
+// no transaction and no statement memory while they wait. An explicit
+// transaction is admitted at its first write instead ([Tx.ensureWriter],
+// D618): it may stay read-only and may be held across round-trips.
 func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.WaitQueue) (*Tx[N, W], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -548,10 +588,17 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 	if err := g.usable(); err != nil {
 		return nil, err
 	}
+	bounded := flags&mvcc.BoundedTxBit != 0
+	if bounded {
+		if err := g.admit.acquire(ctx); err != nil {
+			return nil, err
+		}
+	}
 	t, ok := g.txPool.Get().(*Tx[N, W])
 	if !ok {
 		t = newTx(g)
 	}
+	t.admitted = bounded
 	t.start(flags, inherited)
 	return t, nil
 }
@@ -567,7 +614,12 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // A commit is returned only once it is visible to new snapshots — once every
 // commit below its timestamp has been published too ([Graph.AwaitVisible]) —
 // so the caller's next operation sees it without waiting itself (sprint
-// decision D577). When ctx ends during that wait the commit stands: the error
+// decision D577).
+//
+// Each attempt is admitted before its transaction is taken (admission.go,
+// D613/D617): while the admission limit of write transactions is alive it
+// waits, in arrival order, until a slot frees or ctx ends; saturation is
+// never an error. When ctx ends during that wait the commit stands: the error
 // wraps ctx's error and [Graph.UpdateTS] still reports the timestamp.
 func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
 	_, err := g.UpdateTS(ctx, fn)
