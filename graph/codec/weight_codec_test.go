@@ -1,4 +1,4 @@
-package txn
+package codec
 
 import (
 	"bytes"
@@ -17,7 +17,7 @@ const weightRoundTripTrials = 10000
 
 func TestWeightCodec_Int64_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewInt64WeightCodec()
+	codec := Int64Weight()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Int64().Draw(r, "w")
 		buf, _ := codec.Encode(nil, want)
@@ -53,7 +53,7 @@ func TestWeightCodec_Int64_Roundtrip(t *testing.T) {
 // where the surface-level equality operator returns false.
 func TestWeightCodec_Float64_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewFloat64WeightCodec()
+	codec := Float64Weight()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Float64().Draw(r, "w")
 		buf, _ := codec.Encode(nil, want)
@@ -101,7 +101,7 @@ func TestWeightCodec_Float64_Roundtrip(t *testing.T) {
 // the test boundary.
 func TestWeightCodec_Float64_GoldenBytes(t *testing.T) {
 	t.Parallel()
-	codec := NewFloat64WeightCodec()
+	codec := Float64Weight()
 	want := []byte{
 		// 1.5 = 0x3FF8000000000000 → LE: 00 00 00 00 00 00 F8 3F
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F,
@@ -114,17 +114,17 @@ func TestWeightCodec_Float64_GoldenBytes(t *testing.T) {
 
 func TestWeightCodec_Float64_DecodeRejectsShort(t *testing.T) {
 	t.Parallel()
-	codec := NewFloat64WeightCodec()
-	if _, _, err := codec.Decode([]byte{0x00, 0x00, 0x00}); !errors.Is(err, ErrCodecDecode) {
-		t.Fatalf("Decode(<8 bytes) err = %v, want ErrCodecDecode", err)
+	codec := Float64Weight()
+	if _, _, err := codec.Decode([]byte{0x00, 0x00, 0x00}); !errors.Is(err, ErrDecode) {
+		t.Fatalf("Decode(<8 bytes) err = %v, want ErrDecode", err)
 	}
 }
 
 func TestWeightCodec_Int64_DecodeRejectsEmpty(t *testing.T) {
 	t.Parallel()
-	codec := NewInt64WeightCodec()
-	if _, _, err := codec.Decode(nil); !errors.Is(err, ErrCodecDecode) {
-		t.Fatalf("Decode(nil) err = %v, want ErrCodecDecode", err)
+	codec := Int64Weight()
+	if _, _, err := codec.Decode(nil); !errors.Is(err, ErrDecode) {
+		t.Fatalf("Decode(nil) err = %v, want ErrDecode", err)
 	}
 }
 
@@ -154,7 +154,7 @@ func (w *weightAB) UnmarshalBinary(data []byte) error {
 
 func TestWeightCodec_BinaryMarshaler_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewBinaryMarshalerWeightCodec[weightAB, *weightAB]()
+	codec := BinaryMarshalerWeight[weightAB, *weightAB]()
 	rapid.Check(t, func(r *rapid.T) {
 		want := weightAB{
 			a: rapid.Uint32().Draw(r, "a"),
@@ -176,15 +176,15 @@ func TestWeightCodec_BinaryMarshaler_Roundtrip(t *testing.T) {
 
 func TestWeightCodec_BinaryMarshaler_DecodeShort(t *testing.T) {
 	t.Parallel()
-	codec := NewBinaryMarshalerWeightCodec[weightAB, *weightAB]()
-	if _, _, err := codec.Decode([]byte{0x01}); !errors.Is(err, ErrCodecDecode) {
-		t.Fatalf("Decode short header err = %v, want ErrCodecDecode", err)
+	codec := BinaryMarshalerWeight[weightAB, *weightAB]()
+	if _, _, err := codec.Decode([]byte{0x01}); !errors.Is(err, ErrDecode) {
+		t.Fatalf("Decode short header err = %v, want ErrDecode", err)
 	}
 	// Length-prefix says 32 bytes but body has only 4: the UnmarshalBinary
-	// path errors out and the codec surfaces ErrCodecDecode.
+	// path errors out and the codec surfaces ErrDecode.
 	bogus := []byte{0x20, 0x00, 0x00, 0x00, 'x', 'y', 'z', 'q'}
-	if _, _, err := codec.Decode(bogus); !errors.Is(err, ErrCodecDecode) {
-		t.Fatalf("Decode short body err = %v, want ErrCodecDecode", err)
+	if _, _, err := codec.Decode(bogus); !errors.Is(err, ErrDecode) {
+		t.Fatalf("Decode short body err = %v, want ErrDecode", err)
 	}
 }
 
@@ -193,7 +193,7 @@ func TestWeightCodec_BinaryMarshaler_DecodeShort(t *testing.T) {
 // encodeOpTyped scratch-buffer reuse pattern applies on the W side.
 func TestWeightCodec_AppendSemantics(t *testing.T) {
 	t.Parallel()
-	codec := NewFloat64WeightCodec()
+	codec := Float64Weight()
 	prefix := []byte{0xAA, 0xBB, 0xCC}
 	buf, _ := codec.Encode(append([]byte(nil), prefix...), 3.14)
 	if !bytes.HasPrefix(buf, prefix) {

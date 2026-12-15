@@ -3,6 +3,7 @@ package txn_test
 import (
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -27,6 +28,10 @@ func TestWeightCodec_DetectedEncoding(t *testing.T) {
 		{"float64/off", detect(txn.NewFloat64WeightCodec()), record.WeightCopyOff,
 			pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8}},
 		{"int64/default", detect(txn.NewInt64WeightCodec()), record.WeightCopyDefault,
+			pagefile.WeightEncoding{Kind: pagefile.WeightCodec}},
+		{"float32/default", detect(codec.Float32Weight()), record.WeightCopyDefault,
+			pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 4, Copy: true}},
+		{"int/default", detect(codec.IntWeight()), record.WeightCopyDefault,
 			pagefile.WeightEncoding{Kind: pagefile.WeightCodec}},
 	}
 	for _, c := range cases {

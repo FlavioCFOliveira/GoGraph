@@ -1,4 +1,4 @@
-package txn
+package codec
 
 import (
 	"bytes"
@@ -17,7 +17,7 @@ const roundTripTrials = 10000
 
 func TestCodec_String_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewStringCodec()
+	codec := String()
 	// rapid.Check runs a generator-driven shrinking property test.
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.String().Draw(r, "v")
@@ -51,7 +51,7 @@ func TestCodec_String_Roundtrip(t *testing.T) {
 
 func TestCodec_String_EmbeddedNulAndUnicode(t *testing.T) {
 	t.Parallel()
-	codec := NewStringCodec()
+	codec := String()
 	cases := []string{
 		"",
 		"\x00",
@@ -79,7 +79,7 @@ func TestCodec_String_EmbeddedNulAndUnicode(t *testing.T) {
 
 func TestCodec_Int_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewIntCodec()
+	codec := Int()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Int().Draw(r, "v")
 		buf, _ := codec.Encode(nil, want)
@@ -110,7 +110,7 @@ func TestCodec_Int_Roundtrip(t *testing.T) {
 
 func TestCodec_Int32_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewInt32Codec()
+	codec := Int32()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Int32().Draw(r, "v")
 		buf, _ := codec.Encode(nil, want)
@@ -140,7 +140,7 @@ func TestCodec_Int32_Roundtrip(t *testing.T) {
 
 func TestCodec_Int64_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewInt64Codec()
+	codec := Int64()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Int64().Draw(r, "v")
 		buf, _ := codec.Encode(nil, want)
@@ -170,7 +170,7 @@ func TestCodec_Int64_Roundtrip(t *testing.T) {
 
 func TestCodec_Uint64_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewUint64Codec()
+	codec := Uint64()
 	rapid.Check(t, func(r *rapid.T) {
 		want := rapid.Uint64().Draw(r, "v")
 		buf, _ := codec.Encode(nil, want)
@@ -200,7 +200,7 @@ func TestCodec_Uint64_Roundtrip(t *testing.T) {
 
 func TestCodec_UUID_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewUUIDCodec()
+	codec := UUID()
 	rapid.Check(t, func(r *rapid.T) {
 		var want [16]byte
 		for i := range want {
@@ -268,7 +268,7 @@ func (l *labeledID) UnmarshalBinary(data []byte) error {
 
 func TestCodec_BinaryMarshaler_Roundtrip(t *testing.T) {
 	t.Parallel()
-	codec := NewBinaryMarshalerCodec[labeledID, *labeledID]()
+	codec := BinaryMarshaler[labeledID, *labeledID]()
 	rapid.Check(t, func(r *rapid.T) {
 		want := labeledID{
 			id:    rapid.Uint32().Draw(r, "id"),
@@ -303,8 +303,8 @@ func TestCodec_AppendSemantics(t *testing.T) {
 	t.Parallel()
 	// Codecs MUST preserve the caller's prefix in buf and only append
 	// the encoded value to the tail. This is the contract that lets
-	// Store.encodeOpTyped reuse a single scratch buffer per op.
-	codec := NewStringCodec()
+	// the transaction op encoder reuse a single scratch buffer per op.
+	codec := String()
 	prefix := []byte{0xAA, 0xBB, 0xCC}
 	buf, _ := codec.Encode(append([]byte(nil), prefix...), "hello")
 	if !bytes.HasPrefix(buf, prefix) {
@@ -330,9 +330,9 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 		{
 			name: "string short header",
 			fn: func(t *testing.T) {
-				_, _, err := NewStringCodec().Decode([]byte{0x01, 0x00})
-				if !errors.Is(err, ErrCodecDecode) {
-					t.Fatalf("err = %v, want ErrCodecDecode", err)
+				_, _, err := String().Decode([]byte{0x01, 0x00})
+				if !errors.Is(err, ErrDecode) {
+					t.Fatalf("err = %v, want ErrDecode", err)
 				}
 			},
 		},
@@ -340,16 +340,16 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 			name: "string short body",
 			fn: func(t *testing.T) {
 				buf := []byte{0x05, 0x00, 0x00, 0x00, 'a', 'b'}
-				_, _, err := NewStringCodec().Decode(buf)
-				if !errors.Is(err, ErrCodecDecode) {
-					t.Fatalf("err = %v, want ErrCodecDecode", err)
+				_, _, err := String().Decode(buf)
+				if !errors.Is(err, ErrDecode) {
+					t.Fatalf("err = %v, want ErrDecode", err)
 				}
 			},
 		},
 		{
 			name: "varint empty",
 			fn: func(t *testing.T) {
-				if _, _, err := NewIntCodec().Decode(nil); !errors.Is(err, ErrCodecDecode) {
+				if _, _, err := Int().Decode(nil); !errors.Is(err, ErrDecode) {
 					t.Fatalf("err = %v", err)
 				}
 			},
@@ -359,8 +359,8 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 			fn: func(t *testing.T) {
 				// Encode a value greater than MaxInt32 via int64 codec,
 				// then attempt to decode as int32.
-				buf, _ := NewInt64Codec().Encode(nil, int64(1)<<40)
-				if _, _, err := NewInt32Codec().Decode(buf); !errors.Is(err, ErrCodecDecode) {
+				buf, _ := Int64().Encode(nil, int64(1)<<40)
+				if _, _, err := Int32().Decode(buf); !errors.Is(err, ErrDecode) {
 					t.Fatalf("err = %v", err)
 				}
 			},
@@ -368,7 +368,7 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 		{
 			name: "uuid short",
 			fn: func(t *testing.T) {
-				if _, _, err := NewUUIDCodec().Decode(make([]byte, 15)); !errors.Is(err, ErrCodecDecode) {
+				if _, _, err := UUID().Decode(make([]byte, 15)); !errors.Is(err, ErrDecode) {
 					t.Fatalf("err = %v", err)
 				}
 			},
@@ -376,7 +376,7 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 		{
 			name: "binary marshaler short header",
 			fn: func(t *testing.T) {
-				if _, _, err := NewBinaryMarshalerCodec[labeledID, *labeledID]().Decode([]byte{0x01}); !errors.Is(err, ErrCodecDecode) {
+				if _, _, err := BinaryMarshaler[labeledID, *labeledID]().Decode([]byte{0x01}); !errors.Is(err, ErrDecode) {
 					t.Fatalf("err = %v", err)
 				}
 			},
@@ -385,7 +385,7 @@ func TestCodec_Decode_RejectsTruncated(t *testing.T) {
 			name: "binary marshaler short body",
 			fn: func(t *testing.T) {
 				buf := []byte{0x20, 0x00, 0x00, 0x00, 'x'}
-				if _, _, err := NewBinaryMarshalerCodec[labeledID, *labeledID]().Decode(buf); !errors.Is(err, ErrCodecDecode) {
+				if _, _, err := BinaryMarshaler[labeledID, *labeledID]().Decode(buf); !errors.Is(err, ErrDecode) {
 					t.Fatalf("err = %v", err)
 				}
 			},
