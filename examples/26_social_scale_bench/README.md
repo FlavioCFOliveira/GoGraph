@@ -95,9 +95,12 @@ durably persisting hundreds of millions of edges is impractical for an example
 and orthogonal to what this one measures (persistence is covered by examples
 04, 17, 24 and 25).
 
-> **Engine change.** The measurements quoted in the notes and sample outputs
-> below, and the whole [Memory profile and optimizations](#memory-profile-and-optimizations)
-> section, were taken on the retired in-memory engine, whose graph lived on the
+> **Engine change.** The default-scale figures in [How to run](#how-to-run) and
+> the sample output in [Expected output](#expected-output) were measured on the
+> paged engine (sprint 382 task 3525). The sample outputs of the exercise
+> sections further below and the whole
+> [Memory profile and optimizations](#memory-profile-and-optimizations)
+> section were taken on the retired in-memory engine, whose graph lived on the
 > Go heap (`bytes_per_edge`). On the paged engine the graph's records live in
 > the store's files and the off-heap page cache, so the run reports
 > `# store.disk_bytes` and `# store.bytes_per_edge` instead, and the Go heap
@@ -111,55 +114,56 @@ go run ./examples/26_social_scale_bench
 
 With **no flags** the example builds **50,000 users**, **30,000 articles**,
 **150–200 friends per user**, and **up to 300 likes per user** — about 80,000
-nodes and **16.3 million edges** — and completes in roughly **three minutes**
-using about **4.8 GiB** of peak RSS.
+nodes and **16.3 million edges** — and completes in about **fifteen minutes**
+(873.6 s) using **0.62 GiB** of peak RSS, with a **4.00 GiB** paged store on
+disk.
 
 ### What each scale costs
 
-Measured on the reference machine (Apple M4, 10 cores, 32 GiB, `go1.26.5`),
+Measured on the reference machine (Apple M4, 10 cores, 32 GiB),
 `-friends-min 150 -friends-max 200 -likes-max 300 -seed 1`, wall-clock and peak
-RSS from `/usr/bin/time -l`:
+RSS from `/usr/bin/time -l`, on the paged engine (`go1.27.5`, `GOMAXPROCS=8`,
+store on an 8 GiB RAM drive, sprint 382 task 3525):
 
-| `-users` | `-articles` | edges | wall-clock | peak RSS |
-|---:|---:|---:|---:|---:|
-| 20,000 | 2,000 | 6.5 M | 71.7 s | 1.88 GiB |
-| 40,000 | 4,000 | 13.0 M | 149.6 s | 3.74 GiB |
-| **50,000** (default) | **30,000** | **16.3 M** | **183.6 s** | **4.81 GiB** |
-| 1,000,000 | 30,000 | ~325 M | **does not complete** | ~93 GiB (projected) |
+| `-users` | `-articles` | edges | wall-clock | peak RSS | store on disk |
+|---:|---:|---:|---:|---:|---:|
+| **50,000** (default) | **30,000** | **16.3 M** | **873.6 s** | **0.62 GiB** | **4.00 GiB** |
 
-Peak RSS scales linearly with the user count, which is what rules the last row
-out: it is not a matter of waiting longer. The million-user scale was the default
-until rmp #2385 and it was never once run to completion — killed at twelve
-minutes having printed nothing past its config block, and at seven minutes at
-150,000 users. An example exists to yield measurements, and one that never
-finishes yields none.
-
-The large scale is still one flag away, on a machine sized for it:
+Other scales have not been measured on the paged engine. The million-user scale
+was the default until rmp #2385 and was never run to completion on the retired
+in-memory engine; at the default's 264.4 bytes of store per edge, its ~325 M
+edges would need a store of roughly 80 GiB (an extrapolation, not a
+measurement). It is one flag away:
 
 ```sh
 go run ./examples/26_social_scale_bench -users 1000000
 ```
 
-> **Where the time goes.** At the default, building the graph takes 14 s and the
-> read battery takes 154 s of the 184 — this example is dominated by its queries,
-> not by its ingest. The two typed relationship counts alone are ~19 s of that
-> (rmp #2625), and are still open.
+> **Where the time goes.** At the default, building the graph takes 606 s
+> (26,844 edges/s, one autocommit transaction per edge) and the read battery
+> takes 241 s of the 874. The build is bound by WAL volume: every edge logs both
+> endpoint nodes' block-versioned adjacency and its undo image, so the bytes per
+> edge grow with node degree. The two typed relationship counts are 19.1 s and
+> 7.0 s of the battery (rmp #2625). During the build the WAL directory peaked at
+> 539 MiB against the 256 MiB checkpoint trigger; with fixed-rate checkpoint
+> pacing it reached 2.2 GiB and the run filled the RAM drive (rmp #3525,
+> decision D619).
 >
-> The build's allocation was the other half of that note. It amplified **58x** at
-> 40 000 users and the ratio ROSE with scale (37x at 20 000), because an
-> unbracketed write clones the whole shard slot array per edge. Bracketing the
-> build in an exclusive-build window fixed it: allocation at 40 000 users fell
-> **28.02 GiB to 8.28 GiB**, the ratio is now **16.6x and FLAT** across the two
-> scales, and the build got ~21% faster. `bytes_per_edge` is unchanged at 40.0
-> (rmp #2624, and rmp #2628 for the engine defect the fix uncovered).
+> **Build allocation (measured).** The build allocates **191.73 GiB** of Go heap
+> in total (`# mem.total_alloc`): about **12.4 KiB per edge** over the
+> 16,265,613 edges, against a 4.00 GiB store, with 6,578 garbage collections.
+> The live heap stays small (`# mem.heap_growth=26.08 MiB`), so this is
+> short-lived allocation churn per autocommit transaction, not retained memory.
+> Its sources have not been profiled (rmp #3525).
 
-> **Memory shape.** Each edge carries a mandatory date property; at this model's
-> degrees the graph needs on the order of **40 bytes of live heap per edge**
-> (`bytes_per_edge`, stable at 40.0–40.1 across scales). The implicit-type mode
-> (`-rel-types=false`) does not change this materially — the date-property columns
-> are identical in both modes and the relationship-label column is already
-> negligible. See [Memory profile and optimizations](#memory-profile-and-optimizations)
-> for the per-edge breakdown and how these figures were measured.
+> **Memory shape.** On the paged engine the graph lives in the store's files and
+> its 256 MiB off-heap page cache, not on the Go heap. At the default the store
+> holds **264.4 bytes per edge** (`# store.bytes_per_edge`, 4.00 GiB on disk),
+> each edge carrying its mandatory date property; after the build the Go heap
+> holds **26.43 MiB** (`# mem.heap_alloc`) and the runtime **128.68 MiB**
+> (`# mem.sys`), and peak RSS is 0.62 GiB. The per-edge heap breakdown in
+> [Memory profile and optimizations](#memory-profile-and-optimizations) belongs
+> to the retired in-memory engine.
 
 ### Progress output
 
@@ -169,10 +173,10 @@ slow phase from a hung one:
 
 ```
 [    0.0s] build: creating nodes and edges
-[   16.1s] queries: running the read battery
-[  169.8s] statistics: exercising the estimate providers
-[  169.9s] csr-ordering: measuring the ordered neighbour runs
-[  178.9s] done
+[  605.9s] queries: running the read battery
+[  847.2s] statistics: exercising the estimate providers
+[  847.7s] csr-ordering: measuring the ordered neighbour runs
+[  855.0s] done
 ```
 
 At larger scales the build loops also report their own progress within a phase.
@@ -194,126 +198,127 @@ At larger scales the build loops also report their own progress within a phase.
 
 Bare `key=value` lines carry **deterministic** facts (reproducible for a
 fixed `-seed`); lines prefixed with `# ` carry **volatile telemetry**
-(durations and heap figures that vary per run and per machine). A
-representative scaled-down run
-(`-users 20000 -articles 2000 -friends-min 150 -friends-max 200 -likes-max 300 -seed 1`):
+(durations and heap figures that vary per run and per machine). The default
+run (no flags) on the paged engine, as measured for the table above:
 
 ```
-config.users=20000
-config.articles=2000
+config.users=50000
+config.articles=30000
 config.friends=[150,200]
 config.likes=[0,300]
 config.seed=1
 config.rel_types=true
-nodes.users=20000
-nodes.articles=2000
-edges.friend=3498025
-edges.like=3006369
-# build.elapsed=3.581s
-# build.node_rate=6143 nodes/s
-# build.edge_rate=1816310 edges/s
-# mem.heap_alloc=248.59 MiB
-# mem.heap_growth=248.24 MiB
-# mem.total_alloc=4.14 GiB
-# mem.sys=754.24 MiB
-# mem.num_gc=54
-# bytes_per_edge=40.0
-q.count_users=20000
-# q.count_users.latency=1.692ms
-q.count_articles=2000
-# q.count_articles.latency=114µs
-q.count_friend=3498025
-# q.count_friend.latency=3.506954s
-q.count_like=3006369
-# q.count_like.latency=2.913014s
-q.friend_since_filled=3498025
-# q.friend_since_filled.latency=6.225728s
-q.like_when_filled=3006369
-# q.like_when_filled.latency=4.479478s
-q.fof_reach=15246
-# q.fof_reach.latency=43.684ms
+nodes.users=50000
+nodes.articles=30000
+edges.friend=8754349
+edges.like=7511264
+# build.elapsed=10m5.932s
+# build.node_rate=132 nodes/s
+# build.edge_rate=26844 edges/s
+# mem.heap_alloc=26.43 MiB
+# mem.heap_growth=26.08 MiB
+# mem.total_alloc=191.73 GiB
+# mem.sys=128.68 MiB
+# mem.num_gc=6578
+# store.disk_bytes=4.00 GiB
+# store.bytes_per_edge=264.4
+q.count_users=50000
+# q.count_users.latency=2.054ms
+q.count_articles=30000
+# q.count_articles.latency=80µs
+q.count_friend=8754349
+# q.count_friend.latency=19.124707s
+q.count_like=7511264
+# q.count_like.latency=6.961507s
+q.friend_since_filled=8754349
+# q.friend_since_filled.latency=30.852033s
+q.like_when_filled=7511264
+# q.like_when_filled.latency=16.085212s
+q.fof_reach=22258
+# q.fof_reach.latency=349.408ms
 q.top_articles.rows=10
-# q.top_articles.latency=2.59199s
+# q.top_articles.latency=23.034824s
 q.friend_degree.min=150
 q.friend_degree.max=200
-q.friend_degree.avg=174.9013
+q.friend_degree.avg=175.0870
 q.friend_degree.median=175.0000
-# q.friend_degree.latency=3.427969s
-q.users_with_like=19927
-# q.users_with_like.latency=123.18ms
-q.users_without_like=73
-# q.users_without_like.latency=120.088ms
-q.degree_band.high=6577
-q.degree_band.low=6745
-q.degree_band.mid=6678
-# q.degree_band.latency=3.590405s
+# q.friend_degree.latency=19.882204s
+q.users_with_like=49835
+# q.users_with_like.latency=565.863ms
+q.users_without_like=165
+# q.users_without_like.latency=597.945ms
+q.degree_band.high=16756
+q.degree_band.low=16674
+q.degree_band.mid=16570
+# q.degree_band.latency=20.04109s
 q.union.rows=2
-q.union.users=20000
-q.union.articles=2000
-# q.union.latency=4.773ms
+q.union.users=50000
+q.union.articles=30000
+# q.union.latency=210.309ms
 q.unwind_requested=8
 q.unwind_matched=8
-# q.unwind_batch.latency=12.738ms
-q.sample_node_id=122
-q.sample_element_id=122
-# q.id_pair.latency=3.94ms
+# q.unwind_batch.latency=252.86ms
+q.sample_node_id=1
+q.sample_element_id=1
+# q.id_pair.latency=253.747ms
 q.temporal.window_days=2192
-# q.temporal.window_days.latency=108µs
+# q.temporal.window_days.latency=230µs
 q.temporal.dt_span_seconds=5400
-# q.temporal.dt_span_seconds.latency=65µs
+# q.temporal.dt_span_seconds.latency=60µs
 q.friend_age_days.min=0
 q.friend_age_days.max=2192
-# q.friend_age_days.latency=10.096945s
-q.friend_recent_30d=49502
-# q.friend_recent_30d.latency=7.87077s
-q.friend_by_year.2019=582806
-q.friend_by_year.2020=583777
-q.friend_by_year.2021=582547
-q.friend_by_year.2022=580427
-q.friend_by_year.2023=583308
-q.friend_by_year.2024=583561
-q.friend_by_year.2025=1599
-# q.friend_by_year.latency=8.95735s
+# q.friend_age_days.latency=35.165266s
+q.friend_recent_30d=123958
+# q.friend_recent_30d.latency=34.100994s
+q.friend_by_year.2019=1454669
+q.friend_by_year.2020=1460610
+q.friend_by_year.2021=1458802
+q.friend_by_year.2022=1454561
+q.friend_by_year.2023=1457702
+q.friend_by_year.2024=1463931
+q.friend_by_year.2025=4074
+# q.friend_by_year.latency=33.806643s
 # --- planner statistics & cardinality estimates (#2120) ---
 # stats.tracked_pairs=5
-# stats.refresh.latency=21.947ms
+# stats.refresh.latency=253.496ms
 # stats.explain.label_scan:
 #   ProduceResults
 #   └─ Projection
-#      └─ NodeByLabelScan [u:USER] (est. rows=20000, exact)
+#      └─ NodeByLabelScan [u:USER] (est. rows=50000, exact)
 # stats.explain.equality_1_over_ndv:
 #   ProduceResults
 #   └─ Projection
-#      └─ Selection (est. rows~8, heuristic)
-#         └─ NodeByLabelScan [u:USER] (est. rows=20000, exact)
+#      └─ Selection (est. rows~20, heuristic)
+#         └─ NodeByLabelScan [u:USER] (est. rows=50000, exact)
 # stats.explain.range_histogram:
 #   ProduceResults
 #   └─ Projection
-#      └─ Selection (est. rows~13985, stats, err=0.0039)
-#         └─ NodeByLabelScan [u:USER] (est. rows=20000, exact)
-# stats.label.est_rows=20000
-# stats.label.actual_rows=20000
-# stats.range.est_rows=13985
-# stats.range.actual_rows=13969
-# stats.range.abs_row_error=16
+#      └─ Selection (est. rows~34875, stats, err=0.0039)
+#         └─ NodeByLabelScan [u:USER] (est. rows=50000, exact)
+# stats.label.est_rows=50000
+# stats.label.actual_rows=50000
+# stats.range.est_rows=34875
+# stats.range.actual_rows=34875
+# stats.range.abs_row_error=0
 
 # --- CSR neighbour ordering (sprint 313) ---
-# csr.build_elapsed=215ms
-csr.order=22000
-csr.size=6504394
+# csr.build_elapsed=6.59s
+csr.order=80000
+csr.size=16265613
 csr.runs_ordered=true
-csr.arc_bytes=99.25 MiB
+csr.arc_bytes=248.19 MiB
 csr.arc_bytes_per_arc=16.0
-# csr.bytes=99.46 MiB
+# csr.bytes=248.81 MiB
 # csr.bytes_per_arc=16.0
+# csr.id_high_water=80267
 csr.has_handles=true
 degree.threshold=16
-degree.sources=20000
-degree.min=151
-degree.max=499
-degree.mean=325.22
+degree.sources=50000
+degree.min=150
+degree.max=500
+degree.mean=325.31
 degree.p50=325
-degree.p99=483
+degree.p99=484
 degree.vertex_frac_above=100.00%
 degree.edge_frac_above=100.00%
 degree.cost_frac_above=100.00%
@@ -324,7 +329,7 @@ degree.distribution=BOUNDED, LIGHT-TAILED (not power-law)
 #   [150,200] and its LIKE out-degree uniformly from [0,300]. The SUM of two
 #   uniforms is triangular, not uniform - but either way it is BOUNDED and
 #   symmetric, so there is NO hub tail: max/p50 = 1.54x here, whereas the
-#   power-law fixture in bench/csrorder reaches 65x (max 719 at p50 11).
+#   power-law fixture of #2145 reached 65x (max 719 at p50 11).
 # degree.caveat: this example shows the ordered path ENGAGING and NOT
 #   REGRESSING. It CANNOT show a hub win - that is #2145's power-law
 #   fixture. Above the threshold of 16 the ordered probe covers 100.00% of
@@ -332,55 +337,61 @@ degree.distribution=BOUNDED, LIGHT-TAILED (not power-law)
 #   the same size and all of them sit above the crossover. On a power law
 #   the three fractions SPREAD (23.57% / 50.09% / 87.22%), and that
 #   spread is what skew looks like.
-hub.reverse_expand_rows=28768
-# hub.reverse_expand_warm=23.441ms
-# hub.reverse_expand_cold=2.056948s
-# hub.cache_speedup=87.75x (cold pays the CSR pair build and the
-#   ordering pass; warm hits the #2143 Engine-level pair cache)
-# csr.mem.heap_growth=0 B
-# csr.mem.total_alloc=898.38 MiB
+hub.reverse_expand_rows=29418
+# hub.reverse_expand_warm=379.056ms
+# hub.reverse_expand_cold=308.56ms
+# hub.cache_speedup=0.81x (cold is a fresh engine: empty plan cache;
+#   warm reuses the battery's engine; both read the same page cache)
+# csr.mem.heap_growth=248.49 MiB
+# csr.mem.total_alloc=262.94 MiB
 # csr.mem.num_gc=2
 # --- columnar execution exercise (#2121) ---
 # columnar.scale.users=1500
 # columnar.scale.articles=200
 # columnar.agg.groups=12
 # columnar.agg.members_total=1500
-# columnar.agg.col_mallocs=5886
-# columnar.agg.row_mallocs=13397
-# columnar.agg.col_bytes=177856
-# columnar.agg.row_bytes=694432
-# columnar.agg.malloc_ratio=2.28
+# columnar.agg.col_engage=1
+# columnar.agg.row_engage=0
+# columnar.agg.col_mallocs=6133
+# columnar.agg.row_mallocs=9172
+# columnar.agg.col_bytes=179096
+# columnar.agg.row_bytes=166024
+# columnar.agg.malloc_ratio=1.50
 # columnar.filter.rows=9010
 # columnar.filter.col_batches=3
 # columnar.filter.row_batches=0
-# columnar.filter.col_mallocs=26526
-# columnar.filter.row_mallocs=138900
-# columnar.filter.col_bytes=1273152
-# columnar.filter.row_bytes=3275192
-# columnar.filter.malloc_ratio=5.24
+# columnar.expand.col_engage=1
+# columnar.expand.row_engage=0
+# columnar.filter.col_mallocs=52909
+# columnar.filter.row_mallocs=106015
+# columnar.filter.col_bytes=1803112
+# columnar.filter.row_bytes=2721848
+# columnar.filter.malloc_ratio=2.00
 # columnar.hashjoin.pairs=457
-# columnar.hashjoin.col_mallocs=102350
-# columnar.hashjoin.nested_mallocs=13151520
-# columnar.hashjoin.col_bytes=6192264
-# columnar.hashjoin.nested_bytes=218642328
-# columnar.hashjoin.malloc_ratio=128.50
+# columnar.hashjoin.col_engage=1
+# columnar.hashjoin.nested_engage=0
+# columnar.hashjoin.col_mallocs=114969
+# columnar.hashjoin.nested_mallocs=13546090
+# columnar.hashjoin.col_bytes=4780528
+# columnar.hashjoin.nested_bytes=234054504
+# columnar.hashjoin.malloc_ratio=117.82
 # --- intra-query parallelism exercise (#2122) ---
 # parallel.scale.nodes=60000
 # parallel.scale.threshold=1024
-# parallel.gomaxprocs=10
+# parallel.gomaxprocs=8
 # parallel.min.value=0
-# parallel.min.parallel_elapsed=3.301ms
-# parallel.min.serial_elapsed=5.188ms
-# parallel.min.speedup=1.57
+# parallel.min.parallel_elapsed=3.638ms
+# parallel.min.serial_elapsed=17.434ms
+# parallel.min.speedup=4.79
 # parallel.max.value=99997
-# parallel.max.parallel_elapsed=4.119ms
-# parallel.max.serial_elapsed=5.202ms
-# parallel.max.speedup=1.26
+# parallel.max.parallel_elapsed=3.595ms
+# parallel.max.serial_elapsed=17.473ms
+# parallel.max.speedup=4.86
 # parallel.count.nodes=60000
 # parallel.count.value=60000
-# parallel.count.o1_elapsed=1.5µs
-# parallel.count.scan_elapsed=12.009ms
-# parallel.count.speedup=8006.2
+# parallel.count.o1_elapsed=2.042µs
+# parallel.count.scan_elapsed=17.262ms
+# parallel.count.speedup=8453.6
 # --- fused cyclic expand exercise (#2157) ---
 # cyclic.friends=12
 # cyclic.n4000.users=4000
@@ -390,13 +401,13 @@ cyclic.n4000.fused_engaged=true
 cyclic.n4000.twoexpand_engaged=false
 cyclic.n4000.labelled_declines=true
 cyclic.n4000.labelled_agrees=true
-# cyclic.n4000.fused.latency=14.926ms
-# cyclic.n4000.twoexpand.latency=57.05ms
-# cyclic.n4000.labelled.latency=212.073ms
-# cyclic.n4000.fused.alloc_bytes=4794056
-# cyclic.n4000.twoexpand.alloc_bytes=36254416
-# cyclic.n4000.speedup=3.82x
-# cyclic.n4000.alloc_ratio=7.56x
+# cyclic.n4000.fused.latency=65.301ms
+# cyclic.n4000.twoexpand.latency=269.016ms
+# cyclic.n4000.labelled.latency=772.566ms
+# cyclic.n4000.fused.alloc_bytes=1519544
+# cyclic.n4000.twoexpand.alloc_bytes=12167784
+# cyclic.n4000.speedup=4.12x
+# cyclic.n4000.alloc_ratio=8.01x
 # cyclic.n12000.users=12000
 cyclic.n12000.triangles=36000
 cyclic.n12000.plans_agree=true
@@ -404,13 +415,13 @@ cyclic.n12000.fused_engaged=true
 cyclic.n12000.twoexpand_engaged=false
 cyclic.n12000.labelled_declines=true
 cyclic.n12000.labelled_agrees=true
-# cyclic.n12000.fused.latency=50.896ms
-# cyclic.n12000.twoexpand.latency=175.438ms
-# cyclic.n12000.labelled.latency=657.996ms
-# cyclic.n12000.fused.alloc_bytes=14495432
-# cyclic.n12000.twoexpand.alloc_bytes=110276736
-# cyclic.n12000.speedup=3.45x
-# cyclic.n12000.alloc_ratio=7.61x
+# cyclic.n12000.fused.latency=191.955ms
+# cyclic.n12000.twoexpand.latency=809.601ms
+# cyclic.n12000.labelled.latency=2.282232s
+# cyclic.n12000.fused.alloc_bytes=4271656
+# cyclic.n12000.twoexpand.alloc_bytes=37228720
+# cyclic.n12000.speedup=4.22x
+# cyclic.n12000.alloc_ratio=8.72x
 ```
 
 The `edges.*` totals depend on the seed; `q.count_friend` and `q.count_like`

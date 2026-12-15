@@ -69,6 +69,22 @@ import (
 // a background checkpoint spreads its write-back so it does not starve
 // foreground page I/O; pacing a waited-for one would only lengthen the wait.
 //
+// The pacing is WAL-aware (sprint decision D619, task 3525): a background
+// checkpoint sleeps only while it is ahead of schedule on both axes — the byte
+// rate, and the WAL growth since P0 measured against [PagedConfig.WALBytes]
+// (its write-back progress, written/targets, at least the fraction
+// (insert position − P0)/WALBytes). This is the rule of PostgreSQL's
+// IsCheckpointOnSchedule (src/backend/postmaster/checkpointer.c,
+// REL_17_STABLE), which compares the checkpoint's progress with the WAL
+// consumed since its start and with the time elapsed, and naps only when on
+// schedule on both. A quiet WAL keeps DECISION 553's rate; a WAL growing
+// faster than the paced flush drops the sleeps, so the checkpoint completes
+// by the time the WAL has grown about one more WALBytes, and the retained WAL
+// stays near twice the trigger plus what one unpaced flush lets it grow
+// (task 3525 measured 2.7 GiB retained against a 256 MiB trigger under
+// fixed-rate pacing). Each sleep is at most paceSlice, so a WAL that starts to
+// grow mid-sleep is noticed within it.
+//
 // A crash at any point leaves either the previous checkpoint in force (the
 // control file still names its redo point, whose segments are retained) or the
 // new one complete. A checkpoint abandoned after step 1 leaves the FPI horizon
@@ -129,6 +145,10 @@ const (
 	// paceSlack is the lead over the rate limit tolerated before the flush
 	// sleeps: shorter sleeps cost more in timer overhead than they smooth.
 	paceSlack = time.Millisecond
+	// paceSlice bounds one sleep of a paced flush, after which the WAL
+	// schedule is re-checked (D619); PostgreSQL's checkpointer naps 100 ms
+	// (CheckpointWriteDelay), a coarser bound than a fast WAL allows here.
+	paceSlice = 10 * time.Millisecond
 )
 
 // ErrPagedConfig is wrapped by [NewPaged] for an invalid configuration.
@@ -190,7 +210,9 @@ type PagedConfig struct {
 	// RateBytesPerSec bounds the page write-back rate of a background
 	// checkpoint (D27, CheckpointRateBytesPerSec; sprint DECISION 553): one
 	// the trigger loop starts on its own. Checkpoints run by Close, RunOnce
-	// and TriggerCtx are never paced. 0 leaves it unbounded.
+	// and TriggerCtx are never paced. 0 leaves it unbounded. With WALBytes
+	// set, the limit holds only while the WAL grows slower than the
+	// checkpoint's progress (D619, see the file comment).
 	RateBytesPerSec int64
 	// Label names the checkpointer's goroutine in pprof labels (for example
 	// the store directory); empty selects "paged".
@@ -680,7 +702,7 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 		}
 		written++
 		if limited {
-			if err := c.pace(ctx, start, written); err != nil {
+			if err := c.pace(ctx, start, p0, written, uint64(len(targets))); err != nil {
 				return written, err
 			}
 		}
@@ -688,23 +710,47 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 	return written, nil
 }
 
-// pace sleeps off the lead of written write-backs, issued since start, over
-// the rate limit: the schedule allows written pages after
-// written·PageSize/rate seconds. Leads shorter than paceSlack are not slept.
-func (c *Paged) pace(ctx context.Context, start time.Time, written uint64) error {
+// pace sleeps off the lead of written write-backs, issued since start out of
+// total, over the rate limit: the schedule allows written pages after
+// written·PageSize/rate seconds. Leads shorter than paceSlack are not slept,
+// and nothing is slept while the checkpoint is behind its WAL schedule
+// (behindWAL, D619). A lead is slept in slices of at most paceSlice, the WAL
+// schedule re-checked before each.
+func (c *Paged) pace(ctx context.Context, start time.Time, p0, written, total uint64) error {
 	due := time.Duration(float64(written) * pagefile.PageSize / float64(c.rate) * float64(time.Second))
-	lead := due - c.clk.Since(start)
-	if lead < paceSlack {
-		return nil
+	for {
+		if c.behindWAL(p0, written, total) {
+			return nil
+		}
+		lead := due - c.clk.Since(start)
+		if lead < paceSlack {
+			return nil
+		}
+		t := c.clk.NewTimer(min(lead, paceSlice))
+		select {
+		case <-t.C():
+			t.Stop()
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("checkpoint: flush cancelled: %w", ctx.Err())
+		}
 	}
-	t := c.clk.NewTimer(lead)
-	defer t.Stop()
-	select {
-	case <-t.C():
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("checkpoint: flush cancelled: %w", ctx.Err())
+}
+
+// behindWAL reports whether the checkpoint that began at p0 has written back a
+// smaller fraction of its total targets than the WAL has grown since p0 as a
+// fraction of WALBytes — PostgreSQL's IsCheckpointOnSchedule WAL test
+// (checkpointer.c, REL_17_STABLE). Without a size trigger there is no WAL
+// schedule, and only the rate paces.
+func (c *Paged) behindWAL(p0, written, total uint64) bool {
+	if c.walBytes <= 0 || total == 0 {
+		return false
 	}
+	grown := c.wlog.InsertPos() - int64(p0) //nolint:gosec // G115: log positions are non-negative
+	if grown <= 0 {
+		return false
+	}
+	return float64(grown)/float64(c.walBytes) > float64(written)/float64(total)
 }
 
 // record captures the high-waters and the ATT, appends the CHECKPOINT record

@@ -140,8 +140,11 @@ type Options struct {
 	// checkpoints in bytes per second (D27, task 3446, sprint DECISION 553):
 	// the ones the trigger loop starts when the WAL-size or age trigger
 	// fires. Close's final checkpoint and the WAL's truncation checkpoints
-	// are never paced. Zero selects [DefaultCheckpointRateBytesPerSec];
-	// negative leaves background checkpoints unbounded.
+	// are never paced. The cap holds only while the WAL grows slower than the
+	// checkpoint's progress against CheckpointWALBytes; behind that schedule
+	// the checkpoint stops sleeping (D619, store/checkpoint). Zero selects
+	// [DefaultCheckpointRateBytesPerSec]; negative leaves background
+	// checkpoints unbounded.
 	CheckpointRateBytesPerSec int64
 	// WALBufferBytes is the size of the in-memory WAL buffer, allocated once
 	// at open and charged to the memory budget (task 3448); zero selects

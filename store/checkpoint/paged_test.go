@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -520,7 +521,9 @@ const pagedRate = 160 * pagefile.PageSize
 // checkpoint — started by the trigger loop on its own — writes back at most
 // RateBytesPerSec (+10 %), measured from the page writes themselves, while
 // the checkpoints somebody waits for (RunOnce, TriggerCtx, Close) are never
-// paced.
+// paced. The background case is also the quiet-WAL half of D619 (task 3525):
+// nothing is appended during its flush, so even the smallest size trigger
+// (WALBytes 1) keeps the configured rate.
 func TestPagedRateLimit(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -608,6 +611,85 @@ func TestPagedRateLimit(t *testing.T) {
 				t.Fatalf("background write-back at %.0f B/s exceeds the limit %d B/s by more than 10%%", rate, pagedRate)
 			}
 		})
+	}
+}
+
+// TestPagedPacingYieldsToWALGrowth is the regression test of task 3525 (sprint
+// decision D619): under a WAL that grows faster than a paced flush, background
+// checkpoints stop sleeping once they fall behind their WAL schedule, so the
+// WAL retained past the redo point stays within twice the size trigger plus
+// what one unpaced checkpoint lets it grow, measured first under the same
+// load with RunOnce, plus one commit (the size trigger fires between commits,
+// so it overshoots by up to one). With
+// fixed-rate pacing — 20 pages per second over ~100 dirty pages, several
+// seconds per checkpoint — a writer committing all the while retained many
+// times the trigger. The quiet-WAL half of D619 (the rate still holds when
+// nothing is appended during the flush) is TestPagedRateLimit/background.
+func TestPagedPacingYieldsToWALGrowth(t *testing.T) {
+	ctx := context.Background()
+	const walBytes = 512 << 10
+	s := newStore(t)
+	commitNodes(t, s.g, 300, 3000) // pages for the checkpoints to flush
+	cp := ownCheckpointer(t, s, &checkpoint.PagedConfig{
+		WALBytes: walBytes, Interval: time.Millisecond, RateBytesPerSec: 20 * pagefile.PageSize,
+	})
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var commits, maxCommit atomic.Int64
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			before := s.c.WAL.InsertPos()
+			commitNodes(t, s.g, 5, 3000)
+			if d := s.c.WAL.InsertPos() - before; d > maxCommit.Load() {
+				maxCommit.Store(d)
+			}
+			commits.Add(1)
+		}
+	}()
+	// The WAL growth during one unpaced checkpoint under this load.
+	var unpaced int64
+	for range 3 {
+		before := s.c.WAL.InsertPos()
+		if err := cp.RunOnce(ctx); err != nil {
+			t.Fatalf("RunOnce: %v", err)
+		}
+		unpaced = max(unpaced, s.c.WAL.InsertPos()-before)
+	}
+	if err := cp.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	n0 := cp.Stats().Checkpoints
+	// The peak is sampled once the first checkpoint has retired the WAL of
+	// the setup commit, which predates the trigger loop.
+	var peak uint64
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) && cp.Stats().Checkpoints < n0+5 {
+		if st := cp.Stats(); st.Checkpoints > n0 {
+			peak = max(peak, st.RedoDistance)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(stop)
+	<-done
+	cp.Stop()
+	st := cp.Stats()
+	t.Logf("%d background checkpoints, %d commits, peak retained WAL %d bytes (trigger %d, unpaced checkpoint growth %d, largest commit %d)", st.Checkpoints-n0, commits.Load(), peak, walBytes, unpaced, maxCommit.Load())
+	// Stop cancels the checkpoint in progress: at most that one failed.
+	if st.Failures > 1 || st.Failures == 1 && !strings.Contains(st.LastError, "cancel") {
+		t.Fatalf("Stats %+v: unexpected failure", st)
+	}
+	if st.Checkpoints-n0 < 3 {
+		t.Fatalf("only %d background checkpoints completed in 6 s under a fast WAL", st.Checkpoints-n0)
+	}
+	if limit := uint64(2*walBytes + unpaced + maxCommit.Load()); peak > limit {
+		t.Fatalf("peak retained WAL %d bytes exceeds %d (2× the %d-byte trigger + one unpaced checkpoint's %d + one commit's %d)", peak, limit, walBytes, unpaced, maxCommit.Load())
 	}
 }
 

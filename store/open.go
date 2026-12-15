@@ -185,7 +185,9 @@ type Options[N comparable, W any] struct {
 	// paged.DefaultCheckpointRateBytesPerSec (32 MiB/s); a negative value
 	// leaves them unbounded. Only background checkpoints (the WAL-size and age
 	// triggers) are paced; Close's final checkpoint and the WAL's truncation
-	// checkpoints are not.
+	// checkpoints are not. A background checkpoint behind its WAL schedule
+	// (the WAL has grown a larger fraction of CheckpointWALBytes than its
+	// write-back has progressed) stops sleeping (D619).
 	CheckpointRateBytesPerSec int64
 	// WALBufferBytes is the in-memory WAL buffer in bytes, charged to the
 	// memory budget: 0 selects wal.DefaultBufferBytes (16 MiB); otherwise in
