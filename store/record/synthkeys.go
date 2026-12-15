@@ -14,7 +14,9 @@ package record
 // handed out, and a value is handed out only after a record raising the
 // high-water past it is durable in the WAL. After any restart, crash recovery
 // included, the sequence restarts at the high-water, so a key is never handed
-// out twice; a crash may skip up to one block of values, never reuse one.
+// out twice; a reopen skips values (the unused rest of each writer's block of
+// the sequence, graph/lpg/paged synthblocks.go, D599, and of the last reserved
+// block), never reuses one.
 //
 // It owns index.bin's meta slot 6. It does not own the key format, the
 // sequence, or the uniqueness probe against keys written outside the sequence

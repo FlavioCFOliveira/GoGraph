@@ -386,7 +386,16 @@ func (w *workload) op(ctx context.Context, tx *paged.Tx[string, float64], m *mod
 		}
 		delete(m.nodes[k].props, pk)
 	case 6:
-		k := keys[w.rng.IntN(len(keys))]
+		// A label change reads the labels of the node's neighbours for the
+		// relationship counters, and the commit re-checks them (D593): a
+		// neighbour an open transaction has relabelled refuses it. So only a
+		// node with no relationship to a frozen node is relabelled — the
+		// workload does not touch what the open transaction holds.
+		cands := w.detachable(m, keys)
+		if len(cands) == 0 {
+			return w.createNode(ctx, tx, m)
+		}
+		k := cands[w.rng.IntN(len(cands))]
 		l := [...]string{"A", "B", "C"}[w.rng.IntN(3)]
 		n := m.nodes[k]
 		if n.labels[l] {

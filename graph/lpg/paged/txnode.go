@@ -203,7 +203,7 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if _, err := g.c.Nodes.Write(ctx, &t.nw, id, plan); err != nil {
 		return false, err
 	}
-	return true, nil
+	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
 }
 
 // sameNodeVersion reports whether the slot cur holds the record version read
@@ -785,7 +785,7 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 			if dst == id {
 				nb = src
 			}
-			if other, ok, err = t.labelsOf(ctx, nb, other[:0]); err != nil {
+			if other, ok, err = t.countLabelsOf(ctx, nb, other[:0]); err != nil {
 				return err
 			} else if !ok {
 				return fmt.Errorf("%w: endpoint %d of relationship %d", ErrNodeNotFound, nb, cur.RelID())
@@ -803,5 +803,14 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 			t.deltas.Add(k, 1)
 		}
 	}
-	return cur.Err()
+	if err := cur.Err(); err != nil {
+		return err
+	}
+	// The relationships just read are the node's adjacency at the snapshot;
+	// a dense insert or delete does not claim the node header, so rule on the
+	// dense entries now that the relabel is written (D593): one written by a
+	// transaction in flight, or committed after the snapshot, refuses this
+	// transaction. An insert that runs after this check reads the node's
+	// labels and is refused at its own commit (validateCountReads).
+	return t.claims.CheckDenseDelete(ctx, id)
 }

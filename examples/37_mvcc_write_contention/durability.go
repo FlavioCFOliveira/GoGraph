@@ -140,8 +140,11 @@ type attempt struct {
 
 // ackLog is the acknowledged-commit log, kept outside the store.
 type ackLog struct {
-	mu    sync.Mutex
-	acks  []int64 // acknowledged ids, in acknowledgement order
+	mu   sync.Mutex
+	acks []int64 // acknowledged ids, in acknowledgement order
+	// ackTS holds the commit timestamp of each acknowledgement, parallel to
+	// acks: 0 when the sink did not report one (the kill -9 child).
+	ackTS []uint64
 	state map[int64]attempt
 	// clockMax is the largest MVCC instant reported with an acknowledgement (the
 	// kill -9 arm, whose child prints the clock with each ACK line).
@@ -160,13 +163,18 @@ func (l *ackLog) begin(id int64, kind byte) {
 	l.mu.Unlock()
 }
 
-func (l *ackLog) end(id int64, o ackOutcome) {
+func (l *ackLog) end(id int64, o ackOutcome) { l.endAt(id, o, 0) }
+
+// endAt is end for an attempt whose commit timestamp ts is known (0: not
+// known).
+func (l *ackLog) endAt(id int64, o ackOutcome, ts uint64) {
 	l.mu.Lock()
 	a := l.state[id]
 	a.o = o
 	l.state[id] = a
 	if o == oAcked {
 		l.acks = append(l.acks, id)
+		l.ackTS = append(l.ackTS, ts)
 		if l.reached != nil && len(l.acks) >= l.reachedAt {
 			close(l.reached)
 			l.reached = nil
@@ -190,6 +198,18 @@ func (l *ackLog) whenAcked(n int) <-chan struct{} {
 	}
 	l.reached, l.reachedAt = ch, n
 	return ch
+}
+
+// newestAckedTS returns the largest commit timestamp among the first n
+// acknowledgements.
+func (l *ackLog) newestAckedTS(n int) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var ts uint64
+	for _, t := range l.ackTS[:min(n, len(l.ackTS))] {
+		ts = max(ts, t)
+	}
+	return ts
 }
 
 func (l *ackLog) acked() int {
@@ -228,8 +248,13 @@ func (l *ackLog) count(o ackOutcome) int {
 type bracket struct {
 	before, after int
 	clockBefore   uint64
-	walLimit      int64
-	imageBytes    int64
+	// ackTS is the newest commit timestamp among the before acknowledgements
+	// when the workload reported them (the in-process arms); ackTSKnown says
+	// it did.
+	ackTS      uint64
+	ackTSKnown bool
+	walLimit   int64
+	imageBytes int64
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +301,22 @@ type sink interface {
 	end(id int64, o ackOutcome)
 }
 
+// tsSink is a sink that also records the commit timestamp of an
+// acknowledgement (the in-process ackLog).
+type tsSink interface {
+	endAt(id int64, o ackOutcome, ts uint64)
+}
+
+// endCommit reports the outcome of an attempt run through sess: with its
+// commit timestamp (the session's floor) when the sink records one.
+func (ws *writerSet) endCommit(id int64, err error, sess *cypher.Session) {
+	if t, ok := ws.sink.(tsSink); ok {
+		t.endAt(id, classify(err), sess.Floor())
+		return
+	}
+	ws.sink.end(id, classify(err))
+}
+
 // writerSet drives the regular writers, the large-value writer (D12), the open
 // holder (D06) and the DDL cycler (D11) against one engine.
 type writerSet struct {
@@ -311,7 +352,10 @@ func (ws *writerSet) regular(ctx context.Context, gid int, commit bool, k int) e
 	return ws.st.retry(ctx, func() error {
 		id := ws.nextID.Add(1)
 		ws.sink.begin(id, 'D')
-		err := inTx(ctx, ws.eng, commit, func(tx *cypher.ExplicitTx) error {
+		// A session per attempt: its floor is the attempt's commit timestamp
+		// (D597), and it has no earlier commit to wait for.
+		sess := ws.eng.NewSession()
+		err := inTx(ctx, sess, commit, func(tx *cypher.ExplicitTx) error {
 			if _, e := drain(tx.Exec(qStmtD, P("a", id, "g", gid, "t", tagOf(id)))); e != nil {
 				return e
 			}
@@ -321,7 +365,7 @@ func (ws *writerSet) regular(ctx context.Context, gid int, commit bool, k int) e
 			_, e := drain(tx.Exec(qStmtH, P("k", k)))
 			return e
 		})
-		ws.sink.end(id, classify(err))
+		ws.endCommit(id, err, sess)
 		return err
 	})
 }
@@ -373,8 +417,9 @@ func (ws *writerSet) runLarge(ctx context.Context) error {
 		}
 		id := ws.nextID.Add(1)
 		ws.sink.begin(id, 'L')
-		_, err := drain(ws.eng.RunInTx(ctx, qLarge, P("a", id, "b", blobOf(id))))
-		ws.sink.end(id, classify(err))
+		sess := ws.eng.NewSession()
+		_, err := drain(sess.RunInTx(ctx, qLarge, P("a", id, "b", blobOf(id))))
+		ws.endCommit(id, err, sess)
 		if err != nil {
 			return fmt.Errorf("large transaction %d: %w", id, err)
 		}
@@ -955,7 +1000,15 @@ func verifyImage(ctx context.Context, out *ladderOut, row string, level int, img
 	out.check(row, level, "acknowledged_seen", br.before > 0, "the crash landed before any acknowledgement")
 	if !vo.damaged {
 		out.check(row, level, "acked_present", sc.missing == 0, "%d acknowledged commits missing, first %v", sc.missing, sc.firstMissing)
-		out.check(row, level, "clock_not_rewound", clockAfter >= br.clockBefore, "clock %d after recovery, %d before the crash", clockAfter, br.clockBefore)
+		if br.ackTSKnown {
+			// The recovered clock covers every acknowledged commit (D597). The
+			// clock read before the crash is not the bound: the tick after a
+			// rollback (mvcc.Clock.Tick) advances it without a WAL record.
+			out.check(row, level, "clock_covers_acked", clockAfter >= br.ackTS,
+				"clock %d after recovery, newest acknowledged commit %d", clockAfter, br.ackTS)
+		} else {
+			out.check(row, level, "clock_not_rewound", clockAfter >= br.clockBefore, "clock %d after recovery, %d before the crash", clockAfter, br.clockBefore)
+		}
 	}
 	out.check(row, level, "refused_absent", sc.phantom == 0, "%d refused, rolled-back, open or unknown transactions present, first %v",
 		sc.phantom, sc.firstPhantom)
@@ -1278,6 +1331,7 @@ func armAbandon(ctx context.Context, dc *durabilityConfig, out *ladderOut, level
 	var br bracket
 	br.before = log.acked()
 	br.clockBefore = ls.o.Paged().Components().Clock.ReadTS()
+	br.ackTS, br.ackTSKnown = log.newestAckedTS(br.before), true
 	br.walLimit = ls.o.WAL().DurableOffset()
 	if br.imageBytes, err = copyTree(ls.dir, durable, br.walLimit); err != nil {
 		return err
@@ -1584,6 +1638,7 @@ func armCheckpoint(ctx context.Context, dc *durabilityConfig, out *ladderOut, le
 		var br bracket
 		br.before = log.acked()
 		br.clockBefore = ls.o.Paged().Components().Clock.ReadTS()
+		br.ackTS, br.ackTSKnown = log.newestAckedTS(br.before), true
 		br.walLimit = ls.o.WAL().DurableOffset()
 		dst := base + "-" + phase
 		if imgErr = os.RemoveAll(dst); imgErr != nil {

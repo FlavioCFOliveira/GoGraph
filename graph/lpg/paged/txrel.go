@@ -40,7 +40,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, err
 	}
-	srcL, ok, err := t.labelsOf(ctx, src, t.scratch.srcLbl[:0])
+	srcL, ok, err := t.countLabelsOf(ctx, src, t.scratch.srcLbl[:0])
 	t.scratch.srcLbl = srcL
 	if err != nil {
 		return 0, err
@@ -48,7 +48,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 	if !ok {
 		return 0, fmt.Errorf("%w: source %d", ErrNodeNotFound, src)
 	}
-	dstL, ok, err := t.labelsOf(ctx, dst, t.scratch.dstLbl[:0])
+	dstL, ok, err := t.countLabelsOf(ctx, dst, t.scratch.dstLbl[:0])
 	t.scratch.dstLbl = dstL
 	if err != nil {
 		return 0, err
@@ -162,12 +162,12 @@ func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) error {
 	if !found {
 		return fmt.Errorf("%w: %d", ErrRelNotFound, id)
 	}
-	srcL, _, err := t.labelsOf(ctx, src, t.scratch.srcLbl[:0])
+	srcL, _, err := t.countLabelsOf(ctx, src, t.scratch.srcLbl[:0])
 	t.scratch.srcLbl = srcL
 	if err != nil {
 		return err
 	}
-	dstL, _, err := t.labelsOf(ctx, dst, t.scratch.dstLbl[:0])
+	dstL, _, err := t.countLabelsOf(ctx, dst, t.scratch.dstLbl[:0])
 	t.scratch.dstLbl = dstL
 	if err != nil {
 		return err

@@ -69,6 +69,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -371,6 +372,7 @@ var (
 	_ exec.TypedRelCreator          = (*pagedMutatorAdapter)(nil)
 	_ exec.NodeCreator              = (*pagedMutatorAdapter)(nil)
 	_ exec.EffectCountingSuppressor = (*pagedMutatorAdapter)(nil)
+	_ exec.SynthKeyMinter           = (*pagedMutatorAdapter)(nil)
 	_ writtenNodeSource             = (*pagedMutatorAdapter)(nil)
 )
 
@@ -398,13 +400,31 @@ func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, flo
 
 // reserveSynthKey makes the store's synthetic-key high-water cover key before
 // the key is written (D585). A key whose suffix is not a sequence value
-// reserves nothing.
+// reserves nothing; a key already covered costs one atomic load.
+//
+// When a reservation is needed it covers, beyond the key, every block a
+// writer has taken so far (the sequence's current value) plus one more block
+// per undo stream (D599): each writer then finds its next block already
+// covered, so concurrent writers starting blocks share one high-water record
+// and one WAL sync instead of paying one each. A reopen skips the unused rest
+// of that range, so no value is handed out twice.
 func (a *pagedMutatorAdapter) reserveSynthKey(key string) error {
 	v, ok := synthkey.Value(key)
 	if !ok {
 		return nil
 	}
-	if err := a.pg.SynthKeys().Reserve(a.ctx, v); err != nil {
+	hw := a.pg.SynthKeys()
+	if v <= hw.HighWater() {
+		return nil
+	}
+	v = max(v, a.eng.g.KeySequence().Load())
+	ahead := uint64(a.pg.Components().Status.Streams()) * record.SynthKeyBlock
+	if v <= math.MaxUint64-ahead {
+		v += ahead
+	} else {
+		v = math.MaxUint64
+	}
+	if err := hw.Reserve(a.ctx, v); err != nil {
 		return fmt.Errorf("cypher: reserve synthetic node key: %w", err)
 	}
 	return nil
@@ -553,6 +573,13 @@ func (a *pagedMutatorAdapter) ResolveNodeLabel(id graph.NodeID) (string, bool) {
 
 // KeySequence implements [exec.GraphMutator].
 func (a *pagedMutatorAdapter) KeySequence() *lpg.KeySequence { return a.eng.g.KeySequence() }
+
+// NextSynthKeyValue implements [exec.SynthKeyMinter]: the next value of the
+// block of the transaction's undo stream (paged.Tx.NextSynthKeyValue, D599).
+func (a *pagedMutatorAdapter) NextSynthKeyValue() (uint64, bool) {
+	v, err := a.tx.NextSynthKeyValue(a.ctx, a.eng.g.KeySequence())
+	return v, err == nil
+}
 
 // WalkNodeIDs implements [exec.GraphMutator]: one kernel node scan at the
 // statement's snapshot. The cursor holds no latch between rows, so fn may call

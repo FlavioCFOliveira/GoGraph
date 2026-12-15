@@ -143,19 +143,26 @@ func (s *state) Close() error {
 }
 
 // node returns the base node a worker targets in its k-th slot: under disjoint
-// keys worker w of width W owns the nodes j ≡ w (mod W); under hot keys every
-// worker shares the first hot nodes.
+// keys worker w owns the nodes j ≡ w (mod maxWorkers) at every sweep level, so
+// the relationships it creates join only its own nodes and no two workers ever
+// write adjacent nodes, whatever the width (sprint 382 decision D598: with
+// ownership j ≡ w (mod width), relationships made at one level joined nodes
+// that two workers relabelled concurrently at the next, a real write skew on
+// the label-pair counters). Under hot keys every worker shares the first hot
+// nodes.
 func (s *state) node(keys string, w perf.Worker, k int64) (string, error) {
 	n := int64(len(s.keys))
 	if keys == keysHot {
 		return s.keys[k%int64(s.hot)], nil
 	}
-	width := int64(max(w.Width, 1))
-	per := n / width
-	if per < 1 {
-		return "", fmt.Errorf("lpgmvcc: %d base nodes cannot give each of %d workers its own node; raise %s", n, width, perf.PropScale)
+	if w.Index >= maxWorkers {
+		return "", fmt.Errorf("lpgmvcc: worker %d beyond the %d disjoint node sets", w.Index, maxWorkers)
 	}
-	return s.keys[int64(w.Index)+(k%per)*width], nil
+	per := n / maxWorkers
+	if per < 1 {
+		return "", fmt.Errorf("lpgmvcc: %d base nodes cannot give each of %d workers its own node; raise %s", n, maxWorkers, perf.PropScale)
+	}
+	return s.keys[int64(w.Index)+(k%per)*maxWorkers], nil
 }
 
 // value returns a property value unique to (round, worker, iteration,

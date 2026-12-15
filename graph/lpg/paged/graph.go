@@ -112,6 +112,10 @@ type Graph[N comparable, W any] struct {
 	statsAcct     *memtrack.Account
 	statsAcctErr  error
 
+	// synthBlocks holds one synthetic-key value block per undo stream
+	// (synthblocks.go, D599), indexed by stream.
+	synthBlocks []synthBlock
+
 	txPool    sync.Pool // *Tx[N, W]
 	closeOnce sync.Once
 	closeErr  error
@@ -155,6 +159,8 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		wcodec:   cfg.WeightCodec,
 		weight:   weight,
 		counters: c.Writes,
+		// One block per undo stream: a writer transaction always holds one.
+		synthBlocks: make([]synthBlock, c.Status.Streams()),
 	}
 	g.txPool.New = func() any { return newTx(g) }
 	if err := g.skel.AttachBackend(g); err != nil {

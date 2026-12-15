@@ -57,6 +57,9 @@ type Tx[N comparable, W any] struct {
 	claimant mvcc.Claimant
 	claims   *record.Claims
 	deltas   count.TxDeltas
+	// creads is the read set of the count deltas, re-checked at commit
+	// (countreads.go, D593).
+	creads   countReads
 	prepared bool
 	// readErr is the first read failure recorded by the transaction's views;
 	// the transaction cannot commit once it is set.
@@ -100,6 +103,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.info, t.utx, t.prepared = nil, nil, false
 	t.readErr.Store(nil)
 	t.deltas.Reset()
+	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
 }
@@ -336,6 +340,11 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	if t.utx == nil {
 		return 0, nil
+	}
+	// The labels and adjacency the count deltas were computed from must
+	// still hold (D593): refused with a serialization conflict otherwise.
+	if err := t.validateCountReads(ctx); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	g := t.g
 	txid := t.txid.Load()

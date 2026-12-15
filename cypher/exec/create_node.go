@@ -401,6 +401,17 @@ func (op *CreateNode) freshNodeKey() string {
 // graph already holds.
 const maxMintStep = 1 << 20
 
+// SynthKeyMinter is an optional capability of a [GraphMutator] that hands out
+// synthetic-key values from a block its writer owns (sprint 382 decision
+// D599): concurrent writers then mint keys in disjoint ranges, which a
+// B+tree keyed by the key bytes places in different leaves. The values are
+// drawn from the mutator's [lpg.KeySequence], so they are distinct from every
+// other value the sequence hands out. ok is false when no value can be given
+// (the transaction cannot write); the caller then draws from the sequence.
+type SynthKeyMinter interface {
+	NextSynthKeyValue() (v uint64, ok bool)
+}
+
 // mintNodeKey returns synthKeyPrefix + infix + hex(n) for a value n drawn from
 // the target graph's [lpg.KeySequence] such that the key is not interned in m's
 // graph, live or tombstoned (rmp #3015).
@@ -435,9 +446,21 @@ func mintNodeKey(m GraphMutator, infix string) string {
 		return synthKeyPrefix + infix + strconv.FormatUint(local.Add(1), 16)
 	}
 	seq := m.KeySequence()
+	bm, _ := m.(SynthKeyMinter)
 	step := uint64(1)
 	for {
-		key := synthKeyPrefix + infix + strconv.FormatUint(seq.Add(step), 16)
+		// The first candidate comes from the writer's own block when the
+		// mutator has one (D599); a probe hit strides through the shared
+		// sequence, whose values are distinct from every block's.
+		var v uint64
+		var ok bool
+		if bm != nil && step == 1 {
+			v, ok = bm.NextSynthKeyValue()
+		}
+		if !ok {
+			v = seq.Add(step)
+		}
+		key := synthKeyPrefix + infix + strconv.FormatUint(v, 16)
 		if _, taken := m.ResolveNodeID(key); !taken {
 			return key
 		}
