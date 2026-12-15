@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 )
 
 // testConfig is a small version of the round-trip: same model and code
@@ -184,4 +186,45 @@ func factLines(out string) string {
 		keep = append(keep, line)
 	}
 	return strings.Join(keep, "\n")
+}
+
+// TestReadBackAcceptsDocumentLargerThanDefaultCap guards the observable-scale
+// run (-nodes 1000000 -edges 12), whose document exceeds
+// graphml.DefaultMaxBytes: before the fix the parse-back used the default cap
+// and failed with graphml.ErrInputTooLarge (task 3488). The document is a
+// small generated graph padded with inter-element whitespace to one byte past
+// the default cap, so the test proves the cap follows the document's length
+// without generating a million-node graph.
+func TestReadBackAcceptsDocumentLargerThanDefaultCap(t *testing.T) {
+	ctx := context.Background()
+	src, _, _, err := generate(ctx, config{nodes: 3, edgesPerNode: 1, maxWeight: 5, seed: 1})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	var doc bytes.Buffer
+	if err := graphml.WriteCtx(ctx, &doc, src); err != nil {
+		t.Fatalf("graphml.WriteCtx: %v", err)
+	}
+	const closing = "</graphml>"
+	body := doc.Bytes()
+	at := bytes.LastIndex(body, []byte(closing))
+	if at < 0 {
+		t.Fatalf("document has no %s", closing)
+	}
+	pad := int(graphml.DefaultMaxBytes) + 1 - len(body)
+	padded := make([]byte, 0, len(body)+pad)
+	padded = append(padded, body[:at]...)
+	padded = append(padded, bytes.Repeat([]byte{' '}, pad)...)
+	padded = append(padded, body[at:]...)
+	if int64(len(padded)) <= graphml.DefaultMaxBytes {
+		t.Fatalf("padded document is %d bytes, want > %d", len(padded), graphml.DefaultMaxBytes)
+	}
+
+	got, _, err := readBack(ctx, padded)
+	if err != nil {
+		t.Fatalf("readBack: %v", err)
+	}
+	if got.Order() != src.Order() {
+		t.Fatalf("parsed %d nodes, want %d", got.Order(), src.Order())
+	}
 }

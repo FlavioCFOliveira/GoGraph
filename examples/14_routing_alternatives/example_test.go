@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -255,5 +258,49 @@ func TestBuildStoresEachRoadOnce(t *testing.T) {
 	}
 	if sym := c.BuildSymmetric(); sym.Size() != 2*c.Size() {
 		t.Errorf("symmetric projection holds %d arcs, want %d (two per road)", sym.Size(), 2*c.Size())
+	}
+}
+
+// TestKNearestMatchesFullSort pins kNearest to the full-sort definition it
+// replaced (task 3488): the k candidates first in (squared distance, index)
+// order. Integer coordinates on a small grid force many distance ties, so
+// the index tie-break is exercised.
+func TestKNearestMatchesFullSort(t *testing.T) {
+	reference := func(coords []point, i, k int) []int {
+		type cand struct {
+			idx int
+			d2  float64
+		}
+		var cands []cand
+		for j := range coords {
+			if j == i {
+				continue
+			}
+			dx, dy := coords[i].x-coords[j].x, coords[i].y-coords[j].y
+			cands = append(cands, cand{j, dx*dx + dy*dy})
+		}
+		slices.SortFunc(cands, func(a, b cand) int {
+			if c := cmp.Compare(a.d2, b.d2); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+		out := make([]int, 0, min(k, len(cands)))
+		for _, c := range cands[:min(k, len(cands))] {
+			out = append(out, c.idx)
+		}
+		return out
+	}
+	rng := rand.New(rand.NewSource(3)) //nolint:gosec // G404: a seeded, reproducible test fixture, not a secret
+	coords := make([]point, 60)
+	for i := range coords {
+		coords[i] = point{x: float64(rng.Intn(6)), y: float64(rng.Intn(6))}
+	}
+	for _, k := range []int{0, 1, 3, 8, 59, 70} {
+		for i := range coords {
+			if got, want := kNearest(coords, i, k), reference(coords, i, k); !slices.Equal(got, want) {
+				t.Fatalf("kNearest(i=%d, k=%d) = %v, want %v", i, k, got, want)
+			}
+		}
 	}
 }

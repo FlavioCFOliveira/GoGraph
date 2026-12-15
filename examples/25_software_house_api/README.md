@@ -424,7 +424,7 @@ curl -s localhost:8080/explain -d @- <<'JSON'
 JSON
 ```
 ```json
-{"plan":"ProduceResults\n└─ Projection\n   └─ NodeByIndexSeek\n","uses_index_seek":true}
+{"plan":"Project\n└─ NodeByIndexSeek [seek=\"comp:platform/config.go\"]","uses_index_seek":true}
 ```
 
 An equality on an **un-indexed** property falls back to a full label scan

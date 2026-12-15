@@ -67,7 +67,7 @@ an atomic mismatch flag) — never the snapshot.
 
 ```sh
 go run ./examples/20_concurrent_reads                          # small deterministic default
-go run ./examples/20_concurrent_reads -nodes 200000 -attach 8 -workers 16  # observable-scale run
+go run ./examples/20_concurrent_reads -nodes 200000 -attach 8 -seed-core 16 -workers 16  # observable-scale run
 ```
 
 ## Scale and flags

@@ -100,7 +100,6 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
-	"sort"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
@@ -537,36 +536,54 @@ func randomCoords(cfg config) []point {
 
 // kNearest returns the indices of the k nodes nearest to node i
 // (excluding i itself), by Euclidean distance. Ties are broken by node
-// index so the neighbour set is fully deterministic. It is an O(n)
-// scan plus an O(n log n) sort per call — O(n^2 log n) over the whole
-// build, which is comfortable at example scale; a k-d tree would make
-// it O(n log n) total for much larger graphs.
+// index so the neighbour set is fully deterministic. It keeps only the k
+// best candidates seen so far, ordered by (squared distance, index): an
+// O(n·k) scan per call, O(n^2·k) over the whole build. The earlier version
+// sorted all n-1 candidates per call — O(n^2 log n) — and did not finish the
+// documented -nodes 200000 run in 900 s (task 3488). The (distance, index)
+// order is total, so both versions return the same neighbours in the same
+// order. A k-d tree would make the build O(n log n) for much larger graphs.
 func kNearest(coords []point, i, k int) []int {
 	type cand struct {
 		idx int
 		d2  float64 // squared distance avoids a sqrt in the comparison
 	}
-	cands := make([]cand, 0, len(coords)-1)
+	k = min(k, len(coords)-1)
+	if k <= 0 {
+		return []int{}
+	}
+	less := func(a, b cand) bool {
+		if a.d2 != b.d2 {
+			return a.d2 < b.d2
+		}
+		return a.idx < b.idx
+	}
+	best := make([]cand, 0, k) // ascending by less; best[len-1] is the worst kept
 	for j := range coords {
 		if j == i {
 			continue
 		}
 		dx := coords[i].x - coords[j].x
 		dy := coords[i].y - coords[j].y
-		cands = append(cands, cand{idx: j, d2: dx*dx + dy*dy})
-	}
-	sort.Slice(cands, func(a, b int) bool {
-		if cands[a].d2 != cands[b].d2 {
-			return cands[a].d2 < cands[b].d2
+		c := cand{idx: j, d2: dx*dx + dy*dy}
+		if len(best) == k {
+			if !less(c, best[k-1]) {
+				continue
+			}
+			best = best[:k-1]
 		}
-		return cands[a].idx < cands[b].idx
-	})
-	if k > len(cands) {
-		k = len(cands)
+		// Insert c in order; k is small, so a linear shift is cheapest.
+		at := len(best)
+		for at > 0 && less(c, best[at-1]) {
+			at--
+		}
+		best = append(best, cand{})
+		copy(best[at+1:], best[at:])
+		best[at] = c
 	}
-	out := make([]int, k)
-	for n := 0; n < k; n++ {
-		out[n] = cands[n].idx
+	out := make([]int, len(best))
+	for n, c := range best {
+		out[n] = c.idx
 	}
 	return out
 }

@@ -17,10 +17,16 @@ the close, two extra transactions run on the same store — a committed
 **rolled back** because its release declares a `DEPENDS_ON` its own owning
 package (a self-dependency the supply-chain invariant forbids). After the reopen
 the recovered graph must equal the pre-transaction state exactly: the survivor
-is present, none of the phantom's nodes/edges/labels/properties are, and the WAL
-holds **no `COMMIT` record (and not one byte)** of the aborted transaction.
-The all-or-nothing guarantee is asserted, not assumed: a rolled-back mutation
-that survived would be surfaced as a fatal error.
+is present, none of the phantom's nodes/edges/labels/properties are, and the
+retained WAL holds **not one byte** of the aborted transaction.
+
+Atomicity of the committed path is proved **on the recovered data**: the example
+keeps its own record (the *oracle*) of every write each acknowledged transaction
+made, and after the reopen checks that every transaction is **wholly present**
+— labels, typed properties, typed edges and edge properties, with their values
+— and none partial or lost. The all-or-nothing guarantee is asserted, not
+assumed: a partial or lost transaction, or a rolled-back mutation that survived,
+is surfaced as a fatal error.
 
 ## Domain / scenario
 
@@ -112,7 +118,7 @@ edges.published=300
 edges.depends_on=1221
 survivor.committed=1
 rollback.ops_attempted=13
-wal.commit_markers=301
+wal.markers_within_commits=1
 wal.phantom_frames=0
 recovered.nodes=602
 recovered.edges=1523
@@ -122,6 +128,10 @@ recovered.sample_name=lib-server-0
 recovered.sample_downloads=24941318
 recovered.sample_coord=lib-server-0@3.19.1
 recovered.sample_published=2021-04-18
+oracle.tx_whole=300
+oracle.tx_partial=0
+oracle.tx_absent=0
+oracle.counts_match=1
 rollback.applied_after_reopen=0
 state.matches_pre_tx=1
 survivor.present=1
@@ -131,9 +141,12 @@ The genesis facts (`nodes.*`, `edges.*`) count the seeded build only; the
 committed survivor adds its two nodes and two edges to `recovered.nodes`
 (`600 → 602`) and `recovered.edges` (`1521 → 1523`). The atomicity facts read:
 `rollback.ops_attempted=13` (mutations the aborted phantom buffered),
-`wal.commit_markers=301` (one `COMMIT` record per committed transaction — 300
-genesis + 1 survivor, none for the abort), `wal.phantom_frames=0` (the aborted transaction
-left not one byte in the WAL), `rollback.applied_after_reopen=0` (none of its
+`wal.markers_within_commits=1` (the retained WAL holds no more `COMMIT` records
+than committed transactions), `wal.phantom_frames=0` (the aborted transaction
+left not one byte in the WAL), `oracle.tx_whole=300` with `oracle.tx_partial=0`
+and `oracle.tx_absent=0` (every acknowledged transaction recovered whole),
+`oracle.counts_match=1` (the recovered totals equal the genesis build plus the
+survivor), `rollback.applied_after_reopen=0` (none of its
 entities survived), `state.matches_pre_tx=1` (the recovered graph equals the
 pre-transaction baseline), and `survivor.present=1` (the committed contrast
 survived).
@@ -174,17 +187,30 @@ For the persistence / recovery subject (per the examples standard taxonomy):
   `# mem.heap_after`, `# mem.heap_growth` (each after a forced GC, so they
   reflect reachable bytes). The reopen does not load the graph: its pages are
   read on demand through the off-heap page cache.
+- **Atomicity of every acknowledged transaction** — `oracle.tx_whole`,
+  `oracle.tx_partial`, `oracle.tx_absent` and `oracle.counts_match`: the
+  recovered graph checked against the example's own record of each
+  transaction's writes.
 - **Atomicity on the abort path** — `rollback.ops_attempted`,
-  `wal.commit_markers`, `wal.phantom_frames`, `rollback.applied_after_reopen`,
-  `state.matches_pre_tx`, and the `survivor.*` contrast facts: a
-  correctness/reliability check, not a performance one, that the durability
-  path preserves all-or-nothing when a transaction is rolled back.
+  `wal.markers_within_commits`, `wal.phantom_frames`,
+  `rollback.applied_after_reopen`, `state.matches_pre_tx`, and the `survivor.*`
+  contrast facts: a correctness/reliability check, not a performance one, that
+  the durability path preserves all-or-nothing when a transaction is rolled
+  back.
+- **WAL retention** — `# wal.commit_markers` (the `COMMIT` records still in the
+  retained WAL) and `# wal.retired_segments` (segments a checkpoint retired).
+  Both are telemetry: a background checkpoint fires on WAL growth
+  (`paged.Options.CheckpointWALBytes`, 256 MiB by default) or on age, and
+  retires the segments before its redo position with their `COMMIT` records.
+  At `-packages 200000` the WAL outgrows the trigger, so the count of retained
+  `COMMIT` records is far below the number of commits; this is why atomicity
+  is proved on the recovered data, not by counting WAL records.
 
 When you scale `-packages` up, watch how on-disk bytes grow against the
 recovered node/edge counts while recovery wall-clock stays bounded by the WAL
 tail after the last checkpoint (`recovery.wal_records`), not by the store's
-size. The atomicity facts stay constant
-(`0`/`1`, `13`, and `packages+1`) at every scale — they are invariants, not
+size. The atomicity facts stay constant (`0`/`1`, `13`, and
+`oracle.tx_whole=packages`) at every scale — they are invariants, not
 measurements.
 
 ## Key APIs
@@ -207,9 +233,9 @@ measurements.
 - `DB.CloseCtx` (embedded in `store.Opened`) — the store's shutdown: final
   checkpoint, then the WAL.
 - `store/wal.OpenLogWithOptions` (`FrameVersion: wal.PagedVersion`) /
-  `Log.Frames` + `wal.DecodeRecord` — read the closed WAL back frame by frame
-  and count `wal.RecCommit` records, the structural proof that the aborted
-  transaction wrote nothing durable.
+  `Log.Frames` + `wal.DecodeRecord` — read the closed, retained WAL back frame
+  by frame: no frame may carry the aborted transaction's bytes, and the
+  `wal.RecCommit` records must not outnumber the committed transactions.
 - `paged.Graph.BeginRead` / `PagedView` / `ReadView.Order` / `Size` /
   `LabelsInUse` / `NodeIDOf` / `RelsBetween`, and `kernel.NodeCursor` with
   `kernel.PropertyCursor` — read the store's shape at one snapshot.

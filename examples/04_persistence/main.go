@@ -32,6 +32,13 @@
 //     buffers its ops and a rollback before commit never reaches the store. A rolled-back mutation
 //     that survived would be an Atomicity violation and is surfaced as a
 //     fatal error, not hidden.
+//  5. Atomicity of the committed path is proved on the recovered data: the
+//     example records every write of each acknowledged transaction (its
+//     oracle) and, after the reopen, checks that every transaction is wholly
+//     present and none partial or lost. The retained WAL is only checked to
+//     hold no more COMMIT records than committed transactions: a background
+//     checkpoint retires the segments before its redo position, so at scale
+//     most COMMIT records are no longer in the log (decision D616).
 //
 // # Model
 //
@@ -82,6 +89,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
@@ -102,12 +111,13 @@ const (
 )
 
 // openStore opens, or creates, the paged store in dir: string node keys,
-// int64 relationship weights.
-func openStore(ctx context.Context, dir string) (*store.Opened[string, int64], error) {
+// int64 relationship weights. checkpointWALBytes is the WAL growth that
+// triggers a background checkpoint; zero selects the engine default.
+func openStore(ctx context.Context, dir string, checkpointWALBytes int64) (*store.Opened[string, int64], error) {
 	return store.OpenPagedCtx(ctx, dir, store.Options[string, int64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewInt64WeightCodec(),
-	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	}, &paged.Options{PageCacheBytes: pageCacheBytes, CheckpointWALBytes: checkpointWALBytes})
 }
 
 // closeStore closes o — final checkpoint, then the WAL — bounded by
@@ -180,6 +190,12 @@ type config struct {
 	depsMax  int   // maximum DEPENDS_ON out-degree per release (inclusive)
 	batch    int   // packages processed between context-cancellation checks
 	seed     int64 // RNG seed; fixes the deterministic data shape
+
+	// checkpointWALBytes overrides the WAL growth that triggers a background
+	// checkpoint (zero: the engine default). It has no flag: the regression
+	// test lowers it so a small run retires WAL segments, the condition an
+	// observable-scale run reaches with the default.
+	checkpointWALBytes int64
 }
 
 // defaultConfig returns a small, deterministic configuration whose
@@ -210,6 +226,8 @@ func (c config) validate() error {
 		return fmt.Errorf("depsMax (%d) exceeds packages-1 (%d): not enough distinct dependencies", c.depsMax, c.packages-1)
 	case c.batch <= 0:
 		return fmt.Errorf("batch must be > 0, got %d", c.batch)
+	case c.checkpointWALBytes < 0:
+		return fmt.Errorf("checkpointWALBytes must be >= 0, got %d", c.checkpointWALBytes)
 	}
 	return nil
 }
@@ -269,7 +287,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 
 	// Phase 2: reopen the closed store from disk, proving
 	// the committed data survived and the aborted transaction left no trace.
-	if err := restore(ctx, dir, &stats, &rb, w); err != nil {
+	if err := restore(ctx, dir, cfg, &stats, &rb, w); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
 	return nil
@@ -291,6 +309,24 @@ type commitStats struct {
 	walBytes    uint64
 	dataBytes   uint64
 	sampleDls   int64 // package[0].downloads, asserted after recovery
+
+	// oracle is what every acknowledged genesis transaction wrote, one entry
+	// per package in commit order. The recovered graph is checked against it
+	// (see verifyOracle): each transaction must be wholly present.
+	oracle []txOracle
+}
+
+// txOracle records everything one genesis transaction (one package) wrote:
+// the Package and Release nodes with their typed properties, the PUBLISHED
+// edge, and each DEPENDS_ON edge with its constraint. It is the example's own
+// record of acknowledged writes, independent of the store.
+type txOracle struct {
+	pkg, rel    string
+	language    string
+	downloads   int64
+	published   time.Time
+	deps        []int    // indexes into oracle of the DEPENDS_ON targets
+	constraints []string // constraint of deps[k]
 }
 
 // rollbackStats captures the atomicity demonstration: the committed survivor,
@@ -303,9 +339,10 @@ type rollbackStats struct {
 	survivorDep string // the DEPENDS_ON target of the committed survivor
 	phantomDep  string // the (self-referential) DEPENDS_ON target of the phantom
 
-	opsAttempted  int // mutations buffered by the aborted phantom transaction (K)
-	walMarkers    int // COMMIT records in the WAL (genesis commits + survivor)
-	phantomFrames int // WAL frames whose payload contains the phantom name (must be 0)
+	opsAttempted  int    // mutations buffered by the aborted phantom transaction (K)
+	walMarkers    int    // COMMIT records in the retained WAL (<= committed transactions)
+	phantomFrames int    // WAL frames whose payload contains the phantom name (must be 0)
+	retiredSegs   uint64 // WAL segments retired by checkpoints before the close
 
 	pre storeState // the store's state at the pre-tx baseline
 }
@@ -335,7 +372,7 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	start := time.Now()
 
 	walPath := filepath.Join(dir, paged.WALFileName)
-	o, err := openStore(ctx, dir)
+	o, err := openStore(ctx, dir, cfg.checkpointWALBytes)
 	if err != nil {
 		return commitStats{}, rollbackStats{}, fmt.Errorf("store.OpenPaged: %w", err)
 	}
@@ -354,7 +391,7 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 		downloads[i] = int64(rng.Intn(50_000_000))
 	}
 
-	st := commitStats{packages: cfg.packages, releases: cfg.packages}
+	st := commitStats{packages: cfg.packages, releases: cfg.packages, oracle: make([]txOracle, cfg.packages)}
 	st.sampleCoord = relKeys[0]
 	st.sampleDls = downloads[0]
 
@@ -369,13 +406,16 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 
 		// Package node, its label and typed properties.
 		pkg, rel := pkgKeys[i], relKeys[i]
+		want := &st.oracle[i]
+		want.pkg, want.rel = pkg, rel
+		want.language, want.downloads = languages[i%len(languages)], downloads[i]
 		if err := txSetNode(tx, pkg, labelPackage); err != nil {
 			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 		}
 		if err := tx.SetNodeProperty(pkg, propName, lpg.StringValue(pkg)); err != nil {
 			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.name: %w", pkg, err))
 		}
-		if err := tx.SetNodeProperty(pkg, propLanguage, lpg.StringValue(languages[i%len(languages)])); err != nil {
+		if err := tx.SetNodeProperty(pkg, propLanguage, lpg.StringValue(want.language)); err != nil {
 			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.language: %w", pkg, err))
 		}
 		if err := tx.SetNodeProperty(pkg, propDownloads, lpg.Int64Value(downloads[i])); err != nil {
@@ -384,6 +424,7 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 
 		// Release node, its label and typed properties.
 		published := isoPublish(rng)
+		want.published = published
 		if i == 0 {
 			st.samplePub = published
 		}
@@ -418,13 +459,18 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 			}
 		}
 		rank := int64(1)
+		want.deps = make([]int, 0, len(deps))
+		want.constraints = make([]string, 0, len(deps))
 		for j := range deps {
 			if err := txAddLabeledEdge(tx, rel, pkgKeys[j], rank, relDependsOn); err != nil {
 				return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 			}
-			if err := tx.SetEdgeProperty(rel, pkgKeys[j], propConstraint, lpg.StringValue(constraintOf(rng))); err != nil {
+			constraint := constraintOf(rng)
+			if err := tx.SetEdgeProperty(rel, pkgKeys[j], propConstraint, lpg.StringValue(constraint)); err != nil {
 				return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set constraint: %w", err))
 			}
+			want.deps = append(want.deps, j)
+			want.constraints = append(want.constraints, constraint)
 			st.dependsOnE++
 			rank++
 		}
@@ -453,10 +499,14 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 		return commitStats{}, rollbackStats{}, fmt.Errorf("close: %w", err)
 	}
 
-	// Structural proof, read straight from the closed WAL: exactly one COMMIT
-	// record per committed transaction (genesis + survivor) and not a single
-	// byte of the aborted phantom anywhere in the log.
-	rb.walMarkers, rb.phantomFrames, err = inspectWAL(walPath, phantomPkgKey)
+	// Structural evidence, read straight from the closed WAL: not a single byte
+	// of the aborted phantom anywhere in the retained log, and no more COMMIT
+	// records than committed transactions. The count is a bound, not an
+	// equality: a background checkpoint retires the WAL segments before its
+	// redo position, and their COMMIT records go with them (decision D616).
+	// Atomicity of every acknowledged transaction is proved on the recovered
+	// data instead (verifyOracle).
+	rb.walMarkers, rb.phantomFrames, rb.retiredSegs, err = inspectWAL(walPath, phantomPkgKey)
 	if err != nil {
 		return commitStats{}, rollbackStats{}, fmt.Errorf("inspectWAL: %w", err)
 	}
@@ -474,15 +524,17 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	// Deterministic facts of the atomicity demonstration.
 	fmt.Fprintf(w, "survivor.committed=1\n")
 	fmt.Fprintf(w, "rollback.ops_attempted=%d\n", rb.opsAttempted)
-	fmt.Fprintf(w, "wal.commit_markers=%d\n", rb.walMarkers)
+	markersBounded := rb.walMarkers <= st.commits
+	fmt.Fprintf(w, "wal.markers_within_commits=%d\n", b2i(markersBounded))
 	fmt.Fprintf(w, "wal.phantom_frames=%d\n", rb.phantomFrames)
 
-	// Fail-stop: the WAL must carry one COMMIT per committed transaction and no
-	// trace of the aborted one. A mismatch means the rolled-back transaction
-	// leaked to the durable log — an Atomicity violation, surfaced, not hidden.
-	if rb.walMarkers != st.commits {
+	// Fail-stop: the retained WAL must carry at most one COMMIT per committed
+	// transaction and no trace of the aborted one. More COMMIT records than
+	// commits means the rolled-back transaction leaked to the durable log — an
+	// Atomicity violation, surfaced, not hidden.
+	if !markersBounded {
 		return commitStats{}, rollbackStats{}, fmt.Errorf(
-			"ATOMICITY VIOLATION: WAL holds %d COMMIT records, want %d (one per committed transaction); the aborted transaction may have leaked one",
+			"ATOMICITY VIOLATION: the retained WAL holds %d COMMIT records, more than the %d committed transactions; the aborted transaction may have leaked one",
 			rb.walMarkers, st.commits)
 	}
 	if rb.phantomFrames != 0 {
@@ -496,6 +548,8 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	fmt.Fprintf(w, "# commit.elapsed=%s\n", st.elapsed.Round(time.Millisecond))
 	fmt.Fprintf(w, "# commit.tx_rate=%.0f tx/s\n", rate(st.commits, st.elapsed))
 	fmt.Fprintf(w, "# commit.edge_rate=%.0f edges/s\n", rate(edges, st.elapsed))
+	fmt.Fprintf(w, "# wal.commit_markers=%d\n", rb.walMarkers)
+	fmt.Fprintf(w, "# wal.retired_segments=%d\n", rb.retiredSegs)
 	fmt.Fprintf(w, "# disk.wal_bytes=%s\n", humanBytes(st.walBytes))
 	fmt.Fprintf(w, "# disk.data_bytes=%s\n", humanBytes(st.dataBytes))
 	fmt.Fprintf(w, "# disk.bytes_per_edge=%.1f\n", safeDiv(float64(st.walBytes+st.dataBytes), float64(edges)))
@@ -509,11 +563,11 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 // recovery wall-clock, its work, and the live heap before vs after the open.
 //
 // the recovery-verification step is a flat sequence of independent property round-trip checks.
-func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats, w io.Writer) (err error) {
+func restore(ctx context.Context, dir string, cfg config, st *commitStats, rb *rollbackStats, w io.Writer) (err error) {
 	before := readMem()
 
 	start := time.Now()
-	o, err := openStore(ctx, dir)
+	o, err := openStore(ctx, dir, cfg.checkpointWALBytes)
 	if err != nil {
 		return fmt.Errorf("store.OpenPaged: %w", err)
 	}
@@ -576,6 +630,35 @@ func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats
 		return err
 	}
 	fmt.Fprintf(w, "recovered.sample_published=%s\n", st.samplePub.UTC().Format("2006-01-02"))
+
+	// ── Atomicity of every acknowledged transaction ──────────────────────────
+	// Check the recovered graph against the example's own record of what each
+	// genesis transaction wrote: every one must be wholly present, none partial
+	// and none lost (decision D616). The node and relationship totals must also
+	// equal the genesis build plus the survivor, so nothing extra survived.
+	ov, err := verifyOracle(ctx, pg, g, st.oracle)
+	if err != nil {
+		return err
+	}
+	wantNodes := uint64(2*st.packages + 2)                 //nolint:gosec // G115: a count of nodes this run created, never negative
+	wantEdges := uint64(st.publishedE + st.dependsOnE + 2) //nolint:gosec // G115: a count of edges this run created, never negative
+	countsMatch := rec.nodes == wantNodes && rec.edges == wantEdges
+	fmt.Fprintf(w, "oracle.tx_whole=%d\n", ov.whole)
+	fmt.Fprintf(w, "oracle.tx_partial=%d\n", ov.partial)
+	fmt.Fprintf(w, "oracle.tx_absent=%d\n", ov.absent)
+	fmt.Fprintf(w, "oracle.counts_match=%d\n", b2i(countsMatch))
+	if ov.partial != 0 {
+		return fmt.Errorf("ATOMICITY VIOLATION: %d acknowledged transaction(s) recovered partially (first: package %q)",
+			ov.partial, ov.firstBad)
+	}
+	if ov.absent != 0 {
+		return fmt.Errorf("DURABILITY VIOLATION: %d acknowledged transaction(s) lost after reopen (first: package %q)",
+			ov.absent, ov.firstBad)
+	}
+	if !countsMatch {
+		return fmt.Errorf("CONSISTENCY VIOLATION: recovered %d nodes and %d edges, want %d and %d (genesis + survivor)",
+			rec.nodes, rec.edges, 2*st.packages+2, st.publishedE+st.dependsOnE+2)
+	}
 
 	// ── Atomicity of the aborted transaction ─────────────────────────────────
 	// Count how many of the phantom transaction's entities (nodes, labels, node
@@ -893,10 +976,14 @@ func buildPublication(tx *txn.Tx[string, int64], pkg, rel string, downloads int6
 // committed transactions and the phantom-frame count is zero: the aborted
 // transaction was buffered in its store/txn op buffer and rolled back before
 // commit, so it never began a storage transaction and wrote nothing.
-func inspectWAL(walPath, phantom string) (markers, phantomFrames int, err error) {
+func inspectWAL(walPath, phantom string) (markers, phantomFrames int, retired uint64, err error) {
+	retired, err = retiredSegments(walPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	l, err := wal.OpenLogWithOptions(walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
 	if err != nil {
-		return 0, 0, fmt.Errorf("wal.OpenLogWithOptions: %w", err)
+		return 0, 0, 0, fmt.Errorf("wal.OpenLogWithOptions: %w", err)
 	}
 	defer func() { err = errors.Join(err, l.Close()) }()
 
@@ -904,7 +991,7 @@ func inspectWAL(walPath, phantom string) (markers, phantomFrames int, err error)
 	for f := range l.Frames() {
 		rec, derr := wal.DecodeRecord(f.Payload)
 		if derr != nil {
-			return markers, phantomFrames, fmt.Errorf("decode WAL record: %w", derr)
+			return markers, phantomFrames, retired, fmt.Errorf("decode WAL record: %w", derr)
 		}
 		if rec.Type() == wal.RecCommit {
 			markers++
@@ -914,9 +1001,37 @@ func inspectWAL(walPath, phantom string) (markers, phantomFrames int, err error)
 		}
 	}
 	if te := l.TailError(); te != nil {
-		return markers, phantomFrames, fmt.Errorf("wal tail: %w", te)
+		return markers, phantomFrames, retired, fmt.Errorf("wal tail: %w", te)
 	}
-	return markers, phantomFrames, nil
+	return markers, phantomFrames, retired, nil
+}
+
+// retiredSegments returns how many WAL segments checkpoints have retired:
+// segments are numbered consecutively from 1 (store/wal/FORMAT.md), so the
+// lowest segment number still present, minus one, is the retired count.
+func retiredSegments(walPath string) (uint64, error) {
+	entries, err := os.ReadDir(wal.SegmentDir(walPath))
+	if err != nil {
+		return 0, fmt.Errorf("read WAL segment directory: %w", err)
+	}
+	var lowest uint64
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), ".wal")
+		if !ok {
+			continue
+		}
+		n, perr := strconv.ParseUint(name, 16, 64)
+		if perr != nil || n == 0 {
+			continue
+		}
+		if lowest == 0 || n < lowest {
+			lowest = n
+		}
+	}
+	if lowest == 0 {
+		return 0, nil
+	}
+	return lowest - 1, nil
 }
 
 // readState reads the shape of the store pg at one snapshot: the node and
@@ -1075,6 +1190,135 @@ func survivorPresent(ctx context.Context, pg *paged.Graph[string, int64], g *lpg
 		return false, fmt.Errorf("probe survivor: %w", err)
 	}
 	return all, nil
+}
+
+// oracleVerdict classifies the acknowledged genesis transactions by how much
+// of each the recovered graph holds.
+type oracleVerdict struct {
+	whole    int    // every write of the transaction is present with its value
+	partial  int    // some writes present, some missing: an Atomicity violation
+	absent   int    // no write present: a Durability violation
+	firstBad string // package key of the first partial or absent transaction
+}
+
+// verifyOracle checks the recovered graph against oracle, the record of every
+// acknowledged genesis transaction. For each one it counts the writes present
+// with their committed value — the Package and Release labels and typed
+// properties, the typed PUBLISHED edge, and each typed DEPENDS_ON edge with its
+// constraint — and classifies the transaction as whole, partial or absent. The
+// relationship checks share one read view pinned at a single snapshot.
+func verifyOracle(ctx context.Context, pg *paged.Graph[string, int64], g *lpg.Graph[string, int64], oracle []txOracle) (oracleVerdict, error) {
+	var ov oracleVerdict
+	err := withView(pg, func(v *paged.ReadView[string, int64]) error {
+		for i := range oracle {
+			if i%checkEvery == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			present, total, err := oraclePresent(ctx, v, g, oracle, i)
+			if err != nil {
+				return fmt.Errorf("verify package %q: %w", oracle[i].pkg, err)
+			}
+			switch present {
+			case total:
+				ov.whole++
+				continue
+			case 0:
+				ov.absent++
+			default:
+				ov.partial++
+			}
+			if ov.firstBad == "" {
+				ov.firstBad = oracle[i].pkg
+			}
+		}
+		return nil
+	})
+	return ov, err
+}
+
+// checkEvery is how many oracle transactions verifyOracle checks between
+// context-cancellation polls.
+const checkEvery = 4096
+
+// oraclePresent counts how many of the writes of oracle[i] the recovered graph
+// holds with their committed value, out of total.
+func oraclePresent(ctx context.Context, v *paged.ReadView[string, int64], g *lpg.Graph[string, int64], oracle []txOracle, i int) (present, total int, err error) {
+	want := &oracle[i]
+	var errs []error
+	check := func(ok bool, err error) {
+		total++
+		errs = append(errs, err)
+		if ok && err == nil {
+			present++
+		}
+	}
+	check(hasLabel(ctx, g, want.pkg, labelPackage))
+	check(propEquals(ctx, g, want.pkg, propName, lpg.StringValue(want.pkg)))
+	check(propEquals(ctx, g, want.pkg, propLanguage, lpg.StringValue(want.language)))
+	check(propEquals(ctx, g, want.pkg, propDownloads, lpg.Int64Value(want.downloads)))
+	check(hasLabel(ctx, g, want.rel, labelRelease))
+	check(propEquals(ctx, g, want.rel, propCoord, lpg.StringValue(want.rel)))
+	check(propEquals(ctx, g, want.rel, propVersion, lpg.StringValue(versionOf(want.rel))))
+	check(propEquals(ctx, g, want.rel, propPublishedt, lpg.TimeValue(want.published)))
+	check(typedRelIn(ctx, v, want.pkg, want.rel, relPublished))
+	for k, j := range want.deps {
+		dep := oracle[j].pkg
+		check(typedRelIn(ctx, v, want.rel, dep, relDependsOn))
+		c, ok, err := g.EdgePropertyCtx(ctx, want.rel, dep, propConstraint)
+		s, _ := c.String()
+		check(ok && s == want.constraints[k], err)
+	}
+	return present, total, errors.Join(errs...)
+}
+
+// propEquals reports whether node carries property key with exactly want. It
+// compares the three kinds the oracle records: string, int64 and timestamp.
+func propEquals(ctx context.Context, g *lpg.Graph[string, int64], node, key string, want lpg.PropertyValue) (bool, error) {
+	got, ok, err := g.NodePropertyCtx(ctx, node, key)
+	if err != nil || !ok || got.Kind() != want.Kind() {
+		return false, err
+	}
+	switch want.Kind() {
+	case lpg.PropString:
+		a, _ := got.String()
+		b, _ := want.String()
+		return a == b, nil
+	case lpg.PropInt64:
+		a, _ := got.Int64()
+		b, _ := want.Int64()
+		return a == b, nil
+	case lpg.PropTime:
+		a, _ := got.Time()
+		b, _ := want.Time()
+		return a.Equal(b), nil
+	default:
+		return false, fmt.Errorf("propEquals: unsupported kind %d", want.Kind())
+	}
+}
+
+// typedRelIn reports whether v holds a relationship of type typ from src to
+// dst; an absent endpoint means no such relationship.
+func typedRelIn(ctx context.Context, v *paged.ReadView[string, int64], src, dst, typ string) (bool, error) {
+	s, ok, err := v.NodeIDOf(ctx, src)
+	if err != nil || !ok {
+		return false, err
+	}
+	d, ok, err := v.NodeIDOf(ctx, dst)
+	if err != nil || !ok {
+		return false, err
+	}
+	rels, err := v.RelsBetween(ctx, s, d)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rels {
+		if r.Type == typ {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // b2i maps a boolean invariant to a deterministic 1/0 fact value.

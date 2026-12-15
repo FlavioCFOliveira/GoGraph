@@ -56,7 +56,7 @@ deterministic fact — exactly.
 
 ```sh
 go run ./examples/11_social_network                                  # small deterministic default
-go run ./examples/11_social_network -users 1000000 -communities 50 -m 4 -seed 7   # observable-scale run
+go run ./examples/11_social_network -users 1000000 -communities 50 -m 4 -bridges 2000 -seed 7   # observable-scale run
 ```
 
 ## Scale and flags

@@ -81,6 +81,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
@@ -435,6 +436,7 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 	expected := make(map[edgeKey]float64, cfg.nodes*cfg.fanoutMax)
 	targets := make(map[int]struct{}, cfg.fanoutMax)
 	specs := make([]edgeSpec, 0, cfg.fanoutMax)
+	order := make([]int, 0, cfg.fanoutMax)
 	sampleDst := int64(-1)
 	for i := 0; i < cfg.nodes; i++ {
 		if i%checkEvery == 0 {
@@ -455,11 +457,17 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 		// WAL/commit order is deterministic regardless of Go's randomised map
 		// iteration. All RNG draws happen here, so the dataset is fixed by the
 		// seed; the actual writes follow below.
+		// The targets are sorted rather than found by a scan of every node
+		// index: the scan made the build O(nodes^2) and the documented
+		// -nodes 500000 run did not finish in 900 s (task 3488). Both visit
+		// the same targets in the same order, so the RNG draws are unchanged.
+		order = order[:0]
+		for j := range targets {
+			order = append(order, j)
+		}
+		slices.Sort(order)
 		specs := specs[:0]
-		for j := 0; j < cfg.nodes; j++ {
-			if _, ok := targets[j]; !ok {
-				continue
-			}
+		for _, j := range order {
 			specs = append(specs, edgeSpec{
 				dst:    stationBase + int64(j),
 				weight: edgeWeight(rng),

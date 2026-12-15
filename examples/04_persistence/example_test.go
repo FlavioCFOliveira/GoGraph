@@ -93,10 +93,25 @@ func TestRun(t *testing.T) {
 	if got := facts["rollback.ops_attempted"]; got != phantomOps {
 		t.Errorf("rollback.ops_attempted = %d, want %d", got, phantomOps)
 	}
-	// The WAL holds one COMMIT record per committed transaction — every
-	// genesis commit plus the single survivor — and none for the aborted one.
-	if got, want := facts["wal.commit_markers"], int64(cfg.packages+1); got != want {
-		t.Errorf("wal.commit_markers = %d, want %d (genesis + survivor, phantom leaves none)", got, want)
+	// The retained WAL holds no more COMMIT records than committed
+	// transactions (checkpoints may retire older segments; decision D616).
+	if got := facts["wal.markers_within_commits"]; got != 1 {
+		t.Errorf("wal.markers_within_commits = %d, want 1", got)
+	}
+	// Every acknowledged genesis transaction recovered whole: none partial,
+	// none lost, and the totals equal the genesis build plus the survivor.
+	for _, c := range []struct {
+		key  string
+		want int64
+	}{
+		{"oracle.tx_whole", int64(cfg.packages)},
+		{"oracle.tx_partial", 0},
+		{"oracle.tx_absent", 0},
+		{"oracle.counts_match", 1},
+	} {
+		if got := facts[c.key]; got != c.want {
+			t.Errorf("%s = %d, want %d", c.key, got, c.want)
+		}
 	}
 	// Not one byte of the aborted transaction reached the durable log.
 	if got := facts["wal.phantom_frames"]; got != 0 {
@@ -172,17 +187,48 @@ func TestAtomicRollbackLeavesNoTrace(t *testing.T) {
 		key  string
 		want int64
 	}{
-		{"rollback.ops_attempted", phantomOps},          // the phantom buffered K mutations
-		{"rollback.applied_after_reopen", 0},            // none of them survived the reopen
-		{"wal.phantom_frames", 0},                       // and none reached the WAL
-		{"wal.commit_markers", int64(cfg.packages + 1)}, // one marker per committed tx, none for the abort
-		{"state.matches_pre_tx", 1},                     // recovered graph equals the pre-tx baseline
-		{"survivor.committed", 1},                       // the contrast: a committed tx ...
-		{"survivor.present", 1},                         // ... survives the same reopen
+		{"rollback.ops_attempted", phantomOps}, // the phantom buffered K mutations
+		{"rollback.applied_after_reopen", 0},   // none of them survived the reopen
+		{"wal.phantom_frames", 0},              // and none reached the WAL
+		{"wal.markers_within_commits", 1},      // no more COMMIT records than committed txs
+		{"state.matches_pre_tx", 1},            // recovered graph equals the pre-tx baseline
+		{"survivor.committed", 1},              // the contrast: a committed tx ...
+		{"survivor.present", 1},                // ... survives the same reopen
 	} {
 		if got := facts[c.key]; got != c.want {
 			t.Errorf("%s = %d, want %d", c.key, got, c.want)
 		}
+	}
+}
+
+// TestAtomicityProvedWhenWALSegmentsRetire is the regression test for task
+// 3488 (FINDING 5592, decision D616): the observable-scale run
+// (-packages 200000) failed with "WAL holds 27 COMMIT records, want 200001"
+// because background checkpoints retire WAL segments, and their COMMIT records
+// with them. A low checkpoint trigger makes this small run retire segments;
+// run must still succeed, proving atomicity on the recovered data.
+func TestAtomicityProvedWhenWALSegmentsRetire(t *testing.T) {
+	cfg := testConfig()
+	cfg.packages = 3000
+	cfg.checkpointWALBytes = 1 << 20
+	var buf bytes.Buffer
+	if err := run(context.Background(), &buf, cfg); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	out := buf.String()
+	// Precondition: segments were retired, or the test proves nothing.
+	if n := telemetryInt(t, out, "wal.retired_segments"); n == 0 {
+		t.Fatalf("no WAL segment was retired; the scenario did not occur:\n%s", out)
+	}
+	if markers := telemetryInt(t, out, "wal.commit_markers"); markers >= int64(cfg.packages+1) {
+		t.Fatalf("wal.commit_markers = %d, want fewer than %d once segments retire", markers, cfg.packages+1)
+	}
+	facts := parseFacts(t, out)
+	if got := facts["oracle.tx_whole"]; got != int64(cfg.packages) {
+		t.Errorf("oracle.tx_whole = %d, want %d", got, cfg.packages)
+	}
+	if got := facts["wal.markers_within_commits"]; got != 1 {
+		t.Errorf("wal.markers_within_commits = %d, want 1", got)
 	}
 }
 
@@ -276,6 +322,22 @@ func lineExists(out, key string) bool {
 		}
 	}
 	return false
+}
+
+// telemetryInt returns the integer value of the telemetry line "# key=N".
+func telemetryInt(t *testing.T, out, key string) int64 {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, "# "+key+"="); ok {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				t.Fatalf("telemetry %q = %q, not an integer", key, v)
+			}
+			return n
+		}
+	}
+	t.Fatalf("telemetry %q absent", key)
+	return 0
 }
 
 // stringFact returns the string value of the bare fact line "key=value",

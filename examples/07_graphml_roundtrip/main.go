@@ -169,11 +169,11 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	}
 	serIn := time.Since(serStart)
 
-	// 3. Parse that GraphML back, exercising the reader. ReadIntoCtx is
+	// 3. Parse that GraphML back, exercising the reader. The reader is
 	//    given the freshly written document so the parse path runs over a
 	//    realistic, generated payload rather than a hand-written literal.
 	parseStart := time.Now()
-	parsed, parsedEdges, err := graphml.ReadIntoCtx(ctx, bytes.NewReader(graphmlIn.Bytes()))
+	parsed, parsedEdges, err := readBack(ctx, graphmlIn.Bytes())
 	if err != nil {
 		return fmt.Errorf("graphml.ReadInto: %w", err)
 	}
@@ -386,6 +386,14 @@ func highestPowerOfTwo(n int) int {
 // often enough that a cancelled large build stops promptly, rare enough
 // that the check is free relative to the surrounding work.
 const checkEvery = 4096
+
+// readBack parses doc, a GraphML document this program wrote itself. Its
+// input cap is the document's exact length rather than
+// graphml.DefaultMaxBytes: the read stays bounded, and an observable-scale
+// document larger than the default cap is not refused.
+func readBack(ctx context.Context, doc []byte) (*adjlist.AdjList[string, int64], int, error) {
+	return graphml.ReadIntoCappedCtx(ctx, bytes.NewReader(doc), int64(len(doc)))
+}
 
 // weightSum returns the sum of every edge weight in a, iterating the
 // adjacency by ascending NodeID. It is the checksum the round-trip
