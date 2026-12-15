@@ -36,8 +36,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // unionSubqueryFixture seeds three :N nodes:
@@ -51,7 +50,7 @@ import (
 // "/ by zero" when — and only when — a row reaching it is evaluated.
 func unionSubqueryFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for _, q := range []string{

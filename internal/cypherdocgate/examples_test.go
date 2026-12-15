@@ -39,8 +39,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ---------------------------------------------------------------------------
@@ -255,7 +254,7 @@ func newEngine(t *testing.T, name string) (*cypher.Engine, map[string]any) {
 	if !ok {
 		t.Fatalf("unknown fixture %q; add it to fixtures or correct the gate:fixture directive", name)
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, s := range f.setup {
 		res, err := eng.RunInTxAny(context.Background(), s, nil)

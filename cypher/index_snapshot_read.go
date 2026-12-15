@@ -18,44 +18,11 @@ package cypher
 // residual replaces the label-check closure the seek used to allocate.
 
 import (
-	"sync/atomic"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
-
-// indexSnapshotDeclineCount counts the index reads a MATCH access path discarded
-// because the index could not be proved to describe the reader's snapshot. It is
-// a process-global, monotonic diagnostic seam read only by in-package tests,
-// which snapshot it around a statement.
-var indexSnapshotDeclineCount atomic.Uint64
-
-// countedSnapshotProof is the graph's index manager as an [exec.SnapshotProof]
-// that counts its refusals. A pointer conversion, so obtaining it allocates
-// nothing.
-type countedSnapshotProof index.Manager
-
-// DescribesSnapshot implements [exec.SnapshotProof] through
-// [index.Manager.DescribesSnapshot].
-func (p *countedSnapshotProof) DescribesSnapshot(startTS uint64) bool {
-	if (*index.Manager)(p).DescribesSnapshot(startTS) {
-		return true
-	}
-	indexSnapshotDeclineCount.Add(1)
-	return false
-}
-
-// trustedIndexProof is the proof a build uses when the engine's test seam
-// disables the check: it vouches for every read, which is the behaviour before
-// rmp #2937. It exists only so the regression tests can show that they detect the
-// defect when the fix is removed.
-type trustedIndexProof struct{}
-
-// DescribesSnapshot implements [exec.SnapshotProof]; it always reports true.
-func (trustedIndexProof) DescribesSnapshot(uint64) bool { return true }
 
 // seekSnapshot is the proof a plan build hands to every index-driven access path,
 // and the start instant of the snapshot the build reads at. The zero value
@@ -86,21 +53,8 @@ func indexSeekSnapshotOf(g *lpg.ReadView[string, float64], trustIndex bool) seek
 	if g == nil {
 		return seekSnapshot{}
 	}
-	if ps := pagedOf(g); ps != nil {
-		return seekSnapshot{view: g, paged: ps}
-	}
-	if trustIndex {
-		return seekSnapshot{proof: trustedIndexProof{}, view: g}
-	}
-	snap := g.Snapshot()
-	if snap == nil {
-		return seekSnapshot{proof: exec.UnprovableSnapshot{}, view: g}
-	}
-	return seekSnapshot{
-		proof:   (*countedSnapshotProof)(g.IndexManager()),
-		startTS: snap.StartTS(),
-		view:    g,
-	}
+	ps := pagedOf(g)
+	return seekSnapshot{view: g, paged: ps}
 }
 
 // residualFor returns the equality or key-set seek residual for the (label, key)
@@ -180,9 +134,6 @@ func (r *snapshotSeekResidual) AppendMatching(keys []expr.Value, dst []uint64) [
 // bitmap alone, before the multi-label leaf's other labels are required.
 func (r *snapshotSeekResidual) appendMatchingLabel(keys []expr.Value, dst []uint64) []uint64 {
 	src := lpgLabelResolver{g: r.view}
-	if allStringKeys(keys) {
-		return r.appendMatchingStrings(src, keys, dst)
-	}
 	it := src.ResolveLabelBitmap(r.label).Iterator()
 	for it.HasNext() {
 		id := it.Next()
@@ -192,49 +143,6 @@ func (r *snapshotSeekResidual) appendMatchingLabel(keys []expr.Value, dst []uint
 		}
 		for _, k := range keys {
 			if snapshotSeekKeyEquals(pv, k) {
-				dst = append(dst, id)
-				break
-			}
-		}
-	}
-	return dst
-}
-
-// allStringKeys reports whether every seek key is a string, the case
-// [snapshotSeekResidual.appendMatchingStrings] serves.
-func allStringKeys(keys []expr.Value) bool {
-	for _, k := range keys {
-		if _, ok := k.(expr.StringValue); !ok {
-			return false
-		}
-	}
-	return len(keys) > 0
-}
-
-// appendMatchingStrings is [snapshotSeekResidual.AppendMatching] for string keys,
-// and returns exactly what [snapshotSeekKeyEquals] would select: a stored string
-// equal to a key that is not a temporal encoding. It reads each node's value
-// without boxing it into a [lpg.PropertyValue], so it allocates nothing per node
-// (rmp #3057). This path runs whenever the index cannot prove it describes the
-// reader's snapshot, which concurrent commits make frequent, and it walks every
-// node of the label: boxing each string cost one allocation per node, so the
-// statement's allocations grew with the label's population.
-func (r *snapshotSeekResidual) appendMatchingStrings(src lpgLabelResolver, keys []expr.Value, dst []uint64) []uint64 {
-	pid, ok := r.view.PropertyKeys().Lookup(r.key)
-	if !ok {
-		// A key never interned is carried by no node.
-		return dst
-	}
-	it := src.ResolveLabelBitmap(r.label).Iterator()
-	for it.HasNext() {
-		id := it.Next()
-		s, isString, found := r.view.NodePropertyStringIDByID(graph.NodeID(id), pid)
-		if !found || !isString {
-			// Only a string can equal a string key.
-			continue
-		}
-		for _, k := range keys {
-			if ks, _ := k.(expr.StringValue); s == string(ks) {
 				dst = append(dst, id)
 				break
 			}

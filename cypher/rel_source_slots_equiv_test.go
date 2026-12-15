@@ -1,18 +1,15 @@
 package cypher
 
 // rel_source_slots_equiv_test.go — the engine-level equivalence gate for rmp
-// #3089.
+// #3089, on the paged engine.
 //
-// A ReadView reads a pair's type union and coalesced properties through a cached
-// per-source slot index instead of scanning the source's slots per read, and the
-// relationship builder reads a non-Cypher edge through those per-pair reads. The index must return exactly what the scanning
-// per-pair surfaces return. The oracle here is those scanning surfaces, read
-// directly from the graph (lpg.Graph.EdgeLabels / EdgeProperties /
-// GetEdgeProperty / EdgeHasProperty for a handle-less slot; the slot's own cells,
-// through the by-handle read, for a slot carrying a handle, rmp #3137), on random multigraphs whose hub is above the index's
-// degree floor and mixes Go-API multi-type pairs, per-slot properties, Cypher
-// parallel edges and deletes — at the present instant and through a read
-// transaction pinned before further writes.
+// Cypher's relationship reads (type(r), properties(r), a lazy r.p and a
+// presence test r.q IS NOT NULL) must return exactly what the store holds for
+// each relationship. The oracle is the paged store's relationship records of
+// the hub, read through the graph's by-handle surfaces, on random multigraphs
+// whose hub mixes Go-API multi-type pairs, per-slot properties, Cypher parallel
+// edges and deletes — at the present instant and through a read transaction
+// pinned before further writes.
 
 import (
 	"context"
@@ -23,9 +20,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const slotsEquivTargets = 6
@@ -34,8 +30,7 @@ var slotsEquivTypes = []string{"KA", "KB", "KC"}
 
 func slotsEquivFixture(t *testing.T) (*lpg.Graph[string, float64], *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("h"); err != nil {
 		t.Fatal(err)
 	}
@@ -65,11 +60,8 @@ func slotsEquivMutate(t *testing.T, rng *rand.Rand, g *lpg.Graph[string, float64
 		tk := fmt.Sprintf("t%d", rng.Intn(slotsEquivTargets))
 		typ := slotsEquivTypes[rng.Intn(len(slotsEquivTypes))]
 		switch op := rng.Intn(10); {
-		case op < 3: // Go API: untyped slot, then name the pair's type.
-			if err := g.AddEdge("h", tk, 1); err != nil {
-				t.Fatal(err)
-			}
-			if err := g.SetEdgeLabel("h", tk, typ); err != nil {
+		case op < 3: // Go API: a typed relationship.
+			if err := g.AddEdgeLabeled("h", tk, 1, typ); err != nil {
 				t.Fatal(err)
 			}
 		case op < 5: // Go API: typed slot carrying a per-slot property.
@@ -90,20 +82,11 @@ func slotsEquivMutate(t *testing.T, rng *rand.Rand, g *lpg.Graph[string, float64
 	}
 }
 
-// slotsEquivOracle renders, from the graph's scanning per-pair surfaces and the
-// by-handle stores, the sorted rows each query must return.
+// slotsEquivOracle renders, from the paged store's relationship records of the
+// hub (each relationship's own handle, type and properties, read through the
+// graph's by-handle surfaces), the sorted rows each query must return.
 func slotsEquivOracle(t *testing.T, g *lpg.Graph[string, float64]) (whole, lazyP, presQ []string) {
 	t.Helper()
-	view := g.ReadAt(nil)
-	m := view.AdjList().Mapper()
-	hID, ok := m.Lookup("h")
-	if !ok {
-		t.Fatal("hub missing")
-	}
-	ev := g.EntryViewAsOf(hID, nil)
-	if len(ev.Handles) != len(ev.Neighbours) {
-		t.Fatalf("handle column %d != neighbours %d", len(ev.Handles), len(ev.Neighbours))
-	}
 	toMap := func(raw map[string]lpg.PropertyValue) expr.MapValue {
 		out := expr.MapValue{}
 		for k, v := range raw {
@@ -111,37 +94,19 @@ func slotsEquivOracle(t *testing.T, g *lpg.Graph[string, float64]) (whole, lazyP
 		}
 		return out
 	}
-	for i, nb := range ev.Neighbours {
-		tk, ok := m.Resolve(nb)
+	proj := lpgtest.Project(t, g)
+	for _, rel := range portCRelsFrom(t, g, "h") {
+		tk, ok := proj.Resolve(rel.Target)
 		if !ok {
-			t.Fatalf("neighbour %d unresolved", nb)
+			t.Fatalf("neighbour %d unresolved", rel.Target)
 		}
-		h := ev.Handles[i]
-		var typ string
-		var props expr.MapValue
-		var qPresent bool
-		// The type is the relationship's own (rmp #3356): its by-handle record,
-		// else its own slot's column type plus the pair's overflow; the pair's
-		// union only for a slot with no handle or an entry with no label column.
-		if byH := g.EdgeLabelsByHandle("h", tk, h); len(byH) > 0 {
-			typ = pickEdgeType(byH, nil)
-		} else if h != 0 && i < len(ev.Labels) {
-			var own []string
-			g.ForEachSlotRelTypeByID(hID, nb, ev.Labels[i], func(n string) { own = append(own, n) })
-			typ = pickEdgeType(own, nil)
-		} else {
-			typ = pickEdgeType(g.EdgeLabels("h", tk), nil)
+		typ := pickEdgeType(g.EdgeLabelsByHandleID(rel.Source, rel.Target, rel.Handle), nil)
+		if typ != rel.Type {
+			t.Fatalf("relationship %d: by-handle type %q, record type %q", rel.Handle, typ, rel.Type)
 		}
-		// A slot carrying a handle owns its cells, Go-API slot or Cypher slot
-		// alike (rmp #3137); only a handle-less slot reads the per-pair union.
-		if h != 0 {
-			props = toMap(g.EdgePropertiesByHandle("h", tk, h))
-			v, has := props["q"]
-			qPresent = has && !expr.IsNull(v)
-		} else {
-			props = toMap(g.EdgeProperties("h", tk))
-			qPresent = g.EdgeHasProperty("h", tk, "q")
-		}
+		props := toMap(g.EdgePropertiesByHandleID(rel.Source, rel.Target, rel.Handle))
+		v, has := props["q"]
+		qPresent := has && !expr.IsNull(v)
 		pv, has := props["p"]
 		if !has {
 			pv = expr.Null
@@ -242,15 +207,11 @@ func TestRelSourceSlots_EquivalentToPerPairScan(t *testing.T) {
 			g, eng := slotsEquivFixture(t)
 			slotsEquivMutate(t, rng, g, eng, 90)
 
-			// The hub must be above the index's degree floor, or the indexed path
-			// is never taken and the comparison proves nothing about it.
-			// slotsEquivMinDegree mirrors graph/lpg's unexported indexing floor
-			// (minSourceSlotsDegree = 32); graph/lpg's own tests assert the index
-			// is built at this degree.
+			// Non-vacuity: the hub carries many parallel relationships of mixed
+			// origin, so the comparison covers multigraph pairs.
 			const slotsEquivMinDegree = 32
-			hID, _ := g.ReadAt(nil).AdjList().Mapper().Lookup("h")
-			if deg := len(g.EntryViewAsOf(hID, nil).Neighbours); deg < slotsEquivMinDegree+2 {
-				t.Fatalf("hub degree %d below the index floor %d: fixture proves nothing", deg, slotsEquivMinDegree)
+			if deg := len(portCRelsFrom(t, g, "h")); deg < slotsEquivMinDegree+2 {
+				t.Fatalf("hub degree %d below %d: fixture proves nothing", deg, slotsEquivMinDegree+2)
 			}
 
 			wantW, wantL, wantP := slotsEquivOracle(t, g)

@@ -20,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/invariants"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
@@ -30,6 +31,7 @@ import (
 func mustBuild(t *testing.T, s shapegen.Shape[int, int64]) *lpg.Graph[int, int64] {
 	t.Helper()
 	g, err := s.Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("build %s: %v", s.Name(), err)
 	}
@@ -78,7 +80,7 @@ func TestInvariants_AssertShapeEqual_OnShapegen(t *testing.T) {
 // an explicit unit-weighted graph where the bound is meaningful.
 func TestInvariants_AssertDistanceBound_OnUnitPath(t *testing.T) {
 	const n = 8
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(t)
 	for i := 0; i < n-1; i++ {
 		if err := g.AddEdge(i, i+1, 1); err != nil {
 			t.Fatalf("AddEdge(%d->%d): %v", i, i+1, err)

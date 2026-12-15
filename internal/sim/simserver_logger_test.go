@@ -22,7 +22,7 @@ func captureDefaultLogger(t *testing.T) *bytes.Buffer {
 
 func TestNewSimServerLoggerDefaultWarns(t *testing.T) {
 	buf := captureDefaultLogger(t)
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestNewSimServerLoggerDefaultWarns(t *testing.T) {
 
 func TestNewSimServerLoggerDiscardIsSilent(t *testing.T) {
 	buf := captureDefaultLogger(t)
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real(), WithLogger(DiscardLogger()))
+	srv, err := NewSimServer(nil, clock.Real(), WithLogger(DiscardLogger()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestNewSimServerLoggerDiscardIsSilent(t *testing.T) {
 
 func TestNewSimServerLoggerCustomReceives(t *testing.T) {
 	var buf bytes.Buffer
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real(), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
+	srv, err := NewSimServer(nil, clock.Real(), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}

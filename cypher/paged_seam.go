@@ -4,20 +4,17 @@ package cypher
 // tasks 3451 node scans, 3452 entity materialisation, 3453 cursor-based expand,
 // 3455 index seeks).
 //
-// # What selects the paged path
+// # Where the seam comes from
 //
-// A statement reads the paged engine when the read view its build reads
-// through, *lpg.ReadView[string, float64], carries a storage backend's view
-// ([lpg.ReadView.Paged]) that implements [exec.PagedSource] (PagedKernel,
-// PagedSnapshot, PagedTokens, PagedCountDeltas, PagedReadFailed). The
-// store-backed graph of graph/lpg/paged (task 3434) attaches that backend to
-// the lpg.Graph; a graph without one yields a nil view, and every operator and
-// materialiser keeps its old-engine code path unchanged (D16a).
+// A statement reads the paged engine through the read view its build reads
+// through, *lpg.ReadView[string, float64], whose storage backend's view
+// ([lpg.ReadView.Paged]) implements [exec.PagedSource] (PagedKernel,
+// PagedSnapshot, PagedTokens, PagedCountDeltas, PagedReadFailed). Every graph
+// is backed by the paged engine (D645); a view bound to a registered snapshot
+// carries the seam, and the engine builds every statement over such a view.
 //
 // The seam is taken from the view, never from the graph, because the view
-// carries the reader's snapshot. [walkMutatorNodeIDs], whose caller holds only
-// the graph, takes it from [lpg.Graph.Paged], which reads the newest committed
-// state.
+// carries the reader's snapshot.
 //
 // # Identity mapping
 //
@@ -31,7 +28,7 @@ package cypher
 // materialisers below serve call sites whose signatures return a value and no
 // error; they record a read failure on the view ([exec.PagedSource.PagedReadFailed]),
 // which fails the statement and forbids its transaction's commit, and return
-// the value the old engine returns for an entity it cannot resolve.
+// the value of an entity that cannot be resolved.
 
 import (
 	"context"
@@ -49,7 +46,7 @@ import (
 )
 
 // pagedOf returns the paged-engine seam of the read view g, or nil when g is
-// nil or reads the old engine.
+// nil or is bound to no snapshot.
 func pagedOf(g *lpg.ReadView[string, float64]) exec.PagedSource {
 	if g == nil {
 		return nil
@@ -537,26 +534,6 @@ func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
 	return ok
 }
 
-// pagedRelResolver is the paged [expr.RelationshipResolver] of lazy
-// relationship values: src.Handle is the relationship id.
-//
-// It holds only the seam and is safe for concurrent use.
-type pagedRelResolver struct{ ps exec.PagedSource }
-
-// RelProperty implements [expr.RelationshipResolver].
-func (r pagedRelResolver) RelProperty(src expr.RelSource, key string) (expr.Value, bool) {
-	rd := pagedReader(r.ps)
-	pv, found, err := rd.relProperty(src.Handle, key)
-	if err != nil {
-		_ = rd.fail(err) // recorded on the view, which fails the statement
-		return nil, false
-	}
-	if !found {
-		return nil, false
-	}
-	return lpgPropToExpr(pv), true
-}
-
 // pagedWalkNodeIDs calls fn with every node visible at ps's current snapshot in
 // ascending id order, through one kernel node scan, until fn returns false. A
 // read failure ends the walk and is recorded on the view.
@@ -783,8 +760,5 @@ func columnarExpandOf(op exec.Operator) (setDstAdmit func(exec.DstAdmit), col ex
 // the statement's own earlier writes. It costs one allocation per paged
 // statement and nothing on the in-memory engine.
 func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
-	if pagedOf(v) == nil {
-		return reg
-	}
 	return newGraphAwareRegistry(reg, v)
 }

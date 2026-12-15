@@ -23,8 +23,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -53,7 +53,7 @@ func withEngageProbe(t *testing.T, fn func()) uint64 {
 // cyclicGraph builds a labelled multigraph with the given edges, all of type K.
 func cyclicGraph(t *testing.T, nodes int, edges [][2]int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, nodes)
 	for i := 0; i < nodes; i++ {
 		keys[i] = "n" + itoaCyc(i)

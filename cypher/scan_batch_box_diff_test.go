@@ -14,13 +14,13 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestScanBatchBoxing_Differential(t *testing.T) {
 	const pad, n = 300, 600 // pad pushes every :P id past the 0..255 static range
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range pad {
 		if err := g.AddNode(fmt.Sprintf("pad%d", i)); err != nil {
 			t.Fatal(err)
@@ -38,7 +38,7 @@ func TestScanBatchBoxing_Differential(t *testing.T) {
 		if err := g.SetNodeProperty(k, "v", lpg.Int64Value(int64(i))); err != nil {
 			t.Fatal(err)
 		}
-		id, _ := g.AdjList().Mapper().Lookup(k)
+		id := lpgtest.NodeID(t, g, k)
 		ids[i] = int64(id)
 	}
 	eng := NewEngine(g)

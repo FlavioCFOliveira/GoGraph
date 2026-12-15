@@ -15,8 +15,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreateConstraint_IfNotExists_Idempotent verifies that
@@ -24,7 +23,7 @@ import (
 // does not error even though the constraint already exists.
 func TestCreateConstraint_IfNotExists_Idempotent(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -62,7 +61,7 @@ func TestCreateConstraint_IfNotExists_Idempotent(t *testing.T) {
 // is rejected during pipeline execution.
 func TestCreateConstraint_UniqueViolationViaCypher(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	_ = g
@@ -105,7 +104,7 @@ func TestCreateConstraint_UniqueViolationViaCypher(t *testing.T) {
 // This name is the lookup key used by the constraint enforcement path.
 func TestCreateConstraint_BackingIndexName(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -116,7 +116,7 @@ func (e *Engine) execPagedStatement(
 	// the in-memory engine's indexes. The index manager stays the planner's
 	// catalogue; no write enqueues into it (the commit fan-out maintains the
 	// paged indexes, task 3444).
-	op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, a, nil, e.g.IndexManager(), e.maxCollectItems,
+	op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, a, nil, e.idxMgr, e.maxCollectItems,
 		e.procReg,
 		planGates{rangeSeek: e.rangeSeekEnabled, prefixSeek: e.prefixSeekEnabled,
 			minLabelScan: e.minLabelScanEnabled, bitmapIntersect: e.bitmapIntersectEnabled,
@@ -136,7 +136,7 @@ func (e *Engine) execPagedStatement(
 		return nil, nil, berr
 	}
 	rs := exec.Run(ctx, op, cols)
-	r = newResultWithLimit(rs, cols, nil, nil, nil, maxRows, maxBytes)
+	r = newResultWithLimit(rs, cols, maxRows, maxBytes)
 	r.globalMem = e.globalMem
 	r.mem.Bind(memtrack.FromContext(ctx))
 	r.counters = a.counters
@@ -253,28 +253,6 @@ func pagedCarries(ctx context.Context, pg *paged.Graph[string, float64], s mvcc.
 	return ok && slices.Contains(toks, con.Token), err
 }
 
-// publishPagedSideEffects adds a committed transaction's node and relationship
-// effects to g's side-effect counters (the TCK comparator's
-// [lpg.Graph.SideEffectCounters]). It runs only after the commit, so an
-// aborted or re-run attempt never counts.
-func publishPagedSideEffects(g *lpg.Graph[string, float64], c *exec.QueryCounters) {
-	if c == nil {
-		return
-	}
-	for range c.NodesCreated {
-		g.IncrNodesAdded()
-	}
-	for range c.NodesDeleted {
-		g.IncrNodesRemoved()
-	}
-	for range c.RelationshipsCreated {
-		g.IncrEdgesAdded()
-	}
-	for range c.RelationshipsDeleted {
-		g.IncrEdgesRemoved()
-	}
-}
-
 // pagedAttempt is the outcome of the last attempt of an autocommit statement
 // run through [paged.Graph.Update].
 type pagedAttempt struct {
@@ -375,8 +353,9 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 		}
 		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr {
 			// The statement's own error or a tripped result cap, reported
-			// through its Result as on the in-memory engine; the transaction
-			// is already rolled back.
+			// through its Result; the transaction is already rolled back, so
+			// the Result reports no write effect (rmp #2823).
+			at.r.counters = nil
 			return at.r, nil
 		}
 		at.discard()
@@ -385,7 +364,6 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 		}
 		return nil, err
 	}
-	publishPagedSideEffects(e.g, at.counters)
 	r := at.r
 	if len(at.notes) > 0 {
 		r.notifications = at.notes
@@ -411,7 +389,6 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	defer at.discard()
 	switch {
 	case err == nil:
-		publishPagedSideEffects(e.g, at.counters)
 	case errors.Is(err, errPagedDryBatch) && at.r != nil:
 		// Rolled back by design; the batch only recorded its output layout.
 	case at.buildErr != nil && errors.Is(err, at.buildErr):
@@ -481,7 +458,6 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 		tx.failed = true
 		return nil, &ErrStatementPipeline{Err: serr}
 	}
-	p.st.addCounters(a.counters)
 	if len(notes) > 0 {
 		r.notifications = notes
 	}
@@ -526,7 +502,6 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 		}
 		return cerr
 	}
-	publishPagedSideEffects(tx.eng.g, &p.st.side)
 	cmetrics.IncCounter("cypher.ExplicitTx.committed", 1)
 	return nil
 }

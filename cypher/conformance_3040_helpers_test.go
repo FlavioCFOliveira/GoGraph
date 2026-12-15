@@ -11,13 +11,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newEngine3040 returns an engine over a fresh, empty in-memory graph.
 func newEngine3040() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	return cypher.NewEngine(lpgtest.StringFloat64(t))
 }
 
 // run3040 executes q through the write-capable entry point, drains it, and

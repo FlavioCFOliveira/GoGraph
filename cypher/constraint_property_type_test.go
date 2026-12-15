@@ -14,13 +14,12 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func ptEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	return cypher.NewEngine(lpgtest.StringFloat64(t))
 }
 
 func ptMust(t *testing.T, eng *cypher.Engine, q string) {

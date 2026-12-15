@@ -17,9 +17,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // cityEntry holds test data for one City node.
@@ -32,7 +32,7 @@ type cityEntry struct {
 // with "name" and "population" int64 properties.
 func buildCityGraph(t *testing.T, cities []cityEntry) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, c := range cities {
 		key := fmt.Sprintf("city%d", i)
 		if err := g.AddNode(key); err != nil {

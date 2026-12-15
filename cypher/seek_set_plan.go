@@ -246,26 +246,10 @@ const maxSeekSetDisjuncts = 1 << 20
 // This is the plan-time half of the gate; [exec.NodeByIndexSeekSet] enforces the
 // budget itself once the exact count is known.
 func seekSetBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3456): the population is the durable N(label)
-		// counter; a declined counter declines the seek (a cost decision).
-		return pagedLabelBudget(ps, label)
-	}
-	lid, err := g.Registry().Intern(label)
-	if err != nil {
-		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
-		// and no seek can win (rmp #2748).
-		return 0, false
-	}
-	nLabel := g.NodeIndex().Count(uint32(lid))
-	if nLabel < rangeSeekMinLabelPopulation {
-		return 0, false
-	}
-	budget := uint64(float64(nLabel) * rangeSeekMaxSelectivity)
-	if budget == 0 {
-		return 0, false
-	}
-	return budget, true
+	ps := pagedOf(g)
+	// Paged engine (task 3456): the population is the durable N(label)
+	// counter; a declined counter declines the seek (a cost decision).
+	return pagedLabelBudget(ps, label)
 }
 
 // buildSeekSetOperator finds a hash index covering (label, propKey) and builds the

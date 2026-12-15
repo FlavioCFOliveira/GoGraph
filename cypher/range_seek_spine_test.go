@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const spinePop = 3000
@@ -23,7 +23,7 @@ const spinePop = 3000
 // range seek off for the differential arm.
 func spineEngine(t *testing.T, disableRange bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < spinePop; i++ {
 		key := fmt.Sprintf("r%05d", i)
 		name := fmt.Sprintf("name%05d", i)

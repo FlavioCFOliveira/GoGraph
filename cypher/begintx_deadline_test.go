@@ -29,8 +29,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // A watchdogged BeginTx helper used to live here, because BeginTx could block
@@ -44,7 +44,7 @@ import (
 // beginTxFixture builds a small engine with a few nodes to read.
 func beginTxFixture(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunAny(context.Background(),
 		`UNWIND range(1, 64) AS i CREATE (:P {id: i})`, nil)

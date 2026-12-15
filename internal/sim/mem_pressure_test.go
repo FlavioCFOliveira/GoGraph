@@ -5,8 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMemPressure_Scenario_Passes runs the registered mem-pressure scenario and
@@ -74,7 +73,7 @@ func TestMemPressure_NonVacuous(t *testing.T) {
 // in-budget read still succeeds. This is the "degrade, never fail catastrophically"
 // guarantee.
 func TestMemPressure_GracefulDegradation(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 		MaxResultRows:   memPressureMaxResultRows,
 		MaxCollectItems: memPressureMaxCollectItems,

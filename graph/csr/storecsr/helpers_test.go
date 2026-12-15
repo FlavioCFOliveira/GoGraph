@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -90,10 +91,11 @@ type shapeEdge struct {
 	w        int64
 }
 
-// shapeContent returns the keys and the arcs of an old-engine graph, sorted.
+// shapeContent returns the keys and the arcs of a shape generator's graph,
+// sorted, read through its adjacency-list copy (lpgtest.ToAdjList).
 func shapeContent(t testing.TB, lg *lpg.Graph[int, int64]) (keys []int, edges []shapeEdge) {
 	t.Helper()
-	adj := lg.AdjList()
+	adj := lpgtest.ToAdjList(t, lg)
 	m := adj.Mapper()
 	m.Walk(func(id graph.NodeID, k int) bool {
 		keys = append(keys, k)

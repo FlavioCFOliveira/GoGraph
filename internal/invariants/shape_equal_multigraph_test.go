@@ -3,16 +3,17 @@ package invariants_test
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/invariants"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // multigraphLPG builds a directed multigraph *lpg.Graph[int, struct{}]
 // from an edge list where each entry [u, v] represents one directed
 // edge (parallel entries produce parallel edges).
-func multigraphLPG(nodes []int, edges [][2]int) *lpg.Graph[int, struct{}] {
-	g := lpg.New[int, struct{}](adjlist.Config{})
+func multigraphLPG(tb testing.TB, nodes []int, edges [][2]int) *lpg.Graph[int, struct{}] {
+	g := lpgtest.New[int, struct{}](tb, lpg.Config{Weightless: true}, codec.Int(), nil)
 	for _, n := range nodes {
 		_ = g.AddNode(n)
 	}
@@ -28,10 +29,10 @@ func TestAssertShapeEqual_Multigraph_SameMultiplicity(t *testing.T) {
 	// a: u→v×2, u→w×1  — same in b
 	nodes := []int{1, 2, 3}
 	edges := [][2]int{{1, 2}, {1, 2}, {1, 3}}
-	a := multigraphLPG(nodes, edges)
-	b := multigraphLPG(nodes, edges)
+	a := multigraphLPG(t, nodes, edges)
+	b := multigraphLPG(t, nodes, edges)
 
-	tb := &mockTB{}
+	tb := &mockTB{TB: t}
 	invariants.AssertShapeEqual(tb, a, b)
 	if failed(tb) {
 		t.Errorf("identical multigraphs: unexpected failure: %v", tb.failures)
@@ -50,10 +51,10 @@ func TestAssertShapeEqual_Multigraph_DifferentMultiplicity(t *testing.T) {
 	edgesA := [][2]int{{1, 2}, {1, 2}, {1, 3}} // 1→2×2, 1→3×1
 	edgesB := [][2]int{{1, 2}, {1, 3}, {1, 3}} // 1→2×1, 1→3×2
 
-	a := multigraphLPG(nodes, edgesA)
-	b := multigraphLPG(nodes, edgesB)
+	a := multigraphLPG(t, nodes, edgesA)
+	b := multigraphLPG(t, nodes, edgesB)
 
-	tb := &mockTB{}
+	tb := &mockTB{TB: t}
 	invariants.AssertShapeEqual(tb, a, b)
 	if passed(tb) {
 		t.Error("multigraphs with different multiplicities: expected failure, got none")
@@ -68,10 +69,10 @@ func TestAssertShapeEqual_Multigraph_MissingEdgePair(t *testing.T) {
 	edgesA := [][2]int{{1, 2}, {1, 3}} // 1→2×1, 1→3×1 (Size=2)
 	edgesB := [][2]int{{1, 2}, {1, 2}} // 1→2×2 (Size=2, but 1→3 absent)
 
-	a := multigraphLPG(nodes, edgesA)
-	b := multigraphLPG(nodes, edgesB)
+	a := multigraphLPG(t, nodes, edgesA)
+	b := multigraphLPG(t, nodes, edgesB)
 
-	tb := &mockTB{}
+	tb := &mockTB{TB: t}
 	invariants.AssertShapeEqual(tb, a, b)
 	if passed(tb) {
 		t.Error("multigraphs with different edge pairs: expected failure, got none")

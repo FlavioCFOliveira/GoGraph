@@ -1,13 +1,14 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -48,6 +49,7 @@ func TestRandom_LFR_Invariants(t *testing.T) {
 			}
 			assertLFRKnobs(t, knobs)
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -163,10 +165,12 @@ func TestRandom_LFR_Determinism(t *testing.T) {
 	const seed uint64 = 0xC0FFEE
 	args := []int{120, 300, 150, 6, 20, 5, 20, 30}
 	g1, err := LFR(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := LFR(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -181,38 +185,19 @@ func TestRandom_LFR_Determinism(t *testing.T) {
 func TestRandom_LFR_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := LFR(50, 300, 150, 5, 15, 5, 15, 30, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "lfr-n50-gamma300-beta150-avg5-max15-comin5-comax15-mu30-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_LFR_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_LFR_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_LFR_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_LFR_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := LFR(60, 300, 150, 5, 15, 5, 15, 30, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_LFR_ShardFullPropagates drives buildLFR with
-// MaxShardCapacity=1 and a node count well past the 256-shard
-// threshold; at the canonical knobs the per-node SetNodeProperty
-// loop will surface adjlist.ErrShardFull, exercising the err-thread.
-// The harness invokes the production helper directly, mirroring the
-// SBM / Watts-Strogatz / Barabási-Albert / Erdős-Rényi / RGG shard-
-// full tests.
-func TestRandom_LFR_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
+	g := closedGraph(t)
 	const (
 		n            = 300
 		gammaPercent = 300
@@ -223,8 +208,8 @@ func TestRandom_LFR_ShardFullPropagates(t *testing.T) {
 		maxCom       = 20
 		muPercent    = 30
 	)
-	if err := buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 1); err == nil {
-		t.Fatal("buildLFR(300 nodes, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+	if err := buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildLFR(300 nodes) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -304,6 +289,7 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 	betaPasses := 0
 	for s := uint64(0); s < seeds; s++ {
 		g, err := LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 0xCAFE0000+s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
@@ -447,6 +433,7 @@ func TestRandom_LFR_MixingFraction_Soak(t *testing.T) {
 	var totalEdges, totalInter int
 	for s := uint64(0); s < seeds; s++ {
 		g, err := LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 0xCAFE1000+s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}

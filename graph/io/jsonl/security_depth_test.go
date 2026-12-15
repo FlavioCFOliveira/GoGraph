@@ -9,6 +9,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // Security regression battery for the JSON-Lines reader's resistance to
@@ -90,7 +92,8 @@ func TestSec_IO_JSONLReadRepelsListPropertyRecursion(t *testing.T) {
 			t.Fatalf("list-recursion line panicked: %v", r)
 		}
 	}()
-	g, _, err := jsonl.ReadWithProps(strings.NewReader(b.String()), adjlist.Config{})
+	g, _, err := jsonl.ReadWithProps(strings.NewReader(b.String()), lpg.Config{})
+	lpgtest.Own(t, g)
 	if err == nil {
 		t.Fatalf("deeply nested list property accepted: want a parse error")
 	}
@@ -231,7 +234,8 @@ func TestSec_IO_JSONLReadWellFormedNestedListBounded(t *testing.T) {
 	// A bounded, well-formed nested list decodes successfully; the guarantee
 	// under test is "no panic, bounded work", so either a clean decode or a
 	// typed error is acceptable — a crash is not.
-	g, _, err := jsonl.ReadWithProps(strings.NewReader(b.String()), adjlist.Config{})
+	g, _, err := jsonl.ReadWithProps(strings.NewReader(b.String()), lpg.Config{})
+	lpgtest.Own(t, g)
 	if err != nil && g != nil {
 		t.Errorf("graph must be nil on error, got %v", g)
 	}

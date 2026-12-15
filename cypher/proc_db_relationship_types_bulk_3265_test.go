@@ -1,48 +1,35 @@
 package cypher_test
 
 // proc_db_relationship_types_bulk_3265_test.go — rmp #3265: CALL
-// db.relationshipTypes() lists the types of a bulk-imported graph, on the
-// in-memory and on the store-backed wiring, and of a Cypher-created graph.
+// db.relationshipTypes() lists the types of a bulk-built store
+// (store/bulk.Build, rmp #3532) and of a Cypher-created graph.
 //
 // Layer: short.
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/legacystore"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // relTypes3265 is the type set every graph of this file holds.
 var relTypes3265 = []string{"IS_LOCATED_IN", "KNOWS", "WORK_AT"}
 
-// bulkBuilder3265 bulk-imports three persons, a city and a company joined by
-// KNOWS (twice), IS_LOCATED_IN and WORK_AT edges.
-func bulkBuilder3265(t *testing.T) *bulkimport.Builder[float64] {
+// bulkEngine3265 bulk-builds three persons, a city and a company joined by
+// KNOWS (twice), IS_LOCATED_IN and WORK_AT relationships, and returns the
+// engine over the store.
+func bulkEngine3265(t *testing.T) *cypher.Engine {
 	t.Helper()
-	b := bulkimport.New[float64](bulkimport.Options{})
-	if err := b.AddNodes([]bulkimport.Node{
+	return portDBulkStore(t, []portDBulkNode{
 		{Key: "p1", Labels: []string{"Person"}}, {Key: "p2", Labels: []string{"Person"}},
 		{Key: "city", Labels: []string{"City"}}, {Key: "co", Labels: []string{"Company"}},
-	}); err != nil {
-		t.Fatalf("AddNodes: %v", err)
-	}
-	if err := b.AddEdges([]bulkimport.Edge[float64]{
+	}, []portDBulkRel{
 		{Src: "p1", Dst: "p2", Type: "KNOWS"}, {Src: "p2", Dst: "p1", Type: "KNOWS"},
 		{Src: "p1", Dst: "city", Type: "IS_LOCATED_IN"}, {Src: "p2", Dst: "co", Type: "WORK_AT"},
-	}); err != nil {
-		t.Fatalf("AddEdges: %v", err)
-	}
-	if _, err := b.Finish(); err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	return b
+	})
 }
 
 // relationshipTypes3265 runs CALL db.relationshipTypes() and returns the sorted
@@ -53,7 +40,7 @@ func relationshipTypes3265(t *testing.T, eng *cypher.Engine) []string {
 	if err != nil {
 		t.Fatalf("CALL db.relationshipTypes(): %v", err)
 	}
-	rows := collectProc(t, res)
+	rows := portDCollectStrings(t, res)
 	got := make([]string, 0, len(rows))
 	for _, row := range rows {
 		got = append(got, row["relationshipType"])
@@ -74,39 +61,19 @@ func assertRelTypes3265(t *testing.T, got []string) {
 	}
 }
 
-// TestProcDbRelationshipTypes_BulkImportedMemory_3265: the in-memory engine
-// over a bulk-imported graph lists its three types. Before the fix: no rows.
-func TestProcDbRelationshipTypes_BulkImportedMemory_3265(t *testing.T) {
-	t.Parallel()
-	assertRelTypes3265(t, relationshipTypes3265(t, cypher.NewEngine(bulkBuilder3265(t).Graph())))
-}
-
-// TestProcDbRelationshipTypes_BulkImportedStore_3265: a bulk-imported graph
-// published as a store and reopened with legacystore.Open lists its three types on
-// the store-backed engine. Before the fix: no rows.
+// TestProcDbRelationshipTypes_BulkImportedStore_3265: a bulk-built store,
+// opened with store.OpenCtx, lists its three types on the store-backed engine.
+// Before the fix (on the old bulk importer): no rows.
 func TestProcDbRelationshipTypes_BulkImportedStore_3265(t *testing.T) {
 	t.Parallel()
-	dir := filepath.Join(t.TempDir(), "store")
-	if _, err := bulkimport.Publish(context.Background(), dir, bulkBuilder3265(t)); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	o, err := legacystore.Open(dir, legacyOptions())
-	if err != nil {
-		t.Fatalf("legacystore.Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("store.Close: %v", err)
-		}
-	})
-	assertRelTypes3265(t, relationshipTypes3265(t, legacyEngine(o)))
+	assertRelTypes3265(t, relationshipTypes3265(t, bulkEngine3265(t)))
 }
 
 // TestProcDbRelationshipTypes_CypherCreated_3265: the same types created by
 // Cypher are listed once each.
 func TestProcDbRelationshipTypes_CypherCreated_3265(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(newProcTestGraph())
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	res, err := eng.RunInTx(context.Background(),
 		`CREATE (p1:Person)-[:KNOWS]->(p2:Person), (p2)-[:KNOWS]->(p1), (p1)-[:IS_LOCATED_IN]->(:City), (p2)-[:WORK_AT]->(:Company)`, nil)
 	if err != nil {

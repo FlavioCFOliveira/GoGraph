@@ -18,6 +18,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -60,6 +61,7 @@ func buildOK[W any](t testing.TB, src storecsr.Source[W], f storecsr.Filter) *cs
 func loadShape(t testing.TB, sh shapegen.Shape[int, int64], m mode) *loaded[int64] {
 	t.Helper()
 	lg, err := sh.Build(adjlist.Config{})
+	lpgtest.Own(t, lg)
 	if err != nil {
 		t.Fatalf("%s: Build: %v", sh.Name(), err)
 	}
@@ -74,8 +76,9 @@ type pairRun struct {
 }
 
 // compareOld proves that c, the store projection, holds per node the same
-// multiset of (neighbour, weight) as old, the old-engine projection of the
-// same shape, mapping old node ids to store ids through the shape keys.
+// multiset of (neighbour, weight) as old, the adjacency-list projection
+// (csr.BuildFromAdjList) of the same shape, mapping its node ids to store ids
+// through the shape keys.
 func compareOld[W any](t *testing.T, old *csr.CSR[int64], m *graph.Mapper[int], l *loaded[W], c *csr.CSR[W], weights bool, wOf func(W) int64) {
 	t.Helper()
 	if old.Size() != c.Size() {
@@ -112,30 +115,29 @@ func compareOld[W any](t *testing.T, old *csr.CSR[int64], m *graph.Mapper[int], 
 		slices.SortFunc(want, byDW)
 		slices.SortFunc(got, byDW)
 		if !slices.Equal(want, got) {
-			t.Fatalf("key %d: store run %v, old engine run %v", k, got, want)
+			t.Fatalf("key %d: store run %v, adjacency-list run %v", k, got, want)
 		}
 	}
 }
 
-// TestBuildParityWithOldEngine loads each shape into the old in-memory engine
-// and into a paged store and proves that storecsr.Build equals
-// csr.BuildFromAdjListAsOf node by node (neighbours and weights, mapped
-// through the shape keys), and equals the model exactly: offsets of length
+// TestBuildParityWithAdjList loads each shape into an adjacency list
+// (lpgtest.ToAdjList of the shape generator's graph) and into a paged store
+// and proves that storecsr.Build equals csr.BuildFromAdjList node by node
+// (neighbours and weights, mapped through the shape keys), and equals the model exactly: offsets of length
 // largest id + 2, runs ordered by (destination, relationship id), handles =
 // relationship ids, weights decoded from the copy word or the record. Every
 // weight mode is covered: D18 copy, no copy, no decoder, weightless store.
-func TestBuildParityWithOldEngine(t *testing.T) {
+func TestBuildParityWithAdjList(t *testing.T) {
 	for _, sh := range smallShapes() {
 		lg, err := sh.Build(adjlist.Config{})
+		lpgtest.Own(t, lg)
 		if err != nil {
 			t.Fatalf("%s: Build: %v", sh.Name(), err)
 		}
 		keys, edges := shapeContent(t, lg)
-		snap := lg.BeginRead()
-		live := func(id graph.NodeID) bool { return lg.NodeExistsAsOf(id, snap) }
-		old := csr.BuildFromAdjListAsOf(lg.AdjList(), live, snap.StartTS(), snap.TxID())
-		lg.EndRead(snap)
-		mapper := lg.AdjList().Mapper()
+		oldAdj := lpgtest.ToAdjList(t, lg)
+		old := csr.BuildFromAdjList(oldAdj)
+		mapper := oldAdj.Mapper()
 
 		for _, m := range modes {
 			t.Run(sh.Name()+"/"+m.name, func(t *testing.T) {

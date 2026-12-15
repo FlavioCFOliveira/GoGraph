@@ -36,8 +36,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countStoreNodes is the population both leaves count. It is deliberately not a
@@ -50,7 +49,7 @@ const countStoreNodes = 37
 // deliberately makes them decline.
 func newCountStoreEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < countStoreNodes; i++ {
 		id := fmt.Sprintf("cs%d", i)
 		if err := g.AddNode(id); err != nil {

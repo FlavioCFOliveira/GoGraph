@@ -7,8 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildDeleteContractFixture creates a graph with BOTH degree classes in the
@@ -17,7 +16,7 @@ import (
 // multigraph, matching the scenario that hosts the probe.
 func buildDeleteContractFixture(t *testing.T) (*EngineAdapter, *GraphOracle) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	a, o := NewEngineAdapter(cypher.NewEngine(g)), NewGraphOracle()
 	ctx := context.Background()
 	apply := func(query string, params map[string]any) {
@@ -102,7 +101,7 @@ func TestDeleteContract_SensitivityToWrongDegree(t *testing.T) {
 		// An EDGELESS engine paired with a model holding a phantom edge: the
 		// probe picks the phantom-connected node for the reject arm and predicts
 		// a refusal, but the engine — which really has no edge — deletes it.
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		a, o := NewEngineAdapter(cypher.NewEngine(g)), NewGraphOracle()
 		ctx := context.Background()
 		for i, name := range []string{"n1", "n2"} {

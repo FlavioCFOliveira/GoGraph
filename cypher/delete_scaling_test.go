@@ -109,8 +109,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -264,7 +263,7 @@ func allocRatio(v []uint64) float64 {
 // deliberately-degrading control used to prove that the gate can still fire.
 func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade bool) []cycleSample {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -425,7 +424,7 @@ const singleStatementDeleteBudget = 10 * time.Second
 func TestSingleStatementDeleteOfNinetyThousandNodes(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const nodes = 90_000
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -460,7 +459,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 			ctx := context.Background()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				g := lpg.New[string, float64](adjlist.Config{})
+				g := lpgtest.StringFloat64(t)
 				eng := cypher.NewEngine(g)
 				if accumulated > 0 {
 					seedTmp(ctx, b, eng, accumulated, 10_000)
@@ -483,7 +482,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 func BenchmarkCreateRelationships(b *testing.B) {
 	const perStatement = 500
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -510,7 +509,7 @@ func benchDetachDeleteHubs(b *testing.B, hubs, fanIn int) {
 	ctx := context.Background()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 		runStmt(ctx, b, eng, fmt.Sprintf(
 			`UNWIND range(1, %d) AS h CREATE (hub:Hub) WITH hub UNWIND range(1, %d) AS i CREATE (:Leaf)-[:R]->(hub)`,

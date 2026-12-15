@@ -35,8 +35,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -99,7 +99,7 @@ func mixedFilterGraph(t *testing.T) *lpg.Graph[string, float64] {
 		{true, lpg.DateValue(time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC))},
 		{false, lpg.PropertyValue{}},
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, cell := range vals {
 		key := padKey(i)
 		if err := g.AddNode(key); err != nil {

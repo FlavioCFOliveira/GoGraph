@@ -1034,7 +1034,7 @@ func RunBoltDecodePressure(ctx context.Context, seed uint64) (*BoltDecodeEvidenc
 	// The control runs on its own in-memory engine: the arm's claim is about the
 	// CEILING, and giving it a separate graph is what lets the same bytes be
 	// censused on both sides without one arm's node polluting the other's count.
-	ctl, err := NewSimServerInboundBudget(SimEngineForServer(), clock.Real(), boltDecodeControlBudget)
+	ctl, err := NewSimServerInboundBudget(nil, clock.Real(), boltDecodeControlBudget)
 	if err != nil {
 		_ = srv.Close()
 		_ = st.Close()
@@ -1572,7 +1572,7 @@ func boltDecodeCountLabel(c *WireClient, label string) (int, error) {
 // of the reassembly reader, whose own budget breach is NOT the
 // connection-preserving refusal the decode layer's is.
 func RunBoltDecodeSwarm(ctx context.Context, seed uint64) (*BoltDecodeEvidence, error) {
-	srv, err := NewSimServerInboundBudget(SimEngineForServer(), clock.Real(), boltDecodeSwarmBudget)
+	srv, err := NewSimServerInboundBudget(nil, clock.Real(), boltDecodeSwarmBudget)
 	if err != nil {
 		return nil, fmt.Errorf("sim: bolt-decode swarm server: %w", err)
 	}

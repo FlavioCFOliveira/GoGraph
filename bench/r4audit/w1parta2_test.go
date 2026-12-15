@@ -12,7 +12,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -23,7 +22,6 @@ import (
 // all, or whether it must be backed out as inert.
 func TestW1PartA_PlanShapes(t *testing.T) {
 	g := fixture.TestSeedStringGraph(t)
-	g.SetIndexManager(index.NewManager())
 	for i := 0; i < 20000; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -90,7 +88,6 @@ func TestW1PartA_PlanShapes(t *testing.T) {
 func TestW1PartA_MinLabelWriteWin(t *testing.T) {
 	seed := func(n int) *cypher.Engine {
 		g := fixture.TestSeedStringGraph(t)
-		g.SetIndexManager(index.NewManager())
 		for i := 0; i < n; i++ {
 			key := fmt.Sprintf("n%d", i)
 			if err := g.AddNode(key); err != nil {

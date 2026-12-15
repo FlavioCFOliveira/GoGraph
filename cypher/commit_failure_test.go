@@ -1,7 +1,7 @@
 package cypher
 
-// commit_failure_test.go — rmp #2364: the three mutually exclusive commit-time
-// failures of a Result share one field, and their precedence is pinned here.
+// commit_failure_test.go — rmp #2364: a serialization conflict outranks a NOT
+// NULL violation recorded by the same commit.
 
 import (
 	"context"
@@ -9,62 +9,9 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
-
-// TestCommitFailurePrecedence pins the order conflict, then NOT NULL, then WAL,
-// whatever order the failures are recorded in, on both reporting surfaces:
-// Result.Err and the error RunInTx returns.
-func TestCommitFailurePrecedence(t *testing.T) {
-	errConflict := errors.New("conflict")
-	errNotNull := errors.New("not null")
-	errWAL := errors.New("wal")
-	byKind := map[commitFailureKind]error{
-		commitFailConflict: errConflict,
-		commitFailNotNull:  errNotNull,
-		commitFailWAL:      errWAL,
-	}
-	for _, tc := range []struct {
-		name  string
-		order []commitFailureKind
-		want  commitFailureKind
-	}{
-		{"conflict-notnull-wal", []commitFailureKind{commitFailConflict, commitFailNotNull, commitFailWAL}, commitFailConflict},
-		{"wal-notnull-conflict", []commitFailureKind{commitFailWAL, commitFailNotNull, commitFailConflict}, commitFailConflict},
-		{"notnull-conflict", []commitFailureKind{commitFailNotNull, commitFailConflict}, commitFailConflict},
-		{"wal-notnull", []commitFailureKind{commitFailWAL, commitFailNotNull}, commitFailNotNull},
-		{"notnull-wal", []commitFailureKind{commitFailNotNull, commitFailWAL}, commitFailNotNull},
-		{"wal", []commitFailureKind{commitFailWAL}, commitFailWAL},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var r Result
-			for _, k := range tc.order {
-				r.recordCommitFailure(k, byKind[k])
-			}
-			want := byKind[tc.want]
-			if r.commitFail != tc.want {
-				t.Fatalf("kind = %d, want %d", r.commitFail, tc.want)
-			}
-			if got := r.Err(); !errors.Is(got, want) {
-				t.Fatalf("Err() = %v, want %v", got, want)
-			}
-			got := r.commitFailureError()
-			if !errors.Is(got, want) {
-				t.Fatalf("RunInTx error = %v, want one wrapping %v", got, want)
-			}
-			// Only a WAL failure is wrapped; the other two are returned as recorded.
-			if wrapped := got.Error() != want.Error(); wrapped != (tc.want == commitFailWAL) {
-				t.Fatalf("RunInTx error %q: wrapped=%v for kind %d", got, wrapped, tc.want)
-			}
-		})
-	}
-	var none Result
-	if none.commitFailureError() != nil {
-		t.Fatal("a Result with no recorded failure reports one")
-	}
-}
 
 // TestCommitFailure_ConflictOutranksNotNullEndToEnd drives one autocommit
 // statement that both collides with a peer's uncommitted label removal — a
@@ -85,7 +32,7 @@ func TestCommitFailure_ConflictOutranksNotNullEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	run := func(t *testing.T, peer bool, q string) error {
 		t.Helper()
-		eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := NewEngine(lpgtest.StringFloat64(t))
 		for _, s := range []string{constraint, seed} {
 			r, err := eng.RunInTx(ctx, s, nil)
 			if err != nil {

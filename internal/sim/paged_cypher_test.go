@@ -10,6 +10,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -39,7 +40,11 @@ func openSimPagedEngine(t *testing.T, d *SimDisk) *simPagedEngine {
 		defer cancel()
 		_ = g.Close(cctx) // cleanup after a failure: the failure is the report
 	})
-	st, err := pagedcommit.NewStore(g, txn.Options[string, float64]{
+	lg, err := lpg.NewWithBackend[string, float64](g)
+	if err != nil {
+		t.Fatalf("lpg.NewWithBackend: %v", err)
+	}
+	st, err := pagedcommit.NewStore(lg, txn.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
 	}, 0)

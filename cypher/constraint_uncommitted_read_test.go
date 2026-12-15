@@ -38,8 +38,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countQ runs a counting query and returns its single integer column.
@@ -85,7 +84,7 @@ func countQ(t *testing.T, ctx context.Context, eng *cypher.Engine, q string) int
 // :Acct violates NOT NULL(Acct.email). Before the fix T1 saw T2's uncommitted 'x',
 // accepted, and left a durable violation behind after T2's rollback.
 func TestConstraint_NotNullCheck_IgnoresUncommittedWrites(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	mustRun := func(q string) {
@@ -164,7 +163,7 @@ func TestConstraint_NotNullCheck_IgnoresUncommittedWrites(t *testing.T) {
 // simply ignored unpublished versions would break this — the check must resolve
 // through the transaction's OWN id, seeing its own writes and nobody else's.
 func TestConstraint_NotNullCheck_SeesItsOwnWrites(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	res, err := eng.RunInTx(ctx, `CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`, nil)

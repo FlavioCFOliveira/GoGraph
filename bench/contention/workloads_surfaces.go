@@ -40,7 +40,7 @@ const maxWorkers = 4096
 // client reads EOF) and the run fails; maxWorkers leaves every rung at least a
 // fourfold margin for slots awaiting release.
 func newSharedSimServer() (*sim.SimServer, error) {
-	return sim.NewSimServer(sim.SimEngineForServer(), clock.Real(),
+	return sim.NewSimServer(nil, clock.Real(),
 		sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxWorkers))
 }
 

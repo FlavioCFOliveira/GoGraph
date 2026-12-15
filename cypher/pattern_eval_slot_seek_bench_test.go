@@ -15,8 +15,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hubSourceGraph builds entities entities, each awarded perEntity contracts
@@ -25,7 +25,7 @@ import (
 // cpvs :CPV nodes before its award, so a contract's award is its last slot.
 func hubSourceGraph(tb testing.TB, entities, perEntity, cpvs int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	e := NewEngine(g)
 	for _, q := range []string{
 		fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:Entity {key: i})", entities-1),
@@ -51,7 +51,7 @@ func BenchmarkIncomingPredicateHubSources(b *testing.B) {
 // 2j (mod entities), so some awards go to an invited entity and most do not.
 func invitedGraph(tb testing.TB, entities, contracts int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	e := NewEngine(g)
 	for _, q := range []string{
 		fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:Entity {key: i})", entities-1),

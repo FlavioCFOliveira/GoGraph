@@ -2,7 +2,7 @@ package main
 
 // paged.go — the paged-engine scenarios of the crash battery (sprint 382 task
 // 3480). Each workload opens a disk-primary store with store.OpenPaged (or
-// builds one with store/bulk, or migrates a legacy one with internal/migrate)
+// builds one with store/bulk)
 // and dies by SIGKILL at a crashpoint selected by GOGRAPH_CRASH_AT, optionally
 // after GOGRAPH_CRASH_AFTER hits. The parent (internal/crashinject/paged_test.go)
 // recovers the directory in-process and holds it to the oracle below.
@@ -51,11 +51,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
-	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -71,7 +69,6 @@ const (
 	workloadPagedPurge    = "paged-purge"
 	workloadPagedAbort    = "paged-abort"
 	workloadPagedBulk     = "paged-bulk"
-	workloadPagedMigrate  = "paged-migrate"
 )
 
 // Crashpoints owned by the helper. The data-file write hook calls the first
@@ -282,12 +279,8 @@ func runPaged(dir, w string) {
 	e := readPagedEnv()
 	sdir := filepath.Join(dir, pagedStoreDir)
 	ctx := context.Background()
-	switch w {
-	case workloadPagedBulk:
+	if w == workloadPagedBulk {
 		runPagedBulk(ctx, sdir, e)
-		return
-	case workloadPagedMigrate:
-		runPagedMigrate(ctx, sdir, e)
 		return
 	}
 	hfs := &hookFS{FS: pagefile.NewOSFS(nil), torn: e.torn}
@@ -479,71 +472,4 @@ func runPagedBulk(ctx context.Context, dir string, e pagedEnv) {
 		log.Fatalf("bulk build: %v", err)
 	}
 	fmt.Printf("runPagedBulk: completed without crash (GOGRAPH_CRASH_AT=%s)\n", os.Getenv(crashpoint.EnvCrashAt))
-}
-
-// runPagedMigrate writes e.txs groups into a legacy (snapshot + WAL) store in
-// dir — half before a legacy checkpoint, half in the WAL tail — and migrates
-// it; the migration crashpoints fire inside. Every group is announced ACK once
-// its legacy commit returned.
-func runPagedMigrate(ctx context.Context, dir string, e pagedEnv) {
-	codec, wcodec := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
-	// dir is GOGRAPH_CRASH_DIR/store: the harness's own temporary directory.
-	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // G703: test-owned directory from the harness, not user input
-		log.Fatalf("mkdir: %v", err)
-	}
-	o, err := legacystore.OpenCtx(ctx, dir, legacystore.Options[string, float64]{Codec: codec, WeightCodec: wcodec})
-	if err != nil {
-		log.Fatalf("open legacy store: %v", err)
-	}
-	g, st := o.Graph(), o.Store()
-	commit := func(id int64) {
-		announce("TRY %d", id)
-		tx := st.Begin()
-		must := func(err error) {
-			if err != nil {
-				log.Fatalf("legacy group %d: %v", id, err)
-			}
-		}
-		for j := range 3 {
-			k := pagedKey(id, j)
-			must(tx.AddNode(k))
-			must(tx.SetNodeLabel(k, "T"))
-			must(tx.SetNodeProperty(k, "j", lpg.Int64Value(int64(j))))
-			must(tx.SetNodeProperty(k, "pad", lpg.StringValue(pagedPad(id, j, e.pad))))
-			must(tx.SetNodeProperty(k, "tx", lpg.Int64Value(id)))
-		}
-		for j := range 2 {
-			src, dst := pagedKey(id, j), pagedKey(id, j+1)
-			h := g.NextEdgeHandle()
-			must(tx.AddEdgeWithHandle(src, dst, float64(id), h))
-			must(tx.SetEdgeLabelByHandle(src, dst, h, "R"))
-			must(tx.SetEdgePropertyByHandle(src, dst, h, "tx", lpg.Int64Value(id)))
-		}
-		must(tx.Commit())
-		announce("ACK %d", id)
-	}
-	half := int64(e.txs) / 2
-	for id := int64(1); id <= half; id++ {
-		commit(id)
-	}
-	var unused sync.Mutex
-	cp := checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, g, o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](st.RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](codec),
-		checkpoint.WithWeightCodec[string, float64](wcodec))
-	if err := cp.RunCheckpoint(); err != nil {
-		log.Fatalf("legacy checkpoint: %v", err)
-	}
-	for id := half + 1; id <= int64(e.txs); id++ {
-		commit(id)
-	}
-	if err := o.Close(); err != nil {
-		log.Fatalf("close legacy store: %v", err)
-	}
-	if _, err := migrate.Migrate(ctx, migrate.Config[string, float64]{
-		Codec: codec, WeightCodec: wcodec, Dir: dir, MemoryBytes: migrate.MinMemoryBytes,
-	}); err != nil {
-		log.Fatalf("migrate: %v", err)
-	}
-	fmt.Printf("runPagedMigrate: completed without crash (GOGRAPH_CRASH_AT=%s)\n", os.Getenv(crashpoint.EnvCrashAt))
 }

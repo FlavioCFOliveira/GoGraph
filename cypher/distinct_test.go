@@ -18,15 +18,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newColorGraph creates a graph with duplicate color property values:
 // 3 × "red", 2 × "blue", 1 × "green".
 func newColorGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -158,7 +158,7 @@ func TestDistinct_RowCountReduction(t *testing.T) {
 // every name is unique returns the same row count as without DISTINCT.
 func TestDistinct_NoEffect(t *testing.T) {
 	// Use a fresh graph with 4 nodes carrying distinct names.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestPlannerLabelScan_LabeledQueryUsesLabelScan verifies that a MATCH with a
@@ -58,7 +57,7 @@ func TestPlannerLabelScan_NotAllNodesScan(t *testing.T) {
 func TestPlannerLabelScan_UnlabeledQueryUsesAllNodesScan(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Add a bare node with no label so the planner cannot use a label scan.
@@ -81,7 +80,7 @@ func TestPlannerLabelScan_UnlabeledQueryUsesAllNodesScan(t *testing.T) {
 func TestPlannerLabelScan_MultiLabelEachUsesLabelScan(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Seed both labels via direct LPG API.

@@ -80,8 +80,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -105,7 +105,7 @@ func shareUserID(i int) string { return fmt.Sprintf("%024x", i) }
 // newShareRig builds the USER/KNOWS population and the USER(id) index.
 func newShareRig(tb testing.TB) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	eng := NewEngine(g)
 	for i := 0; i < shareUsers; i++ {
 		key := fmt.Sprintf("u%d", i)

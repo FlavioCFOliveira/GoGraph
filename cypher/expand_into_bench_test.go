@@ -23,8 +23,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // expandIntoNodes and expandIntoDegree size the fixture. A meaningful out-degree is the
@@ -40,7 +40,7 @@ const (
 // (i+1), (i+2), ..., (i+degree) modulo the population.
 func seedExpandIntoGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, expandIntoNodes)
 	for i := 0; i < expandIntoNodes; i++ {
 		k := "n" + strconv.Itoa(i)

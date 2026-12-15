@@ -22,14 +22,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildLongPath builds a directed path v0→v1→…→v{n-1} (n nodes, n-1 edges).
 func buildLongPath(tb testing.TB, n int) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range n {
 		key := fmt.Sprintf("v%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -126,7 +125,7 @@ func TestVarlenPlan_PnBoundedHops(t *testing.T) {
 func TestVarlenPlan_PnExplainNoExecution(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const n = 1000
 	for i := range n {
 		key := fmt.Sprintf("lp%d", i)

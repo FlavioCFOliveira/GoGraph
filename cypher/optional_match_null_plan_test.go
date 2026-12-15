@@ -28,8 +28,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newOptionalMatchEngine returns an engine loaded with:
@@ -38,7 +37,7 @@ import (
 //	(:Person {name:'carol'})   (isolated, no outgoing KNOWS)
 func newOptionalMatchEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	runSetup(t, eng, `CREATE (:Person {name: 'alice'})-[:KNOWS]->(:Person {name: 'bob'})`)
 	runSetup(t, eng, `CREATE (:Person {name: 'carol'})`)
@@ -133,7 +132,7 @@ func TestOptionalMatchNullPlan_NullPropagation(t *testing.T) {
 func TestOptionalMatchNullPlan_AllIsolated(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, name := range []string{"x", "y", "z"} {
 		runSetup(t, eng, fmt.Sprintf(`CREATE (:Person {name: '%s'})`, name))

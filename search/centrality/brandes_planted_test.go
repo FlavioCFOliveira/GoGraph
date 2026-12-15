@@ -5,7 +5,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -31,11 +31,12 @@ func TestBetweenness_PlantedBoundary(t *testing.T) {
 
 	g, err := shapegen.PlantedPartition(k, blockSize, pInPercent, pOutPercent, seed).
 		Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("PlantedPartition.Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
 	bc := Betweenness(c)
 
 	type classified struct {
@@ -49,7 +50,7 @@ func TestBetweenness_PlantedBoundary(t *testing.T) {
 	// block_id property and decide whether any neighbour belongs to a
 	// different block (boundary) or all neighbours share the same
 	// block (internal).
-	a.Mapper().Walk(func(nid graph.NodeID, key int) bool {
+	a.Walk(func(nid graph.NodeID, key int) bool {
 		prop, ok := g.GetNodeProperty(key, "block_id")
 		if !ok {
 			t.Errorf("node key %d has no block_id property", key)
@@ -60,7 +61,7 @@ func TestBetweenness_PlantedBoundary(t *testing.T) {
 		boundary := false
 		// The undirected neighbourhood: the symmetric CSR holds both arcs.
 		for nbrID := range c.NeighboursByID(nid) {
-			nbr, _ := a.Mapper().Resolve(nbrID)
+			nbr, _ := a.Resolve(nbrID)
 			nbrProp, nbrOK := g.GetNodeProperty(nbr, "block_id")
 			if !nbrOK {
 				continue

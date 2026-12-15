@@ -55,9 +55,9 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLabelConflictGraph builds an in-memory engine over a graph the caller keeps a
@@ -65,7 +65,7 @@ import (
 // the setup statements, each in its own transaction.
 func newLabelConflictGraph(t *testing.T, setup ...string) (*lpg.Graph[string, float64], *cypher.Engine, context.Context) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for _, q := range setup {

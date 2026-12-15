@@ -70,8 +70,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode is the
@@ -94,7 +94,7 @@ func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
 					detachRollbackOutcome(aCommits), detachRollbackOutcome(bCommits),
 					map[bool]string{true: "A-finishes-first", false: "B-finishes-first"}[aFirst])
 				t.Run(name, func(t *testing.T) {
-					g := lpg.New[string, float64](adjlist.Config{})
+					g := lpgtest.StringFloat64(t)
 					eng := cypher.NewEngine(g)
 					if _, err := eng.RunInTxAny(ctx,
 						"CREATE (:P {n:'K'})-[:R]->(:P {n:'X'}), (:P {n:'C'})", nil); err != nil {

@@ -23,7 +23,7 @@ import (
 // constraint can be re-created cleanly.
 func TestRegression_DropConstraintByNameDropsConstraint(t *testing.T) {
 	t.Parallel()
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

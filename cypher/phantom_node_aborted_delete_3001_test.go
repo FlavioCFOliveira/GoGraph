@@ -14,8 +14,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestReadTx_RolledBackDeleteOfYoungNodeStaysInvisible_3001(t *testing.T) {
@@ -28,7 +27,7 @@ func TestReadTx_RolledBackDeleteOfYoungNodeStaysInvisible_3001(t *testing.T) {
 		{"detach delete then create", []string{"MATCH (h:Hub {id:9}) DETACH DELETE h", "CREATE (:Hub {id:9})"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			t.Cleanup(func() { _ = eng.Close() })
 			run := func(q string) {

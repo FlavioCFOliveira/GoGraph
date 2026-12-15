@@ -62,8 +62,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -162,7 +161,7 @@ func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Du
 // at least doubles, so the gate reaches its size in two statements on any host.
 func cutUntilLarge(t *testing.T) cutRun {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	eng := cypher.NewEngine(g)
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)

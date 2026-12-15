@@ -29,8 +29,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newMergeProbeBenchEngine seeds pop nodes labelled :L carrying a key k — the
@@ -39,7 +39,7 @@ import (
 // which is the documented way to populate a graph that is indexed afterwards.
 func newMergeProbeBenchEngine(b *testing.B, pop int, stringKey bool, ddl string) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < pop; i++ {
 		n := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(n); err != nil {

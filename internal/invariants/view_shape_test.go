@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/invariants"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -50,7 +50,7 @@ func apply(t *testing.T, r *rand.Rand, oracle *lpg.Graph[string, int64], g *page
 		}
 	}
 	keys := []string{}
-	oracle.AdjList().Mapper().Walk(func(_ graph.NodeID, n string) bool { keys = append(keys, n); return true })
+	lpgtest.Project(t, oracle).Walk(func(_ graph.NodeID, n string) bool { keys = append(keys, n); return true })
 	for range edges {
 		s, d := keys[r.IntN(len(keys))], keys[r.IntN(len(keys))]
 		if err := oracle.AddEdge(s, d, 1); err != nil {
@@ -70,7 +70,7 @@ func TestAssertViewShapeEqual_PinnedPagedSnapshot(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	r := rand.New(rand.NewPCG(3474, 1)) //nolint:gosec // G404: a seeded, reproducible workload, not a secret
-	oracle := lpg.New[string, int64](adjlist.Config{})
+	oracle := lpgtest.StringInt64(t)
 	g := openPaged(t)
 	apply(t, r, oracle, g, 12, 40)
 	pinned, err := g.View(ctx)

@@ -314,6 +314,51 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 	}
 }
 
+// Nodes implements graph.View: every node at the view's snapshot that has a
+// user key, with its node id, in ascending id order (one node scan). Nodes
+// without a user key are skipped, as [ReadView.Neighbours] skips them. A
+// failed read, the cancellation of ctx or a revoked snapshot stops the
+// iteration and is reported by [ReadView.Err].
+func (v *ReadView[N, W]) Nodes(ctx context.Context) iter.Seq2[graph.NodeID, N] {
+	return func(yield func(graph.NodeID, N) bool) {
+		if err := v.check(ctx); err != nil {
+			v.PagedReadFailed(err)
+			return
+		}
+		cur := v.g.c.Kernel.NodeCursor()
+		defer cur.Close()
+		cur.Scan(ctx, v.Snapshot(), 0, 0)
+		for i := 0; cur.Next(); i++ {
+			if i%scanCheckEvery == scanCheckEvery-1 {
+				if err := v.check(ctx); err != nil {
+					v.PagedReadFailed(err)
+					return
+				}
+			}
+			id := cur.ID()
+			key, keyed, err := v.g.keys.KeyOf(ctx, id)
+			if err != nil {
+				v.PagedReadFailed(err)
+				return
+			}
+			if !keyed {
+				continue
+			}
+			if !yield(graph.NodeID(id), key) {
+				return
+			}
+		}
+		if err := cur.Err(); err != nil {
+			v.PagedReadFailed(err)
+			return
+		}
+		// A revocation after the last read makes what was yielded inexact.
+		if err := v.checkRevoked(); err != nil {
+			v.PagedReadFailed(err)
+		}
+	}
+}
+
 // weightOf decodes the weight of the traversal cursor's relationship: from
 // the D18 copy in the adjacency entry when the store keeps one, else from the
 // relationship record (opening *rc on first use).

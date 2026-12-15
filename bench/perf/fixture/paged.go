@@ -41,7 +41,11 @@ func NewGraph[N comparable, W any](ctx context.Context, codec txn.Codec[N], weig
 	if err != nil {
 		return nil, fmt.Errorf("fixture: open paged graph: %w", err)
 	}
-	return pg.LPG(), nil
+	g, err := lpg.NewWithBackend[N, W](pg)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("fixture: wrap paged graph: %w", err), pg.Close(ctx))
+	}
+	return g, nil
 }
 
 // NewStringGraph is NewGraph for the node and weight types every fixture
@@ -191,8 +195,8 @@ func TestSeedStringGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	return TestGraph[string, float64](tb, txn.NewStringCodec(), txn.NewFloat64WeightCodec(), &paged.Options{CheckpointInterval: time.Second})
 }
 
-// PagedOf returns the paged engine behind g, or nil when g is not backed by
-// it (a graph built by lpg.New).
+// PagedOf returns the paged engine behind g, or nil when g's backend is
+// another implementation of lpg.Backend.
 func PagedOf[N comparable, W any](g *lpg.Graph[N, W]) *paged.Graph[N, W] {
 	pg, _ := g.Backend().(*paged.Graph[N, W])
 	return pg

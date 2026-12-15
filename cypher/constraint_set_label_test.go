@@ -57,15 +57,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLabelConstraintEngine builds an in-memory engine and runs the supplied
 // setup statements, each in its own transaction.
 func newLabelConstraintEngine(t *testing.T, setup ...string) (*cypher.Engine, context.Context) {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	for _, q := range setup {
 		mustRunTx(t, ctx, eng, q)

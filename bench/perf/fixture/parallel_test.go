@@ -2,11 +2,9 @@ package fixture
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -73,15 +71,5 @@ func TestLogicalDistinguishesParallelEdges(t *testing.T) {
 	}
 	if ba := logical(t, parallelPair(t, 2005, 2001)); ba != ab {
 		t.Errorf("parallel edges {2001, 2005} inserted in the other order: fingerprint %d, want %d", ba, ab)
-	}
-}
-
-// TestLogicalRefusesALegacyGraph: Logical reads the paged store only.
-func TestLogicalRefusesALegacyGraph(t *testing.T) {
-	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
-	t.Cleanup(func() { _ = g.Close() }) // in-memory legacy graph; nothing to persist
-	if _, err := Logical(g); !errors.Is(err, ErrNotPaged) {
-		t.Fatalf("Logical(legacy) = %v, want ErrNotPaged", err)
 	}
 }

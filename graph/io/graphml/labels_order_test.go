@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestWriteWithProps_ManyLabelsByteReproducible pins the label half of the
@@ -16,7 +15,7 @@ import (
 // labels are now sorted, as the property keys already were.
 func TestWriteWithProps_ManyLabelsByteReproducible(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.AddNode("n"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

@@ -36,8 +36,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -80,7 +80,7 @@ func shapeIdentityGraph(t *testing.T) *lpg.Graph[string, float64] {
 		{true, lpg.DateValue(day)},
 		{false, lpg.PropertyValue{}}, // absent v → NULL
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, len(vals))
 	for i, cell := range vals {
 		k := fmt.Sprintf("s%03d", i)

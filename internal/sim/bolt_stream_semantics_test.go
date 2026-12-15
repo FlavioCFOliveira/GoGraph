@@ -202,7 +202,7 @@ func TestBoltStreamSemantics_Determinism(t *testing.T) {
 func TestBoltStreamSemantics_QIDIsNotRoutable(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestBoltStreamSemantics_InFlightCapIsTheOnlyDifference(t *testing.T) {
 	// reply to the cycle that would exceed a cap of boltStreamInFlightCap.
 	script := func(t *testing.T, cap int) any {
 		t.Helper()
-		srv, err := NewSimServerInFlight(SimEngineForServer(), clock.Real(), cap)
+		srv, err := NewSimServerInFlight(nil, clock.Real(), cap)
 		if err != nil {
 			t.Fatalf("NewSimServerInFlight(%d): %v", cap, err)
 		}
@@ -413,7 +413,7 @@ func TestBoltStreamSemantics_InFlightCapIsTheOnlyDifference(t *testing.T) {
 func TestBoltStreamSemantics_IgnoredIsNotAnAcknowledgement(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

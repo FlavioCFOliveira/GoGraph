@@ -24,8 +24,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreateIndexEmptyGraph_IntegerParamMatches is the #1983 repro: CREATE INDEX
@@ -35,7 +34,7 @@ func TestCreateIndexEmptyGraph_IntegerParamMatches(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// CREATE INDEX over the EMPTY graph — the hash index defaults to string-keyed.
@@ -84,7 +83,7 @@ func TestCreateIndexEmptyGraph_IntegerParamMatches_WhereForm(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(ctx, `CREATE INDEX l_p2 FOR (n:L) ON (n.p)`, nil)

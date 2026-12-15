@@ -7,9 +7,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // parityFixtureNodes is the fixture population: above the engine's range-seek
@@ -23,8 +21,7 @@ const parityFixtureNodes = 1500
 // with the given engine options.
 func newParityEngine(t *testing.T, opts *cypher.EngineOptions) *EngineAdapter {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, *opts)
 	ctx := context.Background()
 	for i := 0; i < parityFixtureNodes; i++ {

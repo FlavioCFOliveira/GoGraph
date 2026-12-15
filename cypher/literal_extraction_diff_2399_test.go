@@ -12,8 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/tck"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // AC2 of rmp #2399: plan-cache literal extraction is RESULT-IDENTICAL. Each test
@@ -83,7 +82,7 @@ var diffWrites = regexp.MustCompile(`(?i)\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|
 
 func diffEngine(t *testing.T, extraction bool) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	e.literalExtractionOff = !extraction
 	if o := litRun(context.Background(), e, diffSeed, nil); o.err != nil {
 		t.Fatalf("seed: %v", o.err)

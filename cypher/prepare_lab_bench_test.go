@@ -53,8 +53,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // labCorpusPath is cypher/parser/testdata/examples-corpus.json seen from this
@@ -92,8 +91,8 @@ func labBenchName(id string) string { return strings.ReplaceAll(id, "/", "-") }
 // measurement. They are not entirely absent from it: compilePlanCacheEntry
 // consults the index manager to infer parameter types, and an empty graph has
 // no indexes, which is stated as a limit of the method.
-func newLabEngine() *Engine {
-	return NewEngine(lpg.New[string, float64](adjlist.Config{}))
+func newLabEngine(tb testing.TB) *Engine {
+	return NewEngine(lpgtest.StringFloat64(tb))
 }
 
 // Sinks. Assigned from every benchmark body so the compiler cannot delete the
@@ -111,7 +110,7 @@ var (
 func BenchmarkPrepareCold(b *testing.B) {
 	for _, s := range loadLabCorpus(b) {
 		b.Run(labBenchName(s.ID), func(b *testing.B) {
-			e := newLabEngine()
+			e := newLabEngine(b)
 			// Warm the process-wide ANTLR ATN for this statement's token paths,
 			// and fail rather than benchmark a failing compilation.
 			key := s.Text
@@ -139,7 +138,7 @@ func BenchmarkPrepareCold(b *testing.B) {
 func BenchmarkPrepareWarm(b *testing.B) {
 	for _, s := range loadLabCorpus(b) {
 		b.Run(labBenchName(s.ID), func(b *testing.B) {
-			e := newLabEngine()
+			e := newLabEngine(b)
 			if _, _, err := e.parseAndAnalyse(s.Text); err != nil {
 				b.Fatalf("%s (%s): %v", s.ID, s.Source, err)
 			}
@@ -179,7 +178,7 @@ func BenchmarkStageSema(b *testing.B) {
 // statement must compile to a plan-cache entry, otherwise BenchmarkPrepareCold
 // would be measuring a failure.
 func TestPrepareLabCorpusCompiles(t *testing.T) {
-	e := newLabEngine()
+	e := newLabEngine(t)
 	for _, s := range loadLabCorpus(t) {
 		key := s.Text
 		if stripped, _, ok := parser.StripLiterals(key); ok {

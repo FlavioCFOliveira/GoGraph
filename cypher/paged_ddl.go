@@ -262,7 +262,7 @@ func pagedKindOfExec(k exec.ConstraintKind) pagedindex.ConstraintKind {
 // records its definition, then invalidates the cached plans. An index already
 // registered under p's name is left as it is.
 func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
-	idxMgr := e.g.IndexManager()
+	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(p.Name); err == nil {
 		// The graph's index manager is shared by every engine over the
 		// graph: another engine registered the descriptor. Record the
@@ -276,7 +276,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 	view := e.g.ReadAt(nil)
 	if p.Entity == ir.EntityRelationship {
 		kind := relKindOfIR(p.Type)
-		if err := idxMgr.CreateIndex(p.Name, newRelIndex(e.g, kind, p.Label, p.Property)); err != nil {
+		if err := idxMgr.CreateIndex(p.Name, newRelIndex(kind, p.Label, p.Property)); err != nil {
 			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 		}
 		e.recordPagedIndexDef(p)
@@ -336,7 +336,7 @@ func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
 // its numeric companion when no other index covers the pair, and reports
 // whether one was registered.
 func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
-	idxMgr := e.g.IndexManager()
+	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(name); err != nil {
 		// Another engine over the graph dropped the shared descriptor: only
 		// this engine's own definition remains to forget.
@@ -362,10 +362,9 @@ func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
 // No value set is seeded: the store enforces the constraint, and the paged
 // write path passes no registry.
 func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind exec.ConstraintKind, ptype string) error {
-	defer e.syncConstraintCount()
 	if kind == exec.ConstraintUnique {
 		backing := exec.UniqueIndexName(label, prop)
-		if _, err := e.g.IndexManager().GetIndex(backing); err == nil {
+		if _, err := e.idxMgr.GetIndex(backing); err == nil {
 			// The backing descriptor is in the graph's shared index manager
 			// (another engine over the graph registered it): register this
 			// engine's own constraint entry only.
@@ -377,7 +376,7 @@ func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind
 			return nil
 		}
 	}
-	op := exec.NewCreateConstraintOp(name, label, prop, kind, true, e.g.IndexManager(), e.constraintReg, e.ClearPlanCache).
+	op := exec.NewCreateConstraintOp(name, label, prop, kind, true, e.idxMgr, e.constraintReg, e.ClearPlanCache).
 		WithPropertyType(ptype)
 	if kind == exec.ConstraintUnique {
 		if b, err := newBoundNodeHashIndex(e.g.ReadAt(nil), label, prop); err == nil {
@@ -488,7 +487,7 @@ func (e *Engine) createPagedIndex(ctx context.Context, pg *paged.Graph[string, f
 		}
 		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, fmt.Errorf("%w: %q", index.ErrIndexExists, p.Name))
 	}
-	if _, err := e.g.IndexManager().GetIndex(p.Name); err == nil {
+	if _, err := e.idxMgr.GetIndex(p.Name); err == nil {
 		return exists()
 	}
 	def, found, err := pagedSchemaByName(ctx, pg, record.SchemaIndex, p.Name)
@@ -546,10 +545,10 @@ func (e *Engine) dropPagedIndex(ctx context.Context, pg *paged.Graph[string, flo
 	if err != nil {
 		return nil, fmt.Errorf("exec: DropIndex %q: %w", p.Name, err)
 	}
-	if _, cerr := e.g.IndexManager().GetIndex(p.Name); cerr != nil && !found {
+	if _, cerr := e.idxMgr.GetIndex(p.Name); cerr != nil && !found {
 		// Neither catalogued nor stored: the operator's own IF EXISTS / not
 		// found outcome, with its error shape and no counter (rmp #2818).
-		return e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, e.g.IndexManager(), e.ClearPlanCache), nil)
+		return e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, e.idxMgr, e.ClearPlanCache), nil)
 	}
 	if err := e.lockSchemaForDDL(ctx); err != nil {
 		return nil, err
@@ -637,11 +636,11 @@ func (e *Engine) dropPagedConstraint(ctx context.Context, pg *paged.Graph[string
 	if !found {
 		// Not stored: the catalogue's own outcome (IF EXISTS, not found).
 		defer e.schemaGate.StrongUnlock()
-		return e.dropConstraintLocked(ctx, p, e.g.IndexManager(), nil)
+		return e.dropConstraintLocked(ctx, p, e.idxMgr)
 	}
 	q := *p
 	q.IfExists = true // stored but possibly not catalogued here
-	r, cerr := e.dropConstraintLocked(ctx, &q, e.g.IndexManager(), nil)
+	r, cerr := e.dropConstraintLocked(ctx, &q, e.idxMgr)
 	e.schemaGate.StrongUnlock()
 	if r != nil {
 		_ = r.Close() // the catalogue step's own result; the statement's is built below

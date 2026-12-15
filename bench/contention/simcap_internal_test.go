@@ -51,7 +51,7 @@ func holdConnections(t *testing.T, srv *sim.SimServer, n int) int {
 // "sim: handshake read: EOF" (rmp #3276).
 func TestSharedSimServerHoldsBeyondTopRung(t *testing.T) {
 	const top = 1024
-	def, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+	def, err := sim.NewSimServer(nil, clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 	if err != nil {
 		t.Fatal(err)
 	}

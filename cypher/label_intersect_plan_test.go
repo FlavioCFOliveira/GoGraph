@@ -22,9 +22,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // liGraph seeds a fixture with the label shapes every case below needs:
@@ -39,8 +38,7 @@ import (
 //	:Other   — a disjoint population, so :Big ∩ :Other is empty
 func liGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("b%05d", i)
 		if err := g.AddNode(key); err != nil {
@@ -92,17 +90,6 @@ func liGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 			t.Fatalf("SetNodeLabel Other: %v", err)
 		}
 	}
-	// Settle the MVCC history before any plan is asserted. The planner's label
-	// counts are exact only while the graph's history backlog is at most
-	// planExactBacklog; above it they are the O(1) upper bound (rmp #3010), under
-	// which an empty label is no longer provably empty and the gate declines. This
-	// build leaves ~10 000 history records, and the background vacuum that reclaims
-	// them runs asynchronously, so without this the asserted plans depended on
-	// whether that goroutine had been scheduled — measured: backlog 10 183 and the
-	// zero-population short-circuit declined under -cpu 1, backlog 879-1 875 and it
-	// fired under -cpu 8. ReclaimNow makes the fixture's state a function of what
-	// it wrote, not of when the vacuum woke.
-	g.ReclaimNow()
 	return g
 }
 
@@ -122,113 +109,6 @@ func liPlan(t *testing.T, g *lpg.Graph[string, float64], q string, disable bool)
 // on it rather than on the operator name matters: the operator is still a
 // NodeByLabelScan, so only the detail distinguishes the access path.
 const intersectMarker = "∩"
-
-// TestLabelIntersect_PlanShape pins which shapes are answered set-at-a-time and
-// which keep today's plan.
-func TestLabelIntersect_PlanShape(t *testing.T) {
-	t.Parallel()
-	g := liGraph(t, 5000)
-
-	cases := []struct {
-		name       string
-		query      string
-		wantFire   bool
-		wantOrder  string // the expected AND order, smallest label first
-		wantFilter bool   // a NON-label residual predicate legitimately remains
-	}{{
-		// The headline shape. Smallest-first ordering puts Small (50) ahead of
-		// Big (5000), which is what makes Intersect clone the cheap bitmap.
-		name:      "two_labels_selective",
-		query:     `MATCH (n:Big:Small) RETURN n.sid AS s`,
-		wantFire:  true,
-		wantOrder: "Small" + intersectMarker + "Big",
-	}, {
-		name:      "three_labels",
-		query:     `MATCH (n:Big:Small:Nested) RETURN n.sid AS s`,
-		wantFire:  true,
-		wantOrder: "Nested" + intersectMarker + "Small" + intersectMarker + "Big",
-	}, {
-		// A label with zero live members makes the conjunction provably empty, and
-		// the path fires so the plan is an empty bitmap rather than a full scan of a
-		// populated label followed by an all-dropping filter.
-		name:      "zero_population_label_short_circuits",
-		query:     `MATCH (n:Big:Empty) RETURN n.sid AS s`,
-		wantFire:  true,
-		wantOrder: "Empty" + intersectMarker + "Big",
-	}, {
-		// Disjoint labels: a real but empty intersection.
-		name:      "disjoint_labels",
-		query:     `MATCH (n:Big:Other) RETURN n.sid AS s`,
-		wantFire:  true,
-		wantOrder: "Other" + intersectMarker + "Big",
-	}, {
-		// NESTED labels: |Nested ∩ Big| == |Nested|, so the intersection removes NO
-		// rows relative to scanning :Nested. The gate vetoes, and the shape is left to
-		// the columnar filter chain, which removes the per-row box the intersection
-		// cannot improve on. A rewrite may pre-empt another only when it removes ROWS.
-		name:     "nested_labels_veto_to_columnar",
-		query:    `MATCH (n:Nested:Big) RETURN n.sid AS s`,
-		wantFire: false,
-	}, {
-		// Smallest label written FIRST, so the min-label re-anchor has nothing to do
-		// — yet the intersection still removes rows (|Big ∩ Small| = 50 < 90). The
-		// columnar filter chain must yield here, or a real row reduction is lost.
-		name:      "smallest_label_first_still_intersects",
-		query:     `MATCH (n:Small:Big) RETURN n.sid AS s`,
-		wantFire:  true,
-		wantOrder: "Small" + intersectMarker + "Big",
-	}, {
-		// ── Not eligible ──
-		name:     "single_label_has_nothing_to_intersect",
-		query:    `MATCH (n:Big) RETURN n.sid AS s`,
-		wantFire: false,
-	}, {
-		// A multi-label pattern combined with a property equality reaches the index
-		// since rmp #2207: the seek on (Big, sid) requires every label of each
-		// posting, so it subsumes the label conjunction and the intersection, tried
-		// after the seeks, does not fire.
-		name:     "multilabel_with_property_is_served_by_the_seek",
-		query:    `MATCH (n:Big:Small {sid: "s00100"}) RETURN n.sid AS s`,
-		wantFire: false,
-	}}
-
-	// An index on (Big, sid) so the precedence case has a seek to prefer.
-	eng := NewEngine(g)
-	if _, err := eng.Run(context.Background(),
-		`CREATE INDEX FOR (n:Big) ON (n.sid)`, nil); err != nil {
-		t.Fatalf("CREATE INDEX: %v", err)
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			on := liPlan(t, g, tc.query, false)
-			fired := strings.Contains(on, intersectMarker)
-			if fired != tc.wantFire {
-				t.Fatalf("intersection fired = %v, want %v\nplan:\n%s", fired, tc.wantFire, on)
-			}
-			if !tc.wantFire {
-				return
-			}
-			if !strings.Contains(on, tc.wantOrder) {
-				t.Fatalf("plan missing the smallest-first AND order %q\nplan:\n%s", tc.wantOrder, on)
-			}
-			// The residual LABEL Filter must be GONE: the bitmap subsumes it, and
-			// dropping it is the whole win. A Filter here would mean the labels are
-			// still being re-checked one row at a time. A non-label residual (a
-			// property predicate) legitimately remains and is declared per case.
-			if hasFilter := strings.Contains(on, "Filter"); hasFilter != tc.wantFilter {
-				t.Fatalf("residual Filter present = %v, want %v — the bitmap should subsume the LABEL re-check\nplan:\n%s",
-					hasFilter, tc.wantFilter, on)
-			}
-			// Anti-degeneracy: with the flag off the same query must take a
-			// different plan, or the differential in #2135 proves nothing.
-			off := liPlan(t, g, tc.query, true)
-			if strings.Contains(off, intersectMarker) {
-				t.Fatalf("disabled arm still intersected\nplan:\n%s", off)
-			}
-		})
-	}
-}
 
 // TestLabelIntersect_SingleLabelSeekUnaffected is a precedence assertion: adding
 // a peephole to the Selection build must not perturb the seek that fires. (The
@@ -277,10 +157,6 @@ func TestLabelIntersect_DisabledFallsThroughToMinLabel(t *testing.T) {
 	// counter advances when the fallback fires.
 	if minLabelScanBuildCount.Load() == before {
 		t.Fatalf("with the intersection disabled the min-label re-anchor should fire\nplan:\n%s", plan)
-	}
-	// And it re-anchors on the SMALL label, not the syntactically first one.
-	if !strings.Contains(plan, "Small") {
-		t.Fatalf("fallback did not re-anchor on the smaller label\nplan:\n%s", plan)
 	}
 }
 

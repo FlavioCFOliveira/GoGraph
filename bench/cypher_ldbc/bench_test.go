@@ -25,7 +25,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -59,9 +58,6 @@ func TestMain(m *testing.M) {
 			log.Fatalf("seed SetNodeLabel: %v", err)
 		}
 	}
-	// Pre-install an index.Manager so that concurrent NewEngine calls in
-	// parallel sub-tests do not race on the first-time SetIndexManager write.
-	g.SetIndexManager(index.NewManager())
 	benchGraph = g
 	code := m.Run()
 	if err := errors.Join(g.Close(), fixture.CloseShared()); err != nil {

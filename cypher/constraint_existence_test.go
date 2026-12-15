@@ -18,15 +18,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newExistenceEngine builds an in-memory engine with a NOT NULL(Acct.email)
 // constraint installed.
 func newExistenceEngine(t *testing.T) (*cypher.Engine, context.Context) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	res, err := eng.Run(ctx, `CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`, nil)
@@ -188,7 +187,7 @@ func TestExistence_CreateThenSetWithinTx_Accepted(t *testing.T) {
 // TestExistence_MultipleConstrainedLabels: a node carrying two constrained labels
 // must satisfy BOTH; missing either property rejects.
 func TestExistence_MultipleConstrainedLabels(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for _, q := range []string{
@@ -228,7 +227,7 @@ func TestExistence_UnrelatedCreate_Unaffected(t *testing.T) {
 // node that lacks the property is valid — the node no longer carries the label
 // in its final state, so the property may legitimately be absent.
 func TestExistence_RemoveLabelExemptsNode(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	// Seed a valid :Acct node BEFORE the constraint exists, carrying email, then

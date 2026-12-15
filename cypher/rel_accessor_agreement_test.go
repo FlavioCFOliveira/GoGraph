@@ -41,8 +41,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // relAccessorRead is the single-relationship fixture's read pattern.
@@ -77,7 +76,7 @@ func TestRelAccessors_AgreeAfterSet(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			seed := fmt.Sprintf(`CREATE (a:T {key:'s'})-[e:R%s]->(b:T {key:'t'})`, tc.createRel)
 			if _, err := runEntityProp(eng, seed); err != nil {
@@ -136,7 +135,7 @@ func TestRelAccessors_AgreeAfterSet(t *testing.T) {
 // query and a later row of another sees a contradiction.
 func TestRelAccessors_SecondPairIsTwoRows(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	if _, err := runEntityProp(eng, `CREATE (a:T {key:'s'})-[e:R]->(b:T {key:'t'})`); err != nil {
 		t.Fatalf("seed: %v", err)

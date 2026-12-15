@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreateIndex_AppearInManager verifies that a CREATE INDEX DDL statement
@@ -27,7 +26,7 @@ import (
 // manager key is "<name>_hash" when no OPTIONS are given.
 func TestCreateIndex_AppearInManager(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -69,7 +68,7 @@ func TestCreateIndex_AppearInManager(t *testing.T) {
 // fallback, concurrency) lives in create_index_backfill_test.go.
 func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -119,7 +118,7 @@ func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 // the change fan-out (the bound index's Apply, task #1340) populates it.
 func TestCreateIndex_ExplainShowsNodeByIndexSeek(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -76,7 +76,7 @@ const (
 func TestRunConcurrent_ContendedCountersArePrivatePerRun(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestRunConcurrent_ContendedCountersArePrivatePerRun(t *testing.T) {
 func TestSeedContendedCounter_ConcurrentSeedingLeavesOneNode(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestContendedSpaceLease_RefusesAnOverlappingRun(t *testing.T) {
 func TestRunConcurrent_RefusesAnOverlappingContendedNamespace(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

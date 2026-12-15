@@ -18,15 +18,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestAudit2166_BackfillStallsReaders measures the stall CREATE INDEX imposes.
 // It reports, for one graph, the DDL's duration and the latency of one
 // snapshot read and one autocommit write issued while the backfill runs.
 func TestAudit2166_BackfillStallsReaders(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	const n = 100000
 	riMust(t, eng, fmt.Sprintf("UNWIND range(1, %d) AS i CREATE (:N {n: i})-[:T {w: i %% 97}]->(:N)", n))

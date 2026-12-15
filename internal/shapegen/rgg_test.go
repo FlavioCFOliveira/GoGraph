@@ -1,14 +1,15 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"testing"
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // -------------------------------------------------------------------
@@ -54,6 +55,7 @@ func TestRandom_RGG_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[0,1000]/50, r:[0,100]/30, dim:[2,3]/2", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -106,10 +108,12 @@ func TestRandom_RGG_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := RGG(20, 40, 2, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := RGG(20, 40, 2, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -130,6 +134,7 @@ func TestRandom_RGG_EmptyAtRadius0(t *testing.T) {
 		t.Run(fmt.Sprintf("dim=%d", dim), func(t *testing.T) {
 			t.Parallel()
 			g, err := RGG(50, 0, dim, 42).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -175,6 +180,7 @@ func TestRandom_RGG_NearCompleteAtFullRadius(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			g, err := RGG(n, 100, dim, seed).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -213,6 +219,7 @@ func TestRandom_RGG_EdgeCountMonotoneInRadius(t *testing.T) {
 			sizes := make([]uint64, len(radii))
 			for i, r := range radii {
 				g, err := RGG(n, r, dim, seed).Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build at r=%d: %v", r, err)
 				}
@@ -252,10 +259,12 @@ func TestRandom_RGG_PropertiesPresentAndReproducible(t *testing.T) {
 			// Two independent builds with the same parameters; the
 			// per-node properties must be byte-identical.
 			g1, err := RGG(c.n, 30, c.dim, c.seed).Build(defaultCfg)
+			lpgtest.Own(t, g1)
 			if err != nil {
 				t.Fatalf("Build #1: %v", err)
 			}
 			g2, err := RGG(c.n, 30, c.dim, c.seed).Build(defaultCfg)
+			lpgtest.Own(t, g2)
 			if err != nil {
 				t.Fatalf("Build #2: %v", err)
 			}
@@ -327,6 +336,7 @@ func TestRandom_RGG_EdgesRespectRadius(t *testing.T) {
 	)
 	radius := float64(r) / 100.0
 	g, err := RGG(n, r, dim, 0xC0FFEE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -368,6 +378,7 @@ func TestRandom_RGG_EdgesRespectRadius(t *testing.T) {
 func TestRandom_RGG_Golden_N10_R30_D2(t *testing.T) {
 	t.Parallel()
 	g, err := RGG(10, 30, 2, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -379,40 +390,21 @@ func TestRandom_RGG_Golden_N10_R30_D2(t *testing.T) {
 func TestRandom_RGG_Golden_N5_R50_D3(t *testing.T) {
 	t.Parallel()
 	g, err := RGG(5, 50, 3, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "rgg-n5-r50-d3-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_RGG_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-
-// family contracts.
-func TestRandom_RGG_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_RGG_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_RGG_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := RGG(10, 30, 2, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_RGG_ShardFullPropagates exercises the AddEdge error
-// path of buildRGG. With MaxShardCapacity=1 a 300-node graph is well
-// past the 256-shard threshold; at radiusPercent=100 every pair
-// emits an edge attempt, so at least one AddEdge from a source with
-// intraIdx >= 1 must surface adjlist.ErrShardFull. The harness
-// invokes the production helper directly, mirroring the
-// Watts-Strogatz / Barabási-Albert / Erdős-Rényi shard-full tests.
-func TestRandom_RGG_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildRGG(g, 300, 100, 2, 1); err == nil {
-		t.Fatal("buildRGG(g, 300, 100, 2, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildRGG(g, 300, 100, 2, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildRGG(g, 300, 100, 2, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -434,6 +426,7 @@ func TestRandom_RGG_Properties_RapidSweep(t *testing.T) {
 		dim := rapid.IntRange(2, 3).Draw(r, "dim")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := RGG(n, radiusPercent, dim, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d r=%d dim=%d: Build: %v", n, radiusPercent, dim, err)
 		}

@@ -16,9 +16,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -34,7 +34,7 @@ import (
 // label and property structure. The index is populated by walking the graph's
 // internal mapper and reading the "name" property directly from the LPG layer.
 func newPersonGraph(n int, withIndex bool) (*lpg.Graph[string, float64], *cypher.Engine) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

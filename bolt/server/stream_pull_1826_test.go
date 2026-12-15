@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // streamWireGraph builds a graph whose every entity carries at most one
@@ -23,7 +23,7 @@ import (
 // have a fixed byte encoding to compare.
 func streamWireGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		"UNWIND range(1, 40) AS i CREATE (:P {i: i})",
@@ -130,7 +130,7 @@ func TestStreamedPull_WireBytesIdentical(t *testing.T) {
 			}
 		}
 	}
-	if s := g.MVCCStats().ActiveSnapshots; s != 0 {
+	if s := portDActiveSnapshots(t, g); s != 0 {
 		t.Fatalf("%d snapshots held after every stream ended", s)
 	}
 }
@@ -152,7 +152,7 @@ func TestStreamedPull_StaysOpenAcrossPulls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := g.MVCCStats().ActiveSnapshots; got != 1 {
+	if got := portDActiveSnapshots(t, g); got != 1 {
 		t.Fatalf("%d snapshots between PULLs, want the stream's 1", got)
 	}
 	w, err := eng.RunInTx(ctx, "UNWIND range(100, 109) AS i CREATE (:P {i: i})", nil)
@@ -167,7 +167,7 @@ func TestStreamedPull_StaysOpenAcrossPulls(t *testing.T) {
 	if rows := len(first) - 1 + len(rest) - 1; rows != 40 {
 		t.Fatalf("the stream returned %d rows, want the 40 of its snapshot", rows)
 	}
-	if got := g.MVCCStats().ActiveSnapshots; got != 0 {
+	if got := portDActiveSnapshots(t, g); got != 0 {
 		t.Fatalf("%d snapshots after the stream ended", got)
 	}
 }
@@ -200,7 +200,7 @@ func TestStreamedPull_CapMidStream(t *testing.T) {
 	if sent != 10 {
 		t.Fatalf("%d RECORDs before the FAILURE, want the 10 below the cap", sent)
 	}
-	if got := g.MVCCStats().ActiveSnapshots; got != 0 {
+	if got := portDActiveSnapshots(t, g); got != 0 {
 		t.Fatalf("%d snapshots after the capped stream", got)
 	}
 }

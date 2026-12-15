@@ -60,42 +60,23 @@ func TestRound2WorkloadsDrive(t *testing.T) {
 	}
 }
 
-// diskSmokeOps is how many commits the controlled-pair check issues on each
-// arm.
-//
-// It is sized from the injector's own rate: at one fault in
-// [dstDiskFaultRate]'s 512 syncs the faulted arm poisons its writer within the
-// first few hundred commits, so a few thousand is ample for both directions of
-// the assertion. It is not sized to be representative of a measurement window;
-// this is a property check, not a measurement.
+// diskSmokeOps is how many commits the control check issues. It is a
+// property check, not a measurement window.
 const diskSmokeOps = 5000
 
-// TestDiskArmsAreAControlledPair proves the two simulated-disk arms differ in
-// exactly the way they claim to, in BOTH directions.
-//
-// Both arms deliberately swallow [sim.ErrSimFault] — an operation the simulated
-// disk refused is the injector working, not the module failing — so both report
-// zero errors in the sweep whether faults fired or not. Without this test the
-// faulted arm could stop faulting entirely (a changed seed, a WAL that stopped
-// syncing, an error no longer wrapped) and the inventory would go on citing
-// fault-injection coverage it no longer has; and the clean arm could start
-// faulting and quietly stop being a control.
-func TestDiskArmsAreAControlledPair(t *testing.T) {
+// TestDiskArmIsAControl proves the simulated-disk arm does not fault: it
+// swallows [sim.ErrSimFault] — an operation the simulated disk refused is the
+// injector working, not the module failing — so it reports zero errors in the
+// sweep whether faults fired or not, and without this test it could start
+// faulting and quietly stop being a control. Its fault-injection twin was
+// retired with the in-memory engine (task 3532, D645).
+func TestDiskArmIsAControl(t *testing.T) {
 	clean, cleanFaults := dstDiskWorkloadWithFaultCount(dstDiskCleanName, 0)
 	driveSmoke(t, clean, diskSmokeOps)
 	if got := cleanFaults.Load(); got != 0 {
 		t.Errorf("%s: %d injected faults over %d commits; the control arm must not fault",
 			clean.Name, got, diskSmokeOps)
 	}
-
-	faulted, faults := dstDiskWorkloadWithFaultCount(dstDiskFaultName, dstDiskFaultRate)
-	driveSmoke(t, faulted, diskSmokeOps)
-	got := faults.Load()
-	if got == 0 {
-		t.Fatalf("%s: injected 0 faults over %d commits at rate %v; the arm is vacuous",
-			faulted.Name, diskSmokeOps, dstDiskFaultRate)
-	}
-	t.Logf("%s: %d of %d commits met an injected fault", faulted.Name, got, diskSmokeOps)
 }
 
 // TestCeilingArmsNameRealWorkloads is the check that keeps a ceiling ratio

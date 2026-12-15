@@ -45,9 +45,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // writeGateFixture builds a :P population of n nodes of which every 1000th also
@@ -55,8 +54,7 @@ import (
 // index seek have something to prefer.
 func writeGateFixture(t *testing.T, n int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -117,8 +115,7 @@ func drain(t *testing.T, eng *Engine, stmt string) {
 func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 	fixture := func(t *testing.T, n int) *Engine {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
-		g.SetIndexManager(index.NewManager())
+		g := lpgtest.StringFloat64(t)
 		for i := 0; i < n; i++ {
 			key := fmt.Sprintf("w%d", i)
 			if err := g.AddNode(key); err != nil {

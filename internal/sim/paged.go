@@ -334,8 +334,8 @@ func simNodeProps(ctx context.Context, g *paged.Graph[string, float64], id uint6
 // simWalkLiveNodes calls fn with the id and user key of every live node of g,
 // in id order, until fn returns false. A graph backed by the paged engine is
 // read from the store (a new read-only transaction of [simLiveNodes]; unkeyed
-// nodes are skipped); an in-memory graph is walked through its key mapper,
-// skipping tombstoned ids. It is how a substrate oracle enumerates the nodes
+// nodes are skipped); any other backend is an error wrapping
+// lpg.ErrBackendUnsupported. It is how a substrate oracle enumerates the nodes
 // the engine holds without going through Cypher.
 func simWalkLiveNodes(g *lpg.Graph[string, float64], fn func(id graph.NodeID, key string) bool) error {
 	if pg, ok := g.Backend().(*paged.Graph[string, float64]); ok && pg != nil {
@@ -350,24 +350,5 @@ func simWalkLiveNodes(g *lpg.Graph[string, float64], fn func(id graph.NodeID, ke
 		}
 		return nil
 	}
-	type entry struct {
-		key string
-		id  graph.NodeID
-	}
-	var entries []entry
-	// Collected first and tested after the walk: the walk must not re-enter
-	// the mapper (graph.Mapper.Walk).
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		entries = append(entries, entry{key: key, id: id})
-		return true
-	})
-	for _, e := range entries {
-		if g.IsTombstonedStored(e.id) {
-			continue
-		}
-		if !fn(e.id, e.key) {
-			return nil
-		}
-	}
-	return nil
+	return fmt.Errorf("sim: walk live nodes of a %T backend: %w", g.Backend(), lpg.ErrBackendUnsupported)
 }

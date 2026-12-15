@@ -41,8 +41,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ceilNodes and ceilQuery reproduce bench/contention's cypher-read-label-small
@@ -59,7 +59,7 @@ const (
 // the adjacency all end up in the same shape.
 func newCeilRig(tb testing.TB) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < ceilNodes; i++ {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -147,7 +147,7 @@ func BenchmarkPlanReusePhasesParallel(b *testing.B) {
 // whose scan cursor was not rewound returns zero rows.
 func drainCeil(ctx context.Context, e *Engine, op exec.Operator, cols []string) (int64, error) {
 	rs := exec.Run(ctx, op, cols)
-	r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 	r.globalMem = e.globalMem
 	r.materialize()
 	var (

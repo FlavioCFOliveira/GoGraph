@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/dot"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
@@ -24,15 +25,15 @@ import (
 // it must reproduce.
 type exporter struct {
 	name  string
-	mem   func(io.Writer, *lpg.Graph[string, int64]) error
+	mem   func(io.Writer, *adjlist.AdjList[string, int64]) error
 	store func(context.Context, io.Writer, *storeio.Graph) error
 }
 
 func csvExporter(name string, opts csv.Options) exporter {
 	return exporter{
 		name: name,
-		mem: func(w io.Writer, g *lpg.Graph[string, int64]) error {
-			_, err := csv.Write(w, g.AdjList(), opts)
+		mem: func(w io.Writer, a *adjlist.AdjList[string, int64]) error {
+			_, err := csv.Write(w, a, opts)
 			return err
 		},
 		store: func(ctx context.Context, w io.Writer, g *storeio.Graph) error {
@@ -48,23 +49,18 @@ var exporters = []exporter{
 	csvExporter("csv-semicolon", csv.Options{Delimiter: ';', Comment: '='}),
 	{
 		name:  "dot",
-		mem:   func(w io.Writer, g *lpg.Graph[string, int64]) error { return dot.Write(w, g.AdjList()) },
+		mem:   dot.Write,
 		store: dot.WriteStoreCtx,
 	},
 	{
 		name:  "graphml",
-		mem:   func(w io.Writer, g *lpg.Graph[string, int64]) error { return graphml.Write(w, g.AdjList()) },
+		mem:   graphml.Write,
 		store: graphml.WriteStoreCtx,
 	},
 	{
-		name:  "graphml-props",
-		mem:   graphml.WriteWithProps,
-		store: graphml.WriteStoreWithPropsCtx,
-	},
-	{
 		name: "jsonl",
-		mem: func(w io.Writer, g *lpg.Graph[string, int64]) error {
-			_, err := jsonl.Write(w, g.AdjList())
+		mem: func(w io.Writer, a *adjlist.AdjList[string, int64]) error {
+			_, err := jsonl.Write(w, a)
 			return err
 		},
 		store: func(ctx context.Context, w io.Writer, g *storeio.Graph) error {
@@ -72,22 +68,14 @@ var exporters = []exporter{
 			return err
 		},
 	},
-	{
-		name: "jsonl-props",
-		mem: func(w io.Writer, g *lpg.Graph[string, int64]) error {
-			_, err := jsonl.WriteWithProps(w, g)
-			return err
-		},
-		store: func(ctx context.Context, w io.Writer, g *storeio.Graph) error {
-			_, err := jsonl.WriteStoreWithPropsCtx(ctx, w, g)
-			return err
-		},
-	},
 }
 
-// compareExports runs every exporter on the store and on the in-memory graph
-// built in the store's export order, and requires identical bytes.
-func compareExports(t *testing.T, g *storeio.Graph, mem *lpg.Graph[string, int64]) {
+// compareExports runs every exporter on the store and on the adjacency list
+// built in the store's export order, and requires identical bytes. The
+// property-graph writers (graphml/jsonl WriteWithProps) are the store writers
+// themselves since the in-memory engine was retired (task 3532), so they have
+// no independent in-memory counterpart here.
+func compareExports(t *testing.T, g *storeio.Graph, mem *adjlist.AdjList[string, int64]) {
 	t.Helper()
 	for _, ex := range exporters {
 		var want, got bytes.Buffer
@@ -118,7 +106,7 @@ func TestWriteStore_MatchesInMemoryWriters(t *testing.T) {
 			g := openMem(t, m, nil)
 			f := sameShard(t, standardFixture())
 			l := load(t, g, m, f)
-			compareExports(t, g, l.memGraph(t, f))
+			compareExports(t, g, l.memAdj(t, f))
 		})
 	}
 }
@@ -160,7 +148,7 @@ func TestWriteStore_RandomGraphsMatchInMemoryWriters(t *testing.T) {
 			// the expectation re-sorts, so it does not assume it).
 			all = sameShard(t, merge(all))
 			l := reload(t, g, m, all)
-			compareExports(t, g, l.memGraph(t, all))
+			compareExports(t, g, l.memAdj(t, all))
 		})
 	}
 }

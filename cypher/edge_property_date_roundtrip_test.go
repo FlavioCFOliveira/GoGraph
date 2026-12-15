@@ -17,8 +17,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestEdgeDate_CreateReadBackNonNull writes a date on a relationship via CREATE
@@ -26,7 +26,7 @@ import (
 // not a string).
 func TestEdgeDate_CreateReadBackNonNull(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -70,7 +70,7 @@ func TestEdgeDate_CreateReadBackNonNull(t *testing.T) {
 // value — i.e. the memory win is actually realised, not just the semantics.
 func TestEdgeDate_StoredAsInt32EpochDay(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (a:P {name:'a'})`)
@@ -110,7 +110,7 @@ func TestEdgeDate_StoredAsInt32EpochDay(t *testing.T) {
 // via the typed Date ordering.)
 func TestEdgeDate_OrderByChronological(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -165,7 +165,7 @@ func TestEdgeDate_OrderByChronological(t *testing.T) {
 // columnar tier).
 func TestEdgeDate_SetThenUpdate(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

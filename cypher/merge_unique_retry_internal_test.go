@@ -16,15 +16,14 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mergeRetryEngine returns an in-memory engine with a UNIQUE constraint on
 // (K).k and a retry seam counting every re-run.
 func mergeRetryEngine(t *testing.T, retries *atomic.Int64) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() { _ = e.Close() })
 	e.mergeRaceRetryHookForTest = func(int) { retries.Add(1) }
 	if err := mergeRetryRun(context.Background(), e, "CREATE CONSTRAINT k_u FOR (n:K) REQUIRE n.k IS UNIQUE"); err != nil {

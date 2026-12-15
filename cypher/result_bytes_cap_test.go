@@ -23,8 +23,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newWideGraph builds n nodes, each carrying a single string property "blob" of
@@ -32,7 +32,7 @@ import (
 // encoded size relative to its row count.
 func newWideGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	blob := strings.Repeat("x", blobLen)
 	for i := 0; i < n; i++ {
 		key := string(rune('A'+i%26)) + string(rune('0'+i%10)) + string(rune('a'+i/26))

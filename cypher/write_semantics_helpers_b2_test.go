@@ -12,8 +12,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -34,7 +33,7 @@ func enginesB2() map[string]func(t *testing.T) engineB2 {
 	return map[string]func(t *testing.T) engineB2{
 		"memory": func(t *testing.T) engineB2 {
 			t.Helper()
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			t.Cleanup(func() { closeEngineB2(t, eng) })
 			return engineB2{eng: eng}
 		},
@@ -45,7 +44,7 @@ func enginesB2() map[string]func(t *testing.T) engineB2 {
 			if err != nil {
 				t.Fatalf("wal.Open: %v", err)
 			}
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
 				Codec:       txn.NewStringCodec(),
 				WeightCodec: txn.NewFloat64WeightCodec(),

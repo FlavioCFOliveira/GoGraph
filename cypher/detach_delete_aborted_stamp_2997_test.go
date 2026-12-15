@@ -25,9 +25,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
@@ -43,7 +42,7 @@ func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			defer func() { _ = eng.Close() }()
 			runAll(t, eng, "CREATE (:Hub {id:1}), (:X {id:1}), (:X {id:2})")

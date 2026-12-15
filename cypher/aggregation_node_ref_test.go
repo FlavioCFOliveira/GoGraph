@@ -14,8 +14,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 // property. Every node therefore has in-degree and out-degree nodeRefOutDegree.
 func nodeRefGraph(t testing.TB) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	for i := 0; i < nodeRefNodes; i++ {
 		k := fmt.Sprintf("n%d", i)

@@ -9,8 +9,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -161,6 +161,7 @@ func TestTrees_BalancedBinary_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one depth:[0,20] default 3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -193,6 +194,7 @@ func TestTrees_BalancedBinary_PanicsOutOfRange(t *testing.T) {
 func TestTrees_BalancedBinary_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := BalancedBinary(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -230,6 +232,7 @@ func TestTrees_CompleteKAry_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want k,depth", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -268,6 +271,7 @@ func TestTrees_CompleteKAry_PanicsOutOfRange(t *testing.T) {
 func TestTrees_CompleteKAry_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := CompleteKAry(3, 2).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -302,6 +306,7 @@ func TestTrees_PruferTree_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n:[2,5000] default 10", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -337,10 +342,12 @@ func TestTrees_PruferTree_Determinism(t *testing.T) {
 	const n = 12
 	const seed = uint64(0xC0FFEE)
 	g1, err := PruferTree(n, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := PruferTree(n, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -353,28 +360,11 @@ func TestTrees_PruferTree_Determinism(t *testing.T) {
 func TestTrees_PruferTree_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := PruferTree(5, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	treesGolden(t, "prufer-n5-seed42.txt", formatAdjacency(t, g))
-}
-
-// TestTrees_PruferTree_ShardFullPropagates exercises the decoder
-// loop's error path: a tight cfg.MaxShardCapacity saturates the
-// shard that owns NodeID 256 (its intraIdx is 1, one above the cap)
-// and the AddEdge inside addPruferDecodedEdges therefore surfaces
-// adjlist.ErrShardFull. The test asserts the error propagates
-// through buildPruferTree's mid-stage return path. The same cap
-// would also block addFinalPruferEdge, but the decoder loop runs
-// first so the mid-stage return is what fires.
-func TestTrees_PruferTree_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	const n = 260 // > 256 so at least one NodeID lands at intraIdx >= 1.
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	_, err := PruferTree(n, 0).Build(cfg)
-	if err == nil {
-		t.Fatal("Build returned nil error, want adjlist.ErrShardFull")
-	}
 }
 
 // TestTrees_PruferTree_Distribution implements AC#2: 10_000 seeds
@@ -412,6 +402,7 @@ func TestTrees_PruferTree_Distribution(t *testing.T) {
 	}
 	for seed := uint64(0); seed < trials; seed++ {
 		g, err := PruferTree(n, seed).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", seed, err)
 		}
@@ -477,6 +468,7 @@ func TestTrees_PathDegenerate_Invariants(t *testing.T) {
 				t.Fatalf("Name = %q, want %q (delegation contract)", got, want)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -498,10 +490,12 @@ func TestTrees_PathDegenerate_DelegatesToClassic(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			gTree, err := PathDegenerate(n).Build(defaultCfg)
+			lpgtest.Own(t, gTree)
 			if err != nil {
 				t.Fatalf("PathDegenerate: %v", err)
 			}
 			gClassic, err := Path(n).Build(defaultCfg)
+			lpgtest.Own(t, gClassic)
 			if err != nil {
 				t.Fatalf("Path: %v", err)
 			}
@@ -522,6 +516,7 @@ func TestTrees_PathDegenerate_DelegatesToClassic(t *testing.T) {
 func TestTrees_PathDegenerate_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := PathDegenerate(5).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -564,6 +559,7 @@ func TestTrees_Caterpillar_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one spine:[1,1000] default 3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -615,6 +611,7 @@ func TestTrees_Caterpillar_OwnsLeafDist(t *testing.T) {
 	s := Caterpillar(3, leafDist)
 	leafDist[1] = 50 // would change N if shared.
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -628,6 +625,7 @@ func TestTrees_Caterpillar_OwnsLeafDist(t *testing.T) {
 func TestTrees_Caterpillar_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Caterpillar(3, []int{1, 2, 1}).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -662,6 +660,7 @@ func TestTrees_Spider_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want legs,legLen", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -702,6 +701,7 @@ func TestTrees_Spider_PanicsOutOfRange(t *testing.T) {
 func TestTrees_Spider_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Spider(3, 2).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -738,6 +738,7 @@ func TestTrees_Lobster_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (depths is variadic)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -755,6 +756,7 @@ func TestTrees_Lobster_Invariants(t *testing.T) {
 func TestTrees_Lobster_PinnedExample(t *testing.T) {
 	t.Parallel()
 	g, err := Lobster([]int{1, 2, 1}).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -801,6 +803,7 @@ func TestTrees_Lobster_OwnsDepths(t *testing.T) {
 	s := Lobster(depths)
 	depths[1] = 5 // would change N if shared.
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -813,48 +816,11 @@ func TestTrees_Lobster_OwnsDepths(t *testing.T) {
 func TestTrees_Lobster_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Lobster([]int{1, 2, 1}).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	treesGolden(t, "lobster-1-2-1.txt", formatAdjacency(t, g))
-}
-
-// -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestTrees_PreservesMaxShardCapacity confirms that every trees
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// trivial-, classic-, and structured-family contracts. PathDegenerate
-// is excluded because it delegates to Path; the Path contract is
-// covered by the classic-family suite.
-func TestTrees_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"balanced_binary_d2", BalancedBinary(2)},
-		{"complete_kary_k2_d2", CompleteKAry(2, 2)},
-		{"prufer_n5_seed1", PruferTree(5, 1)},
-		{"path_degenerate_5", PathDegenerate(5)},
-		{"caterpillar_3_1_2_1", Caterpillar(3, []int{1, 2, 1})},
-		{"spider_3_2", Spider(3, 2)},
-		{"lobster_1_2_1", Lobster([]int{1, 2, 1})},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }
 
 // -------------------------------------------------------------------
@@ -873,6 +839,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			d := rapid.IntRange(0, 8).Draw(r, "depth")
 			g, err := BalancedBinary(d).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("d=%d: Build: %v", d, err)
 			}
@@ -892,6 +859,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			k := rapid.IntRange(0, 5).Draw(r, "k")
 			d := rapid.IntRange(0, 4).Draw(r, "depth")
 			g, err := CompleteKAry(k, d).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("k=%d d=%d: Build: %v", k, d, err)
 			}
@@ -915,6 +883,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(2, 50).Draw(r, "n")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := PruferTree(n, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d seed=%d: Build: %v", n, seed, err)
 			}
@@ -936,6 +905,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 				leafDist[i] = rapid.IntRange(0, 10).Draw(r, fmt.Sprintf("leaf[%d]", i))
 			}
 			g, err := Caterpillar(spine, leafDist).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("spine=%d: Build: %v", spine, err)
 			}
@@ -958,6 +928,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			legs := rapid.IntRange(1, 20).Draw(r, "legs")
 			legLen := rapid.IntRange(1, 20).Draw(r, "legLen")
 			g, err := Spider(legs, legLen).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("legs=%d legLen=%d: Build: %v", legs, legLen, err)
 			}
@@ -980,6 +951,7 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 				depths[i] = rapid.IntRange(0, 5).Draw(r, fmt.Sprintf("d[%d]", i))
 			}
 			g, err := Lobster(depths).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("len=%d: Build: %v", length, err)
 			}
@@ -1013,6 +985,7 @@ func TestTrees_BalancedBinary_Soak(t *testing.T) {
 	// admits and the most relevant ceiling for soak coverage.
 	const d = 20
 	g, err := BalancedBinary(d).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1035,6 +1008,7 @@ func TestTrees_PruferTree_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const n = 5_000
 	g, err := PruferTree(n, 0xBEEF).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1054,6 +1028,7 @@ func TestTrees_PathDegenerate_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const n = 100_000
 	g, err := PathDegenerate(n).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

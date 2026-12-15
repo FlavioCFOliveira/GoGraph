@@ -202,25 +202,6 @@ func labelCardinalityEstimate(src labelResolverIface, label string) estimate {
 	return estimate{rows: float64(bm.GetCardinality()), source: estExact}
 }
 
-// planExactBacklog is the MVCC history backlog
-// ([lpg.Graph.LabelHistoryBacklog]) up to which a plan-choice label count is
-// computed EXACTLY — by the cancellable snapshot correction — rather than read as
-// the O(1) upper bound (rmp #3010, the hybrid the user chose).
-//
-// The bound adds the WHOLE graph's unreclaimed history to the raw count, so it is
-// inexact after any recent write, not only under heavy uncommitted churn; on a
-// 40-node fixture with nothing open it read 120. Below this backlog the exact
-// count is cheap enough to keep the plans the exact figure has always produced.
-// Measured on Apple M4, RAM drive, 3000 committed nodes plus uncommitted ones in
-// the label (best of 7): the exact count cost 44.7 µs at a backlog of 512, 115.6 µs
-// at 2048, 159.1 µs at 4096, 310 µs at 8192 and 2.32 ms at 65 536 — 35-50 ns per
-// record — and under the race detector 0.68 ms, 1.77 ms, 2.45 ms, 4.54 ms and
-// 34.7 ms. At 4096 a plan pays at most ~0.16 ms (2.5 ms under race) per label, and
-// the statement's memo hands that bitmap to the label's scan, which would have
-// paid it anyway. Above it the cost grows linearly with churn the statement does
-// not control, and the bound takes over.
-const planExactBacklog = 4096
-
 // labelPlanCounter is the plan-choice count a resolver may offer: the label's
 // count and whether it is exact, exact whenever that is cheap
 // ([planExactBacklog]) and otherwise the O(1) upper bound. It never fails: a

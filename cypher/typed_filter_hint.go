@@ -71,7 +71,6 @@ package cypher
 
 import (
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -157,51 +156,6 @@ func (r *propRowReads) read(g *lpg.ReadView[string, float64], gi, ki int, id gra
 		gr.row, gr.id = r.row, id
 	}
 	return gr.out[ki], gr.present[ki]
-}
-
-// resolves returns the bag resolutions the groups' reads ran.
-func (r *propRowReads) resolves() int {
-	n := 0
-	for i := range r.groups {
-		n += r.groups[i].hint.Resolves
-	}
-	return n
-}
-
-// propRowReadsBox lends one [propRowReads] to one caller at a time.
-//
-// # Concurrency
-//
-// Safe for concurrent use: [propRowReadsBox.take] hands the state out with an
-// atomic Swap and [propRowReadsBox.give] returns it with Store, so at most one
-// goroutine holds it; a concurrent caller gets nil and reads directly.
-type propRowReadsBox struct {
-	idle atomic.Pointer[propRowReads]
-	own  *propRowReads
-}
-
-// newPropRowReadsBox returns a box holding the read state of specs.
-func newPropRowReadsBox(specs []readGroupSpec) *propRowReadsBox {
-	b := &propRowReadsBox{own: newPropRowReads(specs)}
-	b.idle.Store(b.own)
-	return b
-}
-
-// take returns the read state, started on a new row, or nil when another
-// goroutine holds it.
-func (b *propRowReadsBox) take() *propRowReads {
-	r := b.idle.Swap(nil)
-	if r != nil {
-		r.nextRow()
-	}
-	return r
-}
-
-// give returns r, taken by [propRowReadsBox.take], to the box; nil is a no-op.
-func (b *propRowReadsBox) give(r *propRowReads) {
-	if r != nil {
-		b.idle.Store(r)
-	}
 }
 
 // typedScratch is the per-row state of one [rowTypedPredicate]: the property

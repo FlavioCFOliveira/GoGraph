@@ -49,8 +49,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc is the
@@ -74,7 +73,7 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
 					detachRollbackOutcome(aCommits), detachRollbackOutcome(bCommits),
 					map[bool]string{true: "A-finishes-first", false: "B-finishes-first"}[aFirst])
 				t.Run(name, func(t *testing.T) {
-					g := lpg.New[string, float64](adjlist.Config{})
+					g := lpgtest.StringFloat64(t)
 					eng := cypher.NewEngine(g)
 					if _, err := eng.RunInTxAny(ctx,
 						"CREATE (:P {n:'Y'})-[:K]->(:P {n:'X'}), (:P {n:'Z'})", nil); err != nil {

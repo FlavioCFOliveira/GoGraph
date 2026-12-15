@@ -3,17 +3,15 @@ package io_test
 // concurrent_export_test.go — rmp #2902.
 //
 // Every NodeID-indexed exporter (dot, jsonl, csv, GraphML, and the jsonl and
-// GraphML property writers) sizes its name table from MaxNodeID and then fills
-// it inside a Mapper.Walk. A node interned between those two reads carries an
-// id at or above the table length, and before #2902 the Walk callback indexed
-// the table with it and panicked with an index out of range.
-//
-// The fixture makes that id certain for every concurrent intern: every key the
-// writer interns lands in the last Mapper shard, which is also the tallest one,
-// so each new id is packed with an intra-shard index equal to the tallest
-// height and therefore equals or exceeds any MaxNodeID read before it. Walk
-// visits the last shard last, after the padding shards, which widens the window
-// between the table sizing and the read of the new id.
+// GraphML property writers) used to size its name table from MaxNodeID and then
+// fill it inside a Mapper.Walk; a node interned between those two reads
+// carried an id at or above the table length and, before #2902, panicked the
+// export. Since the in-memory engine was retired (task 3532) the property
+// writers export one pinned snapshot of the paged store, and the adjacency-list
+// writers no longer see an lpg.Graph at all; this test keeps driving the
+// property writers while a writer creates nodes, and requires every export to
+// succeed with the writer running. The key placement below (one Mapper shard)
+// is the original #2902 fixture and is kept as an ordinary key set.
 //
 // Layer: short. goleak-clean on success: every goroutine is joined before
 // return.
@@ -31,12 +29,10 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
-	"github.com/FlavioCFOliveira/GoGraph/graph/io/dot"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -93,23 +89,9 @@ type concExporter struct {
 func concExporters() []concExporter {
 	ctx := context.Background()
 	return []concExporter{
-		{"dot.WriteCtx", func(g *lpg.Graph[string, int64]) error {
-			return dot.WriteCtx(ctx, io.Discard, g.AdjList())
-		}},
-		{"jsonl.WriteCtx", func(g *lpg.Graph[string, int64]) error {
-			_, err := jsonl.WriteCtx(ctx, io.Discard, g.AdjList())
-			return err
-		}},
 		{"jsonl.WriteWithPropsCtx", func(g *lpg.Graph[string, int64]) error {
 			_, err := jsonl.WriteWithPropsCtx(ctx, io.Discard, g)
 			return err
-		}},
-		{"csv.WriteCtx", func(g *lpg.Graph[string, int64]) error {
-			_, err := csv.WriteCtx(ctx, io.Discard, g.AdjList(), csv.Options{})
-			return err
-		}},
-		{"graphml.WriteCtx", func(g *lpg.Graph[string, int64]) error {
-			return graphml.WriteCtx(ctx, io.Discard, g.AdjList())
 		}},
 		{"graphml.WriteWithPropsCtx", func(g *lpg.Graph[string, int64]) error {
 			return graphml.WriteWithPropsCtx(ctx, io.Discard, g)
@@ -142,7 +124,7 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 
 	for i, e := range exporters {
 		t.Run(e.name, func(t *testing.T) {
-			g := lpg.New[string, int64](adjlist.Config{})
+			g := lpgtest.StringInt64(t)
 			for j, k := range pad {
 				if err := g.AddNode(k); err != nil {
 					t.Fatalf("AddNode %s: %v", k, err)
@@ -216,7 +198,6 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 				}
 			})
 
-			a := g.AdjList()
 			close(started)
 			start := time.Now()
 			var exports, overlaps int
@@ -227,7 +208,7 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 			// build-dependent number of exports.
 			for interned.Load() < uint64(len(keys)) && time.Since(start) < concExportDeadline &&
 				(time.Since(start) < concExportRun || overlaps < concExportMinOverlaps) {
-				before := a.MaxNodeID()
+				before := interned.Load()
 				export.Add(1)
 				inFlight.Store(true)
 				err := exportNoPanic(e, g)
@@ -237,7 +218,7 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 					break
 				}
 				exports++
-				if a.MaxNodeID() > before {
+				if interned.Load() > before {
 					overlaps++
 				}
 			}

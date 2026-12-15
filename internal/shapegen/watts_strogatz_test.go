@@ -1,13 +1,14 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -50,6 +51,7 @@ func TestRandom_WattsStrogatz_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[4,10000]/20, k:[2,50]/4, beta:[0,100]/10", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -111,10 +113,12 @@ func TestRandom_WattsStrogatz_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := WattsStrogatz(20, 4, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := WattsStrogatz(20, 4, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -132,6 +136,7 @@ func TestRandom_WattsStrogatz_Determinism(t *testing.T) {
 func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(6, 2, 0, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -163,6 +168,7 @@ func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 func TestRandom_WattsStrogatz_Golden_N6_K2_Beta0(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(6, 2, 0, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -174,40 +180,21 @@ func TestRandom_WattsStrogatz_Golden_N6_K2_Beta0(t *testing.T) {
 func TestRandom_WattsStrogatz_Golden_N8_K4_Beta50(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(8, 4, 50, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "watts-strogatz-n8-k4-b50-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_WattsStrogatz_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestRandom_WattsStrogatz_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_WattsStrogatz_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_WattsStrogatz_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := WattsStrogatz(10, 4, 50, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_WattsStrogatz_ShardFullPropagates exercises the AddEdge
-// error path of buildWattsStrogatz. The public constructor caps n at
-// 10_000, but with MaxShardCapacity=1 a 300-node graph is well past
-// the 256-shard threshold; at least one AddEdge from a source with
-// intraIdx >= 1 must surface adjlist.ErrShardFull. The harness
-// invokes the production helper directly, mirroring the
-// Barabási-Albert / Erdős-Rényi shard-full tests.
-func TestRandom_WattsStrogatz_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildWattsStrogatz(g, 300, 4, 0, 1); err == nil {
-		t.Fatal("buildWattsStrogatz(g, 300, 4, 0, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildWattsStrogatz(g, 300, 4, 0, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildWattsStrogatz(g, 300, 4, 0, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -259,6 +246,7 @@ func TestRandom_WattsStrogatz_Properties_RapidSweep(t *testing.T) {
 		beta := rapid.IntRange(0, 100).Draw(r, "beta")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d k=%d beta=%d: Build: %v", n, k, beta, err)
 		}
@@ -294,6 +282,7 @@ func TestRandom_WattsStrogatz_Soak(t *testing.T) {
 		beta = 20
 	)
 	g, err := WattsStrogatz(n, k, beta, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -386,6 +375,7 @@ func TestRandom_WattsStrogatz_UniformAtBeta100ChiSquared(t *testing.T) {
 	bins := make(map[[2]int]int, pairsCount)
 	for seed := uint64(0); seed < samples; seed++ {
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
@@ -448,6 +438,7 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 	coeffs := make([]float64, len(betas))
 	for i, beta := range betas {
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at beta=%d: %v", beta, err)
 		}

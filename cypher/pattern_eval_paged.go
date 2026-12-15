@@ -73,10 +73,7 @@ func pagedValueNodeID(ps exec.PagedSource, v expr.Value) (graph.NodeID, bool) {
 
 // valueNodeID resolves v to the node it names on either engine.
 func (pe *patternEvaluator) valueNodeID(v expr.Value) (graph.NodeID, bool) {
-	if pe.paged != nil {
-		return pagedValueNodeID(pe.paged, v)
-	}
-	return nodeIDFromValue(v, pe.g.AdjList().Mapper())
+	return pagedValueNodeID(pe.paged, v)
 }
 
 // pagedNodePatternOK is [patternEvaluator.checkNodePattern] on the paged engine:

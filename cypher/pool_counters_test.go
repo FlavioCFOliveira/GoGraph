@@ -15,8 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -57,7 +56,7 @@ func recordPoolCounters(t *testing.T, pools []string, fn func()) {
 }
 
 func TestPoolCounters_Emitted(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	mustNode(t, g, "n0", "L", "k", 1)
 	e := NewEngine(g)

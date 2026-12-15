@@ -17,8 +17,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestExplain_NoExec is the T908 acceptance test.
@@ -28,7 +27,7 @@ func TestExplain_NoExec(t *testing.T) {
 	t.Run("AllNodesScan_plan_returned", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		for i := range 5 {
 			if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
 				t.Fatalf("AddNode: %v", err)
@@ -53,7 +52,7 @@ func TestExplain_NoExec(t *testing.T) {
 	t.Run("NodeByLabelScan_plan_returned", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		for i := range 5 {
 			key := fmt.Sprintf("p%d", i)
 			if err := g.AddNode(key); err != nil {
@@ -82,7 +81,7 @@ func TestExplain_NoExec(t *testing.T) {
 	t.Run("no_graph_mutation", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		for i := range 3 {
 			if err := g.AddNode(fmt.Sprintf("m%d", i)); err != nil {
 				t.Fatalf("AddNode: %v", err)
@@ -108,7 +107,7 @@ func TestExplain_NoExec(t *testing.T) {
 		// Explain must not produce rows — verified indirectly: Run after Explain
 		// must still return the expected row count (i.e. Explain did not consume
 		// the graph's internal cursor state or mutate any structure).
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		const n = 7
 		for i := range n {
 			if err := g.AddNode(fmt.Sprintf("x%d", i)); err != nil {
@@ -142,7 +141,7 @@ func TestExplain_NoExec(t *testing.T) {
 	t.Run("empty_graph_plan_returned", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 
 		plan, err := eng.Explain("MATCH (n) RETURN n", nil)

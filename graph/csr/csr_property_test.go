@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -92,10 +93,11 @@ func TestCSR_BuildFromAdjList_PreservesEdges_Rapid(t *testing.T) {
 		shape := shapes[idx]
 
 		g, err := shape.Build(adjlist.Config{})
+		defer lpgtest.Close(rt, g)
 		if err != nil {
 			rt.Fatalf("Build(%s): %v", shape.Name(), err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		c := csr.BuildFromAdjList(a)
 
 		if c.Order() != a.Order() {
@@ -123,10 +125,11 @@ func TestCSR_BuildFromAdjList_PreservesEdges_Shapes(t *testing.T) {
 		t.Run(shape.Name(), func(t *testing.T) {
 			t.Parallel()
 			g, err := shape.Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			a := g.AdjList()
+			a := lpgtest.ToAdjList(t, g)
 			c := csr.BuildFromAdjList(a)
 
 			if c.Order() != a.Order() {

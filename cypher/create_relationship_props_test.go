@@ -12,15 +12,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreate_RelationshipWithProperties creates a KNOWS relationship with a
 // {since: 2020} property and verifies the property is stored on the edge.
 func TestCreate_RelationshipWithProperties(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -61,7 +60,7 @@ func TestCreate_RelationshipWithProperties(t *testing.T) {
 // relationship, then confirms both endpoint-label indexes are non-empty.
 func TestCreate_RelationshipThenVerifyEndpoints(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -88,7 +87,7 @@ func TestCreate_RelationshipThenVerifyEndpoints(t *testing.T) {
 // edge after CREATE and the engine reports the correct count via MATCH.
 func TestCreate_RelationshipType(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

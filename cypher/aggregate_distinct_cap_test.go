@@ -19,8 +19,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newDistinctBlobGraph creates n nodes each carrying a genuinely UNIQUE
@@ -28,7 +28,7 @@ import (
 // collapse to a single DISTINCT value and never exercise this cap).
 func newDistinctBlobGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := "n" + string(rune('A'+i))
 		blob := string(rune('a'+i)) + strings.Repeat("x", blobLen)

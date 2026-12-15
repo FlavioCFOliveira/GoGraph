@@ -4,18 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // dstWorkloads reach the deterministic-simulation drivers themselves, which
@@ -29,10 +25,10 @@ import (
 //     real multi-connection driver: one goroutine per connection over the real
 //     Bolt wire, a seeded role population, the transaction ledger and the
 //     during-run isolation oracles.
-//   - The fault-injection path IS driven ([dstDiskWorkload]), through
-//     [sim.SimDisk] under a live WAL rather than through the DST's own scenario
-//     runner; see that workload for why that route was taken, and for the
-//     measurement that forced it to be published as a CONTROLLED PAIR.
+//   - The simulated-disk path IS driven ([dstDiskWorkload]): a paged store
+//     whose data files and WAL live on [sim.SimDisk], at fault rate 0. Its
+//     fault-injection twin ran on the deleted in-memory engine and was retired
+//     with it (task 3532, D645); see that workload.
 //   - [sim.RunMVCCSessions] is NOT driven, and that is not an omission. Its own
 //     godoc states it "runs entirely on the calling goroutine and spawns none",
 //     so it interleaves transactions deterministically rather than running them
@@ -42,7 +38,6 @@ func dstWorkloads() []Workload {
 	return []Workload{
 		dstConcurrentWorkload(),
 		dstDiskWorkload(dstDiskCleanName, 0),
-		dstDiskWorkload(dstDiskFaultName, dstDiskFaultRate),
 		dstMVCCSessionsWorkload(),
 	}
 }
@@ -184,58 +179,16 @@ func checkDstConcurrent(worker, iter int, out Out) (uint64, error) {
 		uint64(r.OverloadHeavyIssued), uint64(r.OverloadHeavyAcked)), nil //nolint:gosec // G115: non-negative tallies
 }
 
-// dstDiskFaultRate is the per-Sync / per-written-sector fault probability the
-// faulted arm runs at, and dstDiskFaultSeed fixes the sequence those decisions
-// are drawn from. [sim.SimDisk] draws every fault decision from its seed, so a
-// fixed value is what makes the arm reproducible across runs — which a fault
-// workload needs more than a clean one, since an unseeded stream would put a
-// different number of faults in every window and make two runs incomparable.
-const (
-	dstDiskFaultRate = 1.0 / 512.0
-	dstDiskFaultSeed = 0x5EED_FA17
-)
+// dstDiskFaultSeed fixes the sequence the simulated disk draws its fault
+// decisions from. [sim.SimDisk] draws every fault decision from its seed, so a
+// fixed value is what makes a run reproducible.
+const dstDiskFaultSeed = 0x5EED_FA17
 
-// The two arms' names. They are constants because the non-vacuity test asserts
-// against the pair and a typo would silently test one arm twice.
-const (
-	dstDiskCleanName = "dst-disk-wal"
-	dstDiskFaultName = "dst-disk-fault-wal"
-)
+// dstDiskCleanName is the simulated-disk arm's name.
+const dstDiskCleanName = "dst-disk-wal"
 
 // simStoreDir is the in-memory disk directory the paged store lives under.
 const simStoreDir = "store"
-
-// openLegacyWALEngine is the faulted arm's wiring, kept on the in-memory
-// engine with only its WAL on disk: SimDisk's fault rate applies to every
-// I/O of the disk, so a paged store on a faulting disk fail-stops while
-// recovery reads its first data page (measured: "paged: read rels.bin meta
-// page: pagecache: page I/O failed"), and the arm could not measure faulted
-// commits at all. It moves to the paged engine when SimDisk can scope
-// injected faults to the WAL (reported to the coordinator, rmp #3505).
-func openLegacyWALEngine(disk *sim.SimDisk) (*cypher.Engine, func() error, error) {
-	// The name is a key rather than a path, and it is deliberately
-	// ROOT-LEVEL: SimDisk treats a root-level name as durably linked on
-	// creation, which is the model the WAL-only crash path uses.
-	h, err := disk.OpenFile("wal.log", os.O_CREATE|os.O_RDWR)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sim disk open: %w", err)
-	}
-	wr, err := wal.OpenWith(h)
-	if err != nil {
-		return nil, nil, fmt.Errorf("wal.OpenWith: %w", err)
-	}
-	st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), wr, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-	return cypher.NewEngineWithStore(st), func() error {
-		if err := db.Close(); err != nil && !errors.Is(err, sim.ErrSimFault) {
-			return err
-		}
-		return nil
-	}, nil
-}
 
 // openSimEngine lays an empty paged store on disk (sim.CreatePagedStore) and
 // opens it there (sim.OpenSimPaged): data files and WAL both live on the
@@ -258,7 +211,11 @@ func openSimEngine(disk *sim.SimDisk) (eng *cypher.Engine, closeFn func() error,
 	if err != nil {
 		return nil, nil, fmt.Errorf("sim.OpenSimPaged: %w", err)
 	}
-	return cypher.NewEngine(g.LPG()), func() error {
+	lg, err := lpg.NewWithBackend[string, float64](g)
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("lpg.NewWithBackend: %w", err), g.Close(ctx))
+	}
+	return cypher.NewEngine(lg), func() error {
 		if err := g.Close(ctx); err != nil && !errors.Is(err, sim.ErrSimFault) {
 			return err
 		}
@@ -266,39 +223,17 @@ func openSimEngine(disk *sim.SimDisk) (eng *cypher.Engine, closeFn func() error,
 	}, nil
 }
 
-// dstDiskWorkload drives concurrent durable Cypher writes over a WAL whose file
-// is a [sim.SimDisk] handle, at the given per-Sync fault probability.
+// dstDiskWorkload drives concurrent durable Cypher writes over a paged store
+// whose data files and WAL live on a [sim.SimDisk] ([openSimEngine]), at the
+// given per-Sync fault probability. It is registered once, at fault rate 0.
 //
-// It is registered TWICE, at faultRate 0 and at [dstDiskFaultRate], and the two
-// rows are a controlled pair: identical fixture, identical operation, one
-// variable. Reading either alone would be a mistake.
-//
-// # Why this route, and not the DST's own scenario runner
-//
-// The DST's full durable stack is opened by [sim.OpenSimStore], which is
-// exported but takes the UNEXPORTED type simStoreConfig, whose only constructor
-// is unexported too. It is therefore not constructible from this package, and
-// making it so would mean changing internal/sim — outside the scope of the task
-// that added this file. The route taken instead uses only exported API:
-// [sim.NewSimDisk], [sim.SimDisk.OpenFile] (whose *sim.SimFileHandle satisfies
-// the exported [wal.WALFile]) and [wal.OpenWith]. Every WAL append, every fsync
-// and every injected fault therefore crosses the simulated disk's single global
-// mutex, under the real transactional store and the real Cypher engine.
-//
-// # What the faulted arm actually measures, which is not what it sounds like
-//
-// Measured, at 5000 sequential commits: at faultRate 0 every commit succeeds and
-// the disk records 5000 syncs. At 1/512, 559 commits succeed and the remaining
-// 4441 fail — and the disk records 561 syncs in total. The first failure reads
-// "wal: durability failed; the un-synced suffix was discarded and this writer is
-// poisoned". The writer FAIL-STOPS on the first injected fsync fault and never
-// syncs again, exactly as the reliability mandate requires of it.
-//
-// So there is no steady state of "durable writes with occasional faults" to
-// measure. The faulted arm measures a short clean prefix and then the
-// fail-stop path under concurrency, which is a real question — an operator
-// whose disk has just failed has every writer on that branch at once — but it
-// is NOT a throughput number and must never be quoted as one.
+// Its fault-injection twin (dst-disk-fault-wal, rate 1/512) ran on the
+// deleted in-memory engine with only its WAL on the simulated disk: SimDisk's
+// fault rate applies to every I/O of the disk, so a paged store on a faulting
+// disk fail-stops while recovery reads its first data page, and the arm could
+// not measure faulted commits on the paged engine. It was retired with the old
+// engine (task 3532, D645); it returns when SimDisk can scope injected faults
+// to the WAL (rmp #3505).
 //
 // # Injected faults are not harness errors
 //
@@ -320,7 +255,7 @@ func dstDiskWorkload(name string, faultRate float64) Workload {
 // or not at all. That makes the sweep row alone incapable of proving either arm
 // is what it claims, and an arm that cannot fail proves nothing. The counter is
 // what [TestDiskArmsAreAControlledPair] asserts against, in both directions:
-// the faulted arm must fault, and the clean arm must not.
+// the clean arm must not fault.
 //
 // The counter is reset by Setup, so one process may build the workload once and
 // observe several windows without inheriting the previous window's tally.
@@ -342,16 +277,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 			// The disk is in memory: the paged store's data files and WAL
 			// both live on it, so it takes no directory from the harness.
 			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed), faultRate)
-			var (
-				eng         *cypher.Engine
-				closeEngine func() error
-				err         error
-			)
-			if faultRate > 0 {
-				eng, closeEngine, err = openLegacyWALEngine(disk)
-			} else {
-				eng, closeEngine, err = openSimEngine(disk)
-			}
+			eng, closeEngine, err := openSimEngine(disk)
 			if err != nil {
 				return Fixture{}, err
 			}
@@ -485,10 +411,8 @@ const (
 // noise). Neither is perturbed by a concurrent caller, because no concurrent
 // caller can see this operation's store.
 //
-// Crash injection is left at its zero value. The fault-injection arm of this
-// package is [dstDiskFaultName], whose one variable against its clean twin is
-// the fault rate; turning crashes on here as well would put two variables in
-// one row.
+// Crash injection is left at its zero value, so the row measures the
+// sessions alone.
 func dstMVCCSessionsWorkload() Workload {
 	return Workload{
 		Name: "dst-mvcc-sessions",

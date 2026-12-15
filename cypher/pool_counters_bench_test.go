@@ -23,15 +23,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const poolSiteBenchNodes = 64
 
 func poolSiteBenchGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	b.Cleanup(func() { _ = g.Close() })
 	for i := range poolSiteBenchNodes {
 		mustNode(b, g, fmt.Sprintf("n%d", i), "L", "k", int64(i))
@@ -45,7 +45,7 @@ func BenchmarkPoolSite_WalkMutatorNodeIDs(b *testing.B) {
 	fn := func(graph.NodeID) bool { n++; return true }
 	b.ReportAllocs()
 	for b.Loop() {
-		walkMutatorNodeIDs(g, fn)
+		pagedWalkNodeIDs(pagedOf(portCView(b, g)), fn)
 	}
 	if n == 0 {
 		b.Fatal("the walk visited no node")

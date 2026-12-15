@@ -2,8 +2,8 @@ package query
 
 // store.go — the store-backed engine (sprint 382 task 3459; D2b, D16a).
 //
-// [StoreEngine] answers the same MATCH patterns as [Engine] against a paged
-// store (graph/lpg/paged) instead of an in-memory lpg.Graph and its CSR. A
+// [StoreEngine] answers MATCH patterns against a paged store
+// (graph/lpg/paged), the engine behind every lpg.Graph. A
 // [StorePattern] pins one read snapshot when it is opened, so every step of
 // the pattern reads the same committed state; it reads that snapshot only
 // through store/kernel cursors:
@@ -18,12 +18,10 @@ package query
 //     with this package's (STRING, BOOLEAN, INTEGER, FLOAT; non-NaN);
 //   - every predicate is then rechecked per node against the snapshot's node
 //     version (labels through kernel.NodeCursor, properties through
-//     kernel.PropertyCursor), with the comparators of the in-memory engine
+//     kernel.PropertyCursor), with this package's comparators
 //     ([equalValue], [valueInRange]), so the answer never depends on whether an
 //     index exists;
 //   - [StorePattern.Out] expands through kernel.RelTraversalCursor.
-//
-// The in-memory [Engine] is unchanged.
 
 import (
 	"context"
@@ -49,7 +47,7 @@ const storeCheckEvery = 4096
 var (
 	// ErrUnsupportedPredicate reports a [Predicate] a [StorePattern] cannot
 	// evaluate: one not built by [WithLabel], [WithProperty] or [WithRange],
-	// whose Match method needs an in-memory lpg.Graph.
+	// whose semantics the pattern cannot evaluate against its snapshot.
 	ErrUnsupportedPredicate = errors.New("query: predicate cannot be evaluated against a paged store")
 	// ErrPatternClosed reports a step of a [StorePattern] after Close.
 	ErrPatternClosed = errors.New("query: pattern closed")
@@ -71,8 +69,8 @@ func NewStore[N comparable, W any](g *paged.Graph[N, W]) *StoreEngine[N, W] {
 
 // Match opens a new MATCH expression at the store's newest committed state:
 // the snapshot is pinned until [StorePattern.Close], which the caller must
-// call. Like [Engine.Match], the pattern starts empty and its first
-// [StorePattern.Vertex] call seeds it.
+// call. The pattern starts empty and its first [StorePattern.Vertex] call
+// seeds it.
 func (e *StoreEngine[N, W]) Match(ctx context.Context) (*StorePattern[N, W], error) {
 	v, err := e.g.View(ctx)
 	if err != nil {

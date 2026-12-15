@@ -10,8 +10,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestAdversarial_IntCorpusBoundaries pins the canonical entries
@@ -210,30 +210,26 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// TestAdversarial_TimesCorpusEndpoints pins year-1 and the last
-// representable second of year-9999.
+// TestAdversarial_TimesCorpusEndpoints pins the two extremes of the paged
+// storage format's time range (int64 UTC Unix nanoseconds).
 func TestAdversarial_TimesCorpusEndpoints(t *testing.T) {
 	t.Parallel()
 	times := AdversarialTimes()
 	if len(times) < 2 {
 		t.Fatalf("AdversarialTimes len = %d, want >= 2", len(times))
 	}
-	want1 := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
-	want9999 := time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC)
-	var sawY1, sawY9999 bool
+	wantMin := time.Unix(0, math.MinInt64).UTC()
+	wantMax := time.Unix(0, math.MaxInt64).UTC()
+	var sawMin, sawMax bool
 	for _, ts := range times {
-		if ts.Equal(want1) {
-			sawY1 = true
-		}
-		if ts.Equal(want9999) {
-			sawY9999 = true
-		}
+		sawMin = sawMin || ts.Equal(wantMin)
+		sawMax = sawMax || ts.Equal(wantMax)
 	}
-	if !sawY1 {
-		t.Error("AdversarialTimes missing year 1")
+	if !sawMin {
+		t.Errorf("AdversarialTimes missing the earliest storable instant %v", wantMin)
 	}
-	if !sawY9999 {
-		t.Error("AdversarialTimes missing year 9999")
+	if !sawMax {
+		t.Errorf("AdversarialTimes missing the latest storable instant %v", wantMax)
 	}
 }
 
@@ -317,7 +313,7 @@ func TestAdversarial_ApplyIsIdempotent(t *testing.T) {
 // normalise.
 func TestAdversarial_NFCRoundTripsByteEqual(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[int, int64](defaultCfg)
+	g := lpgtest.IntInt64(t)
 	if err := g.SetNodeProperty(0, "nfc", lpg.StringValue("é")); err != nil {
 		t.Fatalf("Set NFC: %v", err)
 	}
@@ -397,7 +393,7 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 // graph with int keys 0..n-1 used by the idempotency property tests.
 func buildAdversarialFixture(t *testing.T, n int) *lpg.Graph[int, int64] {
 	t.Helper()
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(t)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(i); err != nil {
 			t.Fatalf("AddNode(%d): %v", i, err)

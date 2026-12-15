@@ -34,7 +34,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -79,7 +78,6 @@ func buildAnchorSwapBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
 		_ = g.SetNodeProperty(k, "i", lpg.Int64Value(int64(i)))
 	}
 	_ = g.AddEdgeLabeled("leaf0", "hub", 1.0, "R")
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 

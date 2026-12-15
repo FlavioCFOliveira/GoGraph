@@ -42,8 +42,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // detachRollbackEdges returns every edge the engine reports, as "src->dst" over
@@ -113,7 +113,7 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
 					detachRollbackOutcome(aCommits), detachRollbackOutcome(bCommits),
 					map[bool]string{true: "A-finishes-first", false: "B-finishes-first"}[aFirst])
 				t.Run(name, func(t *testing.T) {
-					g := lpg.New[string, float64](adjlist.Config{})
+					g := lpgtest.StringFloat64(t)
 					eng := cypher.NewEngine(g)
 					if _, err := eng.RunInTxAny(ctx,
 						"CREATE (x:P {n:'X'})-[:K]->(:P {n:'Y'}), (:P {n:'Z'})", nil); err != nil {

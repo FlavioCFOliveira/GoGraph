@@ -43,8 +43,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pcParityEngine builds the #2505 fixture: a directed multigraph holding the
@@ -55,7 +54,7 @@ import (
 // outgoing :KNOWS (to B), so each single-hop probe has one correct answer.
 func pcParityEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:Person {name:'A'})`,
@@ -309,7 +308,7 @@ func TestPatternCompParity_InnerPredicate(t *testing.T) {
 // counterpart of the parallel-edge fixture above.
 func TestPatternCompParity_SingleEdgePairs(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:Person {name:'A'})`,
@@ -352,7 +351,7 @@ func TestPatternCompParity_SingleEdgePairs(t *testing.T) {
 // so the loop must appear ONCE there, never twice.
 func TestPatternCompParity_SelfLoop(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:Person {name:'S'})`,

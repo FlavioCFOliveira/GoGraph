@@ -17,8 +17,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildDiffGraph builds a :Person graph of n nodes whose "name" property
@@ -33,7 +33,7 @@ import (
 // The population is ≥ rangeSeekMinLabelPopulation so the seek can fire.
 func buildDiffGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, label string) {
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode %s: %v", key, err)

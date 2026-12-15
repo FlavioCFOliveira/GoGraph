@@ -22,8 +22,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runReduceQueryExpectErr runs q and returns the error surfaced either by Run or
@@ -31,7 +30,7 @@ import (
 // first pull). It fails the test if the query completes without any error.
 func runReduceQueryExpectErr(tb testing.TB, q string) error {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {

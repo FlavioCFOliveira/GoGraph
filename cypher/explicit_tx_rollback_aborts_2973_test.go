@@ -22,8 +22,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestExplicitTxRollbackAborts_2973(t *testing.T) {
@@ -55,7 +54,7 @@ func TestExplicitTxRollbackAborts_2973(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			e := cypher.NewEngine(g)
 			if c.ddl != "" {
 				res, err := e.Run(ctx, c.ddl, nil)

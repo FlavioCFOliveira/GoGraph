@@ -37,9 +37,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
@@ -148,7 +147,7 @@ func runCreateConstraintTOCTOU(t *testing.T, eng *cypher.Engine, iters, bulkSeed
 func TestCreateConstraint_ConcurrentDuplicate_InMemory(t *testing.T) {
 	testlayers.RequireSoak(t) // concurrency stress → soak layer (short-layer per-package budget, #1460)
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	iters, seed := 80, 4_000
 	if testing.Short() {
@@ -173,7 +172,7 @@ func TestCreateConstraint_ConcurrentDuplicate_WALBacked(t *testing.T) {
 			t.Errorf("wal.Close: %v", cerr)
 		}
 	}()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	store := txn.NewStoreWithOptions[string, float64](g, w, cdStoreOpts())
 	eng := cypher.NewEngineWithStore(store)
 	iters, seed := 25, 4_000
@@ -202,7 +201,7 @@ func TestCreateConstraint_WALAppendFailureUnwindsRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wal.OpenWith: %v", err)
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	store := txn.NewStoreWithOptions[string, float64](g, w, cdStoreOpts())
 	eng := cypher.NewEngineWithStore(store)
 

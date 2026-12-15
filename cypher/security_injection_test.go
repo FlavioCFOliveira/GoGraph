@@ -21,8 +21,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // secCypherInjectionStrings are payloads crafted to break out of a string
@@ -82,7 +81,7 @@ func secCypherCountNodes(t *testing.T, eng *cypher.Engine) int64 {
 // node materialised).
 func TestSec_Cypher_ParamPropertyValue_StaysData(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	for i, payload := range secCypherInjectionStrings {
@@ -127,7 +126,7 @@ func TestSec_Cypher_ParamPropertyValue_StaysData(t *testing.T) {
 // label.
 func TestSec_Cypher_ParamCannotInjectLabel(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	payload := `Admin {pwned:true}) DELETE n //`

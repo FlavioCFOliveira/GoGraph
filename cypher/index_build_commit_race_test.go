@@ -6,20 +6,16 @@ package cypher
 //
 // Layer: short.
 //
-// The two shapes of graph/index/commit_gate.go are reproduced deterministically
-// with the engine's test seams, which pause an explicit transaction between its
-// index decision and its publication (shape 1) or between its index delivery and
-// its publication (shape 2) while a CREATE INDEX runs. Before the fix the build
-// completed during the pause and the index lost the node; a MERGE trusting it then
-// created a duplicate. The stress test drives CREATE/DROP INDEX against committing
-// writers of both kinds.
+// The stress test drives CREATE/DROP INDEX against committing writers of both
+// kinds. The deterministic reproductions of graph/index/commit_gate.go's two
+// shapes paused the in-memory engine's commit through test seams deleted with
+// that engine (D642).
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,21 +23,18 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildRacePopulation is enough :L nodes for the planner to take the seek.
 const buildRacePopulation = 512
 
-// buildRaceEngine returns an engine over a graph seeded with filler :L nodes, on
-// the in-memory or the WAL wiring.
-func buildRaceEngine(t *testing.T, walBacked bool) *Engine {
+// buildRaceEngine returns an engine over a paged graph seeded with filler :L
+// nodes.
+func buildRaceEngine(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < buildRacePopulation; i++ {
 		n := fmt.Sprintf("filler%d", i)
 		if err := g.AddNode(n); err != nil {
@@ -54,32 +47,7 @@ func buildRaceEngine(t *testing.T, walBacked bool) *Engine {
 			t.Fatal(err)
 		}
 	}
-	if !walBacked {
-		return NewEngine(g)
-	}
-	wr, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = wr.Close() })
-	st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return NewEngineWithStore(st)
-}
-
-// buildRaceAssertOne asserts that exactly one :L node carries s = v, by seek and
-// by scan, and that a MERGE on it matches rather than creates.
-func buildRaceAssertOne(t *testing.T, eng *Engine, v string) {
-	t.Helper()
-	if seek, scan := commitStateSeekVsScan(t, eng, v); seek != 1 || scan != 1 {
-		t.Errorf("s = %q: seek %d, scan %d, want 1 and 1: the index was registered without the node", v, seek, scan)
-	}
-	commitStateExec(t, eng, fmt.Sprintf(`MERGE (:L {s: '%s'})`, v))
-	if c := commitStateCount(t, eng, fmt.Sprintf(`MATCH (n:L) WHERE n.s + '' = '%s' RETURN count(n) AS c`, v)); c != 1 {
-		t.Errorf("s = %q: %d nodes after MERGE, want 1: MERGE trusted the index and created a duplicate", v, c)
-	}
+	return NewEngine(g)
 }
 
 // buildRaceDDLs are the two DDL statements that build a node property index:
@@ -121,107 +89,6 @@ func buildRaceScanCounts(t *testing.T, eng *Engine) map[string]int64 {
 	return counts
 }
 
-// buildRaceAssertUnique asserts that the UNIQUE constraint on (:L).s refuses a
-// second node carrying v.
-func buildRaceAssertUnique(t *testing.T, eng *Engine, v string) {
-	t.Helper()
-	res, err := eng.RunAny(context.Background(), fmt.Sprintf(`CREATE (:L {s: '%s'})`, v), nil)
-	if err == nil {
-		for res.Next() {
-		}
-		err = res.Err()
-		_ = res.Close()
-	}
-	if !errors.Is(err, exec.ErrConstraintViolation) {
-		t.Errorf("a second node with s = %q committed under a live UNIQUE constraint (err %v): the "+
-			"constraint's value-set was seeded without the racing commit", v, err)
-	}
-}
-
-func TestIndexBuild_ExplicitCommitRacingCreateIndex(t *testing.T) {
-	for _, ddl := range buildRaceDDLs {
-		for _, shape := range []string{"decided-before-build", "delivered-before-build"} {
-			for _, walBacked := range []bool{false, true} {
-				name := ddl.name + "/" + shape + "/mem"
-				if walBacked {
-					name = ddl.name + "/" + shape + "/wal"
-				}
-				t.Run(name, func(t *testing.T) {
-					ctx := context.Background()
-					eng := buildRaceEngine(t, walBacked)
-					if shape == "delivered-before-build" {
-						// An index the transaction's change DOES concern, so the change
-						// is delivered — to this index only — before the build starts.
-						commitStateExec(t, eng, "CREATE INDEX lt FOR (n:L) ON (n.t)")
-					}
-					tx, err := eng.BeginTx(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					res, err := tx.ExecAny(`CREATE (:L {s: 'v', t: 'w'})`, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					for res.Next() {
-					}
-					_ = res.Close()
-
-					paused, resume := make(chan struct{}), make(chan struct{})
-					var once sync.Once
-					hook := func() { once.Do(func() { close(paused); <-resume }) }
-					if shape == "decided-before-build" {
-						eng.commitDecidedHookForTest = hook
-					} else {
-						eng.indexDeliveredHookForTest = hook
-					}
-					committed := make(chan error, 1)
-					go func() { committed <- tx.Commit() }()
-					<-paused
-
-					built := make(chan error, 1)
-					go func() {
-						res, err := eng.RunAny(ctx, ddl.create, nil)
-						if err == nil {
-							for res.Next() {
-							}
-							err = res.Close()
-						}
-						built <- err
-					}()
-					var builtDuringPause bool
-					select {
-					case err := <-built:
-						builtDuringPause = true
-						if err != nil {
-							t.Fatalf("%s: %v", ddl.create, err)
-						}
-					case <-time.After(300 * time.Millisecond):
-					}
-					close(resume)
-					if err := <-committed; err != nil {
-						t.Fatalf("Commit: %v", err)
-					}
-					if !builtDuringPause {
-						if err := <-built; err != nil {
-							t.Fatalf("%s: %v", ddl.create, err)
-						}
-					}
-					eng.commitDecidedHookForTest, eng.indexDeliveredHookForTest = nil, nil
-					if builtDuringPause {
-						t.Error("the build completed while a commit that had already decided was unpublished: " +
-							"the build did not wait out the commit-decision bracket")
-					}
-					// MERGE first, then a plain CREATE: under UNIQUE both must leave one node.
-					buildRaceAssertOne(t, eng, "v")
-					if ddl.name == "unique" {
-						buildRaceAssertUnique(t, eng, "v")
-					}
-				})
-			}
-		}
-	}
-}
-
 // TestIndexBuild_CreateDropUnderCommittingWriters runs CREATE INDEX and DROP
 // INDEX repeatedly against writers that commit through explicit transactions
 // (some rolled back) and autocommit, creating nodes and MERGE-ing on keys only
@@ -240,10 +107,9 @@ func TestIndexBuild_ExplicitCommitRacingCreateIndex(t *testing.T) {
 func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
 	t.Parallel()
 	for _, arm := range []struct {
-		writers   int
-		walBacked bool
-	}{{8, true}, {64, false}} {
-		t.Run(fmt.Sprintf("writers=%d/wal=%v", arm.writers, arm.walBacked), func(t *testing.T) {
+		writers int
+	}{{8}, {64}} {
+		t.Run(fmt.Sprintf("writers=%d", arm.writers), func(t *testing.T) {
 			// 30 rounds (rmp #3158, was 40): 15 builds of each DDL kind, each
 			// racing the same 3 ms of committing writers. The writers' MERGE
 			// scans grow with the nodes earlier rounds left, so the cost of a
@@ -251,7 +117,7 @@ func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
 			// test's CPU together with the one-scan-per-round oracle.
 			const rounds, mergeKeys = 30, 8
 			ctx := context.Background()
-			eng := buildRaceEngine(t, arm.walBacked)
+			eng := buildRaceEngine(t)
 			var mu sync.Mutex
 			// created counts every committed write per key; touched is the keys
 			// written this round, which are the ones a build racing this round's

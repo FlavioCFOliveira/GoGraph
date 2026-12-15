@@ -22,8 +22,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runWrite executes a write statement to completion via RunInTx.
@@ -49,7 +49,7 @@ func runWrite(t *testing.T, e *Engine, q string) {
 // share.
 func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	for _, s := range stmts {
 		runWrite(t, seed, s)

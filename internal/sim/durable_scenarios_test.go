@@ -29,7 +29,7 @@ var durableTestSeeds = []uint64{0xD4B1E_C0117, 0x1, 0x9E3779B9, 0xC0FFEE, 0xBADF
 func TestRunConcurrent_CapturesAckedNames(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

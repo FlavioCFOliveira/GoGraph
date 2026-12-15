@@ -16,14 +16,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newDirectedGraph creates a directed lpg.Graph with the given initial string nodes.
 func newDirectedGraph(tb testing.TB, nodes ...string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, n := range nodes {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -383,7 +383,7 @@ func TestRunInTx_CreateRelationship(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestCreateIndex_HashViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), "CREATE INDEX person_name FOR (n:Person) ON (n.name)", nil)
@@ -412,7 +412,7 @@ func TestCreateIndex_HashViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_BTreeViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	q := `CREATE INDEX city_zip FOR (n:City) ON (n.zip) OPTIONS {indexType: 'btree'}`
@@ -441,7 +441,7 @@ func TestCreateIndex_BTreeViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -468,7 +468,7 @@ func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
 }
 
 func TestDropIndex_ViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -496,7 +496,7 @@ func TestDropIndex_ViaEngine(t *testing.T) {
 }
 
 func TestDropIndex_IfExists_Idempotent(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -533,7 +533,7 @@ func drainResult(t *testing.T, res *cypher.Result) {
 // "CREATE CONSTRAINT ... IS UNIQUE" is handled by the DDL fast-path and
 // registers a backing index in the manager.
 func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -560,7 +560,7 @@ func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
 // TestEngine_CreateConstraint_NotNull_DDL verifies that
 // "CREATE CONSTRAINT ... IS NOT NULL" is handled by the DDL fast-path.
 func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -587,7 +587,7 @@ func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
 // property value after a UNIQUE constraint is created returns an error during
 // iteration (write operators are Volcano-style; errors surface in Next).
 func TestEngine_UniqueConstraint_Violation(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -629,7 +629,7 @@ func TestEngine_UniqueConstraint_Violation(t *testing.T) {
 // TestEngine_NotNullConstraint_Violation verifies that inserting a node whose
 // constrained property is absent (null PropertyValue) returns an error.
 func TestEngine_NotNullConstraint_Violation(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

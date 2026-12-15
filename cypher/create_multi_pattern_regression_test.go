@@ -13,8 +13,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreate_MultiPattern_ThreePatterns creates two named nodes and one edge
@@ -22,7 +21,7 @@ import (
 // and both Person labels.
 func TestCreate_MultiPattern_ThreePatterns(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -54,7 +53,7 @@ func TestCreate_MultiPattern_ThreePatterns(t *testing.T) {
 // verifies that all 10 are present and no extra nodes were created.
 func TestCreate_MultiPattern_TenNodes(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

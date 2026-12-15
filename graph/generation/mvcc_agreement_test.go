@@ -34,21 +34,21 @@ package generation_test
 // stated rather than papered over.
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/generation"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestGeneration_BuiltAtAnInstantAgreesWithAnMVCCReadOfIt asserts that a generation
 // built from a snapshot describes that snapshot's graph, and keeps describing it while
 // later transactions commit.
 func TestGeneration_BuiltAtAnInstantAgreesWithAnMVCCReadOfIt(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	defer func() { _ = g.Close() }()
 
 	const before = 6
@@ -64,8 +64,7 @@ func TestGeneration_BuiltAtAnInstantAgreesWithAnMVCCReadOfIt(t *testing.T) {
 	defer g.EndRead(at)
 
 	// The generation, built AS OF that instant, and published.
-	live := func(id graph.NodeID) bool { return g.NodeExistsAsOf(id, at) }
-	gen := csr.BuildFromAdjListAsOf(g.AdjList(), live, at.StartTS(), at.TxID())
+	gen := lpgtest.CSRAt(t, g, at)
 	pub := generation.New(gen)
 	heldGen := pub.Acquire()
 	defer pub.Release(heldGen)
@@ -82,11 +81,14 @@ func TestGeneration_BuiltAtAnInstantAgreesWithAnMVCCReadOfIt(t *testing.T) {
 	}
 
 	// An MVCC read of the same instant, computed independently of the generation.
-	var mvccEdges uint64
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		mvccEdges += uint64(len(g.AdjList().EntryViewAsOf(id, at.StartTS(), at.TxID()).Neighbours))
-		return true
-	})
+	v, ok := g.ReadAt(at).Paged().(graph.View[string, float64])
+	if !ok {
+		t.Fatalf("the snapshot's view is %T, not a graph.View", g.ReadAt(at).Paged())
+	}
+	mvccEdges, err := v.Size(context.Background())
+	if err != nil {
+		t.Fatalf("Size at the instant: %v", err)
+	}
 
 	if held.Size() != mvccEdges {
 		t.Errorf("the generation holds %d edges and an MVCC read of the same instant sees "+
@@ -100,7 +102,7 @@ func TestGeneration_BuiltAtAnInstantAgreesWithAnMVCCReadOfIt(t *testing.T) {
 
 	// THE CONTROL. A generation built from the PRESENT now sees the later commits, so
 	// the window this test runs in is real and the agreement above was not vacuous.
-	nowGen := csr.BuildFromAdjList(g.AdjList())
+	nowGen := lpgtest.CSR(t, g)
 	if nowGen.Size() != before+after {
 		t.Fatalf("a present-time build sees %d edges, want %d: nothing committed during "+
 			"the window, so the assertion above proved nothing", nowGen.Size(), before+after)

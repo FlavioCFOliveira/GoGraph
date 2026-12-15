@@ -12,8 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestNowAwareRegistry_TimezoneOnlyMap pins that the per-statement registry
@@ -49,7 +48,7 @@ func TestNowAwareRegistry_TimezoneOnlyMap(t *testing.T) {
 // instant as the zero-argument constructors of the same statement.
 func TestEngineRun_TimezoneOnlyMapIsStatementNow(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	const q = `RETURN localtime({timezone: 'UTC'}) = localtime() AS lt,
 	time({timezone: 'UTC'}) = time() AS tm,
 	date({timezone: 'UTC'}) = date() AS d,

@@ -12,15 +12,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestReadTx_RejectsWrites asserts a read-only explicit transaction
 // ([cypher.Engine.BeginReadTx]) rejects every writing/DDL statement with the
 // typed [cypher.ErrWriteInReadOnlyTx], applies nothing, and still serves reads.
 func TestReadTx_RejectsWrites(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	if _, err := eng.RunInTxAny(ctx, "CREATE (:N {id:1})", nil); err != nil {
@@ -74,7 +73,7 @@ func TestReadTx_NoDirtyReads(t *testing.T) {
 	const batches = 200
 	const readers = 6
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	createBatch := "CREATE (:N),(:N),(:N),(:N),(:N)" // 5 nodes, one atomic transaction
 

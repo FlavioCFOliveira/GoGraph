@@ -8,8 +8,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -54,6 +54,7 @@ func TestRandom_Regular_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[1,1000]/20, d:[0,50]/3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -116,10 +117,12 @@ func TestRandom_Regular_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := RandomRegular(20, 4, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := RandomRegular(20, 4, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -137,6 +140,7 @@ func TestRandom_Regular_DZero_Isolated(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := RandomRegular(n, 0, 0xDEAD).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -155,40 +159,21 @@ func TestRandom_Regular_DZero_Isolated(t *testing.T) {
 func TestRandom_Regular_Golden_N10_D3(t *testing.T) {
 	t.Parallel()
 	g, err := RandomRegular(10, 3, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "regular-n10-d3-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_Regular_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_Regular_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_Regular_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_Regular_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := RandomRegular(10, 4, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_Regular_ShardFullPropagates exercises the AddEdge error
-// path of buildRandomRegular. The public constructor caps n at 1000,
-// but with MaxShardCapacity=1 a 300-node graph is well past the
-// 256-shard threshold; at least one AddEdge from a source with
-// intraIdx >= 1 must surface adjlist.ErrShardFull. The harness
-// invokes the production helper directly, mirroring the Barabási-
-// Albert / Erdős-Rényi shard-full tests.
-func TestRandom_Regular_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildRandomRegular(g, 300, 4, 1); err == nil {
-		t.Fatal("buildRandomRegular(g, 300, 4, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildRandomRegular(g, 300, 4, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildRandomRegular(g, 300, 4, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -211,7 +196,7 @@ func TestRandom_Regular_ShardFullPropagates(t *testing.T) {
 // bypasses the guard to pin the surfacing branch.
 func TestRandom_Regular_BuildExhaustsBudget(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(t)
 	err := buildRandomRegular(g, 2, 2, 1)
 	if !errors.Is(err, ErrRegularConstruction) {
 		t.Fatalf("buildRandomRegular(2, 2): err = %v, want ErrRegularConstruction", err)
@@ -278,6 +263,7 @@ func TestRandom_Regular_Properties_RapidSweep(t *testing.T) {
 		}
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := RandomRegular(n, d, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d d=%d: Build: %v", n, d, err)
 		}
@@ -342,6 +328,7 @@ func TestRandom_Configuration_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (variadic degSeq)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -432,10 +419,12 @@ func TestRandom_Configuration_Determinism(t *testing.T) {
 		t.Run(fmt.Sprintf("allowMulti=%v", allowMulti), func(t *testing.T) {
 			t.Parallel()
 			g1, err := ConfigurationModel(degSeq, allowMulti, seed).Build(defaultCfg)
+			lpgtest.Own(t, g1)
 			if err != nil {
 				t.Fatalf("Build #1: %v", err)
 			}
 			g2, err := ConfigurationModel(degSeq, allowMulti, seed).Build(defaultCfg)
+			lpgtest.Own(t, g2)
 			if err != nil {
 				t.Fatalf("Build #2: %v", err)
 			}
@@ -455,6 +444,7 @@ func TestRandom_Configuration_DefensiveCopy(t *testing.T) {
 	s := ConfigurationModel(degSeq, true, 42)
 	degSeq[0] = 99 // would shift parity to odd and break Build without the copy.
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -470,6 +460,7 @@ func TestRandom_Configuration_DefensiveCopy(t *testing.T) {
 func TestRandom_Configuration_Golden_DegSeq2222Multi(t *testing.T) {
 	t.Parallel()
 	g, err := ConfigurationModel([]int{2, 2, 2, 2}, true, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -488,6 +479,7 @@ func TestRandom_Configuration_MultigraphAllowsParallelEdges(t *testing.T) {
 	// nodes 0 and 1 — every pair is the (0, 1) edge. The multigraph
 	// must therefore have Size() == 4.
 	g, err := ConfigurationModel([]int{4, 4}, true, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -506,6 +498,7 @@ func TestRandom_Configuration_SimpleErasesDuplicatesAndSelfLoops(t *testing.T) {
 	// in the previous test collapses to a single edge (0, 1) in
 	// simple-graph mode.
 	g, err := ConfigurationModel([]int{4, 4}, false, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -516,50 +509,31 @@ func TestRandom_Configuration_SimpleErasesDuplicatesAndSelfLoops(t *testing.T) {
 	}
 }
 
-// TestRandom_Configuration_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim.
-func TestRandom_Configuration_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := ConfigurationModel([]int{2, 2, 2, 2}, true, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_Configuration_ShardFullPropagates exercises the AddEdge
-// error path of buildConfigurationModel for both branches
-// (multigraph and simple). The harness invokes the production helper
-// directly with a tight MaxShardCapacity and asserts the
-// adjlist.ErrShardFull sentinel surfaces, mirroring the Barabási-
-// Albert / Erdős-Rényi shard-full tests.
-func TestRandom_Configuration_ShardFullPropagates(t *testing.T) {
+// TestRandom_Configuration_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_Configuration_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
 	t.Run("multi", func(t *testing.T) {
 		t.Parallel()
-		cfg := adjlist.Config{MaxShardCapacity: 1}
-		g := lpg.New[int, int64](cfg)
+		g := closedGraph(t)
 		degSeq := make([]int, 300)
 		for i := range degSeq {
 			degSeq[i] = 2
 		}
-		if err := buildConfigurationModel(g, degSeq, true, 1); err == nil {
-			t.Fatal("buildConfigurationModel(multi, 300 nodes, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+		if err := buildConfigurationModel(g, degSeq, true, 1); !errors.Is(err, lpg.ErrClosed) {
+			t.Fatalf("buildConfigurationModel(multi, 300 nodes) on a closed graph returned %v, want lpg.ErrClosed", err)
 		}
 	})
 	t.Run("simple", func(t *testing.T) {
 		t.Parallel()
-		cfg := adjlist.Config{MaxShardCapacity: 1}
-		g := lpg.New[int, int64](cfg)
+		g := closedGraph(t)
 		degSeq := make([]int, 300)
 		for i := range degSeq {
 			degSeq[i] = 2
 		}
-		if err := buildConfigurationModel(g, degSeq, false, 1); err == nil {
-			t.Fatal("buildConfigurationModel(simple, 300 nodes, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+		if err := buildConfigurationModel(g, degSeq, false, 1); !errors.Is(err, lpg.ErrClosed) {
+			t.Fatalf("buildConfigurationModel(simple, 300 nodes) on a closed graph returned %v, want lpg.ErrClosed", err)
 		}
 	})
 }
@@ -588,6 +562,7 @@ func TestRandom_Configuration_Properties_RapidSweep(t *testing.T) {
 		allowMulti := rapid.Bool().Draw(r, "allowMulti")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := ConfigurationModel(degSeq, allowMulti, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("degSeq=%v allowMulti=%v: Build: %v", degSeq, allowMulti, err)
 		}
@@ -633,6 +608,7 @@ func TestRandom_Regular_Soak(t *testing.T) {
 	)
 	for s := uint64(0); s < seeds; s++ {
 		g, err := RandomRegular(n, d, s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
@@ -669,6 +645,7 @@ func TestRandom_Configuration_Soak(t *testing.T) {
 		allowMulti := allowMulti
 		t.Run(fmt.Sprintf("allowMulti=%v", allowMulti), func(t *testing.T) {
 			g, err := ConfigurationModel(degSeq, allowMulti, 0xCAFE).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}

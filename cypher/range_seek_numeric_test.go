@@ -25,9 +25,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	indexbtree "github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -46,7 +46,7 @@ import (
 // The population is ≥ rangeSeekMinLabelPopulation so the seek can fire.
 func buildNumericDiffGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, label string) {
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode %s: %v", key, err)

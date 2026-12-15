@@ -242,39 +242,23 @@ func merge(f fixture) fixture {
 	return out
 }
 
-// memGraph builds the in-memory graph whose insertion order is the store's
-// export order, so the in-memory writers emit the records in the same order
-// as the store writers.
-func (l loaded) memGraph(t testing.TB, f fixture) *lpg.Graph[string, int64] {
+// memAdj builds the adjacency list whose insertion order is the store's
+// export order, so the adjacency-list writers emit the records in the same
+// order as the store writers (keys share one Mapper shard, see sameShard).
+func (l loaded) memAdj(t testing.TB, _ fixture) *adjlist.AdjList[string, int64] {
 	t.Helper()
-	byKey := make(map[string]node, len(f.nodes))
-	for _, n := range f.nodes {
-		byKey[n.key] = n
-	}
-	g := lpg.New[string, int64](adjlist.Config{})
+	a := adjlist.New[string, int64](adjlist.Config{})
 	for _, id := range l.order {
-		key := l.keyOf[id]
-		if err := g.AddNode(key); err != nil {
-			t.Fatalf("AddNode(%q): %v", key, err)
-		}
-		n := byKey[key]
-		for _, lb := range n.labels {
-			if err := g.SetNodeLabel(key, lb); err != nil {
-				t.Fatalf("SetNodeLabel: %v", err)
-			}
-		}
-		for _, p := range n.props {
-			if err := g.SetNodeProperty(key, p.Key, p.Value); err != nil {
-				t.Fatalf("SetNodeProperty: %v", err)
-			}
+		if err := a.AddNode(l.keyOf[id]); err != nil {
+			t.Fatalf("AddNode(%q): %v", l.keyOf[id], err)
 		}
 	}
 	for _, r := range l.rels {
-		if err := g.AddEdge(l.keyOf[r.src], l.keyOf[r.dst], r.w); err != nil {
+		if err := a.AddEdge(l.keyOf[r.src], l.keyOf[r.dst], r.w); err != nil {
 			t.Fatalf("AddEdge: %v", err)
 		}
 	}
-	return g
+	return a
 }
 
 // standardFixture exercises every encoding rule the writers own: keys that
@@ -321,12 +305,12 @@ func standardFixture() fixture {
 // encoding-relevant prefix; a "~n" suffix moves it between shards.
 func sameShard(t testing.TB, f fixture) fixture {
 	t.Helper()
-	probe := lpg.New[string, int64](adjlist.Config{})
+	probe := adjlist.New[string, int64](adjlist.Config{})
 	shard := func(key string) uint64 {
 		if err := probe.AddNode(key); err != nil {
 			t.Fatalf("probe AddNode: %v", err)
 		}
-		id, ok := probe.AdjList().Mapper().Lookup(key)
+		id, ok := probe.Mapper().Lookup(key)
 		if !ok {
 			t.Fatalf("probe Lookup(%q) failed", key)
 		}

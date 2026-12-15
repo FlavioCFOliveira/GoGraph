@@ -32,8 +32,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // asBool unwraps the engine's boxed boolean (expr.BoolValue) or a plain Go
@@ -73,7 +72,7 @@ func runScalar(t *testing.T, eng *cypher.Engine, query string) interface{} {
 // through the public engine and behaves as an anchored full-string match per
 // openCypher, while plain `=` equality is unchanged.
 func TestSec_Cypher_RegexMatchOperator(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	tests := []struct {

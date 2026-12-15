@@ -8,8 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -30,7 +29,7 @@ func buildSearchOracle(names []string, edges [][2]string) *GraphOracle {
 // CheckSearch against it exercises the genuine Cypher extraction path.
 func buildSearchEngine(t *testing.T, names []string, edges [][2]string) *EngineAdapter {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for _, n := range names {

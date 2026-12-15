@@ -13,7 +13,7 @@ package search
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -26,10 +26,11 @@ func TestHopcroftTarjanBCC_Dense_K8(t *testing.T) {
 
 	const n = 8
 	g, err := shapegen.Complete(n, false).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Complete(%d).Build: %v", n, err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 	res := HopcroftTarjanBCC(c)
 
 	if len(res.Components) != 1 {
@@ -52,10 +53,11 @@ func TestHopcroftTarjanBCC_Dense_Petersen(t *testing.T) {
 	t.Parallel()
 
 	g, err := shapegen.Petersen().Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Petersen().Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 	res := HopcroftTarjanBCC(c)
 
 	if len(res.Components) != 1 {

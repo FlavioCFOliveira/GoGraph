@@ -41,8 +41,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // secCypherSoakMemLimit is the process-wide soft memory limit imposed for the
@@ -72,7 +71,7 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
 	// A single shared engine over a small VLE chain, exercised concurrently.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	secCypherBuildChain(t, eng, 8) // 8-edge chain for the VLE workload
 

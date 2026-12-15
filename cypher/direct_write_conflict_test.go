@@ -19,9 +19,9 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 type directGraph = lpg.Graph[string, float64]
@@ -29,7 +29,7 @@ type directGraph = lpg.Graph[string, float64]
 // directFixture builds n1:L {id:'1', k:'v'} and an unconnected n2.
 func directFixture(t *testing.T) (*directGraph, *cypher.Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	for _, err := range []error{
 		g.AddNode("n1"),
@@ -265,7 +265,7 @@ func TestDirectWrite_UntouchedObjectIsNotCapturedByAnOpenTransaction(t *testing.
 // direct API.
 func edgeFixture(t *testing.T) (*directGraph, *cypher.Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	for _, err := range []error{
 		g.AddNode("n1"),

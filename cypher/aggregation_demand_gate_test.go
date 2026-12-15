@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestAggregationPreProjection_DoesNotMaterialiseAnUnnamedRelationship pins the
@@ -50,7 +50,7 @@ func TestAggregationPreProjection_DoesNotMaterialiseAnUnnamedRelationship(t *tes
 	const nodes = 2000
 	const outDegree = 4
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	defer func() { _ = g.Close() }()
 
 	for i := 0; i < nodes; i++ {

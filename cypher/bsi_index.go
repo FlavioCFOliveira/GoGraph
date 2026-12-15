@@ -17,7 +17,6 @@ package cypher
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -34,7 +33,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // projectBSIPropValue classifies a property payload for the bit-sliced index:
@@ -56,18 +54,15 @@ func projectBSIPropValue(v any) bsi.State {
 // newBoundNodeBSIIndex builds a bsi.Index bound to (label, prop) on g, from
 // the same reads the hash and btree bindings use.
 func newBoundNodeBSIIndex(g *lpg.ReadView[string, float64], label, prop string) (*bsi.Index, error) {
-	labelID, propID, err := indexTokenIDs(g, label, prop)
-	if err != nil {
+	if err := indexTokens(label, prop); err != nil {
 		return nil, err
 	}
 	rawValue := nodeIndexRawValue(g, prop)
 	return bsi.New(bsi.Binding{
-		PropertyID: propID,
-		LabelID:    labelID,
-		Label:      label,
-		Property:   prop,
-		Project:    projectBSIPropValue,
-		Eligible:   nodeIndexEligible(g, labelID),
+		Label:    label,
+		Property: prop,
+		Project:  projectBSIPropValue,
+		Eligible: nodeIndexEligible(g, label),
 		Current: func(id graph.NodeID) bsi.State {
 			pv, ok := rawValue(id)
 			if !ok {
@@ -78,148 +73,10 @@ func newBoundNodeBSIIndex(g *lpg.ReadView[string, float64], label, prop string) 
 	})
 }
 
-// backfillNodeBSIIndex loads every node of label holding prop AS OF rv's
-// instant into idx. It follows the two-phase scan and the cancellation-poll
-// granularity of [Engine.backfillNodeBTreeIndexNumeric]; on cancellation it
-// returns ctx.Err() and the index, never registered, is discarded.
-func (e *Engine) backfillNodeBSIIndex(
-	ctx context.Context, rv *lpg.ReadView[string, float64], idx *bsi.Index, label, prop string,
-) error {
-	mapper := rv.AdjList().Mapper()
-	type nodeRef struct {
-		key string
-		id  graph.NodeID
-	}
-	refs := make([]nodeRef, 0, mapper.Len())
-	mapper.Walk(func(id graph.NodeID, key string) bool {
-		refs = append(refs, nodeRef{id: id, key: key})
-		return true
-	})
-	ids := make([]graph.NodeID, 0, len(refs))
-	states := make([]bsi.State, 0, len(refs))
-	for i := range refs {
-		if i&pollGranularityMask == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		r := refs[i]
-		if rv.IsTombstoned(r.id) || !rv.HasNodeLabel(r.key, label) {
-			continue
-		}
-		pv, ok := rv.GetNodeProperty(r.key, prop)
-		if !ok {
-			continue
-		}
-		ids = append(ids, r.id)
-		states = append(states, projectBSIPropValue(pv))
-	}
-	idx.Load(ids, states)
-	return nil
-}
-
-// runCreateBSIIndex executes CREATE INDEX … OPTIONS {indexType: 'bsi'} under
-// the same serialisation as [Engine.runCreateHashIndex].
-func (e *Engine) runCreateBSIIndex(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		return e.createBSIIndexLocked(ctx, p, idxMgr, nil)
-	}
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := e.createBSIIndexLocked(ctx, p, idxMgr, tx)
-	_ = tx.Rollback() // guarded no-op after CommitWALOnly
-	return res, rerr
-}
-
-// createBSIIndexLocked is [Engine.createHashIndexLocked] for one bit-sliced
-// index: the same build-log protocol (record, wait out deciding commits, scan a
-// snapshot, replay and register under one exclusive hold), the same
-// record-before-commit order of the definition (#F-STORE1), and the same
-// unwind when the WAL commit fails (registered ⇔ durable). It builds no
-// numeric companion.
-func (e *Engine) createBSIIndexLocked(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager, tx *txn.Tx[string, float64]) (*Result, error) {
-	if _, gerr := idxMgr.GetIndex(p.Name); gerr == nil {
-		if p.IfNotExists {
-			return emptyDDLResult(), nil
-		}
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name,
-			fmt.Errorf("%w: %q", index.ErrIndexExists, p.Name))
-	}
-	buildLog, scanView, releaseScanView, err := e.beginIndexBuild(ctx, idxMgr, p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	defer idxMgr.AbandonBuild(buildLog)
-	defer releaseScanView()
-
-	idx, err := newBoundNodeBSIIndex(e.g.ReadAt(nil), p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	if berr := e.backfillNodeBSIIndex(ctx, scanView, idx, p.Label, p.Property); berr != nil {
-		return nil, berr
-	}
-	releaseScanView()
-
-	if ferr := idxMgr.FinishBuild(buildLog, func(reg index.RegisterFunc) error {
-		if cerr := reg(p.Name, idx); cerr != nil {
-			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, cerr)
-		}
-		return nil
-	}); ferr != nil {
-		if p.IfNotExists && errors.Is(ferr, index.ErrIndexExists) {
-			return emptyDDLResult(), nil
-		}
-		return nil, ferr
-	}
-	e.ClearPlanCache()
-	e.recordBSIIndexDef(p.Name, p.Label, p.Property)
-	if tx != nil {
-		if err := commitIndexTx(tx, txn.OpCreateIndex, txn.IndexKindBSI, p.Label, p.Property, p.Name); err != nil {
-			e.forgetIndexDef(p.Name)
-			if derr := idxMgr.DropIndex(p.Name); derr != nil {
-				return nil, errors.Join(err, fmt.Errorf("cypher: unwind CREATE INDEX registration: %w", derr))
-			}
-			e.ClearPlanCache()
-			return nil, err
-		}
-	}
-	return countedDDLResult(func(c *exec.QueryCounters) { c.IndexesAdded++ }), nil
-}
-
 // recordBSIIndexDef records a bit-sliced index definition; see
 // [Engine.recordIndexDef].
 func (e *Engine) recordBSIIndexDef(name, label, property string) {
 	e.indexDefReg.record(name, indexDefEntry{bsi: true, label: label, property: property})
-	e.syncIndexCount()
-}
-
-// registerRecoveredBSIIndex rebuilds a recovered bit-sliced index from the
-// recovered graph and registers it (design D7). The live view is read for the
-// reason [Engine.registerRecoveredIndexes] gives: recovery runs before the
-// engine is published, so the live state is the committed state.
-func (e *Engine) registerRecoveredBSIIndex(d IndexDef) {
-	e.indexDefReg.record(d.Name, indexDefEntry{bsi: true, label: d.Label, property: d.Property})
-	idxMgr := e.g.IndexManager()
-	if _, gerr := idxMgr.GetIndex(d.Name); gerr == nil {
-		return
-	}
-	idx, err := newBoundNodeBSIIndex(e.g.ReadAt(nil), d.Label, d.Property)
-	if err != nil {
-		return
-	}
-	// A background context never cancels, so the backfill cannot fail.
-	_ = e.backfillNodeBSIIndex(context.Background(), e.g.ReadAt(nil), idx, d.Label, d.Property)
-	_ = idxMgr.CreateIndex(d.Name, idx) // absorb ErrIndexExists
 }
 
 // findBoundBSI returns the bit-sliced index covering (label, propKey) and its

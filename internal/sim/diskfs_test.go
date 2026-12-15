@@ -3,9 +3,7 @@ package sim
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 )
 
@@ -15,7 +13,7 @@ import (
 // the read-into-[]byte fallback is sound and byte-faithful.
 func TestDiskFS_CSRFileRoundTripOnSimDisk(t *testing.T) {
 	disk := NewSimDisk(NewSeed(2), 0)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 5; i++ {
 		_ = g.AddNode(nodeKey(i))
 	}
@@ -24,7 +22,7 @@ func TestDiskFS_CSRFileRoundTripOnSimDisk(t *testing.T) {
 			t.Fatalf("AddEdge: %v", err)
 		}
 	}
-	cs := csr.BuildFromAdjList(g.AdjList())
+	cs := lpgtest.CSR(t, g)
 
 	fsys := simCSRFS{disk: disk}
 	wantHeader, err := csrfile.WriteToFileWith(fsys, "bulk/graph.csr", cs)

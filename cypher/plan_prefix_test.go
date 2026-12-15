@@ -18,15 +18,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newPrefixGraph builds a small labelled graph: n0..n(count-1), each :Person
 // with an age property, joined in a chain by :KNOWS.
 func newPrefixGraph(t *testing.T, count int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range count {
 		key := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -365,7 +365,7 @@ func TestPlanPrefix_ProfileRefusesWritingStatement(t *testing.T) {
 func TestPlanPrefix_IdentifiersSurviveTokenisation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

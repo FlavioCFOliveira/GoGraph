@@ -4,44 +4,18 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// funcPredicate adapts an inline function to the query.Predicate interface.
-// Used to express ad-hoc predicates (e.g., range checks) in tests
-// without requiring engine-level range support.
-type funcPredicate[N comparable, W any] struct {
-	fn func(*lpg.Graph[N, W], graph.NodeID) bool
-}
-
-func (p funcPredicate[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
-	return p.fn(g, id)
-}
-
 // ageRange returns a query.Predicate that accepts nodes whose "age"
-// Int64 property satisfies lo <= age <= hi.
+// property satisfies lo <= age <= hi ([query.WithRange]). The store engine
+// evaluates only the package's own predicates, so the range is no longer an
+// ad-hoc function predicate.
 func ageRange(lo, hi int64) query.Predicate[int, int64] {
-	return funcPredicate[int, int64]{
-		fn: func(g *lpg.Graph[int, int64], id graph.NodeID) bool {
-			n, ok := g.AdjList().Mapper().Resolve(id)
-			if !ok {
-				return false
-			}
-			v, ok := g.GetNodeProperty(n, "age")
-			if !ok {
-				return false
-			}
-			age, ok := v.Int64()
-			if !ok {
-				return false
-			}
-			return age >= lo && age <= hi
-		},
-	}
+	return query.WithRange[int, int64]("age", lpg.Int64Value(lo), lpg.Int64Value(hi))
 }
 
 // setupRangeGraph builds a 2000-node graph where:
@@ -50,7 +24,7 @@ func ageRange(lo, hi int64) query.Predicate[int, int64] {
 func setupRangeGraph(tb testing.TB) (*lpg.Graph[int, int64], *csr.CSR[int64]) {
 	tb.Helper()
 
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(tb)
 
 	for i := range 2000 {
 		age := int64(i % 101)
@@ -64,7 +38,7 @@ func setupRangeGraph(tb testing.TB) (*lpg.Graph[int, int64], *csr.CSR[int64]) {
 		}
 	}
 
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(tb, g)
 	return g, c
 }
 
@@ -85,7 +59,7 @@ func TestQuery_RangeBTree(t *testing.T) {
 	t.Parallel()
 
 	g, c := setupRangeGraph(t)
-	e := query.New(g, c)
+	e := query.New(t, g, c)
 
 	cases := []struct {
 		name   string

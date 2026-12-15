@@ -2,12 +2,12 @@ package sim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -291,7 +291,10 @@ func New(cfg Config) (*Simulator, error) {
 		// layer, byte-identical to the pre-crash simulator. EngineOpts is the zero
 		// value for every scenario except mem-pressure (which clamps the logical
 		// budgets); a zero EngineOptions is byte-identical to cypher.NewEngine.
-		g := lpg.New[string, float64](adjlist.Config{})
+		g, err := newSimGraph()
+		if err != nil {
+			return nil, err
+		}
 		s.memGraph = g
 		s.engine = NewEngineAdapter(cypher.NewEngineWithOptions(g, cfg.EngineOpts))
 	}
@@ -885,15 +888,20 @@ func (s *Simulator) RejectedWrites() int { return s.rejectedWrites }
 // non-vacuity guard that a logical-resource budget fired.
 func (s *Simulator) RejectedReads() int { return s.rejectedReads }
 
-// Close releases the simulator's durable resources. In crash mode it gracefully
-// closes the live SimDisk-backed store (flushing and releasing the WAL writer)
-// so no handle or goroutine leaks past the run; in the default in-memory mode it
-// is a no-op. It is safe to call more than once.
+// Close releases the simulator's resources. In crash mode it gracefully
+// closes the live SimDisk-backed store (flushing and releasing the WAL writer);
+// in the default in-memory mode it closes the in-memory graph (the paged
+// engine's in-memory mode), so no handle or goroutine leaks past the run. It is
+// safe to call more than once.
 func (s *Simulator) Close() error {
-	if s.store == nil {
-		return nil
+	var err error
+	if s.store != nil {
+		err = s.store.Close()
+		s.store = nil
 	}
-	err := s.store.Close()
-	s.store = nil
+	if s.memGraph != nil {
+		err = errors.Join(err, s.memGraph.Close())
+		s.memGraph = nil
+	}
 	return err
 }

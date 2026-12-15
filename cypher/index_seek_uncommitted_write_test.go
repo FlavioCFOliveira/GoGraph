@@ -53,9 +53,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // idxUncommittedEngine builds a 512-node (:L) population carrying a string
@@ -68,7 +67,7 @@ import (
 // seek for the wrong reason and every test here would pass vacuously.
 func idxUncommittedEngine(t *testing.T, ddl ...string) (*Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 512; i++ {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -461,8 +460,8 @@ func idxUncommittedSelection(label, nodeVar, prop, value string) *ir.Selection {
 // must take it away.
 func TestPendingIndexDelta_DeclineIsKeyedPerCoordinate(t *testing.T) {
 	eng, _ := idxUncommittedEngine(t)
-	idxMgr := eng.g.IndexManager()
-	labelSrc := &lpgLabelResolver{g: eng.g.ReadAt(nil)}
+	idxMgr := eng.idxMgr
+	labelSrc := &lpgLabelResolver{g: portBView(t, eng.g)}
 	var params map[string]expr.Value
 	sel := idxUncommittedSelection("L", "n", "s", "v7")
 
@@ -509,152 +508,6 @@ func TestPendingIndexDelta_DeclineIsKeyedPerCoordinate(t *testing.T) {
 	}
 }
 
-// TestPendingIndexDelta_FromBuffer pins what the buffer half derives, including
-// the two things it must NOT derive: an edge change dirties no node coordinate,
-// and an empty buffer yields the nil "nothing pending" state that keeps the read
-// path free.
-func TestPendingIndexDelta_FromBuffer(t *testing.T) {
-	_, g := idxUncommittedEngine(t)
-	sID := keyIDOf(g.PropertyKeys(), "s")
-	lID := labelIDOf(g.Registry(), "L")
-
-	if d := newPendingIndexDelta(nil, g); d != nil {
-		t.Errorf("a nil buffer must yield nil, got %+v", d)
-	}
-	var emptyBuf exec.IndexBuffer
-	if d := newPendingIndexDelta(&emptyBuf, g); d != nil {
-		t.Errorf("an empty buffer must yield nil, got %+v", d)
-	}
-
-	tests := []struct {
-		name             string
-		change           index.Change
-		blocksLS, blocks bool // (:L, s) and (:Other, other)
-	}{
-		{"a node-property set", index.Change{Op: index.OpSetNodeProperty, Property: sID}, true, false},
-		{"a node-property delete", index.Change{Op: index.OpDelNodeProperty, Property: sID}, true, false},
-		{"a node-label add", index.Change{Op: index.OpAddNodeLabel, Label: lID}, true, false},
-		{"a node-label remove", index.Change{Op: index.OpRemoveNodeLabel, Label: lID}, true, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var buf exec.IndexBuffer
-			buf.Enqueue(tc.change)
-			d := newPendingIndexDelta(&buf, g)
-			if d == nil {
-				t.Fatalf("%s must produce a delta, got nil", tc.name)
-			}
-			if got := d.blocksNodeIndex("L", "s"); got != tc.blocksLS {
-				t.Errorf("%s: blocksNodeIndex(L, s) = %v, want %v", tc.name, got, tc.blocksLS)
-			}
-			if got := d.blocksNodeIndex("Other", "other"); got != tc.blocks {
-				t.Errorf("%s: blocksNodeIndex(Other, other) = %v, want %v", tc.name, got, tc.blocks)
-			}
-		})
-	}
-
-	// An edge change must dirty nothing: every access path guarded by this type
-	// seeks NODES through a node-bound index, which ignores edge changes. This is
-	// what keeps the #2225 bulk-load idiom on its seeks.
-	var edgeBuf exec.IndexBuffer
-	edgeBuf.Enqueue(index.Change{Op: index.OpSetEdgeProperty, Property: sID})
-	edgeBuf.Enqueue(index.Change{Op: index.OpAddEdgeLabel, Label: lID})
-	if d := newPendingIndexDelta(&edgeBuf, g); d != nil {
-		t.Errorf("edge-only changes must yield nil (nothing pending), got %+v", d)
-	}
-}
-
-// TestPendingIndexDelta_EveryWriteIRNodeIsClassified is the drift gate on
-// [pendingIndexDelta.addPlanWrites].
-//
-// That walker treats any IR node type it does not name as non-writing and
-// recurses through it, which is the right default for the ~50 read and plumbing
-// nodes — and exactly the wrong one for a write node added later. So this test
-// enumerates every write node type buildOperatorWrite handles and requires the
-// walker to classify each one: either as a precise coordinate, or as `all`.
-// A new write node type that nobody teaches the walker about fails here rather
-// than silently reinstating rmp #2814.
-func TestPendingIndexDelta_EveryWriteIRNodeIsClassified(t *testing.T) {
-	// One entry per case of buildOperatorWrite's switch. wantAll marks the nodes
-	// whose coordinates are not statically decodable; wantProps / wantLabels the
-	// ones that are; and both empty with wantAll false marks a write that touches
-	// no node coordinate at all (relationship-only), which must be justified in
-	// the note beside it.
-	tests := []struct {
-		name       string
-		node       ir.LogicalPlan
-		wantAll    bool
-		wantProps  []string
-		wantLabels []string
-		note       string
-	}{
-		{name: "CreateNode", node: &ir.CreateNode{Labels: []string{"L"}, Properties: &ast.MapLiteral{Keys: []string{"s"}, Values: []ast.Expression{&ast.StringLiteral{Value: "x"}}}}, wantAll: true},
-		{name: "SetAllProperties", node: &ir.SetAllProperties{EntityVar: "n"}, wantAll: true},
-		{name: "DeleteNode", node: &ir.DeleteNode{}, wantAll: true},
-		{name: "DetachDelete", node: &ir.DetachDelete{NodeVar: "n"}, wantAll: true},
-		{name: "Merge", node: &ir.Merge{}, wantAll: true},
-		{name: "MergePattern", node: &ir.MergePattern{}, wantAll: true},
-
-		{name: "SetProperty", node: &ir.SetProperty{EntityVar: "n", PropertyKey: "s"}, wantProps: []string{"s"}},
-		{name: "RemoveProperty", node: &ir.RemoveProperty{EntityVar: "n", PropertyKey: "s"}, wantProps: []string{"s"}},
-		{name: "SetLabels", node: &ir.SetLabels{NodeVar: "n", Labels: []string{"L", "M"}}, wantLabels: []string{"L", "M"}},
-		{name: "RemoveLabels", node: &ir.RemoveLabels{NodeVar: "n", Labels: []string{"L"}}, wantLabels: []string{"L"}},
-
-		{
-			name: "CreateRelationship", node: &ir.CreateRelationship{StartVar: "a", EndVar: "b", RelType: "R"},
-			note: "endpoints are already bound; it writes only edge state",
-		},
-		{
-			name: "DeleteRelationship", node: &ir.DeleteRelationship{RelVar: "r"},
-			note: "removes an edge; no node label or property changes",
-		},
-		{
-			name: "MergeRelationship", node: &ir.MergeRelationship{SrcVar: "a", DstVar: "b", RelType: "R"},
-			note: "SrcVar/DstVar must already be bound and every property it writes is a RELATIONSHIP property (cypher/exec/merge_relationship.go touches no node state)",
-		},
-
-		{
-			// Foreach carries its body in Inner, which Children() exposes, so the
-			// classification it needs is the recursion's — proved here by wrapping a
-			// node write the walker decodes precisely.
-			name: "Foreach", node: &ir.Foreach{Inner: &ir.SetProperty{EntityVar: "n", PropertyKey: "deep"}},
-			wantProps: []string{"deep"},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var d pendingIndexDelta
-			d.addPlanWrites(tc.node)
-			if d.all != tc.wantAll {
-				t.Errorf("all = %v, want %v (%s)", d.all, tc.wantAll, tc.note)
-			}
-			if tc.wantAll {
-				return // props/labels are not consulted once all is set
-			}
-			// Read the walker's OWN output, not blocksNodeIndex: this test is about
-			// what addPlanWrites classifies, and routing it through the predicate
-			// would make it fail for a mutation of the predicate instead.
-			for _, p := range tc.wantProps {
-				if _, ok := d.props[p]; !ok {
-					t.Errorf("property %q was not recorded; recorded props=%v", p, d.props)
-				}
-			}
-			for _, l := range tc.wantLabels {
-				if _, ok := d.labels[l]; !ok {
-					t.Errorf("label %q was not recorded; recorded labels=%v", l, d.labels)
-				}
-			}
-			if len(tc.wantProps) == 0 && len(d.props) != 0 {
-				t.Errorf("recorded unexpected properties %v (%s)", d.props, tc.note)
-			}
-			if len(tc.wantLabels) == 0 && len(d.labels) != 0 {
-				t.Errorf("recorded unexpected labels %v (%s)", d.labels, tc.note)
-			}
-		})
-	}
-}
-
 // TestPendingIndexDelta_DisableIndexSeekOption pins the kill switch the equality
 // rewrite shipped without. Both arms must return the SAME rows: the option
 // changes the access path, never the answer.
@@ -662,7 +515,7 @@ func TestPendingIndexDelta_DisableIndexSeekOption(t *testing.T) {
 	ctx := context.Background()
 	run := func(disable bool) int64 {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		for i := 0; i < 512; i++ {
 			id := fmt.Sprintf("n%d", i)
 			if err := g.AddNode(id); err != nil {

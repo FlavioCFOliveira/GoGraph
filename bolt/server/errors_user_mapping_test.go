@@ -2,16 +2,15 @@ package server
 
 import (
 	"context"
-	"path/filepath"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // runToFailure drives query through the real session message path (HELLO
@@ -84,7 +83,7 @@ func TestFailure_UserErrorMapping(t *testing.T) {
 	// session stays in READY for the single failing RUN.
 	newEngine := func(t *testing.T) *cypher.Engine {
 		t.Helper()
-		return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		return cypher.NewEngine(lpgtest.StringFloat64(t))
 	}
 
 	t.Run("parse_error", func(t *testing.T) {
@@ -125,7 +124,7 @@ func TestFailure_UserErrorMapping(t *testing.T) {
 	t.Run("result_row_cap", func(t *testing.T) {
 		t.Parallel()
 		eng := cypher.NewEngineWithOptions(
-			lpg.New[string, float64](adjlist.Config{}),
+			lpgtest.StringFloat64(t),
 			cypher.EngineOptions{MaxResultRows: 1},
 		)
 		f := runToFailure(t, newReadySessionFor(t, eng), "UNWIND [1,2,3] AS x RETURN x")
@@ -134,14 +133,20 @@ func TestFailure_UserErrorMapping(t *testing.T) {
 
 	t.Run("transaction_too_large", func(t *testing.T) {
 		t.Parallel()
-		w, err := wal.Open(filepath.Join(t.TempDir(), "gate.wal"))
+		o, err := store.OpenCtx(context.Background(), t.TempDir(), store.Options[string, float64]{
+			Codec:       txn.NewStringCodec(),
+			WeightCodec: txn.NewFloat64WeightCodec(),
+			MaxTxnOps:   1,
+		})
 		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
+			t.Fatalf("store.OpenCtx: %v", err)
 		}
-		t.Cleanup(func() { _ = w.Close() })
-		g := lpg.New[string, float64](adjlist.Config{})
-		st := txn.NewStoreWithCodecCapped[string, float64](g, w, txn.NewStringCodec(), 1)
-		eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{Store: st})
+		eng := cypher.NewEngineWithOpened(o)
+		t.Cleanup(func() {
+			if err := errors.Join(eng.Close(), o.Close()); err != nil {
+				t.Errorf("close: %v", err)
+			}
+		})
 		f := runToFailure(t, newReadySessionFor(t, eng), "CREATE (:A {x: 1}), (:B {y: 2})")
 		assertFailure(t, f, "Neo.ClientError.General.TransactionOutOfMemoryError", "transaction exceeds the per-transaction op cap")
 	})

@@ -15,8 +15,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // operatorTypes returns the concrete type of every operator reachable from op,
@@ -35,7 +35,7 @@ func operatorTypes(op exec.Operator) []string {
 }
 
 func TestProfileWrite_WrapperIsAbsentFromAnUnprofiledWriteBuild(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	if r, err := eng.RunInTx(context.Background(), "CREATE (:P {v: 1})", nil); err != nil {
@@ -52,13 +52,19 @@ func TestProfileWrite_WrapperIsAbsentFromAnUnprofiledWriteBuild(t *testing.T) {
 
 	build := func(prof *exec.Profiler) []string {
 		t.Helper()
-		snap := g.BeginRead()
-		defer g.EndRead(snap)
-		rv := g.ReadAt(snap)
-		la := &lpgMutatorAdapter{g: g, eng: eng}
-		la.counters = &la.countersStore
-		la.buf, la.undo = &la.bufStore, &la.undoStore
-		la.conTxn = &la.conTxnStore
+		ctx := context.Background()
+		pg := pagedGraphOf(g)
+		tx, err := pg.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Errorf("rollback: %v", err)
+			}
+		}()
+		la := newPagedMutator(ctx, eng, pg, tx, nil)
+		rv := g.ReadAtBackendView(lpg.NewBackendSnapshot(tx.StartTS(), tx.TxID(), nil), &la.src)
 		op, _, err := buildPlanWithMutatorFull(entry.plan, &lpgNodeWalker{g: rv}, &lpgLabelResolver{g: rv},
 			eng.reg, nil, la, nil, nil, 0, nil, planGates{}, nil, prof)
 		if err != nil {

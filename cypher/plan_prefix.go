@@ -311,7 +311,7 @@ func planColumns(plan ir.LogicalPlan) []string {
 // no-execution guarantee expressed in the Result itself and not merely upheld by
 // the code above.
 func newPlanResult(cols []string, node *exec.PlanNode, mode parser.PlanMode) *Result {
-	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols, nil, nil, nil)
+	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols)
 	r.matOn = true
 	r.matRowLen = len(cols)
 	r.matRecords = 0

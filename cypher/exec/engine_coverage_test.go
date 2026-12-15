@@ -14,13 +14,13 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newTestGraph creates an empty LPG graph for engine-level tests.
 func newTestGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+	return lpgtest.StringFloat64(t)
 }
 
 // drainResult collects all records from a Result and returns the record

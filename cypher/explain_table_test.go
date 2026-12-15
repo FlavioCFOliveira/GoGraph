@@ -23,15 +23,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // tableGraph builds a small labelled graph: 20 :Person nodes with name and age,
 // 4 :City nodes, and a KNOWS chain over the people.
 func tableGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 20 {
 		k := "p" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

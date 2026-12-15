@@ -5,8 +5,8 @@ package exec_test
 // This file verifies two MERGE-across-processes contracts:
 //
 //  1. Sequential idempotence (the primary acceptance criterion): proc A runs
-//     MERGE (n:Person {name:"Key"}), exits cleanly; proc B opens the same
-//     directory via recovery.Open and runs MERGE (n:Person {name:"Key"}).
+//     MERGE (n:Person {name:"Key"}), exits cleanly; proc B reopens the same
+//     store directory and runs MERGE (n:Person {name:"Key"}).
 //     Because proc B's searchFn sees the recovered node, the ON MATCH path
 //     fires and no new node is created — the final graph contains exactly one
 //     node with that key.
@@ -14,37 +14,27 @@ package exec_test
 //  2. Parallel contract (the documented race): proc A and proc B both run
 //     MERGE (n:Person {name:"Key"}) concurrently but against independent,
 //     empty directories. Since the exec.Merge searchFn only scans the current
-//     process's in-memory graph, each process sees zero matches and fires ON
+//     process's own store, each process sees zero matches and fires ON
 //     CREATE independently, producing two distinct nodes in two distinct
 //     stores. This matches the documented single-writer MERGE contract.
 //
-// Note: true cross-process MERGE idempotence (where proc B's searchFn
-// re-checks the mapper after recovery and detects the node created by proc A
-// before deciding to create) is not yet implemented. The sequential test
-// validates the achievable guarantee: WAL-durable MERGE-CREATE in proc A is
-// recoverable and causes proc B's MERGE to take the ON MATCH path after
-// recovery.Open replay.
+// The sequential test validates that a durable MERGE-CREATE in proc A is
+// recovered when proc B reopens the store and causes proc B's MERGE to take the
+// ON MATCH path.
 //
-// References: internal/subproc, cypher/exec (merge, scan_label),
-// store/recovery, store/wal, store/txn. Families 1 + 19.
+// References: internal/subproc, cypher/exec (merge, scan_label), store,
+// store/txn. Families 1 + 19.
 //
 // Layer: short. Race-clean; goleak-clean.
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // mergeNodeKey is the pattern key used by all MERGE operations in T918.
@@ -59,8 +49,7 @@ func init() {
 			fmt.Fprintln(os.Stderr, "cypher-exec-merge-idempotent: missing dir arg")
 			return 1
 		}
-		dir := args[0]
-		if err := runMergeInDir(dir); err != nil {
+		if err := runMergeInDir(args[0]); err != nil {
 			fmt.Fprintf(os.Stderr, "cypher-exec-merge-idempotent: %v\n", err)
 			return 1
 		}
@@ -68,74 +57,38 @@ func init() {
 	})
 }
 
-// runMergeInDir opens (or creates) a WAL at dir/wal, builds a WAL-backed
-// Engine, executes MERGE (n:Person {name:"Key"}), commits, and closes the WAL.
-// It is used both by the registered child handler and by the parallel-contract
-// sub-test.
+// runMergeInDir opens (or creates) the paged store in dir, executes
+// MERGE (n:Person {name:"Key"}), commits, and closes the store. It is used both
+// by the registered child handler and by the parallel-contract sub-test.
 func runMergeInDir(dir string) error {
-	walPath := filepath.Join(dir, "wal")
-	w, err := wal.Open(walPath)
+	o, err := portDOpen(dir)
 	if err != nil {
-		return fmt.Errorf("wal.Open: %w", err)
+		return err
 	}
-
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(store)
-
+	eng := cypher.NewEngineWithOpened(o)
 	query := fmt.Sprintf(`MERGE (n:Person {name: %q}) RETURN n`, mergeNodeKey)
-	res, err := eng.RunInTx(context.Background(), query, nil)
-	if err != nil {
-		_ = w.Close()
-		return fmt.Errorf("RunInTx MERGE: %w", err)
+	_, mergeErr := portDCount(eng, query, true)
+	if closeErr := portDClose(eng, o); mergeErr == nil {
+		mergeErr = closeErr
 	}
-	for res.Next() {
-		// drain
-	}
-	if iterErr := res.Err(); iterErr != nil {
-		_ = res.Close()
-		_ = w.Close()
-		return fmt.Errorf("result.Err: %w", iterErr)
-	}
-	if closeErr := res.Close(); closeErr != nil {
-		_ = w.Close()
-		return fmt.Errorf("result.Close (WAL commit): %w", closeErr)
-	}
-	if closeErr := w.Close(); closeErr != nil {
-		return fmt.Errorf("wal.Close: %w", closeErr)
-	}
-	return nil
+	return mergeErr
 }
 
-// countPersonNodes counts (n:Person {name:mergeNodeKey}) nodes in the recovered
-// graph at dir by opening it with recovery.Open and running a MATCH.
+// countPersonNodes counts (n:Person {name:mergeNodeKey}) nodes in the store at
+// dir by reopening it and running a MATCH; the store is closed again.
 func countPersonNodes(t *testing.T, dir string) int {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := portDOpen(dir)
 	if err != nil {
-		t.Fatalf("recovery.Open(%q): %v", dir, err)
+		t.Fatal(err)
 	}
-	eng := cypher.NewEngine(res.Graph)
-	query := fmt.Sprintf(`MATCH (n:Person {name: %q}) RETURN n`, mergeNodeKey)
-	matchRes, matchErr := eng.Run(context.Background(), query, nil)
-	if matchErr != nil {
-		t.Fatalf("MATCH after recovery(%q): %v", dir, matchErr)
+	eng := cypher.NewEngineWithOpened(o)
+	n, err := portDCount(eng, fmt.Sprintf(`MATCH (n:Person {name: %q}) RETURN n`, mergeNodeKey), false)
+	if closeErr := portDClose(eng, o); closeErr != nil {
+		t.Fatalf("close %q: %v", dir, closeErr)
 	}
-	n := 0
-	for matchRes.Next() {
-		n++
-	}
-	if err := matchRes.Err(); err != nil {
-		t.Fatalf("MATCH result error: %v", err)
-	}
-	if err := matchRes.Close(); err != nil {
-		t.Fatalf("MATCH result close: %v", err)
+	if err != nil {
+		t.Fatalf("MATCH after reopen(%q): %v", dir, err)
 	}
 	return n
 }
@@ -145,14 +98,14 @@ func countPersonNodes(t *testing.T, dir string) int {
 //
 // Since T930 the [exec.Merge] searchFn scans the live graph for nodes
 // matching the pattern. After proc A writes Person{name:"Key"} and proc B
-// opens the same WAL directory via recovery, proc B's MERGE finds the
-// recovered node and fires ON MATCH — no duplicate is created.
+// reopens the same store directory, proc B's MERGE finds the recovered node
+// and fires ON MATCH — no duplicate is created.
 func TestCrossProc_Cypher_MergeIdempotent_Sequential(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 
-	// Proc A: MERGE creates Key via WAL-backed engine.
+	// Proc A: MERGE creates Key.
 	_, stderr, err := subproc.Run(t, "cypher-exec-merge-idempotent", dir)
 	if err != nil {
 		t.Fatalf("proc A (MERGE) failed: %v\nstderr: %s", err, stderr)
@@ -166,69 +119,16 @@ func TestCrossProc_Cypher_MergeIdempotent_Sequential(t *testing.T) {
 		t.Fatalf("after proc A: MATCH count = %d, want 1", got)
 	}
 
-	// Proc B: recover from proc A's WAL, then run MERGE on the same key.
-	recRes, openErr := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if openErr != nil {
-		t.Fatalf("proc B recovery.Open: %v", openErr)
-	}
-
-	// Open a new WAL for proc B's own writes in a separate directory so the
-	// WAL frames from proc B do not corrupt proc A's WAL reader state.
-	w2, walErr := wal.Open(filepath.Join(t.TempDir(), "wal"))
-	if walErr != nil {
-		t.Fatalf("proc B wal.Open: %v", walErr)
-	}
-	defer func() { _ = w2.Close() }()
-
-	store2 := txn.NewStoreWithOptions[string, float64](recRes.Graph, w2, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	engB := cypher.NewEngineWithStore(store2)
-
-	// Run MERGE on proc B.
-	query := fmt.Sprintf(`MERGE (n:Person {name: %q}) RETURN n`, mergeNodeKey)
-	mergeRes, mergeErr := engB.RunInTx(context.Background(), query, nil)
-	if mergeErr != nil {
-		t.Fatalf("proc B RunInTx MERGE: %v", mergeErr)
-	}
-	for mergeRes.Next() {
-		// drain
-	}
-	if iterErr := mergeRes.Err(); iterErr != nil {
-		t.Fatalf("proc B MERGE result error: %v", iterErr)
-	}
-	if closeErr := mergeRes.Close(); closeErr != nil {
-		t.Fatalf("proc B MERGE result close: %v", closeErr)
-	}
-
-	// Count how many Person{name:Key} nodes exist in proc B's in-memory graph
-	// after the MERGE.
-	query2 := fmt.Sprintf(`MATCH (n:Person {name: %q}) RETURN n`, mergeNodeKey)
-	checkRes, checkErr := engB.Run(context.Background(), query2, nil)
-	if checkErr != nil {
-		t.Fatalf("proc B final MATCH: %v", checkErr)
-	}
-	nodeCount := 0
-	for checkRes.Next() {
-		nodeCount++
-	}
-	if err := checkRes.Err(); err != nil {
-		t.Fatalf("proc B final MATCH result error: %v", err)
-	}
-	if err := checkRes.Close(); err != nil {
-		t.Fatalf("proc B final MATCH result close: %v", err)
+	// Proc B: reopen proc A's store, then run MERGE on the same key.
+	if err := runMergeInDir(dir); err != nil {
+		t.Fatalf("proc B MERGE: %v", err)
 	}
 
 	// With the real searchFn, proc B finds the recovered node and fires
-	// ON MATCH; the final count is one.
+	// ON MATCH; the final count, read from the reopened store, is one.
 	const wantNodes = 1
-	if nodeCount != wantNodes {
-		t.Errorf("after sequential MERGE A then B: node count = %d, want %d",
-			nodeCount, wantNodes)
+	if got := countPersonNodes(t, dir); got != wantNodes {
+		t.Errorf("after sequential MERGE A then B: node count = %d, want %d", got, wantNodes)
 	}
 }
 
@@ -236,10 +136,10 @@ func TestCrossProc_Cypher_MergeIdempotent_Sequential(t *testing.T) {
 // contract for concurrent MERGE across independent processes that each start
 // with an empty store.
 //
-// Each process maintains its own isolated in-memory graph and WAL directory.
-// Because exec.Merge's searchFn only scans the current process's in-memory
-// state, both processes see zero matches and fire ON CREATE independently. The
-// final state is: each directory contains exactly one node.
+// Each process maintains its own isolated store directory. Because
+// exec.Merge's searchFn only scans the current process's store, both
+// processes see zero matches and fire ON CREATE independently. The final
+// state is: each directory contains exactly one node.
 //
 // This is the documented single-writer contract, not a bug. True cross-process
 // MERGE idempotence requires a distributed locking or compare-and-swap layer

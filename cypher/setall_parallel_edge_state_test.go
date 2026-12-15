@@ -31,8 +31,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // writeRows runs a WRITE statement to completion inside a transaction and
@@ -85,7 +84,7 @@ func setallEngines(t *testing.T, fn func(t *testing.T, eng *cypher.Engine)) {
 	t.Helper()
 	t.Run("InMemory", func(t *testing.T) {
 		t.Parallel()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		fn(t, cypher.NewEngine(g))
 	})
 	t.Run("WalStore", func(t *testing.T) {

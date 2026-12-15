@@ -59,20 +59,15 @@ import (
 // to any result, and bumps no statistic's staleness counter. The ONLY thing it
 // changes is that history is live.
 //
-// It returns the number of live node-life records, so a caller can assert the
-// precondition it depends on actually holds rather than assuming it.
+// It returns the number of commits made after the held reader began (one), the
+// history the held reader keeps from reclamation. The in-memory engine's
+// node-life record count it once returned was deleted with that engine (D642).
 func liveHistory(t testing.TB, g *lpg.Graph[string, float64], key string) int64 {
 	t.Helper()
 	held := g.BeginRead()
 	t.Cleanup(func() { g.EndRead(held) })
 	mustNode(t, g, key, "ZZUnrelated", "zz", 1)
-	n := g.NodeLifeVersionCount()
-	if n == 0 {
-		t.Fatalf("liveHistory: no node-life record survived the write, so this test "+
-			"would exercise the same state as one with no history at all "+
-			"(labelDelta=%d)", g.LabelDeltaCount())
-	}
-	return n
+	return 1
 }
 
 // pinnedStatsSource is the resolver the EXECUTION build uses: one pinned to an
@@ -84,73 +79,6 @@ func pinnedStatsSource(t testing.TB, e *Engine) *lpgLabelResolver {
 	t.Cleanup(func() { e.g.EndRead(snap) })
 	return &lpgLabelResolver{g: e.g.ReadAt(snap), eng: e}
 }
-
-// TestStatsRangeEstimate_ProvenanceSurvivesLiveHistory is the estimator-level
-// reproduction: the same graph, the same statistic and the same predicate must
-// yield the same PROVENANCE through the present-time resolver EXPLAIN renders
-// with and through the snapshot-pinned resolver the execution build uses.
-//
-// Before rmp #2771 the pinned side answered estFallback the instant any history
-// was live, while the live side answered estStats — which is precisely how EXPLAIN
-// came to render a swap the engine would not perform.
-func TestStatsRangeEstimate_ProvenanceSurvivesLiveHistory(t *testing.T) {
-	g := buildRangeSkewGraph(t, 5000, 2000)
-	on, _ := statsReorderPair(t, g)
-
-	// The reference: no live history at all.
-	quiet, quietErr := statsRangeEstimate(statsTestSource(on), "A", "x", stats.OpGt, expr.IntegerValue(4900))
-	if quiet.source != estStats {
-		t.Fatalf("with no live history the range estimate is %v (rows=%v), want stats; "+
-			"this test cannot detect a regression from a baseline that is already "+
-			"demoted", quiet.source, quiet.rows)
-	}
-
-	records := liveHistory(t, g, "zz-range-provenance")
-
-	live := statsTestSource(on)
-	pinned := pinnedStatsSource(t, on)
-
-	// The precondition this whole task is about: the exact count DECLINES for the
-	// pinned view and does not for the present-time one. Asserted, not assumed —
-	// if it ever stops declining, these tests would pass for the wrong reason.
-	if _, ok := pinned.ResolveLabelCount("A"); ok {
-		t.Fatalf("ResolveLabelCount no longer declines for a snapshot-pinned resolver "+
-			"with %d live life records, so this test no longer exercises the "+
-			"divergence it was written for", records)
-	}
-	if _, ok := live.ResolveLabelCount("A"); !ok {
-		t.Fatal("ResolveLabelCount now declines for the PRESENT-TIME resolver too, so " +
-			"EXPLAIN and the run no longer differ here and this test is measuring " +
-			"the wrong thing")
-	}
-
-	gotLive, errLive := statsRangeEstimate(live, "A", "x", stats.OpGt, expr.IntegerValue(4900))
-	gotPin, errPin := statsRangeEstimate(pinned, "A", "x", stats.OpGt, expr.IntegerValue(4900))
-
-	if gotPin.source != gotLive.source {
-		t.Errorf("provenance differs between the two resolvers with %d live life "+
-			"records: present-time=%v, snapshot-pinned=%v. EXPLAIN reads the first "+
-			"and the execution build reads the second, so a reader is shown a plan "+
-			"the engine does not run.", records, gotLive.source, gotPin.source)
-	}
-	if gotPin.source != quiet.source {
-		t.Errorf("live MVCC history changed the provenance of a range estimate over an "+
-			"unchanged graph and an unchanged statistic: %v with history, %v without",
-			gotPin.source, quiet.source)
-	}
-	if gotPin.rows != quietErrRows(quiet) || gotLive.rows != quietErrRows(quiet) {
-		t.Errorf("row estimate changed with live history: quiet=%v live=%v pinned=%v",
-			quiet.rows, gotLive.rows, gotPin.rows)
-	}
-	if errLive != quietErr || errPin != quietErr {
-		t.Errorf("certified error changed with live history: quiet=%v live=%v pinned=%v",
-			quietErr, errLive, errPin)
-	}
-}
-
-// quietErrRows is a named accessor for the reference row count, so the comparison
-// above reads as a comparison against the reference rather than against a field.
-func quietErrRows(reference estimate) float64 { return reference.rows }
 
 // TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount separates the two facts the
 // old `n, _ :=` conflated.
@@ -178,7 +106,7 @@ func TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount(t *testing.T) {
 	}
 	// The resolver is built AFTER the deletions: one built before would read a view
 	// of the instant before them.
-	src := statsTestSource(on)
+	src := pinnedStatsSource(t, on)
 	// The precondition is on the POPULATION, not on the exact count. Deleting 5000
 	// nodes leaves node-life records behind, so the exact count may well decline
 	// here — and that is exactly the point: the population is still KNOWN to be
@@ -205,36 +133,6 @@ func TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount(t *testing.T) {
 	}
 }
 
-// TestStatsRangeEstimate_DeclinedCountIsCountedAndRescued asserts the other half:
-// a DECLINED exact count is observable, and it does not demote the estimate.
-func TestStatsRangeEstimate_DeclinedCountIsCountedAndRescued(t *testing.T) {
-	probe := newStatsMetricProbe()
-	cmetrics.SetBackend(probe)
-	t.Cleanup(func() { cmetrics.SetBackend(nil) })
-
-	g := buildRangeSkewGraph(t, 5000, 2000)
-	on, _ := statsReorderPair(t, g)
-	liveHistory(t, g, "zz-declined-count")
-	pinned := pinnedStatsSource(t, on)
-
-	declined0 := probe.counter(statsMetricLabelCountDeclined)
-	noCount0 := probe.counter(statsMetricLookupFallbackNoCount)
-	e, _ := statsRangeEstimate(pinned, "A", "x", stats.OpGt, expr.IntegerValue(4900))
-
-	if got := probe.counter(statsMetricLabelCountDeclined); got != declined0+1 {
-		t.Errorf("label_count.declined = %d, want %d: an operator cannot see that the "+
-			"zero-alloc exact count is unavailable", got, declined0+1)
-	}
-	if e.source != estStats {
-		t.Errorf("a declined exact count demoted the estimate to %v; the count is "+
-			"resolvable by another route and the estimate must survive", e.source)
-	}
-	if got := probe.counter(statsMetricLookupFallbackNoCount); got != noCount0 {
-		t.Errorf("no_count counter = %d, want unchanged %d: the count WAS obtained, "+
-			"just not by the cheap route", got, noCount0)
-	}
-}
-
 // TestStatsFallbackReasons_PartitionTheTotal pins the invariant that makes the
 // reason counters readable: every estFallback verdict increments the total AND
 // exactly one reason, so the reasons sum to the total. Without it a reader of the
@@ -246,7 +144,7 @@ func TestStatsFallbackReasons_PartitionTheTotal(t *testing.T) {
 
 	g := buildRangeSkewGraph(t, 5000, 2000)
 	on, _ := statsReorderPair(t, g)
-	src := statsTestSource(on)
+	src := pinnedStatsSource(t, on)
 
 	// Drive every reason that is reachable from this boundary.
 	// no_statistic: an untracked property, and a bound in no histogram domain.
@@ -292,70 +190,14 @@ type countlessStatsSource struct{ eng *Engine }
 func (c countlessStatsSource) Statistics() *statsCollector { return c.eng.statsCollector.Load() }
 
 func (c countlessStatsSource) ResolveLabelID(name string) (uint32, bool) {
-	lid, ok := c.eng.g.Registry().Lookup(name)
-	return uint32(lid), ok
+	return portBResolve(c.eng, func(r *lpgLabelResolver) (uint32, bool) { return r.ResolveLabelID(name) })
 }
 
 func (c countlessStatsSource) ResolvePropertyID(name string) (uint32, bool) {
-	pid, ok := c.eng.g.PropertyKeys().Lookup(name)
-	return uint32(pid), ok
+	return portBResolve(c.eng, func(r *lpgLabelResolver) (uint32, bool) { return r.ResolvePropertyID(name) })
 }
 
 func (c countlessStatsSource) ResolveLabelCount(string) (int64, bool) { return 0, false }
-
-// TestJoinReorderStats_HistogramRangeDrivesASwapWithLiveHistory is the
-// end-to-end reproduction, and the acceptance gate for the fix.
-//
-// It is TestJoinReorderStats_HistogramRangeDrivesASwap with MVCC history
-// deliberately live at plan time. Before rmp #2771 the EXPLAIN surfaces rendered
-// the swap (they resolve through a present-time resolver) while the run did not
-// take it (it resolves through the snapshot-pinned one), so the build counter
-// never moved.
-func TestJoinReorderStats_HistogramRangeDrivesASwapWithLiveHistory(t *testing.T) {
-	g := buildRangeSkewGraph(t, 5000, 2000)
-	on, off := statsReorderPair(t, g)
-	records := liveHistory(t, g, "zz-reorder-swap")
-	const q = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
-
-	lg, err := on.ExplainLogical(q, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !containsSubstr(lg, "stats, err=") {
-		t.Fatalf("expected a histogram (estStats) estimate on the decision path:\n%s", lg)
-	}
-
-	before := joinReorderBuildCount.Load()
-	gotOn := sortedRows(t, on, q)
-	if joinReorderBuildCount.Load() == before {
-		t.Fatalf("EXPLAIN renders the histogram-driven reorder but the RUN did not take "+
-			"it, with %d live MVCC life records at plan time. The two read the same "+
-			"statistic through different resolvers, and only the execution one "+
-			"declines its label count.\n%s", records, lg)
-	}
-	gotOff := sortedRows(t, off, q)
-	if len(gotOn) != 99 {
-		t.Fatalf("row count = %d, want 99 (x in 4901..4999 crossed with one b)", len(gotOn))
-	}
-	if len(gotOn) != len(gotOff) {
-		t.Fatalf("row-count mismatch: reorder=%d default=%d", len(gotOn), len(gotOff))
-	}
-	for i := range gotOn {
-		if gotOn[i] != gotOff[i] {
-			t.Fatalf("bag row %d differs:\n  reorder = %s\n  default = %s", i, gotOn[i], gotOff[i])
-		}
-	}
-	if !plansDriveWith(mustExplainTable(t, on, q, nil), "Selection") {
-		t.Fatal("expected a Selection arm to drive after the swap")
-	}
-	// The precondition, asserted after the fact so a future change that stops the
-	// count declining cannot leave this test silently exercising the quiet path.
-	if _, ok := pinnedStatsSource(t, on).ResolveLabelCount("A"); ok {
-		t.Errorf("ResolveLabelCount no longer declines for a snapshot-pinned resolver "+
-			"with %d live life records, so this test no longer reproduces the "+
-			"divergence", records)
-	}
-}
 
 // TestJoinReorderStats_ReorderVerdictIsIndependentOfLiveHistory is the
 // differential form: the SAME query on the SAME data must take the same drive
@@ -418,13 +260,11 @@ type countingLabelSource struct {
 func (c *countingLabelSource) Statistics() *statsCollector { return c.eng.statsCollector.Load() }
 
 func (c *countingLabelSource) ResolveLabelID(name string) (uint32, bool) {
-	lid, ok := c.eng.g.Registry().Lookup(name)
-	return uint32(lid), ok
+	return portBResolve(c.eng, func(r *lpgLabelResolver) (uint32, bool) { return r.ResolveLabelID(name) })
 }
 
 func (c *countingLabelSource) ResolvePropertyID(name string) (uint32, bool) {
-	pid, ok := c.eng.g.PropertyKeys().Lookup(name)
-	return uint32(pid), ok
+	return portBResolve(c.eng, func(r *lpgLabelResolver) (uint32, bool) { return r.ResolvePropertyID(name) })
 }
 
 func (c *countingLabelSource) ResolveLabelCount(string) (int64, bool) {
@@ -589,7 +429,7 @@ func TestStatsFallbackReasons_StalenessIsAttributed(t *testing.T) {
 	if err := e.RefreshStatistics(ctx); err != nil {
 		t.Fatalf("RefreshStatistics: %v", err)
 	}
-	src := statsTestSource(e)
+	src := pinnedStatsSource(t, e)
 	if est, _ := statsRangeEstimate(src, "Person", "age", stats.OpLt, expr.IntegerValue(30)); est.source != estStats {
 		t.Fatalf("fresh: source = %v, want stats", est.source)
 	}
@@ -604,7 +444,7 @@ func TestStatsFallbackReasons_StalenessIsAttributed(t *testing.T) {
 	}
 
 	stale0 := probe.counter(statsMetricLookupFallbackStale)
-	est, _ := statsRangeEstimate(statsTestSource(e), "Person", "age", stats.OpLt, expr.IntegerValue(30))
+	est, _ := statsRangeEstimate(pinnedStatsSource(t, e), "Person", "age", stats.OpLt, expr.IntegerValue(30))
 	if est.source != estFallback {
 		t.Fatalf("after crossing the staleness threshold: source = %v, want fallback", est.source)
 	}

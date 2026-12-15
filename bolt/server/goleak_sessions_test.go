@@ -121,6 +121,12 @@ func TestGoleak_Sessions_AllTransitions(t *testing.T) {
 		t.Log("TestGoleak_Sessions_AllTransitions: Serve did not return in 5 s")
 	}
 
+	// Close the engine's graph so the paged engine's goroutines are gone before
+	// the leak check (the graph's own cleanup runs after it).
+	if err := eng.Close(); err != nil {
+		t.Errorf("engine Close: %v", err)
+	}
+
 	// Brief settling time for OS-level teardown.
 	time.Sleep(20 * time.Millisecond)
 

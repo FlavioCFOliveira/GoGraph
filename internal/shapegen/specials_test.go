@@ -2,6 +2,7 @@ package shapegen
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,8 +11,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -279,6 +280,7 @@ func TestSpecials_Petersen_Invariants(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -336,6 +338,7 @@ func petersenThreeColouring() map[int]int {
 func TestSpecials_Petersen_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Petersen().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -351,10 +354,12 @@ func TestSpecials_Petersen_Golden(t *testing.T) {
 func TestSpecials_Petersen_KneserEquivalence(t *testing.T) {
 	t.Parallel()
 	gP, err := Petersen().Build(defaultCfg)
+	lpgtest.Own(t, gP)
 	if err != nil {
 		t.Fatalf("Petersen Build: %v", err)
 	}
 	gK, err := Kneser(5, 2).Build(defaultCfg)
+	lpgtest.Own(t, gK)
 	if err != nil {
 		t.Fatalf("Kneser(5,2) Build: %v", err)
 	}
@@ -412,6 +417,7 @@ func TestSpecials_Dodecahedral_Invariants(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -440,6 +446,7 @@ func TestSpecials_Dodecahedral_Invariants(t *testing.T) {
 func TestSpecials_Dodecahedral_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Dodecahedral().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -462,6 +469,7 @@ func TestSpecials_GoldnerHarary_Invariants(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -481,6 +489,7 @@ func TestSpecials_GoldnerHarary_Invariants(t *testing.T) {
 func TestSpecials_GoldnerHarary_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := GoldnerHarary().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -503,6 +512,7 @@ func TestSpecials_MoserSpindle_Invariants(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -540,6 +550,7 @@ func moserSpindleFourColouring() map[int]int {
 func TestSpecials_MoserSpindle_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := MoserSpindle().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -581,6 +592,7 @@ func TestSpecials_Kneser_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[1,%d]/5 and k:[0,%d]/2", knobs, kneserMaxN, kneserMaxK)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -653,6 +665,7 @@ func TestSpecials_Kneser_PanicsOutOfRange(t *testing.T) {
 func TestSpecials_Kneser_LabelsAreLexicographic(t *testing.T) {
 	t.Parallel()
 	g, err := Kneser(5, 2).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -671,6 +684,7 @@ func TestSpecials_Kneser_LabelsAreLexicographic(t *testing.T) {
 func TestSpecials_Kneser_EmptySubsetLabel(t *testing.T) {
 	t.Parallel()
 	g, err := Kneser(3, 0).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -699,6 +713,7 @@ func TestSpecials_Kneser_Goldens(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			g, err := Kneser(c.n, c.k).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -717,6 +732,7 @@ func TestSpecials_Kneser_Properties_RapidSweep(t *testing.T) {
 		n := rapid.IntRange(1, 8).Draw(r, "n")
 		k := rapid.IntRange(0, min(n, kneserMaxK)).Draw(r, "k")
 		g, err := Kneser(n, k).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d k=%d: Build: %v", n, k, err)
 		}
@@ -841,96 +857,25 @@ func TestSpecials_Kneser_DisjointAscSubsets(t *testing.T) {
 	}
 }
 
-// -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestSpecials_PreservesMaxShardCapacity confirms that every specials
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestSpecials_PreservesMaxShardCapacity(t *testing.T) {
+// TestSpecials_BuildLabelledEdgeList_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestSpecials_BuildLabelledEdgeList_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"petersen", Petersen()},
-		{"dodecahedral", Dodecahedral()},
-		{"goldner_harary", GoldnerHarary()},
-		{"moser_spindle", MoserSpindle()},
-		{"kneser_5_2", Kneser(5, 2)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
-}
-
-// TestSpecials_BuildLabelledEdgeList_ShardFullPropagates exercises
-// the error path of buildLabelledEdgeList by constructing a
-// synthetic 300-node labelled-edge build that pushes intraIdx above
-// the configured MaxShardCapacity. The adjlist contract surfaces
-// the cap-violation only when the responsible shard's intraIdx
-// would have to grow past MaxShardCapacity; with shardBits = 8
-// (256 shards) and MaxShardCapacity = 1, the first NodeID that
-// crosses intraIdx >= 1 — NodeID 256 — produces the first
-// adjlist.ErrShardFull, which buildLabelledEdgeList must propagate
-// verbatim.
-//
-// The four constant-edge generators (Petersen, Dodecahedral,
-// GoldnerHarary, MoserSpindle) all have order under 256, so no
-// "natural" call into buildLabelledEdgeList can exercise the
-// error branch in the short layer. The synthetic harness below
-// invokes the helper directly with 300 synthetic labels and a
-// chain of edges connecting them, ensuring the error path is
-// covered for the helper that the four real generators share.
-func TestSpecials_BuildLabelledEdgeList_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	const n = 300 // > 256 so at least one NodeID lands at intraIdx >= 1.
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
+	const n = 300
+	g := closedGraph(t)
 	labels := make([]string, n)
 	for i := range labels {
 		labels[i] = fmt.Sprintf("n%d", i)
 	}
-	// Chain of edges (0,1), (1,2), ..., (n-2, n-1). The chain is
-	// long enough that some AddEdge call lands on a NodeID at
-	// intraIdx >= 1 and saturates the cap.
+	// Chain of edges (0,1), (1,2), ..., (n-2, n-1).
 	edges := make([][2]int, 0, n-1)
 	for i := 0; i < n-1; i++ {
 		edges = append(edges, [2]int{i, i + 1})
 	}
 	err := buildLabelledEdgeList(g, labels, edges)
-	if err == nil {
-		t.Fatal("buildLabelledEdgeList returned nil error, want adjlist.ErrShardFull")
-	}
-}
-
-// TestSpecials_BuildKneser_ShardFullPropagates exercises the error
-// path of buildKneser via Kneser(11, 5): C(11, 5) = 462 vertices,
-// which is comfortably above the 256-shard boundary. With
-// MaxShardCapacity = 1, the AddEdge that targets the first NodeID
-// at intraIdx >= 1 produces adjlist.ErrShardFull, which the build
-// must propagate verbatim.
-//
-// The Kneser-specific harness here exists because the constant-
-// edge generators all stay under 256 nodes and therefore cannot
-// reach the error branch on their own.
-func TestSpecials_BuildKneser_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	_, err := Kneser(11, 5).Build(cfg)
-	if err == nil {
-		t.Fatal("Kneser(11,5) Build with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	if !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildLabelledEdgeList on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -947,6 +892,7 @@ func TestSpecials_BuildKneser_ShardFullPropagates(t *testing.T) {
 func TestSpecials_Kneser_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	g, err := Kneser(16, 8).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

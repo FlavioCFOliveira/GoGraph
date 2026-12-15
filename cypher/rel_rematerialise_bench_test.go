@@ -19,15 +19,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newRematerialiseEngine seeds n nodes in a ring, each with two parallel
 // relationships to its successor carrying w, k and s.
 func newRematerialiseEngine(b testing.TB, n int) *cypher.Engine {
 	b.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	run := func(q string) {
 		res, err := eng.RunInTx(ctx, q, nil)

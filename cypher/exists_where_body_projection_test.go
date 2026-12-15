@@ -83,9 +83,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // nullRow is one row of one column rendered as NULL by [degreeRun]. It is the
@@ -501,8 +499,7 @@ func TestExistsWhereBodyProjection_TCKShapesPreserved(t *testing.T) {
 // mirroring the TCK harness's "Given an empty graph / And having executed".
 func tckShapeEngine(t *testing.T, setup string) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	res, err := eng.RunAny(context.Background(), setup, nil)
 	if err != nil {

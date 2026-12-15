@@ -6,8 +6,6 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // TracedOp is one entry in a recorded [Trace]: the tick it ran at, the operation
@@ -146,9 +144,13 @@ func (r ScriptedResult) Violated() bool { return r.Report != nil }
 // producing a deterministic divergence). A trace with no faults replays cleanly
 // iff the original run did.
 //
-// ReplayTrace spawns no goroutines and is a pure function of trace.
+// ReplayTrace is a pure function of trace; the engine goroutines of its graph
+// are joined (the graph closed) before it returns.
 func ReplayTrace(ctx context.Context, trace Trace) (ScriptedResult, error) {
-	x := newScriptedExecutor()
+	x, err := newScriptedExecutor()
+	if err != nil {
+		return ScriptedResult{}, err
+	}
 	defer x.close()
 
 	for i, top := range trace.Ops {
@@ -178,6 +180,7 @@ func ReplayTrace(ctx context.Context, trace Trace) (ScriptedResult, error) {
 // It mirrors the deterministic Simulator's execute+apply+check pipeline but feeds
 // ops from a trace instead of generating them from a seed.
 type scriptedExecutor struct {
+	eng     *cypher.Engine
 	engine  *EngineAdapter
 	oracle  *GraphOracle
 	checker *InvariantChecker
@@ -186,15 +189,20 @@ type scriptedExecutor struct {
 // newScriptedExecutor builds a scripted executor over a fresh in-memory engine,
 // matching the deterministic Simulator's non-crash engine shape (directed
 // simple graph) so its end-state is directly comparable to a recorded run.
-func newScriptedExecutor() *scriptedExecutor {
-	g := lpg.New[string, float64](adjlist.Config{})
+func newScriptedExecutor() (*scriptedExecutor, error) {
+	g, err := newSimGraph()
+	if err != nil {
+		return nil, err
+	}
+	eng := cypher.NewEngine(g)
 	return &scriptedExecutor{
-		engine: NewEngineAdapter(cypher.NewEngine(g)),
+		eng:    eng,
+		engine: NewEngineAdapter(eng),
 		oracle: NewGraphOracle(),
 		// The checker draws only for sampling; a fixed seed keeps replay
 		// deterministic and independent of the recorded run's seed.
 		checker: NewInvariantChecker(NewSeed(0)),
-	}
+	}, nil
 }
 
 // step runs one traced op against the engine, applies it to the oracle (honouring
@@ -289,10 +297,10 @@ func (x *scriptedExecutor) engineEdgeCount() int64 {
 	return n
 }
 
-// close releases the scripted executor's resources. The plain in-memory engine
-// owns no durable handle, so this is currently a no-op kept for symmetry and
-// future-proofing.
-func (x *scriptedExecutor) close() {}
+// close releases the scripted executor's engine and its graph.
+func (x *scriptedExecutor) close() {
+	_ = x.eng.Close() // a teardown after the replay's result was computed; nothing reads the graph again
+}
 
 // ReplayInstructions renders a human-readable, copy-pasteable description of a
 // (possibly shrunk) trace: the seed it came from and the ordered op list, so a

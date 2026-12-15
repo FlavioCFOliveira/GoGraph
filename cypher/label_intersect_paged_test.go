@@ -47,7 +47,7 @@ func pagedLabelIntersectGraph(t *testing.T) func(EngineOptions) *Engine {
 	} {
 		drain(t, seed, q)
 	}
-	return func(opts EngineOptions) *Engine { return NewEngineWithOptions(o.Paged().LPG(), opts) }
+	return func(opts EngineOptions) *Engine { return NewEngineWithOptions(o.Graph(), opts) }
 }
 
 // intersectRows runs q and returns its single integer column, sorted.

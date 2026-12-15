@@ -21,8 +21,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // punctKeys3180 are the decoded keys under test, each paired with the value
@@ -104,7 +103,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 		for _, mode := range modes {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				t.Parallel()
-				eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+				eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 				if tc.setup != "" {
 					runEscaped(t, eng, tc.setup)
 				}
@@ -132,7 +131,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 	// store them identically.
 	t.Run("CREATE node from a whole-map parameter", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		rows := runWithParams3179(t, eng, "CREATE (n:N $props) RETURN properties(n)",
 			map[string]expr.Value{"props": want})
 		if got := rows[0].(expr.MapValue); !maps.EqualFunc(got, want, expr.Equivalent) {
@@ -144,7 +143,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 	// different value is not a match, so a second node is created.
 	t.Run("MERGE node searches on the exact key", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		runEscaped(t, eng, "CREATE (:N {`x:y`: 2, `a,b`: 2})")
 		runEscaped(t, eng, "MERGE (:N {`x:y`: 1, `a,b`: 2})")
 		runEscaped(t, eng, "MERGE (:N {`x:y`: 1, `a,b`: 2})")
@@ -161,7 +160,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 	// SET += with a null value removes the exact punctuated key.
 	t.Run("SET += null removes the exact key", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		runEscaped(t, eng, "CREATE (:N {`x:y`: 1, x: 2, `a,b`: 3, a: 4})")
 		rows := runWithParams3179(t, eng, "MATCH (n:N) SET n += {`x:y`: null, `a,b`: null} RETURN keys(n)", nil)
 		if got := stringsOf(t, rows[0]); !slices.Equal(got, []string{"a", "x"}) {
@@ -173,7 +172,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 	// must not raise MergeReadOwnWrites for it.
 	t.Run("MERGE key that reads like a null entry", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		for _, q := range []string{
 			"MERGE (n:N {`a: null, b`: 1}) RETURN n",
 			"CREATE (a), (b) MERGE (a)-[r:R {`a: null, b`: 1}]->(b) RETURN r",
@@ -188,7 +187,7 @@ func TestMapKeyPunctuationSurvivesWriteClauses(t *testing.T) {
 	// A real null literal still raises MergeReadOwnWrites on every MERGE path.
 	t.Run("MERGE null literal still rejected", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		for _, q := range []string{
 			"MERGE (n:N {`x:y`: null}) RETURN n",
 			"CREATE (a), (b) MERGE (a)-[r:R {`x:y`: null}]->(b) RETURN r",

@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // cancelAfterFirstErr is a context that reports itself live on its first Err call
@@ -41,7 +40,7 @@ func (c *cancelAfterFirstErr) Err() error {
 // with a live ctx it must render exactly what Explain renders.
 func TestExplainCtx_HonoursContext(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	if _, err := eng.RunInTx(context.Background(), "CREATE (:P {age: 1})-[:R]->(:P {age: 2})", nil); err != nil {

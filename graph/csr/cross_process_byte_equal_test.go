@@ -1,10 +1,15 @@
 package csr_test
 
 import (
+	"cmp"
+	"slices"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -28,10 +33,11 @@ func TestCSR_CrossProcess_ByteEqual(t *testing.T) {
 
 	buildCSR := func() *csr.CSR[int64] {
 		g, err := shape.Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		return csr.BuildFromAdjList(g.AdjList())
+		return csr.BuildFromAdjList(sortedAdjList(t, g))
 	}
 
 	c1 := buildCSR()
@@ -77,4 +83,37 @@ func TestCSR_CrossProcess_ByteEqual(t *testing.T) {
 	}
 
 	t.Logf("CSR byte-equal: vertices=%d edges=%d weights=%d", len(v1), len(e1), len(w1))
+}
+
+// sortedAdjList copies g into an adjacency list in KEY order (nodes by
+// ascending key, each node's relationships by ascending (neighbour key,
+// weight)), exactly as the in-package shapeAdjList of the subprocess
+// handler does. The paged engine allocates node and relationship ids per
+// transaction stream, so two builds of one shape agree on keys, not ids.
+func sortedAdjList(t *testing.T, g *lpg.Graph[int, int64]) *adjlist.AdjList[int, int64] {
+	t.Helper()
+	p := lpgtest.Project(t, g)
+	type arc struct{ dst, w int64 }
+	var keys []int
+	p.Walk(func(_ graph.NodeID, k int) bool { keys = append(keys, k); return true })
+	slices.Sort(keys)
+	a := adjlist.New[int, int64](adjlist.Config{})
+	for _, k := range keys {
+		if err := a.AddNode(k); err != nil {
+			t.Fatalf("AddNode %d: %v", k, err)
+		}
+	}
+	for _, k := range keys {
+		var arcs []arc
+		for d, w := range p.Neighbours(k) {
+			arcs = append(arcs, arc{int64(d), w})
+		}
+		slices.SortFunc(arcs, func(x, y arc) int { return cmp.Or(cmp.Compare(x.dst, y.dst), cmp.Compare(x.w, y.w)) })
+		for _, e := range arcs {
+			if err := a.AddEdge(k, int(e.dst), e.w); err != nil {
+				t.Fatalf("AddEdge %d->%d: %v", k, e.dst, err)
+			}
+		}
+	}
+	return a
 }

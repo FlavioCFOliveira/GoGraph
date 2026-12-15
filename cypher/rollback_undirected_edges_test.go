@@ -22,8 +22,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -53,7 +52,7 @@ var undirectedEdgeStatements = append(slices.Clone(parallelEdgeStatements),
 func TestRollback_UndirectedEdges_InMemory_2886(t *testing.T) {
 	newSeeded := func(t *testing.T) (*cypher.Engine, []string) {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 		seedParallelEdges(t, eng)
 		base := graphDump(t, eng)
@@ -94,7 +93,7 @@ func TestRollback_UndirectedEdges_Durable_2886(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, parallelEdgeStoreOpts()))
 	seedParallelEdges(t, eng)
 	base := graphDump(t, eng)

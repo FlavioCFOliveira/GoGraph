@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // personAgeEntry holds test data for a single Person node.
@@ -28,7 +28,7 @@ type personAgeEntry struct {
 // with "name" and "age" properties set on each node.
 func buildAgeGraph(t *testing.T, persons []personAgeEntry) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, p := range persons {
 		key := fmt.Sprintf("age_person%d", i)
 		if err := g.AddNode(key); err != nil {

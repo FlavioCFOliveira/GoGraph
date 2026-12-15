@@ -42,8 +42,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // handleCollisionFixture is a graph in which the single `:U` relationship's
@@ -59,7 +58,7 @@ type handleCollisionFixture struct {
 // its ordinary write path rather than the test reaching past it.
 func newHandleCollisionFixture(t *testing.T) *handleCollisionFixture {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Two decoys: node ids start at 0 and 0 is the reserved "no handle" sentinel,

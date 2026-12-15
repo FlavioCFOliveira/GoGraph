@@ -8,8 +8,7 @@ package cypher
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMinLabelScanCount_NotWrittenWithoutTestFlag pins rmp #3370: an engine
@@ -30,7 +29,7 @@ func TestMinLabelScanCount_NotWrittenWithoutTestFlag(t *testing.T) {
 	)
 	run := func(t *testing.T, counting bool) uint64 {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		runWrite(t, NewEngine(g), `CREATE (:Person:Admin {name:'a', age: 30}), (:Person {name:'b', age: 31})`)
 		e := NewEngine(g)
 		e.countMemoHitsForTest = counting

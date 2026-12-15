@@ -12,8 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMerge_CreateWhenNotPresent verifies idempotent MERGE semantics:
@@ -23,7 +22,7 @@ import (
 //     does NOT create a duplicate; the final count is still one.
 func TestMerge_CreateWhenNotPresent(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -43,7 +42,7 @@ func TestMerge_CreateWhenNotPresent(t *testing.T) {
 // to the newly created node.
 func TestMerge_OnCreateSet(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `MERGE (n:Person {name: "Bob"}) ON CREATE SET n.created = true`)

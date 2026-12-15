@@ -73,6 +73,7 @@ import (
 // transaction that commits when fn returns nil and is rolled back — leaving
 // nothing — when fn returns an error, abandons it, or panics (D565).
 func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
+	defer metrics.Time("graph.lpg.ApplyVersioned").Stop()
 
 	_, err := g.bApply(context.Background(), fn, nil)
 	return err
@@ -973,7 +974,10 @@ func (g *Graph[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
 // rolls it back when it was abandoned; a commit failure is reported by
 // [WriteTx.Err] on tx afterwards, and the transaction then left nothing. A
 // second call does nothing.
-func (g *Graph[N, W]) EndVersionedTx(tx WriteTx) { _ = g.endVersionedTxInstant(tx) }
+func (g *Graph[N, W]) EndVersionedTx(tx WriteTx) {
+	defer metrics.Time("graph.lpg.EndVersionedTx").Stop()
+	_ = g.endVersionedTxInstant(tx)
+}
 
 // ApplyVersionedCtx is [Graph.ApplyVersioned] with the barrier acquisition bounded
 // by ctx. It returns ctx's error — wrapping [context.Canceled] or

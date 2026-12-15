@@ -20,13 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -99,7 +98,7 @@ func init() {
 // cypher.Run.panics counter is incremented.
 func TestEngineRun_RecoversExecutionPanic(t *testing.T) {
 	quietLogs(t)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	probe := withPanicProbe(t, func() {
@@ -135,7 +134,7 @@ func newBoomWALEngine(t *testing.T) (*cypher.Engine, *txn.Store[string, float64]
 		t.Fatalf("wal.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
@@ -218,7 +217,7 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 // converts an operator panic itself — to an error wrapping ErrInternalPanic that
 // ends the iteration — and releases the stream (rmp #3224 step 3).
 func TestRunStreamed_RecoversIterationPanic(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	r, err := eng.RunStreamed(context.Background(), "UNWIND [1, 2] AS x RETURN boom() AS b", nil)
 	if err != nil {

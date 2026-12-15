@@ -7,7 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 )
@@ -22,10 +22,11 @@ func TestConcurrentReaders(t *testing.T) {
 	// Build a 50×50 grid (2500 nodes) — undirected, no diagonal edges.
 	shape := shapegen.Grid(50, 50, false)
 	g, err := shape.Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Grid.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 
 	const numGoroutines = 32
 	if c.Order() < numGoroutines {

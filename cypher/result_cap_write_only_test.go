@@ -20,8 +20,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestWriteOnlyCap_TripsErrResultRowsExceeded verifies that a write-only query
@@ -32,7 +31,7 @@ func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
 		cap     = 10
 		creates = 50
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),
@@ -57,7 +56,7 @@ func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
 func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 	const cap = 10
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),
@@ -81,7 +80,7 @@ func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 func TestWriteOnlyCap_BelowCapCommits(t *testing.T) {
 	const cap = 50
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),

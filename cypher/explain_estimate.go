@@ -110,17 +110,14 @@ func scanEstimate(plan ir.LogicalPlan, labelSrc *lpgLabelResolver, g *lpg.ReadVi
 		if g == nil {
 			return estimate{}, "", false
 		}
-		if ps := pagedOf(g); ps != nil {
-			// Paged engine (D575): the durable node counter at the view's
-			// snapshot; a declined counter (D24) renders no annotation.
-			n, ok := pagedNodeCount(context.Background(), ps, "")
-			if !ok {
-				return estimate{}, "", false
-			}
-			e := estimate{rows: float64(n), source: estExact}
-			return e, estimateAnnotation(e), true
+		ps := pagedOf(g)
+		// Paged engine (D575): the durable node counter at the view's
+		// snapshot; a declined counter (D24) renders no annotation.
+		n, ok := pagedNodeCount(context.Background(), ps, "")
+		if !ok {
+			return estimate{}, "", false
 		}
-		e := estimate{rows: float64(g.LiveOrder()), source: estExact}
+		e := estimate{rows: float64(n), source: estExact}
 		return e, estimateAnnotation(e), true
 	case *ir.NodeByLabelScan:
 		if labelSrc == nil {

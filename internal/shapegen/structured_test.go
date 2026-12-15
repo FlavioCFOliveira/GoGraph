@@ -9,8 +9,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -74,6 +74,7 @@ func TestStructured_Hypercube_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one d:[0,24] default 3", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -126,6 +127,7 @@ func TestStructured_Hypercube_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("d=%d", d), func(t *testing.T) {
 			t.Parallel()
 			g, err := Hypercube(d).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -161,6 +163,7 @@ func TestStructured_Grid_Invariants(t *testing.T) {
 					t.Fatalf("Knobs = %#v, want m,n", got)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -200,6 +203,7 @@ func TestStructured_Grid_Goldens(t *testing.T) {
 	t.Run("3x3", func(t *testing.T) {
 		t.Parallel()
 		g, err := Grid(3, 3, false).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
@@ -208,6 +212,7 @@ func TestStructured_Grid_Goldens(t *testing.T) {
 	t.Run("3x3_eight", func(t *testing.T) {
 		t.Parallel()
 		g, err := Grid(3, 3, true).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
@@ -239,6 +244,7 @@ func TestStructured_Torus_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want m,n", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -277,6 +283,7 @@ func TestStructured_Torus_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Torus_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Torus(3, 3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -305,6 +312,7 @@ func TestStructured_Rook_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -342,6 +350,7 @@ func TestStructured_Rook_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Rook_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Rook(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -368,6 +377,7 @@ func TestStructured_Mobius_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -398,6 +408,7 @@ func TestStructured_Mobius_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Mobius_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Mobius(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -425,6 +436,7 @@ func TestStructured_Ladder_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -449,6 +461,7 @@ func TestStructured_Ladder_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Ladder_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Ladder(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -475,6 +488,7 @@ func TestStructured_Prism_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -504,6 +518,7 @@ func TestStructured_Prism_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Prism_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Prism(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -538,6 +553,7 @@ func TestStructured_Theta_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want a,b,c", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -575,6 +591,7 @@ func TestStructured_Theta_PanicsOnTooSmall(t *testing.T) {
 func TestStructured_Theta_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Theta(2, 3, 4).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -599,6 +616,7 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			d := rapid.IntRange(0, 6).Draw(r, "d")
 			g, err := Hypercube(d).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("d=%d: Build: %v", d, err)
 			}
@@ -627,6 +645,7 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 			m := rapid.IntRange(1, 10).Draw(r, "m")
 			n := rapid.IntRange(1, 10).Draw(r, "n")
 			g, err := Grid(m, n, false).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("m=%d n=%d: Build: %v", m, n, err)
 			}
@@ -663,6 +682,7 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 				return
 			}
 			g, err := Theta(a, b, c).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("a=%d b=%d c=%d: Build: %v", a, b, c, err)
 			}
@@ -674,44 +694,6 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 			}
 		})
 	})
-}
-
-// -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestStructured_PreservesMaxShardCapacity confirms that every
-// structured generator preserves cfg.MaxShardCapacity verbatim,
-// mirroring the trivial- and classic-family contracts.
-func TestStructured_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"hypercube_d2", Hypercube(2)},
-		{"grid_2x2", Grid(2, 2, false)},
-		{"grid_2x2_eight", Grid(2, 2, true)},
-		{"torus_3x3", Torus(3, 3)},
-		{"rook_2", Rook(2)},
-		{"mobius_3", Mobius(3)},
-		{"ladder_3", Ladder(3)},
-		{"prism_3", Prism(3)},
-		{"theta_2_3_4", Theta(2, 3, 4)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }
 
 // -------------------------------------------------------------------
@@ -727,6 +709,7 @@ func TestStructured_Hypercube_Soak(t *testing.T) {
 	// degree checks would blow the time budget.
 	const d = 22
 	g, err := Hypercube(d).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -746,6 +729,7 @@ func TestStructured_Hypercube_Nightly(t *testing.T) {
 	testlayers.RequireNightly(t)
 	const d = 24
 	g, err := Hypercube(d).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
@@ -129,7 +130,11 @@ func OpenSimStore(disk *SimDisk, cfg simStoreConfig) (*SimStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := pagedcommit.NewStore(g, txn.Options[string, float64]{
+	lg, err := lpg.NewWithBackend[string, float64](g)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("sim: OpenSimStore: graph: %w", err), closePaged(g))
+	}
+	st, err := pagedcommit.NewStore(lg, txn.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
 	}, simMaxTxnOpsOption(cfg.maxTxnOps))

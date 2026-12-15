@@ -48,7 +48,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashinject"
-	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
@@ -744,37 +743,6 @@ func TestPagedCrashBulkBuild(t *testing.T) {
 			}
 			if got := recoverPaged(t, sdir, o); got != groups {
 				t.Fatalf("published store holds %d groups, want %d", got, groups)
-			}
-		})
-	}
-}
-
-// TestPagedCrashMigration kills the migration of a legacy store at each
-// crashpoint; a rerun completes it and the paged store holds every group the
-// legacy store acknowledged.
-func TestPagedCrashMigration(t *testing.T) {
-	for _, point := range []string{
-		migrate.CrashpointGate, migrate.CrashpointStream, migrate.CrashpointSort, migrate.CrashpointIdentity,
-		migrate.CrashpointBuild, migrate.CrashpointReplay, migrate.CrashpointPublish,
-	} {
-		t.Run(point, func(t *testing.T) {
-			dir := t.TempDir()
-			o := newPagedOracle(64)
-			runPagedChild(t, dir, pagedRun{workload: "paged-migrate", point: point, env: []string{"GOGRAPH_PAGED_TXS=40"}}, o, pagedSeed(t))
-			requireAcked(t, o, 40)
-			sdir := filepath.Join(dir, pagedStoreSub)
-			rep, err := migrate.Migrate(t.Context(), migrate.Config[string, float64]{
-				Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(), Dir: sdir, MemoryBytes: migrate.MinMemoryBytes,
-			})
-			switch {
-			case point == migrate.CrashpointPublish && errors.Is(err, migrate.ErrAlreadyMigrated):
-			case err != nil:
-				t.Fatalf("rerun of the migration after a crash at %s: %v", point, err)
-			case point == migrate.CrashpointPublish && !rep.Resumed:
-				t.Fatalf("rerun after a crash at the publication did not resume it: %+v", rep)
-			}
-			if got := recoverPaged(t, sdir, o); got != 40 {
-				t.Fatalf("migrated store holds %d groups, want 40", got)
 			}
 		})
 	}

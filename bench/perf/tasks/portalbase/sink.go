@@ -89,8 +89,8 @@ func (s *bulkSink) edge(src, dst, typ string, ps []prop) error {
 type txnSink struct {
 	ctx     context.Context //nolint:containedctx // the sink lives for one load call; ctx is that call's context
 	st      *txn.Store[string, float64]
-	g       *lpg.Graph[string, float64]
 	tx      *txn.Tx[string, float64]
+	handle  uint64 // last edge handle minted for an OpAddEdgeH
 	ops     int
 	batch   int
 	commits int64
@@ -101,7 +101,7 @@ func newTxnSink(ctx context.Context, st *txn.Store[string, float64], batch int) 
 	if err != nil {
 		return nil, err
 	}
-	return &txnSink{ctx: ctx, st: st, g: st.Graph(), tx: tx, batch: batch}, nil
+	return &txnSink{ctx: ctx, st: st, tx: tx, batch: batch}, nil
 }
 
 func (s *txnSink) maybeCommit() error {
@@ -160,7 +160,10 @@ func (s *txnSink) setProps(id string, ps []prop) error {
 }
 
 func (s *txnSink) edge(src, dst, typ string, ps []prop) error {
-	h := s.g.NextEdgeHandle()
+	// A handle names the relationship within the transaction's op buffer
+	// only (store/txn/pagedcommit): a sink-local counter keeps it unique.
+	s.handle++
+	h := s.handle
 	if err := s.tx.AddEdgeWithHandle(src, dst, 0, h); err != nil {
 		return err
 	}

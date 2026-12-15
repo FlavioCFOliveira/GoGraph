@@ -11,7 +11,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -96,7 +95,6 @@ func TestW1PartB_BoundKeyWriteFlatInN(t *testing.T) {
 func seedPartB(tb testing.TB, n, batch int, disableHashJoin bool) (*cypher.Engine, []any) {
 	tb.Helper()
 	g := fixture.TestSeedStringGraph(tb)
-	g.SetIndexManager(index.NewManager())
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // propCase describes one property that must round-trip correctly.
@@ -53,7 +53,7 @@ func allKindCases() []propCase {
 // variants as properties.
 func buildGraph(t *testing.T, cases []propCase) *lpg.Graph[string, int64] {
 	t.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.AddNode("n"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -145,7 +145,8 @@ func TestAllKindsRoundtrip_JSONL(t *testing.T) {
 		t.Fatalf("WriteWithProps: %v", err)
 	}
 
-	g2, _, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), adjlist.Config{})
+	g2, _, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), lpg.Config{})
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -175,6 +176,7 @@ func TestAllKindsRoundtrip_GraphML(t *testing.T) {
 	}
 
 	g2, _, err := graphml.ReadWithProps(bytes.NewReader(buf.Bytes()))
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -203,7 +205,7 @@ func TestNonFiniteFloats_RoundTripAndLexical(t *testing.T) {
 		{"ninf", math.Inf(-1)},
 		{"nan", math.NaN()},
 	}
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.AddNode("n"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -244,6 +246,7 @@ func TestNonFiniteFloats_RoundTripAndLexical(t *testing.T) {
 		t.Errorf("GraphML output contains non-portable Go Inf text:\n%s", gout)
 	}
 	g2, _, err := graphml.ReadWithProps(bytes.NewReader(gbuf.Bytes()))
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("GraphML ReadWithProps: %v", err)
 	}
@@ -261,7 +264,8 @@ func TestNonFiniteFloats_RoundTripAndLexical(t *testing.T) {
 	if _, err := jsonl.WriteWithProps(&jbuf, g); err != nil {
 		t.Fatalf("JSONL WriteWithProps: %v", err)
 	}
-	g3, _, err := jsonl.ReadWithProps(strings.NewReader(jbuf.String()), adjlist.Config{})
+	g3, _, err := jsonl.ReadWithProps(strings.NewReader(jbuf.String()), lpg.Config{})
+	lpgtest.Own(t, g3)
 	if err != nil {
 		t.Fatalf("JSONL ReadWithProps: %v", err)
 	}
@@ -312,7 +316,8 @@ func TestControlAndBinaryStrings_NoSilentCorruption(t *testing.T) {
 				if _, err := jsonl.WriteWithProps(&jbuf, g); err != nil {
 					t.Fatalf("JSONL WriteWithProps: %v", err)
 				}
-				g2, _, err := jsonl.ReadWithProps(strings.NewReader(jbuf.String()), adjlist.Config{})
+				g2, _, err := jsonl.ReadWithProps(strings.NewReader(jbuf.String()), lpg.Config{})
+				lpgtest.Own(t, g2)
 				if err != nil {
 					t.Fatalf("JSONL ReadWithProps: %v", err)
 				}

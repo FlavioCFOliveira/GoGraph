@@ -19,7 +19,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -31,17 +31,18 @@ func TestBiBFS_LongPath(t *testing.T) {
 	// shapegen.Path stores the path as arcs i -> i+1; BiBFS searches
 	// it from 0 towards n-1.
 	g, err := shapegen.Path(n).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a)
+	a := lpgtest.Project(t, g)
+	c := a.CSR
 
-	srcID, ok := a.Mapper().Lookup(0)
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not in mapper")
 	}
-	dstID, ok2 := a.Mapper().Lookup(n - 1)
+	dstID, ok2 := a.Lookup(n - 1)
 	if !ok2 {
 		t.Fatalf("key %d not in mapper", n-1)
 	}

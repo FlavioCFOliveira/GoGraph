@@ -12,13 +12,14 @@ package query
 // Collect/NodeIDs, label-seeded matches, and Out() expansion.
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // setupTriangleGraph builds the audit's repro shape: three nodes
@@ -26,7 +27,7 @@ import (
 // Out() expansion can observe the tombstoned node through the CSR.
 func setupTriangleGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[int64]) {
 	tb.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(tb)
 	for _, n := range []string{"alice", "bob", "dead"} {
 		if err := g.SetNodeLabel(n, "Person"); err != nil {
 			tb.Fatalf("SetNodeLabel(%q): %v", n, err)
@@ -35,16 +36,16 @@ func setupTriangleGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[int6
 	if err := g.AddEdge("alice", "dead", 1); err != nil {
 		tb.Fatalf("AddEdge: %v", err)
 	}
-	return g, csr.BuildFromAdjList(g.AdjList())
+	return g, lpgtest.CSR(tb, g)
 }
 
 func TestQuery_NoPredicateCardinalityEqualsOrder(t *testing.T) {
 	t.Parallel()
 	g, c := setupTriangleGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 
 	got := e.Match().Vertex().Cardinality()
-	if want := g.AdjList().Order(); got != want {
+	if want, err := g.Order(context.Background()); err != nil || got != want {
 		t.Fatalf("Cardinality() = %d, want Order() = %d (ghost slots counted)", got, want)
 	}
 	if got != 3 {
@@ -60,14 +61,17 @@ func TestQuery_NoPredicateCardinalityEqualsOrder(t *testing.T) {
 func TestQuery_TombstonedNodeExcludedEverywhere(t *testing.T) {
 	t.Parallel()
 	g, c := setupTriangleGraph(t)
-	if err := g.RemoveNode("dead"); err != nil {
-		t.Fatalf("g.RemoveNode(\"dead\"): %v", err)
-	}
-	e := New(g, c)
+	deadID := lpgtest.NodeID(t, g, "dead")
+	lpgtest.DetachDelete(t, g, "dead")
+	e := New(t, g, c)
 
 	// Cardinality must equal the live (non-tombstoned) order.
-	if got, want := e.Match().Vertex().Cardinality(), g.LiveOrder(); got != want {
-		t.Fatalf("Cardinality() = %d, want LiveOrder() = %d", got, want)
+	want, err := g.Order(context.Background())
+	if err != nil {
+		t.Fatalf("Order: %v", err)
+	}
+	if got := e.Match().Vertex().Cardinality(); got != want {
+		t.Fatalf("Cardinality() = %d, want Order() = %d", got, want)
 	}
 
 	// Collect on a no-predicate match must not contain the deleted node.
@@ -77,11 +81,7 @@ func TestQuery_TombstonedNodeExcludedEverywhere(t *testing.T) {
 		t.Fatalf("Collect() = %v, want [alice bob]", names)
 	}
 
-	// NodeIDs must not yield the tombstoned id.
-	deadID, ok := g.AdjList().Mapper().Lookup("dead")
-	if !ok {
-		t.Fatal("Mapper.Lookup(dead) must still resolve (NodeID stability)")
-	}
+	// NodeIDs must not yield the deleted node's id.
 	for id := range e.Match().Vertex().NodeIDs() {
 		if id == deadID {
 			t.Fatalf("NodeIDs() yielded tombstoned id %d", id)
@@ -108,13 +108,11 @@ func TestQuery_TombstonedNodeExcludedEverywhere(t *testing.T) {
 func TestQuery_DeleteThenRecreateAppearsOnce(t *testing.T) {
 	t.Parallel()
 	g, c := setupTriangleGraph(t)
-	if err := g.RemoveNode("dead"); err != nil {
-		t.Fatalf("g.RemoveNode(\"dead\"): %v", err)
-	}
+	lpgtest.DetachDelete(t, g, "dead")
 	if err := g.AddNode("dead"); err != nil { // revives the tombstoned node
 		t.Fatalf("AddNode: %v", err)
 	}
-	e := New(g, c)
+	e := New(t, g, c)
 
 	names := e.Match().Vertex().Collect()
 	slices.Sort(names)
@@ -128,8 +126,8 @@ func TestQuery_DeleteThenRecreateAppearsOnce(t *testing.T) {
 
 func TestQuery_EmptyGraph(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
-	e := New(g, csr.BuildFromAdjList(g.AdjList()))
+	g := lpgtest.StringInt64(t)
+	e := New(t, g, lpgtest.CSR(t, g))
 
 	if got := e.Match().Vertex().Cardinality(); got != 0 {
 		t.Fatalf("Cardinality() = %d, want 0 on empty graph", got)
@@ -143,11 +141,9 @@ func TestQuery_AllNodesDeleted(t *testing.T) {
 	t.Parallel()
 	g, c := setupTriangleGraph(t)
 	for _, n := range []string{"alice", "bob", "dead"} {
-		if err := g.RemoveNode(n); err != nil {
-			t.Fatalf("g.RemoveNode(n): %v", err)
-		}
+		lpgtest.DetachDelete(t, g, n)
 	}
-	e := New(g, c)
+	e := New(t, g, c)
 
 	if got := e.Match().Vertex().Cardinality(); got != 0 {
 		t.Fatalf("Cardinality() = %d, want 0 when every node is deleted", got)

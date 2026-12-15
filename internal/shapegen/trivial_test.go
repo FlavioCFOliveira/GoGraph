@@ -14,6 +14,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // updateGoldens flips the local golden-write mode used by every test
@@ -160,6 +161,7 @@ func TestTrivial_EmptyGraph(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -183,6 +185,7 @@ func TestTrivial_SingleNode(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -238,6 +241,7 @@ func TestTrivial_SingleEdge(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -268,6 +272,7 @@ func TestTrivial_SingleEdge(t *testing.T) {
 	t.Run("golden_directed_weighted", func(t *testing.T) {
 		t.Parallel()
 		g, err := SingleEdge(true, false).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
@@ -276,6 +281,7 @@ func TestTrivial_SingleEdge(t *testing.T) {
 	t.Run("golden_self_loop", func(t *testing.T) {
 		t.Parallel()
 		g, err := SingleEdge(false, true).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
@@ -295,6 +301,7 @@ func TestTrivial_ParallelDigon(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want exactly one k:[1,1000] default 2", knobs)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -350,6 +357,7 @@ func TestTrivial_IsolatedOnly(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want exactly one n:[0,1000] default 5", knobs)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -405,6 +413,7 @@ func TestTrivial_UniversalSelfLoops(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n:[0,1000] default 4", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -442,6 +451,7 @@ func TestTrivial_UniversalSelfLoops(t *testing.T) {
 	t.Run("golden_n4_weighted", func(t *testing.T) {
 		t.Parallel()
 		g, err := UniversalSelfLoops(4, true).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
@@ -478,6 +488,7 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			k := rapid.IntRange(1, 1000).Draw(r, "k")
 			s := ParallelDigon(k)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("ParallelDigon(%d).Build: %v", k, err)
 			}
@@ -502,6 +513,7 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 1000).Draw(r, "n")
 			s := IsolatedOnly(n)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("IsolatedOnly(%d).Build: %v", n, err)
 			}
@@ -521,6 +533,7 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			weighted := rapid.Bool().Draw(r, "weighted")
 			s := UniversalSelfLoops(n, weighted)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("UniversalSelfLoops(%d,%v).Build: %v", n, weighted, err)
 			}
@@ -537,48 +550,4 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			}
 		})
 	})
-}
-
-// TestTrivial_PreservesMaxShardCapacity asserts that the topology
-// overrides applied by every generator in this file do not clobber
-// the caller-supplied cfg.MaxShardCapacity. A non-zero cap is
-// observable through the underlying adjlist: AddEdge into a saturated
-// shard returns adjlist.ErrShardFull. We probe this by giving each
-// generator a cap that is large enough to admit its own construction
-// but small enough that we can then add one more node and observe
-// the error.
-//
-// The test exists primarily as documentation of the override policy.
-// It also exercises EmptyGraph and SingleNode in cfg-preserving
-// paths that the other tests do not touch.
-func TestTrivial_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-
-	// A generous cap that every generator in this file fits under.
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"empty", EmptyGraph()},
-		{"k1", SingleNode()},
-		{"k2", SingleEdge(true, false)},
-		{"k1.selfloop", SingleEdge(true, true)},
-		{"parallel-digon", ParallelDigon(2)},
-		{"isolated", IsolatedOnly(3)},
-		{"self-loop-universe", UniversalSelfLoops(3, true)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }

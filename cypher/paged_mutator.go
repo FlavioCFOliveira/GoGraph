@@ -97,8 +97,12 @@ var errPagedUnknownNode = errors.New("cypher: node key is not known to the paged
 // of the relationship record and never changes (D6b).
 var errPagedRelTypeImmutable = errors.New("cypher: a relationship's type is fixed when it is created")
 
-// pagedGraphOf returns the store-backed graph g is the skeleton of, or nil for
-// an in-memory graph (D16a: the old write path then runs unchanged).
+// errNotPagedEngine refuses a statement over a graph whose storage backend is
+// not the paged engine: the engine reads and writes only through it (D645).
+var errNotPagedEngine = errors.New("cypher: the graph's storage backend is not the paged engine")
+
+// pagedGraphOf returns the paged graph backing g, or nil when g is nil or its
+// backend is another implementation (none exists in this module).
 func pagedGraphOf(g *lpg.Graph[string, float64]) *paged.Graph[string, float64] {
 	if g == nil {
 		return nil
@@ -274,27 +278,12 @@ type pagedTxState struct {
 	// and deduplicate them.
 	nodes []uint64
 	rels  []uint64
-	// side accumulates the write effects of the transaction's successful
-	// statements, published to the graph's side-effect counters at commit.
-	side exec.QueryCounters
 }
 
 // reset prepares s for a new transaction started at catalogue generation gen.
 func (s *pagedTxState) reset(gen uint64) {
 	s.conGen = gen
 	s.nodes, s.rels = s.nodes[:0], s.rels[:0]
-	s.side = exec.QueryCounters{}
-}
-
-// addCounters adds the effects c of one successful statement to s.
-func (s *pagedTxState) addCounters(c *exec.QueryCounters) {
-	if c == nil {
-		return
-	}
-	s.side.NodesCreated += c.NodesCreated
-	s.side.NodesDeleted += c.NodesDeleted
-	s.side.RelationshipsCreated += c.RelationshipsCreated
-	s.side.RelationshipsDeleted += c.RelationshipsDeleted
 }
 
 // pagedConstraintNames resolves the token ids a paged constraint violation
@@ -477,9 +466,8 @@ func (a *pagedMutatorAdapter) touchRel(id uint64) {
 	}
 }
 
-// Effect counters (#2212). The graph-scoped side-effect counters the TCK
-// comparator reads are published from these once the transaction commits
-// ([publishPagedSideEffects]), so an aborted or re-run attempt counts nothing.
+// Effect counters (#2212): each attempt counts on its own adapter, so an
+// aborted or re-run attempt reports nothing.
 
 // SuppressEffectCounting implements [exec.EffectCountingSuppressor].
 func (a *pagedMutatorAdapter) SuppressEffectCounting(on bool) { a.countingOff = on }

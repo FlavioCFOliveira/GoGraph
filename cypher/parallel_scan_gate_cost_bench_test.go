@@ -27,8 +27,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // gateBenchN is deliberately far BELOW DefaultParallelScanThreshold (50 000), so
@@ -39,7 +39,7 @@ const gateBenchN = 20_000
 // seedGateBenchGraph builds gateBenchN :P nodes each carrying an int64 v.
 func seedGateBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range gateBenchN {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

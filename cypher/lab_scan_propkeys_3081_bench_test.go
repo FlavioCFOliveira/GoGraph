@@ -16,14 +16,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func newLab3081Engine(b *testing.B) *cypher.Engine {
 	b.Helper()
 	const nodes, fanout = 20000, 4
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	name := func(i int) string { return fmt.Sprintf("t%d", i) }
 	for i := 0; i < nodes; i++ {
 		if err := g.AddNode(name(i)); err != nil {

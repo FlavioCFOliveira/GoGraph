@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newSubqueryProjectionBenchEngine builds the rmp #2616 fixture: persons
@@ -15,7 +15,7 @@ import (
 // p0 -> p1 -> ... -> p(persons-1).
 func newSubqueryProjectionBenchEngine(tb testing.TB, persons int) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < persons; i++ {
 		id := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -28,10 +28,7 @@ func newSubqueryProjectionBenchEngine(tb testing.TB, persons int) *Engine {
 			tb.Fatal(err)
 		}
 		if i > 0 {
-			if err := g.AddEdge(fmt.Sprintf("p%d", i-1), id, 1); err != nil {
-				tb.Fatal(err)
-			}
-			if err := g.SetEdgeLabel(fmt.Sprintf("p%d", i-1), id, "KNOWS"); err != nil {
+			if err := g.AddEdgeLabeled(fmt.Sprintf("p%d", i-1), id, 1, "KNOWS"); err != nil {
 				tb.Fatal(err)
 			}
 		}

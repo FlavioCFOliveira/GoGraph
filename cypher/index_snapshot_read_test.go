@@ -1,27 +1,28 @@
 package cypher
 
-// index_snapshot_read_test.go — regression battery for rmp #2937, #2938, #2946 and
-// the rmp #2062 maintenance contract.
+// index_snapshot_read_test.go — regression battery for rmp #2937 and #2938.
 //
 // Layer: short.
 //
 // rmp #2937: a MATCH access path that reads a property index must return its
 // reader's snapshot. Every access path is driven with a reader that holds a
-// snapshot while a peer commits a change to the indexed values, on the in-memory
-// and the WAL wirings, through an explicit read transaction and an explicit write
+// snapshot while a peer commits a change to the indexed values, on the paged
+// engine, through an explicit read transaction and an explicit write
 // transaction; a differential stress runs seeks against label scans in the same
-// snapshot under 8 and 64 writers. The negative control turns the proof off
-// ([setTrustIndexSnapshot]) and requires the same tests to see the defect.
+// snapshot under 8 and 64 writers. The negative controls, which turned the
+// in-memory index's snapshot proof off to see the defect, and the rmp #2946
+// tests, which ran a DDL across an open transaction, were deleted with the
+// in-memory engine (D642): the paged index is read at the snapshot, and a paged
+// schema statement waits for the graph's open transactions (paged_ddl.go).
 //
-// These tests are NOT parallel: they assert on the process-global decline and
-// build counters, which only a test running alone can attribute to itself.
+// These tests are NOT parallel: they assert on the process-global build
+// counters, which only a test running alone can attribute to itself.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -29,45 +30,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	indexbtree "github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	indexhash "github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// snapReadWirings are the two engine wirings every shape runs on.
+// snapReadWirings are the engine wirings every shape runs on: the paged engine,
+// which is its own durable store, is the only one.
 var snapReadWirings = []struct {
 	name string
-	wal  bool
-}{{"memory", false}, {"wal", true}}
+}{{"paged"}}
 
 // newSnapReadEngine seeds g with seed, which writes through the raw lpg API before
-// any index exists, wraps it in an engine on the chosen wiring, and runs ddl.
-func newSnapReadEngine(t *testing.T, walBacked bool, seed func(g *lpg.Graph[string, float64]), ddl ...string) *Engine {
+// any index exists, wraps it in an engine, and runs ddl.
+func newSnapReadEngine(t *testing.T, seed func(g *lpg.Graph[string, float64]), ddl ...string) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed(g)
-	var eng *Engine
-	if walBacked {
-		wr, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = wr.Close() })
-		eng = NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
-	} else {
-		eng = NewEngine(g)
-	}
+	eng := NewEngine(g)
 	for _, q := range ddl {
 		commitStateExec(t, eng, q)
 	}
@@ -185,8 +168,8 @@ func snapReadCount(t *testing.T, eng *Engine, q string, params map[string]any) i
 }
 
 // runSnapReadShapes opens a reader of the given kind, lets the peer commit, and
-// returns each shape's count in the reader's snapshot and the declines it caused.
-func runSnapReadShapes(t *testing.T, eng *Engine, readOnly bool) (got []int64, declines uint64) {
+// returns each shape's count in the reader's snapshot.
+func runSnapReadShapes(t *testing.T, eng *Engine, readOnly bool) (got []int64) {
 	t.Helper()
 	ctx := context.Background()
 	var tx *ExplicitTx
@@ -201,11 +184,10 @@ func runSnapReadShapes(t *testing.T, eng *Engine, readOnly bool) (got []int64, d
 	// The reader's snapshot holds t0 at s = 'v0', p = 1000; the peer's commit
 	// lands after it.
 	commitStateExec(t, eng, snapReadPeer)
-	before := indexSnapshotDeclines()
 	for _, sh := range snapReadShapes {
 		got = append(got, snapReadTxCount(t, tx, sh.q, sh.params))
 	}
-	return got, indexSnapshotDeclines() - before
+	return got
 }
 
 // TestIndexSnapshotRead_PeerCommitAfterSnapshot is the rmp #2937 reproduction
@@ -220,7 +202,7 @@ func TestIndexSnapshotRead_PeerCommitAfterSnapshot(t *testing.T) {
 			readOnly bool
 		}{{"BeginReadTx", true}, {"BeginTx", false}} {
 			t.Run(w.name+"/"+kind.name, func(t *testing.T) {
-				eng := newSnapReadEngine(t, w.wal, snapReadSeed(t), snapReadDDL...)
+				eng := newSnapReadEngine(t, snapReadSeed(t), snapReadDDL...)
 				// The access path each shape is meant to exercise is the one planned.
 				for _, sh := range snapReadShapes {
 					plan, err := eng.Explain(sh.q, sh.xparams)
@@ -231,7 +213,7 @@ func TestIndexSnapshotRead_PeerCommitAfterSnapshot(t *testing.T) {
 				}
 				inljBefore := indexNestedLoopBuildCount.Load()
 				intersectBefore := indexIntersectBuildCount.Load()
-				got, declines := runSnapReadShapes(t, eng, kind.readOnly)
+				got := runSnapReadShapes(t, eng, kind.readOnly)
 				for i, sh := range snapReadShapes {
 					if got[i] != sh.want {
 						t.Errorf("%s: %d rows at the reader's snapshot, want %d: the index described the peer's commit", sh.name, got[i], sh.want)
@@ -243,51 +225,25 @@ func TestIndexSnapshotRead_PeerCommitAfterSnapshot(t *testing.T) {
 				if indexIntersectBuildCount.Load() == intersectBefore {
 					t.Error("the index intersection was not built inside the transaction")
 				}
-				if declines < uint64(len(snapReadShapes)) {
-					t.Errorf("%d index reads declined for %d shapes: a guarded path did not ask for the proof", declines, len(snapReadShapes))
-				}
 			})
 		}
 	}
 }
 
-// TestIndexSnapshotRead_NegativeControl turns the proof off and requires the
-// reproduction to see the defect on every shape: a test that cannot fail proves
-// nothing.
-func TestIndexSnapshotRead_NegativeControl(t *testing.T) {
-	for _, w := range snapReadWirings {
-		t.Run(w.name, func(t *testing.T) {
-			eng := newSnapReadEngine(t, w.wal, snapReadSeed(t), snapReadDDL...)
-			setTrustIndexSnapshot(eng, true)
-			got, _ := runSnapReadShapes(t, eng, true)
-			for i, sh := range snapReadShapes {
-				if got[i] != sh.defect {
-					t.Errorf("%s: %d rows with the proof off, want the defect's %d", sh.name, got[i], sh.defect)
-				}
-			}
-		})
-	}
-}
-
-// TestIndexSnapshotRead_ProofHoldsServesTheIndex pins that the fix declines only
-// when it must: with no commit after the reader's snapshot, every shape is
-// answered from the index and none declines.
+// TestIndexSnapshotRead_ProofHoldsServesTheIndex pins that, with no commit after
+// the reader's snapshot, every shape answers the snapshot's rows.
 func TestIndexSnapshotRead_ProofHoldsServesTheIndex(t *testing.T) {
 	for _, w := range snapReadWirings {
 		t.Run(w.name, func(t *testing.T) {
-			eng := newSnapReadEngine(t, w.wal, snapReadSeed(t), snapReadDDL...)
+			eng := newSnapReadEngine(t, snapReadSeed(t), snapReadDDL...)
 			tx, err := eng.BeginReadTx(context.Background())
 			mustNoErr(t, err)
 			defer func() { _ = tx.Rollback() }()
-			before := indexSnapshotDeclines()
 			// With no peer commit the graph is the snapshot every shape's want describes.
 			for _, sh := range snapReadShapes {
 				if got := snapReadTxCount(t, tx, sh.q, sh.params); got != sh.want {
 					t.Errorf("%s: %d rows, want %d", sh.name, got, sh.want)
 				}
-			}
-			if d := indexSnapshotDeclines() - before; d != 0 {
-				t.Errorf("%d index reads declined with no commit after the snapshot", d)
 			}
 		})
 	}
@@ -460,37 +416,17 @@ func TestIndexSnapshotRead_SeekVsScanStress(t *testing.T) {
 	for _, w := range snapReadWirings {
 		for _, writers := range []int{8, 64} {
 			t.Run(fmt.Sprintf("%s/writers=%d", w.name, writers), func(t *testing.T) {
-				eng := newSnapReadEngine(t, w.wal, snapStressSeed(t, writers), snapStressDDL...)
-				before := indexSnapshotDeclines()
+				eng := newSnapReadEngine(t, snapStressSeed(t, writers), snapStressDDL...)
 				compared, mismatched := runSnapReadStress(t, eng, writers, snapStressWindow, false)
-				t.Logf("compared %d, mismatched %d, declined %d", compared, mismatched, indexSnapshotDeclines()-before)
+				t.Logf("compared %d, mismatched %d", compared, mismatched)
 				if compared == 0 {
 					t.Fatal("no comparison was made")
 				}
 				if mismatched != 0 {
 					t.Errorf("%d of %d seeks disagreed with the label scan in the same snapshot", mismatched, compared)
 				}
-				if indexSnapshotDeclines() == before {
-					t.Error("no index read declined: the readers never overlapped a commit with the proof asked")
-				}
 			})
 		}
-	}
-}
-
-// TestIndexSnapshotRead_SeekVsScanStressNegativeControl is the stress with the
-// proof off; it must see seeks disagree with the scan within the window the
-// stress itself uses, and it stops at the first disagreement.
-func TestIndexSnapshotRead_SeekVsScanStressNegativeControl(t *testing.T) {
-	eng := newSnapReadEngine(t, false, snapStressSeed(t, 64), snapStressDDL...)
-	setTrustIndexSnapshot(eng, true)
-	compared, mismatched := runSnapReadStress(t, eng, 64, snapStressWindow, true)
-	t.Logf("compared %d, mismatched %d", compared, mismatched)
-	if compared == 0 {
-		t.Fatal("no comparison was made")
-	}
-	if mismatched == 0 {
-		t.Errorf("with the proof off, all %d seeks agreed with the scan: the stress cannot detect the defect", compared)
 	}
 }
 
@@ -503,8 +439,8 @@ func TestUnboundIndex_NeverServesARead(t *testing.T) {
 	for _, w := range snapReadWirings {
 		for _, name := range []string{"l_s_hash", "custom_unbound"} {
 			t.Run(w.name+"/"+name, func(t *testing.T) {
-				eng := newSnapReadEngine(t, w.wal, snapReadSeed(t))
-				mgr := eng.g.IndexManager()
+				eng := newSnapReadEngine(t, snapReadSeed(t))
+				mgr := eng.idxMgr
 				mustNoErr(t, mgr.CreateIndex(name, indexhash.New[string]()))
 				mustNoErr(t, mgr.CreateIndex(name+"_btree", indexbtree.New[string]()))
 				for _, q := range []string{
@@ -530,165 +466,4 @@ func TestUnboundIndex_NeverServesARead(t *testing.T) {
 			})
 		}
 	}
-}
-
-// constraintStraddleShape is one rmp #2946 shape: the committed seed, the open
-// transaction's eager statement, and the DDL.
-type constraintStraddleShape struct {
-	name, eager, ddl, violating string
-}
-
-var constraintStraddleShapes = []constraintStraddleShape{
-	{"unique/eager-duplicate", `CREATE (:L {s: 'v'})`,
-		`CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS UNIQUE`,
-		`MATCH (n:L) WHERE n.s = 'v' RETURN count(n) AS c`},
-	{"not-null/eager-remove", `MATCH (n:L) REMOVE n.s`,
-		`CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS NOT NULL`,
-		`MATCH (n:L) WHERE n.s IS NULL RETURN count(n) AS c`},
-	{"not-null/eager-create", `CREATE (:L)`,
-		`CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS NOT NULL`,
-		`MATCH (n:L) WHERE n.s IS NULL RETURN count(n) AS c`},
-}
-
-// TestCreateConstraint_ValidatesCommittedStateOnly is rmp #2946 on both wirings:
-// with a committed (:L {s: 'v'}) and an open transaction whose eager write would
-// violate the constraint, the DDL validates committed state and succeeds, and the
-// transaction is refused at its own commit, so the committed graph satisfies the
-// constraint. Before the fix every shape's DDL was refused.
-func TestCreateConstraint_ValidatesCommittedStateOnly(t *testing.T) {
-	for _, w := range snapReadWirings {
-		for _, sh := range constraintStraddleShapes {
-			t.Run(w.name+"/"+sh.name, func(t *testing.T) {
-				eng := newSnapReadEngine(t, w.wal, func(*lpg.Graph[string, float64]) {})
-				commitStateExec(t, eng, `CREATE (:L {s: 'v'})`)
-				tx, err := eng.BeginTx(context.Background())
-				mustNoErr(t, err)
-				res, err := tx.ExecAny(sh.eager, nil)
-				mustNoErr(t, err)
-				_ = res.Close()
-				if _, err := eng.RunAny(context.Background(), sh.ddl, nil); err != nil {
-					_ = tx.Rollback()
-					t.Fatalf("%s was refused over compliant committed data: %v", sh.ddl, err)
-				}
-				cerr := tx.Commit()
-				if cerr == nil {
-					t.Fatalf("the transaction open across %q committed its violating write", sh.ddl)
-				}
-				if !errors.Is(cerr, exec.ErrConstraintViolation) {
-					t.Errorf("the commit was refused, but not as a constraint violation: %v", cerr)
-				}
-				want := int64(0)
-				if strings.Contains(sh.name, "unique") {
-					want = 1
-				}
-				if c := commitStateCount(t, eng, sh.violating); c != want {
-					t.Errorf("%s = %d after the refused commit, want %d", sh.violating, c, want)
-				}
-			})
-		}
-	}
-}
-
-// TestCreateConstraint_CommittedViolationStillRefused is the sensitivity control
-// for the test above: a committed violation that an open transaction has eagerly
-// hidden is still found, because the DDL reads committed state.
-func TestCreateConstraint_CommittedViolationStillRefused(t *testing.T) {
-	for _, w := range snapReadWirings {
-		for _, c := range []struct{ name, seed, eager, ddl string }{
-			{"unique", `CREATE (:L {s: 'v'}), (:L {s: 'v', x: 1})`, `MATCH (n:L {x: 1}) SET n.s = 'w'`,
-				`CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS UNIQUE`},
-			{"not-null", `CREATE (:L {s: 'v'}), (:L {x: 1})`, `MATCH (n:L {x: 1}) SET n.s = 'w'`,
-				`CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS NOT NULL`},
-		} {
-			t.Run(w.name+"/"+c.name, func(t *testing.T) {
-				eng := newSnapReadEngine(t, w.wal, func(*lpg.Graph[string, float64]) {})
-				commitStateExec(t, eng, c.seed)
-				tx, err := eng.BeginTx(context.Background())
-				mustNoErr(t, err)
-				defer func() { _ = tx.Rollback() }()
-				res, err := tx.ExecAny(c.eager, nil)
-				mustNoErr(t, err)
-				_ = res.Close()
-				_, derr := eng.RunAny(context.Background(), c.ddl, nil)
-				if !errors.Is(derr, exec.ErrConstraintViolation) {
-					t.Errorf("%s over violating committed data: err = %v, want a constraint violation", c.ddl, derr)
-				}
-			})
-		}
-	}
-}
-
-// TestIndexMaintenance_RawEdgeWritesCannotStaleAnEngineIndex is the rmp #2062
-// guard for the contract documented on lpg.ErrIndexedRawWrite: the raw edge
-// mutators are admitted on an indexed graph because no index the engine builds
-// consumes an edge change, while the raw node mutators are refused.
-func TestIndexMaintenance_RawEdgeWritesCannotStaleAnEngineIndex(t *testing.T) {
-	eng := newSnapReadEngine(t, false, snapReadSeed(t), append(append([]string{}, snapReadDDL...),
-		`CREATE CONSTRAINT u FOR (n:L) REQUIRE n.tag IS UNIQUE`)...)
-	g := eng.g
-	mgr := g.IndexManager()
-	lid := labelIDOf(g.Registry(), "L")
-	edgeOps := []index.ChangeOp{index.OpAddEdgeLabel, index.OpRemoveEdgeLabel, index.OpSetEdgeProperty, index.OpDelEdgeProperty}
-	names := mgr.ListIndexes()
-	if len(names) < 4 {
-		t.Fatalf("%d indexes registered, want the hash, the two btrees, the companions and the UNIQUE backing index: %v", len(names), names)
-	}
-	for _, name := range names {
-		sub, err := mgr.GetIndex(name)
-		mustNoErr(t, err)
-		f, ok := sub.(index.ChangeFilter)
-		if !ok {
-			t.Errorf("index %q has no ChangeFilter, so the fan-out assumes it concerned by node changes only", name)
-			continue
-		}
-		for _, op := range edgeOps {
-			for _, key := range []string{"s", "p", "tag"} {
-				c := index.Change{Op: op, Node: 1, Dst: 2, Label: lid, Property: keyIDOf(g.PropertyKeys(), key)}
-				if f.Concerns(c) {
-					t.Errorf("index %q claims edge change %v on %q", name, op, key)
-				}
-				if mgr.Concerns([]index.Change{c}) {
-					t.Errorf("the manager would deliver edge change %v on %q", op, key)
-				}
-			}
-		}
-	}
-	// The raw edge mutators are admitted and leave every index answer intact.
-	mustNoErr(t, g.AddEdge("t1", "t2", 1))
-	if err := g.SetEdgeLabel("t1", "t2", "R"); err != nil {
-		t.Fatal(err)
-	}
-	mustNoErr(t, g.SetEdgeProperty("t1", "t2", "s", lpg.StringValue("v5")))
-	mustNoErr(t, g.AddEdge("t3", "brand-new", 1))
-	must(t).E(g.RemoveEdge("t1", "t2"))
-	// No node was touched, so every shape still sees the seeded graph.
-	for _, sh := range snapReadShapes {
-		if c := snapReadCount(t, eng, sh.q, sh.params); c != sh.want {
-			t.Errorf("%s after raw edge writes: %d rows, want %d", sh.name, c, sh.want)
-		}
-	}
-	// The raw node mutators are refused.
-	if err := g.SetNodeProperty("t1", "s", lpg.StringValue("zz")); !errors.Is(err, lpg.ErrIndexedRawWrite) {
-		t.Errorf("raw SetNodeProperty on an indexed graph: err = %v, want ErrIndexedRawWrite", err)
-	}
-}
-
-// labelIDOf interns name in r and returns its id as an index.Change carries it.
-// Test names are short constants that the token bound (lpg.MaxTokenLen) cannot
-// refuse, so a refusal is a defect in the test itself and panics.
-func labelIDOf(r *lpg.LabelRegistry, name string) uint32 {
-	id, err := r.Intern(name)
-	if err != nil {
-		panic(err)
-	}
-	return uint32(id)
-}
-
-// keyIDOf is [labelIDOf] for a property key.
-func keyIDOf(r *lpg.PropertyKeyRegistry, name string) uint32 {
-	id, err := r.Intern(name)
-	if err != nil {
-		panic(err)
-	}
-	return uint32(id)
 }

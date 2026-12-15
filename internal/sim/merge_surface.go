@@ -1206,8 +1206,7 @@ func seedMergeHandleCollision(ctx context.Context, sm *Simulator) (*mergeHandleF
 	// their own allocator, which starts where the node allocator starts, so the
 	// first relationship of the fresh store draws the id the first node drew
 	// (MEASURED: node ids 1, 2, 3 and relationship id 1). The collision is then
-	// constructed by the engine's own allocation, as the in-memory engine's is by
-	// the seeded handle counter below.
+	// constructed by the engine's own allocation.
 	order := []string{mergeHandleSrcName, mergeHandleDstName, mergeHandleDecoyName}
 	pagedStore := simIsPaged(g)
 	if pagedStore {
@@ -1277,9 +1276,6 @@ func seedMergeHandleCollision(ctx context.Context, sm *Simulator) (*mergeHandleF
 		}
 	}
 
-	if !pagedStore {
-		g.SeedEdgeHandle(uint64(decoyID))
-	}
 	edge := Op{Kind: OpCreate, Cypher: tmplMergeHandleCreateEdge,
 		Params: map[string]any{"x": mergeHandleSrcName, "y": mergeHandleDstName}}
 	if committed, _ := sm.executeCounted(ctx, edge); !committed {
@@ -1329,13 +1325,13 @@ func simIsPaged(g *lpg.Graph[string, float64]) bool {
 }
 
 // mergeHandleOf returns the identity of the fixture's PAIRED relationship
-// between the nodes keyed srcKey and dstKey: on the in-memory engine its
-// stable edge handle ([lpg.Graph.FirstEdgeHandle]); on a paged store its
-// relationship id, which is what a misdirected write could confuse with a node
-// id, read through the engine (id(r)).
+// between the nodes keyed srcKey and dstKey: its relationship id on the paged
+// engine, which is what a misdirected write could confuse with a node id, read
+// through the engine (id(r)). It returns false for a graph not backed by the
+// paged engine.
 func mergeHandleOf(g *lpg.Graph[string, float64], engine *EngineAdapter, srcKey, dstKey string) (uint64, bool) {
 	if !simIsPaged(g) {
-		return g.FirstEdgeHandle(srcKey, dstKey)
+		return 0, false
 	}
 	q := fmt.Sprintf("MATCH (x:Person {name:'%s'})-[k:%s]->(y:Person {name:'%s'}) RETURN id(k)",
 		mergeHandleSrcName, relPaired, mergeHandleDstName)

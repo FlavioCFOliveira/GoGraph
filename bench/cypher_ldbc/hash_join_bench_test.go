@@ -24,7 +24,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -54,7 +53,6 @@ func buildHashJoinBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
 		_ = g.SetNodeLabel(k, "HJB")
 		_ = g.SetNodeProperty(k, "k", lpg.Int64Value(int64(i%hjBenchMod)))
 	}
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 

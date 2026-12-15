@@ -15,20 +15,21 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
 func TestBFSDirectionOpt_BA_MatchesBFSAndSwitches(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(10_000, 4, 42).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
 
-	srcID, ok := a.Mapper().Lookup(0)
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not found in mapper")
 	}
@@ -67,12 +68,12 @@ func TestBFSDirectionOpt_BA_MatchesBFSAndSwitches(t *testing.T) {
 	for node, wantD := range refDist {
 		gotD, found := doDist[node]
 		if !found {
-			v, _ := a.Mapper().Resolve(node)
+			v, _ := a.Resolve(node)
 			t.Errorf("BFS-DO did not visit node key=%d (NodeID=%d)", v, node)
 			continue
 		}
 		if gotD != wantD {
-			v, _ := a.Mapper().Resolve(node)
+			v, _ := a.Resolve(node)
 			t.Errorf("dist[key=%d] BFS-DO=%d, plain BFS=%d", v, gotD, wantD)
 		}
 	}

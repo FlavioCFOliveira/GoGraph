@@ -28,8 +28,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newKeyTypeEngine seeds n nodes labelled :K, each carrying both a string key
@@ -38,7 +38,7 @@ import (
 // Cypher seed would dominate the setup.
 func newKeyTypeEngine(b *testing.B, n int, indexed, idxType string) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("k%d", i)
 		if err := g.AddNode(key); err != nil {

@@ -9,7 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 )
@@ -20,10 +20,11 @@ import (
 func writeGridReader(t *testing.T, m, n int) *csrfile.Reader {
 	t.Helper()
 	g, err := shapegen.Grid(m, n, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Grid.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 	path := filepath.Join(t.TempDir(), "grid.csr")
 	if _, err := csrfile.WriteToFile(path, c); err != nil {
 		t.Fatalf("csrfile.WriteToFile: %v", err)

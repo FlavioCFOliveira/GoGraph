@@ -42,8 +42,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -53,8 +53,8 @@ import (
 // newFusionGraph returns the empty MULTIGRAPH every fixture in this file seeds:
 // multigraph, because one fixture creates two parallel relationships between one
 // endpoint pair and openCypher requires multigraph semantics for that.
-func newFusionGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+func newFusionGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // fusionRelRows is the row count every counter assertion below is stated per. It
@@ -72,7 +72,7 @@ const fusionRelRows = 8
 // property (both of which map to Cypher null and so exercise the kind gating).
 func buildFusionRelGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	for i := 0; i < n; i++ {
 		s := strconv.Itoa(i)
@@ -93,7 +93,7 @@ func buildFusionRelGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 // nowhere else: with identical sibling values the two are indistinguishable.
 func buildFusionParallelEdgeGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}),(b:P {nm:'b'}) CREATE (a)-[:R {p_int:1, p_str:'one'}]->(b)`)
@@ -471,7 +471,7 @@ func TestProjectionFusionNoLazyValueReachesAResultRow(t *testing.T) {
 // The assertion is on internal consistency, not on WHICH generation is observed:
 // which one a run sees is a race, and asserting it would be a flake.
 func TestProjectionFusionSharedContextMatchesOnePinnedSnapshot(t *testing.T) {
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}),(b:P {nm:'b'}) CREATE (a)-[:R {v1:0, v2:0}]->(b)`)

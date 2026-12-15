@@ -18,15 +18,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMatch_Undirected_SingleEdgePair_NoDuplicate stores a single
 // directed A-KNOWS->B edge and runs an undirected MATCH from A. The
 // engine must emit exactly one binding for B.
 func TestMatch_Undirected_SingleEdgePair_NoDuplicate(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -74,7 +73,7 @@ RETURN friend.id`
 // test: it pins the engine's behaviour when the data model legitimately
 // has parallel edges in opposite directions.
 func TestMatch_Undirected_BothDirections_DistinctEdges(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

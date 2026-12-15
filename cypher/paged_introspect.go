@@ -26,6 +26,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
@@ -39,6 +40,7 @@ const introspectCheckEvery = 1024
 // pagedIntrospect lists the token names in use in a store-backed graph. It is
 // a plain value over the graph, safe for concurrent use.
 type pagedIntrospect struct {
+	g  *lpg.Graph[string, float64]
 	pg *paged.Graph[string, float64]
 }
 
@@ -48,15 +50,14 @@ func (p pagedIntrospect) withSnapshot(ctx context.Context, fn func(s mvcc.Snapsh
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	lg := p.pg.LPG()
-	snap := lg.BeginRead()
-	defer lg.EndRead(snap)
-	lg.MarkRevocable(snap)
+	snap := p.g.BeginRead()
+	defer p.g.EndRead(snap)
+	p.g.MarkRevocable(snap)
 	names, err := fn(mvcc.Snapshot{StartTS: snap.StartTS()})
 	if err != nil {
 		return nil, err
 	}
-	if err := lg.CheckSnapshot(snap); err != nil {
+	if err := p.g.CheckSnapshot(snap); err != nil {
 		return nil, fmt.Errorf("cypher: %w", err)
 	}
 	return names, nil

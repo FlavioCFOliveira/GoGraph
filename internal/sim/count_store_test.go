@@ -35,8 +35,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCountStore_ScenarioPasses runs the registered scenario at its catalogue
@@ -573,7 +572,7 @@ func TestCountStore_CellsBoundFormula(t *testing.T) {
 func TestCountStore_AnchorSwapRetainsAnonymousSourceRows(t *testing.T) {
 	build := func(disableSwap bool) *EngineAdapter {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: disableSwap})
 		ea := NewEngineAdapter(eng)
 		ctx := context.Background()

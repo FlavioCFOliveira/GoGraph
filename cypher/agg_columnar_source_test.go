@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // aggSourceQueries are the aggregate shapes whose read subtree the #2655
@@ -262,7 +262,7 @@ func TestColumnarAggPreProjection_RowByteBudgetParity(t *testing.T) {
 		listLen = 20000 // 16 + 20000*16 = 320016 estimated bytes
 		ceiling = 100000
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < nodes; i++ {
 		k := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -343,7 +343,7 @@ func TestColumnarAggPreProjection_RowByteBudgetParity(t *testing.T) {
 // rows to the boxed fallback.
 func aggDiffGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const n = 240
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)

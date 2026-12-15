@@ -32,8 +32,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // bsLiveIDs are the integers the queries below produce; each must be a live
@@ -44,7 +43,7 @@ var bsLiveIDs = []graph.NodeID{1, 2, 3, 5, 9}
 // nodes that every NodeID in bsLiveIDs resolves to a node.
 func bsEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ipExec(t, eng, `CREATE (:A {n: 1})-[:R {w: 1}]->(:B {n: 2}), (:C)`)
 	m := g.AdjList().Mapper()

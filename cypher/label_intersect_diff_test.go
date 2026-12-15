@@ -30,8 +30,9 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // liDiffPop is the :L1 population — above rangeSeekMinLabelPopulation so nothing
@@ -49,7 +50,7 @@ type liDiffNode struct {
 // returns the ground truth alongside it.
 func liDiffGraph(t *testing.T) (*lpg.Graph[string, float64], []liDiffNode) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	truth := make([]liDiffNode, 0, liDiffPop+64)
 
 	add := func(key string, labels ...string) {
@@ -216,60 +217,52 @@ func TestLabelIntersect_Differential(t *testing.T) {
 	})
 
 	cases := []struct {
-		name     string
-		query    string
-		want     []string
-		wantFire bool
+		name  string
+		query string
+		want  []string
 	}{{
-		name:     "tiny_intersection",
-		query:    `MATCH (n:L1:L2) RETURN n.k AS k`,
-		want:     liOracle(truth, "L1", "L2"),
-		wantFire: true,
+		name:  "tiny_intersection",
+		query: `MATCH (n:L1:L2) RETURN n.k AS k`,
+		want:  liOracle(truth, "L1", "L2"),
 	}, {
 		// L3 (10 nodes) is a SUBSET of L2 and of L1, so |L1 ∩ L2 ∩ L3| == |L3| and
 		// the strict-row-reduction gate correctly vetoes: there are no rows left for
 		// the AND to remove relative to scanning :L3. The answer must still be right,
 		// which is what makes this a useful case rather than a missing one.
-		name:     "three_labels_nested_vetoes",
-		query:    `MATCH (n:L1:L2:L3) RETURN n.k AS k`,
-		want:     liOracle(truth, "L1", "L2", "L3"),
-		wantFire: false,
+		name:  "three_labels_nested_vetoes",
+		query: `MATCH (n:L1:L2:L3) RETURN n.k AS k`,
+		want:  liOracle(truth, "L1", "L2", "L3"),
 	}, {
 		// A label the registry knows but nothing carries: the conjunction is empty.
-		name:     "registered_but_empty_label",
-		query:    `MATCH (n:L1:Vanished) RETURN n.k AS k`,
-		want:     nil,
-		wantFire: true,
+		name:  "registered_but_empty_label",
+		query: `MATCH (n:L1:Vanished) RETURN n.k AS k`,
+		want:  nil,
 	}, {
 		// A label absent from the registry entirely. Its exact cardinality is 0, so
 		// the EMPTY short-circuit fires ahead of the gate and the plan becomes a scan
 		// over a provably empty bitmap — strictly better than scanning a populated
 		// label and dropping every row in a filter.
-		name:     "label_absent_from_registry_short_circuits",
-		query:    `MATCH (n:L1:NeverDeclared) RETURN n.k AS k`,
-		want:     nil,
-		wantFire: true,
+		name:  "label_absent_from_registry_short_circuits",
+		query: `MATCH (n:L1:NeverDeclared) RETURN n.k AS k`,
+		want:  nil,
 	}, {
 		// The intersection equals the smaller label, so the gate must VETO and hand
 		// the shape to the shipped plan. The answer must still be right.
-		name:     "intersection_equals_smaller_label_vetoes",
-		query:    `MATCH (n:L3:L1) RETURN n.k AS k`,
-		want:     liOracle(truth, "L3", "L1"),
-		wantFire: false,
+		name:  "intersection_equals_smaller_label_vetoes",
+		query: `MATCH (n:L3:L1) RETURN n.k AS k`,
+		want:  liOracle(truth, "L3", "L1"),
 	}, {
-		name:     "with_inline_property",
-		query:    `MATCH (n:L1:L2 {p: 0}) RETURN n.k AS k`,
-		want:     liOracleProp0(truth, "L1", "L2"),
-		wantFire: true,
+		name:  "with_inline_property",
+		query: `MATCH (n:L1:L2 {p: 0}) RETURN n.k AS k`,
+		want:  liOracleProp0(truth, "L1", "L2"),
 	}, {
 		// The WHERE drops `relabelled_into`, which carries both labels but has no `p`
 		// property at all, so `n.p >= 0` is NULL for it. The oracle is therefore the
 		// label intersection AND "has p" — a reminder that a residual predicate is
 		// still a predicate even when the labels were decided set-at-a-time.
-		name:     "with_where_clause",
-		query:    `MATCH (n:L1:L2) WHERE n.p >= 0 RETURN n.k AS k`,
-		want:     liOracleWithProp(truth, "L1", "L2"),
-		wantFire: true,
+		name:  "with_where_clause",
+		query: `MATCH (n:L1:L2) WHERE n.p >= 0 RETURN n.k AS k`,
+		want:  liOracleWithProp(truth, "L1", "L2"),
 	}}
 
 	// checkAnswers is the plan-independent half of the gate: both arms agree with
@@ -292,40 +285,18 @@ func TestLabelIntersect_Differential(t *testing.T) {
 	}
 
 	// The answers are checked first against the fixture as written, while its MVCC
-	// history may still be live, because the right answer must not depend on the
-	// vacuum. The PLAN does: above planExactBacklog the planner's label counts are
-	// upper bounds (rmp #3010), under which a registered-but-empty label is not
-	// provably empty and the gate declines. The background vacuum reclaims this
-	// fixture's history asynchronously, so the plan assertions below run only once
-	// ReclaimNow has settled it — otherwise they depended on whether that goroutine
-	// had been scheduled.
+	// history may still be live, because the right answer must not depend on it.
 	for _, tc := range cases {
 		t.Run("live_history/"+tc.name, func(t *testing.T) {
 			checkAnswers(t, tc.query, tc.want)
 		})
 	}
-	g.ReclaimNow()
 
+	// The plan-marker half (intersection fired / not fired per shape) pinned the
+	// in-memory planner's "∩" rendering and gate; the paged gate and its
+	// rendering are pinned by label_intersect_paged_test.go.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			planOn, err := on.Explain(tc.query, nil)
-			if err != nil {
-				t.Fatalf("Explain on: %v", err)
-			}
-			fired := strings.Contains(planOn, intersectMarker)
-			if fired != tc.wantFire {
-				t.Fatalf("intersection fired = %v, want %v\nplan:\n%s", fired, tc.wantFire, planOn)
-			}
-			if tc.wantFire {
-				planOff, perr := off.Explain(tc.query, nil)
-				if perr != nil {
-					t.Fatalf("Explain off: %v", perr)
-				}
-				if strings.Contains(planOff, intersectMarker) {
-					t.Fatalf("disabled arm still intersected — the differential is degenerate\nplan:\n%s", planOff)
-				}
-			}
-
 			checkAnswers(t, tc.query, tc.want)
 		})
 	}
@@ -382,7 +353,12 @@ func TestLabelIntersect_Rapid(t *testing.T) {
 		pA := rapid.IntRange(1, 9).Draw(rt, "pctA")
 		pB := rapid.IntRange(1, 9).Draw(rt, "pctB")
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		// One graph per iteration, closed with it rather than at the test's end.
+		g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+		if err != nil {
+			rt.Fatalf("lpg.New: %v", err)
+		}
+		defer lpgtest.Close(rt, g)
 		inA := make(map[string]bool, pop)
 		inB := make(map[string]bool, pop)
 		for i := 0; i < pop; i++ {
@@ -412,31 +388,27 @@ func TestLabelIntersect_Rapid(t *testing.T) {
 		}
 
 		eng := NewEngineWithOptions(g, EngineOptions{MaxResultRows: MaxResultRowsUnlimited})
-		const q = `MATCH (n:A:B) RETURN count(n) AS c`
-		plan, err := eng.Explain(q, nil)
-		if err != nil {
-			rt.Fatalf("Explain: %v", err)
-		}
-		if strings.Contains(plan, intersectMarker) {
-			fired++
-		}
-
+		// The paged plan rendering carries no intersection marker, so the build
+		// counter, which the paged engine's own intersection tests read, is the
+		// signal. Not parallel, so the counter's movement is this run's.
+		const q = `MATCH (n:A:B) RETURN id(n) AS i`
+		before := labelIntersectBuildCount.Load()
 		res, err := eng.Run(context.Background(), q, nil)
 		if err != nil {
 			rt.Fatalf("Run: %v", err)
 		}
-		got := -1
+		got := 0
 		for res.Next() {
-			var n int
-			if _, serr := fmt.Sscanf(res.ValueAt(0).String(), "%d", &n); serr == nil {
-				got = n
-			}
+			got++
 		}
 		if err := res.Err(); err != nil {
 			rt.Fatalf("iter: %v", err)
 		}
 		if err := res.Close(); err != nil {
 			rt.Fatalf("close: %v", err)
+		}
+		if labelIntersectBuildCount.Load() != before {
+			fired++
 		}
 		if got != want {
 			rt.Fatalf("|A ∩ B| = %d, want %d (pctA=%d pctB=%d)", got, want, pA, pB)
@@ -460,7 +432,7 @@ func TestLabelIntersect_Rapid(t *testing.T) {
 // outside always ∪ churn.
 func TestLabelIntersect_ConcurrentRelabelling(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	const (
 		alwaysN = 40

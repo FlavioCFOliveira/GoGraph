@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -335,7 +333,10 @@ func RunWithMetricsOracle(ctx context.Context, seed uint64, ops int, wlFactory f
 // for lastCheck.
 func driveMetricsWorkload(ctx context.Context, seed uint64, ops int, wlFactory func(*Seed) *Workload, oracle *MetricsOracle) (MetricsRunStats, error) {
 	s := NewSeed(seed)
-	g := newMetricsEngine()
+	g, err := newMetricsEngine()
+	if err != nil {
+		return MetricsRunStats{}, err
+	}
 	// Closed on every exit path; the successful path closes EARLIER, before the
 	// after-snapshot, for the reason stated there.
 	defer func() { _ = g.Close() }()
@@ -396,9 +397,12 @@ func writeTrackingErr(ctx context.Context, eng *EngineAdapter, op Op) (committed
 
 // newMetricsEngine builds the fresh in-memory engine the metrics oracle drives:
 // a directed simple graph, matching the simulator's non-crash engine shape.
-func newMetricsEngine() *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
-	return cypher.NewEngine(g)
+func newMetricsEngine() (*cypher.Engine, error) {
+	g, err := newSimGraph()
+	if err != nil {
+		return nil, err
+	}
+	return cypher.NewEngine(g), nil
 }
 
 // lastCheck certifies the oracle's bracketed before/after against the run stats.

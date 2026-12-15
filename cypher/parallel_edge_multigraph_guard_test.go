@@ -21,8 +21,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -70,7 +69,7 @@ func countScalar(t *testing.T, eng *cypher.Engine, query string) int64 {
 // between an already-connected pair is stored and independently readable.
 func TestCypher_ParallelEdge_Succeeds(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	for _, q := range []string{
@@ -123,7 +122,7 @@ func TestCypher_ParallelEdge_WAL_Durable(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
+	g1 := lpgtest.StringFloat64(t)
 	store1 := txn.NewStoreWithOptions[string, float64](g1, w1, walGuardStoreOpts())
 	eng1 := cypher.NewEngineWithStore(store1)
 

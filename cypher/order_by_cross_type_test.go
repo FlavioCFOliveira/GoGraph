@@ -7,8 +7,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestOrderBy_CrossTypeGlobalSortOrder_2809 pins the ascending global sort order
@@ -24,7 +23,7 @@ import (
 // forbids) and in a different relative order.
 func TestOrderBy_CrossTypeGlobalSortOrder_2809(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	setup, err := eng.RunAny(ctx, `CREATE (:A {k: 1})-[:R]->(:B)`, nil)

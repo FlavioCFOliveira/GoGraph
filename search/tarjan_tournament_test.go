@@ -6,7 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -26,11 +26,12 @@ func TestTarjanSCC_Tournament(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.TransitiveTournament(n).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a)
+			a := lpgtest.Project(t, g)
+			c := a.CSR
 			sccs := TarjanSCC(c)
 
 			// Assertion 1: exactly n SCCs.

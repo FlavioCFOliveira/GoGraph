@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func BenchmarkVLEPruneBranching(b *testing.B) {
@@ -22,7 +22,7 @@ func BenchmarkVLEPruneBranching(b *testing.B) {
 	)
 	q := fmt.Sprintf("MATCH (a:N {i:0})-[:R*1..%d]->(c) RETURN DISTINCT c.i AS ci", depth)
 	for _, branching := range []int{2, 4, 8} {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(b)
 		for i := range n {
 			k := fmt.Sprintf("n%d", i)
 			if err := g.AddNode(k); err != nil {

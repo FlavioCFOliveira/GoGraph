@@ -27,8 +27,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -110,7 +109,7 @@ func check2954(t *testing.T, eng, ref *cypher.Engine, kind string) {
 // scanRef2954 seeds the fixture on an engine with no index, the scan arm.
 func scanRef2954(t *testing.T) *cypher.Engine {
 	t.Helper()
-	ref := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	ref := cypher.NewEngine(lpgtest.StringFloat64(t))
 	run2954(t, ref, seed2954)
 	run2954(t, ref, mixed2954)
 	return ref
@@ -120,7 +119,7 @@ func TestSeekSetMixedKeyTypes_2954(t *testing.T) {
 	for _, kind := range []string{"hash", "btree"} {
 		ddl := `CREATE INDEX l_s FOR (n:L) ON (n.s) OPTIONS {indexType: '` + kind + `'}`
 		t.Run(kind+"/memory", func(t *testing.T) {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			for _, q := range []string{seed2954, mixed2954, ddl} {
 				run2954(t, eng, q)
 			}
@@ -137,7 +136,7 @@ func TestSeekSetMixedKeyTypes_2954(t *testing.T) {
 					t.Errorf("wal.Close: %v", err)
 				}
 			})
-			st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), w,
+			st := txn.NewStoreWithOptions[string, float64](lpgtest.StringFloat64(t), w,
 				txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})
 			eng := cypher.NewEngineWithStore(st)
 			// The index exists before the mixed values are written, so the

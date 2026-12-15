@@ -13,15 +13,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDropIndex_ThenReCreate verifies that after DROP INDEX the name is freed
 // and a subsequent CREATE INDEX with the same name succeeds.
 func TestDropIndex_ThenReCreate(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -112,7 +111,7 @@ func TestDropIndex_ExplainShowsLabelScan(t *testing.T) {
 // operations.
 func TestDropIndex_NonExistentWithoutIfExists(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	_ = g // suppress unused warning

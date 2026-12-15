@@ -108,20 +108,19 @@ func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[strin
 	var errs []error
 	// Removals first, so a name dropped and re-created with another shape
 	// is registered afresh.
-	for _, spec := range e.indexDefReg.specs() {
-		if _, ok := indexes[spec.Name]; !ok {
-			e.unregisterPagedIndexCatalogue(spec.Name)
+	for _, name := range e.indexDefReg.names() {
+		if _, ok := indexes[name]; !ok {
+			e.unregisterPagedIndexCatalogue(name)
 		}
 	}
 	for _, ci := range e.constraintReg.Constraints() {
 		if _, ok := constraints[ci.Name]; ok {
 			continue
 		}
-		op := exec.NewDropConstraintOp(ci.Name, ci.Label, ci.Property, ci.Kind, true, e.g.IndexManager(), e.constraintReg, e.ClearPlanCache)
+		op := exec.NewDropConstraintOp(ci.Name, ci.Label, ci.Property, ci.Kind, true, e.idxMgr, e.constraintReg, e.ClearPlanCache)
 		if err := applyDDLOp(ctx, op); err != nil {
 			errs = append(errs, err)
 		}
-		e.syncConstraintCount()
 	}
 	for i := range online {
 		def := &online[i]

@@ -13,7 +13,7 @@ import (
 func TestNewServer_FailsClosedWithoutAuth(t *testing.T) {
 	t.Parallel()
 
-	srv, err := NewServer(newInProcEngine(), Options{})
+	srv, err := NewServer(newInProcEngine(t), Options{})
 	if !errors.Is(err, ErrNoAuthHandler) {
 		t.Fatalf("NewServer(Options{}): got err %v, want ErrNoAuthHandler", err)
 	}
@@ -31,7 +31,7 @@ func TestNewServer_FailsClosedWithoutAuth(t *testing.T) {
 func TestNewServer_ExplicitNoAuthHandlerAdmitted(t *testing.T) {
 	t.Parallel()
 
-	srv, err := NewServer(newInProcEngine(), Options{Auth: NoAuthHandler{}})
+	srv, err := NewServer(newInProcEngine(t), Options{Auth: NoAuthHandler{}})
 	if err != nil {
 		t.Fatalf("NewServer(Options{Auth: NoAuthHandler{}}): unexpected error %v", err)
 	}
@@ -53,7 +53,7 @@ func TestNewServer_RealAuthHandlerUnchanged(t *testing.T) {
 		Validate: ConstantTimeValidate("alice", "correct-horse-battery-staple"),
 	}
 
-	srv, err := NewServer(newInProcEngine(), Options{Auth: want})
+	srv, err := NewServer(newInProcEngine(t), Options{Auth: want})
 	if err != nil {
 		t.Fatalf("NewServer with real Auth: unexpected error %v", err)
 	}

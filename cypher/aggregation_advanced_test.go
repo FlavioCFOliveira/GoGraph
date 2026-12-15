@@ -13,15 +13,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newEmployeeGraph creates an engine with 5 Employee nodes whose salaries are
 // 50000, 60000, 70000, 80000, 90000 and names are emp0…emp4.
 func newEmployeeGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	salaries := []int64{50000, 60000, 70000, 80000, 90000}
@@ -124,7 +123,7 @@ func TestAggregationAdvanced_AllAggregates(t *testing.T) {
 // Query groups by "tier" (a string property) and checks per-group sums.
 func TestAggregationAdvanced_GroupBySalaryBucket(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// tier='junior': 50000 + 60000 + 65000 = 175000
@@ -189,7 +188,7 @@ func TestAggregationAdvanced_GroupBySalaryBucket(t *testing.T) {
 // but for a labelled scan, exercising the label scan → aggregate path).
 func TestAggregationAdvanced_EmptyLabelScan(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(),

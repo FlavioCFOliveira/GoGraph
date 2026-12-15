@@ -18,7 +18,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // churnedStatsResolver returns a resolver pinned at a snapshot that sees the
@@ -57,11 +56,12 @@ func cancelledContext() context.Context {
 func TestLabelEstimates_PlanChoiceIsBoundExactIsCancellable_3010(t *testing.T) {
 	src := churnedStatsResolver(t)
 
-	// Plan choice: an O(1) upper bound, tagged so the veto accepts it, never
-	// below the snapshot's 200.
+	// Plan choice: an O(1) estimate the veto accepts, never below the
+	// snapshot's 200. The in-memory engine answered it with an upper bound
+	// under live history; the paged durable counter answers it exactly.
 	e := labelCardinalityEstimate(src, "A")
-	if e.source != estBound || !e.trustworthy() || e.rows < 200 {
-		t.Fatalf("plan-choice estimate = %+v, want a trustworthy estBound >= 200", e)
+	if (e.source != estBound && e.source != estExact) || !e.trustworthy() || e.rows < 200 {
+		t.Fatalf("plan-choice estimate = %+v, want a trustworthy estBound or estExact >= 200", e)
 	}
 	if n, ok := estimateLeadingScanRows(&ir.NodeByLabelScan{NodeVar: "a", Label: "A"}, src); !ok || float64(n) != e.rows {
 		t.Fatalf("estimateLeadingScanRows = (%d, %v), want the bound %v", n, ok, e.rows)
@@ -96,81 +96,5 @@ func TestLabelEstimates_PlanChoiceIsBoundExactIsCancellable_3010(t *testing.T) {
 	pop, err = reorderPopulation(cancelledContext(), src, src, "A", "x", estimate{rows: 7, source: estExact})
 	if err != nil || !pop.known || pop.n != 7 {
 		t.Fatalf("reorderPopulation with an exact drain = (%+v, %v), want a known 7", pop, err)
-	}
-}
-
-// TestLabelBitmapMemo_ReusesOneCorrectionPerLabel_3011 pins the memo: one
-// corrected bitmap per label per statement, bounded, and absent when the
-// resolver has none.
-func TestLabelBitmapMemo_ReusesOneCorrectionPerLabel_3011(t *testing.T) {
-	src := churnedStatsResolver(t)
-	ctx := context.Background()
-
-	a1, err := src.ResolveLabelBitmapContext(ctx, "A")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a2, _ := src.ResolveLabelBitmapContext(ctx, "A")
-	if a1 == a2 {
-		t.Fatal("without a memo two resolutions returned one instance: the precondition is wrong")
-	}
-
-	var m labelBitmapMemo
-	src.memo = &m
-	b1, err := src.ResolveLabelBitmapContext(ctx, "A")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b1.GetCardinality() != 200 {
-		t.Fatalf("memoised bitmap holds %d, want the snapshot's 200", b1.GetCardinality())
-	}
-	b2, err := src.ResolveLabelBitmapContext(cancelledContext(), "A")
-	if err != nil || b2 != b1 {
-		t.Fatalf("second resolution = (%p, %v), want the memoised %p and no correction to cancel", b2, err, b1)
-	}
-	if n, ok, err := src.ResolveLabelCountAsOfContext(cancelledContext(), "A"); err != nil || !ok || n != 200 {
-		t.Fatalf("count from the memo = (%d, %v, %v), want (200, true, nil)", n, ok, err)
-	}
-	for i := range 2 * labelBitmapMemoSlots {
-		m.put(lpg.LabelID(1000+i), b1)
-	}
-	if m.n != labelBitmapMemoSlots {
-		t.Fatalf("memo holds %d entries, want the bound %d", m.n, labelBitmapMemoSlots)
-	}
-}
-
-// TestLabelEstimates_HybridIsExactBelowTheBacklogThreshold_3010 pins the hybrid
-// the user chose for rmp #3010: below [planExactBacklog] a plan-choice count is
-// the EXACT snapshot count; a cancelled statement still gets an answer — the
-// bound — because a plan choice needs no exact figure to be sound.
-func TestLabelEstimates_HybridIsExactBelowTheBacklogThreshold_3010(t *testing.T) {
-	g := buildRangeSkewGraph(t, 200, 10)
-	on, _ := statsReorderPair(t, g)
-	snap := g.BeginRead()
-	t.Cleanup(func() { g.EndRead(snap) })
-	tx, err := on.BeginTx(context.Background())
-	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
-	}
-	t.Cleanup(func() { _ = tx.Rollback() })
-	res, err := tx.Exec("UNWIND range(1, 100) AS i CREATE (:A {x: i})", nil)
-	if err != nil {
-		t.Fatalf("uncommitted create: %v", err)
-	}
-	for res.Next() {
-	}
-	if err := res.Close(); err != nil {
-		t.Fatalf("uncommitted create: %v", err)
-	}
-	if b := g.LabelHistoryBacklog(); b == 0 || b > planExactBacklog {
-		t.Fatalf("precondition: backlog %d, want live history below the threshold %d", b, planExactBacklog)
-	}
-	src := &lpgLabelResolver{g: g.ReadAt(snap), eng: on}
-	if e := labelCardinalityEstimate(src, "A"); e.source != estExact || e.rows != 200 {
-		t.Fatalf("below the threshold the estimate = %+v, want the exact 200", e)
-	}
-	src.ctx = cancelledContext()
-	if e := labelCardinalityEstimate(src, "A"); e.source != estBound || e.rows < 200 {
-		t.Fatalf("a cancelled statement's estimate = %+v, want the bound (>= 200)", e)
 	}
 }

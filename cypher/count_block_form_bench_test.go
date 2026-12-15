@@ -55,9 +55,9 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // blockFormFanout is each anchor's out-degree. Four is the property-graph degree
@@ -88,7 +88,7 @@ func blockFormGraph(tb testing.TB, rows int) *lpg.Graph[string, float64] {
 	if g, ok := blockFormGraphs.Load(rows); ok {
 		return g.(*lpg.Graph[string, float64])
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	g.SetIndexManager(index.NewManager())
 
 	for i := 0; i < rows; i++ {

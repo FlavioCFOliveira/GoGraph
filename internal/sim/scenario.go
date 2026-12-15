@@ -389,7 +389,7 @@ func finalReport(seed uint64, tick int64, oracle *GraphOracle, violations []Viol
 // liveness scenario. It is a thin constructor so every scenario opens an
 // isolated server it owns and closes.
 func newScenarioServer() (*SimServer, error) {
-	return NewSimServer(SimEngineForServer(), scenarioClock())
+	return NewSimServer(nil, scenarioClock())
 }
 
 // Registry maps scenario names to scenarios and lists them in a stable order.

@@ -38,7 +38,7 @@ func TestSec_Bolt_NoAuthHandlerEmitsLoudWarning(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	srv, err := NewServer(newInProcEngine(), Options{
+	srv, err := NewServer(newInProcEngine(t), Options{
 		Auth:   NoAuthHandler{},
 		Logger: secBoltCaptureLogger(&buf),
 	})
@@ -71,7 +71,7 @@ func TestSec_Bolt_RealAuthHandlerNoWarning(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	_, err := NewServer(newInProcEngine(), Options{
+	_, err := NewServer(newInProcEngine(t), Options{
 		Auth:   BasicAuthHandler{Validate: ConstantTimeValidate("alice", "correct-horse-battery-staple")},
 		Logger: secBoltCaptureLogger(&buf),
 	})
@@ -92,7 +92,7 @@ func TestSec_Bolt_NilAuthFailsClosedNoServer(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	srv, err := NewServer(newInProcEngine(), Options{Logger: secBoltCaptureLogger(&buf)})
+	srv, err := NewServer(newInProcEngine(t), Options{Logger: secBoltCaptureLogger(&buf)})
 	if !errors.Is(err, ErrNoAuthHandler) {
 		t.Fatalf("NewServer(nil Auth): got err %v, want ErrNoAuthHandler", err)
 	}

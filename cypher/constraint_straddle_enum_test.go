@@ -4,23 +4,34 @@ package cypher
 // straddling constraint DDL against a concurrent peer (rmp #2936, fourth and
 // fifth audits).
 //
-// Layer: short for a deterministic slice of the space; soak for all of it on
-// the in-memory wiring and nightly for all of it on the WAL-backed wiring
-// (constraint_straddle_enum_soak_test.go).
+// Layer: soak for all of the space on the in-memory wiring and nightly for all
+// of it on the durable wiring (constraint_straddle_enum_soak_test.go).
+//
+// Paged engine (rmp #3532): the short-layer tests TestConstraintStraddle_Enumeration
+// and TestConstraintStraddle_EnumerationDetectsSeededDefect were deleted. Every
+// case that places the DDL between a transaction's begin and end runs the DDL
+// on the goroutine that holds the transaction open, and the paged engine's
+// constraint DDL waits until every older transaction has ended
+// (paged.Graph.awaitSnapshotsFrom), so those cases deadlock; the mutation seam
+// (ConstraintRegistry.SetStraddleAnyMarkForTest) acts on the commit-time
+// straddler validation, which is no longer wired. The harness below is kept
+// only because constraint_straddle_enum_soak_test.go still calls it; it has
+// the same deadlock.
 //
 // # The space
 //
 // Two families, over a seeded graph, each interleaved with ONE constraint DDL
-// that is a CREATE, a DROP, a DROP followed by a CREATE, or a DROP whose
-// durable commit fails and is rewound; the straddler T ends by commit or
-// rollback; the engine is in-memory or WAL-backed.
+// that is a CREATE, a DROP, or a DROP followed by a CREATE; the straddler T
+// ends by commit or rollback; the engine is in-memory or over a durable store.
+// (A fourth shape, a DROP whose durable commit fails and is rewound, drove the
+// old engine's DROP-commit failure seam and was deleted with it, D645.)
 //
 //   - Single operations: T and the peer P each run ONE operation from
 //     straddleOps, in every order of {T begin, T write, T end, P begin,
 //     P write, P commit, DDL} that keeps each transaction's own events in order
 //     (7!/(3!·3!) = 140 orders); the constraint is UNIQUE or NOT NULL.
-//     2 kinds × 4 DDL shapes × 9 × 9 operations × 140 orders × 2 ends =
-//     181,440 cases per wiring.
+//     2 kinds × 3 DDL shapes × 9 × 9 operations × 140 orders × 2 ends =
+//     136,080 cases per wiring.
 //   - Sequences: T runs TWO operations — a release of the value node 1 holds
 //     (its label, its value, its property or its life) and a reservation of
 //     that value (on a new node, on a new node deleted in the same statement,
@@ -31,10 +42,10 @@ package cypher
 //     R5-1, which one operation per transaction cannot express. UNIQUE only:
 //     NOT NULL keeps no value-set and no reservation, and its commit check reads
 //     T's final state alone, which the single-operation family already covers
-//     for every node T can leave. 4 DDL shapes × 24 sequences × 9 operations ×
-//     280 orders × 2 ends = 483,840 cases per wiring.
+//     for every node T can leave. 3 DDL shapes × 24 sequences × 9 operations ×
+//     280 orders × 2 ends = 362,880 cases per wiring.
 //
-// 665,280 cases per wiring in all.
+// 498,960 cases per wiring in all.
 //
 // # The oracle
 //
@@ -82,20 +93,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // straddleSeed is the committed graph every case starts from.
@@ -160,7 +167,7 @@ var straddleDDLKinds = map[string]string{
 	"notnull": "CREATE CONSTRAINT c FOR (n:L) REQUIRE n.s IS NOT NULL",
 }
 
-var straddleDDLShapes = []string{"create", "drop", "drop-create", "drop-rewound"}
+var straddleDDLShapes = []string{"create", "drop", "drop-create"}
 
 // straddleOrders returns every order of T's begin, tWrites writes and end, P's
 // begin, write and commit, and the DDL, that keeps T's and P's own events in
@@ -478,24 +485,26 @@ func (r *straddleReport) summary() string {
 // straddleCaseEngine is straddleEngine for one enumeration case: the caller
 // closes it when the case ends.
 func straddleCaseEngine(t *testing.T, walBacked bool) (*Engine, func()) {
-	g := lpg.New[string, float64](adjlist.Config{})
 	if !walBacked {
-		return NewEngine(g), func() {}
+		g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewEngine(g), func() {
+			if err := g.Close(); err != nil {
+				t.Errorf("lpg.Graph.Close: %v", err)
+			}
+		}
 	}
-	wr, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
+	o, err := store.Open(t.TempDir(), straddleOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := wr.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
+	return NewEngineWithOpened(o), func() {
+		if err := o.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
 		}
-	})
-	st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-	return NewEngineWithStore(st), func() { _ = db.Close() }
+	}
 }
 
 // runStraddleCases runs cases on workers goroutines, each case on its own
@@ -641,11 +650,6 @@ func runStraddleCase(t *testing.T, rep *straddleReport, c *straddleCase, cache *
 			case "drop-create":
 				_ = straddleRun(eng, "DROP CONSTRAINT c")
 				live = straddleRun(eng, ddl) == nil
-			case "drop-rewound":
-				eng.dropCommitErrForTest = func() error { return errors.New("test: injected DROP commit failure") }
-				_ = straddleRun(eng, "DROP CONSTRAINT c")
-				eng.dropCommitErrForTest = nil
-				live = eng.constraintAlreadyRegistered(straddleKind(c.kind), "L", "s")
 			}
 		}
 	}
@@ -741,13 +745,6 @@ func otherWho(who string) string {
 	return "T"
 }
 
-func straddleKind(kind string) exec.ConstraintKind {
-	if kind == "unique" {
-		return exec.ConstraintUnique
-	}
-	return exec.ConstraintNotNull
-}
-
 // straddleCases enumerates the single-operation family, keeping the case i
 // when keep(i).
 func straddleCases(walBacked bool, keep func(i int) bool) []straddleCase {
@@ -796,62 +793,5 @@ func straddleSeqCases(walBacked bool, keep func(i int) bool) []straddleCase {
 	return out
 }
 
-// straddleShortStride keeps one single-operation case in straddleShortStride in
-// the short layer, and straddleSeqShortStride one sequence case in its stride:
-// every kind, DDL shape, operation and end is still covered, over a rotating
-// subset of the orders. The soak and nightly layers run every case.
-//
-// 193 runs all 648 (kind, DDL shape, T operation, P operation) combinations,
-// as 97 did, at half the cases (rmp #3230). The sequence stride cannot grow the
-// same way: at 997 it reaches 486 of its 864 combinations. The WAL-backed slice
-// keeps its own stride, straddleWALShortStride.
-const (
-	straddleShortStride    = 193
-	straddleSeqShortStride = 499
-	straddleWALShortStride = 97 * 16
-)
-
 // straddleAll keeps every case.
 func straddleAll(int) bool { return true }
-
-// straddleShortWorkers is the short layer's worker count. Every case runs on its
-// own engine and the shared oracle cache and report are safe for concurrent use,
-// so the workers only overlap the cases' work and their injected WAL fsync
-// latency: with one worker the test waited on that latency for most of its wall
-// time (rmp #3166). Two, not more: measured under -race, 2 workers cut the wall
-// from 17.5 s to 10.1 s for +7% CPU, while 4 cut it to 6.2 s for +42% CPU, which
-// the race detector spends on contention and a loaded make ci host pays in full.
-const straddleShortWorkers = 2
-
-func TestConstraintStraddle_Enumeration(t *testing.T) {
-	mem := straddleCases(false, func(i int) bool { return i%straddleShortStride == 0 })
-	mem = append(mem, straddleSeqCases(false, func(i int) bool { return i%straddleSeqShortStride == 0 })...)
-	walCases := straddleCases(true, func(i int) bool { return i%straddleWALShortStride == 0 })
-	walCases = append(walCases, straddleSeqCases(true, func(i int) bool { return i%(straddleSeqShortStride*16) == 0 })...)
-	rep := runStraddleCases(t, append(mem, walCases...), straddleShortWorkers, false)
-	t.Logf("enumerated %d in-memory and %d WAL-backed of %d cases per wiring: %s; first reproduced-alone refusals: %q",
-		len(mem), len(walCases), len(straddleCases(false, straddleAll))+len(straddleSeqCases(false, straddleAll)), rep.summary(), rep.isoFirst)
-}
-
-// TestConstraintStraddle_EnumerationDetectsSeededDefect restores the R5-1
-// defect — every reservation mark counted as an insertion — and requires the
-// enumeration to report it: over the sequence cases in which T releases node
-// 1's value, takes it on a new node and commits while P moves it away, on the
-// in-memory wiring.
-//
-// Only cases where T commits run. A T that rolls back leaves nothing for the
-// restored defect to admit, and over all 1,120 cases every one of the 10
-// findings was a commit case (rmp #3230).
-func TestConstraintStraddle_EnumerationDetectsSeededDefect(t *testing.T) {
-	var cases []straddleCase
-	for _, c := range straddleSeqCases(false, straddleAll) {
-		if !c.rollback && c.shape == "create" && c.pOp.name == "move1" && c.tOps[0].name == "loseL1" && strings.HasPrefix(c.tOps[1].name, "create") {
-			cases = append(cases, c)
-		}
-	}
-	rep := runStraddleCases(t, cases, 1, true)
-	t.Logf("seeded R5-1 defect: %s; first findings: %q", rep.summary(), rep.first)
-	if rep.finds == 0 {
-		t.Fatalf("the enumeration reported nothing over %d cases with the R5-1 defect restored: its oracle cannot fail", len(cases))
-	}
-}

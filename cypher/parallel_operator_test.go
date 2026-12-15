@@ -23,15 +23,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newDeterminismGraph creates an engine with 20 nodes labelled :Item,
 // each with a distinct "name" property (item00 … item19).
 func newDeterminismGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for i := 0; i < 20; i++ {
 		name := "item" + itoa(i/10) + itoa(i%10) // zero-padded to 2 digits

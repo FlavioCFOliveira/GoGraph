@@ -30,9 +30,9 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -81,7 +81,7 @@ func TestWriteWithProps_ConcurrentWriterDoesNotDeadlock(t *testing.T) {
 		}
 	}
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for _, k := range keysInShard("tall", reentryTallShard, reentryTallHeight) {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)

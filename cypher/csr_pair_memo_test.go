@@ -1,17 +1,12 @@
 package cypher
 
-// csr_pair_memo_test.go — a read statement resolves its CSR pair and type
-// column once, not once per outer row (rmp #3291).
+// csr_pair_memo_test.go — a correlated subquery expand answers at its
+// statement's snapshot (rmp #3291).
 //
-// A reader whose snapshot predates the newest topology commit is refused by
-// the engine cache's single entry once a newer reader has filed its pair, and
-// its own build is dropped as stale; before the statement memo every outer row
-// of such a reader rebuilt the pair and its column. These tests use only seams
-// that predate the memo (the process-global build counters and the public
-// read-transaction API), so they run against the old code and fail there.
-//
-// Not parallel: they read process-global counters, which a parallel test in
-// this package would move.
+// A read transaction whose snapshot predates a topology commit returns its
+// snapshot's rows from every outer row, while a newer statement sees the
+// commit. The build-count assertions of the old engine's CSR pair memo were
+// removed with that memo (D645); the snapshot assertions remain.
 //
 // Layer: short.
 
@@ -20,8 +15,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // memoRows is the number of outer rows each subquery query drives.
@@ -30,7 +24,7 @@ const memoRows = 32
 // memoFixture returns an Engine over memoRows :P nodes on a ring of :R arcs.
 func memoFixture(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	if _, err := eng.RunAny(context.Background(),
 		fmt.Sprintf(`UNWIND range(0, %d) AS i CREATE (:P {sid: i})`, memoRows-1), nil); err != nil {
@@ -63,23 +57,20 @@ func resultRows(t *testing.T, res *Result) []string {
 	return out
 }
 
-// TestCSRPairMemo_OldSnapshotBuildsOncePerStatement: one statement over
-// memoRows outer rows, at a snapshot the engine cache cannot serve, builds the
-// pair at most once and the column at most once, and returns its snapshot's
-// rows — not the rows a newer reader sees.
-func TestCSRPairMemo_OldSnapshotBuildsOncePerStatement(t *testing.T) {
+// TestCSRPairMemo_OldSnapshotRows: one statement over memoRows outer rows, at a
+// snapshot that predates a topology commit, returns its snapshot's rows — not
+// the rows a newer reader sees.
+func TestCSRPairMemo_OldSnapshotRows(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name, query string
-		typed       bool
 	}{
-		// Typed: the expand needs the pair AND the relationship-type column.
-		{"typed", `MATCH (a:P) CALL { WITH a MATCH (a)-[:R]->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`, true},
-		// Untyped: the expand needs the pair only.
-		{"untyped", `MATCH (a:P) CALL { WITH a MATCH (a)-->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`, false},
+		// Typed: the expand filters on the relationship type.
+		{"typed", `MATCH (a:P) CALL { WITH a MATCH (a)-[:R]->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`},
+		// Untyped: the expand reads every relationship.
+		{"untyped", `MATCH (a:P) CALL { WITH a MATCH (a)-->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := installCSRPairProbe(t)
 			eng := memoFixture(t)
 
 			// The old reader: its snapshot predates the topology commit below.
@@ -92,23 +83,17 @@ func TestCSRPairMemo_OldSnapshotBuildsOncePerStatement(t *testing.T) {
 			if _, err := eng.RunAny(ctx, `MATCH (a:P {sid: 0}) CREATE (a)-[:R]->(:Q)`, nil); err != nil {
 				t.Fatalf("topology commit: %v", err)
 			}
-			// A newer reader files its pair; the cache's one entry now refuses
-			// the old reader's snapshot.
 			newer, err := eng.RunAny(ctx, tc.query, nil)
 			if err != nil {
 				t.Fatalf("newer read: %v", err)
 			}
 			newerRows := resultRows(t, newer)
 
-			pairsBefore := csrPairUncachedBuildCount.Load()
-			colsBefore := probe.get("cypher.reltype_column.builds")
 			res, err := tx.Exec(tc.query, nil)
 			if err != nil {
 				t.Fatalf("old-snapshot read: %v", err)
 			}
 			rows := resultRows(t, res)
-			pairs := csrPairUncachedBuildCount.Load() - pairsBefore
-			cols := probe.get("cypher.reltype_column.builds") - colsBefore
 
 			if len(rows) != memoRows {
 				t.Fatalf("old-snapshot read returned %d rows, want %d", len(rows), memoRows)
@@ -121,29 +106,14 @@ func TestCSRPairMemo_OldSnapshotBuildsOncePerStatement(t *testing.T) {
 			if newerRows[0] != "0|2|" {
 				t.Errorf("newer reader row 0 = %q, want %q: the setup did not commit the extra arc", newerRows[0], "0|2|")
 			}
-			if pairs > 1 {
-				t.Errorf("one statement over %d outer rows built the CSR pair %d times, want at most 1", memoRows, pairs)
-			}
-			if pairs == 0 {
-				t.Error("the old-snapshot statement built no pair: the cache served a snapshot it cannot " +
-					"describe, or the setup did not reproduce the refused-snapshot state")
-			}
-			if tc.typed && cols > 1 {
-				t.Errorf("one statement over %d outer rows built the type column %d times, want at most 1", memoRows, cols)
-			}
-			if !tc.typed && cols != 0 {
-				t.Errorf("an untyped statement built %d type column(s), want 0", cols)
-			}
 		})
 	}
 }
 
-// TestCSRPairMemo_StatementsDoNotShare: the memo is per statement. A second
-// statement of the same read transaction resolves again (at most one build),
-// and a fresh statement after a topology commit sees the commit.
+// TestCSRPairMemo_StatementsDoNotShare: a fresh statement after a topology
+// commit sees the commit.
 func TestCSRPairMemo_StatementsDoNotShare(t *testing.T) {
 	ctx := context.Background()
-	installCSRPairProbe(t)
 	eng := memoFixture(t)
 	const q = `MATCH (a:P) CALL { WITH a MATCH (a)-[:R]->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`
 

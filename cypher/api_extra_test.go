@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,7 +25,7 @@ import (
 // newLabeledGraph creates a graph with n nodes all tagged with the given label.
 func newLabeledGraph(tb testing.TB, n int, label string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range n {
 		node := string(rune('A'+i%26)) + string(rune('0'+i%10))
 		if err := g.SetNodeLabel(node, label); err != nil {
@@ -142,7 +142,7 @@ func TestEngine_LabelScan_UnknownLabel(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Selection_PropertyFilter(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	// Three nodes: two matching, one not.
 	if err := g.SetNodeProperty("n1", "name", lpg.StringValue("match")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
@@ -207,7 +207,7 @@ func TestEngine_Expand_NoEdges(t *testing.T) {
 
 func TestEngine_Expand_WithEdges(t *testing.T) {
 	// Directed graph: A→B, A→C — MATCH (n)-[r]->(m) RETURN n,m must return 2 rows.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddEdge("A", "B", 1.0); err != nil {
 		t.Fatalf("AddEdge: %v", err)
 	}
@@ -443,7 +443,7 @@ func TestBindParams_TypeConversions(t *testing.T) {
 }
 
 func TestRunAny_Basic(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("A"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -467,7 +467,7 @@ func TestRunAny_Basic(t *testing.T) {
 }
 
 func TestRunInTxAny_Basic(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.RunInTxAny(context.Background(), "CREATE (n:Test)", map[string]any{"x": "hello"})

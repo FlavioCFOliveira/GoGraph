@@ -134,7 +134,7 @@ func TestConcurrent_OverloadHeavyWritesNonVacuous(t *testing.T) {
 			"only write-shaped overload family is issued by no production path", ScenarioOverload)
 	}
 
-	srv, err := NewSimServer(SimEngineForServer(), scenarioClock())
+	srv, err := NewSimServer(nil, scenarioClock())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestConcurrent_OverloadHeavyWritesOffUnlessAsked(t *testing.T) {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			srv, err := NewSimServer(SimEngineForServer(), scenarioClock())
+			srv, err := NewSimServer(nil, scenarioClock())
 			if err != nil {
 				t.Fatalf("NewSimServer: %v", err)
 			}
@@ -271,7 +271,7 @@ func assertHeavyTallies(t *testing.T, wl *writerLog, want heavyTallies) {
 // this connection were still open and report their goroutines as leaked.
 func newHeavyWriteFixture(t *testing.T) (*SimServer, *WireClient, *counters) {
 	t.Helper()
-	srv, err := NewSimServer(SimEngineForServer(), scenarioClock())
+	srv, err := NewSimServer(nil, scenarioClock())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

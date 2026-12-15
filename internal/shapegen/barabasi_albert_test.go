@@ -1,6 +1,7 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -8,8 +9,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -53,6 +54,7 @@ func TestRandom_BarabasiAlbert_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[2,100000]/50, m0:[1,50]/3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -108,10 +110,12 @@ func TestRandom_BarabasiAlbert_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := BarabasiAlbert(50, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := BarabasiAlbert(50, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -124,6 +128,7 @@ func TestRandom_BarabasiAlbert_Determinism(t *testing.T) {
 func TestRandom_BarabasiAlbert_Golden_N10(t *testing.T) {
 	t.Parallel()
 	g, err := BarabasiAlbert(10, 2, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -134,40 +139,21 @@ func TestRandom_BarabasiAlbert_Golden_N10(t *testing.T) {
 func TestRandom_BarabasiAlbert_Golden_N20(t *testing.T) {
 	t.Parallel()
 	g, err := BarabasiAlbert(20, 3, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "barabasi-albert-n20-m0-3-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_BarabasiAlbert_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestRandom_BarabasiAlbert_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_BarabasiAlbert_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_BarabasiAlbert_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := BarabasiAlbert(10, 2, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_BarabasiAlbert_ShardFullPropagates exercises the
-// AddEdge error path of buildBarabasiAlbert. The public constructor
-// caps n at 100_000, but with MaxShardCapacity=1 a 300-node graph
-// is well past the 256-shard threshold; at least one AddEdge from a
-// source with intraIdx >= 1 must surface adjlist.ErrShardFull. The
-// harness invokes the production helper directly, mirroring the
-// dags / Erdős-Rényi shard-full tests.
-func TestRandom_BarabasiAlbert_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildBarabasiAlbert(g, 300, 3, 1); err == nil {
-		t.Fatal("buildBarabasiAlbert(g, 300, 3, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildBarabasiAlbert(g, 300, 3, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildBarabasiAlbert(g, 300, 3, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -182,6 +168,7 @@ func TestRandom_BarabasiAlbert_M0Equals1Path(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := BarabasiAlbert(n, 1, 0xABCD).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -217,6 +204,7 @@ func TestRandom_BarabasiAlbert_Properties_RapidSweep(t *testing.T) {
 		n := rapid.IntRange(m0, 40).Draw(r, "n")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := BarabasiAlbert(n, m0, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d m0=%d: Build: %v", n, m0, err)
 		}
@@ -251,6 +239,7 @@ func TestRandom_BarabasiAlbert_Soak(t *testing.T) {
 		m0 = 3
 	)
 	g, err := BarabasiAlbert(n, m0, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -332,6 +321,7 @@ func TestRandom_BarabasiAlbert_PowerLawExponent(t *testing.T) {
 	passes := 0
 	for s := uint64(0); s < seeds; s++ {
 		g, err := BarabasiAlbert(n, m0, 0xBA0000+s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", s, err)
 		}

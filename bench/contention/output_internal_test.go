@@ -310,7 +310,7 @@ func TestConnectChurnQuietAtTopLevel(t *testing.T) {
 // their Prepare.
 var preparedWorkloads = []string{
 	"cypher-write-mem", "cypher-write-wal", "cypher-mixed-rw", "mvcc-session-write", "mvcc-explicit-tx",
-	"store-checkpoint-write", "index-manager-fanout", dstDiskCleanName, dstDiskFaultName,
+	"store-checkpoint-write", "index-manager-fanout", dstDiskCleanName,
 	"cypher-write-mem" + ceilingSuffix, "cypher-mixed-rw" + ceilingSuffix, "mvcc-session-write" + ceilingSuffix,
 	"index-manager-fanout" + ceilingSuffix, dstDiskCleanName + ceilingSuffix,
 }

@@ -15,8 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func drainScanIDs(t *testing.T, op *exec.AllNodesScan, limit int) []graph.NodeID {
@@ -38,7 +37,7 @@ func drainScanIDs(t *testing.T, op *exec.AllNodesScan, limit int) []graph.NodeID
 
 func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const base = 3000
 	for i := 0; i < base; i++ {
 		if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
@@ -126,7 +125,7 @@ func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.
 // transaction's snapshot, while concurrent writers churn nodes.
 func TestAllNodesScan_EngineReadTxStableUnderWrites_3081(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for i := 0; i < 1500; i++ {

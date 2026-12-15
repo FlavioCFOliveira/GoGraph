@@ -255,7 +255,6 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -581,66 +580,6 @@ type csObserved struct {
 	cells int
 }
 
-// csResolve resolves one interned id to its name through reg, recording a
-// failure in *bad rather than guessing.
-func csResolve(reg *lpg.LabelRegistry, id uint32, family string, bad *[]string) (string, bool) {
-	name, ok := reg.Resolve(lpg.LabelID(id))
-	if !ok || name == "" {
-		*bad = append(*bad, fmt.Sprintf("%s id=%d", family, id))
-		return "", false
-	}
-	return name, true
-}
-
-// csObserve translates snap into name space through the registry of the graph
-// the snapshot was taken from, and classifies every negative cell as
-// dirty-covered or not.
-//
-// The registry MUST be the one belonging to that same graph generation: a
-// recovered graph re-interns from scratch, so resolving a pre-crash snapshot
-// through a post-crash registry would compare two different id spaces. Every
-// caller here takes both from the same [Simulator] in one step.
-func csObserve(reg *lpg.LabelRegistry, snap *count.Snapshot, cells int) csObserved {
-	obs := csObserved{
-		e:         make(map[string]int64, len(snap.E)),
-		dOut:      make(map[csDKey]int64, len(snap.DOut)),
-		dIn:       make(map[csDKey]int64, len(snap.DIn)),
-		t:         make(map[csTKey]int64, len(snap.T)),
-		dirtyDOut: csDirtySet(reg, snap.DirtyDOut),
-		dirtyDIn:  csDirtySet(reg, snap.DirtyDIn),
-		dirtyTA:   csDirtySet(reg, snap.DirtyTA),
-		dirtyTB:   csDirtySet(reg, snap.DirtyTB),
-		cells:     cells,
-	}
-	for id, v := range snap.E {
-		if rel, ok := csResolve(reg, id, "E.relType", &obs.unresolved); ok {
-			obs.e[rel] = v
-		}
-	}
-	readD := func(m map[uint64]int64, dst map[csDKey]int64, family string) {
-		for k, v := range m {
-			label, ok1 := csResolve(reg, uint32(k>>32), family+".label", &obs.unresolved)
-			rel, ok2 := csResolve(reg, uint32(k), family+".relType", &obs.unresolved)
-			if ok1 && ok2 {
-				dst[csDKey{label: label, rel: rel}] = v
-			}
-		}
-	}
-	readD(snap.DOut, obs.dOut, "DOut")
-	readD(snap.DIn, obs.dIn, "DIn")
-	for k, v := range snap.T {
-		a, ok1 := csResolve(reg, k[0], "T.labelA", &obs.unresolved)
-		rel, ok2 := csResolve(reg, k[1], "T.relType", &obs.unresolved)
-		b, ok3 := csResolve(reg, k[2], "T.labelB", &obs.unresolved)
-		if ok1 && ok2 && ok3 {
-			obs.t[csTKey{a: a, rel: rel, b: b}] = v
-		}
-	}
-	sort.Strings(obs.unresolved)
-	obs.classifyNegatives()
-	return obs
-}
-
 // csObservePaged builds the observation from the durable counters of a paged
 // store (sprint 382 task 3476): every E(rel), D(label, rel, OUT/IN) and
 // T(a, rel, b) over the label and relationship-type names the run has seen,
@@ -659,6 +598,10 @@ func csObservePaged(g *paged.Graph[string, float64], labels, rels map[string]str
 		dirtyDIn:  map[string]struct{}{},
 		dirtyTA:   map[string]struct{}{},
 		dirtyTB:   map[string]struct{}{},
+	}
+	if g == nil {
+		obs.unresolved = append(obs.unresolved, "the graph is not backed by the paged engine")
+		return obs
 	}
 	ctx := context.Background()
 	tok := func(kind record.TokenKind, name string) (uint32, bool) {
@@ -761,19 +704,6 @@ func (obs *csObserved) classifyNegatives() {
 	}
 	sort.Strings(obs.negatives)
 	sort.Strings(obs.negativeUncovered)
-}
-
-// csDirtySet resolves a dirty label-id slice into a name set. The slices come
-// back in UNSPECIFIED order, so nothing downstream may depend on their sequence;
-// a set is the shape every consumer here wants anyway.
-func csDirtySet(reg *lpg.LabelRegistry, ids []uint32) map[string]struct{} {
-	out := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		if name, ok := reg.Resolve(lpg.LabelID(id)); ok && name != "" {
-			out[name] = struct{}{}
-		}
-	}
-	return out
 }
 
 // dOutDirty / dInDirty / tDirty report whether a cell is covered by a dirty
@@ -1633,14 +1563,14 @@ func (p *CountStoreProbes) observe(sm *Simulator) (csModel, csObserved, int) {
 	for r := range m.rels {
 		p.relsSeen[r] = struct{}{}
 	}
+	// The paged store keeps the counters itself (storage format §12.7): read
+	// them at one snapshot for every name the run has seen. The in-memory
+	// mode's graph runs on the same engine.
+	pg, _ := sm.graph().Backend().(*paged.Graph[string, float64])
 	if sm.store != nil {
-		// The paged store keeps the counters itself (storage format §12.7): read
-		// them at one snapshot for every name the run has seen.
-		return m, csObservePaged(sm.store.Paged(), p.labelsSeen, p.relsSeen), csCellsBound(len(p.labelsSeen), len(p.relsSeen))
+		pg = sm.store.Paged()
 	}
-	snap := sm.engine.CountSnapshot()
-	obs := csObserve(sm.graph().Registry(), &snap, sm.engine.CountStoreCells())
-	return m, obs, csCellsBound(len(p.labelsSeen), len(p.relsSeen))
+	return m, csObservePaged(pg, p.labelsSeen, p.relsSeen), csCellsBound(len(p.labelsSeen), len(p.relsSeen))
 }
 
 // Parity takes one parity observation in the given phase, records the evidence

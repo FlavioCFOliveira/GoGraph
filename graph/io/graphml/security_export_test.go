@@ -5,9 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	graphml "github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // Security regression pin for the GraphML writer's export neutralisation.
@@ -20,7 +19,7 @@ import (
 func TestSec_IO_GraphMLExportRejectsControlChar(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	// U+0007 (BEL) is a C0 control character outside the XML 1.0 Char set.
 	if err := g.AddNode("bad\x07id"); err != nil {
 		t.Fatalf("AddNode: %v", err)

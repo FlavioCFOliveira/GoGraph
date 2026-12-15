@@ -44,15 +44,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // wbrGraph builds the storage the Cypher engine requires: directed, and a
 // multigraph (openCypher's data model — every CREATE adds a relationship).
 func wbrGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+	return lpgtest.StringFloat64(t)
 }
 
 // wbrEngine pairs a fresh graph with an in-memory engine over it.

@@ -12,8 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runOneMap runs a query expected to produce exactly one row and returns the
@@ -39,7 +38,7 @@ func runOneMap(t *testing.T, eng *cypher.Engine, query, col string) expr.MapValu
 // Cypher, carrying name (STRING) and age (INTEGER) properties.
 func newMapProjPersonEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunAny(context.Background(),
 		"CREATE (:Person {name: 'Alice', age: 30})", nil)
@@ -117,7 +116,7 @@ func TestMapProjection_VariableSelector(t *testing.T) {
 }
 
 func TestMapProjection_MapVariableSubject(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	m := runOneMap(t, eng,
 		"WITH {a: 1, b: 2, c: 3} AS src RETURN src{.a, .b} AS m", "m")

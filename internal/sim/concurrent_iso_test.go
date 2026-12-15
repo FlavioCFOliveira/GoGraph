@@ -25,7 +25,7 @@ import (
 func TestConcurrentIso_ZeroViolationsAt64Connections(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	for _, seed := range []uint64{0x150A, 0x150B} {
-		srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+		srv, err := NewSimServer(nil, clock.Real())
 		if err != nil {
 			t.Fatalf("NewSimServer: %v", err)
 		}
@@ -108,7 +108,7 @@ func TestConcurrentIso_BatchOracleFires(t *testing.T) {
 // count is zero — exactly what a stale same-connection read would return).
 func TestConcurrentIso_RYOWOracleFires(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

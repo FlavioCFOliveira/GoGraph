@@ -28,8 +28,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const rawSeedNodes = 100
@@ -37,7 +37,7 @@ const rawSeedNodes = 100
 const rawSeedSeekQ = "MATCH (n:USER) WHERE n.id = $id RETURN n"
 
 func rawSeedGraph() (*cypher.Engine, *lpg.Graph[string, float64]) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g), g
 }
 

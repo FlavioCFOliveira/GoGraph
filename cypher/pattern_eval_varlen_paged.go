@@ -158,75 +158,6 @@ func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.P
 	return buf, nil
 }
 
-// pagedVarLenReach is [patternEvaluator.varLenReach] on the paged engine: the
-// node-visited BFS from from, exact under the conditions the file comment of
-// pattern_eval_varlen.go states. With cycle set (a directed hop), from is also
-// accepted when a node dequeued at depth d < max carries a qualifying
-// relationship back to it.
-func (pe *patternEvaluator) pagedVarLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
-	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel)
-	if err != nil {
-		return false, err
-	}
-	charge := func(n int64) error {
-		if err := mem.Grow(n); err != nil {
-			return fmt.Errorf("cypher: variable-length pattern memory: %w", err)
-		}
-		return nil
-	}
-	if err := charge(patBFSNodeBytes + visitedEntryBytes); err != nil {
-		return false, err
-	}
-	queue := []patBFSNode{{id: from, depth: 0}}
-	visited := map[graph.NodeID]struct{}{from: {}}
-	tc := ps.PagedKernel().RelTraversalCursor()
-	defer tc.Close()
-	snap := ps.PagedSnapshot()
-	hopDir := pagedHopDirection(vs.dir)
-	for head := 0; head < len(queue); head++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		cur := queue[head]
-		if cur.depth >= vs.minDepth && vs.accepts(pe, cur.id) {
-			return true, nil
-		}
-		if cur.depth >= vs.maxDepth || !fillable {
-			continue
-		}
-		tc.Init(ctx, snap, uint64(cur.id), hopDir, types)
-		for tc.Next() {
-			nb := graph.NodeID(tc.Other())
-			if !cycle || nb != from {
-				if _, seen := visited[nb]; seen {
-					continue
-				}
-			}
-			if vs.s.props != nil {
-				ok, err := pagedRelPropsMatch(ctx, ps, tc.RelID(), vs.s.props)
-				if err != nil {
-					return false, err
-				}
-				if !ok {
-					continue
-				}
-			}
-			if cycle && nb == from {
-				return true, nil // the shortest from → cur path closed by this arc is a simple cycle
-			}
-			if err := charge(patBFSNodeBytes + visitedEntryBytes); err != nil {
-				return false, err
-			}
-			visited[nb] = struct{}{}
-			queue = append(queue, patBFSNode{id: nb, depth: cur.depth + 1})
-		}
-		if err := tc.Err(); err != nil {
-			return false, fmt.Errorf("cypher: paged traversal of node %d: %w", cur.id, err)
-		}
-	}
-	return false, nil
-}
-
 // pagedHopRelValue is [relValueFromHop] on the paged engine: the record of the
 // relationship the hop crossed, with its stored endpoints, type and properties.
 // A read failure is recorded on the view, which fails the statement; a
@@ -246,39 +177,31 @@ func pagedHopRelValue(ps exec.PagedSource, h candidateHop) expr.RelationshipValu
 // varLenRelValue materialises the relationship hop h crossed, on either
 // engine.
 func (pe *patternEvaluator) varLenRelValue(h candidateHop, rel *ast.RelationshipPattern) expr.RelationshipValue {
-	if ps := pagedOf(pe.g); ps != nil {
-		return pagedHopRelValue(ps, h)
-	}
-	return relValueFromHop(pe.g, h, rel)
+	ps := pagedOf(pe.g)
+	return pagedHopRelValue(ps, h)
 }
 
 // varLenNodeValue materialises node id, on either engine.
 func (pe *patternEvaluator) varLenNodeValue(id graph.NodeID) expr.NodeValue {
-	if ps := pagedOf(pe.g); ps != nil {
-		return pagedNodeValue(ps, id)
-	}
-	return nodeValueForID(pe.g, id)
+	ps := pagedOf(pe.g)
+	return pagedNodeValue(ps, id)
 }
 
 // varLenPropsMatch reports whether the relationship hop h crossed satisfies
 // props, on either engine.
 func (pe *patternEvaluator) varLenPropsMatch(ctx context.Context, h candidateHop, props expr.MapValue) (bool, error) {
-	if ps := pagedOf(pe.g); ps != nil {
-		if len(props) == 0 {
-			return true, nil
-		}
-		return pagedRelPropsMatch(ctx, ps, h.handle, props)
+	ps := pagedOf(pe.g)
+	if len(props) == 0 {
+		return true, nil
 	}
-	return pe.slotPropsMatch(h.srcID, h.dstID, h.srcKey, h.dstKey, h.handle, props), nil
+	return pagedRelPropsMatch(ctx, ps, h.handle, props)
 }
 
 // hopCandidates returns the candidates of one search frame on either engine;
 // on the paged engine each is reserved in mem.
 func (pe *patternEvaluator) hopCandidates(ctx context.Context, mem *memtrack.Local, cur graph.NodeID, s step, dir ast.RelDirection, used relPath, buf []candidateHop) ([]candidateHop, error) {
-	if ps := pagedOf(pe.g); ps != nil {
-		return pe.pagedVarLenCandidates(ctx, ps, mem, cur, s, dir, used, buf)
-	}
-	return pe.varLenCandidates(ctx, cur, s, dir, used, buf)
+	ps := pagedOf(pe.g)
+	return pe.pagedVarLenCandidates(ctx, ps, mem, cur, s, dir, used, buf)
 }
 
 // leaveVarLenFrame closes a search frame of n candidates: it releases their

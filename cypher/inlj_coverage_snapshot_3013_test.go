@@ -22,8 +22,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
@@ -33,7 +32,7 @@ const inlj3013Query = `UNWIND [{a: "s"}] AS r MATCH (b:P) WHERE b.age = r.a RETU
 func inlj3013Engines() map[string]func(t *testing.T) *cypher.Engine {
 	return map[string]func(t *testing.T) *cypher.Engine{
 		"memory": func(t *testing.T) *cypher.Engine {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			t.Cleanup(func() { _ = eng.Close() })
 			return eng
 		},

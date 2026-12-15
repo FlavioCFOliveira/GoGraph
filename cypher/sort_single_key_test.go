@@ -14,15 +14,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newNamedNodeGraph creates a graph with nodes, each carrying a name property
 // from the provided slice. Node IDs are auto-generated as "ssk0", "ssk1", ….
 func newNamedNodeGraph(t *testing.T, names []string) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i, name := range names {
@@ -47,7 +47,7 @@ func newNamedNodeGraph(t *testing.T, names []string) *lpg.Graph[string, float64]
 // ages[i] is the age of the i-th node; names are auto-generated.
 func newAgedNodeGraph(t *testing.T, ages []int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i, age := range ages {

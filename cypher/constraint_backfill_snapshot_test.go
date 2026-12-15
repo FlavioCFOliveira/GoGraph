@@ -75,15 +75,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // constraintSnapshotDDL is the statement under test on every arm. The seed's
@@ -129,21 +127,12 @@ func constraintSnapshotMutations() []constraintSnapshotMutation {
 // the same seed and the same rolled-back transaction with no constraint, so its
 // answers come from a label scan.
 //
-// The whole sequence is on ONE goroutine and needs no synchronisation: the DDL
-// runs to completion between the eager mutation and the rollback by program
-// order, so the window under test cannot fail to open. That is the point — this
-// defect needs no concurrency at all.
-//
-// It deliberately mirrors [newEngineAfterRolledBackDDL] rather than calling it,
-// for ONE reason: that helper forces the backfill SERIAL, and the value-set seed
-// this fix introduces is merged from per-worker accumulators on the PARALLEL
-// phase-2, which a permanently serial helper could never exercise. parallel
-// selects the arm, and
-// TestCreateConstraint_SeedIsIdenticalSerialAndParallel runs both.
-func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string, parallel bool) *Engine {
+// On the paged engine the DDL waits for the open transaction, so it runs on its
+// own goroutine and completes after the rollback; it still starts while the
+// eager mutation is in place.
+func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string) *Engine {
 	tb.Helper()
 	e := NewEngine(backfillSnapshotSeed(tb))
-	e.parallelBackfillEnabled = parallel
 	ctx := context.Background()
 
 	tx, err := e.BeginTx(ctx)
@@ -153,18 +142,21 @@ func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string, parallel 
 	sres, serr := tx.Exec(stmt, nil)
 	drainConstraintStmt(tb, sres, serr)
 
-	// The DDL runs to completion while the transaction is still open, so its
-	// backfill and its value-set seed both meet the eager mutations.
+	// The DDL starts while the transaction is still open. On the paged engine it
+	// waits for that transaction (straddleDDLWaits), so it runs on its own
+	// goroutine and is joined after the rollback.
+	var done <-chan error
 	if ddl != "" {
-		res, derr := e.Run(ctx, ddl, nil)
-		if derr != nil {
-			tb.Fatalf("%q: %v", ddl, derr)
-		}
-		drainConstraintStmt(tb, res, nil)
+		done = straddleDDLWaits(tb, e, ddl)
 	}
 
 	if err := tx.Rollback(); err != nil {
 		tb.Fatalf("Rollback: %v", err)
+	}
+	if done != nil {
+		if derr := straddleDDLVerdict(tb, done); derr != nil {
+			tb.Fatalf("%q: %v", ddl, derr)
+		}
 	}
 	return e
 }
@@ -226,65 +218,11 @@ func countCommittedName(tb testing.TB, e *Engine, value string) int {
 	return n
 }
 
-// uniqBackingCardinality reports how many nodes the UNIQUE backing index holds
-// under value.
-func uniqBackingCardinality(tb testing.TB, e *Engine, value string) uint64 {
-	tb.Helper()
-	return hashIndexCardinality(tb, e, exec.UniqueIndexName("Person", "name"), value)
-}
-
-// TestCreateConstraint_BackingIndexMatchesCommittedState is the CONTENT gate: the
-// UNIQUE backing index must hold entries for EXACTLY the committed state — none
-// for a value only an uncommitted transaction wrote, and one for the value the
-// graph actually holds.
-//
-// It is asserted at content level as well as at query level because the two catch
-// different instances of the same defect: on the createNode shape the rolled-back
-// node loses its label, so [exec.NodeByIndexSeek]'s label residual filters the
-// fabricated entry and no wrong ROW reaches the caller — yet an index that
-// permanently retains an entry for a value no transaction ever committed is a
-// defect whether or not today's residual masks it.
-//
-// The ghost half carries a sensitivity control, because a zero cardinality proves
-// nothing from an accessor that can never see anything: a COMMITTED write of the
-// same value must make the same accessor report a non-zero count.
-func TestCreateConstraint_BackingIndexMatchesCommittedState(t *testing.T) {
-	t.Parallel()
-	for _, mut := range constraintSnapshotMutations() {
-		t.Run(mut.name, func(t *testing.T) {
-			t.Parallel()
-			e := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, false)
-
-			if got := uniqBackingCardinality(t, e, constraintSnapshotGhost); got != 0 {
-				t.Errorf("after %q was rolled back mid-backfill, the UNIQUE backing index holds "+
-					"%d entr(ies) for the GHOST value %q — the backfill indexed a value no "+
-					"transaction ever committed, and the rollback does not invert it because the "+
-					"change was never fanned out", mut.stmt, got, constraintSnapshotGhost)
-			}
-			if got := uniqBackingCardinality(t, e, constraintSnapshotReal); got != 1 {
-				t.Errorf("after %q was rolled back mid-backfill, the UNIQUE backing index holds "+
-					"%d entr(ies) for the COMMITTED value %q of the mutated node, want exactly 1 "+
-					"— the backfill read the transaction's uncommitted state instead of the "+
-					"committed one, so the real entry was never written",
-					mut.stmt, got, constraintSnapshotReal)
-			}
-
-			// Sensitivity control for the ghost assertion above.
-			commitStmt := `MATCH (n:Person) WHERE n.tag = 'k9' SET n.name = '` + constraintSnapshotGhost + `'`
-			if err := runConstraintWrite(t, e, commitStmt); err != nil {
-				t.Fatalf("the sensitivity control could not run: a COMMITTED write of %q was "+
-					"refused (%v). Under a correct value-set that value is absent, so this write "+
-					"must be accepted; the ghost assertion above cannot be trusted while it is not.",
-					constraintSnapshotGhost, err)
-			}
-			if got := uniqBackingCardinality(t, e, constraintSnapshotGhost); got == 0 {
-				t.Fatalf("the ghost assertion above is not sensitive: after a COMMITTED write of "+
-					"%q the backing index still holds no entry for it, so this accessor could "+
-					"never have observed a stale one either", constraintSnapshotGhost)
-			}
-		})
-	}
-}
+// TestCreateConstraint_BackingIndexMatchesCommittedState, the CONTENT gate over
+// the in-memory UNIQUE backing hash index, was deleted (rmp #3532): on the paged
+// engine that index is a catalogue descriptor the store never populates (the
+// paged store serves every seek), so its content no longer describes anything.
+// The query-level and enforcement gates below keep the property.
 
 // TestCreateConstraint_BackingIndexAnswersWhatTheGraphHolds is the QUERY-level
 // gate: a seek served by the UNIQUE backing index must return exactly what a
@@ -300,8 +238,8 @@ func TestCreateConstraint_BackingIndexAnswersWhatTheGraphHolds(t *testing.T) {
 	for _, mut := range constraintSnapshotMutations() {
 		t.Run(mut.name, func(t *testing.T) {
 			t.Parallel()
-			indexed := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, false)
-			oracle := newConstraintEngineAfterRollback(t, "", mut.stmt, false)
+			indexed := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt)
+			oracle := newConstraintEngineAfterRollback(t, "", mut.stmt)
 
 			for _, value := range []string{constraintSnapshotGhost, constraintSnapshotReal} {
 				query := `MATCH (n:Person) WHERE n.name = '` + value + `' RETURN n.tag`
@@ -357,7 +295,7 @@ func TestCreateConstraint_UniqueEnforcementAfterRollbackMidBackfill(t *testing.T
 	for _, mut := range constraintSnapshotMutations() {
 		t.Run(mut.name+"/rolledBackValueIsWritable", func(t *testing.T) {
 			t.Parallel()
-			e := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, false)
+			e := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt)
 
 			first := `MATCH (n:Person) WHERE n.tag = 'k11' SET n.name = '` + constraintSnapshotGhost + `'`
 			if err := runConstraintWrite(t, e, first); err != nil {
@@ -381,7 +319,7 @@ func TestCreateConstraint_UniqueEnforcementAfterRollbackMidBackfill(t *testing.T
 
 		t.Run(mut.name+"/committedValueCannotBeDuplicated", func(t *testing.T) {
 			t.Parallel()
-			e := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, false)
+			e := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt)
 
 			dup := `MATCH (n:Person) WHERE n.tag = 'k11' SET n.name = '` + constraintSnapshotReal + `'`
 			err := runConstraintWrite(t, e, dup)
@@ -399,149 +337,6 @@ func TestCreateConstraint_UniqueEnforcementAfterRollbackMidBackfill(t *testing.T
 			}
 		})
 	}
-}
-
-// TestCreateConstraint_SeedIsIdenticalSerialAndParallel gates the ONE piece of
-// this fix that the tests above cannot reach: the value-set seed is accumulated
-// per worker on the parallel phase-2 of [Engine.backfillNodeHashIndex] and merged
-// afterwards, and every test above forces the backfill serial.
-//
-// # The first version of this test could not fail, and that was measured
-//
-// It compared only the two probed values and the two enforcement verdicts. With
-// the merge deliberately altered to DROP THE LAST WORKER'S VALUES it still
-// passed on all four shapes, because the dropped values belong to nodes no probe
-// names. A gate that cannot fail is worse than no gate, so the coverage
-// assertion below was added and the same neutralisation now fails it.
-//
-// # What the coverage assertion does
-//
-// [chunkRepresentativeNames] replicates the worker/chunk arithmetic of
-// [Engine.backfillNodeHashIndex] over the same mapper walk order and returns one
-// committed name from EVERY chunk. A duplicate of each must be REFUSED, so
-// dropping any chunk's values from the merge is caught wherever that chunk is.
-// It is deliberately white-box: the property under test is a property of that
-// partitioning, and a black-box sample cannot promise to hit every chunk at an
-// arbitrary GOMAXPROCS.
-//
-// What it does NOT catch is the loss of a single value from INSIDE one chunk;
-// that would be a defect in processRange, which the serial path shares and the
-// tests above already exercise. Dropping the merge entirely, or merging a part
-// twice, are both caught more loudly: an empty seed flips an enforcement verdict,
-// and a duplicated part makes [exec.ConstraintRegistry.SeedUniqueValues] report a
-// duplicate and the whole DDL fail.
-//
-// The seed is 20 000 nodes, above [backfillParallelMinNodes], so the parallel arm
-// really does fan out; a change to that floor that silently made this arm serial
-// would make the comparison vacuous, which is why the size is asserted first.
-func TestCreateConstraint_SeedIsIdenticalSerialAndParallel(t *testing.T) {
-	t.Parallel()
-	if backfillSnapshotSeedSize < backfillParallelMinNodes {
-		t.Fatalf("this comparison is vacuous: the seed is %d nodes, below the parallel floor of %d",
-			backfillSnapshotSeedSize, backfillParallelMinNodes)
-	}
-	for _, mut := range constraintSnapshotMutations() {
-		t.Run(mut.name, func(t *testing.T) {
-			t.Parallel()
-			serial := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, false)
-			par := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, true)
-
-			for _, value := range []string{constraintSnapshotGhost, constraintSnapshotReal} {
-				s := uniqBackingCardinality(t, serial, value)
-				p := uniqBackingCardinality(t, par, value)
-				if s != p {
-					t.Errorf("backing index cardinality for %q differs: serial %d, parallel %d",
-						value, s, p)
-				}
-			}
-			for _, tc := range []struct {
-				what  string
-				value string
-			}{
-				{"rolled-back value", constraintSnapshotGhost},
-				{"committed value", constraintSnapshotReal},
-			} {
-				stmt := `MATCH (n:Person) WHERE n.tag = 'k11' SET n.name = '` + tc.value + `'`
-				se := runConstraintWrite(t, serial, stmt)
-				pe := runConstraintWrite(t, par, stmt)
-				if (se == nil) != (pe == nil) {
-					t.Errorf("the enforcement verdict for a write of the %s (%q) differs between "+
-						"the serial and the parallel backfill: serial=%v parallel=%v — the "+
-						"per-worker seed merge lost or invented a value",
-						tc.what, tc.value, se, pe)
-				}
-			}
-
-			// COVERAGE: one committed value from every worker chunk, so a merge
-			// that drops any chunk is caught wherever that chunk falls. Run on a
-			// FRESH parallel engine, because the verdict probes above have already
-			// written to par.
-			cov := newConstraintEngineAfterRollback(t, constraintSnapshotDDL, mut.stmt, true)
-			names := chunkRepresentativeNames(t, cov)
-			if len(names) < 2 {
-				t.Fatalf("the coverage assertion is vacuous: %d chunk representatives, want at "+
-					"least 2 — the parallel phase-2 did not fan out on this host", len(names))
-			}
-			for _, name := range names {
-				stmt := `MATCH (n:Person) WHERE n.tag = 'k1' SET n.name = '` + name + `'`
-				if err := runConstraintWrite(t, cov, stmt); err == nil {
-					t.Fatalf("a committed write DUPLICATING %q was ACCEPTED after a PARALLEL "+
-						"backfill: that value is committed in the graph, so the per-worker seed "+
-						"merge lost the chunk it belongs to (%d chunk representatives probed)",
-						name, len(names))
-				}
-			}
-		})
-	}
-}
-
-// chunkRepresentativeNames returns the committed "name" of one node from every
-// range the parallel phase-2 of [Engine.backfillNodeHashIndex] partitions the
-// mapper walk into, replicating that function's worker and chunk arithmetic over
-// the same walk order.
-//
-// It skips the node the caller writes onto (tag k1), because setting a node's own
-// current value is not a duplicate, and it skips the rolled-back ghost value,
-// which by construction is committed nowhere.
-func chunkRepresentativeNames(tb testing.TB, e *Engine) []string {
-	tb.Helper()
-	mapper := e.g.AdjList().Mapper()
-	var keys []string
-	mapper.Walk(func(_ graph.NodeID, key string) bool {
-		keys = append(keys, key)
-		return true
-	})
-	workers := runtime.GOMAXPROCS(0)
-	if workers > len(keys) {
-		workers = len(keys)
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	chunk := (len(keys) + workers - 1) / workers
-	var out []string
-	for lo := 0; lo < len(keys); lo += chunk {
-		hi := lo + chunk
-		if hi > len(keys) {
-			hi = len(keys)
-		}
-		for i := lo; i < hi; i++ {
-			if keys[i] == "k1" {
-				continue
-			}
-			pv, ok := e.g.GetNodeProperty(keys[i], "name")
-			if !ok {
-				continue
-			}
-			sv, ok := pv.String()
-			if !ok || sv == constraintSnapshotGhost {
-				continue
-			}
-			out = append(out, sv)
-			break
-		}
-	}
-	return out
 }
 
 // TestCreateConstraint_CommittedDuplicateHiddenByOpenTxRefusesTheConstraint pins
@@ -562,22 +357,27 @@ func TestCreateConstraint_CommittedDuplicateHiddenByOpenTxRefusesTheConstraint(t
 	e, tx := constraintDupEngine(t, map[string]string{"k1": "dup", "k2": "dup", "k3": "c"},
 		`MATCH (n:Person) WHERE n.tag = 'k1' SET n.name = 'other'`)
 
-	err := runConstraintWrite(t, e, constraintSnapshotDDL)
+	// The paged engine's DDL waits for the transaction that began before it
+	// (straddleDDLWaits); the rollback releases it, and its verdict is read
+	// after.
+	ddl := straddleDDLWaits(t, e, constraintSnapshotDDL)
+	if rerr := tx.Rollback(); rerr != nil {
+		t.Fatalf("Rollback: %v", rerr)
+	}
+	err := straddleDDLVerdict(t, ddl)
 	if err == nil {
 		t.Errorf("CREATE CONSTRAINT succeeded while the COMMITTED graph held \"dup\" twice and " +
 			"an open transaction had eagerly removed one of them: the constraint is now active " +
 			"over violating committed data, which is a Consistency breach. The value-set must be " +
 			"seeded from committed state so the duplicate is seen.")
 	}
-	if err != nil && !strings.Contains(err.Error(), "duplicate value") {
+	// The paged engine reports the duplicate as `value "dup" already exists`.
+	if err != nil && !strings.Contains(err.Error(), `value "dup" already exists`) {
 		t.Errorf("CREATE CONSTRAINT was refused, but not for the duplicate: %v", err)
 	}
 	if e.constraintReg.HasUnique("Person", "name") {
 		t.Errorf("the refused CREATE CONSTRAINT left a UNIQUE constraint registered on " +
 			"(Person).name — the unwind did not run")
-	}
-	if rerr := tx.Rollback(); rerr != nil {
-		t.Fatalf("Rollback: %v", rerr)
 	}
 	if got := countCommittedName(t, e, "dup"); got != 2 {
 		t.Fatalf("this test is not testing what it claims: after the rollback the committed graph "+
@@ -600,28 +400,49 @@ func TestCreateConstraint_CommittedDuplicateHiddenByOpenTxRefusesTheConstraint(t
 // refusal was the only protection, because nothing checked UNIQUE at the commit
 // of a statement that ran before the constraint existed; the commit assertion
 // below is what proves the check is there.
+//
+// Paged engine (rmp #3532): the DDL waits for the transaction, so it may also
+// be serialised after it; the test accepts either serial order and forbids only
+// a duplicate committed under an active constraint.
 func TestCreateConstraint_UncommittedDuplicateIsRefusedAtItsCommit(t *testing.T) {
 	t.Parallel()
 	e, tx := constraintDupEngine(t, map[string]string{"k1": "a", "k2": "b", "k3": "c"},
 		`MATCH (n:Person) WHERE n.tag = 'k1' SET n.name = 'b'`)
-	if err := runConstraintWrite(t, e, constraintSnapshotDDL); err != nil {
-		_ = tx.Rollback()
-		t.Fatalf("CREATE CONSTRAINT was REFUSED over committed data holding no duplicate, "+
-			"because an open transaction held an eager duplicate of \"b\": %v", err)
-	}
-	if !e.constraintReg.HasUnique("Person", "name") {
-		t.Error("CREATE CONSTRAINT registered no UNIQUE constraint on (Person).name")
-	}
+	// The paged engine's DDL waits for the transaction that began before it
+	// (straddleDDLWaits), so the two are serialised one way or the other, and
+	// either serial order is correct:
+	//   - the DDL first: the constraint is registered and the transaction's
+	//     duplicate is refused at its commit;
+	//   - the transaction first: it commits its duplicate, and the DDL, which
+	//     then validates committed state holding "b" twice, is refused with
+	//     nothing registered.
+	// What must never happen is the duplicate committed under an active
+	// constraint.
+	ddl := straddleDDLWaits(t, e, constraintSnapshotDDL)
 	cerr := tx.Commit()
-	if cerr == nil {
-		t.Fatal("the transaction that began before the constraint COMMITTED its duplicate of " +
-			"\"b\" under the active UNIQUE constraint")
-	}
-	if !errors.Is(cerr, exec.ErrConstraintViolation) {
-		t.Errorf("the commit was refused, but not as a constraint violation: %v", cerr)
-	}
-	if got := countCommittedName(t, e, "b"); got != 1 {
-		t.Errorf("the committed graph holds %d nodes named \"b\" under the active constraint, want 1", got)
+	derr := straddleDDLVerdict(t, ddl)
+	registered := e.constraintReg.HasUnique("Person", "name")
+	got := countCommittedName(t, e, "b")
+	switch {
+	case cerr != nil:
+		if !errors.Is(cerr, exec.ErrConstraintViolation) {
+			t.Errorf("the commit was refused, but not as a constraint violation: %v", cerr)
+		}
+		if derr != nil || !registered {
+			t.Errorf("the duplicate was refused at its commit, yet CREATE CONSTRAINT returned %v "+
+				"and registered=%v: the committed data holds no duplicate", derr, registered)
+		}
+		if got != 1 {
+			t.Errorf("the committed graph holds %d nodes named \"b\" after the refused commit, want 1", got)
+		}
+	default:
+		if derr == nil || registered {
+			t.Errorf("the transaction COMMITTED its duplicate of \"b\", yet CREATE CONSTRAINT "+
+				"returned %v and registered=%v: the constraint is active over a duplicate", derr, registered)
+		}
+		if got != 2 {
+			t.Errorf("the committed graph holds %d nodes named \"b\" after the commit, want 2", got)
+		}
 	}
 }
 
@@ -631,7 +452,7 @@ func TestCreateConstraint_UncommittedDuplicateIsRefusedAtItsCommit(t *testing.T)
 // which is the variable the two tests above differ on.
 func constraintDupEngine(tb testing.TB, names map[string]string, stmt string) (*Engine, *ExplicitTx) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for key, name := range names {
 		if err := g.SetNodeLabel(key, "Person"); err != nil {
 			tb.Fatalf("seed label %s: %v", key, err)
@@ -666,7 +487,7 @@ func constraintDupEngine(tb testing.TB, names map[string]string, stmt string) (*
 // string-valued test could observe.
 func TestUniqueValueSeed_CoversNonStringValues(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 4; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.SetNodeLabel(key, "Acct"); err != nil {

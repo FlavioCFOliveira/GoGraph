@@ -156,7 +156,7 @@ func TestScalarUse_PatternPredicateBindsOnlyWhatItReads(t *testing.T) {
 		}
 		cols := map[string]int{"a": 0, "b": 1, "c": 2, "d": 3}
 		rs := newRowSchema(cols)
-		bp := newRowBindPlan(rs, &buildOpts{}, g.WriterView(), uses)
+		bp := newRowBindPlan(rs, &buildOpts{}, portCView(t, g), uses)
 		slots := make([]expr.Value, rs.width)
 		row := exec.Row{expr.IntegerValue(id), expr.IntegerValue(id), expr.IntegerValue(id), expr.IntegerValue(id)}
 		populateRowCtx(slots, row, bp, nil)

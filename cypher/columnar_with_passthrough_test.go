@@ -32,8 +32,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestColumnarScalarPassthrough_ByteIdentity_Scalars drives every scalar kind
@@ -142,7 +142,7 @@ func heteroTwoPropGraph(t *testing.T) *lpg.Graph[string, float64] {
 		{false, true, lpg.PropertyValue{}, lpg.Float64Value(math.NaN())},
 		{true, true, lpg.DateValue(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)), lpg.Int64Value(-7)},
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, r := range rows {
 		key := padKey(i)
 		if err := g.AddNode(key); err != nil {

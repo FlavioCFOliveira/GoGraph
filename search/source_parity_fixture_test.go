@@ -37,6 +37,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -172,14 +173,7 @@ func newParityFixture(t parityTB, spec *paritySpec, wm weightMode) *parityFixtur
 		if err != nil {
 			t.Fatalf("%s: shape: %v", spec.name, err)
 		}
-		shape := csr.BuildFromAdjList(sg.AdjList())
-		n = int(shape.MaxNodeID())
-		verts, edges := shape.VerticesSlice(), shape.EdgesSlice()
-		for u := range n {
-			for k := verts[u]; k < verts[u+1]; k++ {
-				edgeList = append(edgeList, [2]int{u, int(edges[k])})
-			}
-		}
+		n, edgeList = shapeEdges(t, spec.name, sg)
 	}
 	bySrc := make([][]int, n)
 	for _, e := range edgeList {
@@ -516,4 +510,36 @@ func (f *parityFixture) probeNodes() []graph.NodeID {
 	out := []graph.NodeID{f.nodes[0], f.nodes[len(f.nodes)/2], f.nodes[len(f.nodes)-1], hub}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// shapeEdges returns the node count of the shape graph sg and its relationships
+// as index pairs, a node's index being its rank in ascending node-id order; it
+// closes sg.
+func shapeEdges(t parityTB, name string, sg *lpg.Graph[int, int64]) (int, [][2]int) {
+	t.Helper()
+	ctx := context.Background()
+	defer func() {
+		if err := sg.Close(); err != nil {
+			t.Fatalf("%s: close shape: %v", name, err)
+		}
+	}()
+	v, err := sg.View(ctx)
+	if err != nil {
+		t.Fatalf("%s: shape view: %v", name, err)
+	}
+	defer v.Close()
+	idx := map[int]int{}
+	for _, k := range v.Nodes(ctx) {
+		idx[k] = len(idx)
+	}
+	var edges [][2]int
+	for _, k := range v.Nodes(ctx) {
+		for d := range v.Neighbours(ctx, k) {
+			edges = append(edges, [2]int{idx[k], idx[d]})
+		}
+	}
+	if err := v.Err(); err != nil {
+		t.Fatalf("%s: shape read: %v", name, err)
+	}
+	return len(idx), edges
 }

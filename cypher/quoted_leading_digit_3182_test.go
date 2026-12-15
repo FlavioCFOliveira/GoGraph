@@ -13,13 +13,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestQuotedLeadingDigitNameEngine(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	runEscaped(t, eng, "CREATE (`1a`:N {`1k`: 7})-[`1r`:R {`2k`: 8}]->(:M) RETURN `1a`, `1r`")
 	runEscaped(t, eng, "MERGE (:P {`1k`: 1})")
 	runEscaped(t, eng, "MATCH (n:N) SET n += {`3k`: 9}")

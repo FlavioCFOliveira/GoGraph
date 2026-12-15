@@ -62,12 +62,6 @@ type readBuildScaffold struct {
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver
 	bopts    buildOpts
-	// memo is the label resolver's per-statement bitmap memo (rmp #3011), held
-	// here so it costs no allocation of its own. See [labelBitmapMemo].
-	memo labelBitmapMemo
-	// pairMemo is the statement's CSR pair memo (rmp #3291), held here so it
-	// costs no allocation of its own. See [csrPairMemo].
-	pairMemo csrPairMemo
 
 	// evals holds the subquery and pattern evaluators. It is nil until a row
 	// first evaluates an EXISTS/COUNT subquery, a pattern predicate or a pattern
@@ -113,11 +107,6 @@ func (sc *readBuildScaffold) init(
 	sc.labelSrc.g = rv
 	sc.labelSrc.eng = e
 	sc.labelSrc.ctx = ctx
-	// Only at a pinned snapshot does every resolution of a label describe the
-	// same instant; a present-time view (a rendering build) re-resolves.
-	if rv.Snapshot() != nil {
-		sc.labelSrc.memo = &sc.memo
-	}
 	sc.reg = queryReg
 	sc.bopts.subEval = (*scaffoldSubEval)(sc)
 	sc.bopts.patEval = (*scaffoldPatEval)(sc)
@@ -126,11 +115,6 @@ func (sc *readBuildScaffold) init(
 	// A read-only statement at a pinned snapshot observes one state throughout
 	// (rmp #2732); a present-time view (a rendering build) does not.
 	sc.bopts.pinnedRead = rv.Snapshot() != nil
-	// One instant for the whole statement, so the pair and column it resolves
-	// may be resolved once (rmp #3291); a present-time view re-resolves.
-	if rv.Snapshot() != nil {
-		sc.bopts.csrPairMemo = &sc.pairMemo
-	}
 	return &sc.walker, &sc.labelSrc, &sc.bopts
 }
 

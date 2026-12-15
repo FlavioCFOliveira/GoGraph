@@ -25,7 +25,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -61,12 +60,8 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 	if !ok || c.g == nil {
 		return v
 	}
-	if ps := pagedOf(c.g); ps != nil {
-		// Paged engine (task 3456): the node must exist at the snapshot.
-		if iv < 0 || !pagedNodeExists(ps, graph.NodeID(iv)) {
-			return v
-		}
-	} else if !c.g.AdjList().Mapper().Exists(graph.NodeID(iv)) {
+	// The node must exist at the snapshot (task 3456).
+	if iv < 0 || !pagedNodeExists(pagedOf(c.g), graph.NodeID(iv)) {
 		return v
 	}
 	c.rel, c.id = false, uint64(iv)
@@ -102,18 +97,8 @@ func (c *entityCell) setRel(id, start, end uint64, typ, propSrc, propDst string,
 
 // box returns the eager value the projection used to emit.
 func (c *entityCell) box() expr.Value {
-	if ps := pagedOf(c.g); ps != nil {
-		return c.pagedBox(ps)
-	}
-	if !c.rel {
-		id := graph.NodeID(c.id)
-		return expr.NodeValue{ID: c.id, Labels: c.g.NodeLabelsByID(id), Properties: nodePropsToExprMap(c.g, id)}
-	}
-	var props expr.MapValue
-	if c.resolved {
-		props = buildEdgeProps(c.g, c.propSrc, c.propDst, c.id, false, nil)
-	}
-	return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ, Properties: props}
+	ps := pagedOf(c.g)
+	return c.pagedBox(ps)
 }
 
 // Kind implements expr.Value.
@@ -177,18 +162,13 @@ func (e Entity) Labels() []string {
 	if e.c.rel {
 		return nil
 	}
-	var labels []string
-	if ps := pagedOf(e.c.g); ps != nil {
-		r := pagedReader(ps)
-		nv, _, err := r.node(e.c.id, true, propsNone, nil)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return nil
-		}
-		labels = nv.Labels
-	} else {
-		labels = e.c.g.NodeLabelsByID(graph.NodeID(e.c.id))
+	r := pagedReader(pagedOf(e.c.g))
+	nv, _, err := r.node(e.c.id, true, propsNone, nil)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+		return nil
 	}
+	labels := nv.Labels
 	for _, l := range labels {
 		e.c.charge(int64(len(l)))
 	}
@@ -211,22 +191,13 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 		c.charge(int64(len(key)) + estimatePropertySize(v))
 		visit(key, v)
 	}
-	if ps := pagedOf(c.g); ps != nil {
-		if c.rel && !c.resolved {
-			return nil
-		}
-		if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
-			ps.PagedReadFailed(err)
-			return err
-		}
+	ps := pagedOf(c.g)
+	if c.rel && !c.resolved {
 		return nil
 	}
-	if !c.rel {
-		c.g.NodePropertiesByIDFunc(graph.NodeID(c.id), sized)
-		return nil
-	}
-	if c.resolved {
-		forEachRelProperty(c.g, c.propSrc, c.propDst, c.id, sized)
+	if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
+		ps.PagedReadFailed(err)
+		return err
 	}
 	return nil
 }
@@ -322,19 +293,4 @@ func estimatePropertySize(v lpg.PropertyValue) int64 {
 		}
 	}
 	return perValueOverhead
-}
-
-// forEachRelProperty visits the properties of the relationship with handle
-// between stKey and enKey along the routing [buildEdgeProps] applies: the bound
-// edge's own slot when a slot carries its handle, the per-pair store otherwise.
-func forEachRelProperty(g *lpg.ReadView[string, float64], stKey, enKey string, handle uint64, visit func(string, lpg.PropertyValue)) {
-	if handle != 0 {
-		m := g.AdjList().Mapper()
-		srcID, ok1 := m.Lookup(stKey)
-		dstID, ok2 := m.Lookup(enKey)
-		if ok1 && ok2 && edgepropseam.ForEachEdgePropertyByHandle(g, srcID, dstID, handle, visit) {
-			return
-		}
-	}
-	g.ForEachEdgeProperty(stKey, enKey, visit)
 }

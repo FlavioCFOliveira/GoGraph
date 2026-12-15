@@ -16,15 +16,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func BenchmarkConcurrentSetUnconstrainedKey(b *testing.B) {
 	for _, workers := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("goroutines=%d", workers), func(b *testing.B) {
 			ctx := context.Background()
-			eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := NewEngine(lpgtest.StringFloat64(b))
 			if err := straddleRun(eng, `CREATE CONSTRAINT u FOR (n:Acct) REQUIRE n.email IS UNIQUE`); err != nil {
 				b.Fatal(err)
 			}

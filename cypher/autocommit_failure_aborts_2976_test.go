@@ -20,8 +20,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestAutocommitFailureAborts_2976(t *testing.T) {
@@ -32,7 +32,7 @@ func TestAutocommitFailureAborts_2976(t *testing.T) {
 		{
 			name: "in-memory",
 			mk: func(*testing.T) (*cypher.Engine, *lpg.Graph[string, float64]) {
-				g := lpg.New[string, float64](adjlist.Config{})
+				g := lpgtest.StringFloat64(t)
 				return cypher.NewEngine(g), g
 			},
 		},

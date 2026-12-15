@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // leakProbe is a metrics.Backend that counts cypher.result.leaked
@@ -86,7 +85,7 @@ func drainFinalizers(t *testing.T, p *leakProbe) {
 // the lifecycle tests in this file.
 func newTinyEngine(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("only"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

@@ -39,8 +39,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/explain"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // fanGraph builds one :Root with `fan` outgoing :LIKES edges to :Leaf nodes.
@@ -48,7 +47,7 @@ import (
 // unmistakable next to a plan that claims a single-digit db-hit total.
 func fanGraph(t *testing.T, fan int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	mustRun(t, eng, "CREATE (:Root {k:0})")

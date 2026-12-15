@@ -8,8 +8,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -86,6 +86,7 @@ func TestRandom_SBM_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (variadic blockSizes/probPercent)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -203,10 +204,12 @@ func TestRandom_SBM_Determinism(t *testing.T) {
 	blockSizes := []int{4, 4, 4}
 	probPercent := [][]int{{60, 5, 5}, {5, 60, 5}, {5, 5, 60}}
 	g1, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -230,6 +233,7 @@ func TestRandom_SBM_DefensiveCopy(t *testing.T) {
 	probPercent[0][1] = -50
 	probPercent[1][0] = 200
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -247,6 +251,7 @@ func TestRandom_SBM_ZeroProbDisconnected(t *testing.T) {
 	blockSizes := []int{3, 3, 3}
 	probPercent := [][]int{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}
 	g, err := SBM(blockSizes, probPercent, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -262,6 +267,7 @@ func TestRandom_SBM_FullProbComplete(t *testing.T) {
 	blockSizes := []int{3, 3, 3}
 	probPercent := [][]int{{100, 100, 100}, {100, 100, 100}, {100, 100, 100}}
 	g, err := SBM(blockSizes, probPercent, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -276,43 +282,23 @@ func TestRandom_SBM_FullProbComplete(t *testing.T) {
 func TestRandom_SBM_Golden_Blocks33Pin50Pout5(t *testing.T) {
 	t.Parallel()
 	g, err := SBM([]int{3, 3}, [][]int{{50, 5}, {5, 50}}, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "sbm-blocks-3-3-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_SBM_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_SBM_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_SBM_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_SBM_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := SBM([]int{2, 2}, [][]int{{50, 5}, {5, 50}}, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_SBM_ShardFullPropagates exercises both AddNode and
-// AddEdge error paths of buildSBM. With MaxShardCapacity=1 a 300-node
-// graph is well past the 256-shard threshold; at pIn=pOut=100 every
-// pair emits an edge attempt, so at least one downstream operation
-// (either the block-label SetNodeProperty or the AddEdge sweep) must
-// surface adjlist.ErrShardFull. The harness invokes the production
-// helper directly, mirroring the Watts-Strogatz / Barabási-Albert /
-// Erdős-Rényi / RGG shard-full tests.
-func TestRandom_SBM_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
+	g := closedGraph(t)
 	blockSizes := []int{150, 150}
 	probPercent := [][]int{{100, 100}, {100, 100}}
-	if err := buildSBM(g, blockSizes, probPercent, 1); err == nil {
-		t.Fatal("buildSBM(300 nodes, p=100, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+	if err := buildSBM(g, blockSizes, probPercent, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildSBM(300 nodes, p=100) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -348,6 +334,7 @@ func TestRandom_SBM_Properties_RapidSweep(t *testing.T) {
 		}
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("blockSizes=%v probPercent=%v: Build: %v", blockSizes, probPercent, err)
 		}
@@ -430,6 +417,7 @@ func TestRandom_PlantedPartition_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want k:[1,20]/4, blockSize:[0,500]/25, pIn:[0,100]/50, pOut:[0,100]/1", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -501,10 +489,12 @@ func TestRandom_PlantedPartition_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := PlantedPartition(4, 5, 50, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := PlantedPartition(4, 5, 50, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -528,12 +518,14 @@ func TestRandom_PlantedPartition_MatchesSBM(t *testing.T) {
 		seed      = uint64(42)
 	)
 	gPP, err := PlantedPartition(k, blockSize, pIn, pOut, seed).Build(defaultCfg)
+	lpgtest.Own(t, gPP)
 	if err != nil {
 		t.Fatalf("PlantedPartition Build: %v", err)
 	}
 	blockSizes := []int{blockSize, blockSize, blockSize}
 	probPercent := [][]int{{pIn, pOut, pOut}, {pOut, pIn, pOut}, {pOut, pOut, pIn}}
 	gSBM, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, gSBM)
 	if err != nil {
 		t.Fatalf("SBM Build: %v", err)
 	}
@@ -548,24 +540,11 @@ func TestRandom_PlantedPartition_MatchesSBM(t *testing.T) {
 func TestRandom_PlantedPartition_Golden_K3Bs4Pin50Pout5(t *testing.T) {
 	t.Parallel()
 	g, err := PlantedPartition(3, 4, 50, 5, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	randomGolden(t, "planted-k3-bs4-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
-}
-
-// TestRandom_PlantedPartition_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim.
-func TestRandom_PlantedPartition_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := PlantedPartition(3, 4, 50, 5, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
 }
 
 // -------------------------------------------------------------------
@@ -618,6 +597,7 @@ func TestRandom_SBM_BlockEdgeSums_Soak(t *testing.T) {
 	var sumIntra0, sumIntra1, sumInter int
 	for s := uint64(0); s < seeds; s++ {
 		g, err := SBM(blockSizes, probPercent, s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
@@ -704,6 +684,7 @@ func TestRandom_PlantedPartition_Recoverability_Soak(t *testing.T) {
 	worstPairInterSum := make(map[[2]int]int)
 	for s := uint64(0); s < seeds; s++ {
 		g, err := PlantedPartition(k, blockSize, pIn, pOut, s).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}

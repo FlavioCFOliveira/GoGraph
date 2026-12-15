@@ -32,15 +32,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 func newMergePatternEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -352,7 +351,7 @@ func TestMergePattern_WALDurability(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
+	g1 := lpgtest.StringFloat64(t)
 	deleteWALEngineRun(t, g1, w1, `MERGE (a:WD1 {k: 'a'})-[:R]->(b:WD2 {k: 'b'})`)
 
 	res2, err := recovery.Open[string, float64](dir, deleteWALRecOpts())

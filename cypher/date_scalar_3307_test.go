@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestColumnarAggArgument_DateOnEveryBagTier(t *testing.T) {
 	t.Parallel()
 	day := time.Date(2013, 5, 17, 0, 0, 0, 0, time.UTC)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 9 {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {

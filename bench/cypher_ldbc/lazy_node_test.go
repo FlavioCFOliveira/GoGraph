@@ -21,7 +21,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -65,7 +64,6 @@ func lazyPropGraph(tb testing.TB) *lpg.Graph[string, float64] {
 			}
 		}
 	}
-	g.SetIndexManager(index.NewManager())
 	propBenchGraph = g
 	return g
 }

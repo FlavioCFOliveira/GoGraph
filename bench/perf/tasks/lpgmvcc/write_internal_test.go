@@ -37,7 +37,7 @@ func TestWriteClassifiesConflicts(t *testing.T) {
 		t.Fatalf("hot keys: %v, want a serialization conflict", hot)
 	}
 	dis := s.write(context.Background(), s.g.NewSession(), keysDisjoint, false, set)
-	if dis == nil || errors.Is(dis, mvcc.ErrSerializationConflict) || errors.Is(dis, lpg.ErrDirectWriteConflict) {
+	if dis == nil || errors.Is(dis, mvcc.ErrSerializationConflict) {
 		t.Fatalf("disjoint keys: %v, want an error matching no expected conflict", dis)
 	}
 	s.g.EndVersionedTx(peer)

@@ -34,8 +34,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newMergeBenchEngine seeds hot nodes labelled :Hot with a distinct id, and
@@ -44,7 +44,7 @@ import (
 // quadratic and would dominate the measurement.
 func newMergeBenchEngine(b *testing.B, hot, cold int) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	for i := 0; i < hot; i++ {
 		n := fmt.Sprintf("h%d", i)

@@ -10,11 +10,10 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -167,7 +166,7 @@ func newQueryModel(t *testing.T, indexed bool) *queryModel {
 	if indexed {
 		createIndex(indexes[0])
 	}
-	m := &queryModel{mem: lpg.New[int, int64](adjlist.Config{}), store: s}
+	m := &queryModel{mem: lpgtest.IntInt64(t), store: s}
 	r := rand.New(rand.NewPCG(3491, 1)) //nolint:gosec // G404: seeded PCG — both engines must load the same reproducible graph, which a CSPRNG would destroy.
 	type arc struct{ src, dst int }
 	var arcs []arc
@@ -235,14 +234,14 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// memAnswer runs steps on the in-memory engine, the oracle. It starts every
+// memAnswer runs steps on the oracle: the store engine over m.mem, a second
+// paged graph with the same content and NO property index, so every
+// predicate is answered by the per-node comparison alone. It starts every
 // pattern with an unconstrained Vertex, so that the first label predicate is
-// evaluated per node: the in-memory engine's label-index seed still returns a
-// node after lpg.Graph.RemoveNodeLabel (observed during task 3491 and
-// reported; outside the store engine under test), while its per-node filter
-// is exact. The answer is the same pattern's by definition.
-func (m *queryModel) memAnswer(steps []step) []int {
-	e := query.New(m.mem, csr.BuildFromAdjList(m.mem.AdjList()))
+// evaluated per node rather than seeded from the label index. The answer is
+// the same pattern's by definition.
+func (m *queryModel) memAnswer(t testing.TB, steps []step) []int {
+	e := query.New(t, m.mem, nil)
 	p := e.Match().Vertex()
 	for _, s := range steps {
 		if s.out {
@@ -300,7 +299,7 @@ func (m *queryModel) compare(t *testing.T) {
 	t.Helper()
 	nonEmpty := 0
 	for _, q := range storeQueries {
-		want := m.memAnswer(q.steps)
+		want := m.memAnswer(t, q.steps)
 		got := m.storeAnswer(t, q.steps)
 		if !slices.Equal(got, want) {
 			t.Errorf("%s: store engine = %v, in-memory engine = %v", q.name, got, want)
@@ -377,7 +376,7 @@ func (m *queryModel) mutate(t *testing.T) {
 		}
 		switch {
 		case c.delete:
-			must(t, m.mem.RemoveNode(c.key))
+			lpgtest.DetachDelete(t, m.mem, c.key)
 		case c.delN:
 			must(t, m.mem.DelNodeProperty(c.key, "n"))
 		case c.dropA:
@@ -393,7 +392,7 @@ func (m *queryModel) mutate(t *testing.T) {
 }
 
 // TestStoreEngine_MatchesInMemoryEngine proves that StoreEngine answers
-// every pattern as the in-memory Engine does — with no index and with
+// every pattern as the index-free oracle (memAnswer) does — with no index and with
 // covering indexes (one maintained by the writers, the others built after
 // the data) — before and after updates that leave stale index candidates
 // behind, which the per-node recheck must reject.
@@ -419,7 +418,7 @@ func TestStorePattern_Snapshot(t *testing.T) {
 	m := newQueryModel(t, true)
 	q := []step{v(label("A"), eq("n", i64(5))), out, v(label("B"))}
 	seed := []step{v(label("A"), eq("n", i64(5)))}
-	before, wantSeed := m.memAnswer(q), m.memAnswer(seed)
+	before, wantSeed := m.memAnswer(t, q), m.memAnswer(t, seed)
 
 	pinned, err := query.NewStore(m.store).Match(ctx)
 	if err != nil {
@@ -443,7 +442,7 @@ func TestStorePattern_Snapshot(t *testing.T) {
 	if !slices.Equal(gotSeed, wantSeed) {
 		t.Errorf("pinned seed = %v, want the pre-commit answer %v", gotSeed, wantSeed)
 	}
-	if after, want := m.storeAnswer(t, seed), m.memAnswer(seed); !slices.Equal(after, want) || slices.Equal(after, wantSeed) {
+	if after, want := m.storeAnswer(t, seed), m.memAnswer(t, seed); !slices.Equal(after, want) || slices.Equal(after, wantSeed) {
 		t.Errorf("new pattern = %v, want the post-commit answer %v (pre-commit %v)", after, want, wantSeed)
 	}
 }

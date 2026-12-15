@@ -20,8 +20,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -44,7 +44,7 @@ func TestCypher_DeleteParallelEdgeInstance_WALDurability(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
+	g1 := lpgtest.StringFloat64(t)
 	deleteWALEngineRun(t, g1, w1,
 		`CREATE (a:N {key:'x'})`,
 		`CREATE (b:N {key:'y'})`,

@@ -16,7 +16,7 @@ import (
 // extremes (math.MaxInt64, math.MinInt64), IEEE-754 corner cases
 // (NaN, ±Inf, denormals, -0), Unicode strings with NUL bytes and
 // astral-plane code points (both NFC and NFD forms), bytes payloads
-// of all zeros, time values near year 1 and year 9999, and
+// of all zeros, the extremes of the storable time range, and
 // strings/bytes of multi-megabyte length.
 //
 // The corpora are pure functions of their (empty) input — the
@@ -127,14 +127,18 @@ func AdversarialBytes() [][]byte {
 }
 
 // AdversarialTimes returns the canonical time.Time adversarial
-// soup: year 1, the Unix epoch, the Y2038 boundary, and the last
-// representable second of year 9999.
+// soup: the earliest instant the paged storage format can hold, the Unix
+// epoch, the Y2038 boundary, and the latest instant the format can hold. The
+// format keeps a time as int64 UTC Unix nanoseconds
+// (docs/storage-format-v1.md, value kind 5), so its extremes are
+// time.Unix(0, math.MinInt64) and time.Unix(0, math.MaxInt64); the year-1 and
+// year-9999 values of the retired in-memory engine are refused by the store.
 func AdversarialTimes() []time.Time {
 	return []time.Time{
-		time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Unix(0, math.MinInt64).UTC(),
 		time.Unix(0, 0).UTC(),
 		time.Date(2038, 1, 19, 3, 14, 7, 0, time.UTC),
-		time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC),
+		time.Unix(0, math.MaxInt64).UTC(),
 	}
 }
 

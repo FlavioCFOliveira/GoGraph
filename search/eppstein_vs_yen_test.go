@@ -36,6 +36,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -44,13 +45,14 @@ func TestEppsteinVsYen_LayeredDAG(t *testing.T) {
 	t.Parallel()
 
 	g, err := shapegen.Layered(4, 3, 80, 42).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Layered.Build: %v", err)
 	}
 
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a)
-	m := a.Mapper()
+	a := lpgtest.Project(t, g)
+	c := a.CSR
+	m := a
 
 	// src = user key 0 (first node of layer 0).
 	// dst = user key 11 (last node of layer 3, since w=3 and L=4: 4*3-1=11).

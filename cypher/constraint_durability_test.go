@@ -26,8 +26,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -177,7 +176,7 @@ func cdRunMem(t *testing.T, eng *cypher.Engine, q string) error {
 // over already-duplicated data errors; a post-creation duplicate is rejected.
 func TestCreateConstraint_InMemoryRejectsPreExisting(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Two pre-existing duplicates, then CREATE CONSTRAINT must reject.
@@ -198,7 +197,7 @@ func TestCreateConstraint_InMemoryRejectsPreExisting(t *testing.T) {
 // then a duplicate of the pre-existing value is rejected.
 func TestCreateConstraint_InMemorySeedsThenRejects(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	if err := cdRunMem(t, eng, `CREATE (n:P {k: 'only'})`); err != nil {
@@ -219,7 +218,7 @@ func TestCreateConstraint_InMemorySeedsThenRejects(t *testing.T) {
 // duplicate committed silently.
 func TestCreateConstraint_FloatUniqueViaCypher(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	if err := cdRunMem(t, eng, `CREATE CONSTRAINT u_score ON (n:M) ASSERT n.score IS UNIQUE`); err != nil {

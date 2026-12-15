@@ -123,14 +123,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
-	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -139,8 +136,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -442,25 +437,6 @@ type buildOpts struct {
 	// regressing Return6 [1] / ExistentialSubquery2 [2] (which both
 	// rely on the pre-projection's `a`/`n` staying a NodeValue).
 	aggKeyScalarCols map[string]struct{}
-	// csrPairCache, when non-nil, is the Engine's shared [csrPairCache], consulted
-	// by [csrPairCachedFor] so a query needing a CSR pair reuses a prior query's
-	// O(V+E) build while lpg.Graph.TopoGeneration has not advanced (rmp #2143).
-	// nil on the public BuildPlanWithMutator path, which then builds uncached —
-	// correct, just unamortised, exactly as edgeTypeFilterCache behaves.
-	csrPairCache *csrPairCache
-	// csrPairMemo, when non-nil, is the statement's snapshot-scoped memo of the
-	// CSR pair and type column it resolved (rmp #3291), so an operator re-Init'd
-	// once per outer row resolves them once per statement instead of once per
-	// row. It points into the per-execution [readBuildScaffold], is carried into
-	// subqueries by [buildOpts.forSubquery] and into workers by the value copy of
-	// [buildOpts.forWorker], and is nil on every write build. See [csrPairMemo].
-	csrPairMemo *csrPairMemo
-	// liveTopo, when non-nil, is the statement's journal of its own adjacency
-	// writes, owned by the concrete mutator adapter the statement was built with
-	// (rmp #2883). Its presence is what lets [traversalAdjacencySource] serve a
-	// write transaction's forward traversal per source instead of building a
-	// whole-graph pair; nil keeps the whole-graph build.
-	liveTopo *liveTopoLog
 	// procReg is the Engine's procedure registry, carried here rather than as a
 	// parameter because the WRITE-path builder ([buildOperatorWrite]) needs it
 	// only to hand back to [buildOperator] at its fall-through branch, and
@@ -851,27 +827,21 @@ func rollUpItemsFromBopts(bopts *buildOpts) int {
 // fields it needs, but the shared Registry and Store it references carry
 // their own concurrency contracts).
 //
-// # Store-backed engine (paged graph)
+// # Paged engine
 //
-// On a graph that carries the paged storage backend ([lpg.Graph.Backend],
-// graph/lpg/paged, task 3458) the schema, the counts and the statistics are
-// durable in the store, and the following fields configure in-memory
-// structures that engine does not build; they are ignored: Store (the paged
-// graph is its own durable store, and schema changes go through it),
-// RecoveredConstraints and RecoveredIndexes (the definitions are read from
-// the store's schema at construction, and nothing is backfilled), MaxLabelRecountEdges (counts come from the
-// durable count store) and DisableParallelBackfill (no index is backfilled by
-// the engine).
+// Every graph is backed by the paged storage engine (graph/lpg/paged, D645):
+// the schema, the counts and the statistics are durable in the store, and the
+// following fields configure structures that engine does not build; they are
+// ignored: Store (the paged graph is its own durable store, and schema changes
+// go through it), MaxLabelRecountEdges (counts come from the durable count
+// store) and DisableParallelBackfill (no index is backfilled by the engine).
 type EngineOptions struct {
 	// Registry, when non-nil, overrides the default built-in function
 	// registry used to resolve scalar function calls.
 	Registry expr.FunctionRegistry
 
-	// Store, when non-nil, binds the Engine to a WAL-enabled
-	// [txn.Store]. The Engine's graph is taken from store.Graph()
-	// when both Store and Graph fields are set; the explicit Graph
-	// is then ignored. Run queries through [Engine.RunInTx] for
-	// atomicity and WAL durability.
+	// Store is ignored: the paged graph is its own durable store (see
+	// "Paged engine" above). It is kept so existing callers compile.
 	Store *txn.Store[string, float64]
 
 	// RecoveredConstraints, when non-empty, are the durable schema constraints
@@ -918,19 +888,6 @@ type EngineOptions struct {
 	// any positive capacity — the Engine allocates nothing for it and behaves
 	// identically. Pinned by TestEdgeTypeFilterCacheCapacityOptionIsInert.
 	EdgeTypeFilterCacheCapacity int
-
-	// DisableCSRPairCache turns off the Engine's cross-query forward/reverse CSR
-	// pair reuse (rmp #2143). The cache is ON by default because it removes an
-	// O(V+E) rebuild from every query that traverses — measured 52% faster and 96%
-	// less allocated memory on a warm, selective one-hop over 960k edges.
-	//
-	// Disable it when an Engine is long-lived over a large graph and retention
-	// matters more than latency: the cache keeps one CSR pair reachable for the
-	// Engine's lifetime, roughly (V+1)*8 + E*24 bytes per direction, which no
-	// result-memory ceiling bounds. A write-heavy workload also gets little from it,
-	// since every topology change invalidates the entry — watch
-	// cypher.csr_pair_cache.replacements against .hits to tell.
-	DisableCSRPairCache bool
 
 	// MaxResultRows limits the number of rows a single [Engine.Run] or
 	// [Engine.RunInTx] call may materialise. If a query produces more rows than
@@ -1452,48 +1409,6 @@ const (
 	IndexKindBSI
 )
 
-// wireKind resolves d's durable wire kind, deferring to Hash when Kind is zero.
-func (d IndexDef) wireKind() txn.IndexKind {
-	switch d.Kind {
-	case IndexKindBTree:
-		return txn.IndexKindBTree
-	case IndexKindHash:
-		return txn.IndexKindHash
-	case IndexKindRelationshipHash:
-		return txn.IndexKindRelHash
-	case IndexKindRelationshipBTree:
-		return txn.IndexKindRelBTree
-	case IndexKindRelationshipLookup:
-		return txn.IndexKindRelLookup
-	case IndexKindBSI:
-		return txn.IndexKindBSI
-	}
-	if d.Hash {
-		return txn.IndexKindHash
-	}
-	return txn.IndexKindBTree
-}
-
-// indexKindFromWire maps a durable wire kind to [IndexKind]; ok is false for a
-// kind this build does not know (audit F6 of rmp #2166).
-func indexKindFromWire(k txn.IndexKind) (kind IndexKind, ok bool) {
-	switch k {
-	case txn.IndexKindHash:
-		return IndexKindHash, true
-	case txn.IndexKindBTree:
-		return IndexKindBTree, true
-	case txn.IndexKindRelHash:
-		return IndexKindRelationshipHash, true
-	case txn.IndexKindRelBTree:
-		return IndexKindRelationshipBTree, true
-	case txn.IndexKindRelLookup:
-		return IndexKindRelationshipLookup, true
-	case txn.IndexKindBSI:
-		return IndexKindBSI, true
-	}
-	return 0, false
-}
-
 // ConstraintDef is a durable constraint definition handed to the engine on
 // open so it can re-register a constraint recovered from disk. It mirrors
 // [store/recovery.ConstraintRecord] without coupling callers to the recovery
@@ -1533,18 +1448,6 @@ const (
 	ConstraintKindPropertyType
 )
 
-// kind resolves d's constraint kind, deferring to Unique when Kind is zero.
-func (d ConstraintDef) kind() ConstraintKind {
-	switch {
-	case d.Kind != 0:
-		return d.Kind
-	case d.Unique:
-		return ConstraintKindUnique
-	default:
-		return ConstraintKindNotNull
-	}
-}
-
 // Engine is the public query engine. It binds a graph, a function registry,
 // and a plan cache, and exposes a single Run method for query execution.
 //
@@ -1581,7 +1484,6 @@ func (d ConstraintDef) kind() ConstraintKind {
 // through the store-direct DDL path (audit 2026-07-13 #1980).
 type Engine struct {
 	g             *lpg.Graph[string, float64]
-	store         *txn.Store[string, float64] // non-nil when WAL-backed
 	reg           expr.FunctionRegistry
 	constraintReg *exec.ConstraintRegistry
 	// indexDefReg is the engine's live registry of USER secondary-index
@@ -1601,8 +1503,13 @@ type Engine struct {
 	// (recordIndexDef / forgetIndexDef) is followed by syncIndexCount under that
 	// same write lock so the graph's lock-free HasIndexes gate stays in step.
 	indexDefReg *indexDefRegistry
-	procReg     *procs.Registry
-	cache       *planCache
+	// idxMgr is the planner's index catalogue: one descriptor per index or
+	// constraint-backing index this engine knows, never populated with entries
+	// (the paged store serves every seek, D645). It is engine-owned; engines
+	// over one store converge through the store's schema (syncPagedSchema).
+	idxMgr  *index.Manager
+	procReg *procs.Registry
+	cache   *planCache
 	// planBuilds collapses the concurrent compilations of one cache key into
 	// one, so that N goroutines racing the first execution of a query perform
 	// one parse between them rather than N. See [planBuildGroup]; it holds no
@@ -1613,11 +1520,6 @@ type Engine struct {
 	// differential tests compare results with extraction on and off — and is
 	// written before the engine is used, never concurrently with a query.
 	literalExtractionOff bool
-	// csrPairCache amortises csrPairFromGraph's O(V+E) forward+reverse build
-	// across queries against an unchanged graph, invalidated by
-	// lpg.Graph.TopoGeneration exactly as edgeTypeFilterCache is (rmp #2143).
-	// It holds at most one pair, replaced wholesale when the epoch advances.
-	csrPairCache *csrPairCache
 	// globalMem is the engine-wide ceiling on the aggregate estimated size of all
 	// concurrently-materialised results (EngineOptions.GlobalMaxResultBytes,
 	// #1842). A single instance is shared by every Result the engine produces, so
@@ -1797,43 +1699,6 @@ type Engine struct {
 	// the statement's goroutine, after batch k has committed and before batch k+1
 	// opens, so a test can observe the committed batches from another reader.
 	inTxBatchCommittedHookForTest func(batch int64)
-	// commitDecidedHookForTest and indexDeliveredHookForTest are TEST SEAMS for
-	// the commit-decision bracket (rmp #2936), set only by in-package tests before
-	// the engine is shared. The first runs in [ExplicitTx.Commit] after the
-	// finalisation has decided what the index buffer owes the indexes and before
-	// the transaction publishes; the second runs after an explicit transaction's
-	// index delivery and before its publication. nil in production.
-	commitDecidedHookForTest  func()
-	indexDeliveredHookForTest func()
-	// constraintValidatedHookForTest runs in CREATE CONSTRAINT after its live
-	// validation scan and before it registers the constraint;
-	// constraintDroppedHookForTest runs in DROP CONSTRAINT after the constraint is
-	// unregistered in memory and before the drop is made durable. TEST SEAMS for
-	// rmp #2936, nil in production.
-	constraintValidatedHookForTest func()
-	constraintDroppedHookForTest   func()
-	// beginTxGatesHookForTest runs in BeginTx after the constraint catalogue's
-	// generation is read and before the constraint gates are, so a test can
-	// register a constraint between the two (rmp #3127). TEST SEAM, set only by
-	// in-package tests before the engine is shared; nil in production.
-	beginTxGatesHookForTest func()
-	// delPropProbedHookForTest runs in a mutator adapter's DelNodeProperty after
-	// its present-state probe and before the removal, so a test can let a peer
-	// roll back an uncommitted removal between the two (rmp #3127). TEST SEAM,
-	// set only by in-package tests before the engine is shared; nil in
-	// production.
-	delPropProbedHookForTest func()
-	// dropCommitErrForTest, when set and returning an error, makes DROP
-	// CONSTRAINT treat its durable commit as failed with that error and run the
-	// rewind, WITHOUT poisoning the WAL, so a transaction open across the
-	// failed DROP can still commit afterwards (rmp #2936 audit, H2). TEST SEAM,
-	// nil in production.
-	dropCommitErrForTest func() error
-	// disableLiveTraversalForTest keeps every write statement's forward traversal
-	// on the whole-graph CSR build (rmp #2883), so the differential tests can
-	// obtain the pre-#2883 answer for the same statement on the same engine
-	// shape. Test-only; nothing in the module sets it.
-	disableLiveTraversalForTest bool
 	// disableRelTypeIndexForTest keeps every typed hop of a read on the full
 	// scan instead of the shared type index (rmp #3332). Written only by the
 	// in-package differential tests, before the engine is shared.
@@ -1889,10 +1754,6 @@ type Engine struct {
 	relIndexSeekEnabled bool
 	// hintsError mirrors EngineOptions.HintsError (rmp #2165).
 	hintsError bool
-	// relIndexBackfilledHookForTest is a TEST SEAM (rmp #2166, audit F5): when
-	// non-nil it runs after a relationship index's backfill and before its
-	// registration, with no schema gate held. Production never sets it.
-	relIndexBackfilledHookForTest func()
 
 	// minLabelScanEnabled gates the min-cardinality multi-label anchor scan
 	// (#2077). True by default; set false by EngineOptions.DisableMinLabelScan.
@@ -2121,44 +1982,6 @@ func NewEngineWithStore(store *txn.Store[string, float64]) *Engine {
 	return NewEngineWithOptions(store.Graph(), EngineOptions{Store: store})
 }
 
-// NewEngineWithStoreAndConstraints creates a WAL-backed Engine that also
-// re-registers the schema constraints recovered from disk. It is the
-// recommended constructor for opening a persisted store: pass the
-// store/recovery.Result.Constraints surfaced by the open that produced store,
-// so a constraint declared before a crash is enforced again (audit gap H1).
-// Using the plain [NewEngineWithStore] on a recovered store leaves the
-// constraint registry empty and duplicates would be silently accepted.
-//
-// recovered is converted via [ConstraintDefsFromRecovery]; pass nil (or use
-// [NewEngineWithStore]) when there are no recovered constraints.
-func NewEngineWithStoreAndConstraints(store *txn.Store[string, float64], recovered []recovery.ConstraintRecord) *Engine {
-	return NewEngineWithOptions(store.Graph(), EngineOptions{
-		Store:                store,
-		RecoveredConstraints: ConstraintDefsFromRecovery(recovered),
-	})
-}
-
-// NewEngineWithStoreAndSchema creates a WAL-backed Engine that re-registers
-// both the schema constraints and the secondary index definitions recovered
-// from disk. It is the recommended constructor when opening a persisted store
-// that may contain user-created indexes (task #1343). Pass the
-// store/recovery.Result fields directly:
-//
-//	cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
-//
-// Using [NewEngineWithStoreAndConstraints] on a store that also has indexes
-// leaves the index manager populated only from the WAL-replayed index change
-// events (not from the durable index definitions), so the planner's
-// NodeByIndexSeek rewrites may serve an empty index immediately after restart.
-// This constructor closes that gap by calling [registerRecoveredIndexes].
-func NewEngineWithStoreAndSchema(store *txn.Store[string, float64], constraints []recovery.ConstraintRecord, indexes []recovery.IndexRecord) *Engine {
-	return NewEngineWithOptions(store.Graph(), EngineOptions{
-		Store:                store,
-		RecoveredConstraints: ConstraintDefsFromRecovery(constraints),
-		RecoveredIndexes:     IndexDefsFromRecovery(indexes),
-	})
-}
-
 // resolveMaxResultRows maps the public [EngineOptions.MaxResultRows] value to
 // the Engine's internal cap, where a positive value is an active limit and zero
 // disables it (the convention the [Result] drain checks with maxRows > 0):
@@ -2232,37 +2055,25 @@ func resolveMaxResultBytes(opt int64) int64 {
 //
 //nolint:gocritic // public API: EngineOptions is passed by value to preserve every existing call site; the constructor only reads from it.
 func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *Engine {
-	ensureIndexManager(g)
 	reg := opts.Registry
 	if reg == nil {
 		reg = funcs.DefaultRegistry
 	}
-	// Wrap the registry so the graph-aware startnode / endnode overrides
-	// hydrate the returned NodeValue with labels and properties looked up
-	// against the live graph. The default funcs implementation only sets
-	// NodeValue.ID, which makes subsequent property access (`startNode(r).id`)
-	// return null because the per-row schema upgrade does not fire on
-	// function-produced values.
-	reg = newGraphAwareRegistry(reg, g.ReadAt(nil))
-	// A store-backed graph (task 3458) is its own durable store: the WAL
-	// store wrapper refuses schema operations, and every write path diverts
-	// to the paged graph before it would read e.store, so the engine keeps no
-	// WAL store (see EngineOptions, "Store-backed engine").
+	// The graph-aware startnode / endnode overrides are bound per statement to
+	// the statement's view (pagedStatementRegistry).
+	// The graph is backed by the paged engine (graph/lpg/paged), which is its
+	// own durable store: every write path goes through it, so the engine keeps
+	// no WAL store and EngineOptions.Store is ignored (D645).
 	pg := pagedGraphOf(g)
-	walStore := opts.Store
-	if pg != nil {
-		walStore = nil
-	}
 	e := &Engine{
 		g:                      g,
-		store:                  walStore,
 		reg:                    reg,
 		constraintReg:          exec.NewConstraintRegistry(),
 		indexDefReg:            newIndexDefRegistry(),
+		idxMgr:                 index.NewManager(),
 		procReg:                procs.NewRegistry(),
 		cache:                  newPlanCache(opts.PlanCacheCapacity),
 		planBuilds:             newPlanBuildGroup(),
-		csrPairCache:           newCSRPairCacheIfEnabled(opts.DisableCSRPairCache),
 		maxResultRows:          resolveMaxResultRows(opts.MaxResultRows),
 		maxResultBytes:         resolveMaxResultBytes(opts.MaxResultBytes),
 		maxDeferred:            resolveMaxDeferredResults(opts.MaxDeferredResults),
@@ -2295,14 +2106,11 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// semantics; see paged_introspect.go).
 	var labelsCtx, relTypesCtx, propKeysCtx func(context.Context) ([]string, error)
 	if pg != nil {
-		pi := pagedIntrospect{pg: pg}
+		pi := pagedIntrospect{g: g, pg: pg}
 		labelsCtx, relTypesCtx, propKeysCtx = pi.labels, pi.relationshipTypes, pi.propertyKeys
 	}
-	procs.RegisterBuiltins(e.procReg, g.IndexManager(), procs.BuiltinSources{
+	procs.RegisterBuiltins(e.procReg, e.idxMgr, procs.BuiltinSources{
 		ListConstraints:      func() [][]expr.Value { return e.constraintReg.ListConstraintRows() },
-		Labels:               g.NodeLabelsInUse,
-		RelationshipTypes:    g.RelationshipTypesInUse,
-		PropertyKeys:         g.PropertyKeysInUse,
 		LabelsCtx:            labelsCtx,
 		RelationshipTypesCtx: relTypesCtx,
 		PropertyKeysCtx:      propKeysCtx,
@@ -2320,39 +2128,6 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// refresh entry point takes a barrier now.
 		RefreshStatistics: func(ctx context.Context) error { return e.RefreshStatisticsLocked(ctx) },
 	})
-	// Recovered-constraint safety net (#1918, #1981): recovery seeds the graph's
-	// store-direct constraint set, so Graph.HasConstraints reports true when the
-	// opened database had durable UNIQUE / NOT NULL constraints. If the caller
-	// threaded none (the plain NewEngineWithStore path), those constraints would
-	// otherwise be silently NOT enforced — a Consistency loss (accepted
-	// duplicates/nulls). Rather than merely warn, auto-register them from the
-	// graph so enforcement is never silently disabled. The store-direct set
-	// carries the enforcement identity (kind/label/property) but not the original
-	// user-defined name, so names are synthesised deterministically; the
-	// recommended NewEngineWithStoreAndSchema preserves the original names AND
-	// re-registers secondary index definitions (which the store-direct set cannot
-	// reconstruct). A caller that threaded constraints explicitly is untouched.
-	if pg == nil && opts.Store != nil && len(opts.RecoveredConstraints) == 0 && g.HasConstraints() {
-		if sc := g.StoreConstraints(); len(sc) > 0 {
-			auto := make([]ConstraintDef, 0, len(sc))
-			for _, c := range sc {
-				auto = append(auto, ConstraintDef{
-					Unique:       c.Kind == uint8(txn.ConstraintUnique),
-					Kind:         constraintKindFromWire(txn.ConstraintKind(c.Kind)),
-					Label:        c.Label,
-					Property:     c.Property,
-					Name:         synthRecoveredConstraintName(c),
-					PropertyType: c.PropertyType,
-				})
-			}
-			opts.RecoveredConstraints = auto
-			slog.Default().Warn("cypher: engine opened over a store with durable constraints that were not "+
-				"explicitly re-registered; auto-registering them for enforcement with synthesised names",
-				slog.Int("count", len(auto)),
-				slog.String("hint", "for the original constraint names and secondary-index re-registration, open with "+
-					"cypher.NewEngineWithStoreAndSchema passing recovery.Result.Constraints/.Indexes"))
-		}
-	}
 	if pg != nil {
 		// Store-backed engine (task 3458): construction reads no graph data.
 		// The planner catalogue is loaded from the store's schema definitions
@@ -2361,8 +2136,6 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// store's; no constraint is re-registered from recovery, no index is
 		// backfilled and no count is recomputed.
 		e.initPaged(pg)
-	} else {
-		e.initInMemory(&opts)
 	}
 	if gl := resolveGlobalMaxResultBytesReserved(opts.GlobalMaxResultBytes, pageCacheBytes(g)); gl > 0 {
 		e.globalMem = &globalMemBudget{limit: gl}
@@ -2375,201 +2148,6 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		}
 	}
 	return e
-}
-
-// initInMemory runs the construction steps of an engine over an in-memory
-// graph: the recovered schema is re-registered (constraints first, since a
-// UNIQUE constraint also claims its backing index name) and the derived
-// relationship count store is recomputed. opts is only read.
-func (e *Engine) initInMemory(opts *EngineOptions) {
-	// Re-register constraints recovered from disk and re-seed each UNIQUE
-	// value-set by scanning the recovered graph, so a constraint declared
-	// before a crash is enforced again after recovery (audit gap H1). Without
-	// this the registry is rebuilt empty on every open.
-	e.registerRecoveredConstraints(opts.RecoveredConstraints)
-	// Re-register index definitions recovered from disk so a user-created
-	// index survives a crash and a restart (task #1343). This call must
-	// come after registerRecoveredConstraints because UNIQUE constraints
-	// also create an index entry; registerRecoveredIndexes silently absorbs
-	// ErrIndexExists for any name already claimed by the constraint path.
-	e.registerRecoveredIndexes(opts.RecoveredIndexes)
-	// Recompute the derived, non-durable relationship count-store from the now
-	// fully-materialised graph (task #2084, design §6). The store carries no
-	// on-disk format and starts empty on every open, so without this a database
-	// reopened over pre-existing relationships would report an exact 0 for them.
-	// The O(V+E) pass runs from the same recovered graph the index/constraint
-	// backfills use, adds no WAL op / checkpoint component / fsync, and cannot
-	// diverge because the counts are a pure function of the graph. It is a no-op
-	// on a store-less engine over an empty graph (the write-path benchmark).
-	e.recomputeCountStore()
-}
-
-// registerRecoveredConstraints re-registers each recovered constraint in the
-// engine's registry, re-creating the UNIQUE backing index, recording the
-// constraint name, and re-seeding the UNIQUE value-set from the recovered
-// graph's existing data. It is invoked once at construction from
-// [NewEngineWithOptions]. defs is the set surfaced by [store/recovery.Open];
-// an empty slice is a no-op (a store-less or fresh engine).
-//
-// Re-seeding ignores any pre-existing duplicate that the recovered data may
-// contain rather than failing the open: recovery must always succeed so the
-// store is serviceable, and a duplicate that predates the constraint is a
-// historical artefact the live enforcement path will still reject on the next
-// write. (CREATE CONSTRAINT itself, in contrast, rejects pre-existing
-// duplicates — but that is the creation path, not recovery.)
-func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
-	// The engine is now the authoritative owner of this graph's constraints, so
-	// discard any store-direct constraint count recovery seeded for the
-	// engine-less case (#1756) — the engine's own SetActiveConstraintCount below
-	// drives HasConstraints from here on.
-	e.g.ClearStoreConstraints()
-	for i := range defs {
-		d := defs[i]
-		if d.kind() == ConstraintKindUnique {
-			idxName := exec.UniqueIndexName(d.Label, d.Property)
-			// Build a bound index so it self-maintains from commit-time change
-			// events, and POPULATE it by backfilling the recovered graph before
-			// registering it. Fall back to an unbound index when binding fails
-			// (e.g. the graph is not yet populated). Ignore ErrIndexExists: a
-			// previous constraint or a recovered plain index already claimed the
-			// name.
-			//
-			// Two UNIQUE constraints with different names on the SAME
-			// (label, property) share one backing index, so a second def finds
-			// the name already taken. Skip building a rival for it: the
-			// incumbent is populated and is what every query reaches, and the
-			// registry/value-set steps below are per-constraint and still run.
-			if _, gerr := e.g.IndexManager().GetIndex(idxName); gerr != nil {
-				var sub index.Subscriber
-				if boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), d.Label, d.Property); bidxErr == nil {
-					// Recovery must complete: a background context never
-					// cancels, so the backfill never returns an error here.
-					// Live view: recovery runs before the engine is
-					// published, so no transaction can be open (rmp #2778).
-					_ = e.backfillNodeHashIndex(context.Background(), e.g.ReadAt(nil), boundIdx, d.Label, d.Property, nil)
-					sub = boundIdx
-				} else {
-					sub = exec.NewUniqueBackingIndex()
-				}
-				_ = e.g.IndexManager().CreateIndex(idxName, sub)
-			}
-			e.constraintReg.RegisterUnique(d.Label, d.Property, idxName)
-			e.constraintReg.SetConstraintName(true, d.Label, d.Property, d.Name)
-			// Recovery must complete: a background context never cancels, so
-			// the scan never returns an error here. LIVE view: recovery runs
-			// before the engine is published, so no transaction can be open and
-			// the live value IS the committed one (rmp #2778, rmp #2798).
-			var values []lpg.PropertyValue
-			_, _ = e.scanLabelProperty(context.Background(), e.g.ReadAt(nil), d.Label, d.Property, &values)
-			e.constraintReg.SeedUniqueValuesIgnoringDuplicates(d.Label, d.Property, values)
-		} else if d.kind() == ConstraintKindPropertyType {
-			// A property-type constraint is a stateless commit-time check, like
-			// NOT NULL, so recovery only re-registers it. A malformed persisted
-			// type is not silently dropped: recovery must complete, so the
-			// constraint is skipped with a structured warning naming it.
-			if err := e.constraintReg.RegisterPropertyType(d.Label, d.Property, d.PropertyType); err != nil {
-				slog.Default().Warn("cypher: recovered property-type constraint has an unreadable type and is not enforced",
-					slog.String("name", d.Name), slog.String("label", d.Label),
-					slog.String("property", d.Property), slog.String("type", d.PropertyType), slog.Any("error", err))
-				continue
-			}
-			e.constraintReg.SetConstraintNameOfKind(exec.ConstraintPropertyType, d.Label, d.Property, d.Name)
-		} else {
-			e.constraintReg.RegisterNotNull(d.Label, d.Property)
-			e.constraintReg.SetConstraintName(false, d.Label, d.Property, d.Name)
-		}
-	}
-	// Mirror the recovered constraint set onto the graph so a post-recovery
-	// checkpoint knows constraints exist even when the embedder did not wire
-	// checkpoint.WithConstraintSpecs (#1464).
-	e.syncConstraintCount()
-}
-
-// ConstraintDefsFromRecovery converts the durable constraint set surfaced by
-// [store/recovery.Open] into the [ConstraintDef] slice the engine constructor
-// accepts via [EngineOptions.RecoveredConstraints]. Pass it the
-// store/recovery.Result.Constraints field. The recovery package's wire kind
-// (txn.ConstraintKind: 0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY TYPE) is mapped to
-// [ConstraintDef.Kind], and to the boolean [ConstraintDef.Unique] for callers
-// that predate Kind.
-func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []ConstraintDef {
-	if len(recovered) == 0 {
-		return nil
-	}
-	out := make([]ConstraintDef, 0, len(recovered))
-	for i := range recovered {
-		r := recovered[i]
-		out = append(out, ConstraintDef{
-			Unique:       r.Kind == txn.ConstraintUnique,
-			Kind:         constraintKindFromWire(r.Kind),
-			Label:        r.Label,
-			Property:     r.Property,
-			Name:         r.Name,
-			PropertyType: r.PropertyType,
-		})
-	}
-	return out
-}
-
-// constraintKindFromWire maps the durable wire kind to [ConstraintKind].
-func constraintKindFromWire(k txn.ConstraintKind) ConstraintKind {
-	switch k {
-	case txn.ConstraintUnique:
-		return ConstraintKindUnique
-	case txn.ConstraintPropertyType:
-		return ConstraintKindPropertyType
-	default:
-		return ConstraintKindNotNull
-	}
-}
-
-// synthRecoveredConstraintName produces a deterministic, collision-resistant
-// name for a durable constraint auto-registered from the graph's store-direct
-// set (which does not retain the original user-defined name). The "recovered_"
-// prefix marks it as engine-synthesised so it is distinguishable from a user
-// name and is vanishingly unlikely to collide with one. Used only on the plain
-// [NewEngineWithStore] recovered-store path (#1981); the schema-aware
-// constructors carry the original names.
-func synthRecoveredConstraintName(c lpg.StoreConstraint) string {
-	kind := "unique"
-	switch c.Kind {
-	case uint8(txn.ConstraintUnique):
-	case uint8(txn.ConstraintPropertyType):
-		kind = "type"
-	default:
-		kind = "notnull"
-	}
-	return fmt.Sprintf("recovered_%s_%s_%s", kind, c.Label, c.Property)
-}
-
-// IndexDefsFromRecovery converts [store/recovery.Result.Indexes] into the
-// engine's [IndexDef] slice so callers need not import the recovery package
-// when constructing a [NewEngineWithOptions] with [EngineOptions.RecoveredIndexes].
-func IndexDefsFromRecovery(recovered []recovery.IndexRecord) []IndexDef {
-	if len(recovered) == 0 {
-		return nil
-	}
-	out := make([]IndexDef, 0, len(recovered))
-	for i := range recovered {
-		r := recovered[i]
-		kind, known := indexKindFromWire(r.Kind)
-		if !known {
-			// Unreachable from store/recovery, which refuses an unknown kind
-			// fail-stop (audit F6 of rmp #2166); a hand-built record is not
-			// read as a node btree.
-			slog.Default().Warn("cypher: recovered index definition has an unknown kind and is not registered",
-				slog.String("name", r.Name), slog.Int("kind", int(r.Kind)))
-			continue
-		}
-		out = append(out, IndexDef{
-			Hash:     r.Kind == txn.IndexKindHash,
-			Kind:     kind,
-			Name:     r.Name,
-			Label:    r.Label,
-			Property: r.Property,
-		})
-	}
-	return out
 }
 
 // ResultRowCap reports the effective per-query result-row cap this Engine
@@ -2647,92 +2225,12 @@ func (e *Engine) Constraints() []ConstraintDef {
 	return out
 }
 
-// ConstraintSpecsForSnapshot converts the engine's current constraint set into
-// the [store/snapshot.ConstraintSpec] slice that
-// [store/snapshot.WriteSnapshotFullWithConstraints] (and its mapper-codec
-// variant) persists into a snapshot's constraints.bin component. A checkpointer
-// calls e.ConstraintSpecsForSnapshot() and hands the result to the writer so a
-// checkpoint + WAL truncate does not lose constraints.
-func (e *Engine) ConstraintSpecsForSnapshot() []snapshot.ConstraintSpec {
-	defs := e.Constraints()
-	if len(defs) == 0 {
-		return nil
-	}
-	out := make([]snapshot.ConstraintSpec, 0, len(defs))
-	for i := range defs {
-		kind := uint8(txn.ConstraintUnique)
-		switch defs[i].kind() {
-		case ConstraintKindNotNull:
-			kind = uint8(txn.ConstraintNotNull)
-		case ConstraintKindPropertyType:
-			kind = uint8(txn.ConstraintPropertyType)
-		}
-		out = append(out, snapshot.ConstraintSpec{
-			Kind:         kind,
-			Label:        defs[i].Label,
-			Property:     defs[i].Property,
-			Name:         defs[i].Name,
-			PropertyType: defs[i].PropertyType,
-		})
-	}
-	return out
-}
-
-// syncConstraintCount mirrors the engine's current schema-constraint count onto
-// the graph (Graph.SetActiveConstraintCount) so the checkpointer can tell — via
-// Graph.HasConstraints — whether a snapshot must carry constraints.bin before
-// the WAL is truncated. It is called under the engine's schema lock
-// after every constraint registration, drop, unwind, and recovery re-seed.
-// Sourcing the value from the live registry (not an inc/dec delta) keeps it
-// from ever under-counting a durably-registered constraint — the only
-// direction that could cause silent constraint loss across a checkpoint (#1464).
-func (e *Engine) syncConstraintCount() {
-	e.g.SetConstraintCountSource(func() int64 { return int64(e.constraintReg.Count()) })
-}
-
-// IndexSpecsForSnapshot converts the engine's current USER secondary-index
-// definitions into the [store/snapshot.IndexDefSpec] slice that
-// [store/snapshot.WriteSnapshotFullWithConstraintsAndIndexDefs] (and its
-// mapper-codec variant) persists into a snapshot's indexdefs.bin component. A
-// checkpointer calls e.IndexSpecsForSnapshot() and hands the result to the
-// writer so a checkpoint + WAL truncate does not lose index definitions (#1755).
-//
-// The set is sourced from the engine's own index-def registry (indexDefReg),
-// not reconstructed from the index.Manager: the registry holds every user index
-// def — including one whose backing subscriber is unbound after a recovery
-// empty-graph fallback, which a Manager BoundNode() probe would miss — and never
-// holds the internal numeric companion or a UNIQUE constraint backing index, so
-// only the definitions recovery is expected to surface in res.Indexes are
-// persisted.
-func (e *Engine) IndexSpecsForSnapshot() []snapshot.IndexDefSpec {
-	return e.indexDefReg.specs()
-}
-
-// syncIndexCount mirrors the engine's current user-index-definition count onto
-// the graph (Graph.SetActiveIndexCount) so the checkpointer can tell — via
-// Graph.HasIndexes — whether a snapshot must carry indexdefs.bin before the WAL
-// is truncated. It is called under the engine's schema lock after every
-// index registration, drop, and recovery re-seed. Sourcing the value from the
-// live registry (not an inc/dec delta) keeps it from ever under-counting a
-// durably-registered index — the only direction that could cause silent index
-// loss across a checkpoint (#1755). It is required because the engine's CREATE
-// INDEX commits via Tx.CommitWALOnly, which never replays through the store
-// apply path, so the store-direct storeIndexActive gate alone is blind to every
-// engine-declared index.
-func (e *Engine) syncIndexCount() {
-	e.g.SetIndexCountSource(func() int64 { return int64(e.indexDefReg.count()) })
-}
-
-// ListIndexes returns the names of every secondary index currently registered
-// on the engine, in unspecified order. The list reflects the live in-memory
-// state: it includes every index created via CREATE INDEX and excludes any
-// dropped via DROP INDEX. It is safe for concurrent use.
-//
-// This is a thin wrapper over [index.Manager.ListIndexes]: the test suite and
-// embedders that need to inspect the engine's schema without importing the
-// graph/index package can use this method directly.
+// ListIndexes returns the names of every secondary index in the engine's
+// planner catalogue, in unspecified order: every ONLINE index of the store the
+// engine has reconciled, including UNIQUE backing indexes and numeric
+// companions. It is safe for concurrent use.
 func (e *Engine) ListIndexes() []string {
-	return e.g.IndexManager().ListIndexes()
+	return e.idxMgr.ListIndexes()
 }
 
 // graphAwareRegistry overlays a small set of graph-bound functions on top of
@@ -2792,14 +2290,6 @@ func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 		}, true
 	}
 	return r.delegate.Resolve(name)
-}
-
-// ensureIndexManager installs a new empty index.Manager on g when none is
-// present, so that DDL operators have a non-nil manager to work with.
-func ensureIndexManager(g *lpg.Graph[string, float64]) {
-	if g.IndexManager() == nil {
-		g.SetIndexManager(index.NewManager())
-	}
 }
 
 // ClearPlanCache drops every cached plan and increments the
@@ -2959,48 +2449,6 @@ func convertQueryPanic(r any, errp *error, entrypoint, counter string) {
 		slog.Any("panic", r),
 		slog.String("stack", string(debug.Stack())))
 	*errp = fmt.Errorf("%w: %v", ErrInternalPanic, r)
-}
-
-// recoverWriteQueryPanic is the deferred recover boundary for write
-// entrypoints that hold an in-flight WAL transaction. It differs from
-// [recoverQueryPanic] in one ACID-critical respect: on a recovered panic it
-// first rolls back the transaction pointed to by *txp, releasing the store's
-// writer registration, and only then funnels the panic value through
-// [convertQueryPanic] for logging, counting, and typed-error conversion.
-//
-// Without this rollback a panic raised after [txn.Store.Begin] — for example
-// inside the [lpg.Graph.ApplyAtomically] closure during plan build, exec, or
-// index commit — would convert to an error but leave the writer registered
-// held forever, deadlocking every subsequent write transaction and leaving a
-// partial WAL transaction dangling: a violation of ACID atomicity and
-// liveness. (The visibility barrier itself is safe: [lpg.Graph.ApplyAtomically]
-// releases visMu with a deferred Unlock, so the panic unwinds past it cleanly.)
-//
-// Rolling back on panic is unconditionally correct here: a recovered panic
-// always returns an error and never hands a [Result] back to the caller, so
-// the transaction is never the caller's to Close. txp is a pointer-to-pointer
-// so the deferred call observes the transaction assigned after Begin; *txp is
-// nil when the engine is not WAL-backed, in which case the rollback is skipped.
-// [txn.Tx.Rollback] is idempotent against an already-finished transaction, so
-// it never double-unlocks.
-//
-// It must be called as
-// `defer recoverWriteQueryPanic(&err, &walTx, "<entrypoint>", "<metric>")`
-// from a function with a named error return whose walTx is declared before the
-// defer registers; see [Engine.RunInTx].
-//
-// errp (caller's named return) and txp (pointer-to-pointer, so the deferred
-// call observes the walTx assigned after Begin) are both structurally required
-// pointers, not the style choice gocritic's ptrToRefParam assumes.
-//
-//nolint:gocritic // ptrToRefParam: errp and txp must be pointers for this defer pattern
-func recoverWriteQueryPanic(errp *error, txp **txn.Tx[string, float64], entrypoint, counter string) {
-	if r := recover(); r != nil {
-		if txp != nil && *txp != nil {
-			_ = (*txp).Rollback() // rollback error is not actionable while converting a panic
-		}
-		convertQueryPanic(r, errp, entrypoint, counter)
-	}
 }
 
 // checkContext returns a wrapped context error when ctx is already cancelled or
@@ -3300,7 +2748,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 			return
 		}
 		rs := exec.Run(ctx, op, cols)
-		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+		r = newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
 		r.mem.Bind(memSt)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
@@ -3439,9 +2887,6 @@ func (e *Engine) buildReadPhysicalNotes(
 		// reads live (an exact count that declines under MVCC history) does not
 		// arise there (D575).
 		estView := rv
-		if pagedOf(rv) == nil {
-			estView = e.g.ReadAt(nil)
-		}
 		bopts.estimates = &planEstimateCollector{
 			into: estimates,
 			src:  &lpgLabelResolver{g: estView, eng: e, ctx: ctx},
@@ -3457,11 +2902,6 @@ func (e *Engine) buildReadPhysicalNotes(
 		bopts.accessMemo = &entry.accessPaths
 		bopts.minLabelMemo = &entry.minLabelResiduals
 	}
-	// Adjacency cache sharing (#2143, #2251): the SAME cache instance serves every
-	// concurrent Run call, so a traversing pattern amortises its O(V+E) CSR pair
-	// build — and the slot-aligned relationship-type column stored beside it —
-	// across the whole Engine's query stream, not just within one call.
-	bopts.csrPairCache = e.csrPairCache
 	// Hash-join optimisation gating (#1506): the Engine flag alone. There is no
 	// order-safety companion — the substitution emits the nested loop's row
 	// SEQUENCE, not merely its multiset, so no operator above the join can observe
@@ -3599,10 +3039,10 @@ func (e *Engine) buildReadPhysicalNotes(
 		bopts.hints = newHintState(entry.hints, entry.hintJoins)
 	}
 	if inTx != nil && inTx.outerPhase {
-		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.idxMgr, e.procReg, bopts)
 		return op, nil, err
 	}
-	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.idxMgr, e.procReg, bopts)
 	if err == nil {
 		bopts.layoutMemo.noteBindPlans(bopts.bindPlansMade)
 	}
@@ -3910,7 +3350,7 @@ func (e *Engine) profileMaterialised(
 			return
 		}
 		rs := exec.Run(ctx, op, cols)
-		r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+		r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
 		r.mem.Bind(memSt)
 		r.materialize()
@@ -4070,7 +3510,7 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	}
 	return explainInputs{
 		plan:         plan,
-		idxMgr:       e.g.IndexManager(),
+		idxMgr:       e.idxMgr,
 		graph:        view,
 		labelSrc:     labelSrc,
 		reorderSwaps: reorderSwaps,
@@ -4083,17 +3523,10 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 
 // liveEstimateView returns the view the EXPLAIN renderings and the plan-estimate
 // collector read the estimate providers through, and the function that releases
-// it. On the in-memory engine it is the view of the present (ReadAt(nil)) and
-// release does nothing. A store-backed graph serves no view of the present — its
-// backend binds a view only to a registered snapshot (paged.Graph.PagedView), so
-// ReadAt(nil) would read the empty in-memory skeleton and every estimate would be
-// a fabricated exact zero (D575). There it opens a read snapshot at the newest
-// committed state, and release ends it; the caller calls release once, after its
-// last read through the view.
+// it: a read snapshot at the newest committed state, because the paged backend
+// binds a view only to a registered snapshot (paged.Graph.PagedView, D575). The
+// caller calls release once, after its last read through the view.
 func (e *Engine) liveEstimateView() (*lpg.ReadView[string, float64], func()) {
-	if e.g.Backend() == nil {
-		return e.g.ReadAt(nil), func() {}
-	}
 	snap := e.g.BeginRead()
 	return e.g.ReadAt(snap), func() { e.g.EndRead(snap) }
 }
@@ -4104,13 +3537,11 @@ func (e *Engine) liveEstimateView() (*lpg.ReadView[string, float64], func()) {
 // declines (D24) yields -1, which the reorder gate reads as an unknown count and
 // keeps the written order ([reorderComponentCardinality]).
 func liveNodeTotal(ctx context.Context, v *lpg.ReadView[string, float64]) int64 {
-	if ps := pagedOf(v); ps != nil {
-		if n, ok := pagedNodeCount(ctx, ps, ""); ok {
-			return n
-		}
-		return -1
+	ps := pagedOf(v)
+	if n, ok := pagedNodeCount(ctx, ps, ""); ok {
+		return n
 	}
-	return int64(v.Raw().LiveOrderStored())
+	return -1
 }
 
 // explainWithIndexes walks plan and renders operator names, substituting
@@ -4444,43 +3875,11 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	}
 	// A store-backed engine (task 3458) changes and lists the store's schema;
 	// see paged_ddl.go.
-	if pg := pagedGraphOf(e.g); pg != nil {
-		return e.runPagedDDL(ctx, pg, ddlPlan, params)
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return nil, errNotPagedEngine
 	}
-	idxMgr := e.g.IndexManager()
-	switch p := ddlPlan.(type) {
-	case *ir.CreateIndex:
-		if p.Entity == ir.EntityRelationship {
-			return e.runCreateRelIndex(ctx, p, idxMgr)
-		}
-		if p.Type == ir.IndexTypeBTree {
-			return e.runCreateBTreeIndex(ctx, p, idxMgr)
-		}
-		if p.Type == ir.IndexTypeBSI {
-			return e.runCreateBSIIndex(ctx, p, idxMgr)
-		}
-		// Hash indexes take the engine-level path: a bound index backfilled
-		// from the pre-existing data under the writer serialisation, so the
-		// planner's NodeByIndexSeek rewrite never serves an empty index
-		// (task #1340). WAL durability is threaded through runCreateHashIndex
-		// (task #1343).
-		return e.runCreateHashIndex(ctx, p, idxMgr)
-	case *ir.DropIndex:
-		return e.runDropIndex(ctx, p, idxMgr)
-	case *ir.CreateConstraint:
-		return e.runCreateConstraint(ctx, p, idxMgr)
-	case *ir.DropConstraint:
-		return e.runDropConstraint(ctx, p, idxMgr)
-	case *ir.ShowConstraints:
-		// SHOW is a pure read: it emits a result set and mutates nothing, so it
-		// does not take the writer serialisation the CREATE/DROP paths above do.
-		// params supplies any parameters an optional YIELD … WHERE/RETURN references.
-		return e.runShowConstraints(ctx, p.Projection, params)
-	case *ir.ShowIndexes:
-		return e.runShowIndexes(ctx, p.Projection, params)
-	default:
-		return nil, fmt.Errorf("cypher: unsupported DDL plan %T", ddlPlan)
-	}
+	return e.runPagedDDL(ctx, pg, ddlPlan, params)
 }
 
 // runDDLOpCounted is [Engine.runDDLOp] with the schema effect this statement applied
@@ -4644,310 +4043,7 @@ func (e *Engine) lockSchemaForDDL(ctx context.Context) error {
 // well before this point) is unaffected: it still observes and honours the
 // real query ctx passed to it directly.
 func emptyDDLResult() *Result {
-	return newResult(exec.Run(context.Background(), exec.NewArgument(), nil), nil, nil, nil, nil)
-}
-
-// runCreateBTreeIndex executes CREATE INDEX for the btree kind. Like the hash
-// path (task #1340), it builds a BOUND btree (so post-creation writes maintain
-// it via the change fan-out), backfills it from the pre-existing data, and
-// registers it — all under the engine's writer serialisation so no concurrent
-// write can race between the backfill scan and the registration. Before #1505
-// this path registered a fresh EMPTY btree with a no-op Apply: it was never
-// populated, so a range seek over it would have returned zero rows.
-//
-// On a WAL-backed engine the successful registration is also made durable: the
-// CREATE INDEX op is appended to the WAL and fsynced (task #1343). A WAL-append
-// failure unwinds the in-memory registration (DropIndex) to keep the index
-// manager and the durable state consistent (registered ⇔ durable).
-func (e *Engine) runCreateBTreeIndex(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// The whole DDL sequence — scan, validate, register — under one lock, in BOTH
-	// wirings; see [Engine.schemaMu] for why the schema barrier alone cannot do it.
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		return e.createBTreeIndexLocked(ctx, p, idxMgr, nil)
-	}
-	// WAL-backed: open the serialising transaction before the backfill scan so
-	// no concurrent write can slip between the scan and the registration.
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := e.createBTreeIndexLocked(ctx, p, idxMgr, tx)
-	_ = tx.Rollback() // guarded no-op after CommitWALOnly
-	return res, rerr
-}
-
-// createBTreeIndexLocked executes the CREATE INDEX (btree) sequence under the
-// writer serialisation held by the caller; tx is the serialising transaction
-// on a WAL-backed engine (nil on a store-less one). It mirrors
-// [Engine.createHashIndexLocked]. The btree backfill
-// ([Engine.backfillNodeBTreeIndex]/[Engine.backfillNodeBTreeIndexNumeric])
-// polls ctx at the same ~4096-row granularity as the hash path (rmp #1872 —
-// it polled no cancellation at all before); a cancellation there aborts
-// cleanly since nothing has been registered yet.
-func (e *Engine) createBTreeIndexLocked(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager, tx *txn.Tx[string, float64]) (*Result, error) {
-	if _, gerr := idxMgr.GetIndex(p.Name); gerr == nil {
-		if p.IfNotExists {
-			return emptyDDLResult(), nil
-		}
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name,
-			fmt.Errorf("%w: %q", index.ErrIndexExists, p.Name))
-	}
-
-	// Record every change fanned out from here until the pair is registered
-	// (rmp #2738), exactly as the hash path does; see
-	// [Engine.createHashIndexLocked] and [index.Manager.BeginBuild]. An explicit
-	// transaction's commit-time fan-out is not excluded by the schema gate this
-	// DDL holds, so without the recording a write committed between the backfill
-	// scan and the registration below reaches no index and is lost permanently.
-	// The log is handed to the registration operator via Catching, which replays
-	// it into both indexes at the instant they become reachable.
-	// scanView is the instant BOTH backfills below read, opened after the
-	// recording starts, exactly as on the hash path — see
-	// [Engine.beginIndexBuild] for the ordering and for why the scan must not
-	// read the live property bag (rmp #2738, rmp #2778).
-	buildLog, scanView, releaseScanView, err := e.beginIndexBuild(ctx, idxMgr, p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	defer idxMgr.AbandonBuild(buildLog)
-	defer releaseScanView()
-
-	idx, err := newBoundNodeBTreeIndex(e.g.ReadAt(nil), p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	// Backfill BEFORE registration: a concurrent reader's plan build either
-	// misses the index (scan+filter, correct) or sees it fully populated — the
-	// half-built index is not in the manager's map, so no reader can reach it.
-	if err := e.backfillNodeBTreeIndex(ctx, scanView, idx, p.Label, p.Property); err != nil {
-		return nil, err
-	}
-
-	// Build the UNIFIED numeric companion alongside the string btree (#1652):
-	// a btree.Index[float64] under an internal, deterministic name so a numeric
-	// range seek (n.age > 30) can find it without the user naming or seeing it.
-	// It indexes BOTH integer- and float-valued nodes under one numeric order
-	// so the seek is a SUPERSET of every numeric match. CRUCIALLY this adds NO
-	// storage-format change: only the EXISTING string-btree def is persisted
-	// (commitIndexTx below, kind=IndexKindBTree, unchanged), and recovery
-	// re-derives the companion from that one def (registerRecoveredIndexes), so
-	// the change is cypher-package-only and ACID-format-neutral. The nil-guard
-	// is defensive: newBoundNodeBTreeIndexNumeric supplies every Binding field
-	// unconditionally, so it does not fail here, but a nil companion would still
-	// leave the user index correct (the seek declines with no covering numeric
-	// btree and falls back to scan+filter).
-	numName := numericBTreeName(p.Label, p.Property)
-	numIdx, _ := newBoundNodeBTreeIndexNumeric(e.g.ReadAt(nil), p.Label, p.Property)
-	if numIdx != nil {
-		if err := e.backfillNodeBTreeIndexNumeric(ctx, scanView, numIdx, p.Label, p.Property); err != nil {
-			return nil, err
-		}
-	}
-	// Both scans are done: return the horizon slot before the registration
-	// barrier, so the visibility barrier below is never entered while this DDL
-	// still pins reclamation. Idempotent with the defer above.
-	releaseScanView()
-
-	// Register BOTH indexes through the exec-layer DDL operator, which wraps the
-	// pair in ONE invocation of the visibility barrier (rmp #2703). The single
-	// barrier is what keeps a concurrent write transaction's index-change
-	// fan-out — which runs under a SHARED hold of the same gate
-	// ApplyAtomically takes exclusively — from landing BETWEEN the two
-	// registrations, where it would reach the user btree and be missed
-	// permanently by the companion, whose backfill snapshot predates it. See
-	// [exec.NewCreateIndexPairOp] for the full argument and the gate that
-	// enforces it.
-	//
-	// The companion slot is left ZERO when no companion was built (a nil numIdx
-	// means the binding failed on an empty graph — the user index is still
-	// created and the companion is rebuilt on a later CREATE INDEX). It must be
-	// left zero rather than assigned, because an interface holding a typed nil
-	// pointer is not nil. A pre-existing companion (a second CREATE INDEX on
-	// the same (label, property) under a different user name) is absorbed by
-	// the operator: it already covers this pair, so the numeric seek stays
-	// served, and CompanionRegistered stays false so the unwind below never
-	// drops a companion another live user index still relies on.
-	var companion exec.IndexRegistration
-	if numIdx != nil {
-		companion = exec.IndexRegistration{Name: numName, Sub: numIdx}
-	}
-	op := exec.NewCreateIndexPairOp(
-		exec.IndexRegistration{Name: p.Name, Sub: idx},
-		companion,
-		p.IfNotExists,
-		idxMgr,
-		e.g.ApplyAtomically,
-		e.ClearPlanCache,
-	).Catching(buildLog)
-	if barrierErr := applyDDLOp(ctx, op); barrierErr != nil {
-		// The barrier ran the closure to completion or not at all; if the user
-		// index was registered before the companion failed, unwind it so the
-		// manager never keeps a user index without its companion.
-		if op.Registered() {
-			_ = idxMgr.DropIndex(p.Name)
-		}
-		if op.CompanionRegistered() {
-			_ = idxMgr.DropIndex(numName)
-		}
-		return nil, barrierErr
-	}
-	registered, numRegistered := op.Registered(), op.CompanionRegistered()
-	if !registered {
-		// IF NOT EXISTS absorbed an already-registered name: no schema change,
-		// no WAL record, and no indexes-added counter — [emptyDDLResult] carries
-		// none, which is the applied-not-attempted rule (rmp #2824).
-		return emptyDDLResult(), nil
-	}
-
-	// Record the user index def BEFORE the WAL commit, while this DDL still
-	// holds the exclusive DDL lock (#F-STORE1). A concurrent
-	// non-blocking checkpoint captures (WAL watermark, index defs) under the
-	// commit lock + inflight drain; updating the registry inside the serialised
-	// window here — not after commitIndexTx releases it — guarantees the
-	// checkpoint never captures a watermark past this CREATE while the registry
-	// lags, which would let a WAL truncation lose the index across a crash. It
-	// is unwound below if the WAL commit fails. The numeric companion is
-	// internal and is NOT recorded.
-	e.recordIndexDef(p.Name, false /* btree */, p.Label, p.Property)
-
-	// Durability: append the CREATE INDEX op and fsync (task #1343). On failure
-	// unwind the def record AND the in-memory registration (registered ⇔ durable
-	// invariant). The companion is NOT separately persisted (format-neutral), so
-	// unwinding it here keeps the in-memory pair consistent with the durable
-	// state: nothing durable, nothing registered, nothing recorded.
-	if tx != nil {
-		if err := commitIndexTx(tx, txn.OpCreateIndex, txn.IndexKindBTree, p.Label, p.Property, p.Name); err != nil {
-			e.forgetIndexDef(p.Name)
-			var unwind error
-			if derr := idxMgr.DropIndex(p.Name); derr != nil {
-				unwind = errors.Join(unwind, fmt.Errorf("cypher: unwind CREATE INDEX registration: %w", derr))
-			}
-			if numRegistered {
-				if derr := idxMgr.DropIndex(numName); derr != nil {
-					unwind = errors.Join(unwind, fmt.Errorf("cypher: unwind CREATE INDEX numeric companion: %w", derr))
-				}
-			}
-			if unwind != nil {
-				return nil, errors.Join(err, unwind)
-			}
-			return nil, err
-		}
-	}
-	return countedDDLResult(func(c *exec.QueryCounters) { c.IndexesAdded++ }), nil
-}
-
-// runDropIndex executes DROP INDEX via the generic DDL operator, then (on a
-// WAL-backed engine) appends a durable DROP INDEX op so the removal survives a
-// crash (task #1343). The writer serialisation mirrors runCreateBTreeIndex.
-//
-// An IF EXISTS that absorbs a missing index emits no WAL record — the index
-// did not exist, so there is no durable state to remove. The existence check
-// runs BEFORE the operator (under the writer lock) so the decision is
-// race-free.
-func (e *Engine) runDropIndex(ctx context.Context, p *ir.DropIndex, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		// Capture the (label, property) of the index about to be dropped so the
-		// internal numeric companion (#1652) can be cleaned up alongside it; see
-		// dropNumericCompanionIfOrphaned.
-		lbl, prop, hadCoverage := indexCoverage(idxMgr, p.Name)
-		// Existence BEFORE the operator, under the exclusive DDL lock, so the
-		// counter reports the effect APPLIED rather than the effect attempted
-		// (rmp #2818). An IF EXISTS that absorbs a missing index removes
-		// nothing, so it must report nothing — the same applied-not-attempted
-		// rule CREATE INDEX … IF NOT EXISTS already follows.
-		_, existsErr := idxMgr.GetIndex(p.Name)
-		res, err := e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
-			dropIndexCounter(existsErr == nil))
-		if err != nil {
-			return nil, err
-		}
-		// Forget the user index def from the engine registry so a later checkpoint
-		// no longer persists it (#1755). Idempotent: an IF EXISTS no-op on a
-		// missing name simply finds nothing to forget.
-		e.forgetIndexDef(p.Name)
-		if hadCoverage {
-			dropNumericCompanionIfOrphaned(idxMgr, lbl, prop)
-		}
-		return res, nil
-	}
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := func() (*Result, error) {
-		// DURABLE, THEN PUBLISHED (rmp #3225). The WAL DROP record is committed
-		// BEFORE the index leaves the manager, so a failed WAL commit leaves the
-		// index registered, maintained and used — the statement errors and
-		// nothing changed — instead of dropped in memory while its CREATE is still
-		// the durable truth (an index that a restart resurrects).
-		//
-		// Existence is checked under the exclusive DDL lock, pre-op. IF EXISTS
-		// absorbs a missing index silently: nothing is durable to remove, and no
-		// indexes-removed counter is reported (rmp #2818).
-		if _, existsErr := idxMgr.GetIndex(p.Name); existsErr != nil {
-			return e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
-				dropIndexCounter(false))
-		}
-		// Capture (label, property) before the drop so the numeric companion can
-		// be cleaned up once the user index is gone.
-		lbl, prop, hadCoverage := indexCoverage(idxMgr, p.Name)
-		// Forget the def from the engine registry BEFORE the WAL commit, while
-		// this DDL still holds the exclusive DDL lock (#F-STORE1): a concurrent
-		// non-blocking checkpoint, which captures (WAL watermark, index defs)
-		// under the commit lock + inflight drain, then never observes a watermark
-		// past this durable DROP while the registry still lists the index. The
-		// def is metadata only — the index itself stays registered until the
-		// record is durable — so restoring it on a WAL failure is exact; and a
-		// checkpoint in that window refuses to capture anything, because the
-		// failed commit poisons the writer first (rmp #1919).
-		entry, hadDef := e.indexDefReg.get(p.Name)
-		e.forgetIndexDef(p.Name)
-		if err := commitIndexTx(tx, txn.OpDropIndex, 0, "", "", p.Name); err != nil {
-			if hadDef {
-				e.indexDefReg.record(p.Name, entry)
-				e.syncIndexCount()
-			}
-			return nil, err
-		}
-		// The DROP is DURABLE from here, so it must be published and reported as
-		// done whatever the caller's context now says (re-audit R1): a context
-		// that expired during the fsync must not leave the index registered in
-		// this session while a restart drops it. Hence the manager is told
-		// directly, with no cancellable operator in between. ErrIndexNotFound
-		// cannot occur — existence was checked under the same exclusive DDL lock
-		// — and is absorbed in any case, because the durable outcome is "dropped".
-		if derr := idxMgr.DropIndex(p.Name); derr != nil && !errors.Is(derr, index.ErrIndexNotFound) {
-			return nil, fmt.Errorf("exec: DropIndex %q: %w", p.Name, derr)
-		}
-		e.ClearPlanCache()
-		res := countedDDLResult(dropIndexCounter(true))
-		// The user index is now durably dropped; remove its numeric companion
-		// when no other user btree still covers the same (label, property). The
-		// companion is not separately persisted, so this in-memory cleanup keeps
-		// the manager consistent with the durable state (the companion is also
-		// not rebuilt on reopen, since registerRecoveredIndexes only sees the
-		// surviving user defs).
-		if hadCoverage {
-			dropNumericCompanionIfOrphaned(idxMgr, lbl, prop)
-		}
-		return res, nil
-	}()
-	_ = tx.Rollback() // guarded no-op after CommitWALOnly
-	return res, rerr
+	return newResult(exec.Run(context.Background(), exec.NewArgument(), nil), nil)
 }
 
 // indexCoverage returns the (label, property) a bound index named name covers,
@@ -4997,411 +4093,14 @@ func dropNumericCompanionIfOrphaned(idxMgr *index.Manager, label, property strin
 	_ = idxMgr.DropIndex(numName) // absorb ErrIndexNotFound (no companion was built)
 }
 
-// runCreateConstraint executes CREATE CONSTRAINT: it validates the pre-existing
-// data, registers the constraint and seeds its value-set, then (on a WAL-backed
-// engine) appends a durable constraint op so the schema change survives a
-// crash.
+// dropConstraintLocked removes constraint p.Name from the planner catalogue:
+// the constraint registry entry and, for UNIQUE, its backing index descriptor.
+// The paged store holds the durable definition; the caller drops it there.
 //
-// The whole validate → register → seed → WAL-append sequence runs under
-// [Engine.schemaMu], held EXCLUSIVELY, in BOTH wirings. Without that exclusion a
-// concurrent writer could commit a duplicate value between the validation scan and
-// the value-set seed, leaving a UNIQUE constraint active over already-violating
-// data that the value-set never saw.
-//
-// This used to name the engine's writer serialisation (task #1341) — the store's
-// writer registration for a WAL-backed engine, and Engine.writeMu for a store-less
-// one. Neither serialises anything now: writeMu was retired outright by rmp #2306
-// and the store's admission excludes nobody since the same task. schemaMu is what
-// carries the property, which is why ordinary writes take it SHARED.
-func (e *Engine) runCreateConstraint(ctx context.Context, p *ir.CreateConstraint, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	kind := execConstraintKind(p.Kind)
-
-	// One lock over scan + validate + register, in BOTH wirings. Lock order
-	// schemaMu → visMu (inside scanLabelProperty's View and the registration's
-	// ApplyAtomically). See [Engine.schemaMu].
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		return e.createConstraintLocked(ctx, p, kind, idxMgr, nil)
-	}
-	// WAL-backed: open the transaction that will carry the durable constraint
-	// op BEFORE the validation scan. What makes the whole sequence exclude
-	// concurrent writers is schemaMu, taken EXCLUSIVELY above while an ordinary
-	// write takes it shared — NOT the store's admission, which since rmp #2306
-	// excludes nobody. Without that exclusion a writer could insert a violating
-	// row between the validation scan and the registration. The durable op must be committed on THIS
-	// transaction: a nested Begin (the previous appendConstraintOp design)
-	// deadlocked on the retired capacity-one semaphore, and would now simply be a
-	// second transaction whose ops are not part of this one.
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := e.createConstraintLocked(ctx, p, kind, idxMgr, tx)
-	// Deregister the writer when the sequence ended before reaching
-	// the commit (validation or registration error). After CommitWALOnly —
-	// on success OR failure — the tx is already finished and this Rollback is
-	// a guarded no-op (ErrTxFinished), never a double release; the error is
-	// deliberately ignored for that reason.
-	_ = tx.Rollback()
-	return res, rerr
-}
-
-// createConstraintLocked runs the CREATE CONSTRAINT sequence. The caller holds
-// the engine's writer serialisation; tx is the open transaction that carries
-// the durable constraint op on a WAL-backed engine (nil on a store-less one).
-func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstraint, kind exec.ConstraintKind, idxMgr *index.Manager, tx *txn.Tx[string, float64]) (*Result, error) {
-	// Keep Graph.HasConstraints in sync with the registry on every exit path
-	// (success, IF NOT EXISTS no-op, validation error, or unwind), under the
-	// writer registration the caller holds — so a concurrent checkpoint can never
-	// observe a stale "no constraints" count and truncate the WAL (#1464).
-	defer e.syncConstraintCount()
-
-	// Name conflict: the requested name is already held by a DIFFERENT
-	// constraint (distinct kind/label/property). Neo4j requires constraint names
-	// to be unique across the database, so this is always an error — even under
-	// IF NOT EXISTS, and before any pre-existing-data scan. Checked under the
-	// writer lock so two concurrent creations cannot both miss it (#1907).
-	if rk, rl, rp, found := e.constraintReg.NameInUse(p.Name); found &&
-		(rk != kind || rl != p.Label || rp != p.Property) {
-		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: name is already used by the %s constraint on (:%s).%s",
-			p.Name, exec.ErrConstraintNameConflict, constraintKindString(rk), rl, rp)
-	}
-
-	// Equivalent constraint already registered (same kind, label, property).
-	// IF NOT EXISTS absorbs it as a silent no-op (no schema change, no WAL
-	// record); otherwise it is a constraint-level already-exists error, returned
-	// before the operator would try to create the backing index (which would
-	// leak the synthetic __uniq__ index name and, for NOT NULL, silently
-	// overwrite the stored name) (#1908). Checked under the writer lock so two
-	// concurrent IF NOT EXISTS creations cannot both register.
-	if e.constraintAlreadyRegistered(kind, p.Label, p.Property) {
-		if p.IfNotExists {
-			return emptyDDLResult(), nil
-		}
-		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: an equivalent %s constraint on (:%s).%s already exists",
-			p.Name, exec.ErrConstraintAlreadyExists, constraintKindString(kind), p.Label, p.Property)
-	}
-
-	// Validate the pre-existing data BEFORE registering, so a constraint over
-	// already-violating data is rejected with nothing registered (audit gap H2).
-	// ctx-cancellable (rmp #1872): nothing has been registered yet, so a
-	// cancellation here aborts cleanly with no unwind needed.
-	//
-	// THE SCAN READS COMMITTED STATE ONLY (rmp #2946). It reads a snapshot taken
-	// after the hold below has waited out every commit already deciding and the
-	// frontier covers every commit allocated so far, so the snapshot is the
-	// committed state, and it stays the committed state until the constraint is
-	// registered: while the hold is in force no explicit transaction can decide a
-	// commit, and the schema gate the caller holds keeps every autocommit
-	// statement out.
-	//
-	// An open explicit transaction's EAGER, uncommitted writes are therefore not
-	// validated here, in either direction, and must not be: a duplicate value or a
-	// removed property it has written may never commit, and refusing the DDL for
-	// it refused a constraint the committed data satisfies. Measured before this
-	// rule: with a committed (:L {s: 'v'}) and an open transaction that had run
-	// CREATE (:L {s: 'v'}), CREATE CONSTRAINT … IS UNIQUE was refused with
-	// "pre-existing data contains duplicate value", and the NOT NULL DDL was
-	// refused the same way after an open REMOVE n.s or CREATE (:L).
-	//
-	// Such a transaction began before the constraint existed, and it is validated
-	// at its own COMMIT instead, against the latest committed state merged with its
-	// own writes (the straddler validation of rmp #2936,
-	// [exec.ConstraintRegistry.ValidateStraddler]): its duplicate or its null is
-	// refused there, so no committed state ever violates the registered
-	// constraint. That validation is what made the live read of rmp #2792 and
-	// rmp #2798 — which refused the DDL because nothing else would have refused
-	// such a commit — unnecessary.
-	//
-	// vals is collected ONLY for UNIQUE. NOT NULL reads nothing but anyNull —
-	// validatePreExisting ignores the values and there is no value-set to seed.
-	// NO COMMIT MAY DECIDE WHILE THE CONSTRAINT IS BUILT (rmp #2936). The scans
-	// below validate the existing data and seed the UNIQUE value-set and backing
-	// index from one snapshot, and nothing records a commit that lands in
-	// between. An autocommit statement is kept out by the schema gate this DDL
-	// holds; an explicit transaction is not, and one that had already decided
-	// what its index buffer owed — with no constraint yet to reserve its value in
-	// — and published after the snapshot was missing from the backing index and
-	// from the value-set for good: a second node with the same value then
-	// committed under the live constraint, and MERGE created one. So the build
-	// waits out every commit inside the decision bracket, keeps new ones out until
-	// it is registered, and waits for the frontier to cover every commit allocated
-	// so far, so the scans see every committed node.
-	//
-	// Taken HERE, after the caller has opened its store transaction: that admission
-	// can park behind a checkpointer's quiesce, which waits for the very explicit
-	// transactions this hold keeps out, so holding across it would deadlock.
-	if err := idxMgr.HoldCommitDecisions(ctx); err != nil {
-		return nil, err
-	}
-	defer idxMgr.ReleaseCommitDecisions()
-	if err := e.g.AwaitAllocatedCommits(ctx); err != nil {
-		return nil, err
-	}
-
-	var values []lpg.PropertyValue
-	var vals *[]lpg.PropertyValue
-	if kind == exec.ConstraintUnique || kind == exec.ConstraintPropertyType {
-		vals = &values
-	}
-	// The horizon slot is returned as soon as the scan ends, panic included,
-	// hence the closure.
-	anyNull, serr := func() (bool, error) {
-		snap := e.g.BeginRead()
-		defer e.g.EndRead(snap)
-		return e.scanLabelProperty(ctx, e.g.ReadAt(snap), p.Label, p.Property, vals)
-	}()
-	if serr != nil {
-		return nil, serr
-	}
-	if err := validatePreExisting(kind, p.Label, p.Property, p.PropertyType, values, anyNull); err != nil {
-		return nil, err
-	}
-	if h := e.constraintValidatedHookForTest; h != nil {
-		h()
-	}
-
-	// Registration, backfill, and value-set seed run inside the visibility
-	// barrier (ApplyAtomically), held EXCLUSIVELY. Every write bracket holds the
-	// same gate SHARED — a statement (lpg.Graph.applyVersionedInstant), an
-	// explicit transaction's finalisation (lpg.Graph.ApplyInVersionedTx) and its
-	// publication with the commit-time index fan-out
-	// (lpg.Graph.endVersionedTxInstant) — so no write and no index delivery
-	// lands while the constraint and its backing index are built and registered.
-	// A read takes no barrier (rmp #2344). The barrier is not re-entrant, so
-	// nothing inside the closure may open another write bracket
-	// (Graph.ApplyAtomically panics on re-entry). The validation scan above is
-	// outside it for the ORDERING reason rather than that one — it must complete
-	// before the registration it validates — and takes no barrier itself, so it is
-	// not constrained to sit outside; commitConstraintTx only appends a WAL frame
-	// and is outside so the append is not held under visMu. No commit can land
-	// between that scan and the registration: the commit-decision hold above keeps
-	// every explicit transaction's commit out, and the schema gate every autocommit
-	// statement.
-	//
-	// Lock ordering: the caller holds [Engine.schemaMu] exclusively, and schemaMu is
-	// taken before visMu everywhere in the write path — the ApplyAtomically call
-	// below takes visMu, matching that established ordering. This used to name the
-	// engine's writer serialisation (store's writer registration for WAL-backed,
-	// writeMu for store-less); writeMu no longer exists (rmp #2306) and the store's
-	// admission no longer serialises, so schemaMu is the outermost lock.
-	barrierErr := e.g.ApplyAtomically(func() error {
-		// For UNIQUE constraints, build a bound hash index that self-maintains
-		// from the index.Manager change fan-out (emitted at commit time by the
-		// mutator adapters). A bound index keeps the backing store in sync with
-		// every CREATE, DELETE, SET, and REMOVE, so NodeByIndexSeek queries
-		// always see the live state and checkUniqueViolation never reports stale
-		// "ghost" cardinality for deleted values (#1342). The bound index is
-		// backfilled from a committed snapshot before it is registered so
-		// pre-existing nodes are covered immediately.
-		//
-		// backfillNodeHashIndex reads graph state directly (no View/Apply) and
-		// is safe to call inside the barrier. newBoundNodeHashIndex only
-		// interacts with index.Manager metadata, also safe. The BINDING closures
-		// it installs keep reading e.g.ReadAt(nil), the live value, and must: they
-		// run at commit time, on the state the index has to converge to.
-		//
-		// seedValues is what the value-set is seeded from. It starts as the
-		// validation scan's committed values and is used as such ONLY on the
-		// unbound fallback below, where there is no backing index for it to agree
-		// with; on every real path the backfill's own reads replace it (rmp #2792).
-		seedValues := values
-		op := exec.NewCreateConstraintOp(p.Name, p.Label, p.Property, kind, p.IfNotExists, idxMgr, e.constraintReg, e.ClearPlanCache).
-			WithPropertyType(p.PropertyType)
-		if kind == exec.ConstraintUnique {
-			boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), p.Label, p.Property)
-			if bidxErr == nil {
-				// ONE SNAPSHOT ANSWERS FOR BOTH ENFORCEMENT STRUCTURES (rmp #2792).
-				//
-				// The backfill used to read the live property bag, which carries an
-				// explicit transaction's EAGER, UNCOMMITTED mutations, and
-				// [ExplicitTx.Rollback] discards that transaction's exec.IndexBuffer
-				// WITHOUT inverting it — the buffer describes changes that were never
-				// fanned out — so the backfill's own entry stayed in the backing index
-				// forever. Measured on this build before the fix, one goroutine and no
-				// concurrency at all: after a rolled-back SET the index held 1 entry
-				// for a value the graph never committed and 0 for the value it did
-				// hold, and a NodeByIndexSeek returned the fabricated row while losing
-				// the real one. The value-set, seeded from scanLabelProperty's live
-				// read, was wrong at the same instant and in BOTH directions: a
-				// committed write of the rolled-back value was REFUSED, and a
-				// duplicate of the value the graph actually held was ACCEPTED, leaving
-				// two committed nodes sharing it under an active UNIQUE constraint.
-				//
-				// Both now come from ONE read view at ONE instant — and in fact from
-				// the same READ of each node: the backfill records every non-null
-				// value it resolves into seed, so the index and the value-set cannot
-				// disagree about a node even in principle. See [uniqueValueSeed].
-				//
-				// The snapshot is opened HERE, INSIDE the visibility barrier, and that
-				// placement is what makes a catch-up log unnecessary rather than
-				// merely omitted. rmp #2738's permanent loss needs a transaction to
-				// fan its commit out between the scan and the registration; the
-				// commit-time fan-out runs under [lpg.Graph.ApplyInVersionedTx], which
-				// holds the barrier SHARED, so while this EXCLUSIVE hold is in force
-				// no fan-out can happen at all and a log opened here would record
-				// nothing. On the CREATE INDEX paths the backfill sits OUTSIDE the
-				// barrier, that window is real, and [Engine.beginIndexBuild] is what
-				// closes it — which is why this path does not reuse it.
-				//
-				// BeginRead adds no lock and no ordering: it takes the reclamation
-				// horizon (atomics) and the MVCC clock, never visMu and never the
-				// schema gate, so the documented order schemaGate -> writer admission
-				// -> visMu is untouched. The horizon slot is returned before the
-				// registration — panic included, hence the closure — so a long
-				// registration never pins reclamation.
-				//
-				// Cancellation before registration aborts the constraint with nothing
-				// registered or made durable (atomicity preserved), and the seed is
-				// merged only after every worker returned, so a cancelled backfill
-				// yields no partial seed either.
-				var seed uniqueValueSeed
-				berr := func() error {
-					snap := e.g.BeginRead()
-					defer e.g.EndRead(snap)
-					return e.backfillNodeHashIndex(ctx, e.g.ReadAt(snap), boundIdx, p.Label, p.Property, &seed)
-				}()
-				if berr != nil {
-					return berr
-				}
-				op.WithBackingIndex(boundIdx)
-				seedValues = seed.values
-			}
-			// On binding error fall through: the operator uses an unbound
-			// index as a safe fallback. The value-set (seeded below) remains
-			// the primary enforcement source; the secondary check is cosmetic.
-			// That branch keeps the validation scan's committed values, because with
-			// no backing index there is no second structure for them to agree with.
-			// newBoundNodeHashIndex fails only on an empty label or property,
-			// which the DDL parser cannot produce.
-		}
-		if err := applyDDLOp(ctx, op); err != nil {
-			return err
-		}
-		if kind == exec.ConstraintUnique {
-			if err := e.constraintReg.SeedUniqueValues(p.Label, p.Property, seedValues); err != nil {
-				// DEFENSIVE since rmp #2946. validatePreExisting and the backfill now
-				// read the same committed state — no commit can land between them
-				// under the commit-decision hold and the schema gate — so the values
-				// seeded here are the ones already found free of duplicates. The
-				// unwind below keeps a refusal here from leaving a constraint
-				// registered over a duplicate.
-				return e.unwindConstraintRegistration(err, p.Name, p.Label, p.Property, kind, idxMgr)
-			}
-		}
-		// Flip Graph.HasConstraints true INSIDE the barrier, at the same instant
-		// as registration — so a concurrent checkpoint reaching its phase-3
-		// self-sufficiency check can never observe the constraint registered but
-		// the count still stale (which, when WithConstraintSpecs is unwired,
-		// would let it truncate the CREATE frame and lose the constraint on
-		// restart). The deferred syncConstraintCount remains a belt-and-braces
-		// re-sync for the early-return and drop/unwind paths (#1917, refines #1464).
-		e.syncConstraintCount()
-		return nil
-	})
-	if barrierErr != nil {
-		return nil, barrierErr
-	}
-
-	// Durability: append the constraint op to the WAL of the serialising
-	// transaction and fsync it, so the schema change survives a crash (audit
-	// gap H1). On failure the in-memory registration is unwound: the
-	// constraint would otherwise stay enforced in this session while silently
-	// vanishing on the next reopen (task #1341 (b) — registered ⇔ durable).
-	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpCreateConstraint, kind, p.Label, p.Property, p.Name, p.PropertyType); err != nil {
-			return nil, e.unwindConstraintRegistration(err, p.Name, p.Label, p.Property, kind, idxMgr)
-		}
-	}
-	return countedDDLResult(func(c *exec.QueryCounters) { c.ConstraintsAdded++ }), nil
-}
-
-// unwindConstraintRegistration deregisters a just-registered constraint after
-// a failure later in the CREATE CONSTRAINT sequence (WAL append or value-set
-// seed), by running the inverse DROP CONSTRAINT operator with the same
-// identity: it drops the UNIQUE backing index, removes the registry entry
-// (and its value-set), and invalidates the plan cache. It returns cause, the
-// original failure, optionally joined with the unwind's own error (which is
-// unreachable right after a successful registration under the writer lock).
-//
-// The unwind runs with an uncancellable context: it must complete even when
-// the caller's ctx is already done, or a cancelled CREATE CONSTRAINT could
-// leave a phantom constraint enforced in memory with no durable record.
-func (e *Engine) unwindConstraintRegistration(cause error, name, label, prop string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
-	op := exec.NewDropConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache)
-	if uerr := applyDDLOp(context.Background(), op); uerr != nil {
-		return errors.Join(cause, fmt.Errorf("cypher: unwind constraint registration: %w", uerr))
-	}
-	return cause
-}
-
-// runDropConstraint executes DROP CONSTRAINT <name> [IF EXISTS]: it resolves
-// the constraint NAME to its (kind, label, property) identity via the registry,
-// deregisters the constraint and its UNIQUE backing index via the operator,
-// then (on a WAL-backed engine) appends a durable drop op so the removal
-// survives a crash. Like runCreateConstraint, the whole sequence runs under the
-// engine's writer serialisation (task #1341).
-func (e *Engine) runDropConstraint(ctx context.Context, p *ir.DropConstraint, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		return e.dropConstraintLocked(ctx, p, idxMgr, nil)
-	}
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := e.dropConstraintLocked(ctx, p, idxMgr, tx)
-	// Guarded no-op after CommitWALOnly (success or failure); releases the
-	// writer registration on the earlier error paths. See runCreateConstraint.
-	_ = tx.Rollback()
-	return res, rerr
-}
-
-// dropConstraintLocked runs the DROP CONSTRAINT sequence under the writer
-// serialisation held by the caller; tx is the serialising transaction on a
-// WAL-backed engine (nil on a store-less one).
-//
-// A by-name DROP carries an empty label/property in the IR (the parser cannot
-// know them), so the constraint identity is resolved from the registry first:
-//
-//   - constraint present → drop it (UNIQUE: backing index + registry entry
-//     removed atomically; NOT NULL: registry entry removed) and, on a
-//     WAL-backed engine, append the durable drop op keyed by the resolved
-//     (kind, label, property) so recovery replays the SAME removal — both the
-//     constraint and its backing index, since the engine reconstructs the
-//     backing index from the recovered constraint set, never from a separate
-//     index record. The pair is therefore a single all-or-nothing WAL frame:
-//     recovery yields BOTH-present or BOTH-absent, never a partial state.
-//   - constraint absent + IF EXISTS → clean no-op success, no schema change,
-//     no WAL record, and — because this branch returns [emptyDDLResult] rather
-//     than reaching the [countedDDLResult] at the end — no constraints-removed
-//     counter either (rmp #2820, the DROP INDEX defect #2818 checked for here
-//     and not found: resolving the NAME before the operator runs is what keeps
-//     the two in step).
-//   - constraint absent + no IF EXISTS → typed error wrapping
-//     exec.ErrConstraintNotFound; never a fail-silent success.
-//
-// On a WAL-append failure after the in-memory removal the registration is
-// re-established (mirroring unwindConstraintRegistration on the CREATE path),
-// so the registry and the durable state stay consistent (removed ⇔ durable).
-func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint, idxMgr *index.Manager, tx *txn.Tx[string, float64]) (*Result, error) {
-	defer e.syncConstraintCount() // keep Graph.HasConstraints in sync on every exit, under the writer lock (#1464)
-
-	// Resolve NAME → (kind, label, property). The IR's own label/property are
-	// empty for a by-name drop; the registry is the authoritative name map.
+//   - constraint present → removed; the Result counts one constraint removed.
+//   - constraint absent + IF EXISTS → clean no-op, no counter (rmp #2820).
+//   - constraint absent, no IF EXISTS → error wrapping exec.ErrConstraintNotFound.
+func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint, idxMgr *index.Manager) (*Result, error) {
 	kind, label, prop, found := e.constraintReg.ResolveByName(p.Name)
 	if !found {
 		if p.IfExists {
@@ -5409,199 +4108,11 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 		}
 		return nil, fmt.Errorf("cypher: DROP CONSTRAINT %q: %w", p.Name, exec.ErrConstraintNotFound)
 	}
-	// The dropped type, kept so a failed durable drop restores the constraint
-	// exactly (rmp #2202); empty for every other kind.
-	ptype, _ := e.constraintReg.PropertyTypeOf(label, prop)
-	if kind != exec.ConstraintPropertyType {
-		ptype = ""
-	}
-
-	// IF EXISTS is satisfied (the constraint exists), so the operator drops it
-	// unconditionally; pass ifExists=false so any unexpected internal mismatch
-	// surfaces rather than being absorbed.
-	// NO COMMIT MAY DECIDE WHILE THE CONSTRAINT IS DROPPED AND POSSIBLY RESTORED
-	// (rmp #2936). The unregistration below takes effect in memory before the drop
-	// is durable, and a failed durable commit restores the constraint by
-	// re-seeding it from a snapshot ([Engine.rewindConstraintDrop]). An explicit
-	// transaction committing in between wrote a value no constraint reserved, and
-	// was then held by a restored constraint it had never been checked against: a
-	// duplicate under a live UNIQUE constraint. Holding the decision bracket keeps
-	// such a commit out until the outcome is settled; one that straddles the
-	// restoration re-registers into a new catalogue generation and is validated at
-	// its own commit. Taken after the caller's store transaction is open, for the
-	// reason given on createConstraintLocked.
-	if err := idxMgr.HoldCommitDecisions(ctx); err != nil {
-		return nil, err
-	}
-	defer idxMgr.ReleaseCommitDecisions()
-	if err := e.g.AwaitAllocatedCommits(ctx); err != nil {
-		return nil, err
-	}
 	op := exec.NewDropConstraintOp(p.Name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache)
 	if err := applyDDLOp(ctx, op); err != nil {
 		return nil, err
 	}
-	if h := e.constraintDroppedHookForTest; h != nil {
-		h()
-	}
-	if h := e.dropCommitErrForTest; h != nil {
-		if err := h(); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
-		}
-	}
-	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpDropConstraint, kind, label, prop, p.Name, ptype); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
-		}
-	}
 	return countedDDLResult(func(c *exec.QueryCounters) { c.ConstraintsRemoved++ }), nil
-}
-
-// rewindConstraintDrop re-establishes a just-removed constraint after a failure
-// later in the DROP CONSTRAINT sequence (the WAL append), by re-registering it
-// with the same identity and, for UNIQUE, re-creating and re-seeding its
-// backing index from COMMITTED state. It is the DROP-path analogue of
-// unwindConstraintRegistration: without it a constraint would vanish in memory
-// while remaining durable, so the next reopen would resurrect it (removed but
-// not durable). It returns cause, optionally joined with the rewind's own error.
-//
-// The rewind runs with an uncancellable context so it completes even when the
-// caller's ctx is already done.
-//
-// # Why this reads a snapshot, and why the LOSS it could have traded for is not
-// reachable (rmp #2799)
-//
-// This used to rebuild both enforcement structures from the LIVE property bag,
-// which carries an explicit transaction's EAGER, UNCOMMITTED mutations — rmp
-// #2778's and rmp #2792's defect, which both of those tasks deliberately left
-// here. Measured on the pre-fix build, one goroutine and NO concurrency, with a
-// transaction holding an eager mutation across a DROP CONSTRAINT whose WAL fsync
-// failed: after `SET n.name = 'seed-1-ghost'` on tag k7 was rolled back, the
-// rebuilt UNIQUE backing index held 1 entry for the value no transaction ever
-// committed and 0 for 'seed-7', the value the graph does hold, so a seek returned
-// the FABRICATED row and LOST the real one. `REMOVE n:Person` and `DETACH DELETE
-// n` each lost the real entry the same way. The value-set was seeded from a
-// second live read and was wrong at the same instant.
-//
-// rmp #2792 could not simply be extended here, and that is why this was its own
-// task. Its backfill sits inside the visibility barrier under an EXCLUSIVE hold,
-// so nothing can commit between its snapshot and the registration it authorises.
-// This rewind held NO barrier, and a snapshot taken outside one cannot see a
-// value committed after it was taken — which would drop that value from the
-// value-set and let a genuine duplicate through UNIQUE enforcement. That trade is
-// worse than the defect.
-//
-// The window is closed on BOTH counts rather than traded:
-//
-//   - STRUCTURALLY, by the barrier. The whole rewind now runs inside
-//     [lpg.Graph.ApplyAtomically], exactly as [Engine.createConstraintLocked]
-//     does, so the snapshot, the backfill and the registration are one instant.
-//     Commit-time fan-out runs under [lpg.Graph.ApplyInVersionedTx], which holds
-//     the barrier SHARED, so while this EXCLUSIVE hold is in force no transaction
-//     can commit and no value can be lost between the read and the registration.
-//   - AND BY REACHABILITY, measured. The rewind runs ONLY after
-//     commitConstraintTx failed, and every failure it can return through the DDL
-//     surface leaves the WAL writer unable to accept another frame: a SyncGroup
-//     or SyncBuffered failure poisons it ([wal.ErrDurabilityFailed], sticky), an
-//     AppendRun failure is either that same sticky error, [wal.ErrWriterClosed],
-//     or a bufio write error whose stickiness fails every later append, and the
-//     remaining branches ([txn.ErrTxFinished], [txn.ErrTransactionTooLarge], the
-//     encoder's identifier cap) cannot fire for a freshly-begun single-op DDL
-//     whose identifiers the parser already bounds at 4096 bytes. Measured on this
-//     build: an explicit transaction held OPEN across the whole failed DROP could
-//     not commit afterwards — Commit returned the poison and its node never
-//     became visible.
-//
-// Which of the two carries the weight TODAY is the reachability half, and that is
-// stated rather than glossed: neutralising the barrier — running the same closure
-// with no exclusive hold — fails NOTHING in the gate below, because on the only
-// reachable path there is nothing left that could commit for it to exclude. The
-// barrier is kept because the reachability half is an argument about ANOTHER
-// package's failure inventory: the day commitConstraintTx acquires a failure that
-// does not fail-stop the writer — a validation refusal at the txn layer, say — the
-// snapshot silently stops being sound, and no test here would notice. The barrier
-// keeps it sound structurally, costs one exclusive hold on a path that runs at
-// most once per fail-stopped store, and makes this function identical in
-// discipline to createConstraintLocked instead of a second variant free to drift.
-//
-// NO UNION with a live read is taken. A live value would be merged into the
-// enforcement value-set permanently, so a phantom from a rolled-back transaction
-// would refuse a legitimate write forever. (CREATE CONSTRAINT once took such a
-// union over its VIOLATION predicate, rmp #2798; since rmp #2946 it validates
-// committed state only, as this does.)
-//
-// Adding an exclusion is NOT how this is done: an explicit transaction still does
-// not take the schema gate, and the lock order stays schemaGate -> writer
-// admission -> visMu. The caller holds schemaGate exclusively and its store
-// transaction is already finished (CommitWALOnly clears the writer registration
-// on failure as well as on success), so taking visMu here is strictly inside the
-// documented order.
-func (e *Engine) rewindConstraintDrop(cause error, name, label, prop, ptype string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
-	op := exec.NewCreateConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache).WithPropertyType(ptype)
-	// The schema barrier is not re-entrant, so nothing inside the closure may call
-	// Graph.ApplyAtomically again (Graph.View, its former read side, was removed by
-	// rmp #2344). newBoundNodeHashIndex touches only
-	// index.Manager metadata; backfillNodeHashIndex and scanLabelProperty read
-	// graph state directly and take no barrier; BeginRead/EndRead touch only the
-	// reclamation horizon (atomics) and the MVCC clock. All four are the same
-	// calls createConstraintLocked already makes inside this same barrier.
-	rerr := e.g.ApplyAtomically(func() error {
-		// bound reports whether the backing index was built, hence whether seed
-		// carries the values the index was built from.
-		var seed uniqueValueSeed
-		bound := false
-		if kind == exec.ConstraintUnique {
-			// The binding closures newBoundNodeHashIndex installs keep reading
-			// e.g.ReadAt(nil), the live value, and must: they run at commit time,
-			// on the state the index has to converge to. Only the BACKFILL below
-			// reads the snapshot. This mirrors createConstraintLocked exactly.
-			if boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), label, prop); bidxErr == nil {
-				// ONE READ ANSWERS FOR BOTH ENFORCEMENT STRUCTURES (rmp #2792):
-				// the backfill records every non-null value it resolves into seed,
-				// and the value-set is seeded from that, so the index and the
-				// value-set cannot disagree about a node even in principle.
-				//
-				// The rewind is uncancellable by design (see runDDLOp below): a
-				// background context never cancels, so the backfill cannot error.
-				func() {
-					snap := e.g.BeginRead()
-					defer e.g.EndRead(snap)
-					_ = e.backfillNodeHashIndex(context.Background(), e.g.ReadAt(snap), boundIdx, label, prop, &seed)
-				}()
-				op.WithBackingIndex(boundIdx)
-				bound = true
-			}
-			// On binding error fall through: the constraint is re-registered with
-			// an unbound index, and the value-set — seeded below from its own
-			// scan of the same committed state — remains the primary enforcement
-			// source. newBoundNodeHashIndex fails only on an empty label or
-			// property, and both come from a registry entry that was populated by
-			// a DDL the parser had already rejected empty identifiers for.
-		}
-		if err := applyDDLOp(context.Background(), op); err != nil {
-			return err
-		}
-		if kind == exec.ConstraintUnique {
-			values := seed.values
-			if !bound {
-				// No backing index was built, so there is no read to reuse. Scan
-				// the SAME committed state the backfill would have read, never the
-				// live one: an unbound fallback is a reason to have no second
-				// structure, not a reason to seed the first from uncommitted data.
-				func() {
-					snap := e.g.BeginRead()
-					defer e.g.EndRead(snap)
-					_, _ = e.scanLabelProperty(context.Background(), e.g.ReadAt(snap), label, prop, &values)
-				}()
-			}
-			e.constraintReg.SeedUniqueValuesIgnoringDuplicates(label, prop, values)
-		}
-		return nil
-	})
-	if rerr != nil {
-		return errors.Join(cause, fmt.Errorf("cypher: rewind constraint drop: %w", rerr))
-	}
-	return cause
 }
 
 // execConstraintKind maps the IR constraint kind to the exec kind.
@@ -5640,228 +4151,6 @@ func (e *Engine) constraintAlreadyRegistered(kind exec.ConstraintKind, label, pr
 		return ok
 	}
 	return e.constraintReg.HasUnique(label, prop)
-}
-
-// commitConstraintTx buffers the durable CREATE/DROP CONSTRAINT op on tx and
-// commits it WAL-only. tx is the same transaction whose Begin provides the
-// DDL's writer serialisation (task #1341), so the durable record is secured
-// without releasing the lock between registration and append. The commit
-// finishes the tx — on success AND on sync failure — clearing its writer
-// registration; the caller's guarded Rollback is then a no-op. The op
-// carries no node endpoints and applies nothing to the graph: the in-memory
-// registry was already updated by the operator, mirroring the eager-apply +
-// CommitWALOnly pattern the write path uses.
-//
-// ptype is the canonical type of a property-type constraint (rmp #2202) and is
-// ignored for every other kind.
-func commitConstraintTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind exec.ConstraintKind, label, prop, name, ptype string) error {
-	ck := txn.ConstraintUnique
-	switch kind {
-	case exec.ConstraintNotNull:
-		ck = txn.ConstraintNotNull
-	case exec.ConstraintPropertyType:
-		ck = txn.ConstraintPropertyType
-	}
-	var err error
-	switch opKind {
-	case txn.OpCreateConstraint:
-		if ck == txn.ConstraintPropertyType {
-			err = tx.CreatePropertyTypeConstraint(label, prop, name, ptype)
-			break
-		}
-		err = tx.CreateConstraint(ck, label, prop, name)
-	case txn.OpDropConstraint:
-		err = tx.DropConstraint(ck, label, prop, name)
-	default:
-		err = fmt.Errorf("cypher: commitConstraintTx: unexpected op kind %d", opKind)
-	}
-	if err != nil {
-		// Buffering failed; the tx is still open — the caller's deferred
-		// Rollback deregisters the writer.
-		return err
-	}
-	// commitTS 0 — "no MVCC timestamp" (rmp #2309). DDL registers schema, not graph
-	// versions: it mints no commit record and no MVCC instant, so there is nothing
-	// for recovery to derive a clock floor from here.
-	return tx.CommitWALOnly(0)
-}
-
-// commitIndexTx buffers the durable CREATE/DROP INDEX op on tx and commits it
-// WAL-only. tx is the same transaction whose Begin provides the DDL's writer
-// serialisation, so the durable record is secured without releasing the lock
-// between registration and append. The commit finishes the tx — on success
-// AND on sync failure — clearing its writer registration; the caller's
-// guarded Rollback is then a no-op. The op carries no node endpoints and
-// applies nothing to the graph: the in-memory index manager was already
-// updated, mirroring the constraint durability pattern (task #1343).
-func commitIndexTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind txn.IndexKind, label, prop, name string) error {
-	var err error
-	switch opKind {
-	case txn.OpCreateIndex:
-		err = tx.CreateIndex(kind, label, prop, name)
-	case txn.OpDropIndex:
-		err = tx.DropIndex(name)
-	default:
-		err = fmt.Errorf("cypher: commitIndexTx: unexpected op kind %d", opKind)
-	}
-	if err != nil {
-		// Buffering failed; the tx is still open — the caller's deferred
-		// Rollback deregisters the writer.
-		return err
-	}
-	// commitTS 0 — "no MVCC timestamp" (rmp #2309). DDL registers schema, not graph
-	// versions: it mints no commit record and no MVCC instant, so there is nothing
-	// for recovery to derive a clock floor from here.
-	return tx.CommitWALOnly(0)
-}
-
-// scanLabelProperty walks the nodes rv can see that carry label and reports
-// whether any of them lacks prop (a null for the NOT NULL check). When vals is
-// non-nil it also appends the value each such node holds under prop. It is used
-// to validate pre-existing data on CREATE CONSTRAINT and to re-seed a UNIQUE
-// value-set on recovery. The scan is O(N) over interned nodes; CREATE CONSTRAINT
-// is a rare schema operation, so the cost is acceptable and bounded by the graph
-// size.
-//
-// rv decides WHICH STATE is scanned, and that is the caller's whole choice of
-// semantics — the same parameter, for the same reason, as
-// [Engine.backfillNodeHashIndex] (rmp #2778). e.g.ReadAt(nil) reads the LIVE
-// stored value, which carries an explicit transaction's eager, uncommitted
-// mutations; a view bound to a [lpg.Snapshot] reads COMMITTED state. CREATE
-// CONSTRAINT ... IS NOT NULL needs BOTH and neither alone, which is measured
-// rather than reasoned about; see [Engine.createConstraintLocked].
-//
-// vals is nil for a caller that only asks the null question, and that is not a
-// micro-optimisation: a NOT NULL DDL used to collect one [lpg.PropertyValue] per
-// labelled node into a slice that nothing then read, and the committed-state
-// scan this function now also serves would have doubled it.
-//
-// The scan is two-phase to preserve liveness under concurrent writers (task
-// #1339): [graph.Mapper.Walk] holds each shard's read lock while iterating
-// that shard, and [lpg.Graph.HasNodeLabel] / [lpg.Graph.GetNodeProperty]
-// re-enter [graph.Mapper.Lookup] on the very same shard the walked key lives
-// in. With a concurrent writer's [graph.Mapper.Intern] queued on that shard's
-// write lock, sync.RWMutex stops admitting new readers, so a nested Lookup
-// issued from inside the Walk callback blocks forever — deadlocking the
-// writer, the scan, and every future operation on the shard. Phase 1 therefore
-// only snapshots the (id, key) pairs under the shard locks; phase 2 resolves
-// tombstone, label, and property state after every shard lock is released. The
-// keys are interned and immutable, so resolving them outside the walk is safe.
-//
-// It takes NO BARRIER of its own, and it is safe to call from INSIDE one, which
-// [Engine.rewindConstraintDrop] relies on. Both phases used to run inside
-// lpg.Graph.View (task #1341) for CATALOG stability across the scan.
-// [Engine.schemaMu] supplies that already, and strictly better: every catalog
-// mutator — both [lpg.Graph.ApplyAtomically] call sites, and every DDL entry point
-// (runCreateBTreeIndex, runCreateHashIndex, runDropIndex, runCreateConstraint,
-// runDropConstraint) — holds schemaMu EXCLUSIVELY, while an ordinary write holds it
-// shared. Each of this function's callers is therefore already covered:
-// createConstraintLocked and rewindConstraintDrop run under runCreateConstraint's and
-// runDropConstraint's exclusive hold, and registerRecoveredConstraints runs inside
-// NewEngineWithOptions before the engine is published to anyone. Dropping the View
-// also removes a lock-order hazard, since it nested visMu inside schemaMu purely to
-// obtain what schemaMu already guaranteed.
-//
-// On a LIVE view it never gave the scan a consistent view of DATA and still does
-// not: since rmp #2320 an ordinary write holds the barrier SHARED, so a value a
-// concurrent writer is adding may or may not be seen, and an explicit
-// transaction's eager, uncommitted writes are seen. A caller that needs a
-// consistent data view passes a snapshot-bound rv, as every constraint
-// validation does since rmp #2946.
-//
-// The #1339 deadlock is prevented by the TWO-PHASE structure below, not by any lock:
-// phase 1 snapshots (id, key) pairs under the mapper shard locks and phase 2 resolves
-// state after every shard lock is released.
-//
-// Polls ctx at the same ~4096-row granularity as [Engine.backfillNodeHashIndex]
-// (rmp #1872 — this scan polled no cancellation at all before, leaving a large
-// CREATE CONSTRAINT, NOT NULL in particular, uncancellable end-to-end since no
-// other step in createConstraintLocked is ctx-aware). On cancellation err is
-// non-nil and anyNull, plus whatever was appended to vals, must be ignored —
-// nothing has been registered yet at any call site, so aborting here is always a
-// clean, atomic no-op.
-func (e *Engine) scanLabelProperty(
-	ctx context.Context, rv *lpg.ReadView[string, float64],
-	label, prop string, vals *[]lpg.PropertyValue,
-) (anyNull bool, err error) {
-	mapper := rv.AdjList().Mapper()
-
-	type nodeRef struct {
-		key string
-		id  graph.NodeID
-	}
-	// Phase 1 — snapshot the interned nodes. The callback must not touch any
-	// other graph state (see the deadlock note above).
-	refs := make([]nodeRef, 0, mapper.Len())
-	mapper.Walk(func(id graph.NodeID, key string) bool {
-		refs = append(refs, nodeRef{id: id, key: key})
-		return true
-	})
-
-	// Phase 2 — resolve graph state with no shard lock held.
-	for i := range refs {
-		if i&pollGranularityMask == 0 {
-			if cerr := ctx.Err(); cerr != nil {
-				return anyNull, cerr
-			}
-		}
-		r := refs[i]
-		if rv.IsTombstoned(r.id) {
-			continue
-		}
-		if !rv.HasNodeLabel(r.key, label) {
-			continue
-		}
-		v, ok := rv.GetNodeProperty(r.key, prop)
-		if !ok {
-			anyNull = true
-			continue
-		}
-		if vals != nil {
-			*vals = append(*vals, v)
-		}
-	}
-	return anyNull, err
-}
-
-// validatePreExisting enforces the at-creation invariant for CREATE CONSTRAINT
-// over pre-existing data (Neo4j semantics): a UNIQUE constraint is rejected
-// when two existing nodes share a value; a NOT NULL constraint is rejected when
-// any node with the label lacks the property. On violation it returns an error
-// wrapping [exec.ErrConstraintViolation]; otherwise nil.
-func validatePreExisting(kind exec.ConstraintKind, label, prop, ptype string, values []lpg.PropertyValue, anyNull bool) error {
-	switch kind {
-	case exec.ConstraintPropertyType:
-		// Every pre-existing value must conform; absent values were not
-		// collected and conform by definition (rmp #2202). Checked on a
-		// throwaway registry so the rejection is the live check's own.
-		probe := exec.NewConstraintRegistry()
-		if err := probe.RegisterPropertyType(label, prop, ptype); err != nil {
-			return err
-		}
-		for i := range values {
-			if err := probe.CheckPropertyType(label, prop, values[i]); err != nil {
-				return fmt.Errorf("cypher: cannot create PROPERTY TYPE constraint on (:%s).%s: %w: pre-existing node",
-					label, prop, err)
-			}
-		}
-	case exec.ConstraintNotNull:
-		if anyNull {
-			return fmt.Errorf("cypher: cannot create NOT NULL constraint on (:%s).%s: %w: pre-existing node has a null value",
-				label, prop, exec.ErrConstraintViolation)
-		}
-	case exec.ConstraintUnique:
-		// SeedUniqueValues performs the duplicate detection against the same
-		// canonical encoding the live check uses; reuse it here on a throwaway
-		// registry so the rejection semantics are identical.
-		probe := exec.NewConstraintRegistry()
-		probe.RegisterUnique(label, prop, "")
-		if err := probe.SeedUniqueValues(label, prop, values); err != nil {
-			return fmt.Errorf("cypher: cannot create UNIQUE constraint on (:%s).%s: %w",
-				label, prop, err)
-		}
-	}
-	return nil
 }
 
 // RunAny executes query with params expressed as map[string]any, automatically
@@ -7081,7 +5370,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// order-safe, with no per-query gate, so the memo is the decision.
 		pruneVLE = collectPruneVLE(plan)
 		if len(paramRefs) > 0 {
-			idxMgr := e.g.IndexManager()
+			idxMgr := e.idxMgr
 			resolve := func(label, property string) (expr.Kind, bool) {
 				return indexedPropKind(idxMgr, label, property)
 			}
@@ -7168,19 +5457,8 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 //
 // Result is NOT safe for concurrent use.
 type Result struct {
-	rs     *exec.ResultSet
-	cols   []string
-	buf    *exec.IndexBuffer        // non-nil only for RunInTx results
-	idxMgr *index.Manager           // non-nil only when buf != nil
-	tx     *txn.Tx[string, float64] // non-nil only for WAL-backed RunInTx results
-	// cbuf / cs carry this autocommit write's relationship count-store deltas
-	// (#2082). commitUnderBarrier flushes cbuf into cs after the WAL fsync (the
-	// same durable-then-visible seam as buf); rollbackUnderBarrier discards it.
-	// Both are nil for read queries and for explicit-transaction statements (whose
-	// count buffer is owned and flushed by the ExplicitTx handle). cbuf may be nil
-	// even for a write that touched no count cell (the buffer is lazily allocated).
-	cbuf *exec.CountBuffer
-	cs   *count.Store
+	rs   *exec.ResultSet
+	cols []string
 
 	// matRows holds the rows drained at creation (audit gap F3,
 	// docs/isolation-design.md). A read drains through one MVCC snapshot and takes
@@ -7224,100 +5502,6 @@ type Result struct {
 	// matOn distinguishes a materialised Result from a streaming one; see matRows.
 	// It is declared beside the other flags so they share one word.
 	matOn bool
-	// bufHandled is set once the secondary-index buffer has been committed (or
-	// rolled back) inside the write query's ApplyAtomically window (F3.4), so
-	// closeLocked does not act on it again. Committing the index buffer under
-	// the same barrier as the graph writes makes the secondary indexes flip
-	// atomically with the graph, so an index-seek read never observes a
-	// transaction whose graph change is visible but whose index change is not.
-	bufHandled bool
-
-	// walHandled is set once the WAL transaction has been committed (fsynced)
-	// or rolled back inside the write query's ApplyAtomically window (#1281,
-	// durable-then-visible). When set, closeLocked must NOT touch r.tx again —
-	// the durability decision was already made and finalised inside the write
-	// bracket, so the WAL fsync happens-before the transaction's commit record is
-	// published and its mutations become visible to a concurrent snapshot reader.
-	// It is the WAL analogue of bufHandled. For a
-	// read query, or a write whose WAL commit is still deferred to Close (none,
-	// post-#1281), it stays false and closeLocked owns the commit/rollback.
-	walHandled bool
-	// commitFail names which commit-time failure commitErr holds; see commitErr.
-	commitFail commitFailureKind
-
-	// undo holds the inverse of every in-memory mutation this write query
-	// applied eagerly. On a failed drain it is replayed in reverse inside the
-	// same ApplyAtomically window as the graph writes (commitUnderBarrier),
-	// so the live graph is restored before any reader can observe the partial
-	// transaction (Atomicity). nil for read queries. See undo.go.
-	undo *undoLog
-	// undoErr is set non-nil when the undo replay above itself failed (an
-	// inverse panicked), so the graph may be inconsistent. Err surfaces it
-	// wrapped in [ErrUndoFailed] alongside the triggering pipeline error.
-	undoErr error
-
-	// constraintReg and g are set for write queries that carry constraint
-	// enforcement. After a rollback (undo replay), the registry's UNIQUE
-	// value-sets may still contain values that were added during the now-
-	// rolled-back transaction. rollbackUnderBarrier calls ReseedFromGraph to
-	// rebuild the value-sets from the restored graph state. Both are nil for
-	// read queries and write queries on an engine with no active constraints.
-	constraintReg *exec.ConstraintRegistry
-	g             *lpg.Graph[string, float64]
-	// conTxn is the transaction's DEFERRED UNIQUE releases (rmp #2366), owed by
-	// commitUnderBarrier, applied by [Result.applyOwedReleases] once the write
-	// bracket has published the transaction (rmp #3128), and dropped by
-	// rollbackUnderBarrier. It is the mutator's, so it is nil for a read query and
-	// for a write on an engine with no constraints.
-	conTxn *exec.ConstraintTxn
-	// releasesOwed is set by commitUnderBarrier on the success path: conTxn's
-	// releases are to be applied after publication (rmp #3128).
-	releasesOwed bool
-	// mvccG and wtx are how a durable write allocates its MVCC commit timestamp
-	// BEFORE the WAL fsync, so the timestamp is inside the durable record and
-	// recovery can derive the clock from the WAL rather than trust a persisted
-	// counter (rmp #2309, docs/design-mvcc-clock-recovery.md).
-	//
-	// They are separate from g above, which is set only for constraint-carrying
-	// writes and is therefore nil on most of the paths that need this. Both are set
-	// together, inside the write bracket, which is the only place the transaction
-	// handle exists. A zero wtx or a nil mvccG yields timestamp 0 — "no MVCC
-	// timestamp" — which is the correct encoding for a store-only write.
-	mvccG *lpg.Graph[string, float64]
-	wtx   lpg.WriteTx
-	// touched is the per-transaction set of node keys this write statement
-	// created, labelled, or stripped a property from, used by the commit-time
-	// NOT NULL existence check (#1754). It is nil unless the engine has at least
-	// one existence constraint active. See constraint_check.go.
-	touched *touchedNodes
-	// commitErr is the commit-time failure commitUnderBarrier recorded, and
-	// commitFail names which of the three it is (rmp #2364). The three are
-	// mutually exclusive — each branch of commitUnderBarrier records one and
-	// returns — so one field holds the outcome; it used to be three interface
-	// fields, which pushed Result across a size class. Every outcome was rolled
-	// back inside the barrier, so the write is neither visible nor durable.
-	//
-	//   - commitFailConflict: the transaction was doomed by a write-write
-	//     serialization conflict that no statement reported — one recorded by a
-	//     primitive that cannot return an error (a label removal, a property
-	//     delete, any of the five per-edge side stores). Without reading it the
-	//     statement committed having silently dropped that write, which is a lost
-	//     update (rmp #2354); see [lpg.WriteTx.Err]. It wraps
-	//     [mvcc.ErrSerializationConflict] and is RETRIABLE.
-	//   - commitFailNotNull: the commit-time NOT NULL existence check found a
-	//     touched node that, in its final committed state, carries a constrained
-	//     label but lacks the required property (#1754). It wraps
-	//     [exec.ErrConstraintViolation].
-	//   - commitFailWAL: the in-barrier WAL fsync (CommitWALOnly) failed for an
-	//     otherwise-successful write (#1281, durable-then-visible).
-	//
-	// RunInTx surfaces commitErr instead of returning the Result; Err also reports
-	// it, so a caller that somehow holds the Result still learns the write did not
-	// land. The kind is stored rather than inferred with errors.Is, because the
-	// three are reported in a FIXED precedence (see [commitFailureKind]) and a type
-	// switch would silently reorder them if a future error satisfied two
-	// predicates. Set it only through [Result.recordCommitFailure].
-	commitErr error
 
 	// maxRows, when positive, caps the total number of rows Next() may return.
 	// Set from EngineOptions.MaxResultRows at result construction time.
@@ -7411,23 +5595,16 @@ func (r *Result) Notifications() []Notification { return r.notifications }
 // all-zero result means writes were attempted and changed nothing — the difference
 // between a MATCH and a MERGE that matched.
 //
-// The counts reflect what was APPLIED, so a re-intern of an existing node is not a
-// creation and removing an absent property counts nothing. The nodes and relationships
-// counters are incremented at the same call sites as the graph-scoped side-effect
-// counters the openCypher TCK comparator verifies, so the two cannot drift.
+// The counts reflect what was APPLIED, so removing an absent property counts nothing.
+// The nodes and relationships counters are what the openCypher TCK comparator
+// verifies.
 //
 // A FAILED STATEMENT REPORTS NOTHING (rmp #2823). Most failure paths never hand back a
 // Result at all: [ExplicitTx.Exec] returns the error alone, and [Engine.RunInTx] does
-// the same for a WAL-commit, serialization-conflict or NOT NULL failure. The one path
-// that does is an autocommit statement whose pipeline errored mid-drain, which carries
-// its error on [Result.Err]; there the eager mutations were undone inside the write
-// bracket by [Result.rollbackUnderBarrier], which drops the counter set with them, so
-// this returns nil.
-//
-// This godoc used to assert that such a statement "never produces a Result to report
-// from", which was not true of that last path: `MERGE (m:X {…}) ON CREATE SET m.other =
-// b`, with b bound to a node, answered propertiesSet: 1 and nodesCreated: 1 on a
-// statement that raised InvalidPropertyType and stored nothing.
+// the same for a commit-time violation, a serialization conflict or a storage failure.
+// The one path that does is an autocommit statement whose pipeline errored mid-drain,
+// which carries its error on [Result.Err]; its storage transaction was rolled back,
+// and the Result carries no counter set, so this returns nil.
 //
 // The returned pointer is owned by the Result; treat it as read-only.
 func (r *Result) Counters() *exec.QueryCounters { return r.counters }
@@ -8103,297 +6280,6 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 	return perValueOverhead + int64(len(r.Type)) + estimateMapSize(r.Properties)
 }
 
-// commitUnderBarrier finalises a write query's transaction inside the same
-// [lpg.Graph.ApplyAtomically] window in which its mutations were applied,
-// enforcing the durable-then-visible ordering ACID Durability requires
-// (#1281). The visibility barrier (visMu) is still held when this runs, so
-// whatever decision it makes — keep the writes or roll them back — becomes
-// observable to a concurrent SNAPSHOT reader as a single atomic step, and the WAL
-// fsync that gates "keep" happens-before that visibility flip. (This used to name
-// a concurrent lpg.Graph.View reader; rmp #2344 removed that reader. The property
-// survives for snapshot readers because the statement's writes share one
-// transaction record and rmp #2378 pinned the visibility verdict per record —
-// measured zero tears in 300 runs.)
-//
-// It is a no-op for read queries (buf == nil and tx == nil) and is idempotent
-// (bufHandled / walHandled). The keep/roll-back decision uses the
-// post-materialise iteration error:
-//
-//   - Failed write (drain error). Replay the transaction-undo log (undo.go) to
-//     roll the live in-memory graph back to its pre-statement state, then roll
-//     back the secondary-index buffer and the WAL transaction. The undo runs
-//     before the index rollback so the indexes are dropped only after the graph
-//     entries they describe are gone. Nothing was made durable. If the undo
-//     replay itself fails, undoErr is recorded so [Result.Err] surfaces
-//     [ErrUndoFailed].
-//
-//   - Truncated write (rowsErr: a bounded-resource guard — [ErrResultRowsExceeded]
-//     or [ErrResultBytesExceeded] — stopped the drain early, #1338). Treated
-//     exactly like a drain error: the rows pulled before the trip already
-//     applied their mutations eagerly, so committing here would fsync a PARTIAL
-//     transaction while the caller receives the cap sentinel — an Atomicity
-//     violation. The whole statement is rolled back instead; the sentinel still
-//     surfaces via [Result.Err].
-//
-//   - Successful write. fsync the WAL FIRST (CommitWALOnly) so durability is
-//     secured before the writes are allowed to remain visible past the barrier.
-//     Only when the fsync succeeds is the index buffer committed and the undo
-//     log dropped — the transaction is now durable AND visible as one step. If
-//     the fsync FAILS, the in-memory writes are NOT durable, so they must not
-//     stay visible: the undo log is replayed (rolling the graph back), the index
-//     buffer is rolled back, the WAL transaction is rolled back, and the fsync
-//     error is recorded on commitErr. RunInTx then surfaces it instead of the
-//     Result, so a write
-//     whose durability could not be guaranteed is reported as a failure rather
-//     than acknowledged as a non-durable success.
-//
-// Pre-#1281 the WAL fsync happened later, in [Result.Close], AFTER visMu was
-// released — a window in which a concurrent reader could observe (and act on) a
-// write that a crash before Close would lose. Moving the fsync in here closes
-// that window. The documented trade-off (docs/isolation-design.md: the barrier
-// is correctness-first) is that the fsync now runs while visMu is held,
-// briefly excluding transactional readers for the duration of the disk sync;
-// the lock-free per-shard snapshot is the tracked performance end-state, and
-// the read/analytics CSR path does not go through this barrier.
-// allocCommitTS reserves this write's MVCC commit instant without publishing it, so
-// the instant can be written INTO the WAL record that is about to be fsynced
-// (rmp #2309). It returns 0 — "no MVCC timestamp" — when this Result carries no
-// transaction handle, which is every store-only and read path.
-//
-// It is idempotent, so the two commit sites below may both call it: the second
-// returns what the first reserved rather than burning a second timestamp, which
-// matters because an allocated-and-unpublished timestamp holds the contiguous
-// commit frontier back for every reader.
-//
-// The reservation is discharged by lpg.Graph.endWrite on every path — published on
-// success, abandoned on abort and on the versioned-nothing case — so there is no
-// obligation here beyond the one that already existed.
-func (r *Result) allocCommitTS() uint64 {
-	if r.mvccG == nil {
-		return 0
-	}
-	return r.mvccG.AllocateCommitTS(r.wtx)
-}
-
-// releaseTxHandle forgets the write transaction, so nothing after the bracket can
-// allocate through it.
-//
-// # The regression this exists to make unrepresentable
-//
-// lpg recycles a transaction's writeCtx the moment its bracket unwinds. A Result
-// that kept the handle could therefore reach [Result.allocCommitTS] on a LATER path
-// — [Result.closeLocked]'s WAL fallback is one — and write a commit timestamp into
-// state a DIFFERENT, live transaction now owns. endWrite would then publish that
-// instant as the other transaction's, so two transactions commit at one instant.
-//
-// That is not hypothetical: it is what the first version of rmp #2309's threading
-// did, and internal/sim caught it as node LOSS after full-stack recovery (oracle 21
-// nodes, engine 15) rather than as anything resembling a clock defect. Nulling the
-// handle at the bracket boundary makes the mistake impossible instead of forbidden.
-func (r *Result) releaseTxHandle() {
-	r.mvccG, r.wtx = nil, lpg.WriteTx{}
-}
-
-// resultWALDurable reports whether r's WAL transaction has been made durable by
-// [Result.commitUnderBarrier]: r carries a WAL transaction and the in-barrier
-// finalisation has handled it. A handled transaction that was rolled back instead
-// also reports true, which is harmless where it is used: the rollback has already
-// abandoned the MVCC transaction (rmp #2976). A nil r has made nothing durable.
-func resultWALDurable(r *Result) bool {
-	return r != nil && r.tx != nil && r.walHandled
-}
-
-func (r *Result) commitUnderBarrier() {
-	if r.bufHandled && r.walHandled {
-		return
-	}
-	if r.rs.Err() != nil || r.rowsErr != nil {
-		r.rollbackUnderBarrier()
-		return
-	}
-	// SERIALIZATION-CONFLICT BACKSTOP (rmp #2354, ACID Atomicity + Isolation).
-	//
-	// The check above catches only a statement that REPORTED an error. A conflict hit
-	// by a primitive that cannot return one — a label removal, a property delete, any
-	// of the five per-edge side stores — is RECORDED on the transaction and surfaces
-	// nowhere unless asked for; see [lpg.WriteTx.Err] for why the recording exists and
-	// what it costs to ignore it. Without this, such a statement committed
-	// successfully having silently dropped its conflicting write, which is a lost
-	// update. The explicit-transaction path carries the identical check
-	// (cypher/exectx.go); both are needed because both drive the bracket themselves.
-	if cerr := r.wtx.Err(); cerr != nil {
-		cmetrics.IncCounter("cypher.RunInTx.serializationConflicts", 1)
-		r.recordCommitFailure(commitFailConflict, cerr)
-		r.rollbackUnderBarrier()
-		return
-	}
-	// Commit-time NOT NULL existence check (#1754, ACID Consistency). Runs on the
-	// success path, INSIDE the barrier, BEFORE the WAL fsync, so a node left in
-	// its final committed state carrying a constrained label but lacking the
-	// required property rejects the WHOLE transaction atomically — exactly like
-	// the SET-to-null path and the fsync-failure branch below. touched is nil
-	// (and the check a no-op) unless the engine has an existence constraint active.
-	// Through THIS transaction's view (rmp #2350). WriterViewOf resolves through the
-	// transaction id, so the check sees this statement's own eager writes and no other
-	// transaction's unpublished work; it falls back to the present only for a graph
-	// whose versioning substrate is disarmed, which has no concurrent writer to hide.
-	if nnErr := r.touched.checkNotNullConstraints(r.constraintReg, r.g.WriterViewOf(r.wtx)); nnErr != nil {
-		cmetrics.IncCounter("cypher.RunInTx.constraint.notNullViolations", 1)
-		r.recordCommitFailure(commitFailNotNull, nnErr)
-		r.rollbackUnderBarrier()
-		return
-	}
-	// Success path: durability before visibility. fsync the WAL before the
-	// index commit so the transaction is durable the instant its writes are
-	// allowed to remain observable past the barrier.
-	if r.tx != nil {
-		// The commit marker names the exact ids this statement created (WAL v2
-		// step 3); r.wtx is still open inside the barrier.
-		r.tx.AttachWriteTx(r.wtx)
-		if werr := r.tx.CommitWALOnly(r.allocCommitTS()); werr != nil {
-			cmetrics.IncCounter("cypher.RunInTx.wal.commitErrors", 1)
-			// The fsync failed: roll the not-durable write back so it never
-			// stays visible, then surface the error from RunInTx.
-			r.recordCommitFailure(commitFailWAL, werr)
-			r.rollbackUnderBarrier()
-			return
-		}
-		r.walHandled = true
-		// DURABLE, BUT NOT YET VISIBLE (rmp #2309, MVCC C3c). The fsync has
-		// returned and the OpCommit marker carries this transaction's MVCC instant;
-		// the instant itself is published later, when the write bracket unwinds
-		// through lpg.Graph.endWrite. A crash here therefore leaves a durable
-		// commit whose timestamp NO READER EVER SAW, which is the one ordering
-		// case the derive-and-ratchet design has to get right: the transaction is
-		// committed (the fsync returned), so recovery must both apply it and put
-		// the clock floor ABOVE its instant, never re-minting it.
-		//
-		// Inert in a production build — internal/crashpoint compiles to an empty
-		// function without the gograph_crashinject tag, so this costs nothing.
-		crashpoint.Breakpoint("mvcc.commit.post-fsync-pre-publish")
-	}
-	if r.buf != nil {
-		// The index changes are delivered when the bracket PUBLISHES this
-		// transaction, resolved against the state its commit produces, never
-		// against the present, which holds other transactions' uncommitted writes
-		// (rmp #2931, index_commit_apply.go). r.g, not r.mvccG: the handle below
-		// is dropped at the bracket boundary, and the applier runs inside it.
-		armIndexCommit((*resultApplier)(r), r.buf, r.idxMgr, r.g, r.wtx)
-	}
-	// Relationship count-store (#2082): apply this transaction's count deltas and
-	// dirty markings AFTER the WAL fsync and alongside the index buffer, on the
-	// same durable-then-visible side of the bracket. The cells are not versioned:
-	// a snapshot reader that sees the graph writes sees the matching counts, and
-	// a reader may also see the counts before the transaction's commit record is
-	// published (graph/index/count). cbuf is nil for a write that touched
-	// no count cell (bare CREATE (:N)); Commit is a no-op on a nil store.
-	if r.cbuf != nil {
-		recordCountCommit(r.cs, r.cbuf) // observability (#2087): count deltas applied
-		r.cbuf.Commit(r.cs)
-	}
-	r.bufHandled = true
-	// Mark the WAL handled even when tx == nil (a store-less engine has no WAL to
-	// commit) so the idempotency guard above trips on a second call.
-	r.walHandled = true
-	// THE DEFERRED UNIQUE RELEASES ARE OWED, NOT APPLIED (rmp #2366, rmp #3128).
-	// This transaction is durable here but not yet visible: the bracket publishes
-	// it when it unwinds. Freeing a value now let a peer reserve it and publish
-	// first, so a snapshot between the two publications held the value twice —
-	// measured as a duplicate under a live UNIQUE constraint by
-	// TestConstraintDDLvsDML_NoViolationAdmitted. The releases are applied by
-	// [Result.applyOwedReleases] after publication; until then the value stays
-	// reserved and a peer writing it is refused. A rolled-back transaction drops
-	// the same marks instead, in [Result.rollbackUnderBarrier], and touches
-	// nothing shared. See [exec.ConstraintTxn].
-	r.releasesOwed = true
-	// Success: the transaction is keeping its writes; drop the undo log so its
-	// closures (and their captured pre-images) are released for GC.
-	r.undo = nil
-}
-
-// applyOwedReleases frees the UNIQUE values a committed autocommit statement
-// vacated (rmp #3128). The caller must call it after the write bracket has
-// published the transaction, and while it still holds the schema gate, so no
-// constraint DDL can rebuild a value-set between the publication and the
-// release. It does nothing when commitUnderBarrier owed nothing.
-func (r *Result) applyOwedReleases() {
-	if r == nil || !r.releasesOwed {
-		return
-	}
-	r.releasesOwed = false
-	r.constraintReg.CommitTxn(r.conTxn)
-}
-
-// rollbackUnderBarrier undoes a write query's eager in-memory mutations,
-// secondary-index buffer, and WAL transaction, all while the visibility barrier
-// is still held, so the rolled-back transaction never becomes observable to a
-// concurrent snapshot reader (#1282 for the in-memory undo, #1281 for
-// the WAL rollback). It is shared by the drain-error and fsync-failure branches
-// of commitUnderBarrier. The undo runs first so the secondary indexes are
-// dropped only after the graph entries they describe are gone; the WAL
-// transaction is rolled back last (it holds no in-memory state). [txn.Tx.Rollback]
-// is idempotent against an already-finished transaction, so a tx whose
-// CommitWALOnly already ran (and failed) is not double-released.
-//
-// After the in-memory undo replay, the graph is restored to its pre-transaction
-// state. The constraint registry's UNIQUE value-sets may, however, still contain
-// values recorded during the rolled-back transaction. If both constraintReg and g
-// are set, the registry is reseeded from the restored graph so those phantom
-// reservations do not falsely reject subsequent valid writes (#1342).
-func (r *Result) rollbackUnderBarrier() {
-	// END THE TRANSACTION AS AN ABORT (rmp #2976). Every caller is a path on which
-	// nothing is durable — a failed drain, a tripped resource guard, a recorded
-	// conflict, a NOT NULL violation, a failed WAL fsync — so the bracket must not
-	// publish the transaction when it closes: a published failure counts as a
-	// commit after the snapshot of every older transaction, which
-	// first-updater-wins then refuses for no visible reason. This is the autocommit
-	// counterpart of [ExplicitTx.rollbackInBarrierLocked] (rmp #2973). r.wtx is
-	// still the live handle here: [Result.releaseTxHandle] runs only after
-	// commitUnderBarrier returns, and Abandon is a no-op on the zero value.
-	r.wtx.Abandon()
-	if r.undo != nil && !r.undo.replay() {
-		r.undoErr = wrapUndoFailure(nil)
-	}
-	// NO constraint reseed here (rmp #2321). The undo replay above already
-	// released every value-set reservation this statement made, because each one
-	// was journaled as an inverse when it was taken
-	// (cypher/exec/constraint_journal.go). Rebuilding the value-sets from the graph
-	// instead — which is what stood here — destroyed CONCURRENT writers'
-	// reservations too, since a rebuild cannot see a commit that is not yet durable;
-	// that file has the measurement.
-	//
-	// The DEFERRED RELEASES are dropped rather than inverted (rmp #2366): they never
-	// reached the shared value-set, so a rollback has nothing to put back and cannot
-	// disturb a peer whose own committed release has already changed the same value.
-	// Belt and braces with the journaled unmarks the replay above already ran, which
-	// is what unwinds a single failed statement inside a still-live transaction.
-	r.conTxn.Reset()
-	r.releasesOwed = false
-	if r.buf != nil {
-		r.buf.Rollback()
-	}
-	// Discard the count-store deltas: nothing was applied, so this is free (no undo
-	// log needed — the store is a pure function of graph state, #2082).
-	if r.cbuf != nil {
-		r.cbuf.Rollback()
-	}
-	if r.tx != nil {
-		_ = r.tx.Rollback() // release store mutex; in-memory state already restored
-	}
-	// THE REPORT GOES WITH THE EFFECTS (rmp #2823). The counters accumulated as the
-	// statement applied each mutation eagerly, and the replay above has just reversed
-	// every one of them: a report of those effects describes a graph state that no
-	// longer exists and that never became visible or durable. Dropping the reference is
-	// the whole fix — the counter set lives on this statement's own mutator adapter,
-	// which nothing outliving the Result reads — and it makes [Result.Counters] answer
-	// nil, which is what every other failure path already answers by handing back no
-	// Result at all. It is also what a Bolt client already sees: a failed statement
-	// terminates its stream with a FAILURE message, and FAILURE carries no stats.
-	r.counters = nil
-	r.bufHandled = true
-	r.walHandled = true
-}
-
 // Err returns the first error encountered during iteration, or nil.
 //
 // When a bounded-resource guard truncated the result during materialisation, Err
@@ -8418,20 +6304,12 @@ func (r *Result) Err() error {
 	if r.rowsErr != nil {
 		return r.rowsErr
 	}
-	// The commit-time failure, if any; its precedence among the three is fixed
-	// where it is recorded ([commitFailureKind]).
-	if r.commitErr != nil {
-		return r.commitErr
-	}
 	pipeErr := r.rs.Err()
 	if pipeErr == nil {
 		// A columnar drain bypasses rs.Next, so a child-pipeline error it hit is on
 		// matErr, not the ResultSet. Surface it with the same precedence a row
 		// drain's rs.Err() would have.
 		pipeErr = r.matErr
-	}
-	if r.undoErr != nil {
-		return wrapUndoFailure(pipeErr)
 	}
 	return pipeErr
 }
@@ -8484,48 +6362,6 @@ func (r *Result) closeLocked() error {
 		// follow the snapshot's release.
 		r.life.release()
 	}
-	if r.buf != nil && !r.bufHandled {
-		// Fallback path: the index buffer was not flipped under the barrier
-		// (e.g. a Result that was never materialised). Commit/roll back here as
-		// before. Materialised write queries flip it inside ApplyAtomically via
-		// commitUnderBarrier (bufHandled), so this branch is skipped. A tripped
-		// bounded-resource guard (rowsErr) counts as a failure, mirroring
-		// commitUnderBarrier (#1338): a truncated write must never commit.
-		if err != nil || r.rs.Err() != nil || r.rowsErr != nil {
-			r.buf.Rollback()
-		} else {
-			r.buf.Commit(r.idxMgr)
-		}
-	}
-	if r.tx != nil && !r.walHandled {
-		// Fallback path only: a materialised write query has already fsynced
-		// (durable-then-visible) or rolled back its WAL transaction under the
-		// barrier (walHandled, #1281), so this branch is skipped for it and the
-		// WAL fsync never happens after visMu is released. It survives for a
-		// Result that reached Close without in-barrier finalisation. As above,
-		// rowsErr is failure: a partial transaction must not be made durable.
-		if err != nil || r.rs.Err() != nil || r.rowsErr != nil {
-			_ = r.tx.Rollback() // release store mutex; in-memory state already dirty
-		} else {
-			// commitTS 0, and it MUST be 0 (rmp #2309). This runs after the write
-			// bracket has unwound, so the writeCtx behind r.wtx has already gone
-			// back to the free list and may belong to a different, LIVE transaction
-			// by now. Allocating through it would stamp that transaction's state
-			// with an instant it never asked for, and endWrite would publish it —
-			// two transactions at one instant, which is the exact hazard the reset
-			// in lpg.acquireWriteCtx exists to prevent.
-			//
-			// Zero is also the right ANSWER, not merely the safe one: a Result that
-			// reached Close without in-barrier finalisation has no live MVCC
-			// transaction to name, so there is no instant for the record to carry.
-			//
-			// r.releaseTxHandle below makes this structural rather than a rule to
-			// remember, but the explicit 0 stays so the call site says why.
-			if werr := r.tx.CommitWALOnly(0); werr != nil {
-				err = werr
-			}
-		}
-	}
 	return err
 }
 
@@ -8539,8 +6375,8 @@ func (r *Result) closeLocked() error {
 // trailing projection). In that case newResult drains the underlying
 // [exec.ResultSet] eagerly so the writes execute and the iterator becomes
 // immediately exhausted — TCK-conformant write-only semantics.
-func newResultWithLimit(rs *exec.ResultSet, cols []string, buf *exec.IndexBuffer, idxMgr *index.Manager, tx *txn.Tx[string, float64], maxRows, maxBytes int64) *Result {
-	r := &Result{rs: rs, cols: cols, buf: buf, idxMgr: idxMgr, tx: tx, maxRows: maxRows, maxBytes: maxBytes}
+func newResultWithLimit(rs *exec.ResultSet, cols []string, maxRows, maxBytes int64) *Result {
+	r := &Result{rs: rs, cols: cols, maxRows: maxRows, maxBytes: maxBytes}
 	if len(cols) == 0 {
 		var rowCount int64
 		for rs.Next() {
@@ -8556,19 +6392,8 @@ func newResultWithLimit(rs *exec.ResultSet, cols []string, buf *exec.IndexBuffer
 	return r
 }
 
-// newWriteResult is newResultWithLimit for write (autocommit) queries. In
-// addition to the base fields it records the constraint registry and graph so
-// that rollbackUnderBarrier can reseed the UNIQUE value-sets after undo replay
-// (#1342: phantom reservations after DELETE/rollback/SET).
-func newWriteResult(rs *exec.ResultSet, cols []string, buf *exec.IndexBuffer, idxMgr *index.Manager, tx *txn.Tx[string, float64], maxRows, maxBytes int64, reg *exec.ConstraintRegistry, g *lpg.Graph[string, float64]) *Result {
-	r := newResultWithLimit(rs, cols, buf, idxMgr, tx, maxRows, maxBytes)
-	r.constraintReg = reg
-	r.g = g
-	return r
-}
-
-func newResult(rs *exec.ResultSet, cols []string, buf *exec.IndexBuffer, idxMgr *index.Manager, tx *txn.Tx[string, float64]) *Result {
-	return newResultWithLimit(rs, cols, buf, idxMgr, tx, 0, 0)
+func newResult(rs *exec.ResultSet, cols []string) *Result {
+	return newResultWithLimit(rs, cols, 0, 0)
 }
 
 // NewErrResult returns a zero-row [Result] whose [Result.Err] reports err
@@ -8581,7 +6406,7 @@ func newResult(rs *exec.ResultSet, cols []string, buf *exec.IndexBuffer, idxMgr 
 //
 // Next always returns false and Err returns err.
 func NewErrResult(err error) *Result {
-	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), nil, nil, nil, nil)
+	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), nil)
 	r.rowsErr = err
 	return r
 }
@@ -8650,44 +6475,18 @@ type lpgNodeWalker struct {
 // StreamsNodeIDs reports whether [lpgNodeWalker.NextNodeIDs] may be used instead
 // of WalkNodeIDs: a whole-graph walker on the read path at a pinned snapshot.
 func (w *lpgNodeWalker) StreamsNodeIDs() bool {
-	if pagedOf(w.g) != nil {
-		// A paged whole-graph scan is built as exec.PagedNodeScan, never as an
-		// AllNodesScan over this walker (task 3451); the Mapper cursor of
-		// NextNodeIDs does not exist there.
-		return false
-	}
-	return w.stream && w.morsel == nil && w.g.Snapshot() != nil
-}
-
-// NextNodeIDs appends to dst (up to cap(dst)) the next batch of node ids visible
-// at the walker's snapshot, in WalkNodeIDs order, advancing cur. It returns an
-// empty slice only once the walk is exhausted. Valid only when
-// [lpgNodeWalker.StreamsNodeIDs] is true.
-func (w *lpgNodeWalker) NextNodeIDs(cur *graph.MapperCursor, dst []graph.NodeID) []graph.NodeID {
-	mapper := w.g.AdjList().Mapper()
-	dst = dst[:0]
-	for len(dst) == 0 && !cur.Done() {
-		dst, *cur = mapper.AppendIDs(dst, *cur, cap(dst))
-		k := 0
-		for _, id := range dst {
-			if !w.g.IsTombstoned(id) {
-				dst[k] = id
-				k++
-			}
-		}
-		dst = dst[:k]
-	}
-	return dst
+	// A paged whole-graph scan is built as exec.PagedNodeScan, never as an
+	// AllNodesScan over this walker (task 3451); the Mapper cursor of
+	// NextNodeIDs does not exist there.
+	return false
 }
 
 // NodeIDUpperBound returns the number of ids currently interned, holes excluded:
 // an upper bound on what a streamed walk at the snapshot can yield, because every
 // id visible at the snapshot was interned before it began.
 func (w *lpgNodeWalker) NodeIDUpperBound() int {
-	if ps := pagedOf(w.g); ps != nil {
-		return w.pagedOrderHint(ps)
-	}
-	return w.g.AdjList().Mapper().Len()
+	ps := pagedOf(w.g)
+	return w.pagedOrderHint(ps)
 }
 
 // pagedOrderHint is the paged pre-sizing hint of a whole-graph walk: the
@@ -8709,10 +6508,8 @@ func (w *lpgNodeWalker) LiveOrderHint() int {
 	if w.morsel != nil {
 		return len(w.morsel)
 	}
-	if ps := pagedOf(w.g); ps != nil {
-		return w.pagedOrderHint(ps)
-	}
-	return int(w.g.LiveOrder())
+	ps := pagedOf(w.g)
+	return w.pagedOrderHint(ps)
 }
 
 // LiveNodeCount returns the exact number of live (tombstone-excluded) nodes a
@@ -8726,63 +6523,26 @@ func (w *lpgNodeWalker) LiveNodeCount() (int64, bool) {
 	if w.morsel != nil {
 		return 0, false
 	}
-	if ps := pagedOf(w.g); ps != nil {
-		// The durable counter, exact for the snapshot or declined (D24).
-		return pagedNodeCount(context.Background(), ps, "")
-	}
-	// EXACT for this query's instant, or nothing. The live count is read from
-	// the present, so a node born or removed after this read started would make
-	// the O(1) answer disagree with every other clause of the same query, which
-	// answers from the snapshot. When that is possible the pushdown declines
-	// and the scan counts — and the scan is snapshot-correct because
-	// WalkNodeIDs is (rmp #2290).
-	n, exact := w.g.LiveNodeCountExact()
-	if !exact {
-		return 0, false
-	}
-	return int64(n), true
+	ps := pagedOf(w.g)
+	// The durable counter, exact for the snapshot or declined (D24).
+	return pagedNodeCount(context.Background(), ps, "")
 }
 
-// WalkNodeIDs implements nodeWalkerIface. Tombstoned node IDs (those
-// removed via the GraphMutator's RemoveNode) are skipped so
-// AllNodesScan, count(*), and downstream scans treat deleted nodes
-// as absent. When a morsel is set, only that slice is iterated (still skipping
-// tombstones, so a morsel collected before a concurrent in-barrier tombstone
-// cannot resurrect a deleted node).
+// WalkNodeIDs implements nodeWalkerIface: every node visible at the view's
+// snapshot, or the morsel's ids when a morsel is set (task 3451). A morsel holds
+// ids its leader collected at the statement's snapshot, which does not move
+// while the statement reads, so they need no second visibility check; a
+// whole-graph walk is one kernel node scan in ascending id (page) order.
 func (w *lpgNodeWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
-	if ps := pagedOf(w.g); ps != nil {
-		// Paged engine (task 3451). A morsel holds ids its leader collected at the
-		// statement's snapshot, which does not move while the statement reads, so
-		// they need no second visibility check; a whole-graph walk is one kernel
-		// node scan in ascending id (page) order.
-		if w.morsel != nil {
-			for _, id := range w.morsel {
-				if !fn(id) {
-					return
-				}
-			}
-			return
-		}
-		pagedWalkNodeIDs(ps, fn)
-		return
-	}
 	if w.morsel != nil {
 		for _, id := range w.morsel {
-			if w.g.IsTombstoned(id) {
-				continue
-			}
 			if !fn(id) {
 				return
 			}
 		}
 		return
 	}
-	w.g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		if w.g.IsTombstoned(id) {
-			return true // skip but continue iteration
-		}
-		return fn(id)
-	})
+	pagedWalkNodeIDs(pagedOf(w.g), fn)
 }
 
 // lpgLabelWalker is the partitioned-label-scan source (#2187). It yields exactly the
@@ -8840,22 +6600,15 @@ func newLabelWalker(labelName string, labelSrc labelResolverIface) (*lpgLabelWal
 	if labelSrc == nil || labelName == "" {
 		return nil, 0, false
 	}
-	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
-		// Paged engine (task 3451): the cardinality that gates the parallel leaf is
-		// the durable counter; a declined counter keeps the serial build rather
-		// than paying a whole label scan to decide.
-		n, exact := pagedNodeCount(context.Background(), ps, labelName)
-		if !exact {
-			return nil, 0, false
-		}
-		return &lpgLabelWalker{paged: ps, label: labelName, card: int(n)}, uint64(n), true
-	}
-	bm := labelSrc.ResolveLabelBitmap(labelName)
-	if bm == nil {
+	ps := pagedOfLabelSrc(labelSrc)
+	// Paged engine (task 3451): the cardinality that gates the parallel leaf is
+	// the durable counter; a declined counter keeps the serial build rather
+	// than paying a whole label scan to decide.
+	n, exact := pagedNodeCount(context.Background(), ps, labelName)
+	if !exact {
 		return nil, 0, false
 	}
-	card := bm.GetCardinality()
-	return &lpgLabelWalker{bm: bm, card: int(card)}, card, true
+	return &lpgLabelWalker{paged: ps, label: labelName, card: int(n)}, uint64(n), true
 }
 
 // parallelScanLeaf reports whether plan is a leaf a morsel-parallel builder can anchor
@@ -8900,87 +6653,6 @@ type lpgLabelResolver struct {
 	// cancelled. Every other cancellable resolution takes its context as an
 	// argument (rmp #3010).
 	ctx context.Context //nolint:containedctx // per-statement scope, mirrors buildOpts.queryCtx
-	// memo reuses one corrected label bitmap per label for the statement this
-	// resolver serves (rmp #3011). nil disables reuse; it is set only for a read
-	// build at a pinned snapshot, where every resolution of a label describes the
-	// same instant. See [labelBitmapMemo].
-	memo *labelBitmapMemo
-}
-
-// labelBitmapMemoSlots bounds how many distinct labels one statement's memo holds.
-// A label beyond it is resolved afresh on every call, exactly as before the memo
-// existed, so the bound costs only reuse, never correctness.
-const labelBitmapMemoSlots = 4
-
-// labelBitmapMemo holds the snapshot-corrected bitmap of each label one READ
-// statement has resolved, so the statement corrects each label once (rmp #3011).
-//
-// # Why it exists
-//
-// A label scan resolves its bitmap in Init, and an Apply re-Inits its inner arm
-// once per outer row. Under MVCC churn every resolution is an O(suspects)
-// correction, so `MATCH (a:P), (b:P) RETURN count(*)` with 3 000 committed and
-// 150 000 uncommitted :P nodes corrected the :P bitmap 3 001 times and ran for
-// 2 min 21 s, measured on Apple M4 — for an answer that is the same every time.
-//
-// # Why reuse cannot change a result
-//
-// [lpg.Graph.LabelBitmapAsOfContext] answers what the reader's SNAPSHOT holds,
-// and a read statement's snapshot is fixed for its whole execution and the
-// statement writes nothing. So every resolution of one label within it is the
-// same set, and the bitmap is read-only by contract. The memo is therefore
-// enabled only for a read build with a non-nil snapshot; a present-time view
-// (rendering) or a writer's view, whose own writes move between resolutions,
-// never gets one.
-//
-// # Bounds and concurrency
-//
-// At most [labelBitmapMemoSlots] labels, held in the read build's scaffold — no
-// allocation — and released with it at the end of the statement. The mutex is
-// per statement, never global: morsel-parallel workers build and Init their
-// sub-plans concurrently against the one resolver, and the lock serialises only
-// the slot table, never a correction.
-type labelBitmapMemo struct {
-	mu  sync.Mutex
-	n   int
-	lid [labelBitmapMemoSlots]lpg.LabelID
-	bm  [labelBitmapMemoSlots]*roaring64.Bitmap
-}
-
-// get returns the memoised bitmap of lid, or nil. A nil memo holds nothing.
-func (m *labelBitmapMemo) get(lid lpg.LabelID) *roaring64.Bitmap {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range m.n {
-		if m.lid[i] == lid {
-			return m.bm[i]
-		}
-	}
-	return nil
-}
-
-// put records bm as lid's bitmap when a slot is free and returns the bitmap the
-// caller must use: the one already recorded, if a concurrent resolution got
-// there first, so every reader of the statement shares one instance.
-func (m *labelBitmapMemo) put(lid lpg.LabelID, bm *roaring64.Bitmap) *roaring64.Bitmap {
-	if m == nil {
-		return bm
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range m.n {
-		if m.lid[i] == lid {
-			return m.bm[i]
-		}
-	}
-	if m.n < labelBitmapMemoSlots {
-		m.lid[m.n], m.bm[m.n] = lid, bm
-		m.n++
-	}
-	return bm
 }
 
 // Counts returns the relationship count-store this resolver reads, or nil when
@@ -9000,12 +6672,9 @@ func (s *lpgLabelResolver) Statistics() *statsCollector {
 	if s.eng == nil {
 		return nil
 	}
-	if pagedOf(s.g) != nil {
-		// Store-backed engine (task 3458): the persisted statistics are loaded
-		// on the planner's first lookup.
-		return s.eng.pagedStatisticsCollector(s.resolverCtx())
-	}
-	return s.eng.statsCollector.Load()
+	// Store-backed engine (task 3458): the persisted statistics are loaded
+	// on the planner's first lookup.
+	return s.eng.pagedStatisticsCollector(s.resolverCtx())
 }
 
 // pagedStatistics reports whether the resolver reads a store-backed engine,
@@ -9017,16 +6686,10 @@ func (s *lpgLabelResolver) pagedStatistics() bool { return pagedOf(s.g) != nil }
 // (it never interns a new id), so it is safe on the read path; ok is false for a
 // property key that was never interned (which necessarily has no statistics).
 func (s *lpgLabelResolver) ResolvePropertyID(name string) (uint32, bool) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3458): the statistics are keyed by the store's
-		// property-key token.
-		return s.pagedTokenID(ps, record.TokenPropKey, name)
-	}
-	pid, ok := s.g.PropertyKeys().Lookup(name)
-	if !ok {
-		return 0, false
-	}
-	return uint32(pid), true
+	ps := pagedOf(s.g)
+	// Paged engine (task 3458): the statistics are keyed by the store's
+	// property-key token.
+	return s.pagedTokenID(ps, record.TokenPropKey, name)
 }
 
 // ResolveLabelBitmap implements exec.labelResolver. It cannot be cancelled; a
@@ -9044,27 +6707,10 @@ func (s *lpgLabelResolver) ResolveLabelBitmap(name string) *roaring64.Bitmap {
 // #3010). A label already resolved by this statement is answered from the memo
 // (rmp #3011).
 func (s *lpgLabelResolver) ResolveLabelBitmapContext(ctx context.Context, name string) (*roaring64.Bitmap, error) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3451): the token-index scan at the snapshot, every
-		// candidate rechecked (D9a), for the consumers that still take a bitmap.
-		return pagedLabelBitmap(ctx, ps, []string{name})
-	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return roaring64.New(), nil
-	}
-	if bm := s.memo.get(lid); bm != nil {
-		return bm, nil
-	}
-	// Through the snapshot-aware accessor, not the raw index. The index is a
-	// CANDIDATE source: it over-reports while a removal is deferred, and it
-	// under-reports nothing only because removals are deferred. See
-	// lpg/mvcc_index.go (rmp #2290).
-	bm, err := s.g.Raw().LabelBitmapAsOfContext(ctx, lid, s.g.Snapshot())
-	if err != nil {
-		return nil, err
-	}
-	return s.memo.put(lid, bm), nil
+	ps := pagedOf(s.g)
+	// Paged engine (task 3451): the token-index scan at the snapshot, every
+	// candidate rechecked (D9a), for the consumers that still take a bitmap.
+	return pagedLabelBitmap(ctx, ps, []string{name})
 }
 
 // resolverCtx returns the statement context the resolver carries, or one that
@@ -9123,17 +6769,15 @@ func (s *lpgLabelResolver) statementLabelBitmap(name string) (*roaring64.Bitmap,
 // membership. The label index over-reports while a removal is deferred, and this is
 // the only thing that filters it on the seek path.
 func (s *lpgLabelResolver) HasLabelByID(id uint64, name string) bool {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3455): the node version the snapshot sees.
-		r := pagedReader(ps)
-		ok, err := r.nodeHasLabel(id, name)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return false
-		}
-		return ok
+	ps := pagedOf(s.g)
+	// Paged engine (task 3455): the node version the snapshot sees.
+	r := pagedReader(ps)
+	ok, err := r.nodeHasLabel(id, name)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+		return false
 	}
-	return s.g.HasNodeLabelByID(graph.NodeID(id), name)
+	return ok
 }
 
 // ResolveLabelsCardinality reports the size of the labels' intersection,
@@ -9161,42 +6805,11 @@ func (s *lpgLabelResolver) ResolveLabelsCardinality(names []string) (uint64, boo
 	if len(names) < 2 {
 		return 0, false
 	}
-	if pagedOf(s.g) != nil {
-		// Paged engine (task 3458): the count store holds no conjunction count,
-		// and the paged intersection scans the first label and rechecks the
-		// others — the min-label scan's own work — so no intersection saves
-		// rows. Declining keeps the min-label plan.
-		return 0, false
-	}
-	lids := make([]lpg.LabelID, 0, len(names))
-	for _, n := range names {
-		lid, ok := s.g.Registry().Lookup(n)
-		if !ok {
-			// An unknown label makes the conjunction empty by definition.
-			return 0, true
-		}
-		lids = append(lids, lid)
-	}
-	// Through the snapshot-aware bound, NOT NodeIndex() directly: the raw
-	// intersection alone could UNDER-count for a snapshot reader, which would let
-	// the gate admit on a number below the truth (rmp #2326). The bound never
-	// under-counts.
-	n, exact, ok := s.g.Raw().LabelsCountBound(lids, s.g.Snapshot())
-	if !ok {
-		return 0, false
-	}
-	// The hybrid of [lpgLabelResolver.ResolveLabelCountPlan]: exact while the
-	// correction is cheap, so the gate decides on the figure it always had.
-	if !exact && s.g.Raw().LabelHistoryBacklog() <= planExactBacklog {
-		ctx := s.ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		if bm, err := s.ResolveLabelsBitmapContext(ctx, names); err == nil {
-			return bm.GetCardinality(), true
-		}
-	}
-	return uint64(n), true
+	// Paged engine (task 3458): the count store holds no conjunction count,
+	// and the paged intersection scans the first label and rechecks the
+	// others — the min-label scan's own work — so no intersection saves
+	// rows. Declining keeps the min-label plan.
+	return 0, false
 }
 
 // ResolveLabelsBitmap implements [exec.LabelIntersectResolver]: the set-at-a-time
@@ -9226,20 +6839,10 @@ func (s *lpgLabelResolver) ResolveLabelsBitmapContext(ctx context.Context, names
 	if len(names) == 0 {
 		return roaring64.New(), nil
 	}
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3451): the first label's token-index scan, the others
-		// rechecked per candidate.
-		return pagedLabelBitmap(ctx, ps, names)
-	}
-	ids := make([]lpg.LabelID, 0, len(names))
-	for _, n := range names {
-		lid, ok := s.g.Registry().Lookup(n)
-		if !ok {
-			return roaring64.New(), nil
-		}
-		ids = append(ids, lid)
-	}
-	return s.g.Raw().LabelsBitmapAsOfContext(ctx, ids, s.g.Snapshot())
+	ps := pagedOf(s.g)
+	// Paged engine (task 3451): the first label's token-index scan, the others
+	// rechecked per candidate.
+	return pagedLabelBitmap(ctx, ps, names)
 }
 
 // ResolveLabelCount reports the number of live nodes that carry name, read
@@ -9251,21 +6854,10 @@ func (s *lpgLabelResolver) ResolveLabelsBitmapContext(ctx context.Context, names
 // only live nodes — the exact number of rows a [exec.NodeByLabelScan] over the
 // same label would emit.
 func (s *lpgLabelResolver) ResolveLabelCount(name string) (int64, bool) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3458): the durable N(label) counter at the view's
-		// snapshot; a declined counter (D24) declines.
-		return pagedNodeCount(s.resolverCtx(), ps, name)
-	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return 0, true
-	}
-	// EXACT or nothing. The cardinality is the raw index's, and the raw index
-	// over-reports while a removal is deferred and under-reports nothing only
-	// because they ARE deferred — but a count has no object to be re-checked
-	// against, so when the bitmap would need filtering the only sound answer is
-	// to decline and let the caller count the filtered scan (rmp #2290).
-	return s.g.Raw().LabelCountExact(lid, s.g.Snapshot())
+	ps := pagedOf(s.g)
+	// Paged engine (task 3458): the durable N(label) counter at the view's
+	// snapshot; a declined counter (D24) declines.
+	return pagedNodeCount(s.resolverCtx(), ps, name)
 }
 
 // ResolveLabelCountAsOf reports the number of live nodes that carry name as of
@@ -9295,21 +6887,8 @@ func (s *lpgLabelResolver) ResolveLabelCountAsOf(name string) (int64, bool) {
 // correction (rmp #3010). A label this statement has already resolved is counted
 // from the memoised bitmap (rmp #3011).
 func (s *lpgLabelResolver) ResolveLabelCountAsOfContext(ctx context.Context, name string) (int64, bool, error) {
-	if ps := pagedOf(s.g); ps != nil {
-		return s.pagedExactLabelCount(ctx, ps, name)
-	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return 0, true, nil
-	}
-	if bm := s.memo.get(lid); bm != nil {
-		return int64(bm.GetCardinality()), true, nil
-	}
-	n, err := s.g.Raw().LabelCountAsOfContext(ctx, lid, s.g.Snapshot())
-	if err != nil {
-		return 0, false, err
-	}
-	return n, true, nil
+	ps := pagedOf(s.g)
+	return s.pagedExactLabelCount(ctx, ps, name)
 }
 
 // ResolveLabelCountPlan implements [labelPlanCounter]: the count a plan-choice site
@@ -9318,31 +6897,16 @@ func (s *lpgLabelResolver) ResolveLabelCountAsOfContext(ctx context.Context, nam
 // while the graph's history backlog is at most [planExactBacklog]; otherwise —
 // or when the statement is cancelled meanwhile — the O(1) upper bound.
 func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3458): the durable counter, or — when it declines
-		// (its RAM log was trimmed above the snapshot, D24, which is rare) — the
-		// exact count of the label's token-index scan; a scan that fails or is
-		// cancelled reports an unbounded, inexact figure.
-		n, ok, err := s.pagedExactLabelCount(s.resolverCtx(), ps, name)
-		if err != nil || !ok {
-			return math.MaxInt64, false
-		}
-		return n, true
+	ps := pagedOf(s.g)
+	// Paged engine (task 3458): the durable counter, or — when it declines
+	// (its RAM log was trimmed above the snapshot, D24, which is rare) — the
+	// exact count of the label's token-index scan; a scan that fails or is
+	// cancelled reports an unbounded, inexact figure.
+	n, ok, err := s.pagedExactLabelCount(s.resolverCtx(), ps, name)
+	if err != nil || !ok {
+		return math.MaxInt64, false
 	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return 0, true
-	}
-	raw, snap := s.g.Raw(), s.g.Snapshot()
-	if n, ok := raw.LabelCountExact(lid, snap); ok {
-		return n, true
-	}
-	if raw.LabelHistoryBacklog() <= planExactBacklog {
-		if bm, err := s.statementLabelBitmap(name); err == nil {
-			return int64(bm.GetCardinality()), true
-		}
-	}
-	return raw.LabelCountBound(lid, snap)
+	return n, true
 }
 
 // ResolveLabelCountBound reports an UPPER BOUND on the number of live nodes that
@@ -9358,19 +6922,13 @@ func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
 //
 // See [lpg.Graph.LabelCountBound] for why the bound is sound.
 func (s *lpgLabelResolver) ResolveLabelCountBound(name string) (int64, bool) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3458): the durable counter is exact; when it
-		// declines no cheap bound exists, and the sound answer is unbounded.
-		if n, ok := pagedNodeCount(s.resolverCtx(), ps, name); ok {
-			return n, true
-		}
-		return math.MaxInt64, false
+	ps := pagedOf(s.g)
+	// Paged engine (task 3458): the durable counter is exact; when it
+	// declines no cheap bound exists, and the sound answer is unbounded.
+	if n, ok := pagedNodeCount(s.resolverCtx(), ps, name); ok {
+		return n, true
 	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return 0, true
-	}
-	return s.g.Raw().LabelCountBound(lid, s.g.Snapshot())
+	return math.MaxInt64, false
 }
 
 // ResolveLabelID reports the stable interned id of name, used only to break
@@ -9380,16 +6938,10 @@ func (s *lpgLabelResolver) ResolveLabelCountBound(name string) (int64, bool) {
 // syntactic-index tie-break. The lookup is non-mutating (it never interns a new
 // id), so it is safe on the read path.
 func (s *lpgLabelResolver) ResolveLabelID(name string) (uint32, bool) {
-	if ps := pagedOf(s.g); ps != nil {
-		// Paged engine (task 3458): the store's label token, which also keys
-		// the paged statistics.
-		return s.pagedTokenID(ps, record.TokenLabel, name)
-	}
-	lid, ok := s.g.Registry().Lookup(name)
-	if !ok {
-		return 0, false
-	}
-	return uint32(lid), true
+	ps := pagedOf(s.g)
+	// Paged engine (task 3458): the store's label token, which also keys
+	// the paged statistics.
+	return s.pagedTokenID(ps, record.TokenLabel, name)
 }
 
 // parallelCountScanBuildCount counts how many times the planner has emitted the
@@ -9422,13 +6974,11 @@ func useParallelScan(walker nodeWalkerIface, bopts *buildOpts) bool {
 	if !ok {
 		return false
 	}
-	if ps := pagedOf(lw.g); ps != nil {
-		// The paged gate reads the durable node count (task 3451); a declined
-		// counter keeps the serial path.
-		n, exact := pagedNodeCount(context.Background(), ps, "")
-		return exact && n > 0 && useParallelScanForRows(uint64(n), bopts)
-	}
-	return useParallelScanForRows(lw.g.LiveOrder(), bopts)
+	ps := pagedOf(lw.g)
+	// The paged gate reads the durable node count (task 3451); a declined
+	// counter keeps the serial path.
+	n, exact := pagedNodeCount(context.Background(), ps, "")
+	return exact && n > 0 && useParallelScanForRows(uint64(n), bopts)
 }
 
 // useParallelScanForRows is [useParallelScan] against an EXPLICIT row count, for a leaf
@@ -9557,21 +7107,10 @@ func BuildPlanWithMutator(
 	// predicate against, so this path keeps the bare [expr.Eval] behaviour
 	// documented on [buildOpts] (rmp #2660).
 	//
-	// The two rmp #2814 fields are the exception, and they are NOT left at their
-	// zero value:
-	//
-	//   - indexSeek is set TRUE because the equality hash seek was never gated by
-	//     planGates at all: its only condition was `idxMgr != nil`, so it fired on
-	//     this path already. Passing false here would silently retire an access
-	//     path this entry point has always taken, which is a behaviour change #2814
-	//     is not entitled to make.
-	//   - pendingIdx is read off the mutator, because this path DOES write, its
-	//     writes DO land in the adapter's index buffer, and the seek it takes is
-	//     therefore exposed to exactly the staleness #2814 measured. Reading it
-	//     from the mutator rather than from a new parameter is why
-	//     [mutatorIndexDelta] exists.
+	// indexSeek is set TRUE because the equality hash seek was never gated by
+	// planGates: its only condition was `idxMgr != nil`.
 	return buildPlanWithMutatorFull(plan, walker, labelSrc, reg, params, mutator, nil, nil, 0, nil,
-		planGates{indexSeek: true, pendingIdx: mutatorIndexDelta(mutator, plan)}, nil, nil)
+		planGates{indexSeek: true}, nil, nil)
 }
 
 // planGates carries the ORDER-NEUTRAL planner substitutions the write-path build
@@ -9746,21 +7285,7 @@ func buildPlanWithMutatorFull(
 		}
 		return buildOperatorWrite(child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
-	// The two concrete write adapters are the only mutators whose writes are
-	// journaled for live forward traversal (rmp #2883), so only they arm it. The
-	// journal belongs to the ADAPTER, not to this bopts: every plan built against
-	// one statement's adapter must share the one journal its writes feed.
 	bopts.fresh = newFreshNodeReader(mutator)
-	switch m := mutator.(type) {
-	case *walMutatorAdapter:
-		if m.eng == nil || !m.eng.disableLiveTraversalForTest {
-			bopts.liveTopo = &m.liveTopo
-		}
-	case *lpgMutatorAdapter:
-		if m.eng == nil || !m.eng.disableLiveTraversalForTest {
-			bopts.liveTopo = &m.liveTopo
-		}
-	}
 
 	// buildWriteRoot builds a plan root that produces result columns: a
 	// ProduceResults, or a UNION / UNION ALL of such roots. Each UNION branch
@@ -10716,10 +8241,10 @@ func buildOperatorWriteRec(
 		// pattern the candidates come from that index, re-checked in full, and the
 		// probe itself declines whenever it cannot prove its answer complete for
 		// this transaction (see merge_index_probe.go).
-		prober := mergeIndexProberFor(mutator, bopts)
+		// The MERGE lookup is the paged seek with its recheck at the
+		// transaction's current snapshot (task 3455).
+		var prober exec.MergeIndexProber
 		if ps := pagedOfLabelSrc(labelSrc); ps != nil {
-			// Paged engine (task 3455): the MERGE lookup is the paged seek with its
-			// recheck at the transaction's current snapshot.
 			prober = pagedMergeProber{ps: ps}
 		}
 		searchFn, sfErr := exec.NewMergeSearchFnWithProbe(labels, props, params, mutator, mergeLabelSource(labelSrc), prober)
@@ -12828,9 +10353,8 @@ func buildOperatorRec(
 		// The paged engine (sprint 382 task 3451) scans through a kernel node
 		// cursor; a morsel walker keeps its id list, which a worker owns.
 		if lw, ok := walker.(*lpgNodeWalker); ok && lw.morsel == nil {
-			if ps := pagedOf(lw.g); ps != nil {
-				return exec.NewPagedAllNodesScan(ps), nil
-			}
+			ps := pagedOf(lw.g)
+			return exec.NewPagedAllNodesScan(ps), nil
 		}
 		return exec.NewAllNodesScan(walker), nil
 
@@ -13281,70 +10805,27 @@ func buildOperatorRec(
 		// InitInto instead of walking the adjacency. The closing hop of a cycle
 		// over its open middle hop is fused into one PagedExpandIntersect when
 		// the engine enables it (D575), as the old engine fuses it over the CSR.
-		if ps := pagedOf(g); ps != nil {
-			if fused := tryFuseCyclicIntersect(p, child, g, schema, bopts); fused != nil {
-				return fused, nil
-			}
-			pexp := exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
-				Types:         p.RelTypes,
-				RelCols:       cfg.RelCols,
-				InputCol:      fromCol,
-				Direction:     dir,
-				EmitStoredDir: cfg.EmitStoredDir,
-				EdgeIDUnread:  cfg.EdgeIDUnread,
-			})
-			if p.IntoVar != "" {
-				if intoCol, bound := schema[p.IntoVar]; bound {
-					pexp = pexp.WithExpandInto(intoCol)
-					if bopts != nil && bopts.expandIntoSeekDisabled {
-						pexp = pexp.WithExpandIntoSeek(false)
-					}
-				}
-			}
-			return pexp, nil
-		}
-		// Fused cyclic expand (#2157): when this hop closes a cycle and its child is
-		// the cycle's OPEN middle hop, the two together compute
-		// N_out(mid.From) ∩ N_in(IntoVar) — by materialising the left operand in
-		// full first. One intersecting operator computes the same set directly, so a
-		// candidate that does not close is never built into a row. Declines to nil
-		// for every shape it does not admit, leaving the plan below untouched.
+		ps := pagedOf(g)
 		if fused := tryFuseCyclicIntersect(p, child, g, schema, bopts); fused != nil {
 			return fused, nil
 		}
-		exp := exec.NewExpand(child, traversalAdjacencySource(bopts, g, p.RelTypes, dir), cfg)
-		if len(p.RelTypes) > 0 {
-			// A typed hop walks the shared type index of its pair when the engine
-			// cache holds one (rmp #3332); without it, it scans every slot.
-			exp = exp.WithRelTypeIndexSource(relTypeIndexSourceFor(bopts))
-		}
-		// Expand-into (#2206): when this hop's destination is a variable the row
-		// already carries, filter to edges landing on it INSIDE the operator instead
-		// of emitting one row per neighbour for the equality Selection above to
-		// discard. The translator records the bound variable on the IR node, so the
-		// decision needs no string parsing.
-		//
-		// The Selection above is deliberately left in place. It is now almost always
-		// redundant, but the filter admits any edge whose destination cell it cannot
-		// compare unboxed, so the operator's output stays a SUPERSET of the correct
-		// result and the Selection remains the source of truth — the same
-		// seek-superset-plus-residual-refilter discipline the range seek uses.
-		//
-		// Since #2149 the same binding also drives a SEEK rather than a filter: the
-		// operator narrows its cursor to the bound destination's contiguous run in the
-		// destination-ordered CSR, so the edge-type filter's map lookup and the
-		// cyphermorphism check are paid only on slots that can emit. The filter stays
-		// as the backstop for every cell the seek declines to resolve.
+		pexp := exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
+			Types:         p.RelTypes,
+			RelCols:       cfg.RelCols,
+			InputCol:      fromCol,
+			Direction:     dir,
+			EmitStoredDir: cfg.EmitStoredDir,
+			EdgeIDUnread:  cfg.EdgeIDUnread,
+		})
 		if p.IntoVar != "" {
 			if intoCol, bound := schema[p.IntoVar]; bound {
-				exp = exp.WithExpandInto(intoCol)
+				pexp = pexp.WithExpandInto(intoCol)
 				if bopts != nil && bopts.expandIntoSeekDisabled {
-					exp = exp.WithExpandIntoSeek(false)
+					pexp = pexp.WithExpandIntoSeek(false)
 				}
 			}
 		}
-		return exp, nil
-
+		return pexp, nil
 	case *ir.Apply:
 		// Disjoint-component reorder (#2091): when this exact Apply was chosen for
 		// a swap (order-safe + smaller inner + exact counts, decided in
@@ -13998,25 +11479,13 @@ func buildOperatorRec(
 
 		// The paged engine expands through a relationship-traversal cursor per
 		// source node, NULL-extending a row with no match (task 3453).
-		if ps := pagedOf(g); ps != nil {
-			return exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
-				Types:     p.RelTypes,
-				InputCol:  fromCol,
-				Direction: dir,
-				Optional:  true,
-			}), nil
-		}
-
-		cfg := exec.ExpandConfig{
-			Direction: dir,
+		ps := pagedOf(g)
+		return exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
+			Types:     p.RelTypes,
 			InputCol:  fromCol,
-		}
-		if len(p.RelTypes) > 0 {
-			cfg.EdgeType = p.RelTypes[0]
-			// The filter travels with the adjacency; see the Expand case above.
-		}
-		return exec.NewOptionalExpand(child, traversalAdjacencySource(bopts, g, p.RelTypes, dir), cfg), nil
-
+			Direction: dir,
+			Optional:  true,
+		}), nil
 	case *ir.ShortestPath:
 		return buildShortestPath(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 
@@ -14106,11 +11575,6 @@ func buildOperatorRec(
 		// honours MaxHops==0 as "no expansion beyond the source", which is
 		// exactly the desired semantics for *0 / *0..0 / *N..M (N>M).
 
-		edgeType := ""
-		if len(p.RelTypes) > 0 {
-			edgeType = p.RelTypes[0]
-		}
-
 		// Resolve excluded rel-variable names to row column indices via
 		// the current schema. Variables not in schema (not yet bound at
 		// this point in the plan) are silently dropped — the exec op
@@ -14126,34 +11590,16 @@ func buildOperatorRec(
 		// The paged engine (task 3454) expands through relationship-traversal
 		// cursors over the whole type set, with its state charged to the
 		// statement's memory account; no CSR pair or position table is built.
-		if ps := pagedOf(g); ps != nil {
-			return exec.NewPagedVarLengthExpand(child, ps, &exec.PagedVarLengthConfig{
-				Types:            p.RelTypes,
-				ExcludedRelCols:  excludedCols,
-				InputCol:         fromCol,
-				MinHops:          minHops,
-				MaxHops:          maxHops,
-				Direction:        dir,
-				PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
-			}), nil
-		}
-
-		cfg := exec.VarLengthConfig{
-			Direction:       dir,
-			EdgeType:        edgeType,
-			InputCol:        fromCol,
-			MinHops:         minHops,
-			MaxHops:         maxHops,
-			ExcludedRelCols: excludedCols,
-			// Decided per plan by collectPruneVLE (#2164); see vle_prune_plan.go.
+		ps := pagedOf(g)
+		return exec.NewPagedVarLengthExpand(child, ps, &exec.PagedVarLengthConfig{
+			Types:            p.RelTypes,
+			ExcludedRelCols:  excludedCols,
+			InputCol:         fromCol,
+			MinHops:          minHops,
+			MaxHops:          maxHops,
+			Direction:        dir,
 			PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
-			// Shared per cached CSR pair rather than rebuilt per execution (rmp #3328).
-			RevToFwd: revToFwdSourceFor(bopts),
-		}
-		// The filter travels with the adjacency, both resolved at execution time; see
-		// [expandAdjacencySource].
-		return exec.NewVarLengthExpand(child, traversalAdjacencySource(bopts, g, p.RelTypes, dir), &cfg), nil
-
+		}), nil
 	case *ir.NamedPath:
 		// NamedPath is a pure pass-through: build the child, then register
 		// the alternating-chain metadata so that buildIRProjection can
@@ -15018,18 +12464,6 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// The statement's memory account (rmp #3378). Scope-independent: an inner
 		// scope's breakers retain memory of the same statement.
 		memStmt: b.memStmt,
-		// The adjacency cache (rmp #2646). Keyed to graph state, not to this
-		// scope — see "Why the adjacency cache IS carried" above.
-		csrPairCache: b.csrPairCache,
-		// The statement's pair memo (rmp #3291). Scope-independent for the same
-		// reason as the cache: it is keyed to the statement's snapshot, which an
-		// inner scope of a read statement reads too.
-		csrPairMemo: b.csrPairMemo,
-		// The statement's live-traversal journal (rmp #2883). Scope-independent in
-		// the same way: it describes the statement's writes, and an inner forward
-		// traversal must see them journaled exactly as an outer one does. Absent,
-		// the inner traversal would merely keep the whole-graph build.
-		liveTopo: b.liveTopo,
 		// The labelled-count differential-test seam (rmp #2654). Carried because a
 		// control arm that stops being a control inside a subquery is not a control:
 		// the field's whole purpose is to hold for the WHOLE build, and it is
@@ -15607,30 +13041,18 @@ func tryBuildAllNodesCountScan(
 	// The paged engine (task 3451) answers from the durable count store when the
 	// counter is exact for the snapshot (D24) and counts through a node-cursor
 	// scan, or the same morsel-parallel walk, when it declines (rmp #2688).
-	if ps := pagedOf(lw.g); ps != nil {
-		pop := exec.NewPagedAllNodesCount(ps)
-		if useParallelScan(walker, bopts) {
-			gov := bopts.parallelGov
-			pop.SetParallelWalk(func() *exec.ParallelCountScan {
-				allNodesCountParallelWalkCount.Add(1)
-				src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
-				return exec.NewParallelCountScan(src, 0, gov)
-			})
-		}
-		claimCountStoreLeaf(bopts, pop)
-		return pop, true
-	}
-	op := exec.NewAllNodesCountScan(lw)
+	ps := pagedOf(lw.g)
+	pop := exec.NewPagedAllNodesCount(ps)
 	if useParallelScan(walker, bopts) {
 		gov := bopts.parallelGov
-		op.SetParallelWalk(func() *exec.ParallelCountScan {
+		pop.SetParallelWalk(func() *exec.ParallelCountScan {
 			allNodesCountParallelWalkCount.Add(1)
 			src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
 			return exec.NewParallelCountScan(src, 0, gov)
 		})
 	}
-	claimCountStoreLeaf(bopts, op)
-	return op, true
+	claimCountStoreLeaf(bopts, pop)
+	return pop, true
 }
 
 // labelCountScanBuildCount counts how many times the planner has emitted the
@@ -15764,14 +13186,10 @@ func tryBuildLabelCountScan(
 	labelCountScanBuildCount.Add(1)
 	// The paged engine (task 3451): the durable counter when exact for the
 	// snapshot (D24), a token-index scan when it declines (rmp #2688).
-	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
-		pop := exec.NewPagedLabelCount(ps, scan.Label)
-		claimCountStoreLeaf(bopts, pop)
-		return pop, true
-	}
-	op := exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc})
-	claimCountStoreLeaf(bopts, op)
-	return op, true
+	ps := pagedOfLabelSrc(labelSrc)
+	pop := exec.NewPagedLabelCount(ps, scan.Label)
+	claimCountStoreLeaf(bopts, pop)
+	return pop, true
 }
 
 // buildEagerAggregation builds the physical EagerAggregation operator from the
@@ -17513,12 +14931,6 @@ func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard *hashSeekGuard
 	return exec.NewNodeByIndexSeekAdmitting(idx, seekVal, guard.admit)
 }
 
-// tryNewHashSeek is [tryNewHashSeekGuarded] with a label check and no snapshot
-// proof.
-func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64) bool) (*exec.NodeByIndexSeek, bool) {
-	return tryNewHashSeekGuarded(sub, seekVal, &hashSeekGuard{admit: admit})
-}
-
 // tryNewHashSeekGuarded attempts to build a NodeByIndexSeek operator using sub as the
 // hash index, guarded by guard. It returns (nil, false) when sub is not a supported hash type, or
 // when seekVal's kind is incompatible with the index key type.
@@ -17636,178 +15048,6 @@ func hashIndexKind(sub index.Subscriber) (expr.Kind, bool) {
 		return expr.KindInteger, true
 	}
 	return 0, false
-}
-
-// lpgPropToExpr converts an lpg.PropertyValue to its expr.Value counterpart.
-// Unsupported kinds (PropTime, PropBytes) fall through to expr.Null.
-//
-// PropString values that begin with a SOH-range byte (0x01..0x06) are decoded
-// as temporal values, mirroring the encoding performed by
-// [cypher/exec.parseTemporalLiteral]. The tag→kind mapping is:
-//
-//	0x01 → DateValue
-//	0x02 → LocalDateTimeValue
-//	0x03 → DateTimeValue
-//	0x04 → LocalTimeValue
-//	0x05 → TimeValue
-//	0x06 → DurationValue
-//
-// When the body is malformed the value falls back to a plain StringValue
-// carrying the raw bytes; this keeps reads forward-safe in the unlikely event
-// that a legacy WAL contains a byte-collision payload.
-// nodePropsToExprMap materialises the property map of node id directly as an
-// expr.MapValue, fusing the storage read with the lpg→expr value conversion so
-// the node's properties are copied out of storage exactly once on their way to a
-// returned/wired NodeValue. It replaces the older two-step
-// NodePropertiesByID-then-rebuild idiom, which allocated a throwaway
-// map[string]lpg.PropertyValue solely to range over it once.
-//
-// The returned map is nil for a propertyless node: a nil expr.MapValue reads
-// identically to an empty one (missing-key access yields null, keys()/
-// properties() range as empty, Bolt serialises {}), so a label-only or
-// relationship-dense graph pays zero map allocations per such node. The map is
-// allocated lazily on the first present property and sized to the node's
-// property count via the two-pass-free streaming visitor.
-//
-// Isolation: the per-property conversion runs inside lpg.NodePropertiesByIDFunc
-// under the property shard's read lock, observing the same consistent snapshot
-// the previous two-step path observed; the resulting map is freshly owned by the
-// caller and aliases no graph-internal state.
-func nodePropsToExprMap(g *lpg.ReadView[string, float64], id graph.NodeID) expr.MapValue {
-	var props expr.MapValue
-	g.NodePropertiesByIDFunc(id, func(name string, pv lpg.PropertyValue) {
-		if props == nil {
-			// First present property: allocate. We do not know the exact count
-			// up front (the visitor is single-pass), but property bags are small,
-			// so a default-grown map costs at most O(log n) rehashes — far cheaper
-			// than the eliminated intermediate map.
-			props = make(expr.MapValue)
-		}
-		props[name] = lpgPropToExpr(pv)
-	})
-	return props
-}
-
-// edgePropsToExprMap builds the relationship property map for the directed edge
-// (srcKey -> dstKey) by streaming the latest-wins coalesced lpg property set
-// directly into the expr.MapValue, converting each value via lpgPropToExpr in the
-// streaming callback. It is the edge analogue of [nodePropsToExprMap] and the
-// allocation-fusing replacement for the former `rawEP := g.EdgePropertiesAsOf(..., nil);
-// m := make(expr.MapValue, len(rawEP)); for k, pv := range rawEP { m[k] =
-// lpgPropToExpr(pv) }` shape: that built a throwaway lpg map[string]PropertyValue
-// per relationship row only to copy it into the expr map. Streaming through
-// [lpg.Graph.ForEachEdgeProperty] removes that intermediate map (the second of
-// the two maps the projection allocated per row, finding M2 / #1662).
-//
-// The result is byte-identical to the prior two-step build: the streamer emits
-// the same coalesced (name, value) pairs in the same order, and writing
-// edgeProps[name] = lpgPropToExpr(pv) on each applies the identical last-write-wins
-// the map build did (lpg.Graph.ForEachEdgeProperty may visit a name more than once
-// across parallel-edge slots; the last emission is the coalesced winner). Returns
-// nil (an absent map) when the pair carries no properties, matching the old build,
-// which produced an empty map only when len(rawEP) == 0.
-//
-// Isolation: the conversion runs inside the lock-free immutable-read callback; no
-// lock is held, the resulting map is freshly owned by the caller, and it aliases
-// no graph-internal state.
-func edgePropsToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string) expr.MapValue {
-	var edgeProps expr.MapValue
-	g.ForEachEdgeProperty(srcKey, dstKey, func(name string, pv lpg.PropertyValue) {
-		if edgeProps == nil {
-			edgeProps = make(expr.MapValue, 2)
-		}
-		edgeProps[name] = lpgPropToExpr(pv)
-	})
-	return edgeProps
-}
-
-// edgePropsByHandleToExprMap builds the relationship property map of the SINGLE
-// parallel edge instance identified by handle on the directed pair
-// (srcKey -> dstKey) — the cells of its own adjacency slot (rmp #3137) — rather
-// than the latest-wins coalesced union over every parallel slot that
-// [edgePropsToExprMap] returns. Two edges (a)-[:R1 {w:10}]->(b) and
-// (a)-[:R2 {w:20}]->(b) each report their own w (rmp #1684).
-//
-// found reports whether a slot of srcKey towards dstKey carries handle. A found
-// relationship with no property returns (nil, true): an EMPTY map that is the
-// relationship's own and must never be replaced by the per-pair union, which
-// holds the properties of every parallel sibling (rmp #2705). Only found ==
-// false — handle 0, or a value whose identity no slot carries, such as the
-// positional identity of a graph without handles — leaves the caller to fall
-// back to the per-pair store.
-//
-// The values are converted with the SAME [lpgPropToExpr] as the per-pair
-// builder, so temporals stored as SOH-tagged strings decode to native temporal
-// values, and a stored PropTime / PropBytes maps to expr.Null exactly as it
-// would through the coalesced path.
-//
-// It streams the cells through the module-private read of internal/edgepropseam
-// instead of materialising the map lpg.ReadView.EdgePropertiesByHandle returns,
-// which every row paid for and discarded at once (rmp #2919).
-//
-// Isolation: it reads one adjacency entry version at g's instant and returns a
-// freshly owned map. Safe for concurrent use.
-func edgePropsByHandleToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) (props expr.MapValue, found bool) {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): handle is the relationship-record id (D6b),
-		// which names one relationship whatever its endpoints.
-		r := pagedReader(ps)
-		rv, ok, err := r.rel(handle, propsAll, nil)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return nil, false
-		}
-		return rv.Properties, ok
-	}
-	if handle == 0 {
-		return nil, false
-	}
-	m := g.AdjList().Mapper()
-	srcID, ok := m.Lookup(srcKey)
-	if !ok {
-		return nil, false
-	}
-	dstID, ok := m.Lookup(dstKey)
-	if !ok {
-		return nil, false
-	}
-	found = edgepropseam.ForEachEdgePropertyByHandle(g, srcID, dstID, handle, func(name string, pv lpg.PropertyValue) {
-		if props == nil {
-			props = make(expr.MapValue, 8)
-		}
-		props[name] = lpgPropToExpr(pv)
-	})
-	return props, found
-}
-
-// relHasHandleSlot reports whether a slot of srcKey towards dstKey carries
-// handle at g's instant: whether the relationship's properties are its own
-// slot's cells. It allocates nothing.
-func relHasHandleSlot(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) bool {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): a relationship's properties are always its
-		// own record's (D6b).
-		r := pagedReader(ps)
-		_, _, ok, err := r.relEndpoints(handle)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return false
-		}
-		return ok
-	}
-	if handle == 0 {
-		return false
-	}
-	m := g.AdjList().Mapper()
-	srcID, ok := m.Lookup(srcKey)
-	if !ok {
-		return false
-	}
-	dstID, ok := m.Lookup(dstKey)
-	if !ok {
-		return false
-	}
-	return edgepropseam.ForEachEdgePropertyByHandle[lpg.PropertyValue](g, srcID, dstID, handle, nil)
 }
 
 func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
@@ -17947,30 +15187,9 @@ func upgradeNodeIDToValue(v expr.Value, g *lpg.ReadView[string, float64]) expr.V
 	if g == nil {
 		return v
 	}
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): existence at the snapshot gates identity.
-		return pagedUpgradeNodeID(ps, v)
-	}
-	iv, ok := v.(expr.IntegerValue)
-	if !ok {
-		return v
-	}
-	id := graph.NodeID(iv)
-	// The mapper still gates identity: it distinguishes a genuine NodeID from a
-	// plain integer that merely falls in NodeID range. Exists answers it without
-	// the shard lock Resolve takes (rmp #3337). Once identity is
-	// confirmed we fetch properties and labels by NodeID, skipping the two
-	// internal external-key → NodeID lookups that NodeProperties/NodeLabels
-	// would otherwise perform — 3 Mapper ops per node collapse to 1.
-	if !g.AdjList().Mapper().Exists(id) {
-		return v
-	}
-	// Materialise the property map directly from storage into expr form — one
-	// copy out of the shard, no throwaway intermediate map. Propertyless nodes
-	// keep a nil map (see nodePropsToExprMap).
-	props := nodePropsToExprMap(g, id)
-	labels := g.NodeLabelsByID(id)
-	return expr.NodeValue{ID: uint64(id), Labels: labels, Properties: props}
+	ps := pagedOf(g)
+	// Paged engine (task 3452): existence at the snapshot gates identity.
+	return pagedUpgradeNodeID(ps, v)
 }
 
 // nodeScalarUse records, for a single bound node variable, the minimal set of
@@ -18701,147 +15920,8 @@ func lazyResolver(bopts *buildOpts, g *lpg.ReadView[string, float64]) expr.NodeR
 // newLazyNodeResolver returns the node resolver of g: the paged resolver on the
 // paged engine (task 3452), the view's otherwise.
 func newLazyNodeResolver(g *lpg.ReadView[string, float64]) expr.NodeResolver {
-	if ps := pagedOf(g); ps != nil {
-		return pagedNodeResolver{ps: ps}
-	}
-	return lazyNodeResolver{g: g}
-}
-
-// lazyRelResolver adapts a pinned [lpg.ReadView] to
-// [expr.RelationshipResolver], translating one storage-layer property value to
-// the runtime expr form on demand. One instance is created per query build (see
-// [buildOpts.relResolver]) and shared across every row and every lazily
-// materialised relationship column, so the lazy fast path pays no per-row
-// resolver allocation.
-//
-// It routes by the SAME ladder [buildEdgeProps] applies, decided once per row by
-// [relLazyRoute] and carried in the [expr.RelSource]: a bound parallel instance
-// with a by-handle entry reads THAT instance's own store, everything else reads
-// the per-pair coalesced store. The two are exclusive — there is no fallback
-// between them — so a parallel sibling's value can never leak into the answer.
-//
-// Each lookup observes the same instant the eager materialiser would, because
-// both go through the same pinned read view; the returned value aliases no
-// graph-internal mutable state (lpgPropToExpr copies every kind it converts).
-type lazyRelResolver struct {
-	g *lpg.ReadView[string, float64]
-}
-
-// RelProperty implements [expr.RelationshipResolver]. A missing key returns
-// (nil, false); the caller maps that to Null.
-//
-// Value equivalence with the eager build, per route:
-//
-//   - by-handle — [lpg.ReadView.EdgePropertyByHandle] returns exactly the cell
-//     [lpg.ReadView.EdgePropertiesByHandle] would hold under key (same entry,
-//     same slot, same snapshot reconstruction), and lpgPropToExpr is the
-//     same conversion [edgePropsByHandleToExprMap] applies to it.
-//   - per-pair — [lpg.ReadView.GetEdgeProperty] scans the same entry view with
-//     the same bound and the same latest-dst-matching-slot-wins rule that
-//     [lpg.Graph.ForEachEdgePropertyByIDAsOf] streams under, so it selects the
-//     coalesced winner [edgePropsToExprMap] would have recorded last; again the
-//     same lpgPropToExpr converts it.
-//
-// A key whose stored kind maps to Cypher null therefore yields expr.Null here
-// exactly as it would sit under that key in the eager map, so `r.k` reads null
-// either way.
-func (r lazyRelResolver) RelProperty(src expr.RelSource, key string) (expr.Value, bool) {
-	var (
-		pv lpg.PropertyValue
-		ok bool
-	)
-	if src.ByHandle {
-		pv, ok = r.g.EdgePropertyByHandle(src.StartKey, src.EndKey, src.Handle, key)
-	} else {
-		pv, ok = r.g.GetEdgeProperty(src.StartKey, src.EndKey, key)
-	}
-	if !ok {
-		return nil, false
-	}
-	return lpgPropToExpr(pv), true
-}
-
-// lazyRelResolverFor returns the per-build [expr.RelationshipResolver] for g,
-// creating and caching it on bopts on first use. When bopts is nil (call sites
-// that build a RowContext without a buildOpts) a fresh per-call resolver is
-// returned; this is the cold path and never the per-row hot path, which always
-// carries bopts. Mirrors [lazyResolver].
-func lazyRelResolverFor(bopts *buildOpts, g *lpg.ReadView[string, float64]) expr.RelationshipResolver {
-	if bopts == nil {
-		return newLazyRelResolver(g)
-	}
-	if bopts.relResolver == nil {
-		bopts.relResolver = newLazyRelResolver(g)
-	}
-	return bopts.relResolver
-}
-
-// newLazyRelResolver returns the relationship resolver of g: the paged resolver,
-// which reads the relationship record named by the source's handle, on the paged
-// engine (task 3452), the view's otherwise.
-func newLazyRelResolver(g *lpg.ReadView[string, float64]) expr.RelationshipResolver {
-	if ps := pagedOf(g); ps != nil {
-		return pagedRelResolver{ps: ps}
-	}
-	return lazyRelResolver{g: g}
-}
-
-// relLazyRoute decides whether the bound relationship may be materialised as an
-// [expr.LazyRelationshipValue] instead of a [expr.RelationshipValue] carrying a
-// freshly built property map, and returns the storage coordinates its resolver
-// needs (rmp #2388). It is the relationship counterpart of the gate
-// [upgradeNodeIDToValuePartial] applies to a node.
-//
-// # Which uses are admissible
-//
-// Only a variable whose every dereference is a scalar property read — the
-// value-key branch of [buildEdgeProps] — with NO whole-entity use and NO
-// field-extractor use:
-//
-//   - relUse nil, or needsWholeNode: the entity may escape whole, so it must be
-//     materialised whole. This is the same fail-safe [analyseNodeScalarUse]
-//     documents; the lazy value is admissible ONLY on the non-escaping
-//     expressions the scalarUse gate already restricts.
-//   - hasScalarFnNeed: id/type/startNode/endNode/labels/keys type-switch on a
-//     CONCRETE RelationshipValue, exactly as they do for a node (which is why
-//     [buildPartialNodeValueForFn] exists and returns a concrete value there).
-//   - no value key: the presence-only, keys(r) and field-extractor branches of
-//     [buildEdgeProps] already allocate nothing per row, so there is nothing to
-//     win and no reason to widen the surface.
-//
-// A co-occurring `r:TYPE` predicate (needsLabels) is admissible: the type is
-// resolved eagerly by the caller and carried on the lazy value, so
-// [expr.LazyRelationshipValue] answers a label predicate from the identical
-// string the eager value would.
-//
-// # Which storage routes are admissible
-//
-// The route must be decidable WITHOUT building the by-handle map, or the read
-// the lazy value exists to avoid has already happened. That is exactly the
-// partition [buildEdgeProps]'s ladder already makes, restated:
-//
-//   - handle bound AND a by-handle entry present — useByHandle is true
-//     regardless of the map's contents, so the route is known for free and the
-//     resolver reads the per-instance store.
-//   - no handle, or the graph never recorded a by-handle edge property — the
-//     by-handle map is provably empty (the latch's false is exact, rmp #2387),
-//     so useByHandle is false for free and the resolver reads the per-pair store.
-//   - handle bound, no by-handle entry, latch set — the ladder genuinely needs
-//     len(byHandle) > 0 to decide. Bail: the caller then takes today's eager
-//     path unchanged, including that probe.
-//
-// The latch is read under exactly the conditions [buildEdgeProps] reads it, so
-// this decision costs the same probes the eager path would have paid.
-func relLazyRoute(g *lpg.ReadView[string, float64], stKey, enKey string, fwdHandle uint64, hasByHandleEntry bool, relUse *nodeScalarUse) (expr.RelSource, bool) {
-	if relUse == nil || relUse.needsWholeNode || relUse.hasScalarFnNeed() || len(relUse.keys) == 0 {
-		return expr.RelSource{}, false
-	}
-	// The rule of [buildEdgeProps]: by handle exactly when a slot carries the
-	// handle (rmp #3137); the per-pair store otherwise.
-	if fwdHandle != 0 && (hasByHandleEntry || relHasHandleSlot(g, stKey, enKey, fwdHandle)) {
-		return expr.RelSource{StartKey: stKey, EndKey: enKey, Handle: fwdHandle, ByHandle: true}, true
-	}
-	return expr.RelSource{StartKey: stKey, EndKey: enKey}, true
+	ps := pagedOf(g)
+	return pagedNodeResolver{ps: ps}
 }
 
 // upgradeNodeIDToValuePartial is the lazy counterpart of [upgradeNodeIDToValue].
@@ -18878,27 +15958,13 @@ func upgradeNodeIDToValuePartial(v expr.Value, g *lpg.ReadView[string, float64],
 		return v
 	}
 	id := graph.NodeID(iv)
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): a lazy node over the paged resolver; the
-		// batch prefetch reads the old engine's property stream and is not used.
-		if iv < 0 || !pagedNodeExists(ps, id) {
-			return v
-		}
-		if arena != nil {
-			return arena.borrowLazy(uint64(id), lazyResolver(bopts, g))
-		}
-		return expr.NewLazyNodeValue(uint64(id), lazyResolver(bopts, g))
-	}
-	if !g.AdjList().Mapper().Exists(id) {
+	ps := pagedOf(g)
+	// Paged engine (task 3452): a lazy node over the paged resolver; the
+	// batch prefetch reads the old engine's property stream and is not used.
+	if iv < 0 || !pagedNodeExists(ps, id) {
 		return v
 	}
 	if arena != nil {
-		// Two or more property reads: one batch read backs them all (rmp
-		// #3336, node_prop_prefetch.go). Only on the arena path, whose slot
-		// holds the batch's buffers from row to row.
-		if len(use.prefetchKeys) != 0 {
-			return arena.borrowPrefetched(uint64(id), g, use.prefetchKeys)
-		}
 		return arena.borrowLazy(uint64(id), lazyResolver(bopts, g))
 	}
 	return expr.NewLazyNodeValue(uint64(id), lazyResolver(bopts, g))
@@ -18940,46 +16006,8 @@ func buildPartialNodeValueForFn(v expr.Value, g *lpg.ReadView[string, float64], 
 	if g == nil {
 		return expr.NodeValue{}, false
 	}
-	if ps := pagedOf(g); ps != nil {
-		return pagedPartialNode(ps, v, use) // task 3452
-	}
-	iv, ok := v.(expr.IntegerValue)
-	if !ok {
-		return expr.NodeValue{}, false
-	}
-	id := graph.NodeID(iv)
-	if !g.AdjList().Mapper().Exists(id) {
-		return expr.NodeValue{}, false
-	}
-	nv := expr.NodeValue{ID: uint64(id)}
-	if use.needsLabelList || use.needsLabels {
-		nv.Labels = g.NodeLabelsByID(id)
-	}
-	switch {
-	case use.needsKeyNames && len(use.keys) > 0:
-		nv.Properties = nodePropsToExprMap(g, id)
-	case use.needsKeyNames:
-		var props expr.MapValue
-		g.NodePropertiesByIDFunc(id, func(name string, _ lpg.PropertyValue) {
-			if props == nil {
-				props = make(expr.MapValue)
-			}
-			props[name] = nodeKeyNamesPlaceholder
-		})
-		nv.Properties = props
-	case len(use.keys) > 0:
-		var props expr.MapValue
-		for k := range use.keys {
-			if pv, ok := g.NodePropertyByID(id, k); ok {
-				if props == nil {
-					props = make(expr.MapValue, len(use.keys))
-				}
-				props[k] = lpgPropToExpr(pv)
-			}
-		}
-		nv.Properties = props
-	}
-	return nv, true
+	ps := pagedOf(g)
+	return pagedPartialNode(ps, v, use) // task 3452
 }
 
 // buildNodeValueFromID constructs an expr.NodeValue for a known graph NodeID,
@@ -18989,15 +16017,8 @@ func buildNodeValueFromID(id graph.NodeID, g *lpg.ReadView[string, float64]) exp
 	if g == nil {
 		return expr.NodeValue{ID: uint64(id)}
 	}
-	if ps := pagedOf(g); ps != nil {
-		return pagedNodeValue(ps, id) // node and property cursors (task 3452)
-	}
-	if !g.AdjList().Mapper().Exists(id) {
-		return expr.NodeValue{ID: uint64(id)}
-	}
-	props := nodePropsToExprMap(g, id)
-	labels := g.NodeLabelsByID(id)
-	return expr.NodeValue{ID: uint64(id), Labels: labels, Properties: props}
+	ps := pagedOf(g)
+	return pagedNodeValue(ps, id) // node and property cursors (task 3452)
 }
 
 // buildPathValueFromChainInfo reconstructs an [expr.PathValue] from the
@@ -19269,11 +16290,9 @@ type pooledRowCtx struct {
 	// buf backs the row's slots for a schema of up to rowCtxPoolMaxSchema
 	// variables. It is nil on a unit made for a wider schema, which is never
 	// pooled and whose slots [pooledRowCtx.slotsFor] allocates instead.
-	buf     *[rowCtxPoolMaxSchema]expr.Value
-	lazy    []lazyNodeSlot               // arena of reusable lazy node structs (and their batches, rmp #3336)
-	rels    []expr.LazyRelationshipValue // arena of reusable lazy relationship structs (rmp #3104)
-	used    int32                        // cursor into lazy; reset to 0 on each acquire
-	relUsed int32                        // cursor into rels; reset to 0 on each acquire
+	buf  *[rowCtxPoolMaxSchema]expr.Value
+	lazy []lazyNodeSlot // arena of reusable lazy node structs (and their batches, rmp #3336)
+	used int32          // cursor into lazy; reset to 0 on each acquire
 }
 
 // rowCtxPool recycles per-row [pooledRowCtx] units for the non-escaping
@@ -19330,7 +16349,7 @@ func acquireRowCtx(schemaLen int) *pooledRowCtx {
 		// then — but kept so the function stays correct if New is ever removed.
 		p = &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)}
 	}
-	p.used, p.relUsed = 0, 0
+	p.used = 0
 	return p
 }
 
@@ -19378,30 +16397,6 @@ func (p *pooledRowCtx) nextLazySlot() *lazyNodeSlot {
 	s := &p.lazy[p.used]
 	p.used++
 	return s
-}
-
-// borrowLazyRel is [pooledRowCtx.borrowLazy] for a relationship (rmp #3104): it
-// returns a [*expr.LazyRelationshipValue] from the unit's relationship arena,
-// rebound to the given identity, type, storage coordinates and resolver. The
-// pointer is owned by this pooledRowCtx and is valid only until the unit is
-// released; it must never escape the row it is read in, which the scalarUse gate
-// guarantees exactly as it does for a borrowed lazy node. Each relationship
-// variable in a row draws a distinct slot (the cursor advances per call within
-// one populateRowCtx pass), so two variables in one row never alias one struct.
-//
-// The slot is rebound by assigning the value [expr.NewLazyRelationshipValue]
-// builds. The constructor is inlined and its result does not escape, so the
-// assignment is a stack-to-arena copy with no heap allocation, and the rebound
-// slot is field-for-field the value the constructor returns — no second
-// construction path exists to drift from it.
-func (p *pooledRowCtx) borrowLazyRel(id uint64, relType string, src expr.RelSource, res expr.RelationshipResolver) *expr.LazyRelationshipValue {
-	if int(p.relUsed) >= len(p.rels) {
-		p.rels = append(p.rels, expr.LazyRelationshipValue{})
-	}
-	v := &p.rels[p.relUsed]
-	p.relUsed++
-	*v = *expr.NewLazyRelationshipValue(id, relType, src, res)
-	return v
 }
 
 // releaseRowCtx returns a [pooledRowCtx] acquired from [acquireRowCtx] to the
@@ -19686,109 +16681,6 @@ func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], bopts *b
 	return rels
 }
 
-// relStoredInverted reports whether the bound relationship is stored as
-// (dstID -> srcID) rather than in the row's TRAVERSAL orientation
-// (srcID -> dstID). The caller swaps the storage pair — and the emitted
-// StartID/EndID — when it says so.
-//
-// # It is the FALLBACK, not the first answer (rmp #2864)
-//
-// Since rmp #2864 this is reached only through [relStoredInvertedForHop], and
-// only for a row whose orientation the PLAN could not decide: an undirected
-// (DirBoth) hop, whose orientation is genuinely per row, or a relationship
-// variable whose name is bound by two hops that disagree about the direction.
-// A DirOut or DirIn hop answers from [edgeVarInfo.dir] and reaches none of the
-// questions below. See rel_stored_dir.go.
-//
-// [exec.Expand] emits (src, edge, dst) in traversal order and keeps no
-// direction flag, so the hydrator has to recover the stored direction itself.
-// It is asked three questions in order, each strictly more informative than
-// the one that follows, and the first that can answer wins.
-//
-//  1. The bound edge's own stable HANDLE, against the by-handle type record
-//     (rmp #2504). Cypher CREATE/MERGE always records the mandatory
-//     relationship type by-handle, so for every Cypher-written edge exactly one
-//     of the two orientations holds a record for this handle, and that
-//     orientation IS the stored one. This is a sharded map probe and allocates
-//     nothing.
-//
-//  2. TOPOLOGY, unchanged since rmp #2294 and #1630: an edge that exists in
-//     only one direction is stored in that direction. Reached for an edge with
-//     no by-handle type record — a legacy snapshot, or one built through the Go
-//     API ([lpg.Graph.AddEdgeH] plus [lpg.Graph.SetEdgeLabel], which writes the
-//     per-pair store only). ReadView.HasEdge, not AdjList().HasEdge, because the
-//     direction must be resolved AT THIS READ'S INSTANT or a relationship
-//     committed after the snapshot decides how one visible to it is rendered.
-//
-//  3. The ADJACENCY, when topology is AMBIGUOUS. That is the whole of rmp
-//     #2504: a RECIPROCAL pair — edges in both directions between the same two
-//     nodes — makes both HasEdge probes true, so question 2 cannot decide and
-//     used to fall through to the traversal orientation. On a reverse or
-//     undirected hop the traversal orientation is the INVERSE of the stored one,
-//     so every by-pair read below it — the coalesced type, the property bag,
-//     the emitted StartID/EndID — resolved to the RECIPROCAL edge while id(r),
-//     being the handle, stayed correct. Scanning the slot column for the handle
-//     answers exactly which pair owns it. It is O(deg) and therefore run last,
-//     only for a handle-less reciprocal pair, and never on the path question 1
-//     already settled.
-//
-// A handle of 0 (the no-handle sentinel) skips questions 1 and 3; such an edge
-// is indistinguishable from its reciprocal by identity, so the topology answer
-// is the only one available and the pre-#2504 behaviour is kept exactly.
-func relStoredInverted(g *lpg.ReadView[string, float64], srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64) bool {
-	if ps := pagedOf(g); ps != nil {
-		return pagedRelInverted(ps, srcID, dstID, handle) // task 3452
-	}
-	if handle != 0 {
-		if g.HasEdgeHandleLabelRecordByID(srcID, dstID, handle) {
-			return false
-		}
-		if g.HasEdgeHandleLabelRecordByID(dstID, srcID, handle) {
-			return true
-		}
-	}
-	if !g.HasEdge(srcKey, dstKey) {
-		return g.HasEdge(dstKey, srcKey)
-	}
-	if handle == 0 || !g.HasEdge(dstKey, srcKey) {
-		return false // unambiguous, or nothing left that could tell them apart
-	}
-	// Reciprocal pair with a handle but no by-handle type record: ask the slot
-	// column which pair actually owns this handle.
-	if slotHoldsHandle(g, srcID, dstID, handle) {
-		return false
-	}
-	return slotHoldsHandle(g, dstID, srcID, handle)
-}
-
-// slotHoldsHandle reports whether srcID's adjacency holds a slot to dstID
-// carrying handle at this view's instant. Returns false when the graph carries
-// no handle column at all, which leaves [relStoredInverted] on its topology
-// answer.
-func slotHoldsHandle(g *lpg.ReadView[string, float64], srcID, dstID graph.NodeID, handle uint64) bool {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): the relationship record of handle is stored
-		// srcID -> dstID.
-		r := pagedReader(ps)
-		src, dst, ok, err := r.relEndpoints(handle)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return false
-		}
-		return ok && src == uint64(srcID) && dst == uint64(dstID)
-	}
-	ev := g.EntryView(srcID)
-	if ev.Handles == nil {
-		return false
-	}
-	for i, nb := range ev.Neighbours {
-		if nb == dstID && i < len(ev.Handles) && ev.Handles[i] == handle {
-			return true
-		}
-	}
-	return false
-}
-
 // buildRelationshipValueFromRow reconstructs a [expr.RelationshipValue] from
 // the (srcCol, edgeCol, dstCol) triplet emitted by the [exec.Expand]
 // operator. The edge type and Properties are looked up on the live graph
@@ -19858,136 +16750,11 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 	// Paged engine (task 3452): the edge cell is the relationship-record id
 	// (D6b); endpoints, type and properties come from the record, so no stored
 	// orientation has to be recovered and no slot or handle is read.
-	if ps := pagedOf(g); ps != nil {
-		if edgeIDVal < 0 {
-			return nil, false
-		}
-		return pagedRelValue(ps, uint64(edgeIDVal), srcID, dstID, edgeType, relUse), true
+	ps := pagedOf(g)
+	if edgeIDVal < 0 {
+		return nil, false
 	}
-	var edgeProps expr.MapValue
-	storageStart, storageEnd := srcID, dstID
-	if g != nil {
-		srcKey, srcResolved := g.AdjList().Mapper().Resolve(graph.NodeID(srcID))
-		dstKey, dstResolved := g.AdjList().Mapper().Resolve(graph.NodeID(dstID))
-		if srcResolved && dstResolved {
-			// Determine the stored direction by TOPOLOGY, not by whether the
-			// edge carries labels/properties. The forward pass covers a
-			// directed expansion or the forward pass of an undirected one; the
-			// reverse pass covers the undirected reverse hop, where storage
-			// holds the edge as (dstKey -> srcKey). Recording the inverted
-			// storage direction lets the PathValue renderer (which compares
-			// rel.StartID against the path's preceding node) emit `<-[…]-` for
-			// the reverse hop — Match6 [12]/[13]. Using HasEdge instead of the
-			// prior "empty labels AND props" probe keeps the direction correct
-			// for an UNLABELLED, PROPERTY-LESS edge (which the old probe
-			// defaulted to forward) and, crucially, lets the property fetch be
-			// skipped (#1630) without losing the direction signal.
-			stKey, enKey := srcKey, dstKey
-			// stID/enID are the NodeIDs of stKey/enKey. The Mapper is an
-			// append-only bijection (an interned key never changes id), so the
-			// ids that just Resolved to srcKey/dstKey ARE what Lookup(srcKey) /
-			// Lookup(dstKey) would return: the ID-keyed label reads below are
-			// the key-keyed ones minus two Mapper lookups each (rmp #3080).
-			stID, enID := graph.NodeID(srcID), graph.NodeID(dstID)
-			// The row's edge id IS the stable handle since rmp #2317, so it is
-			// recovered BEFORE the orientation decision below, which consults it.
-			fwdHandle := uint64(edgeIDVal)
-			if relStoredInvertedForHop(row, meta, g, graph.NodeID(srcID), graph.NodeID(dstID), srcKey, dstKey, fwdHandle) {
-				storageStart, storageEnd = dstID, srcID
-				stKey, enKey = dstKey, srcKey
-				stID, enID = enID, stID
-			}
-			// ets is the type set the edge's type is picked from. The per-pair
-			// union (EdgeLabelsByID, an O(deg(src)) scan of src's slot label
-			// column) is read LAST and only when neither per-instance source
-			// below answered: it used to be read first and then overwritten,
-			// unread, for every by-handle-typed (Cypher-created) edge (rmp #3080).
-			var ets []string
-			// Per-instance label override: when the CSR slot at
-			// edgeIDVal corresponds to a specific parallel CREATE,
-			// narrow the edge's type to that
-			// CREATE's label set. The per-pair property union is
-			// kept so SET / REMOVE / `r.foo` reflect the live edge
-			// state — only the type label benefits from
-			// per-instance specialisation (Match2 [6] / Match7 [29]
-			// / MatchWhere1 [11]).
-			//
-			// Stable-handle path first: since rmp #2317 the row's edge id
-			// (edgeIDVal) IS the stable per-edge handle, so the type is
-			// resolved by it directly, with no CSR position to translate.
-			// This is delete-stable: compacting a pair's neighbour slice
-			// after a parallel sibling is deleted does not move a handle.
-			// Both per-instance lookups are keyed on the STORAGE pair
-			// (stKey -> enKey), not the row's (srcKey, dstKey): for an
-			// undirected reverse hop the storage direction is inverted.
-			// A handle of 0 falls back to the pair's derived union below.
-			//
-			// fwdHandle is the SHARED disambiguator for both the type and the
-			// property resolution of this bound instance (rmp #1684): the
-			// row's stable per-edge handle, or the 0 sentinel. The type path
-			// consumes it inline below;
-			// buildEdgeProps reuses the SAME handle so r.foo / properties(r) /
-			// RETURN r report the bound edge's OWN properties rather than the
-			// latest-wins union over parallel siblings — keeping the property
-			// granularity congruent with the type granularity.
-			handled := false
-			// hasByHandleEntry reports whether the bound instance has a by-handle
-			// TYPE record (rmp #1684). Cypher CREATE/MERGE always record the
-			// (mandatory, immutable) relationship type by handle; an edge created
-			// through the public Go API (Graph.AddEdge[H]) has none, and its type
-			// is the pair's derived union. Since rmp #3137 the signal no longer
-			// routes the properties: buildEdgeProps reads the cells of the slot
-			// that carries fwdHandle, an empty set included, for a Go-API
-			// relationship as for a Cypher one. len(perHandle) > 0 captures it here.
-			hasByHandleEntry := false
-			if fwdHandle != 0 {
-				if perHandle := g.EdgeLabelsByHandleID(stID, enID, fwdHandle); len(perHandle) > 0 {
-					ets = perHandle
-					handled = true
-					hasByHandleEntry = true
-				}
-			}
-			// No by-handle record: the edge was not created by Cypher (every
-			// Cypher CREATE/MERGE records its mandatory type by handle), so its
-			// type is its OWN slot's column type plus the pair's overflow; the
-			// pair's union over its parallel slots is read only when no slot
-			// carries the handle (rmp #3356). The per-CREATE ordinal store is
-			// NOT consulted: only Cypher-created edges populate it, and they never
-			// reach here. Reading it by treating the handle as a forward-CSR
-			// position typed a Go-API edge as a Cypher sibling (rmp #3088).
-			//
-			// The types are streamed into the picker rather than returned as a
-			// slice: the slice was one allocation per materialised relationship,
-			// read once by pickEdgeType and dropped (rmp #3106).
-			if handled {
-				if len(ets) > 0 {
-					edgeType = pickEdgeType(ets, meta.acceptedTypes)
-				}
-			} else if t, ok := pickSlotOrPairEdgeType(g, stID, enID, fwdHandle, meta.acceptedTypes); ok {
-				edgeType = t
-			}
-			// Lazy relationship (rmp #2388): every field below is already
-			// resolved, so when the use is value-key-only the property map is
-			// the ONLY thing left to build — and the lazy value builds it never.
-			// Falls through to the eager map on every shape the gate rejects.
-			if relSrc, lazyOK := relLazyRoute(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse); lazyOK {
-				if arena != nil {
-					return arena.borrowLazyRel(uint64(edgeIDVal),
-						edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
-				}
-				return expr.NewLazyRelationshipValue(uint64(edgeIDVal),
-					edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
-			}
-			edgeProps = buildEdgeProps(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse)
-		}
-	}
-	return expr.RelationshipValue{
-		ID:         uint64(edgeIDVal),
-		StartID:    storageStart,
-		EndID:      storageEnd,
-		Type:       edgeType,
-		Properties: edgeProps,
-	}, true
+	return pagedRelValue(ps, uint64(edgeIDVal), srcID, dstID, edgeType, relUse), true
 }
 
 // resolveHopRel hydrates one variable-length / path hop into a
@@ -20053,72 +16820,24 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 	if g == nil {
 		return rel
 	}
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3452): the hop carries the relationship-record id
-		// (D6b); its record gives the stored endpoints, type and properties, so
-		// reversed and the by-handle probes are not needed. A relationship absent
-		// at the snapshot keeps the traversal-order value above.
-		r := pagedReader(ps)
-		pv, ok, err := r.rel(fwdPos, propsAll, nil)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return rel
-		}
-		if !ok {
-			return rel
-		}
-		if pv.Type == "" {
-			pv.Type = declaredType
-		}
-		return pv
-	}
-	prevKey, prevOK := g.AdjList().Mapper().Resolve(graph.NodeID(prevID))
-	dstKey, dstOK := g.AdjList().Mapper().Resolve(graph.NodeID(dstID))
-	if !prevOK || !dstOK {
+	ps := pagedOf(g)
+	// Paged engine (task 3452): the hop carries the relationship-record id
+	// (D6b); its record gives the stored endpoints, type and properties, so
+	// reversed and the by-handle probes are not needed. A relationship absent
+	// at the snapshot keeps the traversal-order value above.
+	r := pagedReader(ps)
+	pv, ok, err := r.rel(fwdPos, propsAll, nil)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
 		return rel
 	}
-	// The id the operator recorded IS the stable edge handle since rmp #2317. It
-	// used to be a forward-CSR position in the ENCODED traversal orientation
-	// (prevKey->dstKey, or dstKey->prevKey when the hop is flagged reversed), which
-	// had to be resolved in that orientation because only there did the position
-	// index the real arc. A handle needs no orientation: csr.BuildReverse gives one
-	// handle to both directions of one logical edge.
-	fwdHandle := fwdPos
-
-	// The reported endpoints and the type/property lookup follow the edge's
-	// CREATE-direction storage pair. For a DIRECTED edge that is the encoded
-	// orientation; for an UNDIRECTED edge the search may have recorded EITHER of
-	// the two symmetric arcs, but the per-instance type and properties live under
-	// the single CREATE-direction pair. Pick the orientation whose by-handle
-	// store actually carries this handle; without this an undirected reverse hop
-	// renders an empty type (#1785). The probe leaves a directed edge untouched.
-	stKey, enKey := prevKey, dstKey
-	if reversed {
-		stKey, enKey = dstKey, prevKey
+	if !ok {
+		return rel
 	}
-	stID, enID := prevID, dstID
-	if reversed {
-		stID, enID = dstID, prevID
+	if pv.Type == "" {
+		pv.Type = declaredType
 	}
-	if fwdHandle != 0 {
-		swKey, swEn := enKey, stKey
-		hereByHandle := len(g.EdgeLabelsByHandle(stKey, enKey, fwdHandle)) > 0
-		thereByHandle := len(g.EdgeLabelsByHandle(swKey, swEn, fwdHandle)) > 0
-		if !hereByHandle && thereByHandle {
-			stKey, enKey = swKey, swEn
-			stID, enID = enID, stID
-		}
-	}
-	rel.StartID, rel.EndID = stID, enID
-
-	// The hop's own type: its by-handle record, else its own slot's column type
-	// and the pair's overflow, never a parallel sibling's (rmp #3356).
-	typ, hasByHandleEntry, typed := instanceEdgeType(g, graph.NodeID(stID), graph.NodeID(enID), fwdHandle, accepted)
-	if typed {
-		rel.Type = typ
-	}
-	rel.Properties = buildEdgeProps(g, stKey, enKey, fwdHandle, hasByHandleEntry, nil)
-	return rel
+	return pv
 }
 
 // pathHopStoredInverted reports whether the edge a named-path hop bound, identified
@@ -20147,16 +16866,8 @@ func pathHopStoredInverted(g *lpg.ReadView[string, float64], prevID, dstID, hand
 	if g == nil {
 		return false
 	}
-	if ps := pagedOf(g); ps != nil {
-		return pagedRelInverted(ps, graph.NodeID(prevID), graph.NodeID(dstID), handle) // task 3452
-	}
-	mapper := g.AdjList().Mapper()
-	prevKey, prevOK := mapper.Resolve(graph.NodeID(prevID))
-	dstKey, dstOK := mapper.Resolve(graph.NodeID(dstID))
-	if !prevOK || !dstOK {
-		return false
-	}
-	return relStoredInverted(g, graph.NodeID(prevID), graph.NodeID(dstID), prevKey, dstKey, handle)
+	ps := pagedOf(g)
+	return pagedRelInverted(ps, graph.NodeID(prevID), graph.NodeID(dstID), handle) // task 3452
 }
 
 // relPresencePlaceholder is the non-null sentinel stamped under a presence-only
@@ -20167,161 +16878,6 @@ func pathHopStoredInverted(g *lpg.ReadView[string, float64], prevID, dstID, hand
 // presence-eligibility invariant guarantees the only reader is the IS NULL /
 // IS NOT NULL operator) and never escapes into a result row.
 var relPresencePlaceholder = expr.BoolValue(true)
-
-// buildEdgeProps materialises the property map for a relationship value over the
-// post-direction-probe storage endpoints (stKey -> enKey, the C10 endpoints). The
-// shape of the map is dictated by how the bound relationship variable is used,
-// captured in relUse, so the allocation matches the demand:
-//
-//   - relUse nil, needsWholeNode, or ANY value key (use.keys) — the full coalesced
-//     property map, byte-identical to the original inline build (C5), because the
-//     entity may escape whole or a real property value is read.
-//   - field-extractor only (#1659: id/type/startNode/endNode over the relationship,
-//     and nothing else) — NO property map (nil): those functions read only
-//     ID/Type/StartID/EndID, never a property, so building the map is pure waste.
-//   - keys(r) only (#1659) — a KEY-NAMES map: every property key the kind-gated
-//     view exposes, each under [relPresencePlaceholder], with NO value boxing.
-//     fnKeys reads only the map's keys, so the placeholder values never escape.
-//   - presence-only (#1638: r.k IS [NOT] NULL and no value key) — a placeholder
-//     map for exactly the present presence keys, resolved via
-//     [lpg.Graph.EdgeHasProperty]; absent keys are omitted so IS NULL sees null.
-//
-// fwdHandle disambiguates parallel edges (rmp #1684). When a slot of the pair
-// carries fwdHandle (rmp #3137), the row's bound relationship is a SPECIFIC
-// parallel instance and every branch sources from the cells of that ONE slot
-// ([edgePropsByHandleToExprMap]) instead of the latest-wins coalesced union over
-// all parallel slots, so r.foo / properties(r) / RETURN r / keys(r) /
-// r.k IS [NOT] NULL all report THAT edge's own state — congruent with the
-// already-per-instance type(r). A zero-property parallel edge reads its own
-// empty slot and correctly reports keys(r)=[] / r.x IS NULL without leaking a
-// propertied sibling's keys. This holds for a Go-API relationship as for a
-// Cypher one; hasByHandleEntry, the by-handle TYPE record, no longer routes.
-//
-// Otherwise every branch falls back to the per-pair coalesced surfaces,
-// byte-identical to the original build. The fallback covers a legacy /
-// 0-sentinel edge (fwdHandle == 0) and a handle no slot of the pair carries.
-//
-// C9 holds because, on each side of the fallback, the value map, the presence
-// test, and the key enumeration expose the same view: the slot's cells when a
-// slot carries fwdHandle (all three read the one by-handle map, kind-gated as
-// below), per-pair coalesced otherwise. In every field-extractor / presence case
-// the relationship value carries no real property value, so only the scalar/list
-// the function extracts ever escapes into a result row (#1659 / #1638).
-//
-// Kind gating on the by-handle path: [edgePropsByHandleToExprMap] runs each value
-// through lpgPropToExpr, so a stored PropTime / PropBytes is already expr.Null in
-// the map. keys(r) and the presence test therefore treat a null-mapping key as
-// ABSENT (the same rule [lpg.Graph.EdgeHasProperty]'s kindMapsToNonNullCypher
-// enforces on the per-pair path), keeping keys(r) congruent with
-// r.k IS [NOT] NULL on the bound instance.
-func buildEdgeProps(g *lpg.ReadView[string, float64], stKey, enKey string, fwdHandle uint64, hasByHandleEntry bool, relUse *nodeScalarUse) expr.MapValue {
-	// useByHandle is the single routing decision shared by all branches so the
-	// whole map, keys(r), and the presence test stay congruent. A relationship
-	// whose handle a slot carries owns that slot's cells, the one home of its
-	// properties (rmp #3137): it reads them, an empty set included, and never
-	// the per-pair union. The per-pair store serves only a slot without a
-	// handle. hasByHandleEntry, the by-handle TYPE record, no longer decides:
-	// the slot itself answers, for a Go-API relationship as for a Cypher one.
-	byHandle, useByHandle := edgePropsByHandleToExprMap(g, stKey, enKey, fwdHandle)
-	_ = hasByHandleEntry // kept in the signature: the type resolution supplies it
-	if relUse != nil && !relUse.needsWholeNode && len(relUse.keys) == 0 {
-		switch {
-		case relUse.needsKeyNames:
-			// keys(r): enumerate the key set, no value boxing.
-			if useByHandle {
-				return keyNamesFromExprMap(byHandle)
-			}
-			rawEP := g.EdgeProperties(stKey, enKey)
-			if len(rawEP) == 0 {
-				return nil
-			}
-			out := make(expr.MapValue, len(rawEP))
-			for k := range rawEP {
-				out[k] = relPresencePlaceholder
-			}
-			return out
-		case len(relUse.presenceKeys) > 0:
-			// r.k IS [NOT] NULL only (#1638): presence placeholders.
-			//
-			// The presence answer is one of only 2^N maps for a fixed key set, all
-			// of them precomputed and read-only on the nodeScalarUse (rmp #2386), so
-			// the row selects one instead of allocating one. The storage presence
-			// check per key is unchanged and still runs per row — only the container
-			// is shared. Falls back to the per-row build when the table was not
-			// interned (an empty or oversized key set).
-			if relUse.presenceMaps != nil {
-				mask := 0
-				for i, k := range relUse.presenceKeyOrder {
-					if relPresentByHandleOrPair(g, stKey, enKey, useByHandle, byHandle, k) {
-						mask |= 1 << i
-					}
-				}
-				return relUse.presenceMaps[mask]
-			}
-			var out expr.MapValue
-			for k := range relUse.presenceKeys {
-				if relPresentByHandleOrPair(g, stKey, enKey, useByHandle, byHandle, k) {
-					if out == nil {
-						out = make(expr.MapValue, len(relUse.presenceKeys))
-					}
-					out[k] = relPresencePlaceholder
-				}
-			}
-			return out
-		case relUse.hasScalarFnNeed():
-			// id/type/startNode/endNode over the relationship: no property read.
-			return nil
-		}
-	}
-	// Whole-relationship / value-key path (needsWholeNode or use.keys). With a
-	// disambiguating by-handle entry, the bound instance's own properties (#1684);
-	// else the full coalesced property map, byte-identical to the original inline
-	// build (C5). Streaming the per-pair values straight into the expr map keeps
-	// the transient lpg map[string]PropertyValue the two-step build allocated per
-	// row gone (M2 / #1662); #1659's field-extractor partial paths above are
-	// unaffected.
-	if useByHandle {
-		return byHandle
-	}
-	return edgePropsToExprMap(g, stKey, enKey)
-}
-
-// keyNamesFromExprMap projects a value map to a keys(r)-shaped KEY-NAMES map:
-// every key whose value is non-null, each under [relPresencePlaceholder] with no
-// value boxing. A key whose value is expr.Null is dropped, so a property that
-// maps to Cypher null (a stored temporal / bytes value) is absent from keys(r) —
-// congruent with [lpg.Graph.EdgeHasProperty]'s kind gating and with the presence
-// test (rmp #1684). Returns nil (an absent map) when no key survives.
-func keyNamesFromExprMap(m expr.MapValue) expr.MapValue {
-	if len(m) == 0 {
-		return nil
-	}
-	var out expr.MapValue
-	for k, v := range m {
-		if expr.IsNull(v) {
-			continue
-		}
-		if out == nil {
-			out = make(expr.MapValue, len(m))
-		}
-		out[k] = relPresencePlaceholder
-	}
-	return out
-}
-
-// relPresentByHandleOrPair reports whether key k reads back as a NON-NULL Cypher
-// value on the bound relationship. When useByHandle holds (byHandle is the bound
-// instance's converted map) it tests THAT edge's own value — present iff the key
-// is in the map and not expr.Null — so a parallel sibling's value never leaks
-// into the answer (rmp #1684). Otherwise it defers to the per-pair kind-gated
-// fast path [lpg.Graph.EdgeHasProperty], byte-identical to the prior behaviour.
-func relPresentByHandleOrPair(g *lpg.ReadView[string, float64], stKey, enKey string, useByHandle bool, byHandle expr.MapValue, k string) bool {
-	if useByHandle {
-		v, ok := byHandle[k]
-		return ok && !expr.IsNull(v)
-	}
-	return g.EdgeHasProperty(stKey, enKey, k)
-}
 
 // pickEdgeType chooses the rel-type label to surface for a stored edge.
 // LPG merges parallel edges between the same endpoint pair into one entry
@@ -20911,89 +17467,14 @@ func buildIRProjection(
 							// mapper below resolves nothing there, which left a
 							// bare `RETURN r` without its type and properties, and
 							// a multi-type pattern with the declared first type.
-							if ps := pagedOf(capturedG); ps != nil {
-								if edgeIDVal < 0 {
-									return expr.Null, nil
-								}
-								if capturedCell != nil {
-									return capturedCell.setRel(edgeID, srcID, dstID, edgeType, "", "", true), nil
-								}
-								return pagedRelValue(ps, edgeID, srcID, dstID, edgeType, nil), nil
-							}
-							var edgeProps expr.MapValue
-							storageStart, storageEnd := srcID, dstID
-							// Look up the edge's labels and properties from the
-							// live graph. The previous `srcID != 0` guard
-							// silently skipped the lookup when the source
-							// node's internal ID was 0 — a valid id in
-							// sequential allocators (used by the TCK runner),
-							// which left the RelationshipValue without its
-							// Type. Closes Pattern2 [11] (TCK's first node
-							// gets id 0, so the forward path lost `:T`).
-							//
-							// When the forward direction has no labels but
-							// the reverse does, the edge is stored in the
-							// opposite direction (undirected MATCH reverse
-							// pass). Swap StartID/EndID to reflect the
-							// storage direction so the PathValue renderer
-							// emits `<-[…]-` for this hop instead of `-[…]->`
-							// (Match6 [12]/[13] direction fix).
-							if capturedG != nil {
-								srcKey, srcResolved := capturedG.AdjList().Mapper().Resolve(graph.NodeID(srcID))
-								dstKey, dstResolved := capturedG.AdjList().Mapper().Resolve(graph.NodeID(dstID))
-								if srcResolved && dstResolved {
-									// Resolve the storage direction first, then read the
-									// type and the properties from THAT pair. propSrc/
-									// propDst name the winning direction so the property
-									// map is streamed straight into the expr map (M2 /
-									// #1662), dropping the transient lpg map the prior
-									// `make`+copy allocated per row.
-									//
-									// The probe used to be "forward pair has no labels
-									// AND no properties, so try the reverse" — a test
-									// that a RECIPROCAL pair passes trivially, because
-									// the traversal pair really does hold an edge of its
-									// own. A reverse or undirected row therefore kept the
-									// traversal orientation and reported the OTHER edge
-									// of the pair (rmp #2504). [relStoredInverted] asks
-									// the bound edge's own handle instead, which is the
-									// only thing that separates the two.
-									propSrc, propDst := srcKey, dstKey
-									if relStoredInvertedForHop(row, &capturedMeta, capturedG,
-										graph.NodeID(srcID), graph.NodeID(dstID),
-										srcKey, dstKey, edgeID) {
-										propSrc, propDst = dstKey, srcKey
-										storageStart, storageEnd = dstID, srcID
-									}
-									// The bound edge's own type, never a parallel
-									// sibling's (rmp #3356).
-									t, hasByHandleEntry, typed := instanceEdgeType(capturedG,
-										graph.NodeID(storageStart), graph.NodeID(storageEnd),
-										edgeID, capturedMeta.acceptedTypes)
-									if typed {
-										edgeType = t
-									}
-									// The properties follow the SAME per-instance routing
-									// as the type: the cells of the bound edge's own slot when
-									// a slot carries its handle, the per-pair store otherwise. Reading the
-									// per-pair store unconditionally reported the coalesced
-									// value of a parallel sibling (rmp #2910).
-									if capturedCell != nil {
-										return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, propSrc, propDst, true), nil
-									}
-									edgeProps = buildEdgeProps(capturedG, propSrc, propDst, edgeID, hasByHandleEntry, nil)
-								}
+							ps := pagedOf(capturedG)
+							if edgeIDVal < 0 {
+								return expr.Null, nil
 							}
 							if capturedCell != nil {
-								return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, "", "", false), nil
+								return capturedCell.setRel(edgeID, srcID, dstID, edgeType, "", "", true), nil
 							}
-							return expr.RelationshipValue{
-								ID:         edgeID,
-								StartID:    storageStart,
-								EndID:      storageEnd,
-								Type:       edgeType,
-								Properties: edgeProps,
-							}, nil
+							return pagedRelValue(ps, edgeID, srcID, dstID, edgeType, nil), nil
 						}
 					}
 				}
@@ -22784,14 +19265,9 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
 				id := graph.NodeID(id64)
-				if ps != nil {
-					// Paged engine (task 3452): one property-cursor read.
-					if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, propName); err != nil || handled {
-						return err
-					}
-				} else if g.AdjList().Mapper().Exists(id) {
-					fillScalarProperty(dst, dstCol, g, id, propName)
-					return nil
+				// One property-cursor read (task 3452).
+				if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, propName); err != nil || handled {
+					return err
 				}
 			}
 		}
@@ -22868,14 +19344,9 @@ func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
 	if it.nodeCol < len(row) {
 		if iv, isInt := row[it.nodeCol].(expr.IntegerValue); isInt {
 			id := graph.NodeID(iv)
-			if ps := pagedOf(it.g); ps != nil {
-				// Paged engine (task 3452): one property-cursor read.
-				if handled, err := pagedFillScalarProperty(ps, dst, col, id, it.propName); err != nil || handled {
-					return err
-				}
-			} else if it.g.AdjList().Mapper().Exists(id) {
-				fillScalarProperty(dst, col, it.g, id, it.propName)
-				return nil
+			// One property-cursor read (task 3452).
+			if handled, err := pagedFillScalarProperty(pagedOf(it.g), dst, col, id, it.propName); err != nil || handled {
+				return err
 			}
 		}
 	}
@@ -22903,14 +19374,9 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 	if src.IsInt64Column(it.nodeCol) {
 		if id64, valid := src.Int64(it.nodeCol, srcRow); valid {
 			id := graph.NodeID(id64)
-			if ps := pagedOf(it.g); ps != nil {
-				// Paged engine (task 3452): one property-cursor read.
-				if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, it.propName); err != nil || handled {
-					return err
-				}
-			} else if it.g.AdjList().Mapper().Exists(id) {
-				fillScalarProperty(dst, dstCol, it.g, id, it.propName)
-				return nil
+			// One property-cursor read (task 3452).
+			if handled, err := pagedFillScalarProperty(pagedOf(it.g), dst, dstCol, id, it.propName); err != nil || handled {
+				return err
 			}
 		}
 	}
@@ -23341,30 +19807,15 @@ func parseTypedJunction(
 // the state is lent to one caller at a time, and a concurrent caller reads each
 // leaf directly.
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (D575): every property and label is read through the
-		// paged seam at the statement's snapshot. The old engine's stores are
-		// empty there, and the view's backend routing is lossy (a storage
-		// failure reads as absent, which this evaluator would decide as a
-		// drop); the seam records a read failure on the view instead, which
-		// fails the statement.
-		return func(src *exec.Chunk, row int) (keep, decided bool) {
-			return tp.evalChunk(src, row, g, ps, nil)
-		}
-	}
-	var specs []readGroupSpec
-	tp.bindReads(&specs)
-	if len(specs) == 0 {
-		return func(src *exec.Chunk, row int) (keep, decided bool) {
-			return tp.evalChunk(src, row, g, nil, nil)
-		}
-	}
-	box := newPropRowReadsBox(specs)
+	ps := pagedOf(g)
+	// Paged engine (D575): every property and label is read through the
+	// paged seam at the statement's snapshot. The old engine's stores are
+	// empty there, and the view's backend routing is lossy (a storage
+	// failure reads as absent, which this evaluator would decide as a
+	// drop); the seam records a read failure on the view instead, which
+	// fails the statement.
 	return func(src *exec.Chunk, row int) (keep, decided bool) {
-		r := box.take()
-		keep, decided = tp.evalChunk(src, row, g, nil, r)
-		box.give(r)
-		return keep, decided
+		return tp.evalChunk(src, row, g, ps, nil)
 	}
 }
 
@@ -23856,13 +20307,8 @@ func rowNodeID(row exec.Row, b *boundVar, bp *rowBindPlan) (graph.NodeID, bool) 
 	// The identity gate both node upgrades apply: an unresolved integer stays an
 	// integer in the boxed path, which the typed leaves do not model. On the
 	// paged engine (task 3452) identity is existence at the snapshot.
-	if ps := pagedOf(bp.g); ps != nil {
-		if iv < 0 || !pagedNodeExists(ps, id) {
-			return 0, false
-		}
-		return id, true
-	}
-	if !bp.g.AdjList().Mapper().Exists(id) {
+	ps := pagedOf(bp.g)
+	if iv < 0 || !pagedNodeExists(ps, id) {
 		return 0, false
 	}
 	return id, true
@@ -24284,14 +20730,9 @@ func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[str
 		if nodeCol < len(row) {
 			if iv, isInt := row[nodeCol].(expr.IntegerValue); isInt {
 				id := graph.NodeID(iv)
-				if ps != nil {
-					// Paged engine (task 3452): one property-cursor read.
-					if handled, err := pagedFillScalarProperty(ps, dst, col, id, propName); err != nil || handled {
-						return err
-					}
-				} else if g.AdjList().Mapper().Exists(id) {
-					fillScalarProperty(dst, col, g, id, propName)
-					return nil
+				// One property-cursor read (task 3452).
+				if handled, err := pagedFillScalarProperty(ps, dst, col, id, propName); err != nil || handled {
+					return err
 				}
 			}
 		}
@@ -24303,59 +20744,6 @@ func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[str
 		dst.PutValue(col, v)
 		return nil
 	}
-}
-
-// fillScalarProperty reads propName from the resolvable node id and appends it to
-// dst column col, unboxing a plain scalar and boxing everything else via the
-// canonical [lpgPropToExpr] converter (see [buildScalarPropertyFiller]).
-func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float64], id graph.NodeID, propName string) {
-	// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
-	// int64/float64 decoded from the node's property stream.
-	pv, present := g.NodePropertyScalarByID(id, propName)
-	if !present {
-		dst.PutNull(col) // absent property → NULL (matches lpgPropToExpr's miss → expr.Null)
-		return
-	}
-	switch pv.Kind() {
-	case lpg.PropInt64:
-		if v, ok := pv.Int64(); ok {
-			dst.PutInt64(col, v)
-			return
-		}
-	case lpg.PropFloat64:
-		if v, ok := pv.Float64(); ok {
-			dst.PutFloat64(col, v)
-			return
-		}
-	case lpg.PropBool:
-		if v, ok := pv.Bool(); ok {
-			dst.PutBool(col, v)
-			return
-		}
-	case lpg.PropString:
-		if s, ok := pv.String(); ok {
-			dst.PutString(col, s) // a string is always a string (rmp #3186)
-			return
-		}
-	case lpg.PropTemporal:
-		// A Date rides in the unboxed read (rmp #3307): convert it here, through
-		// the same canonical converter lpgPropToExpr uses, instead of reading the
-		// property a second time, boxed.
-		if days, ok := scalarseam.DateDays(pv); ok {
-			dst.PutValue(col, temporalprop.ToExpr(lpg.Temporal{Kind: lpg.TemporalDate, Days: days}))
-			return
-		}
-	}
-	// Another PropTemporal, PropTime, PropBytes or PropList, which the unboxed read reports by kind only:
-	// read the boxed value and convert it via the canonical converter so the sink
-	// value is byte-identical to lpgPropToExpr. Under a snapshot the second read
-	// observes the same version; either way it is one atomic read of the value.
-	bv, ok := g.NodePropertyByID(id, propName)
-	if !ok {
-		dst.PutNull(col)
-		return
-	}
-	dst.PutValue(col, lpgPropToExpr(bv))
 }
 
 // execLabelAdapter bridges labelResolverIface to the exec.labelResolver
@@ -24550,18 +20938,10 @@ func (e *Engine) runInTxSessionProfiled(ctx context.Context, sess *lpg.Session[s
 // applies is either committed or rolled back before it returns, which is what
 // lets [Engine.runInTxMergeRaceRetry] run it again.
 func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, float64], query string, params map[string]expr.Value, profile bool) (res *Result, err error) {
-	// walTx holds the store's writer registration from Begin() (below) until it
-	// is rolled back or handed to the Result for Commit/Rollback in
-	// Result.Close. It is declared here, before the recover boundary registers,
-	// so recoverWriteQueryPanic can roll it back on a panic raised anywhere
-	// after Begin — deregistering the writer, which would otherwise
-	// deadlock every future write (ACID atomicity + liveness). On the normal
-	// build-error path the explicit Rollback below still applies.
-	var walTx *txn.Tx[string, float64]
-	// A recovered panic rolls back walTx and sets err before this attempt returns,
-	// so the cypher.RunInTx.errors counter in [Engine.runInTxSessionProfiled]
-	// observes it. RunInTxAny delegates here, so it is covered transitively.
-	defer recoverWriteQueryPanic(&err, &walTx, "cypher.RunInTx", "cypher.RunInTx.panics")
+	// A recovered panic sets err before this attempt returns, so the
+	// cypher.RunInTx.errors counter in [Engine.runInTxSessionProfiled] observes
+	// it. RunInTxAny delegates here, so it is covered transitively.
+	defer recoverQueryPanic(&err, "cypher.RunInTx", "cypher.RunInTx.panics")
 	// Honour an already-cancelled/expired context before any synchronous parse,
 	// plan, or Begin work. Placed after the metrics/recover defers so a
 	// cancellation is still timed and counted (cypher.RunInTx.errors)
@@ -24636,7 +21016,6 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if profile {
 		prof = exec.NewProfiler()
 	}
-	plan := entry.plan
 
 	if err := checkParamPresence(entry.paramRefs, params); err != nil {
 		return nil, err
@@ -24657,22 +21036,6 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 		return e.runInTransactions(ctx, sess, entry, params, stmtNow)
 	}
 
-	// buf and undo are not allocated here: they ride INSIDE the mutator adapter
-	// built below (rmp #2339), which is one heap object this statement was going
-	// to pay for anyway. undo records the inverse of every in-memory mutation
-	// this write statement applies eagerly, so the live graph can be rolled back
-	// inside the barrier on a pipeline error or panic (task #1282, Atomicity);
-	// both start empty, so a write that mutates nothing (or a read misrouted
-	// here) still pays nothing.
-
-	// Historical note: store-less autocommit writes used to be serialised on the
-	// engine writer mutex so they
-	// honour the same contract an explicit transaction relies on:
-	// without it, a store-less autocommit write could race an open explicit
-	// transaction's writer-mutex hold (#1280 write-write isolation). For a
-	// WAL-backed engine lockWriter is a no-op (Begin below takes the store
-	// mutex), so the lock is taken at most once on either wiring.
-
 	// SHARED hold on the schema lock for the whole statement (rmp #2306). It does not
 	// exclude another writer — that is the point — but it does exclude a DDL, whose
 	// backfill scan and registration must not have a write land between them. See
@@ -24690,469 +21053,11 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 
 	// The paged engine runs the statement in its own storage transaction,
 	// committed or rolled back as a whole, with no undo log (task 3450).
-	if pg := pagedGraphOf(e.g); pg != nil {
-		return e.runInTxPaged(ctx, pg, sess, entry, params, prof, stmtNow)
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return nil, errNotPagedEngine
 	}
-
-	touched, stampCon := e.autocommitConstraintState()
-
-	// The WAL transaction is opened OUTSIDE the visibility barrier: BeginCtx
-	// takes the store's writer admission and must not nest under visMu. The
-	// acquire is context-aware: under write contention a caller with a
-	// deadline gets back the context error the instant ctx is cancelled or
-	// expires, instead of blocking on the lock for the holder's full duration
-	// (backpressure honoured at the engine↔txn seam, task #1301). The mutator
-	// adapter only captures references; no graph reads happen yet.
-	if e.store != nil {
-		walTx, err = e.store.BeginCtx(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	mutator, buf, undo, queryReg := e.newAutocommitMutator(walTx, touched, stampCon, stmtNow)
-
-	// THE SHARED BRACKET (rmp #2320): concurrent autocommit statements overlap and
-	// are serialised only by the per-object latches guarding each version-chain
-	// head, not by the visibility barrier.
-	//
-	// rmp #2304 made this flip first and had to revert it. Removing the barrier
-	// delivered 15.13x durable write scaling at 32 writers (267 -> 4041 commits/s)
-	// and broke atomic visibility, because the deltas a statement wrote still
-	// resolved their commit record through the graph's AMBIENT slot: every mutator
-	// reached lpg through the public API, which carried no transaction. With two
-	// brackets open the slot names whichever published last, so one statement's
-	// writes landed on two different commit records and a snapshot reader observed
-	// half a transaction — 105 942 torn observations from examples/27_concurrent_txn
-	// and 147 slot overwrites of a still-open transaction.
-	//
-	// rmp #2320 is what made the flip sound: the adapters mutate through
-	// lpg.WriteView, built from the lpg.WriteTx this closure is handed, so every
-	// version of one statement points at ONE commit record and publication stays a
-	// single atomic store however many stores the statement spanned. Exclusion made
-	// the interleaving impossible; versioning makes it unobservable.
-	r, buildErr := e.execUnderBarrier(ctx, plan, queryReg, params, mutator, buf, undo, walTx, true,
-		// Bounded by the caller's context (rmp #2306). The shared hold is uncontended
-		// against other ordinary writes but NOT against the exclusive holders — a DDL
-		// statement, or an explicit transaction holding the barrier across client
-		// think-time — and a writer queued behind one of those used to wait with its
-		// deadline ignored: measured at ten minutes against a 200 ms context.
-		func(apply func(lpg.WriteTx) error) error {
-			// Through the SESSION when the caller has one, so the commit's instant is
-			// recorded and the caller's next read waits for it (rmp #2329). The
-			// sessionless path is byte-identical to what it always did.
-			if sess != nil {
-				return sess.ApplyVersionedCtx(ctx, apply)
-			}
-			return e.g.ApplyVersionedCtx(ctx, apply)
-		}, touched, prof, newHintState(entry.hints, entry.hintJoins), nil)
-	if buildErr != nil {
-		if walTx != nil {
-			_ = walTx.Rollback()
-		}
-		// A context error here did not come from planning: it is the write bracket's
-		// bounded acquisition reporting that the caller's deadline elapsed while it was
-		// queued behind an exclusive holder (rmp #2306). Wrapping it as "build plan"
-		// would send a reader of the message to the planner for a lock problem.
-		if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("cypher: acquire write bracket: %w", buildErr)
-		}
-		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
-	}
-	// The bracket has returned, so the transaction is published: only now may the
-	// values it vacated be taken by a peer (rmp #3128). The schema gate this
-	// statement holds keeps constraint DDL out until the release has landed.
-	r.applyOwedReleases()
-	// An in-barrier WAL fsync failure rolls the write back (in-memory undo
-	// replayed, index buffer and WAL transaction rolled back, all under the
-	// barrier) and records it on commitErr: report it as a failed statement rather than
-	// hand back a Result for a write that is neither visible nor durable
-	// (#1281, Durability). The Result is discarded; its ResultSet/finalizer are
-	// harmless on the now-empty graph, but close it eagerly to release promptly.
-	//
-	// The same holds for a serialization conflict recorded by a primitive that
-	// could not report one (rmp #2354) and for a commit-time NOT NULL existence
-	// violation (#1754): each rolled the write back inside the barrier, so the
-	// statement fails instead of returning a Result.
-	if r != nil && r.commitErr != nil {
-		cErr := r.commitFailureError()
-		_ = r.Close()
-		return nil, cErr
-	}
-	if r != nil && entry.planMode == parser.PlanModeProfile {
-		// The plan-time advisories every prefixed statement carries; see
-		// [Engine.runPlanPrefixed], which attaches them for every other prefix.
-		r.notifications = withHintNotes(entry.notifications, r.notifications)
-	}
-	return r, nil
-}
-
-// autocommitConstraintState returns the commit-time constraint state an
-// autocommit write statement records: touched tracks the node keys the statement
-// creates, labels, or strips a property from, so the commit-time NOT NULL and
-// property-type checks (#1754) re-check only those nodes; it is nil when no
-// such constraint is active, so a workload with none records nothing. stampCon
-// is the per-node CONSTRAINT stamp, gated separately and more widely: a UNIQUE
-// constraint binds a label to a property just as an existence constraint does
-// (rmp #2353, #2355), but allocating touched for a UNIQUE-only schema would put
-// the commit-time existence scan on every commit for nothing.
-func (e *Engine) autocommitConstraintState() (*touchedNodes, bool) {
-	var touched *touchedNodes
-	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
-		touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
-	}
-	stampCon := e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
-	return touched, stampCon
-}
-
-// newAutocommitMutator builds the mutator adapter of one autocommit write
-// transaction: the WAL adapter over walTx when the engine is store-backed, the
-// in-memory adapter otherwise. The counters, the index buffer, the undo log and
-// the constraint transaction live inline in the adapter (#2212, rmp #2339), and
-// queryReg is the statement-frozen "now" bound to the adapter's inline wrapper,
-// so none of them costs an allocation of its own. The adapter only captures
-// references; no graph read happens here. cbuf is left nil: it is allocated
-// lazily on the first count delta (#2082).
-func (e *Engine) newAutocommitMutator(walTx *txn.Tx[string, float64], touched *touchedNodes, stampCon bool, stmtNow time.Time) (exec.GraphMutator, *exec.IndexBuffer, *undoLog, expr.FunctionRegistry) {
-	if e.store != nil {
-		wa := &walMutatorAdapter{g: e.g, tx: walTx, touched: touched, stampCon: stampCon, eng: e}
-		wa.counters = &wa.countersStore
-		wa.buf, wa.undo = &wa.bufStore, &wa.undoStore
-		wa.conTxn = &wa.conTxnStore
-		return wa, wa.buf, wa.undo, wa.nowReg.bind(e.reg, stmtNow)
-	}
-	la := &lpgMutatorAdapter{g: e.g, touched: touched, stampCon: stampCon, eng: e}
-	la.counters = &la.countersStore
-	la.buf, la.undo = &la.bufStore, &la.undoStore
-	la.conTxn = &la.conTxnStore
-	return la, la.buf, la.undo, la.nowReg.bind(e.reg, stmtNow)
-}
-
-// execUnderBarrier builds the physical operator tree for plan and runs the whole
-// statement to a materialised [Result] inside ONE write bracket supplied by the
-// caller as applyFn — the shared core of both the autocommit [Engine.RunInTx] path
-// and the explicit-transaction [ExplicitTx.Exec] path.
-//
-// THE NAME IS HISTORICAL. This used to run inside [lpg.Graph.ApplyAtomically], an
-// EXCLUSIVE visMu acquisition, and the comment here used to say that running build
-// and drain under visMu is what stops a concurrent reader observing a torn snapshot
-// and a concurrent writer growing the node space mid-build (#1077). That is no
-// longer the mechanism: both call sites now pass a SHARED bracket —
-// [lpg.Graph.ApplyInVersionedTx] for an explicit transaction and the bounded shared
-// hold of applyVersionedInstant for autocommit — so concurrent writers DO run
-// alongside this one.
-//
-// What replaced exclusion is versioning: every version the statement writes points
-// at one commit record, published with a single atomic store, so a concurrent
-// reader resolving through [mvcc.Visible] sees all of the statement or none of it
-// (rmp #2300, #2320). The shared hold that remains excludes only DDL.
-//
-// # What the bracket guarantees, and what it does not (rmp #2697)
-//
-// Enumerated because a change here is a change to the module's ACID write path.
-// Each item names the mechanism that actually supplies the guarantee — which is,
-// in every case, NOT the exclusion of writers from one another.
-//
-//   - ATOMICITY comes from the COMMIT RECORD. Every version the statement writes
-//     is stamped with the one [mvcc.TxState] minted by lpg.Graph.beginWrite, and
-//     lpg.Graph.endWrite publishes it with a single atomic store. A failed
-//     statement is unwound by the undo log (replayUndoOnPanic,
-//     [Result.rollbackUnderBarrier]) BEFORE the bracket unwinds, so a rolled-back
-//     transaction is never published. THE CONSTRAINT ON ANY FIX: the undo must
-//     complete before publication.
-//
-//   - ISOLATION comes from the PER-OBJECT VERSION CHAINS. The statement reads
-//     through [lpg.Graph.WriterViewOf] — its own transaction's view — and a
-//     write-write collision is arbitrated by the per-object latch, recorded on the
-//     transaction, and checked here as a backstop (rmp #2354). Writers are NOT
-//     serialised here and must not be: rmp #2320 established that exclusion is
-//     unnecessary once every version resolves through its own commit record.
-//
-//   - DURABILITY BEFORE VISIBILITY is the one ordering this bracket enforces
-//     directly. [Result.commitUnderBarrier] runs the WAL fsync
-//     ([txn.Tx.CommitWALOnly]) BEFORE committing the index buffer and BEFORE the
-//     bracket unwinds to publish, so THE FSYNC IS INSIDE THE BRACKET. THE
-//     CONSTRAINT ON ANY FIX: nothing may move publication ahead of the fsync — a
-//     reader must never observe a transaction a crash could erase.
-//
-//   - INDEX AND COUNT-STORE PUBLICATION ride on that same ordering: buf.Commit and
-//     cbuf.Commit run after the fsync and before the unwind, so a reader that sees
-//     a graph write sees the matching index entry and count.
-//
-//   - CATALOG STABILITY is what the shared hold is actually for. It excludes DDL
-//     (the exclusive acquisition in [lpg.Graph.ApplyAtomically]) for the
-//     statement's duration, so the plan, the index writes and the constraint
-//     checks all observe one catalog.
-//
-// # Why "inside the barrier" does not mean "serialised" (rmp #2697)
-//
-// The fsync being inside this bracket costs a durable writer nothing AGAINST OTHER
-// WRITERS, because the bracket is held SHARED and [mvcc.Gate]'s weak path is an
-// atomic add on a striped padded slot (rmp #2337), not an RWMutex. Measured, not
-// assumed: in block profiles of cypher-write-mem, mvcc-session-write and
-// dst-disk-wal at 1024 goroutines, this function's own FLAT delay is ZERO in all
-// three — its large cumulative share is that of a parent frame wrapping the whole
-// write path — and the gate appears nowhere in any of them. store/txn's writer
-// admission is an in-flight counter, not a semaphore (rmp #2306), and its
-// enter/exit pair together held under 1e-4% of blocked time on every workload
-// profiled. What the fsync IS inside that genuinely serialises is
-// store/wal's own writer mutex and group-commit condition plus store/txn's
-// apply-turn gate, which together hold ~99% of blocked time on dst-disk-wal.
-// Widening this bracket cannot move any of them.
-//
-// The re-entrancy constraint survives and is stricter than it looks: nothing inside
-// may call g.ApplyAtomically / g.ApplyVersioned, because the schema barrier
-// (visGate, an mvcc.Gate) is not re-entrant: a nested SHARED acquisition deadlocks
-// the moment an exclusive acquirer waits. (g.View, the barrier's former read side,
-// was removed by rmp #2344.)
-//
-// commit selects the transaction-finalisation behaviour:
-//
-//   - commit == true (autocommit RunInTx): the statement is its own transaction.
-//     The Result carries buf, walTx, and undo, and commitUnderBarrier runs at the
-//     end of the barrier so the WAL is fsynced FIRST and the index buffer
-//     committed (durable-then-visible, #1281), or — on a drain error or fsync
-//     failure — the undo log is replayed and the index/WAL rolled back, all
-//     inside the barrier (#1282). The caller inspects r.commitErr.
-//
-//   - commit == false (explicit-tx Exec): the statement is one of several in a
-//     larger transaction owned by an [ExplicitTx]. The eager mutations are
-//     applied (and recorded into the SHARED undo, buf, and walTx the handle
-//     owns) but NOT committed: the returned Result is a pure read-back of the
-//     materialised rows with NO transaction authority (its buf and tx are nil
-//     and its undo is unset), so closing it never commits or rolls back. The
-//     handle's Commit / Rollback finalises buf, walTx, and the accumulated undo
-//     exactly once, later. A per-statement drain error is surfaced via the
-//     Result but does NOT trigger a rollback here — the Bolt session decides
-//     whether to roll the whole transaction back (#1309).
-//
-// In BOTH modes a panic raised mid-statement is handled by replayUndoOnPanic
-// inside the barrier: it replays the (possibly multi-statement) accumulated
-// undo while visMu is still held — so no reader observes the partial
-// transaction — and re-raises so the caller's own recover (recoverWriteQueryPanic)
-// rolls back walTx, releases the writer serialisation, and converts the panic to
-// [ErrInternalPanic]. After such a panic the undo log is emptied (replay is
-// idempotent), so a subsequent handle Rollback is a clean no-op against it.
-func (e *Engine) execUnderBarrier(
-	ctx context.Context,
-	plan ir.LogicalPlan,
-	queryReg expr.FunctionRegistry,
-	params map[string]expr.Value,
-	mutator exec.GraphMutator,
-	buf *exec.IndexBuffer,
-	undo *undoLog,
-	walTx *txn.Tx[string, float64],
-	commit bool,
-	applyFn func(func(lpg.WriteTx) error) error,
-	touched *touchedNodes,
-	prof *exec.Profiler,
-	hints *hintState,
-	inTx *inTxBuild,
-) (r *Result, buildErr error) {
-	var hintNotes []Notification
-	// The bracket's own error is captured, not discarded (rmp #2306). It used to be
-	// `_ =` because the closure always returned nil and the bracket itself could not
-	// fail — every statement error travelled out through r or buildErr instead. That
-	// stopped being true once the acquisition became context-bounded: it can now
-	// return ctx's error WITHOUT running the closure at all, and discarding that
-	// yielded (nil, nil) — a caller told the statement succeeded, handed a nil Result,
-	// and panicking on the first use of it.
-	if bracketErr := applyFn(func(wtx lpg.WriteTx) error {
-		// Hand the statement's own transaction to the adapter before anything
-		// reads or writes through it, so every read the write path makes resolves
-		// through THIS transaction (rmp #2304). The adapters are built before the
-		// bracket opens — they must be, since opening it is what mints the
-		// transaction — so this is the earliest point at which the handle exists.
-		setMutatorWriteTx(mutator, wtx)
-		// The undo log needs the same handle, and for a reason the forward path does
-		// not have: an undo runs when the transaction is DOOMED, and a doomed
-		// transaction refuses further writes — so the replay has to declare itself as
-		// unwinding or every inverse is refused and the rollback applies nothing
-		// (rmp #2320, see lpg.WriteTx.EnterUndo).
-		undo.bindTx(wtx)
-		// A FAILED AUTOCOMMIT STATEMENT ENDS AS AN ABORT (rmp #2976). This bracket
-		// closes the transaction when the closure returns, and it publishes it
-		// unless it is abandoned. A published failure is a COMMIT after the snapshot
-		// of every older transaction, so first-updater-wins refuses that
-		// transaction's later write to an object the failed statement touched,
-		// although nothing it can see changed. The handled failures abandon in
-		// [Result.rollbackUnderBarrier] and on the build error below; this covers a
-		// panic, which leaves the closure without reaching either. Registered
-		// before replayUndoOnPanic, so it runs after that replay, during the same
-		// unwind. An explicit transaction's statement is excluded: its bracket does
-		// not close the transaction, and its rollback paths abandon (rmp #2973).
-		returned := false
-		if commit {
-			defer func() {
-				if !returned && !resultWALDurable(r) {
-					wtx.Abandon()
-				}
-			}()
-		}
-		// Roll the in-memory graph back BEFORE this panic leaves the barrier; see
-		// the type-level note above and replayUndoOnPanic for why this must run
-		// while visMu is still held.
-		defer replayUndoOnPanic(undo)
-		// The WRITING TRANSACTION'S OWN view (rmp #2299): as of the instant it
-		// began, plus the versions it has written itself. It applies eagerly and
-		// must see its own not-yet-published work, and until #2299 it got that
-		// by reading the PRESENT (ReadAt(nil)) — correct only while a barrier
-		// guarantees no other writer's uncommitted work can be in the present.
-		// The ts == txID branch of mvcc.Visible is what supplies the same
-		// read-your-own-writes without that guarantee. See lpg/readview.go and
-		// lpg.Graph.beginWrite.
-		//
-		// Resolved from the HANDLE rather than from the graph (rmp #2304). Under
-		// the exclusive barrier the graph's slot always named this statement's own
-		// transaction because there was no other; once two brackets overlap it
-		// names whichever published last, and a write path reading through another
-		// transaction's snapshot sees neither its own work nor a consistent graph.
-		wv := e.g.WriterViewOf(wtx)
-		// From the adapter's inline scratch when it has one, so the walker and the
-		// label resolver cost no allocation of their own (rmp #2339). The
-		// count-estimate provider (#2083) is consulted only on the read path
-		// (Engine.Run, where labelSrc carries cs); the write-path plan build never
-		// reads it, so bind leaves it nil to keep the write path's resolver lean.
-		var walker nodeWalkerIface
-		var labelSrc labelResolverIface
-		if sc := mutatorBuildScratch(mutator); sc != nil {
-			walker, labelSrc = sc.bind(wv)
-		} else {
-			walker, labelSrc = &lpgNodeWalker{g: wv}, &lpgLabelResolver{g: wv}
-		}
-		// The statement's expression-level evaluators (rmp #2660), against the
-		// SAME writer view every other read in this build resolves through, so an
-		// EXISTS { … }, a COUNT { … } or a pattern predicate written after a write
-		// clause observes the work this statement has already applied. One heap
-		// object for both, exactly as [readBuildScaffold] holds the read path's —
-		// and not reused across the statements of an explicit transaction, because
-		// the subquery evaluator memoises compiled inner operators bound to THIS
-		// statement's view.
-		var evals writeEvalScaffold
-		evals.init(ctx, e, wv, walker, labelSrc, queryReg)
-		op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, mutator, e.constraintReg, e.g.IndexManager(), e.maxCollectItems,
-			// #2229: the write path resolves `CALL db.*` from the same registry the
-			// read path uses. Shared, not snapshotted — procs.Registry is
-			// RWMutex-guarded internally.
-			e.procReg,
-			// #2225: give the write path the Engine's ORDER-NEUTRAL substitutions.
-			// Without these it planned every writing statement — including the
-			// `UNWIND … MATCH … CREATE` bulk-load idiom — with a bare label scan
-			// (part A) driving a nested-loop Cartesian product (part B).
-			// #2814: pendingIdx is built HERE, from the buffer this statement's own
-			// adapter enqueues into, and it is built at this exact point for a reason
-			// — the plan is chosen once, before any of this statement's rows flow, so
-			// what it can see is every change the EARLIER statements of this explicit
-			// transaction left unflushed. That is the whole cross-statement half of
-			// the defect. See [pendingIndexDelta] for the same-statement half, which a
-			// plan-time decision cannot reach and which the eager-application design
-			// #2814 declared out of scope would.
-			planGates{rangeSeek: e.rangeSeekEnabled, prefixSeek: e.prefixSeekEnabled,
-				minLabelScan: e.minLabelScanEnabled, bitmapIntersect: e.bitmapIntersectEnabled,
-				hashJoin: e.hashJoinEnabled, indexSeek: e.indexSeekEnabled,
-				pendingIdx:         mutatorIndexDelta(mutator, plan),
-				trustIndexSnapshot: e.trustIndexSnapshotForTest,
-				countMinLabelScan:  e.countMemoHitsForTest,
-				hints:              hints,
-				inTx:               inTx,
-				memStmt:            memtrack.FromContext(ctx)},
-			&evals, prof)
-		if berr == nil && hints != nil {
-			// The statement's unfulfilled USING hints (rmp #2165).
-			if hintNotes, berr = hints.outcome(e.hintsError); berr != nil {
-				_ = op.Close()
-			}
-		}
-		if berr != nil {
-			buildErr = berr
-			if commit {
-				// The statement fails and nothing is durable: abort (rmp #2976).
-				wtx.Abandon()
-			}
-			returned = true
-			return nil
-		}
-		rs := exec.Run(ctx, op, cols)
-		if commit {
-			// Autocommit: the Result owns the transaction and finalises it here.
-			// Use newWriteResult so that rollbackUnderBarrier can reseed the
-			// constraint registry's UNIQUE value-sets after an undo replay (#1342).
-			maxRows, maxBytes := e.maxResultRows, e.maxResultBytes
-			if inTx != nil {
-				// A batch is bounded by what the statement's earlier batches left
-				// of the result caps (rmp #3201).
-				maxRows, maxBytes = inTx.maxRows, inTx.maxBytes
-			}
-			r = newWriteResult(rs, cols, buf, e.g.IndexManager(), walTx, maxRows, maxBytes, e.constraintReg, e.g)
-			// The transaction's deferred UNIQUE releases travel with the Result, which
-			// is what commits or drops them inside the barrier (rmp #2366).
-			if h, ok := mutator.(interface {
-				ConstraintTxn() *exec.ConstraintTxn
-			}); ok {
-				r.conTxn = h.ConstraintTxn()
-			}
-			r.counters = mutatorCounters(mutator)
-			r.globalMem = e.globalMem
-			r.mem.Bind(memtrack.FromContext(ctx))
-			r.undo = undo
-			r.touched = touched
-			// Relationship count-store (#2082): take ownership of the transaction's
-			// (possibly-nil, lazily allocated) count buffer and store so
-			// commitUnderBarrier flushes them after the WAL fsync.
-			if cm, ok := mutator.(countMutator); ok {
-				r.cbuf, r.cs = cm.countState()
-			}
-			// The transaction handle, so the WAL commit below can allocate this
-			// transaction's MVCC instant before it fsyncs (rmp #2309). This is the
-			// only scope in which the handle exists.
-			r.mvccG, r.wtx = e.g, wtx
-			r.materialize()
-			attachWriteProfile(r, op, prof)
-			switch {
-			case inTx != nil && inTx.dry:
-				// The build-only batch of an IN TRANSACTIONS statement whose outer
-				// query produced no row: nothing was applied, nothing is committed.
-				r.rollbackUnderBarrier()
-			case inTx != nil:
-				// Batch applied, not yet committed: a crash here leaves the earlier
-				// batches and none of this one (rmp #3201, crash point 3).
-				crashpoint.Breakpoint("cypher.intx.batch-applied-pre-commit")
-				r.commitUnderBarrier()
-			default:
-				r.commitUnderBarrier()
-			}
-			// DROP THE HANDLE AT THE BRACKET BOUNDARY. Past this point the
-			// transaction's writeCtx is recycled, so keeping a reference would let a
-			// later path allocate through state another transaction now owns. See
-			// [Result.releaseTxHandle].
-			r.releaseTxHandle()
-			returned = true
-			return nil
-		}
-		// Explicit-tx statement: build a read-back-only Result (no buf, no tx, no
-		// undo) so closing it never commits or rolls back. The mutator still
-		// recorded every mutation into the handle's shared buf / walTx / undo, so
-		// the handle's later Commit / Rollback is authoritative. Materialise under
-		// the barrier so the statement observes a consistent snapshot and its
-		// eager writes flip visible atomically with the rest of the open tx.
-		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
-		r.globalMem = e.globalMem
-		r.mem.Bind(memtrack.FromContext(ctx))
-		r.counters = mutatorCounters(mutator)
-		r.materialize()
-		attachWriteProfile(r, op, prof)
-		return nil
-	}); bracketErr != nil {
-		// The bracket never opened, so nothing was applied and there is nothing to
-		// unwind here — the caller's own error path rolls back the WAL transaction it
-		// opened before calling us. Reported as the build error so the statement fails
-		// rather than returning a nil Result with a nil error.
-		return nil, bracketErr
-	}
-	if r != nil && len(hintNotes) > 0 {
-		r.notifications = hintNotes
-	}
-	return r, buildErr
+	return e.runInTxPaged(ctx, pg, sess, entry, params, prof, stmtNow)
 }
 
 // setMutatorWriteTx hands a write adapter the transaction its statement is
@@ -25180,15 +21085,6 @@ func attachWriteProfile(r *Result, op exec.Operator, prof *exec.Profiler) {
 	r.planMode = parser.PlanModeProfile
 }
 
-func setMutatorWriteTx(m exec.GraphMutator, wtx lpg.WriteTx) {
-	switch a := m.(type) {
-	case *lpgMutatorAdapter:
-		a.wtx = wtx
-	case *walMutatorAdapter:
-		a.wtx = wtx
-	}
-}
-
 // buildScratch is the plan-build state [Engine.execUnderBarrier] needs once per
 // statement: the node walker and the label resolver the physical builder reads
 // the graph through. Both are two-word values whose only per-statement content
@@ -25213,2966 +21109,13 @@ func (s *buildScratch) bind(wv *lpg.ReadView[string, float64]) (nodeWalkerIface,
 	return &s.walker, &s.labelSrc
 }
 
-// mutatorBuildScratch returns the plan-build scratch carried by a write adapter,
-// or nil for any other mutator — which is the read-only test stubs, and they
-// never reach [Engine.execUnderBarrier].
-//
-// Reusing it across the statements of an EXPLICIT transaction is sound because
-// the statement's operator tree never outlives its own bracket: both call sites
-// drain it to a materialised Result ([Result.materialize]) before
-// execUnderBarrier returns, and a drain stopped early by a row/byte cap
-// abandons the tree rather than resuming it. Nothing therefore reads a walker
-// bound to a superseded writer view.
-func mutatorBuildScratch(m exec.GraphMutator) *buildScratch {
-	switch a := m.(type) {
-	case *lpgMutatorAdapter:
-		return &a.buildScratch
-	case *walMutatorAdapter:
-		return &a.buildScratch
-	}
-	return nil
-}
-
-// mutatorCounters returns the write-effect counters carried by a write adapter, or nil
-// for any other mutator (#2212). Reading them off the mutator the caller already passed
-// keeps [Engine.execUnderBarrier]'s signature unchanged, and returning nil for an
-// unrecognised mutator is what makes a read-only statement report no counters at all
-// rather than an all-zero set.
-func mutatorCounters(m exec.GraphMutator) *exec.QueryCounters {
-	switch a := m.(type) {
-	case *lpgMutatorAdapter:
-		return a.counters
-	case *walMutatorAdapter:
-		return a.counters
-	default:
-		return nil
-	}
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// lpgMutatorAdapter — exec.graphMutator backed by *lpg.Graph[string,float64]
-// ─────────────────────────────────────────────────────────────────────────────
-
-// checkedLabelID returns the registry id of a label, as the uint32 an
-// [index.Change] carries, for a name the calling mutator has already passed
-// through its token gate ([lpg.CheckToken] or [txn.CheckSchemaField]) at
-// entry. [lpg.LabelRegistry.Intern] refuses only a name over
-// [lpg.MaxTokenLen], so for such a name its error is structurally nil.
-func checkedLabelID(g *lpg.Graph[string, float64], name string) uint32 {
-	id, _ := g.Registry().Intern(name) // nil: name passed the entry token gate
-	return uint32(id)
-}
-
-// checkedKeyID is [checkedLabelID] for a property key.
-func checkedKeyID(g *lpg.Graph[string, float64], name string) uint32 {
-	id, _ := g.PropertyKeys().Intern(name) // nil: name passed the entry token gate
-	return uint32(id)
-}
-
-// lpgMutatorAdapter adapts *lpg.ReadView[string, float64] to the
-// exec.graphMutator interface used by write operators.
-//
-// When buf is non-nil every mutation is also enqueued as an index.Change.
-// buf is nil for read-only adapter instances.
-//
-// The embedded mutationUndo records the inverse of each mutation when undo is
-// non-nil (write transactions via [Engine.RunInTx]), so a failed statement's
-// eager in-memory writes are rolled back inside the visibility barrier (#1282).
-// undo is nil for read-only adapter instances, making every record* a no-op.
-type lpgMutatorAdapter struct {
-	g    *lpg.Graph[string, float64]
-	buf  *exec.IndexBuffer // nil for read-only
-	undo *undoLog          // nil for read-only / non-transactional
-	// touched is the per-transaction set of node keys to re-check against NOT
-	// NULL constraints at commit (#1754). It is nil unless the engine has at
-	// least one existence constraint active, so the common path records nothing.
-	touched *touchedNodes
-	// stampCon: see [mutationUndo.stampCon] (rmp #2353/#2355).
-	stampCon bool
-	// wtx is the write transaction this statement is running as, set by
-	// [setMutatorWriteTx] the moment the bracket opens (rmp #2304). It is what
-	// the adapter's writer views ([lpgMutatorAdapter.w], [lpg.Graph.WriterViewOf])
-	// read through, so what they see is what THIS transaction can see — its own
-	// uncommitted writes included, another in-flight writer's excluded.
-	//
-	// The zero value means "no transaction", which reads the present. That is the
-	// right answer for the read-only test stubs that never open a bracket, and the
-	// wrong one inside a bracket, which is why it is set from the closure rather
-	// than defaulted anywhere.
-	wtx lpg.WriteTx
-	// eng is the owning engine, threaded so the adapter can reach the engine's
-	// relationship count-store (#2082, via [lpgMutatorAdapter.cs]) and the lazily-
-	// installed approximate statistics collector (#2097/#2098, via
-	// [lpgMutatorAdapter.statsColl]) through a SINGLE back-pointer. Folding both
-	// into eng keeps the per-statement adapter at its pre-statistics footprint (8
-	// words, one malloc size class), so carrying the statistics hook adds no
-	// write-path allocation (task #2101). It is nil on read-only test stubs, in
-	// which case cs reports no store (counts are not maintained) and statsColl
-	// reports no collector. cbuf accumulates this transaction's count deltas; for
-	// an autocommit write it starts nil and is allocated lazily on the first count
-	// delta (see [lpgMutatorAdapter.countBuf]), so a bare CREATE (:N) — which
-	// touches no edge cell — allocates none, and the autocommit Result flushes it
-	// in commitUnderBarrier; for an explicit transaction it is pre-set to the
-	// handle's shared buffer so deltas accumulate and the handle flushes once at
-	// commit.
-	eng  *Engine
-	cbuf *exec.CountBuffer
-	// counters accumulates this statement's openCypher write effects (#2212) so the
-	// engine can report what the statement ACTUALLY applied — which is what Bolt's
-	// stats metadata and the driver's ContainsUpdates need. It is allocated by the
-	// engine when it builds a write adapter and is nil on a read-only adapter, so
-	// every count site is guarded and a read path pays nothing. Plain integers, no
-	// atomics: each operator tree owns one
-	// adapter (see [exec.QueryCounters]).
-	counters *exec.QueryCounters
-	// countersStore is the inline backing store [Engine] points counters at on the
-	// write path, so per-statement counting costs NO extra allocation: the adapter is
-	// already one heap object, and the counters ride inside it. A read-only adapter
-	// leaves counters nil and never touches this field, which is what preserves the
-	// nil-means-no-write-surface contract on [Result.Counters].
-	countersStore exec.QueryCounters
-	// bufStore and undoStore are the inline backing stores the AUTOCOMMIT write
-	// path points buf and undo at, for exactly the reason countersStore exists
-	// above: the adapter is already one heap object, so the statement's index
-	// buffer and undo log ride inside it instead of costing a malloc each.
-	// Measured (rmp #2339): &exec.IndexBuffer{} and &undoLog{} were two of the
-	// three objects [Engine.runInTxSession] allocated per commit before the
-	// bracket even opened. Since both now carry their own inline element arrays,
-	// folding them in also collapses the append ladders they used to pay.
-	//
-	// An EXPLICIT transaction leaves both untouched: its buf and undo are the
-	// handle's SHARED ones, which outlive any single statement and therefore
-	// cannot live inside a per-statement adapter. See [ExplicitTx].
-	bufStore  exec.IndexBuffer
-	undoStore undoLog
-	// conTxn is the transaction's UNCOMMITTED constraint contribution: the UNIQUE
-	// values it has released and not yet committed (rmp #2366). Nil on a read-only
-	// or stub adapter, which [exec.ConstraintRegistry.ReleasePropertyValue] reads as
-	// "no transaction" and applies immediately — correct, since nothing can roll
-	// back. conTxnStore is its inline backing store on the AUTOCOMMIT path, for the
-	// same reason bufStore and undoStore are inline; an EXPLICIT transaction points
-	// conTxn at the handle's shared one, which outlives any single statement.
-	conTxn      *exec.ConstraintTxn
-	conTxnStore exec.ConstraintTxn
-	// nowReg is the inline statement-frozen-"now" function registry, bound once
-	// per statement by [nowAwareRegistry.bind]; see it for why it is not allocated.
-	nowReg nowAwareRegistry
-	// buildScratch is the inline node walker and label resolver
-	// [Engine.execUnderBarrier] binds to this statement's writer view; see
-	// [buildScratch] for why it is reused rather than allocated per statement.
-	buildScratch buildScratch
-	// countingOff pauses effect counting for a span of internal teardown; see
-	// [exec.EffectCountingSuppressor].
-	countingOff bool
-	// fresh is the per-statement set of node keys created by this adapter that
-	// have not yet gained an incident edge (#2082). A SetNodeLabel on a fresh node
-	// is INITIAL labelling — the node's contribution is captured by the later
-	// edge-typing +delta — so it must NOT be treated as a relabel (which would
-	// spuriously dirty the label's IN cells: a brand-new node has no in-edges).
-	// Populated by AddNode only when the graph already holds edges (an edgeless
-	// graph is handled by the cheaper Size()==0 fast path); an endpoint is removed
-	// when it gains an edge. Lazily allocated, so a pure node-create workload over
-	// an edgeless graph (the write benchmark) never allocates it.
-	fresh map[string]struct{}
-	// liveTopo journals this statement's adjacency-affecting writes for the live
-	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
-	// nothing for it until a live traversal begins; see [liveTopoLog].
-	liveTopo liveTopoLog
-	// written records that this statement has written a node, so a later read
-	// of a node value nested in a list or map reads its current state (rmp #3222).
-	written writtenNodes
-}
-
-// cs returns the engine's relationship count-store, or nil when the adapter has
-// no engine (a read-only test stub). It derives the store from the engine
-// back-pointer rather than caching it in a field (task #2101); the store is set
-// once at engine construction and never reassigned, so this is byte-identical to
-// the former cached field while saving one adapter word.
-// w returns the graph bound to THIS statement's write transaction — the surface
-// every mutation below goes through (rmp #2320).
-//
-// It is built per call from the two words the adapter already holds, so it costs
-// nothing: [lpg.WriteView] is a value type and does not escape. Building it here
-// rather than caching it in a field is deliberate — [setMutatorWriteTx] installs
-// wtx after the adapter is constructed, so a cached view would be built from the
-// zero transaction and would carry none.
-//
-// A zero wtx yields a view that carries no transaction, which is exactly right
-// for the read-only adapter stubs that never open a bracket.
-func (a *lpgMutatorAdapter) w() lpg.WriteView[string, float64] { return a.g.Writer(a.wtx) }
-
-// effectMark samples the statement transaction's version count before an
-// in-memory write, so [lpgMutatorAdapter.tookEffect] can tell afterwards whether
-// the write changed anything.
-//
-// # The index fan-out records effects, not requests (rmp #2989)
-//
-// A write that changes nothing — a label already present, a property set to the
-// value it holds, a removal of something absent — writes no version and holds
-// no claim, so a concurrent transaction may change the same node and commit
-// first. Its index change, fanned out at this transaction's commit, then
-// described a state the node no longer had: a SET re-indexed the value a peer
-// had replaced, a REMOVE of an absent label deleted the entry a peer's label add
-// had made. Every node label and property change this adapter enqueues is
-// therefore gated on the write having written a version, exactly as
-// [walMutatorAdapter.effectMark] gates what the WAL records (rmp #2965).
-func (a *lpgMutatorAdapter) effectMark() (mark int64, counted bool) { return a.wtx.Versions() }
-
-// tookEffect reports whether the write since effectMark changed anything. A
-// transaction without version accounting (a disarmed graph) cannot tell, so it
-// reports true and the change is enqueued, as before.
-func (a *lpgMutatorAdapter) tookEffect(mark int64, counted bool) bool {
-	if !counted {
-		return true
-	}
-	n, _ := a.wtx.Versions()
-	return n != mark
-}
-
-// constraintReg returns the engine's constraint registry, or nil when the adapter
-// has no engine (a read-only test stub). A nil registry means nothing is declared,
-// so the enforcement entry points in [exec] treat it as "no constraints" rather than
-// as a missing capability — the same contract the optional journal interface uses.
-func (a *lpgMutatorAdapter) constraintReg() *exec.ConstraintRegistry {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.constraintReg
-}
-
-func (a *lpgMutatorAdapter) cs() *count.Store {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.countStore
-}
-
-// countNodeCreated / countNodeDeleted / countRelCreated / countRelDeleted record one
-// write effect against BOTH the graph's side-effect counters — the graph-scoped totals
-// the openCypher TCK comparator reads ([lpg.Graph.SideEffectCounters]) — and this
-// statement's [exec.QueryCounters] (#2212).
-//
-// Binding the two together is the point: every existing call site already sat behind the
-// audited "was this a real change" discriminator (a re-intern is not a creation, but
-// re-creating a tombstoned key is).
-// Routing both counter families through one helper per effect means the per-statement
-// counts cannot drift from the counts the TCK already verifies, and no site can be
-// missed by omission.
-//
-// a.counters is nil on a read-only adapter, so a read path pays one nil check.
-// countPropertySet records one property WRITE (#2212). openCypher counts a property
-// assignment as the +properties side effect, and Bolt reports it as properties-set.
-// Called only after the underlying set succeeded, so a schema-rejected write counts
-// nothing.
-// SuppressEffectCounting implements [exec.EffectCountingSuppressor]: it pauses
-// write-effect counting so a DELETE's internal label/property teardown is not reported
-// as user-visible -labels / -properties. The node and relationship counters are
-// deliberately NOT gated on it — a delete's -nodes and -relationships ARE the effects
-// openCypher declares.
-func (a *lpgMutatorAdapter) SuppressEffectCounting(on bool) { a.countingOff = on }
-
-func (a *lpgMutatorAdapter) countPropertySet() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.PropertiesSet++
-	}
-}
-
-// countPropertyRemoved records one property REMOVAL — openCypher's -properties, a
-// distinct side effect there (`REMOVE n.num` declares `-properties 1` in
-// cypher/tck/features/clauses/remove/Remove1.feature). Callers must invoke it only when
-// the property was actually PRESENT and the removal wrote a version, because removing an
-// absent property is a no-op that counts nothing and a refused removal removed nothing
-// (rmp #3003).
-func (a *lpgMutatorAdapter) countPropertyRemoved() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.PropertiesRemoved++
-	}
-}
-
-// countLabelAdded / countLabelRemoved record openCypher's +labels / -labels. As with
-// properties, the caller must have established that the label genuinely changed.
-func (a *lpgMutatorAdapter) countLabelAdded() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.LabelsAdded++
-	}
-}
-
-func (a *lpgMutatorAdapter) countLabelRemoved() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.LabelsRemoved++
-	}
-}
-
-func (a *lpgMutatorAdapter) countNodeCreated() {
-	a.g.IncrNodesAdded()
-	if a.counters != nil {
-		a.counters.NodesCreated++
-	}
-}
-
-func (a *lpgMutatorAdapter) countNodeDeleted() {
-	a.g.IncrNodesRemoved()
-	if a.counters != nil {
-		a.counters.NodesDeleted++
-	}
-}
-
-func (a *lpgMutatorAdapter) countRelCreated() {
-	a.g.IncrEdgesAdded()
-	if a.counters != nil {
-		a.counters.RelationshipsCreated++
-	}
-}
-
-func (a *lpgMutatorAdapter) countRelDeleted() {
-	a.g.IncrEdgesRemoved()
-	if a.counters != nil {
-		a.counters.RelationshipsDeleted++
-	}
-}
-
-// statsColl returns the engine's lazily-installed approximate statistics
-// collector, or nil when the adapter has no engine or statistics were never
-// enabled. A nil result short-circuits the write-path staleness hook before any
-// atomic (task #2101).
-func (a *lpgMutatorAdapter) statsColl() *statsCollector {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.statsCollector.Load()
-}
-
-// countBuf returns the adapter's count buffer, allocating it on first use. For an
-// explicit transaction cbuf is pre-set to the shared handle buffer and is
-// returned as-is; for an autocommit write it is created here on the first count
-// delta so an edgeless CREATE that never reaches this call allocates nothing.
-func (a *lpgMutatorAdapter) countBuf() *exec.CountBuffer {
-	if a.cbuf == nil {
-		a.cbuf = &exec.CountBuffer{}
-	}
-	return a.cbuf
-}
-
-// countState returns this adapter's count buffer and store so the autocommit
-// Result can flush them under the commit barrier. It implements countMutator.
-func (a *lpgMutatorAdapter) countState() (*exec.CountBuffer, *count.Store) {
-	return a.cbuf, a.cs()
-}
-
-// countMarkFresh records a newly created, still-edgeless node so its initial
-// labelling is not mistaken for a relabel (#2082). It is a no-op for an existing
-// node, an edgeless graph (Size()==0 fast path), or when no count store is active.
-func (a *lpgMutatorAdapter) countMarkFresh(n string, existed bool) {
-	if a.cs() == nil || existed || a.g.AdjList().Size() == 0 {
-		return
-	}
-	if a.fresh == nil {
-		a.fresh = make(map[string]struct{})
-	}
-	a.fresh[n] = struct{}{}
-}
-
-// countClearFresh removes edge endpoints from the fresh set: once a node gains an
-// incident edge, a later label change on it is a genuine relabel.
-func (a *lpgMutatorAdapter) countClearFresh(keys ...string) {
-	if a.fresh == nil {
-		return
-	}
-	for _, k := range keys {
-		delete(a.fresh, k)
-	}
-}
-
-// countIsFresh reports whether n is a freshly created, still-edgeless node.
-func (a *lpgMutatorAdapter) countIsFresh(n string) bool {
-	_, ok := a.fresh[n]
-	return ok
-}
-
-// rec returns the inverse-recording helper bound to this adapter's graph and
-// undo log.
-func (a *lpgMutatorAdapter) rec() mutationUndo {
-	return mutationUndo{wv: a.w(), undo: a.undo, touched: a.touched, stampCon: a.stampCon, conReg: a.constraintReg()}
-}
-
-// resolveID translates n to its stable NodeID, returning graph.NodeID(0)
-// when the key has not been interned yet.
-func (a *lpgMutatorAdapter) resolveID(n string) graph.NodeID {
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return graph.NodeID(0)
-	}
-	return id
-}
-
-// AddNode interns n and returns its stable NodeID.
-func (a *lpgMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
-	defer a.liveTopo.nodePost(n, a.liveTopo.nodePre(n)) // rmp #2883
-	idBefore, existed := a.g.AdjList().Mapper().Lookup(n)
-	// Capture the tombstone state BEFORE AddNode: AddNode now revives a
-	// tombstoned node (clears its tombstone), so checking afterwards would
-	// always observe the node live. Re-creating a removed key counts as a
-	// fresh creation for side-effect bookkeeping.
-	if existed && a.g.IsTombstonedStored(idBefore) {
-		existed = false
-	}
-	if err := a.w().AddNode(n); err != nil {
-		return 0, err
-	}
-	id, _ := a.g.AdjList().Mapper().Lookup(n)
-	if !existed {
-		a.countNodeCreated()
-	}
-	a.rec().recordAddNode(n, !existed)
-	a.countMarkFresh(n, existed) // count-store (#2082): initial-label vs relabel
-	return id, nil
-}
-
-// AddEdge inserts a directed edge and returns the endpoint NodeIDs.
-func (a *lpgMutatorAdapter) AddEdge(src, dst string, w float64) (graph.NodeID, graph.NodeID, error) {
-	// rmp #2883: journal both endpoints' liveness and src's run before the write.
-	defer a.liveTopo.nodePost(src, a.liveTopo.nodePre(src))
-	defer a.liveTopo.nodePost(dst, a.liveTopo.nodePre(dst))
-	a.liveTopo.beforeAdjWrite(src)
-	_, srcExisted := a.g.AdjList().Mapper().Lookup(src)
-	_, dstExisted := a.g.AdjList().Mapper().Lookup(dst)
-	if err := a.w().AddEdge(src, dst, w); err != nil {
-		return 0, 0, err
-	}
-	srcID, _ := a.g.AdjList().Mapper().Lookup(src)
-	dstID, _ := a.g.AdjList().Mapper().Lookup(dst)
-	if !srcExisted {
-		a.countNodeCreated()
-	}
-	if !dstExisted && src != dst {
-		a.countNodeCreated()
-	}
-	a.countRelCreated()
-	a.rec().recordAddEdge(src, dst, 0, !srcExisted, !dstExisted)
-	a.countClearFresh(src, dst) // count-store (#2082): endpoints now carry an edge
-	return srcID, dstID, nil
-}
-
-// AddEdgeH mirrors [lpgMutatorAdapter.AddEdge] but allocates and returns a
-// stable per-edge handle (see [exec.GraphMutator.AddEdgeH]).
-func (a *lpgMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, graph.NodeID, uint64, error) {
-	// rmp #2883: journal both endpoints' liveness and src's run before the write.
-	defer a.liveTopo.nodePost(src, a.liveTopo.nodePre(src))
-	defer a.liveTopo.nodePost(dst, a.liveTopo.nodePre(dst))
-	a.liveTopo.beforeAdjWrite(src)
-	_, srcExisted := a.g.AdjList().Mapper().Lookup(src)
-	_, dstExisted := a.g.AdjList().Mapper().Lookup(dst)
-	handle, err := a.w().AddEdgeH(src, dst, w)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	srcID, _ := a.g.AdjList().Mapper().Lookup(src)
-	dstID, _ := a.g.AdjList().Mapper().Lookup(dst)
-	if !srcExisted {
-		a.countNodeCreated()
-	}
-	if !dstExisted && src != dst {
-		a.countNodeCreated()
-	}
-	a.countRelCreated()
-	a.rec().recordAddEdge(src, dst, handle, !srcExisted, !dstExisted)
-	a.countClearFresh(src, dst) // count-store (#2082): endpoints now carry an edge
-	return srcID, dstID, handle, nil
-}
-
-// RemoveEdge removes the directed edge (src, dst). The LPG edge removal
-// strips the per-pair edge labels/properties once the pair is fully
-// disconnected, so re-creating an edge between the same endpoints does not
-// resurrect the deleted relationship's type or properties.
-//
-// The edges-removed counter and the undo inverse are gated on the removal
-// having APPLIED, not on the presence probe alone (rmp #2725): a per-edge
-// removal is a non-commutative adjacency write and can be REFUSED by a
-// concurrent transaction's in-flight append on the same source, in which case
-// [lpg.WriteView.RemoveEdge] mutates nothing. An inverse recorded for that
-// re-adds an arc this transaction never removed. The same gate
-// [lpgMutatorAdapter.RemoveEdgeByHandle] has always used (rmp #2018) and that
-// the bulk path took at rmp #2694 — this was the loop they both missed, the one
-// DETACH DELETE uses for the victim's INBOUND arcs.
-func (a *lpgMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	present := a.g.HasEdgeAsOf(src, dst, nil)
-	r := a.rec()
-	var pre removedEdgePreimage
-	if r.active() {
-		pre = r.captureRemovedEdge(src, dst)
-	}
-	// Count-store (#2082): capture the removed first-slot instance's type and
-	// endpoint labels before the adjacency removal — it reads state the removal
-	// clears, so it cannot move below the gate. Enqueuing it for a refused
-	// removal is harmless: the deltas sit in the per-transaction
-	// [exec.CountBuffer], a refused transaction cannot commit, and
-	// [exec.CountBuffer.Rollback] discards them unapplied.
-	if present && a.cs() != nil {
-		countEdgeRemovedFirstSlot(a.g, a.cs(), a.countBuf(), src, dst)
-	}
-	if !a.w().RemoveEdge(src, dst) {
-		return
-	}
-	if present {
-		a.countRelDeleted()
-	}
-	r.recordRemoveEdge(&pre, present)
-}
-
-// RemoveEdgeByHandle retires the single parallel edge instance identified by
-// the stable handle on the (src, dst) pair (its adjacency slot plus per-handle
-// metadata), leaving siblings intact. The undo pre-image captures the SPECIFIC
-// instance (weight, handle, its own labels and properties) so a rolled-back
-// statement re-adds exactly that instance, not the first slot. The edges-removed
-// counter and undo record are gated on the actual removal result, so a no-op
-// removal (handle already gone / wrong handle) records nothing (rmp #2018).
-// orientHandleEndpoints returns the (src, dst) orientation under which handle is
-// actually stored on the graph, swapping the pair when the caller named it the
-// other way round (rmp #2317).
-//
-// # Why a caller can name it either way
-//
-// A handle identifies ONE LOGICAL EDGE and is orientation-free by construction:
-// csr.BuildReverse gives both directions the same handle. The endpoint keys a
-// caller supplies, by contrast, come from a row's traversal columns — and an
-// undirected pattern over a directed edge (`MATCH (a)-[r]-(b)`) produces a row per
-// direction, so half of them name the storage pair backwards.
-//
-// This mattered the moment the emitted relationship identity became the handle:
-// before, a reverse row carried a forward-CSR position that simply failed to
-// resolve in the swapped orientation and fell back to endpoint matching. Now the
-// handle resolves, so the removal must be applied to the pair that actually holds
-// it. openCypher TCK Delete4 [1] caught it — the reverse row's relationship delete
-// missed, and the node delete on that same row then failed with "cannot delete node
-// with existing relationships".
-//
-// A handle present in neither orientation leaves the pair untouched, so the caller
-// falls through to its existing endpoint-matching behaviour.
-func orientHandleEndpoints(g *lpg.Graph[string, float64], src, dst string, handle uint64) (string, string) {
-	if handle == 0 || g == nil {
-		return src, dst
-	}
-	if g.HasEdgeHandleAsOf(src, dst, handle, nil) {
-		return src, dst
-	}
-	if g.HasEdgeHandleAsOf(dst, src, handle, nil) {
-		return dst, src
-	}
-	return src, dst
-}
-
-func (a *lpgMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	r := a.rec()
-	var pre removedEdgePreimage
-	if r.active() {
-		pre = r.captureRemovedEdgeByHandle(src, dst, handle)
-	}
-	// Count-store (#2082): capture the removed instance's type and endpoint
-	// labels before the removal. A non-zero handle addresses the exact instance
-	// (the helper self-guards on the handle being present and typed, so a no-op
-	// removal enqueues nothing); a zero handle falls back to the first slot,
-	// exactly as lpg.RemoveEdgeByHandle degrades to RemoveEdge.
-	if a.cs() != nil {
-		if handle != 0 {
-			countEdgeRemovedByHandle(a.g, a.cs(), a.countBuf(), src, dst, handle)
-		} else if a.g.HasEdgeAsOf(src, dst, nil) {
-			countEdgeRemovedFirstSlot(a.g, a.cs(), a.countBuf(), src, dst)
-		}
-	}
-	removed := a.w().RemoveEdgeByHandle(src, dst, handle)
-	if removed {
-		a.countRelDeleted()
-	}
-	r.recordRemoveEdge(&pre, removed)
-}
-
-// SetNodeLabel attaches label to n.
-func (a *lpgMutatorAdapter) SetNodeLabel(n, label string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := lpg.CheckToken("node label", label); err != nil {
-		return err
-	}
-	// UNIQUE enforcement lives HERE, at the write surface every operator must
-	// traverse, so a new label-write site cannot silently skip it (rmp #2358).
-	// Before the write, because the already-a-member guard reads the node's labels.
-	if err := exec.EnforceUniqueOnLabelSet(a.constraintReg(), a, a.g.IndexManager(), n, label); err != nil {
-		return err
-	}
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasNodeLabelAsOf(n, label, nil)
-	// Count-store (#2082): the relabel affects D/T only when the label is newly
-	// added on a node that ALREADY participates in counted edges. The
-	// AdjList.Size()==0 check is the cheap CREATE (:N) fast path — evaluated first
-	// (an atomic load) so a bare labelled-node create short-circuits before any
-	// probe or buffer allocation; countIsFresh excludes a freshly created node
-	// whose initial labelling the edge-typing +delta already covers.
-	countNew := a.cs() != nil && a.g.AdjList().Size() > 0 && !a.countIsFresh(n) && !a.g.HasNodeLabelAsOf(n, label, nil)
-	// #2212: a label already present is a no-op and counts nothing. Probed
-	// independently of hadLabel, which is gated on the undo recorder being active.
-	labelIsNew := a.counters != nil && !a.g.HasNodeLabelAsOf(n, label, nil)
-	mark, counted := a.effectMark()
-	if err := a.w().SetNodeLabel(n, label); err != nil {
-		return err
-	}
-	if labelIsNew {
-		a.countLabelAdded()
-	}
-	// The undo follows the write's EFFECT, not the pre-call probe (rmp #2989):
-	// the probe runs outside the label shard's lock, so a peer can restore the
-	// label between the two, and the undo of an add that changed nothing then
-	// removed a label this transaction never added — the bag got it back when the
-	// abort was withdrawn, the label bitmap did not.
-	if counted {
-		hadLabel = !a.tookEffect(mark, counted)
-	}
-	r.recordSetNodeLabel(n, label, hadLabel)
-	if a.buf != nil && a.tookEffect(mark, counted) {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpAddNodeLabel,
-			Node:  a.resolveID(n),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	if countNew {
-		countRelabel(a.g, a.cs(), a.countBuf(), n, label, +1)
-	}
-	return nil
-}
-
-// RemoveNodeLabel detaches label from n.
-func (a *lpgMutatorAdapter) RemoveNodeLabel(n, label string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := lpg.CheckToken("node label", label); err != nil {
-		return err
-	}
-	// See SetNodeLabel: enforcement is at this surface (rmp #2358), and the release
-	// must precede the write because it reads both membership and property values.
-	exec.EnforceUniqueOnLabelRemove(a.constraintReg(), a, n, label)
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasNodeLabelAsOf(n, label, nil)
-	// Count-store (#2082): decrement the OUT-scoped D/T cells before the removal
-	// (so a self-loop endpoint still carries the label), and dirty the IN X-scoped
-	// cells. Only when the label was actually present on a node in a non-edgeless
-	// graph; the Size()==0 fast path short-circuits first.
-	if a.cs() != nil && a.g.AdjList().Size() > 0 && a.g.HasNodeLabelAsOf(n, label, nil) {
-		countRelabel(a.g, a.cs(), a.countBuf(), n, label, -1)
-	}
-	// #2212: removing an absent label counts nothing.
-	labelWasPresent := a.counters != nil && a.g.HasNodeLabelAsOf(n, label, nil)
-	mark, counted := a.effectMark()
-	if err := a.w().RemoveNodeLabel(n, label); err != nil {
-		return err
-	}
-	if labelWasPresent {
-		a.countLabelRemoved()
-	}
-	// The undo follows the write's EFFECT, not the pre-call probe (rmp #2989);
-	// see SetNodeLabel.
-	if counted {
-		hadLabel = a.tookEffect(mark, counted)
-	}
-	r.recordRemoveNodeLabel(n, label, hadLabel)
-	if a.buf != nil && a.tookEffect(mark, counted) {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpRemoveNodeLabel,
-			Node:  a.resolveID(n),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	return nil
-}
-
-// RemoveNode tombstones n in the underlying graph. When the secondary-index
-// fan-out is active, the node's properties and labels are first enqueued as
-// removal changes so subscribed indexes drop every entry describing the node
-// (a deleted node must never be served by a NodeByIndexSeek, task #1340).
-func (a *lpgMutatorAdapter) RemoveNode(n string) {
-	a.liveTopo.beforeNodeRemove(n) // rmp #2883
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return
-	}
-	wasLive := !a.g.IsTombstonedStored(id)
-	// The index fan-out captures the node's PRE-removal state, so it has to stay
-	// AHEAD of the removal. It is safe there even when the removal is refused:
-	// every refusal in [lpg.Graph.removeNodeInfo] dooms the transaction, and a
-	// transaction that cannot commit takes the [exec.IndexBuffer.Rollback] branch,
-	// which discards these changes rather than fanning them out.
-	if wasLive && indexFanoutActive(a.g, a.buf) {
-		enqueueNodeRemovalChanges(a.g, a.buf, n, id)
-	}
-	// The error is the conflict the statement's transaction recorded on itself,
-	// which fails the statement at commit; [exec.GraphMutator.RemoveNode] returns
-	// nothing, so only the admission flag is used here.
-	applied, _ := a.w().RemoveNode(n)
-	// THE COUNTER AND THE INVERSE GATE TOGETHER, on the OUTCOME rather than on
-	// the pre-probe above (rmp #2726). Journalling an inverse for a retirement
-	// that never happened revives a node the conflicting peer went on to delete
-	// for real, and it comes back BARE — the peer's commit took its labels and
-	// properties with it. They gate together because the inverse's
-	// DecrNodesRemoved is what reverses the increment: gating one alone would
-	// leave the counter permanently inflated.
-	if !wasLive || !applied {
-		return
-	}
-	a.countNodeDeleted()
-	a.rec().recordRemoveNode(n, true)
-}
-
-// IsTombstoned reports whether the NodeID has been tombstoned.
-func (a *lpgMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
-	return a.g.IsTombstonedStored(id)
-}
-
-// SetNodeProperty sets the named property on n.
-func (a *lpgMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := lpg.CheckToken("node property key", key); err != nil {
-		return err
-	}
-	// UNIQUE enforcement lives HERE, at the write surface every operator must
-	// traverse, so a new property-write site cannot silently skip it (rmp #2358).
-	// Before the write: it releases this node's own old value and reserves the new
-	// one, and after the write the old value is gone.
-	if err := exec.EnforceUniqueOnPropertySet(a.constraintReg(), a, a.g.IndexManager(), n, key, value); err != nil {
-		return err
-	}
-	r := a.rec()
-	fanout := indexFanoutActive(a.g, a.buf)
-	// sc is loaded once (a single lock-free pointer load; nil on a stats-free
-	// engine, task #2101). Only a non-nil, tracking collector arms the staleness
-	// hook, so a stats-free write pays just the nil check.
-	sc := a.statsColl()
-	statsActive := sc != nil && sc.Tracking()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || fanout || statsActive {
-		prev, had = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	idxOld, idxHad := indexOldValue(a.g, a.wtx, a.buf, r.active() || fanout || statsActive, n, key)
-	mark, counted := a.effectMark()
-	if err := a.w().SetNodeProperty(n, key, value); err != nil {
-		return err
-	}
-	a.countPropertySet()
-	// The effect is read BEFORE the inverse is recorded: recording may stamp the
-	// node's constraint slot, and that stamp is itself a version, which made a
-	// no-op SET read as effective (rmp #3008).
-	took := a.tookEffect(mark, counted)
-	r.recordSetNodeProperty(n, key, prev, had, took)
-	if a.buf != nil && took {
-		ch := index.Change{
-			Op:       index.OpSetNodeProperty,
-			Node:     a.resolveID(n),
-			Property: checkedKeyID(a.g, key),
-			NewValue: value,
-		}
-		if idxHad {
-			ch.OldValue = idxOld // lets a bound index drop the stale entry (task #1340)
-		}
-		a.buf.Enqueue(ch)
-	}
-	if statsActive {
-		// The single write-path statistics cost: an O(1) atomic Δ bump per tracked
-		// (label, property) the node carries (design docs/statistics-design.md §2).
-		// had marks a value replacement, the direction that makes NDV over-estimate.
-		recordStatsNodePropertyWrite(sc, a.g.NodeIndex(), a.resolveID(n),
-			checkedKeyID(a.g, key), had)
-	}
-	return nil
-}
-
-// DelNodeProperty removes the named property from n.
-func (a *lpgMutatorAdapter) DelNodeProperty(n, key string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := lpg.CheckToken("node property key", key); err != nil {
-		return err
-	}
-	// See SetNodeProperty (rmp #2358); the release must precede the removal because
-	// it reads the value it gives back.
-	exec.EnforceUniqueOnPropertyDelete(a.constraintReg(), a, n, key)
-	r := a.rec()
-	fanout := indexFanoutActive(a.g, a.buf)
-	sc := a.statsColl()
-	statsActive := sc != nil && sc.Tracking()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || fanout || statsActive {
-		prev, had = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	if a.eng != nil && a.eng.delPropProbedHookForTest != nil {
-		a.eng.delPropProbedHookForTest()
-	}
-	idxOld, idxHad := indexOldValue(a.g, a.wtx, a.buf, r.active() || fanout || statsActive, n, key)
-	// #2212: removing an absent property is a no-op and counts nothing.
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelNodeProperty(n, key); err != nil {
-		return err
-	}
-	// The removal is a void primitive: a REFUSED one (a peer's uncommitted write
-	// heads the chain) dooms the transaction and returns nil, while prev and
-	// present describe the peer's value. Only a removal that wrote a version is
-	// counted and inverted (rmp #3003); see [lpgMutatorAdapter.effectMark].
-	took := a.tookEffect(mark, counted)
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	r.recordDelNodeProperty(n, key, prev, had, took)
-	if a.buf != nil && took {
-		ch := index.Change{
-			Op:       index.OpDelNodeProperty,
-			Node:     a.resolveID(n),
-			Property: checkedKeyID(a.g, key),
-		}
-		if idxHad {
-			ch.OldValue = idxOld // lets a bound index drop the stale entry (task #1340)
-		}
-		a.buf.Enqueue(ch)
-	}
-	if statsActive && had && took {
-		// A removed value: bump Δ and the delete counter for every tracked
-		// (label, property) the node carries (design docs/statistics-design.md §2).
-		// Gated on the removal's effect (rmp #3005): had describes the present
-		// state, which for a refused removal is a peer's uncommitted value.
-		recordStatsNodePropertyWrite(sc, a.g.NodeIndex(), a.resolveID(n),
-			checkedKeyID(a.g, key), true)
-	}
-	return nil
-}
-
-// txReadView returns THIS transaction's view; see [txReadViewer].
-func (a *lpgMutatorAdapter) txReadView() *lpg.ReadView[string, float64] {
-	return a.g.WriterViewOf(a.wtx)
-}
-
-// NodeProperties returns a snapshot of all properties on n.
-func (a *lpgMutatorAdapter) NodeProperties(n string) map[string]lpg.PropertyValue {
-	return a.g.NodePropertiesAsOf(n, nil)
-}
-
-// NodeLabels returns a snapshot of all labels on n.
-func (a *lpgMutatorAdapter) NodeLabels(n string) []string {
-	return a.g.NodeLabelsAsOf(n, nil)
-}
-
-// HasNodeLabelInTx reports whether n carries label in THIS transaction's view.
-//
-// It satisfies the exec package's optional transaction-visible reader (rmp
-// #2352). WriterViewOf resolves every accessor through mvcc.Visible with this
-// transaction's identity, so it sees this transaction's own eager writes and no
-// other transaction's unpublished work — unlike [lpgMutatorAdapter.NodeLabels],
-// which reads the raw present and would decide a constraint on a peer's
-// uncommitted state (the class rmp #2350 fixed for NOT NULL).
-func (a *lpgMutatorAdapter) HasNodeLabelInTx(n, label string) bool {
-	return a.g.WriterViewOf(a.wtx).HasNodeLabel(n, label)
-}
-
-// NodeLabelsInTx returns n's FULL label set in THIS transaction's view.
-//
-// The property path needs the whole set rather than a single probe, because it must
-// ask which constraints the node is currently subject to (rmp #2355). See
-// [lpgMutatorAdapter.HasNodeLabelInTx] for why the view and not the raw graph, and
-// [exec.labelsInTx] for what reading the raw graph here actually admitted.
-func (a *lpgMutatorAdapter) NodeLabelsInTx(n string) []string {
-	return a.g.WriterViewOf(a.wtx).NodeLabels(n)
-}
-
-// NodePropertiesInTx returns n's properties in THIS transaction's view. A
-// whole-entity replace enumerates them alongside the raw present so a peer's
-// uncommitted removal cannot hide a key from it (rmp #2943; see
-// [exec.nodeClearKeys]).
-func (a *lpgMutatorAdapter) NodePropertiesInTx(n string) map[string]lpg.PropertyValue {
-	return a.g.WriterViewOf(a.wtx).NodeProperties(n)
-}
-
-// EdgePropertiesByHandleInTx is [lpgMutatorAdapter.NodePropertiesInTx] for the
-// cells of one relationship's own slot (rmp #2943, #3137; see [exec.relClearKeys]).
-func (a *lpgMutatorAdapter) EdgePropertiesByHandleInTx(src, dst string, handle uint64) map[string]lpg.PropertyValue {
-	return a.g.WriterViewOf(a.wtx).EdgePropertiesByHandle(src, dst, handle)
-}
-
-// NodePropertyInTx returns n's value for key in THIS transaction's view. See
-// [lpgMutatorAdapter.HasNodeLabelInTx] for why the view and not the raw graph.
-func (a *lpgMutatorAdapter) NodePropertyInTx(n, key string) (lpg.PropertyValue, bool) {
-	return a.g.WriterViewOf(a.wtx).GetNodeProperty(n, key)
-}
-
-// HasEdge reports whether a directed edge from src to dst is present.
-func (a *lpgMutatorAdapter) HasEdge(src, dst string) bool {
-	return a.g.HasEdgeAsOf(src, dst, nil)
-}
-
-// SetEdgeLabel attaches label to the directed edge (src, dst).
-func (a *lpgMutatorAdapter) SetEdgeLabel(src, dst, label string) error {
-	if err := lpg.CheckToken("relationship type", label); err != nil {
-		return err
-	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasEdgeLabelAsOf(src, dst, label, nil)
-	if err := a.w().SetEdgeLabel(src, dst, label); err != nil {
-		return err
-	}
-	r.recordSetEdgeLabel(src, dst, label, hadLabel)
-	if a.buf != nil {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpAddEdgeLabel,
-			Node:  a.resolveID(src),
-			Dst:   a.resolveID(dst),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	return nil
-}
-
-// SetEdgeProperty sets the named property on the directed edge (src, dst).
-func (a *lpgMutatorAdapter) SetEdgeProperty(src, dst, key string, value lpg.PropertyValue) error {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() {
-		prev, had = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	if err := a.w().SetEdgeProperty(src, dst, key, value); err != nil {
-		return err
-	}
-	a.countPropertySet()
-	r.recordSetEdgeProperty(src, dst, key, prev, had)
-	if a.buf != nil {
-		a.buf.Enqueue(index.Change{
-			Op:       index.OpSetEdgeProperty,
-			Node:     a.resolveID(src),
-			Dst:      a.resolveID(dst),
-			Property: checkedKeyID(a.g, key),
-			NewValue: value,
-		})
-	}
-	return nil
-}
-
-// DelEdgeProperty removes the named property from the directed edge (src, dst).
-func (a *lpgMutatorAdapter) DelEdgeProperty(src, dst, key string) error {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	// #2212: removing an absent property is a no-op and counts nothing; nor does
-	// a refused one (rmp #3003, see delEdgePropertyUncounted).
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	took, err := a.delEdgePropertyUncounted(src, dst, key)
-	if err != nil {
-		return err
-	}
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	return nil
-}
-
-// delEdgePropertyUncounted is [lpgMutatorAdapter.DelEdgeProperty] without the
-// -properties gate, so a caller can attribute the counter by the targeted
-// instance's own cells instead of the per-pair aggregate (#2500).
-//
-// It reports whether the removal wrote a version. The lpg primitive is void, so a
-// REFUSED removal — a peer's uncommitted write heads the entry — dooms the
-// transaction and returns nil while prev still holds the peer's value; such a
-// removal records no inverse (rmp #3003).
-func (a *lpgMutatorAdapter) delEdgePropertyUncounted(src, dst, key string) (took bool, err error) {
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || a.buf != nil {
-		prev, had = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelEdgeProperty(src, dst, key); err != nil {
-		return false, err
-	}
-	took = a.tookEffect(mark, counted)
-	r.recordDelEdgeProperty(src, dst, key, prev, had && took)
-	// The index change is gated on the same effect as the inverse (rmp #3005): a
-	// removal of an absent property, or a refused one, changed nothing to index.
-	// A removal of an absent key takes no claim and writes no version (rmp
-	// #3006), so took is already false for it; had is kept beside it as the
-	// presence half of the gate, and it is exact whenever took is true, because a
-	// claimed entry carries no other transaction's uncommitted write.
-	if a.buf != nil && had && took {
-		a.buf.Enqueue(index.Change{
-			Op:       index.OpDelEdgeProperty,
-			Node:     a.resolveID(src),
-			Dst:      a.resolveID(dst),
-			Property: checkedKeyID(a.g, key),
-		})
-	}
-	return took, nil
-}
-
-// enqueueEdgePropertyChange queues the index change of a relationship
-// property write or removal on (src, dst), when the adapter buffers changes. A
-// removal passes the zero value.
-func (a *lpgMutatorAdapter) enqueueEdgePropertyChange(op index.ChangeOp, src, dst, key string, value lpg.PropertyValue) {
-	if a.buf == nil {
-		return
-	}
-	c := index.Change{Op: op, Node: a.resolveID(src), Dst: a.resolveID(dst), Property: checkedKeyID(a.g, key)}
-	if op == index.OpSetEdgeProperty {
-		c.NewValue = value
-	}
-	a.buf.Enqueue(c)
-}
-
-// DelEdgePropertyOnInstance removes key from the targeted instance alone — the
-// cell of its own adjacency slot (rmp #3137) — gating -properties on that
-// instance's presence probe (#2500): a REMOVE that strips a present property
-// from one parallel instance counts 1, and a REMOVE of a property absent on the
-// targeted instance counts 0 (openCypher: a no-op).
-func (a *lpgMutatorAdapter) DelEdgePropertyOnInstance(src, dst string, handle uint64, key string) error {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	// The instance's own cell only (rmp #3137): a per-pair removal would clear
-	// key on every parallel relationship of the pair.
-	took, err := a.delEdgePropertyByHandle(src, dst, handle, key)
-	if err != nil {
-		return err
-	}
-	// Counted on the targeted instance's own removal having written a version: a
-	// refused removal counts nothing (rmp #3003).
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	return nil
-}
-
-// EdgeProperties returns a snapshot of every property currently set on the
-// directed edge (src, dst).
-func (a *lpgMutatorAdapter) EdgeProperties(src, dst string) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesAsOf(src, dst, nil)
-}
-
-// EdgeLabels returns a snapshot of every label currently attached to the
-// directed edge (src, dst).
-func (a *lpgMutatorAdapter) EdgeLabels(src, dst string) []string {
-	return a.g.EdgeLabelsAsOf(src, dst, nil)
-}
-
-// IncEdgeCreateCount, EdgeCreateCount, DecEdgeCreateCount delegate to
-// the underlying [lpg.Graph] CREATE-multiplicity counter.
-func (a *lpgMutatorAdapter) IncEdgeCreateCount(src, dst string) int64 {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	n := a.g.IncEdgeCreateCount(src, dst)
-	a.rec().recordIncEdgeCreateCount(src, dst)
-	return n
-}
-func (a *lpgMutatorAdapter) EdgeCreateCount(src, dst string) int64 {
-	return a.g.EdgeCreateCount(src, dst)
-}
-func (a *lpgMutatorAdapter) DecEdgeCreateCount(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	had := r.active() && a.g.EdgeCreateCount(src, dst) > 0
-	a.g.DecEdgeCreateCount(src, dst)
-	r.recordDecEdgeCreateCount(src, dst, had)
-}
-
-// SetEdgeLabelAt / EdgeLabelsAt / SetEdgePropertyAt / EdgePropertiesAt /
-// RemoveEdgeInstance delegate to the per-instance metadata stores on
-// the underlying [lpg.Graph].
-func (a *lpgMutatorAdapter) SetEdgeLabelAt(src, dst string, idx int64, label string) error {
-	if err := lpg.CheckToken("relationship type", label); err != nil {
-		return err
-	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	if err := a.w().SetEdgeLabelAt(src, dst, idx, label); err != nil {
-		return err
-	}
-	return nil
-}
-func (a *lpgMutatorAdapter) EdgeLabelsAt(src, dst string, idx int64) []string {
-	return a.g.EdgeLabelsAtAsOf(src, dst, idx, nil)
-}
-func (a *lpgMutatorAdapter) SetEdgePropertyAt(src, dst string, idx int64, key string, value lpg.PropertyValue) error {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	return a.w().SetEdgePropertyAt(src, dst, idx, key, value)
-}
-func (a *lpgMutatorAdapter) EdgePropertiesAt(src, dst string, idx int64) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesAtAsOf(src, dst, idx, nil)
-}
-func (a *lpgMutatorAdapter) RemoveEdgeInstance(src, dst string, idx int64) {
-	enqueueEdgeRemoval(a.g, a.buf, src, dst)    // rmp #2166: relationship indexes
-	a.liveTopo.beforeAdjWrite(src)              // rmp #2883: journal the Init-instant run first
-	_ = a.w().RemoveEdgeInstance(src, dst, idx) // rmp #2947: the adapter carries its statement's transaction, so the direct-write refusal, the only error, cannot occur; [exec.GraphMutator] returns nothing.
-}
-
-// SetEdgeLabelByHandle / EdgeLabelsByHandle / SetEdgePropertyByHandle /
-// DelEdgePropertyByHandle / EdgePropertiesByHandle / RemoveEdgeInstanceByHandle
-// delegate to the stable-handle keyed metadata stores on the underlying
-// [lpg.Graph]. SetEdgePropertyByHandle and DelEdgePropertyByHandle record an
-// undo inverse so a failed statement's per-handle write to a PRE-EXISTING edge
-// (a SET/REMOVE on one parallel relationship instance) is rolled back inside
-// the visibility barrier — there is no enclosing edge-removal to lean on as
-// there is on the CREATE path (#1686/#1282). The store-less engine has no WAL,
-// so these buffer no transaction op; their durability is the in-memory graph.
-func (a *lpgMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64, label string) error {
-	if err := lpg.CheckToken("relationship type", label); err != nil {
-		return err
-	}
-	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
-	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
-	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
-		return err
-	}
-	// Count-store (#2082): SetEdgeLabelByHandle is the single authoritative
-	// once-per-edge typing hook (create_relationship.go also fires SetEdgeLabel and
-	// SetEdgeLabelAt for the same edge; only the by-handle form is counted, so the
-	// +1 create-delta fires exactly once). AddEdge cannot carry it — the type is
-	// unknown until here.
-	if a.cs() != nil {
-		countEdgeTyped(a.g, a.cs(), a.countBuf(), src, dst, label)
-	}
-	return nil
-}
-func (a *lpgMutatorAdapter) EdgeLabelsByHandle(src, dst string, handle uint64) []string {
-	return a.g.EdgeLabelsByHandleAsOf(src, dst, handle, nil)
-}
-
-// EdgeSlotTypesByHandle reads, from the stored state as EdgeLabelsByHandle
-// does, the types of a relationship without a by-handle record from its own
-// slot (rmp #3356).
-func (a *lpgMutatorAdapter) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
-	return edgeSlotTypesByHandle(a.g, nil, src, dst, handle)
-}
-func (a *lpgMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	if err := a.w().SetEdgePropertyByHandle(src, dst, handle, key, value); err != nil {
-		return err
-	}
-	// The by-handle write is the relationship's only property write (rmp #3137),
-	// so it counts the +properties side effect and queues the index change the
-	// per-pair write queued.
-	a.countPropertySet()
-	r.recordSetEdgePropertyByHandle(src, dst, handle, key, prev, had)
-	a.enqueueEdgePropertyChange(index.OpSetEdgeProperty, src, dst, key, value)
-	return nil
-}
-func (a *lpgMutatorAdapter) DelEdgePropertyByHandle(src, dst string, handle uint64, key string) error {
-	_, err := a.delEdgePropertyByHandle(src, dst, handle, key)
-	return err
-}
-
-// delEdgePropertyByHandle is [lpgMutatorAdapter.DelEdgePropertyByHandle]
-// reporting whether the removal wrote a version. The lpg primitive is void, so a
-// refused removal returns nil; it records no inverse (rmp #3003).
-func (a *lpgMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint64, key string) (took bool, err error) {
-	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return false, err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if (r.active() || a.buf != nil) && handle != 0 {
-		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
-		return false, err
-	}
-	took = a.tookEffect(mark, counted)
-	r.recordDelEdgePropertyByHandle(src, dst, handle, key, prev, had && took)
-	// The index change is gated on the effect, as the per-pair removal's is
-	// (rmp #3005).
-	if had && took {
-		a.enqueueEdgePropertyChange(index.OpDelEdgeProperty, src, dst, key, lpg.PropertyValue{})
-	}
-	return took, nil
-}
-func (a *lpgMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint64) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
-}
-func (a *lpgMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	// The adapter carries its statement's transaction, so the direct-write
-	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
-	// for a handle no slot of the pair carries (rmp #3137).
-	return a.w().RemoveEdgeInstanceByHandle(src, dst, handle)
-}
-
-// RecordConstraintInverse appends inv to this statement's undo log so a rollback
-// undoes a constraint-registry change (rmp #2321). It implements the optional
-// journal interface cypher/exec asserts; see cypher/exec/constraint_journal.go for
-// what replaced the whole-graph reseed and why the reseed was unsound under
-// concurrent writers.
-//
-// A nil undo log means this adapter tracks no transaction, so there is nothing to
-// roll back and nothing to record — the same reading undoLog.record itself takes.
-func (a *lpgMutatorAdapter) RecordConstraintInverse(inv func()) { a.undo.record(inv) }
-
-// ConstraintTxn returns the transaction's uncommitted constraint contribution, or
-// nil when this adapter has no transaction (a read-only or stub adapter). See
-// [exec.ConstraintTxn].
-func (a *lpgMutatorAdapter) ConstraintTxn() *exec.ConstraintTxn { return a.conTxn }
-
-// FirstEdgeHandle resolves the handle on the first src→dst adjacency slot,
-// delegating to [lpg.Graph.FirstEdgeHandle]; used by the MERGE ON MATCH /
-// ON CREATE action path to mirror per-pair property writes onto the matched
-// edge's by-handle store. The boolean is false (and the handle 0) when no
-// handled src→dst slot exists.
-func (a *lpgMutatorAdapter) FirstEdgeHandle(src, dst string) (uint64, bool) {
-	return a.g.FirstEdgeHandleAsOf(src, dst, nil)
-}
-
-// EdgeHandles appends the handle of every stored src→dst slot to buf,
-// delegating to [lpg.Graph.AppendEdgeHandles]. See [exec.GraphMutator.EdgeHandles].
-func (a *lpgMutatorAdapter) EdgeHandles(src, dst string, buf []uint64) []uint64 {
-	return a.g.AppendEdgeHandlesAsOf(src, dst, buf, nil)
-}
-
-// HasEdgeHandle reports whether a stored src→dst slot carries handle,
-// delegating to [lpg.Graph.HasEdgeHandle]. See [exec.GraphMutator.HasEdgeHandle].
-func (a *lpgMutatorAdapter) HasEdgeHandle(src, dst string, handle uint64) bool {
-	return a.g.HasEdgeHandleAsOf(src, dst, handle, nil)
-}
-
-// OutNeighbours returns a snapshot of the outgoing neighbour keys of n.
-func (a *lpgMutatorAdapter) OutNeighbours(n string) []string {
-	return storedOutNeighbours(a.g, n)
-}
-
-// InNeighbours returns a snapshot of the incoming neighbour keys of n by
-// performing a full graph walk. This is O(V+E) and should only be called for
-// DETACH DELETE operations where correctness trumps performance.
-func (a *lpgMutatorAdapter) InNeighbours(n string) []string {
-	// Reads the adjacency's live in-edge index, in O(in-degree).
-	//
-	// It used to walk every interned node and scan that node's whole adjacency
-	// entry looking for n — O(order + size) per call, on a question the delete
-	// path asks ONCE PER NODE DELETED. Deleting k nodes from a graph of n
-	// therefore cost O(k·n), and because the graph keeps its slots after a
-	// delete, the cost grew with every node ever interned rather than with the
-	// live graph: five seed-and-wipe cycles of the same 20 000 nodes measured
-	// 895 ms, 1.635 s, 2.393 s, 3.143 s, 3.924 s for identical work, at exactly
-	// one core. That is rmp #2400, and the walk was 78% of its CPU profile.
-	return storedInNeighbours(a.g, n)
-}
-
-// InNeighboursInTx returns one source key per incoming arc of n in THIS
-// transaction's view: its snapshot plus its own writes (rmp #2884). A source
-// holding k parallel arcs into n appears k times (rmp #2988). It satisfies the
-// exec package's optional transaction-visible adjacency reader, which the
-// DELETE guard and DETACH DELETE decide through; see [inArcSourcesInTx].
-func (a *lpgMutatorAdapter) InNeighboursInTx(n string) []string {
-	return inArcSourcesInTx(a.g, a.g.WriterViewOf(a.wtx), n)
-}
-
-// HasInNeighbourInTx reports whether n has an incoming neighbour in THIS
-// transaction's view. See [lpgMutatorAdapter.InNeighboursInTx].
-func (a *lpgMutatorAdapter) HasInNeighbourInTx(n string) bool {
-	return a.g.WriterViewOf(a.wtx).HasInNeighbour(n)
-}
-
-// OutDegreeInTx returns n's outgoing edge-slot count in THIS transaction's
-// view. See [lpgMutatorAdapter.InNeighboursInTx].
-func (a *lpgMutatorAdapter) OutDegreeInTx(n string) int {
-	return a.g.WriterViewOf(a.wtx).OutDegree(n)
-}
-
-// RemoveAllEdgesFrom removes all outgoing edges from n in O(degree) time.
-// Per-edge undo entries are recorded before the bulk removal so the undo log
-// can reverse the operation edge-by-edge on rollback.
-func (a *lpgMutatorAdapter) RemoveAllEdgesFrom(n string) {
-	a.liveTopo.beforeAdjWrite(n) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	// Snapshot outgoing neighbours for undo recording and side-effect counting.
-	outgoing := a.OutNeighbours(n)
-	for _, dst := range outgoing {
-		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
-	}
-	// Pre-images are captured BEFORE the removal (it clears the per-pair
-	// surfaces they describe) but journalled only AFTER it, and only if it
-	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and
-	// [journalAllOutEdgesRemoved].
-	pre := captureAllOutEdgePreimages(r, a.g, n, outgoing)
-	// Count-store (#2082): decrement every out-edge slot's E/D/T before the bulk
-	// removal (per-slot type + endpoint labels). The node's in-edges are counted
-	// by the detach_delete caller's InNeighbours RemoveEdge loop.
-	if a.cs() != nil {
-		countAllOutEdgesRemoved(a.g, a.cs(), a.countBuf(), n)
-	}
-	// Snapshot incoming neighbours for directed graphs: outgoing-only bulk
-	// removal won't remove edges pointing at n; those are handled by the
-	// detach_delete caller's InNeighbours loop via individual RemoveEdge calls.
-	if !a.w().RemoveAllEdgesFrom(n) {
-		return
-	}
-	journalAllOutEdgesRemoved(r, a, pre)
-}
-
-// OutDegree returns the number of outgoing edges from n.
-func (a *lpgMutatorAdapter) OutDegree(n string) int {
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return 0
-	}
-	nbs, _ := a.g.AdjList().LoadEntry(id)
-	return len(nbs)
-}
-
-// ResolveNodeID translates a node key to its NodeID.
-func (a *lpgMutatorAdapter) ResolveNodeID(n string) (graph.NodeID, bool) {
-	return a.g.AdjList().Mapper().Lookup(n)
-}
-
-// KeySequence returns the graph's synthetic node-key sequence.
-func (a *lpgMutatorAdapter) KeySequence() *lpg.KeySequence { return a.g.KeySequence() }
-
-// ResolveNodeLabel translates a NodeID back to its node key.
-func (a *lpgMutatorAdapter) ResolveNodeLabel(id graph.NodeID) (string, bool) {
-	return a.g.AdjList().Mapper().Resolve(id)
-}
-
-// WalkNodeIDs calls fn for every interned, non-tombstoned node. fn may call
-// back into the adapter; see [walkMutatorNodeIDs].
-func (a *lpgMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
-	walkMutatorNodeIDs(a.g, fn)
-}
-
-// walkMutatorNodeIDs is the shared body of both mutator adapters' WalkNodeIDs.
-//
-// It collects the interned ids first and calls fn only after [graph.Mapper.Walk]
-// has released its last shard lock (rmp #2897). Every consumer of WalkNodeIDs —
-// the label-less MERGE candidate walk and seedGlobalNodeCounter — resolves each id
-// back through the Mapper (ResolveNodeLabel, then labels and properties by key),
-// and Walk's contract forbids exactly that inside its callback while a writer may
-// run: the nested read lock on the walked shard deadlocks against a writer queued
-// on its write lock, and concurrent writers are the engine's normal mode since
-// rmp #2306. The walked set and the liveness test are the same as before; only the
-// point at which fn runs moves past the lock.
-//
-// The id buffer is pooled ([walkIDPool]), so the collection costs no allocation
-// in the steady state.
-//
-// On the paged engine (task 3451) the walk is one kernel node scan at the
-// graph's paged snapshot; the cursor holds no latch between rows, so fn may
-// call back into the adapter, and writes fn makes carry a later cid that the
-// scan does not observe.
-func walkMutatorNodeIDs(g *lpg.Graph[string, float64], fn func(graph.NodeID) bool) {
-	if ps, ok := g.Paged().(exec.PagedSource); ok {
-		pagedWalkNodeIDs(ps, fn)
-		return
-	}
-	mapper := g.AdjList().Mapper()
-	bp := getWalkIDs(mapper.Len())
-	defer putWalkIDs(bp)
-	ids := *bp
-	mapper.Walk(func(id graph.NodeID, _ string) bool {
-		ids = append(ids, id)
-		return true
-	})
-	*bp = ids
-	for _, id := range ids {
-		if g.IsTombstonedStored(id) {
-			continue
-		}
-		if !fn(id) {
-			return
-		}
-	}
-}
-
-// walkPoolMaxCap bounds the capacity of a buffer [putWalkIDs] and
-// [putStatsNodeRefs] return to their pools, in elements. A walk of a larger
-// graph still works — its buffer is simply left to the GC — so a pool never
-// pins more than walkPoolMaxCap elements per pooled buffer after one very large
-// walk. 1<<20 ids is 8 MiB; 1<<20 (key, id) pairs is 24 MiB.
-const walkPoolMaxCap = 1 << 20
-
-// walkIDPool recycles the NodeID buffers [walkMutatorNodeIDs] collects a Mapper
-// walk into. It holds *[]graph.NodeID so a Put does not allocate.
-//
-// It emits no utilisation counter: get/put counters cost +2.1 % on
-// BenchmarkPoolSite_WalkMutatorNodeIDs (1.089 → 1.112 µs/op, n=10) (rmp #3183).
-var walkIDPool = sync.Pool{New: func() any { return new([]graph.NodeID) }}
-
-// getWalkIDs returns an empty pooled id buffer with capacity for at least n ids.
-func getWalkIDs(n int) *[]graph.NodeID {
-	bp, _ := walkIDPool.Get().(*[]graph.NodeID)
-	if bp == nil {
-		bp = new([]graph.NodeID)
-	}
-	if cap(*bp) < n {
-		*bp = make([]graph.NodeID, 0, n)
-	}
-	*bp = (*bp)[:0]
-	return bp
-}
-
-// putWalkIDs returns bp to the pool unless it outgrew [walkPoolMaxCap].
-func putWalkIDs(bp *[]graph.NodeID) {
-	if cap(*bp) > walkPoolMaxCap {
-		return
-	}
-	*bp = (*bp)[:0]
-	walkIDPool.Put(bp)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // walMutatorAdapter — exec.GraphMutator backed by txn.Tx + *lpg.Graph
 // ─────────────────────────────────────────────────────────────────────────────
 
-// walMutatorAdapter applies every mutation to the in-memory graph eagerly (so
-// reads within the same transaction see writes immediately) and also buffers
-// the op in the txn.Tx so that [txn.Tx.CommitWALOnly] can fsync it to the WAL
-// on [Result.Close].
-//
-// walMutatorAdapter is NOT safe for concurrent use. The store mutex is held
-// from [txn.Store.Begin] (in RunInTx) until [txn.Tx.CommitWALOnly] or
-// [txn.Tx.Rollback] (in Result.Close).
-//
-// The undo log records the inverse of each in-memory mutation so a failed
-// statement's eager writes to the live graph are rolled back inside the
-// visibility barrier (#1282). It is independent of the WAL transaction and the
-// index buffer, which roll back through their own mechanisms; the undo log
-// closes only the in-memory-vs-durable divergence.
-//
-// # Token refusals are propagated, never discarded (rmp #2747, #2956)
-//
-// Every method below buffers its op with a call on a.tx whose error must be
-// accounted for. Every method that stages a label, a relationship type or a
-// property key returns an error and propagates the buffering error, and it
-// refuses a token over [lpg.MaxTokenLen] at ENTRY, through
-// [txn.CheckSchemaField], before the in-memory write, the undo record, the
-// counters or the constraint reservations.
-//
-// That is a change of contract. Six of these methods used to return NOTHING
-// and discarded the buffering error, trusting the encoder to refuse the field
-// at Commit. For SetEdgeLabel and SetEdgeLabelByHandle that trust was wrong:
-// [txn.Tx.SetEdgeLabel] refuses an over-long type as it is STAGED and buffers
-// nothing, so the encoder never saw it — the statement and its commit
-// succeeded, the in-memory relationship carried the type, and recovery read it
-// back with no type at all (rmp #2956). [exec.GraphMutator] was widened so the
-// refusal has a path back to the statement.
-//
-// The calls still written `_ = a.tx.…` (RemoveEdge, RemoveEdgeByHandle,
-// RemoveNode, RemoveEdgeInstanceByHandle, RemoveAllEdgesFrom) stage no token
-// and can return only ErrTxFinished, which this adapter is never reached with;
-// each says so on its own line.
-//
-// A refusal here is never to be "fixed" with a panic: CLAUDE.md forbids a panic
-// on a recoverable condition.
-type walMutatorAdapter struct {
-	// counters accumulates this statement's openCypher write effects (#2212), exactly
-	// as on [lpgMutatorAdapter]. Both adapters carry it because both are reachable
-	// write paths — this one is the durable (WAL-backed) path — and a client must get
-	// the same statistics either way. nil on a read-only adapter.
-	counters *exec.QueryCounters
-	// countersStore is the inline backing store, as on [lpgMutatorAdapter]: pointing
-	// counters into the adapter keeps per-statement counting allocation-free.
-	countersStore exec.QueryCounters
-	// bufStore and undoStore are the inline backing stores for the AUTOCOMMIT
-	// path, exactly as on [lpgMutatorAdapter] — see the fields of the same name
-	// there for the measurement (rmp #2339) and for why an explicit transaction
-	// must not use them.
-	bufStore  exec.IndexBuffer
-	undoStore undoLog
-	// conTxn is the transaction's UNCOMMITTED constraint contribution: the UNIQUE
-	// values it has released and not yet committed (rmp #2366). Nil on a read-only
-	// or stub adapter, which [exec.ConstraintRegistry.ReleasePropertyValue] reads as
-	// "no transaction" and applies immediately — correct, since nothing can roll
-	// back. conTxnStore is its inline backing store on the AUTOCOMMIT path, for the
-	// same reason bufStore and undoStore are inline; an EXPLICIT transaction points
-	// conTxn at the handle's shared one, which outlives any single statement.
-	conTxn      *exec.ConstraintTxn
-	conTxnStore exec.ConstraintTxn
-	// nowReg is the inline statement-frozen-"now" function registry, bound once
-	// per statement by [nowAwareRegistry.bind]; see it for why it is not allocated.
-	nowReg nowAwareRegistry
-	// buildScratch is the inline plan-build scratch, exactly as on
-	// [lpgMutatorAdapter].
-	buildScratch buildScratch
-	// countingOff pauses effect counting for a span of internal teardown; see
-	// [exec.EffectCountingSuppressor].
-	countingOff bool
-	g           *lpg.Graph[string, float64]
-	tx          *txn.Tx[string, float64]
-	buf         *exec.IndexBuffer // nil for read-only (never reached via RunInTx)
-	undo        *undoLog          // nil for read-only (never reached via RunInTx)
-	// touched is the per-transaction set of node keys to re-check against NOT
-	// NULL constraints at commit (#1754). It is nil unless the engine has at
-	// least one existence constraint active, so the common path records nothing.
-	touched *touchedNodes
-	// stampCon: see [mutationUndo.stampCon] (rmp #2353/#2355).
-	stampCon bool
-	// wtx is the write transaction this statement is running as; see the field of
-	// the same name on [lpgMutatorAdapter] for what it resolves and why the zero
-	// value is not a usable default inside a bracket (rmp #2304).
-	wtx lpg.WriteTx
-	// eng is the owning engine, threaded so the adapter reaches the relationship
-	// count-store (#2082, via [walMutatorAdapter.cs]) and the lazily-installed
-	// statistics collector (#2097/#2098, via [walMutatorAdapter.statsColl])
-	// through a SINGLE back-pointer, keeping the adapter at its pre-statistics
-	// footprint (task #2101), mirroring [lpgMutatorAdapter]. cbuf starts nil for an
-	// autocommit write and is allocated lazily on the first count delta; for an
-	// explicit transaction it is pre-set to the handle's shared buffer.
-	eng  *Engine
-	cbuf *exec.CountBuffer
-	// fresh is the per-statement set of newly created, still-edgeless node keys
-	// (#2082), so initial CREATE labelling is not mistaken for a relabel; see the
-	// lpgMutatorAdapter twin.
-	fresh map[string]struct{}
-	// liveTopo journals this statement's adjacency-affecting writes for the live
-	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
-	// nothing for it until a live traversal begins; see [liveTopoLog].
-	liveTopo liveTopoLog
-	// written records that this statement has written a node, so a later read
-	// of a node value nested in a list or map reads its current state (rmp #3222).
-	written writtenNodes
-}
-
-// writtenNodeSet implements writtenNodeSource.
-func (a *lpgMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
-
-// writtenNodeSet implements writtenNodeSource.
-func (a *walMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
-
-// markNodeWritten records that this statement wrote a node.
-func (a *lpgMutatorAdapter) markNodeWritten(string) {
-	a.written.mark()
-}
-
-// markNodeWritten records that this statement wrote a node.
-func (a *walMutatorAdapter) markNodeWritten(string) {
-	a.written.mark()
-}
-
-// constraintReg mirrors [lpgMutatorAdapter.constraintReg].
-func (a *walMutatorAdapter) constraintReg() *exec.ConstraintRegistry {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.constraintReg
-}
-
-// cs returns the engine's relationship count-store, or nil when the adapter has
-// no engine (a read-only test stub); mirrors [lpgMutatorAdapter.cs].
-func (a *walMutatorAdapter) cs() *count.Store {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.countStore
-}
-
-// statsColl returns the engine's lazily-installed statistics collector, or nil
-// when absent; mirrors [lpgMutatorAdapter.statsColl].
-// countNodeCreated / countNodeDeleted / countRelCreated / countRelDeleted are the
-// [walMutatorAdapter] counterparts of the [lpgMutatorAdapter] helpers: they record one
-// write effect against both the graph's TCK side-effect counters and this statement's
-// [exec.QueryCounters] (#2212), at the same already-audited call sites.
-// countPropertySet records one property WRITE (#2212). openCypher counts a property
-// assignment as the +properties side effect, and Bolt reports it as properties-set.
-// Called only after the underlying set succeeded, so a schema-rejected write counts
-// nothing.
-// SuppressEffectCounting implements [exec.EffectCountingSuppressor]: it pauses
-// write-effect counting so a DELETE's internal label/property teardown is not reported
-// as user-visible -labels / -properties. The node and relationship counters are
-// deliberately NOT gated on it — a delete's -nodes and -relationships ARE the effects
-// openCypher declares.
-func (a *walMutatorAdapter) SuppressEffectCounting(on bool) { a.countingOff = on }
-
-func (a *walMutatorAdapter) countPropertySet() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.PropertiesSet++
-	}
-}
-
-// countPropertyRemoved records one property REMOVAL — openCypher's -properties, a
-// distinct side effect there (`REMOVE n.num` declares `-properties 1` in
-// cypher/tck/features/clauses/remove/Remove1.feature). Callers must invoke it only when
-// the property was actually PRESENT and the removal wrote a version, because removing an
-// absent property is a no-op that counts nothing and a refused removal removed nothing
-// (rmp #3003).
-func (a *walMutatorAdapter) countPropertyRemoved() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.PropertiesRemoved++
-	}
-}
-
-// countLabelAdded / countLabelRemoved record openCypher's +labels / -labels. As with
-// properties, the caller must have established that the label genuinely changed.
-func (a *walMutatorAdapter) countLabelAdded() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.LabelsAdded++
-	}
-}
-
-func (a *walMutatorAdapter) countLabelRemoved() {
-	if a.counters != nil && !a.countingOff {
-		a.counters.LabelsRemoved++
-	}
-}
-
-func (a *walMutatorAdapter) countNodeCreated() {
-	a.g.IncrNodesAdded()
-	if a.counters != nil {
-		a.counters.NodesCreated++
-	}
-}
-
-func (a *walMutatorAdapter) countNodeDeleted() {
-	a.g.IncrNodesRemoved()
-	if a.counters != nil {
-		a.counters.NodesDeleted++
-	}
-}
-
-func (a *walMutatorAdapter) countRelCreated() {
-	a.g.IncrEdgesAdded()
-	if a.counters != nil {
-		a.counters.RelationshipsCreated++
-	}
-}
-
-func (a *walMutatorAdapter) countRelDeleted() {
-	a.g.IncrEdgesRemoved()
-	if a.counters != nil {
-		a.counters.RelationshipsDeleted++
-	}
-}
-
-func (a *walMutatorAdapter) statsColl() *statsCollector {
-	if a.eng == nil {
-		return nil
-	}
-	return a.eng.statsCollector.Load()
-}
-
-// countBuf returns the adapter's count buffer, allocating it lazily (autocommit)
-// or returning the pre-set shared handle buffer (explicit transaction).
-func (a *walMutatorAdapter) countBuf() *exec.CountBuffer {
-	if a.cbuf == nil {
-		a.cbuf = &exec.CountBuffer{}
-	}
-	return a.cbuf
-}
-
-// countState returns this adapter's count buffer and store so the autocommit
-// Result can flush them under the commit barrier. It implements countMutator.
-func (a *walMutatorAdapter) countState() (*exec.CountBuffer, *count.Store) {
-	return a.cbuf, a.cs()
-}
-
-// countMarkFresh / countClearFresh / countIsFresh mirror the lpgMutatorAdapter
-// fresh-node tracking so initial CREATE labelling is not counted as a relabel.
-func (a *walMutatorAdapter) countMarkFresh(n string, existed bool) {
-	if a.cs() == nil || existed || a.g.AdjList().Size() == 0 {
-		return
-	}
-	if a.fresh == nil {
-		a.fresh = make(map[string]struct{})
-	}
-	a.fresh[n] = struct{}{}
-}
-
-func (a *walMutatorAdapter) countClearFresh(keys ...string) {
-	if a.fresh == nil {
-		return
-	}
-	for _, k := range keys {
-		delete(a.fresh, k)
-	}
-}
-
-func (a *walMutatorAdapter) countIsFresh(n string) bool {
-	_, ok := a.fresh[n]
-	return ok
-}
-
-// rec returns the inverse-recording helper bound to this adapter's graph and
-// undo log.
-// w returns the graph bound to THIS statement's write transaction — the surface
-// every mutation below goes through (rmp #2320).
-//
-// It is built per call from the two words the adapter already holds, so it costs
-// nothing: [lpg.WriteView] is a value type and does not escape. Building it here
-// rather than caching it in a field is deliberate — [setMutatorWriteTx] installs
-// wtx after the adapter is constructed, so a cached view would be built from the
-// zero transaction and would carry none.
-//
-// A zero wtx yields a view that carries no transaction, which is exactly right
-// for the read-only adapter stubs that never open a bracket.
-func (a *walMutatorAdapter) w() lpg.WriteView[string, float64] { return a.g.Writer(a.wtx) }
-
-// effectMark samples the statement transaction's version count before an
-// in-memory write, so [walMutatorAdapter.tookEffect] can tell afterwards whether
-// the write changed anything.
-//
-// # The WAL records effects, not requests (rmp #2965, round 5)
-//
-// A write that changes nothing — a label already present, a property set to
-// the value it holds, a removal of something absent, a create of a live node —
-// writes no version, so it holds no claim, and a concurrent commit may change
-// the same object and log before this transaction does. Logging the no-op
-// would let replay evaluate it AFTER that commit, where it is no longer a
-// no-op, and recovery would rebuild a graph memory never held: `SET n:L` on a
-// node already labelled L, committed after an autocommit `REMOVE n:L`, came
-// back from recovery labelled L. Every frame this adapter buffers is therefore
-// gated on the write having written a version; see [lpg.WriteTx.Versions].
-func (a *walMutatorAdapter) effectMark() (mark int64, counted bool) { return a.wtx.Versions() }
-
-// tookEffect reports whether the write since effectMark changed anything. A
-// transaction without version accounting (a disarmed graph) cannot tell, so it
-// reports true and the frame is buffered, as before.
-func (a *walMutatorAdapter) tookEffect(mark int64, counted bool) bool {
-	if !counted {
-		return true
-	}
-	n, _ := a.wtx.Versions()
-	return n != mark
-}
-
-func (a *walMutatorAdapter) rec() mutationUndo {
-	return mutationUndo{wv: a.w(), undo: a.undo, touched: a.touched, stampCon: a.stampCon, conReg: a.constraintReg()}
-}
-
-func (a *walMutatorAdapter) resolveID(n string) graph.NodeID {
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return graph.NodeID(0)
-	}
-	return id
-}
-
-// AddNode interns n and returns its stable NodeID.
-func (a *walMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
-	defer a.liveTopo.nodePost(n, a.liveTopo.nodePre(n)) // rmp #2883
-	idBefore, existed := a.g.AdjList().Mapper().Lookup(n)
-	// Capture the tombstone state BEFORE AddNode: AddNode now revives a
-	// tombstoned node, so checking afterwards would always observe it live.
-	// Re-creating a removed key counts as a fresh creation for side-effect
-	// bookkeeping.
-	if existed && a.g.IsTombstonedStored(idBefore) {
-		existed = false
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().AddNode(n); err != nil {
-		return 0, err
-	}
-	// rmp #2747: propagated, never discarded. The error is captured and returned
-	// only AFTER the bookkeeping below, because the in-memory AddNode has already
-	// happened: returning here would leave a write the undo log had not yet
-	// recorded, which no rollback could reverse. Today the only reachable value
-	// is nil — [txn.Tx.AddNode] returns ErrTxFinished alone, and this adapter is
-	// never reached on a finished transaction — so nothing that runs today
-	// changes; what goes is the trap that made a NEW error class disappear.
-	//
-	// Buffered only when the create took effect: a node that was already live
-	// writes nothing (see [walMutatorAdapter.effectMark]).
-	var txErr error
-	if a.tookEffect(mark, counted) {
-		txErr = a.tx.AddNode(n)
-	}
-	id, _ := a.g.AdjList().Mapper().Lookup(n)
-	if !existed {
-		a.countNodeCreated()
-	}
-	a.rec().recordAddNode(n, !existed)
-	a.countMarkFresh(n, existed) // count-store (#2082): initial-label vs relabel
-	if txErr != nil {
-		return 0, txErr
-	}
-	return id, nil
-}
-
-// AddEdge inserts a directed edge and returns the endpoint NodeIDs.
-func (a *walMutatorAdapter) AddEdge(src, dst string, w float64) (graph.NodeID, graph.NodeID, error) {
-	// rmp #2883: journal both endpoints' liveness and src's run before the write.
-	defer a.liveTopo.nodePost(src, a.liveTopo.nodePre(src))
-	defer a.liveTopo.nodePost(dst, a.liveTopo.nodePre(dst))
-	a.liveTopo.beforeAdjWrite(src)
-	_, srcExisted := a.g.AdjList().Mapper().Lookup(src)
-	_, dstExisted := a.g.AdjList().Mapper().Lookup(dst)
-	mark, counted := a.effectMark()
-	if err := a.w().AddEdge(src, dst, w); err != nil {
-		return 0, 0, err
-	}
-	// rmp #2747: propagated, never discarded — see [walMutatorAdapter.AddNode]
-	// for why the error is held until the bookkeeping below has run.
-	//
-	// [txn.Tx.AddEdge] returns ErrTxFinished (unreachable here) or
-	// ErrNoWeightCodec, and the comment that stood here claimed the latter
-	// "cannot occur — store has wcodec via NewEngineWithStore". It can:
-	// [NewEngineWithStore] accepts ANY [txn.Store], including one built by
-	// [txn.NewStoreWithCodec], which has no weight codec. On such a store this
-	// call refuses every non-zero weight.
-	var txErr error
-	if a.tookEffect(mark, counted) {
-		txErr = a.tx.AddEdge(src, dst, w)
-	}
-	srcID, _ := a.g.AdjList().Mapper().Lookup(src)
-	dstID, _ := a.g.AdjList().Mapper().Lookup(dst)
-	if !srcExisted {
-		a.countNodeCreated()
-	}
-	if !dstExisted && src != dst {
-		a.countNodeCreated()
-	}
-	// Storage is a multigraph, so every AddEdge that returns here added a
-	// parallel edge: the counter and the RemoveEdge undo inverse always describe
-	// a real addition (#1751, rmp #1856, rmp #3072).
-	a.countRelCreated()
-	a.rec().recordAddEdge(src, dst, 0, !srcExisted, !dstExisted)
-	a.countClearFresh(src, dst) // count-store (#2082): endpoints now carry an edge
-	if txErr != nil {
-		return 0, 0, txErr
-	}
-	return srcID, dstID, nil
-}
-
-// AddEdgeH mirrors [walMutatorAdapter.AddEdge] but allocates a stable
-// per-edge handle on the in-memory graph and persists it: the WAL frame is
-// the handle-bearing [txn.OpAddEdgeH] carrying the SAME handle stamped onto
-// the adjacency slot, so a recovered parallel edge keeps its identity and
-// the per-handle type/properties below reattach to it on replay. Replay is
-// idempotent against a snapshot that already loaded the handle
-// ([lpg.Graph.AddEdgeHIfAbsent]), so snapshot + full-WAL recovery does not
-// double the edge. See graph/lpg/edge_handle.go for the durability contract.
-func (a *walMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, graph.NodeID, uint64, error) {
-	// rmp #2883: journal both endpoints' liveness and src's run before the write.
-	defer a.liveTopo.nodePost(src, a.liveTopo.nodePre(src))
-	defer a.liveTopo.nodePost(dst, a.liveTopo.nodePre(dst))
-	a.liveTopo.beforeAdjWrite(src)
-	_, srcExisted := a.g.AdjList().Mapper().Lookup(src)
-	_, dstExisted := a.g.AdjList().Mapper().Lookup(dst)
-	mark, counted := a.effectMark()
-	handle, err := a.w().AddEdgeH(src, dst, w)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	// rmp #2747: propagated, never discarded — and here the discard was not a
-	// latent trap but a live ACID Durability breach.
-	//
-	// [txn.Tx.AddEdgeWithHandle] returns ErrNoWeightCodec whenever the store has
-	// no weight codec, for ANY weight — unlike [txn.Tx.AddEdge], which refuses
-	// only a non-zero one. An engine built by [NewEngineWithStore] over a
-	// [txn.NewStoreWithCodec] store therefore had EVERY relationship this path
-	// staged refused, the refusal discarded here, and the commit acknowledged:
-	// the edge lived in memory and in no WAL frame, so recovery returned the two
-	// endpoints, their labels and their properties, and no relationship between
-	// them. Measured on this tree before the fix — see
-	// TestRelationshipDurability_NoWeightCodec_2747.
-	var txErr error
-	if a.tookEffect(mark, counted) {
-		txErr = a.tx.AddEdgeWithHandle(src, dst, w, handle)
-	}
-	srcID, _ := a.g.AdjList().Mapper().Lookup(src)
-	dstID, _ := a.g.AdjList().Mapper().Lookup(dst)
-	if !srcExisted {
-		a.countNodeCreated()
-	}
-	if !dstExisted && src != dst {
-		a.countNodeCreated()
-	}
-	a.countRelCreated()
-	a.rec().recordAddEdge(src, dst, handle, !srcExisted, !dstExisted)
-	a.countClearFresh(src, dst) // count-store (#2082): endpoints now carry an edge
-	if txErr != nil {
-		return 0, 0, 0, txErr
-	}
-	return srcID, dstID, handle, nil
-}
-
-// RemoveEdge removes the directed edge (src, dst). The LPG edge removal
-// strips the per-pair edge labels/properties once the pair is fully
-// disconnected, so re-creating an edge between the same endpoints does not
-// resurrect the deleted relationship's type or properties.
-func (a *walMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	present := a.g.HasEdgeAsOf(src, dst, nil)
-	r := a.rec()
-	var pre removedEdgePreimage
-	if r.active() {
-		pre = r.captureRemovedEdge(src, dst)
-	}
-	if present && a.cs() != nil { // count-store (#2082): capture before the removal
-		countEdgeRemovedFirstSlot(a.g, a.cs(), a.countBuf(), src, dst)
-	}
-	// All three effects wait on the removal not being REFUSED — see the
-	// [lpgMutatorAdapter.RemoveEdge] twin (rmp #2725). The reason rmp #2694 gave
-	// for the bulk path applies here: a refused removal removed nothing, so
-	// emitting its frame would durably record a deletion this transaction never
-	// performed. A refused transaction cannot commit, but the WAL is the durable
-	// truth and may only describe work done.
-	//
-	// The counter and the undo inverse wait on a SECOND condition: `present`, an arc
-	// was actually there to take out. [Graph.RemoveEdge] returns true for "the
-	// removal ran, whether or not an arc was actually there" — its own godoc says
-	// so, and it is the one sibling that does NOT fold "nothing to remove" into its
-	// false — so a shape whose arc is already gone reaches this line with
-	// present == false.
-	//
-	// The frame waits on it too. A frame may be dropped as redundant only because
-	// the presence probe above — which reads the IN-MEMORY adjacency — predicts
-	// what a replay will find: every arc this adapter changes is described by
-	// exactly one frame, so memory and replay stay in step by induction. A smaller
-	// WAL that replays to a different graph would be data loss, not a saving
-	// (rmp #2734).
-	//
-	// The gate is reachable:
-	// `MATCH (a)-[r:R]-(b) WITH r DELETE r` binds one stored relationship in both
-	// traversal directions, so [exec] reaches this method twice for it: before the
-	// gate that wrote 2 frames for 1 relationship removed (37.9% of the delete
-	// transaction's WAL bytes), rising to 4 frames — 64.7% — once an UNWIND doubles
-	// the rows. Across 16 directed shapes the recovered graph is byte-identical with
-	// and without the suppressed frames, while dropping a frame that IS a real
-	// removal changes it — the control proving that comparison can fail.
-	//
-	// Memgraph reaches the same place from the other side: its
-	// `Storage::Accessor::DetachDelete` threads one `std::unordered_set<Gid>` of
-	// already-deleted edge ids through both of its endpoint passes, and
-	// `MarkEdgeAsDeleted` (src/storage/v2/storage.cpp:718-725, tag v3.9.0, commit
-	// 9f6fa8b8372c72d1bc1b24c2a32762af2424629e) creates its `RecreateObjectTag` delta
-	// only `if (!edge->deleted())`, so a second touch of an already-retired edge
-	// emits no durable record. Neo4j sidesteps the question by traversing a node's
-	// single relationship chain once, direction-agnostically
-	// (`Operations.nodeDetachDelete`). Structure taken as evidence, never code.
-	mark, counted := a.effectMark()
-	if !a.w().RemoveEdge(src, dst) {
-		return
-	}
-	if present {
-		a.countRelDeleted()
-	}
-	if present && a.tookEffect(mark, counted) {
-		_ = a.tx.RemoveEdge(src, dst) // rmp #2747: [txn.Tx.RemoveEdge] returns ErrTxFinished and nothing else, and this adapter is never reached on a finished transaction. Discarded because [exec.GraphMutator.RemoveEdge] returns nothing — see the discard note on [walMutatorAdapter].
-	}
-	r.recordRemoveEdge(&pre, present)
-}
-
-// RemoveEdgeByHandle retires the single parallel edge instance identified by
-// the stable handle on the (src, dst) pair (its adjacency slot plus per-handle
-// metadata), leaving siblings intact, and buffers the durable
-// [txn.OpRemoveEdgeByHandle] frame so the exact instance is gone after recovery.
-// The undo pre-image captures the SPECIFIC instance (weight, handle, its own
-// labels and properties) so a rolled-back statement re-adds exactly that
-// instance. The edges-removed counter, the durable frame and the undo record are
-// all gated on the actual removal result (rmp #2018, rmp #2734).
-func (a *walMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	r := a.rec()
-	var pre removedEdgePreimage
-	if r.active() {
-		pre = r.captureRemovedEdgeByHandle(src, dst, handle)
-	}
-	// Count-store (#2082): capture the removed instance's type and endpoint
-	// labels before the removal (see the lpgMutatorAdapter twin for the rationale).
-	if a.cs() != nil {
-		if handle != 0 {
-			countEdgeRemovedByHandle(a.g, a.cs(), a.countBuf(), src, dst, handle)
-		} else if a.g.HasEdgeAsOf(src, dst, nil) {
-			countEdgeRemovedFirstSlot(a.g, a.cs(), a.countBuf(), src, dst)
-		}
-	}
-	removed := a.w().RemoveEdgeByHandle(src, dst, handle)
-	// The frame waits on `removed` under the same rule as the
-	// [walMutatorAdapter.RemoveEdge] twin, and for the same measured reason — read
-	// that comment first; it carries the evidence for both.
-	// [WriteView.RemoveEdgeByHandle] folds BOTH "refused" and "nothing matched" into
-	// its false (its godoc says so, and that is where it differs from the
-	// [WriteView.RemoveEdge] sibling), and neither case warrants a frame: a refused
-	// removal must not be described durably (rmp #2694/#2725), and a removal that
-	// matched nothing removed nothing. Reachable: `MATCH (a)-[r:R]-(b) DELETE r`
-	// binds one stored relationship in both traversal directions and therefore deletes
-	// it twice, which before the gate wrote 2 frames for 1 relationship removed —
-	// 39.2% of that delete transaction's WAL bytes (rmp #2734).
-	if removed {
-		a.countRelDeleted()
-		_ = a.tx.RemoveEdgeByHandle(src, dst, handle) // rmp #2747: [txn.Tx.RemoveEdgeByHandle] returns ErrTxFinished and nothing else, unreachable here. Discarded: [exec.GraphMutator.RemoveEdgeByHandle] returns nothing.
-	}
-	r.recordRemoveEdge(&pre, removed)
-}
-
-// SetNodeLabel attaches label to n.
-func (a *walMutatorAdapter) SetNodeLabel(n, label string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	// REJECT AT THE API, BACKSTOP AT THE ENCODER (rmp #2747). A label too long
-	// for the uint16 length prefix its WAL frame reserves is refused HERE, before
-	// the in-memory write, against [txn]'s single definition of the bound.
-	//
-	// It used to be refused only at the encoder, which [Result.commitUnderBarrier]
-	// reaches at Commit and routes to rollbackUnderBarrier (rmp #2742). That is
-	// still correct and still in place, but it is late in two ways this is not.
-	// The statement had already succeeded, so inside an explicit transaction a
-	// later statement could read back a label the WAL would never accept. And the
-	// lpg write interns the label into the process-lifetime [lpg.LabelRegistry],
-	// which rollback does NOT reverse — a refused 70000-byte label stayed
-	// interned for the life of the process. Both measured on this tree; see
-	// TestOverlongLabelRefusedBeforeInMemoryWrite_2747.
-	//
-	// The in-memory engine refuses the same labels at the same point
-	// ([lpgMutatorAdapter.SetNodeLabel], [lpg.CheckToken]): the limit is
-	// [lpg.MaxTokenLen] on every layer (rmp #2748).
-	if err := txn.CheckSchemaField("node label", label); err != nil {
-		return err
-	}
-	// See the lpgMutatorAdapter twin: UNIQUE is enforced at this surface, before the
-	// write (rmp #2358).
-	if err := exec.EnforceUniqueOnLabelSet(a.constraintReg(), a, a.g.IndexManager(), n, label); err != nil {
-		return err
-	}
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasNodeLabelAsOf(n, label, nil)
-	// Count-store (#2082): see the lpgMutatorAdapter twin; Size()==0 short-circuits
-	// the CREATE (:N) fast path and countIsFresh excludes a freshly created node's
-	// initial labelling (covered by the edge-typing +delta).
-	countNew := a.cs() != nil && a.g.AdjList().Size() > 0 && !a.countIsFresh(n) && !a.g.HasNodeLabelAsOf(n, label, nil)
-	// #2212: a label already present is a no-op and counts nothing. Probed
-	// independently of hadLabel, which is gated on the undo recorder being active.
-	labelIsNew := a.counters != nil && !a.g.HasNodeLabelAsOf(n, label, nil)
-	mark, counted := a.effectMark()
-	if err := a.w().SetNodeLabel(n, label); err != nil {
-		return err
-	}
-	if labelIsNew {
-		a.countLabelAdded()
-	}
-	// The undo follows the write's EFFECT, not the pre-call probe (rmp #2989):
-	// the probe runs outside the label shard's lock, so a peer can restore the
-	// label between the two, and the undo of an add that changed nothing then
-	// removed a label this transaction never added — the bag got it back when the
-	// abort was withdrawn, the label bitmap did not.
-	if counted {
-		hadLabel = !a.tookEffect(mark, counted)
-	}
-	r.recordSetNodeLabel(n, label, hadLabel)
-	// rmp #2747: propagated, never discarded — held until the bookkeeping below
-	// has run, as in [walMutatorAdapter.AddNode]. [txn.Tx.SetNodeLabel] returns
-	// ErrTxFinished (unreachable here) or ErrFieldTooLong, and the gate at the
-	// top of this method has already refused every label that could raise the
-	// second, so nil is the only value reachable today. Buffered only when the
-	// label was not already present (see [walMutatorAdapter.effectMark]).
-	var txErr error
-	took := a.tookEffect(mark, counted)
-	if took {
-		txErr = a.tx.SetNodeLabel(n, label)
-	}
-	// The index change is gated on the same effect (rmp #2989); see
-	// [lpgMutatorAdapter.effectMark].
-	if a.buf != nil && took {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpAddNodeLabel,
-			Node:  a.resolveID(n),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	if countNew {
-		countRelabel(a.g, a.cs(), a.countBuf(), n, label, +1)
-	}
-	return txErr
-}
-
-// RemoveNodeLabel detaches label from n.
-func (a *walMutatorAdapter) RemoveNodeLabel(n, label string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := txn.CheckSchemaField("node label", label); err != nil {
-		return err
-	}
-	// See the lpgMutatorAdapter twin (rmp #2358).
-	exec.EnforceUniqueOnLabelRemove(a.constraintReg(), a, n, label)
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasNodeLabelAsOf(n, label, nil)
-	// Count-store (#2082): decrement OUT-scoped cells before the removal, dirty
-	// the IN X-scoped cells; see the lpgMutatorAdapter twin.
-	if a.cs() != nil && a.g.AdjList().Size() > 0 && a.g.HasNodeLabelAsOf(n, label, nil) {
-		countRelabel(a.g, a.cs(), a.countBuf(), n, label, -1)
-	}
-	// #2212: removing an absent label counts nothing.
-	labelWasPresent := a.counters != nil && a.g.HasNodeLabelAsOf(n, label, nil)
-	mark, counted := a.effectMark()
-	if err := a.w().RemoveNodeLabel(n, label); err != nil {
-		return err
-	}
-	if labelWasPresent {
-		a.countLabelRemoved()
-	}
-	// The undo follows the write's EFFECT, not the pre-call probe (rmp #2989);
-	// see SetNodeLabel.
-	if counted {
-		hadLabel = a.tookEffect(mark, counted)
-	}
-	r.recordRemoveNodeLabel(n, label, hadLabel)
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together. Buffered only
-	// when the label was present (see [walMutatorAdapter.effectMark]).
-	var txErr error
-	took := a.tookEffect(mark, counted)
-	if took {
-		txErr = a.tx.RemoveNodeLabel(n, label)
-	}
-	// The index change is gated on the same effect (rmp #2989); see
-	// [lpgMutatorAdapter.effectMark].
-	if a.buf != nil && took {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpRemoveNodeLabel,
-			Node:  a.resolveID(n),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	return txErr
-}
-
-// RemoveNode tombstones n in the underlying graph. When the secondary-index
-// fan-out is active, the node's properties and labels are first enqueued as
-// removal changes so subscribed indexes drop every entry describing the node
-// (a deleted node must never be served by a NodeByIndexSeek, task #1340).
-func (a *walMutatorAdapter) RemoveNode(n string) {
-	a.liveTopo.beforeNodeRemove(n) // rmp #2883
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return
-	}
-	wasLive := !a.g.IsTombstonedStored(id)
-	// The index fan-out captures the node's PRE-removal state, so it has to stay
-	// AHEAD of the removal. It is safe there even when the removal is refused:
-	// every refusal in [lpg.Graph.removeNodeInfo] dooms the transaction, and a
-	// transaction that cannot commit takes the [exec.IndexBuffer.Rollback] branch,
-	// which discards these changes rather than fanning them out.
-	if wasLive && indexFanoutActive(a.g, a.buf) {
-		enqueueNodeRemovalChanges(a.g, a.buf, n, id)
-	}
-	mark, counted := a.effectMark()
-	// The error is the conflict the statement's transaction recorded on itself,
-	// which fails the statement at commit; [exec.GraphMutator.RemoveNode] returns
-	// nothing, so only the admission flag is used here.
-	applied, _ := a.w().RemoveNode(n)
-	if !applied {
-		// See the lpgMutatorAdapter twin (rmp #2726). The WAL frame is gated too,
-		// for the reason rmp #2725 gated the edge one: a frame for a retirement
-		// this transaction was refused would make the refusal DURABLE, and replay
-		// would apply what the engine declined.
-		return
-	}
-	if wasLive {
-		a.countNodeDeleted()
-		a.rec().recordRemoveNode(n, true)
-	}
-	if !a.tookEffect(mark, counted) {
-		return // already gone: nothing to describe (see [walMutatorAdapter.effectMark])
-	}
-	_ = a.tx.RemoveNode(n) // rmp #2747: [txn.Tx.RemoveNode] returns ErrTxFinished and nothing else, unreachable here; it stages no schema string, so no field bound applies. Discarded: [exec.GraphMutator.RemoveNode] returns nothing.
-}
-
-// IsTombstoned reports whether the NodeID has been tombstoned.
-func (a *walMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
-	return a.g.IsTombstonedStored(id)
-}
-
-// SetNodeProperty sets the named property on n.
-func (a *walMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	// Reject at the API, backstop at the encoder — see
-	// [walMutatorAdapter.SetNodeLabel] (rmp #2747). The uint16-prefixed field
-	// here is the property KEY; the value is uint32-prefixed and bounded at the
-	// encoder alone, where the 4 GiB cap it would have to breach makes an early
-	// refusal worth nothing.
-	if err := txn.CheckSchemaField("node property key", key); err != nil {
-		return err
-	}
-	// See the lpgMutatorAdapter twin (rmp #2358).
-	if err := exec.EnforceUniqueOnPropertySet(a.constraintReg(), a, a.g.IndexManager(), n, key, value); err != nil {
-		return err
-	}
-	r := a.rec()
-	fanout := indexFanoutActive(a.g, a.buf)
-	sc := a.statsColl()
-	statsActive := sc != nil && sc.Tracking()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || fanout || statsActive {
-		prev, had = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	idxOld, idxHad := indexOldValue(a.g, a.wtx, a.buf, r.active() || fanout || statsActive, n, key)
-	mark, counted := a.effectMark()
-	if err := a.w().SetNodeProperty(n, key, value); err != nil {
-		return err
-	}
-	a.countPropertySet()
-	// The effect is read BEFORE the inverse is recorded: recording may stamp the
-	// node's constraint slot, and that stamp is itself a version, which made a
-	// no-op SET read as effective (rmp #3008).
-	took := a.tookEffect(mark, counted)
-	r.recordSetNodeProperty(n, key, prev, had, took)
-	// PreValidated: a.w().SetNodeProperty above already ran the schema validator
-	// on this value, and a stateful validator must not see it twice (rmp #2602).
-	// rmp #2747: propagated, never discarded.
-	// [txn.Tx.SetNodePropertyPreValidated] returns ErrTxFinished (unreachable
-	// here) or ErrFieldTooLong, which the gate at the top has already refused.
-	// Buffered only when the value changed (see [walMutatorAdapter.effectMark]).
-	var txErr error
-	if took {
-		txErr = a.tx.SetNodePropertyPreValidated(n, key, value)
-	}
-	// The index change is gated on the same effect (rmp #2989); see
-	// [lpgMutatorAdapter.effectMark].
-	if a.buf != nil && took {
-		ch := index.Change{
-			Op:       index.OpSetNodeProperty,
-			Node:     a.resolveID(n),
-			Property: checkedKeyID(a.g, key),
-			NewValue: value,
-		}
-		if idxHad {
-			ch.OldValue = idxOld // lets a bound index drop the stale entry (task #1340)
-		}
-		a.buf.Enqueue(ch)
-	}
-	if statsActive {
-		recordStatsNodePropertyWrite(sc, a.g.NodeIndex(), a.resolveID(n),
-			checkedKeyID(a.g, key), had)
-	}
-	return txErr
-}
-
-// DelNodeProperty removes the named property from n.
-func (a *walMutatorAdapter) DelNodeProperty(n, key string) error {
-	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
-	if err := txn.CheckSchemaField("node property key", key); err != nil {
-		return err
-	}
-	// See the lpgMutatorAdapter twin (rmp #2358).
-	exec.EnforceUniqueOnPropertyDelete(a.constraintReg(), a, n, key)
-	r := a.rec()
-	fanout := indexFanoutActive(a.g, a.buf)
-	sc := a.statsColl()
-	statsActive := sc != nil && sc.Tracking()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || fanout || statsActive {
-		prev, had = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	if a.eng != nil && a.eng.delPropProbedHookForTest != nil {
-		a.eng.delPropProbedHookForTest()
-	}
-	idxOld, idxHad := indexOldValue(a.g, a.wtx, a.buf, r.active() || fanout || statsActive, n, key)
-	// #2212: removing an absent property is a no-op and counts nothing.
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.GetNodePropertyAsOf(n, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelNodeProperty(n, key); err != nil {
-		return err
-	}
-	// The removal is a void primitive: a REFUSED one (a peer's uncommitted write
-	// heads the chain) dooms the transaction and returns nil, while prev and
-	// present describe the peer's value. Only a removal that wrote a version is
-	// counted and inverted (rmp #3003); see [lpgMutatorAdapter.effectMark].
-	took := a.tookEffect(mark, counted)
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	r.recordDelNodeProperty(n, key, prev, had, took)
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together. Buffered only
-	// when the property was present (see [walMutatorAdapter.effectMark]).
-	var txErr error
-	if took {
-		txErr = a.tx.DelNodeProperty(n, key)
-	}
-	// The index change is gated on the same effect (rmp #2989); see
-	// [lpgMutatorAdapter.effectMark].
-	if a.buf != nil && took {
-		ch := index.Change{
-			Op:       index.OpDelNodeProperty,
-			Node:     a.resolveID(n),
-			Property: checkedKeyID(a.g, key),
-		}
-		if idxHad {
-			ch.OldValue = idxOld // lets a bound index drop the stale entry (task #1340)
-		}
-		a.buf.Enqueue(ch)
-	}
-	if statsActive && had && took { // see the lpgMutatorAdapter twin (rmp #3005)
-		recordStatsNodePropertyWrite(sc, a.g.NodeIndex(), a.resolveID(n),
-			checkedKeyID(a.g, key), true)
-	}
-	return txErr
-}
-
-// txReadView returns THIS transaction's view; see [txReadViewer].
-func (a *walMutatorAdapter) txReadView() *lpg.ReadView[string, float64] {
-	return a.g.WriterViewOf(a.wtx)
-}
-
-// NodeProperties returns a snapshot of all properties on n.
-func (a *walMutatorAdapter) NodeProperties(n string) map[string]lpg.PropertyValue {
-	return a.g.NodePropertiesAsOf(n, nil)
-}
-
-// NodeLabels returns a snapshot of all labels on n.
-func (a *walMutatorAdapter) NodeLabels(n string) []string {
-	return a.g.NodeLabelsAsOf(n, nil)
-}
-
-// HasNodeLabelInTx reports whether n carries label in THIS transaction's view.
-// See [lpgMutatorAdapter.HasNodeLabelInTx] for why the view and not the raw graph.
-func (a *walMutatorAdapter) HasNodeLabelInTx(n, label string) bool {
-	return a.g.WriterViewOf(a.wtx).HasNodeLabel(n, label)
-}
-
-// NodeLabelsInTx returns n's FULL label set in THIS transaction's view. See
-// [lpgMutatorAdapter.NodeLabelsInTx] for why the property path needs the whole set
-// (rmp #2355).
-func (a *walMutatorAdapter) NodeLabelsInTx(n string) []string {
-	return a.g.WriterViewOf(a.wtx).NodeLabels(n)
-}
-
-// NodePropertiesInTx is [lpgMutatorAdapter.NodePropertiesInTx] for the durable
-// write path (rmp #2943).
-func (a *walMutatorAdapter) NodePropertiesInTx(n string) map[string]lpg.PropertyValue {
-	return a.g.WriterViewOf(a.wtx).NodeProperties(n)
-}
-
-// EdgePropertiesByHandleInTx is [lpgMutatorAdapter.EdgePropertiesByHandleInTx]
-// for the durable write path (rmp #2943).
-func (a *walMutatorAdapter) EdgePropertiesByHandleInTx(src, dst string, handle uint64) map[string]lpg.PropertyValue {
-	return a.g.WriterViewOf(a.wtx).EdgePropertiesByHandle(src, dst, handle)
-}
-
-// NodePropertyInTx returns n's value for key in THIS transaction's view. See
-// [lpgMutatorAdapter.HasNodeLabelInTx] for why the view and not the raw graph.
-func (a *walMutatorAdapter) NodePropertyInTx(n, key string) (lpg.PropertyValue, bool) {
-	return a.g.WriterViewOf(a.wtx).GetNodeProperty(n, key)
-}
-
-// HasEdge reports whether a directed edge from src to dst is present.
-func (a *walMutatorAdapter) HasEdge(src, dst string) bool {
-	return a.g.HasEdgeAsOf(src, dst, nil)
-}
-
-// SetEdgeLabel attaches label to the directed edge (src, dst).
-func (a *walMutatorAdapter) SetEdgeLabel(src, dst, label string) error {
-	if err := txn.CheckSchemaField("relationship type", label); err != nil {
-		return err
-	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	hadLabel := r.active() && a.g.HasEdgeLabelAsOf(src, dst, label, nil)
-	mark, counted := a.effectMark()
-	if err := a.w().SetEdgeLabel(src, dst, label); err != nil {
-		return err
-	}
-	r.recordSetEdgeLabel(src, dst, label, hadLabel)
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together.
-	var txErr error
-	if a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
-		txErr = a.tx.SetEdgeLabel(src, dst, label)
-	}
-	if a.buf != nil {
-		a.buf.Enqueue(index.Change{
-			Op:    index.OpAddEdgeLabel,
-			Node:  a.resolveID(src),
-			Dst:   a.resolveID(dst),
-			Label: checkedLabelID(a.g, label),
-		})
-	}
-	return txErr
-}
-
-// SetEdgeProperty sets the named property on the directed edge (src, dst).
-func (a *walMutatorAdapter) SetEdgeProperty(src, dst, key string, value lpg.PropertyValue) error {
-	// Reject at the API, backstop at the encoder — see
-	// [walMutatorAdapter.SetNodeLabel] (rmp #2747).
-	if err := txn.CheckSchemaField("edge property key", key); err != nil {
-		return err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() {
-		prev, had = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().SetEdgeProperty(src, dst, key, value); err != nil {
-		return err
-	}
-	a.countPropertySet()
-	r.recordSetEdgeProperty(src, dst, key, prev, had)
-	// PreValidated: see the SetNodeProperty twin (rmp #2602).
-	// rmp #2747: propagated, never discarded.
-	// [txn.Tx.SetEdgePropertyPreValidated] returns ErrTxFinished (unreachable
-	// here) or ErrFieldTooLong, which the gate at the top has already refused.
-	var txErr error
-	if a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
-		txErr = a.tx.SetEdgePropertyPreValidated(src, dst, key, value)
-	}
-	if a.buf != nil {
-		a.buf.Enqueue(index.Change{
-			Op:       index.OpSetEdgeProperty,
-			Node:     a.resolveID(src),
-			Dst:      a.resolveID(dst),
-			Property: checkedKeyID(a.g, key),
-			NewValue: value,
-		})
-	}
-	return txErr
-}
-
-// DelEdgeProperty removes the named property from the directed edge (src, dst).
-func (a *walMutatorAdapter) DelEdgeProperty(src, dst, key string) error {
-	if err := txn.CheckSchemaField("edge property key", key); err != nil {
-		return err
-	}
-	// #2212: removing an absent property is a no-op and counts nothing; nor does
-	// a refused one (rmp #3003, see delEdgePropertyUncounted).
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	took, err := a.delEdgePropertyUncounted(src, dst, key)
-	if err != nil {
-		return err
-	}
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	return nil
-}
-
-// delEdgePropertyUncounted is [walMutatorAdapter.DelEdgeProperty] without the
-// -properties gate, so a caller can attribute the counter by the targeted
-// instance's own cells instead of the per-pair aggregate (#2500).
-//
-// It reports whether the removal wrote a version; a refused one records no
-// inverse (rmp #3003, see [lpgMutatorAdapter.delEdgePropertyUncounted]).
-func (a *walMutatorAdapter) delEdgePropertyUncounted(src, dst, key string) (took bool, err error) {
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() || a.buf != nil {
-		prev, had = a.g.GetEdgePropertyAsOf(src, dst, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelEdgeProperty(src, dst, key); err != nil {
-		return false, err
-	}
-	took = a.tookEffect(mark, counted)
-	r.recordDelEdgeProperty(src, dst, key, prev, had && took)
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together.
-	var txErr error
-	if took { // see [walMutatorAdapter.effectMark]
-		txErr = a.tx.DelEdgeProperty(src, dst, key)
-	}
-	// The index change is gated on the same effect as the inverse (rmp #3005): a
-	// removal of an absent property, or a refused one, changed nothing to index.
-	// A removal of an absent key takes no claim and writes no version (rmp
-	// #3006), so took is already false for it; had is kept beside it as the
-	// presence half of the gate, and it is exact whenever took is true, because a
-	// claimed entry carries no other transaction's uncommitted write.
-	if a.buf != nil && had && took {
-		a.buf.Enqueue(index.Change{
-			Op:       index.OpDelEdgeProperty,
-			Node:     a.resolveID(src),
-			Dst:      a.resolveID(dst),
-			Property: checkedKeyID(a.g, key),
-		})
-	}
-	return took, txErr
-}
-
-// enqueueEdgePropertyChange is [lpgMutatorAdapter.enqueueEdgePropertyChange]
-// for the durable write path.
-func (a *walMutatorAdapter) enqueueEdgePropertyChange(op index.ChangeOp, src, dst, key string, value lpg.PropertyValue) {
-	if a.buf == nil {
-		return
-	}
-	c := index.Change{Op: op, Node: a.resolveID(src), Dst: a.resolveID(dst), Property: checkedKeyID(a.g, key)}
-	if op == index.OpSetEdgeProperty {
-		c.NewValue = value
-	}
-	a.buf.Enqueue(c)
-}
-
-// DelEdgePropertyOnInstance is [lpgMutatorAdapter.DelEdgePropertyOnInstance]
-// for the durable write path (#2500): the by-handle removal and its one WAL op
-// ([txn.OpDelEdgePropertyByHandle]); no per-pair removal and no per-pair frame
-// (rmp #3137).
-func (a *walMutatorAdapter) DelEdgePropertyOnInstance(src, dst string, handle uint64, key string) error {
-	if err := txn.CheckSchemaField("edge property key", key); err != nil {
-		return err
-	}
-	var present bool
-	if a.counters != nil {
-		_, present = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	// The instance's own cell only (rmp #3137): a per-pair removal would clear
-	// key on every parallel relationship of the pair.
-	took, err := a.delEdgePropertyByHandle(src, dst, handle, key)
-	if err != nil {
-		return err
-	}
-	// Counted on the targeted instance's own removal having written a version: a
-	// refused removal counts nothing (rmp #3003).
-	if present && took {
-		a.countPropertyRemoved()
-	}
-	return nil
-}
-
-// EdgeProperties returns a snapshot of every property currently set on the
-// directed edge (src, dst).
-func (a *walMutatorAdapter) EdgeProperties(src, dst string) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesAsOf(src, dst, nil)
-}
-
-// EdgeLabels returns a snapshot of every label currently attached to the
-// directed edge (src, dst).
-func (a *walMutatorAdapter) EdgeLabels(src, dst string) []string {
-	return a.g.EdgeLabelsAsOf(src, dst, nil)
-}
-
-// IncEdgeCreateCount, EdgeCreateCount, DecEdgeCreateCount delegate to
-// the underlying [lpg.Graph] CREATE-multiplicity counter.
-func (a *walMutatorAdapter) IncEdgeCreateCount(src, dst string) int64 {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	n := a.g.IncEdgeCreateCount(src, dst)
-	a.rec().recordIncEdgeCreateCount(src, dst)
-	return n
-}
-func (a *walMutatorAdapter) EdgeCreateCount(src, dst string) int64 {
-	return a.g.EdgeCreateCount(src, dst)
-}
-func (a *walMutatorAdapter) DecEdgeCreateCount(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	had := r.active() && a.g.EdgeCreateCount(src, dst) > 0
-	a.g.DecEdgeCreateCount(src, dst)
-	r.recordDecEdgeCreateCount(src, dst, had)
-}
-
-// SetEdgeLabelAt, SetEdgePropertyAt and RemoveEdgeInstance address the
-// per-CREATE-ordinal edge side store. On the durable engine that store is
-// RETIRED, and these write nothing (rmp #2968).
-//
-// # Why nothing is lost
-//
-// The ordinal store has no WAL frame, so before this a write to it was in
-// memory only, and a deleted relationship's entry outlived the relationship.
-// Every reader of it is a fallback that the handle store pre-empts whenever the
-// relationship has a handle-keyed type record, and every relationship this
-// engine creates has one: CREATE (exec/create_relationship.go), MERGE of a
-// pattern (exec/merge_pattern.go) and MERGE of a relationship
-// (exec/merge_relationship.go) each add the edge with [lpg.Graph.AddEdgeH] and
-// then record its mandatory type with SetEdgeLabelByHandle, and its properties
-// with SetEdgePropertyByHandle, which are WAL-described. The readers:
-//
-//   - the relationship materialiser reads [lpg.ReadView.EdgeLabelsAt] only when
-//     the slot's handle has no by-handle type record (the `!handled` branch of
-//     the edge-value builder);
-//   - the per-slot type resolver reads it only for a position whose handle has
-//     no by-handle record AND that matches no column-typed slot, through the
-//     positional inference and collectAllInstanceLabels;
-//   - nothing in the executor reads EdgePropertiesAt or calls this adapter's
-//     EdgeLabelsAt / EdgePropertiesAt (exec.GraphMutator declares them; no
-//     operator calls them).
-//
-// A recovered graph has never had the ordinal store: recovery replays the
-// handle frames only. Retiring it here makes the live engine equal to the
-// recovered one by construction. The CREATE-multiplicity counter
-// ([lpg.Graph.IncEdgeCreateCount]) is unaffected.
-func (a *walMutatorAdapter) SetEdgeLabelAt(_, _ string, _ int64, label string) error {
-	return txn.CheckSchemaField("relationship type", label)
-}
-func (a *walMutatorAdapter) EdgeLabelsAt(src, dst string, idx int64) []string {
-	return a.g.EdgeLabelsAtAsOf(src, dst, idx, nil)
-}
-func (a *walMutatorAdapter) SetEdgePropertyAt(_, _ string, _ int64, key string, _ lpg.PropertyValue) error {
-	return txn.CheckSchemaField("edge property key", key)
-}
-func (a *walMutatorAdapter) EdgePropertiesAt(src, dst string, idx int64) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesAtAsOf(src, dst, idx, nil)
-}
-func (a *walMutatorAdapter) RemoveEdgeInstance(string, string, int64) {}
-
-// SetEdgeLabelByHandle / EdgeLabelsByHandle / SetEdgePropertyByHandle /
-// DelEdgePropertyByHandle / EdgePropertiesByHandle / RemoveEdgeInstanceByHandle
-// delegate to the stable-handle keyed metadata stores on the underlying
-// [lpg.Graph] AND buffer the matching durable WAL op so a recovered parallel
-// edge keeps its per-instance type and properties (Stage 2). The read-only
-// accessors (EdgeLabelsByHandle / EdgePropertiesByHandle) buffer nothing.
-//
-// SetEdgePropertyByHandle and DelEdgePropertyByHandle additionally record an
-// undo inverse (#1686): a SET/REMOVE on one parallel relationship instance can
-// land on a PRE-EXISTING edge whose creation is not part of this statement, so
-// — unlike the CREATE path, where the enclosing AddEdge inverse already removes
-// the edge and its per-handle metadata — the per-handle change must be inverted
-// explicitly when a later row in the same statement fails. The in-memory
-// mutation, the buffered WAL op, and the undo entry all land inside the one
-// [lpg.Graph.ApplyAtomically] window and the one transaction the per-pair write
-// uses, so the per-pair and per-handle stores stay atomic together.
-func (a *walMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64, label string) error {
-	if err := txn.CheckSchemaField("relationship type", label); err != nil {
-		return err
-	}
-	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
-	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
-	mark, counted := a.effectMark()
-	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
-		return err
-	}
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together.
-	var txErr error
-	if a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
-		txErr = a.tx.SetEdgeLabelByHandle(src, dst, handle, label)
-	}
-	// Count-store (#2082): the single authoritative once-per-edge typing hook.
-	if a.cs() != nil {
-		countEdgeTyped(a.g, a.cs(), a.countBuf(), src, dst, label)
-	}
-	return txErr
-}
-func (a *walMutatorAdapter) EdgeLabelsByHandle(src, dst string, handle uint64) []string {
-	return a.g.EdgeLabelsByHandleAsOf(src, dst, handle, nil)
-}
-
-// EdgeSlotTypesByHandle reads, from the stored state as EdgeLabelsByHandle
-// does, the types of a relationship without a by-handle record from its own
-// slot (rmp #3356).
-func (a *walMutatorAdapter) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
-	return edgeSlotTypesByHandle(a.g, nil, src, dst, handle)
-}
-func (a *walMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
-	// Reject at the API, backstop at the encoder — see
-	// [walMutatorAdapter.SetNodeLabel] (rmp #2747).
-	if err := txn.CheckSchemaField("edge property key", key); err != nil {
-		return err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().SetEdgePropertyByHandle(src, dst, handle, key, value); err != nil {
-		return err
-	}
-	// The by-handle write is the relationship's only property write (rmp #3137),
-	// so it counts the +properties side effect and queues the index change the
-	// per-pair write queued.
-	a.countPropertySet()
-	r.recordSetEdgePropertyByHandle(src, dst, handle, key, prev, had)
-	a.enqueueEdgePropertyChange(index.OpSetEdgeProperty, src, dst, key, value)
-	// PreValidated: see the SetNodeProperty twin (rmp #2602).
-	// rmp #2747: propagated, never discarded.
-	// [txn.Tx.SetEdgePropertyByHandlePreValidated] returns ErrTxFinished
-	// (unreachable here) or ErrFieldTooLong, which the gate at the top has
-	// already refused.
-	if !a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
-		return nil
-	}
-	return a.tx.SetEdgePropertyByHandlePreValidated(src, dst, handle, key, value)
-}
-func (a *walMutatorAdapter) DelEdgePropertyByHandle(src, dst string, handle uint64, key string) error {
-	_, err := a.delEdgePropertyByHandle(src, dst, handle, key)
-	return err
-}
-
-// delEdgePropertyByHandle is [walMutatorAdapter.DelEdgePropertyByHandle]
-// reporting whether the removal wrote a version; a refused one records no
-// inverse (rmp #3003, see [lpgMutatorAdapter.delEdgePropertyByHandle]).
-func (a *walMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint64, key string) (took bool, err error) {
-	if err := txn.CheckSchemaField("edge property key", key); err != nil {
-		return false, err
-	}
-	r := a.rec()
-	var prev lpg.PropertyValue
-	var had bool
-	if (r.active() || a.buf != nil) && handle != 0 {
-		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
-	}
-	mark, counted := a.effectMark()
-	if err := a.w().DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
-		return false, err
-	}
-	took = a.tookEffect(mark, counted)
-	r.recordDelEdgePropertyByHandle(src, dst, handle, key, prev, had && took)
-	// The index change is gated on the effect, as the per-pair removal's is
-	// (rmp #3005).
-	if had && took {
-		a.enqueueEdgePropertyChange(index.OpDelEdgeProperty, src, dst, key, lpg.PropertyValue{})
-	}
-	// rmp #2956: propagated, never discarded. The token gate at the top of this
-	// method refuses every name the WAL cannot carry before any write, so the
-	// in-memory write and this staged op succeed or fail together.
-	var txErr error
-	if took { // see [walMutatorAdapter.effectMark]
-		txErr = a.tx.DelEdgePropertyByHandle(src, dst, handle, key)
-	}
-	return took, txErr
-}
-func (a *walMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint64) map[string]lpg.PropertyValue {
-	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
-}
-func (a *walMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
-	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
-	mark, counted := a.effectMark()
-	// The adapter carries its statement's transaction, so the direct-write
-	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
-	// for a handle no slot of the pair carries (rmp #3137), and nothing is staged.
-	if err := a.w().RemoveEdgeInstanceByHandle(src, dst, handle); err != nil {
-		return err
-	}
-	if !a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
-		return nil
-	}
-	// rmp #2747: [txn.Tx.RemoveEdgeInstanceByHandle] returns ErrTxFinished and
-	// nothing else; it stages no schema string. Propagated, never discarded.
-	return a.tx.RemoveEdgeInstanceByHandle(src, dst, handle)
-}
-
-// RecordConstraintInverse is [lpgMutatorAdapter.RecordConstraintInverse] for the
-// durable write path. Both adapters implement it because both are reachable write
-// paths and a rolled-back statement must release its reservations either way.
-func (a *walMutatorAdapter) RecordConstraintInverse(inv func()) { a.undo.record(inv) }
-
-// ConstraintTxn is [lpgMutatorAdapter.ConstraintTxn] for the WAL-backed adapter.
-func (a *walMutatorAdapter) ConstraintTxn() *exec.ConstraintTxn { return a.conTxn }
-
-// FirstEdgeHandle resolves the handle on the first src→dst adjacency slot,
-// delegating to [lpg.Graph.FirstEdgeHandle]; used by the MERGE ON MATCH /
-// ON CREATE action path to mirror per-pair property writes onto the matched
-// edge's by-handle store. The boolean is false (and the handle 0) when no
-// handled src→dst slot exists.
-func (a *walMutatorAdapter) FirstEdgeHandle(src, dst string) (uint64, bool) {
-	return a.g.FirstEdgeHandleAsOf(src, dst, nil)
-}
-
-// EdgeHandles appends the handle of every stored src→dst slot to buf,
-// delegating to [lpg.Graph.AppendEdgeHandles]. See [exec.GraphMutator.EdgeHandles].
-func (a *walMutatorAdapter) EdgeHandles(src, dst string, buf []uint64) []uint64 {
-	return a.g.AppendEdgeHandlesAsOf(src, dst, buf, nil)
-}
-
-// HasEdgeHandle reports whether a stored src→dst slot carries handle,
-// delegating to [lpg.Graph.HasEdgeHandle]. See [exec.GraphMutator.HasEdgeHandle].
-func (a *walMutatorAdapter) HasEdgeHandle(src, dst string, handle uint64) bool {
-	return a.g.HasEdgeHandleAsOf(src, dst, handle, nil)
-}
-
-// OutNeighbours returns a snapshot of the outgoing neighbour keys of n.
-func (a *walMutatorAdapter) OutNeighbours(n string) []string {
-	return storedOutNeighbours(a.g, n)
-}
-
-// InNeighbours returns a snapshot of the incoming neighbour keys of n, read
-// from the adjacency's live in-edge index in O(in-degree). See
-// [lpgMutatorAdapter.InNeighbours] for why this is not a graph walk.
-func (a *walMutatorAdapter) InNeighbours(n string) []string {
-	return storedInNeighbours(a.g, n)
-}
-
-// InNeighboursInTx is [lpgMutatorAdapter.InNeighboursInTx] for the durable
-// write path.
-func (a *walMutatorAdapter) InNeighboursInTx(n string) []string {
-	return inArcSourcesInTx(a.g, a.g.WriterViewOf(a.wtx), n)
-}
-
-// HasInNeighbourInTx is [lpgMutatorAdapter.HasInNeighbourInTx] for the
-// durable write path.
-func (a *walMutatorAdapter) HasInNeighbourInTx(n string) bool {
-	return a.g.WriterViewOf(a.wtx).HasInNeighbour(n)
-}
-
-// OutDegreeInTx is [lpgMutatorAdapter.OutDegreeInTx] for the durable write
-// path.
-func (a *walMutatorAdapter) OutDegreeInTx(n string) int {
-	return a.g.WriterViewOf(a.wtx).OutDegree(n)
-}
-
-// RemoveAllEdgesFrom removes all outgoing edges from n in O(degree) time.
-// Per-edge undo entries and WAL records are emitted before the bulk adjacency
-// removal, exactly mirroring what d sequential RemoveEdge calls would produce.
-func (a *walMutatorAdapter) RemoveAllEdgesFrom(n string) {
-	a.liveTopo.beforeAdjWrite(n) // rmp #2883: journal the Init-instant run first
-	r := a.rec()
-	// Snapshot outgoing neighbours for undo recording, WAL emission, and
-	// side-effect counting before the bulk removal clears the adjacency.
-	outgoing := a.OutNeighbours(n)
-	for _, dst := range outgoing {
-		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
-	}
-	// Pre-images are captured BEFORE the removal (it clears the per-pair
-	// surfaces they describe) but journalled only AFTER it, and only if it
-	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and
-	// [journalAllOutEdgesRemoved].
-	pre := captureAllOutEdgePreimages(r, a.g, n, outgoing)
-	// Count-store (#2082): decrement every out-edge slot before the bulk removal.
-	if a.cs() != nil {
-		countAllOutEdgesRemoved(a.g, a.cs(), a.countBuf(), n)
-	}
-	// Bulk-remove from the in-memory graph (O(d) instead of O(d²)).
-	mark, counted := a.effectMark()
-	if !a.w().RemoveAllEdgesFrom(n) {
-		return
-	}
-	// The WAL frames go with the journal, for the same reason (rmp #2694): a
-	// refused removal removed nothing, so emitting its frames would durably
-	// record a deletion this transaction never performed. A refused transaction
-	// cannot commit, but the frames must not be written on the strength of that
-	// alone — the WAL is the durable truth and it may only describe work done.
-	// Only a removal that took effect is described (see
-	// [walMutatorAdapter.effectMark]).
-	if a.tookEffect(mark, counted) {
-		for _, dst := range outgoing {
-			_ = a.tx.RemoveEdge(n, dst) // rmp #2747: [txn.Tx.RemoveEdge] returns ErrTxFinished and nothing else, unreachable here. Discarded: [exec.GraphMutator.RemoveAllEdgesFrom] returns nothing.
-		}
-	}
-	journalAllOutEdgesRemoved(r, a, pre)
-}
-
-// OutDegree returns the number of outgoing edges from n.
-func (a *walMutatorAdapter) OutDegree(n string) int {
-	id, ok := a.g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return 0
-	}
-	nbs, _ := a.g.AdjList().LoadEntry(id)
-	return len(nbs)
-}
-
-// ResolveNodeID translates a node key to its NodeID.
-func (a *walMutatorAdapter) ResolveNodeID(n string) (graph.NodeID, bool) {
-	return a.g.AdjList().Mapper().Lookup(n)
-}
-
-// KeySequence returns the graph's synthetic node-key sequence.
-func (a *walMutatorAdapter) KeySequence() *lpg.KeySequence { return a.g.KeySequence() }
-
-// ResolveNodeLabel translates a NodeID back to its node key.
-func (a *walMutatorAdapter) ResolveNodeLabel(id graph.NodeID) (string, bool) {
-	return a.g.AdjList().Mapper().Resolve(id)
-}
-
-// WalkNodeIDs calls fn for every interned, non-tombstoned node. fn may call
-// back into the adapter; see [walkMutatorNodeIDs].
-func (a *walMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
-	walkMutatorNodeIDs(a.g, fn)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CSR helpers for expand operators
 // ─────────────────────────────────────────────────────────────────────────────
-
-// csrPairFromGraph builds a forward and a reverse CSR snapshot of the topology
-// g observes. Both are constructed in O(V+E) time and are safe for lock-free
-// concurrent reads after construction.
-//
-// # It describes the READER's instant, not the present
-//
-// The pair IS the topology its consumers expand over: [exec.NewExpand] and its
-// siblings receive only the two CSRs, with no snapshot and no read view, so
-// nothing downstream re-checks whether an arc was visible to this read. A pair
-// built from the present would therefore let a query observe an edge committed
-// after its snapshot started — an isolation violation, not a stale-cache
-// annoyance (rmp #2293).
-//
-// So a snapshot reader resolves every adjacency entry as of its own start
-// timestamp. That is also what makes the build REPEATABLE, and is why it needs
-// no lock: the entry visible at a fixed instant is immutable and the
-// reclamation horizon pins it for as long as the reader holds its slot, so the
-// two counting and writing passes cannot disagree. Re-taking the visibility
-// barrier here — which an earlier attempt at the same defect did — would have
-// worked and would also have put a shared acquisition back on the read path,
-// partially undoing what #2274 and P4c exist to remove.
-//
-// A nil snapshot means "the present", which is what a writer inside the barrier
-// requires (it applies eagerly and must see its own not-yet-published work) and
-// what the plan-rendering paths pass.
-func csrPairFromGraph(g *lpg.ReadView[string, float64]) (fwd, rev *csr.CSR[float64]) {
-	f, r, _ := csrPairFromGraphAt(g)
-	return f, r
-}
-
-// csrPairUncachedBuildCount counts how many times a forward+reverse CSR pair was
-// actually CONSTRUCTED — the O(V+E) pass — as opposed to served from
-// [csrPairCache]. Every route into an uncached build funnels through
-// [csrPairFromGraphAt]: a cache miss, a nil cache (no Engine behind the build, a
-// [buildOpts] whose csrPairCache field was never threaded), and a write-transaction
-// view that must not share ([viewCarriesOwnWrites]).
-//
-// It is the STRUCTURAL instrument for "is this rebuild amortised?", and it answers
-// that question without reference to a clock: bracket a query drive between two
-// reads and the delta is an absolute count of O(V+E) passes. A count that tracks
-// the number of rows a plan processes is a per-row rebuild whatever the wall time
-// says; a count that stays put as the graph grows is amortised whatever the wall
-// time says. Like [parallelCountScanBuildCount] it is process-global and
-// monotonic, so tests snapshot it before/after rather than resetting it.
-var csrPairUncachedBuildCount atomic.Uint64
-
-// csrPairFromGraphAt is [csrPairFromGraph] also returning the cache key the
-// pair may be filed under; see [csrPairKey] for why the key has two components.
-func csrPairFromGraphAt(g *lpg.ReadView[string, float64]) (fwd, rev *csr.CSR[float64], key csrPairKey) {
-	csrPairUncachedBuildCount.Add(1)
-	adj := g.AdjList()
-	// Build live: omit arcs incident to a node that was not live AT THIS
-	// READER'S INSTANT, so search never traverses a logically-deleted node
-	// (#1790). LiveNodeFilter returns nil on a tombstone-free graph with no
-	// snapshot, which is the zero-overhead fast path.
-	live := g.LiveNodeFilter()
-	// Sample the key with the build rather than before it. Reading the epoch
-	// first lets a pair be filed under a key it does not describe: a writer
-	// landing in between moves the epoch, and the pair is then stored under an
-	// instant it predates.
-	key = csrPairKey{epoch: g.TopoGeneration()}
-	if snap := g.Snapshot(); snap != nil {
-		key.startTS, key.versioned = snap.StartTS(), true
-		fwd = csr.BuildFromAdjListAsOf(adj, live, snap.StartTS(), snap.TxID())
-	} else {
-		fwd = csr.BuildFromAdjListLive(adj, live)
-	}
-	rev = fwd.BuildReverse()
-	return fwd, rev, key
-}
 
 // nodeIDOrNodeValue extracts a NodeID from a row column. The slot may hold a
 // raw IntegerValue (the in-pipeline encoding emitted by Expand) or a
@@ -28186,428 +21129,6 @@ func nodeIDOrNodeValue(v expr.Value) (uint64, bool) {
 		return x.ID, true
 	}
 	return 0, false
-}
-
-// slotTypeResolveCount counts how many times the whole-graph per-slot relationship
-// type RESOLUTION — the O(V+E) pass in [forEachResolvedSlotType] — was actually
-// executed, as opposed to served from the type column cached beside its CSR pair.
-// It is the companion structural instrument to [csrPairUncachedBuildCount]: the
-// resolution is keyed to a specific CSR pair's arc positions, so the two are
-// rebuilt together and an unamortised path shows in both.
-//
-// It replaced edgeTypeFilterBuildCount (rmp #2251) and counts strictly LESS often
-// for the same drive: the column it feeds is type-set INDEPENDENT, so a workload
-// mixing `[:A]` and `[:B]` over one graph state now resolves once where the
-// per-type-set filter map resolved twice. A zero delta still means the same thing
-// it always did — nothing rebuilt.
-//
-// Process-global and monotonic; bracket a drive to read a delta.
-var slotTypeResolveCount atomic.Uint64
-
-// forEachResolvedSlotType resolves the relationship types of EVERY arc of fwdCSR
-// and reports each typed arc to visit, as (absolute forward CSR position, the
-// types that arc carries). An arc carrying no type is not visited at all.
-//
-// # It is the pre-#2251 buildEdgeTypeFilter, verbatim, minus one step
-//
-// This function IS the three-tier resolution that built the position-keyed
-// edge-type filter map: stable-handle record first, then the pair's COLUMN-TYPED
-// slot for the position's ordinal, then — only for a position that could not be
-// matched to a column-typed slot at all — the positional inference. Not one line
-// of that resolution was rewritten when the type column replaced the map; the ONLY
-// thing removed is the accept-set filtering that used to run on the result, which
-// is what made the old map depend on the query's type set and the new column not.
-//
-// That distinction is load-bearing rather than stylistic. The adjacency label
-// column is NOT authoritative on its own — [lpg.Graph.slotCarriesTypeAsOf]
-// resolves handle record → column → pair overflow, [lpg.Graph.columnTypedSlots]
-// deliberately skips a handle-recorded slot so the two legitimately disagree, a
-// handle's label bag is a SET so one arc may carry several types, and the pair
-// overflow holds second-and-later types. A column filled from the raw adjacency
-// labels would have reintroduced rmp #2258, #2293 and TCK Match2 [6] / Match7 [29]
-// in one move. Reuse this resolution; do not write another.
-//
-// The types slice handed to visit ALIASES a buffer reused across slots, so a
-// visitor that keeps it must copy.
-//
-// The caller MUST pass the same fwdCSR it will index the result against: the
-// positions are only meaningful relative to that exact CSR instance, not to some
-// other CSR built from an equivalent-looking but distinct graph snapshot.
-//
-// O(V+E) time. Callers needing this for a live query should go through
-// [relTypeColumnFor] rather than calling it directly, so a repeat query against an
-// unchanged graph reuses the cached column instead of re-paying the cost.
-func forEachResolvedSlotType(
-	g *lpg.ReadView[string, float64], fwdCSR *csr.CSR[float64], visit func(pos uint64, types []string),
-) {
-	slotTypeResolveCount.Add(1)
-	adj := g.AdjList()
-	verts := fwdCSR.VerticesSlice()
-	edges := fwdCSR.EdgesSlice()
-	// handles aligns slot-for-slot with edges when the graph carries
-	// stable per-edge handles (Cypher CREATEs). It is nil for a graph
-	// that never stamped a handle, in which case every slot takes the
-	// positional fallback below.
-	handles := fwdCSR.HandlesSlice()
-	mapper := adj.Mapper()
-
-	// The per-slot scratch is created ONCE for the whole sweep and reused for every
-	// source; see [slotTypeScratch] for what it holds and why.
-	sc := newSlotTypeScratch()
-
-	// Bound the loop on the SNAPSHOT CSR, not the live graph. fwdCSR was
-	// built from a point-in-time copy of adj above; verts has a fixed length
-	// of fwdCSR.MaxNodeID()+1, so verts[srcID+1] is in-range by construction
-	// for srcID < fwdCSR.MaxNodeID(). Re-reading adj.MaxNodeID() here would
-	// tear the read if a concurrent writer grew the node space between the
-	// CSR build and this loop (panic: index out of range on verts[srcID+1]).
-	maxID := uint64(fwdCSR.MaxNodeID())
-	for srcID := uint64(0); srcID < maxID; srcID++ {
-		start := verts[srcID]
-		end := verts[srcID+1]
-		// The handle column is sliced to this source's run only where it covers
-		// it, which keeps the per-slot "pos < len(handles)" test meaning exactly
-		// what it meant against the whole column.
-		var runHandles []uint64
-		switch {
-		case uint64(len(handles)) >= end:
-			runHandles = handles[start:end]
-		case uint64(len(handles)) > start:
-			runHandles = handles[start:]
-		}
-		resolveSourceSlotTypes(g, mapper, sc, graph.NodeID(srcID), edges[start:end], runHandles, start, visit)
-	}
-}
-
-// slotTypeScratch is the reusable state behind [resolveSourceSlotTypes], held
-// across sources so a sweep allocates it once.
-//
-// slotTypes collects the relationship types of ONE adjacency slot for the
-// per-slot resolution, and appendSlotType is the visitor that fills it. Both are
-// created ONCE — the buffer is truncated per slot rather than reallocated, and the
-// closure is not rebuilt per CSR position — so the fallback costs one small buffer
-// instead of a []string and a closure per edge. That is the cold-path allocation
-// hot spot the profile attributed to EdgeLabelsByID (rmp #1877), and it applies to
-// a closure declared inside the loop just as much as to a returned slice.
-//
-// slotLabs is the scratch behind that resolution: slotLabs[dst] is the ordered
-// list of the adjacency label-column entries of that pair's COLUMN-TYPED slots —
-// the slots whose relationship type is not recorded against a stable per-edge
-// handle. slotFallbackSeen counts how many of each pair's CSR positions have
-// already consumed one, so the next resolves against the next slot.
-//
-// All three are created on the FIRST source that actually needs them and then
-// reused for every later source, reset through slotLabsTouched rather than
-// reallocated or swept. A graph whose every slot resolves by handle — anything
-// Cypher built — therefore allocates none of them, and a graph that does need
-// them allocates each once for the whole O(V+E) sweep instead of once per source.
-//
-// NOT safe for concurrent use.
-type slotTypeScratch struct {
-	slotTypes        []string
-	appendSlotType   func(name string)
-	slotLabs         map[graph.NodeID][]uint32
-	slotFallbackSeen map[graph.NodeID]int
-	slotLabsTouched  []graph.NodeID
-
-	// dstParallelTotal and dstSeen are the positional inference's per-source
-	// counters: dstParallelTotal[dst] is how many slots of the source's run
-	// point at dst, and dstSeen[dst] how many of them the sweep has reached so
-	// far, the current slot included. They are built on the FIRST slot of a
-	// source that reaches the positional inference, and emptied by that
-	// source's own run before the next source, so a source that never reaches
-	// it — every source of a Cypher-built graph — touches neither (rmp #2889).
-	dstParallelTotal map[graph.NodeID]int64
-	dstSeen          map[graph.NodeID]int64
-}
-
-// startPositionalCounts builds the positional inference's counters for a source
-// whose run is edges, on reaching that inference at position pos. dstSeen must
-// then read exactly what counting every resolvable slot up to and including pos
-// would have given, so the slots before pos are counted here under the same
-// Resolve test the sweep applies, and every later slot is counted by the sweep.
-func (sc *slotTypeScratch) startPositionalCounts(mapper *graph.Mapper[string], edges []graph.NodeID, pos uint64) {
-	if sc.dstParallelTotal == nil {
-		sc.dstParallelTotal = make(map[graph.NodeID]int64, len(edges))
-		sc.dstSeen = make(map[graph.NodeID]int64, len(edges))
-	}
-	for _, d := range edges {
-		sc.dstParallelTotal[d]++
-	}
-	for _, d := range edges[:pos+1] {
-		if _, ok := mapper.Resolve(d); ok {
-			sc.dstSeen[d]++
-		}
-	}
-}
-
-// endPositionalCounts empties the counters [slotTypeScratch.startPositionalCounts]
-// built for a source whose run is edges. Deleting the run's own keys keeps the
-// reset O(run) however many keys the maps have held before.
-func (sc *slotTypeScratch) endPositionalCounts(edges []graph.NodeID) {
-	for _, d := range edges {
-		delete(sc.dstParallelTotal, d)
-		delete(sc.dstSeen, d)
-	}
-}
-
-// newSlotTypeScratch returns an empty scratch whose visitor appends to its own
-// buffer.
-func newSlotTypeScratch() *slotTypeScratch {
-	sc := &slotTypeScratch{}
-	sc.appendSlotType = func(name string) { sc.slotTypes = append(sc.slotTypes, name) }
-	return sc
-}
-
-// resolveSourceSlotTypes is the per-source body of [forEachResolvedSlotType],
-// moved out verbatim so the live per-source runs of a write transaction resolve
-// their slots by exactly the same rules as the whole-graph column (rmp #2883). Read
-// [forEachResolvedSlotType] before changing it.
-//
-// edges is src's run in its FINAL order and handles the handle column aligned with
-// it (nil, or shorter than edges, exactly where the whole column did not cover a
-// slot). visit receives base+i for the run's i-th slot, which is the absolute
-// position for the whole-graph sweep and the run index for a live run.
-func resolveSourceSlotTypes(
-	g *lpg.ReadView[string, float64],
-	mapper *graph.Mapper[string],
-	sc *slotTypeScratch,
-	src graph.NodeID,
-	edges []graph.NodeID,
-	handles []uint64,
-	base uint64,
-	visit func(pos uint64, types []string),
-) {
-	srcStr, ok := mapper.Resolve(src)
-	if !ok {
-		return
-	}
-	// sc.dstSeen drives only the positional fallback (handle-less /
-	// MERGE slots): it counts parallel CSR occurrences per dst so a
-	// fallback slot maps to its CREATE-instance idx. The
-	// handle-driven path below ignores it entirely. sc.dstParallelTotal
-	// lets the fallback tell a pair with one slot per CREATE
-	// (N_csr == N_create) from one with fewer slots (N_csr < N_create).
-	// Both are
-	// built only once a slot of this source reaches that fallback; see
-	// [slotTypeScratch.startPositionalCounts].
-	positionalReady := false
-	// slotLabsReady defers the adjacency read until a slot of THIS source
-	// actually needs it: a Cypher-built graph resolves every slot by handle and
-	// must not pay for a resolution it never reaches.
-	slotLabsReady := false
-	for pos := uint64(0); pos < uint64(len(edges)); pos++ {
-		dst := edges[pos]
-		dstStr, ok := mapper.Resolve(dst)
-		if !ok {
-			continue
-		}
-		if positionalReady {
-			sc.dstSeen[dst]++
-		}
-		var labels []string
-		// slotResolved records that this position was matched to a real
-		// column-typed adjacency slot below, so its type — including the absence
-		// of one — is settled and the positional inference must not guess.
-		slotResolved := false
-		if pos < uint64(len(handles)) && handles[pos] != 0 {
-			// Stable-handle path: resolve this slot's type by the
-			// explicit per-edge handle read directly from the CSR
-			// position. This is delete-stable — removing a parallel
-			// sibling compacts the neighbour slice but the surviving
-			// slot keeps its original handle, so the type no longer
-			// mis-maps the way the positional idx did (Match2 [6] /
-			// Match7 [29]).
-			//
-			// It reads by NodeID: the Mapper is append-only and bijective, so
-			// src and dst are exactly what their resolved keys look up to,
-			// and the key round trip bought nothing (rmp #2888).
-			labels = g.EdgeLabelsByHandleID(src, dst, handles[pos])
-		}
-		if len(labels) == 0 {
-			// PER-SLOT resolution, for a slot with no by-handle type record.
-			// This CSR position is the n-th of its pair to reach here, so it
-			// resolves against the n-th COLUMN-TYPED adjacency slot of that pair
-			// and asks lpg only what THAT slot carries — its own inline type plus
-			// the pair's overflow.
-			//
-			// The pair's derived union is deliberately NOT consulted. It reports
-			// every type any parallel slot of the pair carries, so on a pair
-			// holding one :K edge and one untyped edge it matched `[r:K]` twice
-			// where once is correct, and on a 12-slot self-loop with a single
-			// typed slot it matched twelve times where once is correct (rmp
-			// #2258). Resolving per slot is also what makes this agree with the
-			// typed-degree rewrite, which resolves per slot in
-			// [lpg.Graph.slotCarriesType]: the two now answer the same question
-			// from the same state, so a count and its enumeration cannot differ.
-			//
-			// It runs BEFORE the positional inference below, and that order is
-			// load-bearing. The positional index is a per-PAIR ordinal: on a
-			// multigraph pair mixing a Cypher-created slot with a Go-API slot it
-			// handed the Go-API slot the CREATE's per-instance type, so an
-			// untyped edge matched `[r:K]` and an edge typed :K by the Go API
-			// reported the sibling's :M. The column is the authoritative source
-			// for such a slot, so it decides first — and it decides even when the
-			// type it finds is NOT accepted, because "this slot is an :M" is an
-			// answer, not a failure to resolve.
-			//
-			// A position beyond the pair's column-typed slots (possible only
-			// against a snapshot the adjacency has since changed under) resolves
-			// as carrying no inline type, which the overflow half of
-			// ForEachSlotRelTypeByID may still qualify — never as inheriting a
-			// sibling's type.
-			if !slotLabsReady {
-				if sc.slotLabs == nil {
-					sc.slotLabs = make(map[graph.NodeID][]uint32)
-					sc.slotFallbackSeen = make(map[graph.NodeID]int)
-				}
-				sc.slotLabsTouched = fillSlotLabs(
-					g, src, sc.slotLabs, sc.slotFallbackSeen, sc.slotLabsTouched)
-				slotLabsReady = true
-			}
-			var encoded uint32
-			// The counter is advanced only for a pair that HAS column-typed
-			// slots, which keeps sc.slotFallbackSeen's key set inside
-			// sc.slotLabsTouched and so resettable in O(touched).
-			if ls := sc.slotLabs[dst]; len(ls) > 0 {
-				if k := sc.slotFallbackSeen[dst]; k < len(ls) {
-					encoded = ls[k]
-					slotResolved = true
-				}
-				sc.slotFallbackSeen[dst]++
-			}
-			sc.slotTypes = sc.slotTypes[:0]
-			g.ForEachSlotRelTypeByID(src, dst, encoded, sc.appendSlotType)
-			labels = sc.slotTypes
-		}
-		if len(labels) == 0 && !slotResolved {
-			// Positional inference, reached only when the position could not be
-			// matched to a column-typed adjacency slot at all — legacy pre-handle
-			// storage, and a CSR snapshot the adjacency has since changed under.
-			//
-			// A position that WAS matched to such a slot never gets here, and that
-			// is the point: the slot's own emptiness means the relationship has no
-			// type, and the per-PAIR ordinal would answer with a sibling CREATE's
-			// type instead. On a pair mixing a Cypher-created :K slot
-			// with an untyped Go-API slot that made the untyped edge match
-			// `[r:K]`, so a bare MATCH counted two where one was correct.
-			if !positionalReady {
-				sc.startPositionalCounts(mapper, edges, pos)
-				positionalReady = true
-			}
-			totalCreates := g.EdgeCreateCount(srcStr, dstStr)
-			parallel := sc.dstParallelTotal[dst]
-			if parallel >= totalCreates && totalCreates > 0 {
-				// One CSR slot per CREATE. Use the per-instance
-				// label set for this specific slot.
-				labels = g.EdgeLabelsAt(srcStr, dstStr, sc.dstSeen[dst])
-			} else {
-				// Fewer slots than CREATEs (or no per-instance store):
-				// merge every instance's labels with the per-pair
-				// union so a filter targeting any CREATE's label still
-				// matches.
-				labels = collectAllInstanceLabels(g, srcStr, dstStr, totalCreates)
-			}
-		}
-		if len(labels) == 0 {
-			// The slot carries no relationship type at all, so it matches no
-			// type filter and is not visited.
-			continue
-		}
-		// The ONLY step removed from the original [buildEdgeTypeFilter] is the
-		// accept-set filtering that used to happen here. Everything above is the
-		// resolution, verbatim, and the caller now decides what to do with the
-		// answer — which is what makes the result type-set INDEPENDENT.
-		//
-		// types aliases a buffer reused across slots (see sc.slotTypes above), so a
-		// visitor that keeps it must copy.
-		visit(base+pos, labels)
-	}
-	if positionalReady {
-		sc.endPositionalCounts(edges)
-	}
-}
-
-// fillSlotLabs rewrites out so that, for every destination srcID has an edge to,
-// out[dst] is the ordered list of adjacency label-column entries of that pair's
-// COLUMN-TYPED slots: the slots whose relationship type is NOT recorded against a
-// stable per-edge handle, and which therefore carry their type in the column. It
-// also clears seen, the per-pair consumption counter that indexes those lists. It
-// is the per-slot input [buildEdgeTypeFilter]'s resolution uses for a CSR position.
-//
-// It returns the destinations it wrote, which the caller passes back on the next
-// source as touched. That list — not a sweep over out — is what gets reset, and the
-// distinction is the difference between linear and quadratic: out is REUSED across
-// sources so its slices keep their capacity, so its key set accumulates every
-// destination the whole graph has, and resetting by ranging it made the sweep
-// O(V × distinct destinations). On the 960k-edge cypher_scale fixture that turned a
-// planner build into a ten-minute test timeout.
-//
-// The column-typed test is [lpg.Graph.HasEdgeHandleLabelRecordByID], the same
-// presence marker the row-level resolver uses (see buildRelationshipValueFromRow's
-// hasByHandleEntry): a slot stamped with a handle by the public Go API carries no
-// by-handle type, so its type is in the column exactly as a handle-less slot's is.
-// Cypher CREATE and MERGE always record the mandatory relationship type by handle,
-// so their slots are correctly excluded.
-//
-// It reads the LIVE adjacency, not the CSR snapshot the caller is walking. That is
-// the same looseness the per-pair fallback it replaced already had (it called
-// ForEachEdgeLabelByID against the live graph), and it is bounded the same way:
-// a position with no corresponding column-typed slot resolves as carrying no
-// inline type rather than reading out of range.
-func fillSlotLabs(
-	g *lpg.ReadView[string, float64],
-	srcID graph.NodeID,
-	out map[graph.NodeID][]uint32,
-	seen map[graph.NodeID]int,
-	touched []graph.NodeID,
-) []graph.NodeID {
-	for _, dst := range touched {
-		out[dst] = out[dst][:0]
-		delete(seen, dst)
-	}
-	touched = touched[:0]
-
-	adj := g.AdjList()
-	nbs, _, hs := adj.LoadEntryH(srcID)
-	labs := adj.LoadEntryLabels(srcID)
-	for i, dst := range nbs {
-		if i < len(hs) && g.HasEdgeHandleLabelRecordByID(srcID, dst, hs[i]) {
-			// The by-handle record is authoritative for this slot, so the column
-			// is not read for it and it must not consume a position's label.
-			continue
-		}
-		var encoded uint32
-		if i < len(labs) {
-			encoded = labs[i]
-		}
-		if len(out[dst]) == 0 {
-			touched = append(touched, dst)
-		}
-		out[dst] = append(out[dst], encoded)
-	}
-	return touched
-}
-
-// collectAllInstanceLabels returns the union of every per-CREATE label
-// recorded for (srcStr, dstStr) over instance indices 1..totalCreates.
-// Used by filter construction when a pair has fewer CSR slots than
-// CREATEs, so one slot must service every CREATE.
-func collectAllInstanceLabels(g *lpg.ReadView[string, float64], srcStr, dstStr string, totalCreates int64) []string {
-	if totalCreates <= 0 {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	for i := int64(1); i <= totalCreates; i++ {
-		for _, l := range g.EdgeLabelsAt(srcStr, dstStr, i) {
-			if _, ok := seen[l]; !ok {
-				seen[l] = struct{}{}
-				out = append(out, l)
-			}
-		}
-	}
-	return out
 }
 
 // buildShortestPath lowers an [ir.ShortestPath] to an [exec.ShortestPath] or
@@ -28849,9 +21370,6 @@ func buildShortestPathWithPred(
 	var (
 		pathPred                    func(exec.Row) (bool, error)
 		nodePred, relPred, restPred func(exec.Row) (bool, error)
-		// elemRowInvariant lets the operator share element verdicts across the
-		// rows of a single-source search (rmp #3320).
-		elemRowInvariant bool
 	)
 	if predExpr != nil {
 		predSchema := newRowSchema(copySchema(schema))
@@ -28873,16 +21391,10 @@ func buildShortestPathWithPred(
 		split := splitShortestPathElemPredicates(predExpr, p.PathVar, p.RelVar)
 		if split.node != nil || split.rel != nil {
 			nodePred, relPred, restPred = compile(split.node), compile(split.rel), compile(split.rest)
-			elemRowInvariant = split.rowInvariant
 		}
 	}
 
 	dir := irDirToExec(p.Direction)
-
-	edgeType := ""
-	if len(p.RelTypes) > 0 {
-		edgeType = p.RelTypes[0]
-	}
 
 	// Translate the IR's "unbounded" sentinel (math.MaxInt) to the operator's
 	// no-upper-bound sentinel (0); a real maximum is passed verbatim.
@@ -28894,49 +21406,21 @@ func buildShortestPathWithPred(
 	// The paged engine (task 3454) searches through relationship-traversal
 	// cursors, its predecessor and frontier state charged to the statement's
 	// memory account.
-	if ps := pagedOf(g); ps != nil {
-		if p.All {
-			op := exec.NewPagedAllShortestPaths(child, ps, p.RelTypes, dir, srcCol, dstCol).
-				WithHopBounds(p.MinDepth, maxHops).
-				WithOptional(p.Optional)
-			if pathPred != nil {
-				op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
-			}
-			return op, nil
-		}
-		op := exec.NewPagedShortestPath(child, ps, p.RelTypes, dir, srcCol, dstCol).
-			WithHopBounds(p.MinDepth, maxHops).
-			WithOptional(p.Optional)
-		if pathPred != nil {
-			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
-		}
-		return op, nil
-	}
-
+	ps := pagedOf(g)
 	if p.All {
-		op := exec.NewAllShortestPaths(child, expandAdjacencySource(bopts, g, p.RelTypes), dir, srcCol, dstCol).
-			WithTypeFilter(edgeType).
-			WithRevToFwdSource(revToFwdSourceFor(bopts)).
+		op := exec.NewPagedAllShortestPaths(child, ps, p.RelTypes, dir, srcCol, dstCol).
 			WithHopBounds(p.MinDepth, maxHops).
 			WithOptional(p.Optional)
 		if pathPred != nil {
 			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
-			if elemRowInvariant {
-				op = op.WithRowInvariantElementPredicates()
-			}
 		}
 		return op, nil
 	}
-	op := exec.NewShortestPath(child, expandAdjacencySource(bopts, g, p.RelTypes), dir, srcCol, dstCol).
-		WithTypeFilter(edgeType).
-		WithRevToFwdSource(revToFwdSourceFor(bopts)).
+	op := exec.NewPagedShortestPath(child, ps, p.RelTypes, dir, srcCol, dstCol).
 		WithHopBounds(p.MinDepth, maxHops).
 		WithOptional(p.Optional)
 	if pathPred != nil {
 		op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
-		if elemRowInvariant {
-			op = op.WithRowInvariantElementPredicates()
-		}
 	}
 	return op, nil
 }
@@ -28959,7 +21443,6 @@ func irDirToExec(d ir.Direction) exec.Direction {
 
 var _ nodeWalkerIface = (*lpgNodeWalker)(nil)
 var _ labelResolverIface = (*lpgLabelResolver)(nil)
-var _ exec.GraphMutator = (*walMutatorAdapter)(nil)
 
 // tryFuseCyclicIntersect returns a fused [exec.ExpandIntersect] replacing the
 // cycle-closing hop p together with the OPEN middle hop below it, or nil when the
@@ -29049,25 +21532,16 @@ func tryFuseCyclicIntersect(
 	// The middle hop's input is the fused operator's input. On the paged engine
 	// (D575) the middle hop is a plain outgoing [exec.PagedExpand].
 	ps := pagedOf(g)
-	var input exec.Operator
-	if ps != nil {
-		pmid, okMid := exec.UnwrapProfiled(child).(*exec.PagedExpand)
-		if !okMid {
-			return nil
-		}
-		if input, ok = pmid.CyclicMidInput(); !ok || input == nil {
-			return nil
-		}
-	} else {
-		midExp, okMid := exec.UnwrapProfiled(child).(*exec.Expand)
-		if !okMid {
-			return nil
-		}
-		kids := midExp.PlanChildren()
-		if len(kids) != 1 || kids[0] == nil {
-			return nil
-		}
-		input = kids[0]
+	if ps == nil {
+		return nil
+	}
+	pmid, okMid := exec.UnwrapProfiled(child).(*exec.PagedExpand)
+	if !okMid {
+		return nil
+	}
+	input, ok := pmid.CyclicMidInput()
+	if !ok || input == nil {
+		return nil
 	}
 	endCol, ok := schema[p.IntoVar]
 	if !ok {
@@ -29117,103 +21591,13 @@ func tryFuseCyclicIntersect(
 			relCols = append(relCols, col)
 		}
 	}
-	if ps != nil {
-		// Both legs' type names are resolved to tokens at Init, against the
-		// statement's snapshot.
-		return exec.NewPagedExpandIntersect(input, ps, &exec.PagedExpandIntersectConfig{
-			MidTypes: mid.RelTypes,
-			EndTypes: p.RelTypes,
-			RelCols:  relCols,
-			MidCol:   midCol,
-			EndCol:   endCol,
-		})
-	}
-	cfg := &exec.ExpandIntersectConfig{MidCol: midCol, EndCol: endCol, RelCols: relCols}
-	if len(mid.RelTypes) > 0 {
-		cfg.MidEdgeType = mid.RelTypes[0]
-	}
-	if len(p.RelTypes) > 0 {
-		cfg.EndEdgeType = p.RelTypes[0]
-	}
-	// Both filters travel with the adjacency, all resolved at execution time.
-	return exec.NewExpandIntersect(input, intersectAdjacencySource(bopts, g, mid.RelTypes, p.RelTypes), cfg)
-}
-
-// storedOutNeighbours returns the out-neighbour keys of n in the STORED
-// adjacency, including uncommitted writes, as the mutator adapters' bulk
-// removals need (they must see what their own statement added). The graph's
-// present-state readers return the newest committed state instead
-// (rmp #2965, round 5); this is the read those readers performed before.
-func storedOutNeighbours(g *lpg.Graph[string, float64], n string) []string {
-	id, ok := g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return nil
-	}
-	nbs, _ := g.AdjList().LoadEntry(id)
-	var out []string
-	for _, nb := range nbs {
-		if k, ok := g.AdjList().Mapper().Resolve(nb); ok {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
-// inArcSourcesInTx returns one source key per incoming arc of n in view v,
-// self-loops excluded: a source holding k parallel arcs into n appears k times.
-//
-// The in-edge index records DISTINCT sources ([lpg.ReadView.InNeighbours]), and
-// [exec.GraphMutator.RemoveEdge] takes out ONE src→n slot per call, so a DETACH
-// DELETE that removed once per distinct source left every parallel arc after the
-// first in place, pointing at the deleted node (rmp #2988). The multiplicity is
-// read from the source's own entry in the same view, so it counts exactly the
-// slots the transaction can see. The cost is one scan of each in-neighbour's
-// entry, the same order as the per-slot removal that follows it.
-//
-// A source the index names but whose entry holds no visible arc into n is
-// listed once, as before: its removal is the caller's presence-gated no-op.
-func inArcSourcesInTx(g *lpg.Graph[string, float64], v *lpg.ReadView[string, float64], n string) []string {
-	srcs := v.InNeighbours(n)
-	if len(srcs) == 0 {
-		return nil
-	}
-	m := g.AdjList().Mapper()
-	dstID, ok := m.Lookup(n)
-	if !ok {
-		return srcs
-	}
-	out := make([]string, 0, len(srcs))
-	for _, src := range srcs {
-		k := 0
-		if srcID, ok := m.Lookup(src); ok {
-			for _, nb := range v.EntryView(srcID).Neighbours {
-				if nb == dstID {
-					k++
-				}
-			}
-		}
-		for range max(k, 1) {
-			out = append(out, src)
-		}
-	}
-	return out
-}
-
-// storedInNeighbours is [storedOutNeighbours] for the in-edge index.
-func storedInNeighbours(g *lpg.Graph[string, float64], n string) []string {
-	id, ok := g.AdjList().Mapper().Lookup(n)
-	if !ok {
-		return nil
-	}
-	ids := g.InNeighbourIDsAsOf(id, nil)
-	if len(ids) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(ids))
-	for _, x := range ids {
-		if k, ok := g.AdjList().Mapper().Resolve(x); ok {
-			out = append(out, k)
-		}
-	}
-	return out
+	// Both legs' type names are resolved to tokens at Init, against the
+	// statement's snapshot.
+	return exec.NewPagedExpandIntersect(input, ps, &exec.PagedExpandIntersectConfig{
+		MidTypes: mid.RelTypes,
+		EndTypes: p.RelTypes,
+		RelCols:  relCols,
+		MidCol:   midCol,
+		EndCol:   endCol,
+	})
 }

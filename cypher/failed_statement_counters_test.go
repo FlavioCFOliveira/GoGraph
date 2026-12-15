@@ -60,8 +60,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -126,7 +125,7 @@ func TestFailedStatementReportsNoCounters_WALStore(t *testing.T) {
 // newFailedCountersEngine returns a seeded engine, WAL-backed when w is non-nil.
 func newFailedCountersEngine(t *testing.T, w *wal.Writer) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	var eng *cypher.Engine
 	if w == nil {
 		eng = cypher.NewEngine(g)

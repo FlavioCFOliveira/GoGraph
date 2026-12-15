@@ -237,7 +237,7 @@ func (s *state) account(o *txOutcome, abandon bool) {
 // fails the run.
 func classify(keys string, err error) error {
 	if err != nil && keys == keysDisjoint &&
-		(errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, lpg.ErrDirectWriteConflict)) {
+		(errors.Is(err, mvcc.ErrSerializationConflict)) {
 		return fmt.Errorf("lpgmvcc: conflict under disjoint keys: %v", err) //nolint:errorlint // deliberately not wrapped: a disjoint-key conflict must not match TaskType.Expected
 	}
 	return err
@@ -384,7 +384,7 @@ func Register(reg *perf.Registry) error {
 	// Streams, default 256; sprint decision D560: retryable): at 1024 workers
 	// it is an expected, counted outcome under either key mode, never a
 	// hidden one.
-	expected := []error{mvcc.ErrSerializationConflict, lpg.ErrDirectWriteConflict, mvcc.ErrNoUndoStream}
+	expected := []error{mvcc.ErrSerializationConflict, mvcc.ErrNoUndoStream}
 	keysParam := perf.ParamSpec{Name: "keys", Kind: perf.KindString, Default: keysDisjoint, Doc: "disjoint (per-worker nodes) or hot (shared nodes)"}
 	nParam := perf.ParamSpec{Name: "n", Kind: perf.KindInt, Default: "256", Doc: "base nodes scanned"}
 

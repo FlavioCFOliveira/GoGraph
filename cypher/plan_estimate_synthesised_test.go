@@ -24,8 +24,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // synthEstRows returns the row figure of the "est. rows" annotation on line, and
@@ -99,7 +99,7 @@ func TestPlanEstimateSynthesised_RangeSeekLeaf(t *testing.T) {
 	// The seek's population floor and its 10% selectivity gate need about a thousand
 	// rows; 50 of 1100 codes fall in range (see TestExplainEstimate_RangeSeekLeafExact).
 	const n = 1100
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("i%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -132,7 +132,7 @@ func TestPlanEstimateSynthesised_MinLabelReanchoredScan(t *testing.T) {
 	t.Parallel()
 	// 12 :A, of which 3 are also :B. Every :B is an :A, so the label intersection
 	// removes no row over a :B scan and declines, and the re-anchor fires.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 12; i++ {
 		key := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -160,7 +160,7 @@ func TestPlanEstimateSynthesised_MinLabelReanchoredScan(t *testing.T) {
 // ir.Selection's — the figures the row plan's Expand and Filter carry.
 func TestPlanEstimateSynthesised_ColumnarExpandChain(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 3; i++ {
 		a, b := fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i)
 		for _, k := range []string{a, b} {

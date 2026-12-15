@@ -34,8 +34,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -58,7 +58,7 @@ const (
 // distinct first element so a grouping key over `big` opens one group per node.
 func parAggBudgetGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range parAggBudgetNodes {
 		k := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(k); err != nil {

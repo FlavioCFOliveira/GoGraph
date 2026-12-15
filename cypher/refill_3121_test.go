@@ -30,8 +30,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // refillCreates is how many nodes [TestRefillAfterLargeRollbackStaysSmall_3121]
@@ -56,7 +55,7 @@ const (
 // file comment.
 func TestRefillAfterLargeRollbackStaysSmall_3121(t *testing.T) {
 	// Not parallel: the gate reads the process heap.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 	const committed = 600

@@ -49,7 +49,7 @@ const benchFusionEdges = 400
 // route the overwhelming majority of real relationship materialisations take.
 func seedFusionBenchGraph(b *testing.B, n int) *Engine {
 	b.Helper()
-	e := NewEngine(newFusionGraph())
+	e := NewEngine(newFusionGraph(b))
 	run := func(q string) {
 		res, err := e.RunInTx(context.Background(), q, nil)
 		if err != nil {

@@ -10,8 +10,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // classicGoldenDir is the directory holding the classic-family
@@ -76,6 +76,7 @@ func TestClassic_Path_Invariants(t *testing.T) {
 					t.Fatalf("Knobs = %#v, want exactly one n:[0,100000] default 5", got)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -115,6 +116,7 @@ func TestClassic_Path_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Path(n).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -142,6 +144,7 @@ func TestClassic_Cycle_Invariants(t *testing.T) {
 				t.Fatalf("Name = %q, want %q", got, want)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -155,6 +158,7 @@ func TestClassic_Cycle_Invariants(t *testing.T) {
 		t.Run(fmt.Sprintf("undirected_n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Cycle(n, false).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -220,6 +224,7 @@ func TestClassic_Cycle_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Cycle(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -246,6 +251,7 @@ func TestClassic_Star_Invariants(t *testing.T) {
 					t.Fatalf("Name = %q, want %q", got, want)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -311,6 +317,7 @@ func TestClassic_Star_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Star(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -347,6 +354,7 @@ func TestClassic_DoubleStar_Invariants(t *testing.T) {
 					t.Fatalf("Knob names = %q,%q, want k1,k2", knobs[0].Name, knobs[1].Name)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -393,6 +401,7 @@ func TestClassic_DoubleStar_PanicsOnNegative(t *testing.T) {
 func TestClassic_DoubleStar_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := DoubleStar(3, 3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -418,6 +427,7 @@ func TestClassic_Complete_Invariants(t *testing.T) {
 					t.Fatalf("Name = %q, want %q", got, want)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -485,6 +495,7 @@ func TestClassic_Complete_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Complete(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -515,6 +526,7 @@ func TestClassic_CompleteBipartite_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want m,n", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -563,6 +575,7 @@ func TestClassic_CompleteBipartite_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("m=%d_n=%d", pair.m, pair.n), func(t *testing.T) {
 			t.Parallel()
 			g, err := CompleteBipartite(pair.m, pair.n).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -602,6 +615,7 @@ func TestClassic_Multipartite_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (variadic parts)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -633,6 +647,7 @@ func TestClassic_Multipartite_PanicsOnNegative(t *testing.T) {
 func TestClassic_Multipartite_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Multipartite([]int{2, 3, 4}).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -648,6 +663,7 @@ func TestClassic_Multipartite_DefensiveCopy(t *testing.T) {
 	s := Multipartite(parts)
 	parts[0] = 100 // would inflate Order to 99+3+4 = 106 without the copy
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -678,6 +694,7 @@ func TestClassic_Multipartite_Property(t *testing.T) {
 	rapid.Check(t, func(r *rapid.T) {
 		parts := rapid.SliceOfN(rapid.IntRange(0, 50), 1, 6).Draw(r, "parts")
 		g, err := Multipartite(parts).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("parts=%v: Build: %v", parts, err)
 		}
@@ -714,6 +731,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 200).Draw(r, "n")
 			directed := rapid.Bool().Draw(r, "directed")
 			g, err := Path(n).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d directed=%v: Build: %v", n, directed, err)
 			}
@@ -735,6 +753,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			n := rapid.IntRange(1, 200).Draw(r, "n")
 			g, err := Cycle(n, true).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
@@ -752,6 +771,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			n := rapid.IntRange(3, 200).Draw(r, "n")
 			g, err := Cycle(n, false).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
@@ -770,6 +790,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 200).Draw(r, "n")
 			out := rapid.Bool().Draw(r, "outgoing")
 			g, err := Star(n, out).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d out=%v: Build: %v", n, out, err)
 			}
@@ -792,6 +813,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			k1 := rapid.IntRange(0, 100).Draw(r, "k1")
 			k2 := rapid.IntRange(0, 100).Draw(r, "k2")
 			g, err := DoubleStar(k1, k2).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("k1=%d k2=%d: Build: %v", k1, k2, err)
 			}
@@ -812,6 +834,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 60).Draw(r, "n")
 			directed := rapid.Bool().Draw(r, "directed")
 			g, err := Complete(n, directed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d directed=%v: Build: %v", n, directed, err)
 			}
@@ -837,6 +860,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			m := rapid.IntRange(0, 60).Draw(r, "m")
 			n := rapid.IntRange(0, 60).Draw(r, "n")
 			g, err := CompleteBipartite(m, n).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("m=%d n=%d: Build: %v", m, n, err)
 			}
@@ -848,45 +872,6 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			}
 		})
 	})
-}
-
-// -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestClassic_PreservesMaxShardCapacity confirms that every classic
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// trivial-family contract.
-func TestClassic_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"path", Path(3)},
-		{"cycle_directed", Cycle(3, true)},
-		{"cycle_undirected", Cycle(3, false)},
-		{"star_outgoing", Star(3, true)},
-		{"star_incoming", Star(3, false)},
-		{"double_star", DoubleStar(1, 1)},
-		{"complete_directed", Complete(3, true)},
-		{"complete_undirected", Complete(3, false)},
-		{"complete_bipartite", CompleteBipartite(2, 2)},
-		{"multipartite", Multipartite([]int{1, 2})},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }
 
 // -------------------------------------------------------------------

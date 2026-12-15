@@ -29,8 +29,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // valuesByteIdentical reports whether two boxed projection values are identical
@@ -83,7 +83,7 @@ func drainScalarProjection(t *testing.T, g *lpg.Graph[string, float64], query st
 // "val" = v, or no such property when set is false.
 func singleValGraph(t *testing.T, v lpg.PropertyValue, set bool) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("n0"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestColumnarProjection_ByteIdentity_Scalars(t *testing.T) {
 // byte-identical over the shared scan order.
 func TestColumnarProjection_ByteIdentity_Heterogeneous(t *testing.T) {
 	build := func() *lpg.Graph[string, float64] {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		add := func(key string, v lpg.PropertyValue, set bool) {
 			if err := g.AddNode(key); err != nil {
 				t.Fatalf("AddNode(%s): %v", key, err)

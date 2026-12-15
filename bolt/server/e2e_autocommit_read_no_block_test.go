@@ -30,8 +30,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestE2E_ConcurrentAutocommitReadsRunInParallel verifies that N concurrent
@@ -74,7 +73,7 @@ func TestE2E_ConcurrentAutocommitReadsRunInParallel(t *testing.T) {
 	ctx := context.Background()
 	rv := newReadRendezvous(concurrency)
 	reg := rendezvousRegistry{inner: funcs.DefaultRegistry, rv: rv}
-	eng := cypher.NewEngineWithRegistry(lpg.New[string, float64](adjlist.Config{}), reg)
+	eng := cypher.NewEngineWithRegistry(lpgtest.StringFloat64(t), reg)
 	addr := startTestServerWithEngine(t, eng, server.Options{ConnTimeout: 15 * time.Second})
 
 	drv, err := neo4j.NewDriverWithContext(

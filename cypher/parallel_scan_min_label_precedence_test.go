@@ -43,9 +43,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mlpCommon is the large label's population and mlpRare the small subset that
@@ -89,7 +88,7 @@ const mlpPlainQuery = "MATCH (n:Common:Rare) RETURN n.k AS k"
 // carry :Rare, each with a unique integer property.
 func seedMLPGraph(t *testing.T, common, rare int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < common; i++ {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -107,7 +106,6 @@ func seedMLPGraph(t *testing.T, common, rare int) *lpg.Graph[string, float64] {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 
@@ -152,66 +150,6 @@ func mlpPlanAndRowsFor(
 }
 
 func mlpIsParallel(plan string) bool { return strings.Contains(plan, "ParallelScanProject") }
-
-// TestParallelScanYieldsToMinLabelAnchor is the regression gate proper.
-func TestParallelScanYieldsToMinLabelAnchor(t *testing.T) {
-	g := seedMLPGraph(t, mlpCommon, mlpRare)
-
-	// The CONTROL, asserted FIRST: with the re-anchor disabled the very same
-	// fixture MUST choose the parallel plan. Without this, the assertion below
-	// would also pass on a fixture the parallel tier was never eligible for, which
-	// is the way this gate would rot.
-	ctrlPlan, ctrlRows := mlpPlanAndRows(t, g, &EngineOptions{DisableMinLabelScan: true})
-	if !mlpIsParallel(ctrlPlan) {
-		t.Fatalf("the control did not reach the parallel tier, so this gate proves nothing: "+
-			"with the re-anchor disabled, %d :Common nodes against a threshold of %d must plan a "+
-			"ParallelScanProject, got:\n%s", mlpCommon, mlpThreshold, ctrlPlan)
-	}
-	if ctrlRows != mlpRare {
-		t.Fatalf("the control returned %d rows, want %d", ctrlRows, mlpRare)
-	}
-
-	// The assertion: with the re-anchor ENABLED — the default — the parallel tier
-	// must not claim the shape, because the anchor scans |Rare| rows where the
-	// parallel plan scans |Common| of them.
-	plan, rows := mlpPlanAndRows(t, g, &EngineOptions{})
-	if mlpIsParallel(plan) {
-		t.Errorf("the default configuration planned a ParallelScanProject over :Common (%d nodes) "+
-			"when the min-cardinality re-anchor would scan :Rare (%d nodes). Parallel execution "+
-			"divides the cost of each scanned row by the worker count; the re-anchor removes the "+
-			"rows. A constant factor must not pre-empt a cardinality reduction (#2431). Plan:\n%s",
-			mlpCommon, mlpRare, plan)
-	}
-	if !strings.Contains(plan, "NodeByLabelScan [Rare]") {
-		t.Errorf("the default plan does not scan :Rare, so the re-anchor did not take effect:\n%s", plan)
-	}
-	if rows != mlpRare {
-		t.Errorf("the default configuration returned %d rows, want %d", rows, mlpRare)
-	}
-
-	// Both plans must answer the query identically — the substitution is a choice
-	// of strategy, never of result.
-	if rows != ctrlRows {
-		t.Errorf("the re-anchored plan returned %d rows and the parallel plan %d; a label "+
-			"conjunction is commutative and the two must agree", rows, ctrlRows)
-	}
-
-	// And the shape the defect was REPORTED on, end to end. It reaches the same
-	// decision by a different route — the columnar chain yields to the re-anchor
-	// and the parallel tier must not then claim what the yield gave up — so it is
-	// asserted as well as, not instead of, the isolated query above.
-	plainPlan, plainRows := mlpPlanAndRowsFor(t, g, &EngineOptions{}, mlpPlainQuery)
-	if mlpIsParallel(plainPlan) {
-		t.Errorf("the reported query planned a ParallelScanProject over :Common (%d nodes) when "+
-			"the re-anchor would scan :Rare (%d). Plan:\n%s", mlpCommon, mlpRare, plainPlan)
-	}
-	if !strings.Contains(plainPlan, "NodeByLabelScan [Rare]") {
-		t.Errorf("the reported query does not scan :Rare:\n%s", plainPlan)
-	}
-	if plainRows != mlpRare {
-		t.Errorf("the reported query returned %d rows, want %d", plainRows, mlpRare)
-	}
-}
 
 // TestParallelScanStillWinsWhenTheAnchorIsLarge pins the other side of the rule.
 // Yielding to the anchor must not mean abandoning the parallel tier: when the

@@ -1253,7 +1253,7 @@ func RunBoltStreamStall(ctx context.Context, seed uint64) (*BoltStreamEvidence, 
 	// design. This arm provokes that on purpose, so the noise is expected output
 	// rather than a signal (the same reasoning [NewSimServerAuth] documents for a
 	// scenario that provokes rejected credentials).
-	srv, err := newSimServerWithLogger(SimEngineForServer(), clock.Real(), quietSimLogger())
+	srv, err := newSimServerWithLogger(nil, clock.Real(), quietSimLogger())
 	if err != nil {
 		return nil, fmt.Errorf("sim: bolt-stream stall server: %w", err)
 	}

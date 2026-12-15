@@ -27,15 +27,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newAggregationPlanEngine returns an engine with 5 :Person nodes whose ages
 // are 20, 25, 25, 30, 30 — giving two distinct age groups.
 func newAggregationPlanEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for i, age := range []int{20, 25, 25, 30, 30} {
 		q := fmt.Sprintf(`CREATE (:Person {name: 'p%d', age: %d})`, i, age)

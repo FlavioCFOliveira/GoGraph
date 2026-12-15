@@ -293,7 +293,7 @@ func TestScalarUse_SubqueryEntityReadIsFullyLoaded(t *testing.T) {
 			t.Fatalf("%s: analysis bailed", src)
 		}
 		rs := newRowSchema(map[string]int{"n": 0})
-		bp := newRowBindPlan(rs, &buildOpts{}, g.WriterView(), uses)
+		bp := newRowBindPlan(rs, &buildOpts{}, portCView(t, g), uses)
 		slots := make([]expr.Value, rs.width)
 		populateRowCtx(slots, exec.Row{expr.IntegerValue(id)}, bp, nil)
 		return slots[0]

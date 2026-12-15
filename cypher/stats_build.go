@@ -13,60 +13,10 @@ package cypher
 import (
 	"context"
 	"sort"
-	"sync"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
-	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
-
-// statsScanPollMask sets the cancellation-check granularity of the rebuild scan:
-// ctx is polled every 4096 nodes, matching the CREATE INDEX backfill loops.
-const statsScanPollMask = 0xFFF
-
-// statsNodeRef is one interned (NodeID, key) pair captured by the statistics scan's
-// first phase ([Engine.scanStatsLocked]).
-type statsNodeRef struct {
-	key string
-	id  graph.NodeID
-}
-
-// statsNodeRefPool recycles the pair buffers of [Engine.scanStatsLocked]. It holds
-// *[]statsNodeRef so a Put does not allocate.
-var statsNodeRefPool = sync.Pool{New: func() any {
-	cmetrics.IncCounter("cypher.pool.stats_node_ref.new", 1)
-	return new([]statsNodeRef)
-}}
-
-// getStatsNodeRefs returns an empty pooled pair buffer with capacity for at least n
-// pairs.
-func getStatsNodeRefs(n int) *[]statsNodeRef {
-	cmetrics.IncCounter("cypher.pool.stats_node_ref.get", 1)
-	bp, _ := statsNodeRefPool.Get().(*[]statsNodeRef)
-	if bp == nil {
-		cmetrics.IncCounter("cypher.pool.stats_node_ref.new", 1)
-		bp = new([]statsNodeRef)
-	}
-	if cap(*bp) < n {
-		*bp = make([]statsNodeRef, 0, n)
-	}
-	*bp = (*bp)[:0]
-	return bp
-}
-
-// putStatsNodeRefs returns bp to the pool unless it outgrew [walkPoolMaxCap]. The
-// used prefix is cleared first so a pooled buffer holds no key strings.
-func putStatsNodeRefs(bp *[]statsNodeRef) {
-	if cap(*bp) > walkPoolMaxCap {
-		return
-	}
-	clear(*bp)
-	*bp = (*bp)[:0]
-	cmetrics.IncCounter("cypher.pool.stats_node_ref.put", 1)
-	statsNodeRefPool.Put(bp)
-}
 
 // RefreshStatisticsLocked is [Engine.RefreshStatistics] for a caller inside query
 // execution — specifically db.stats.refresh() (#2196).
@@ -81,22 +31,11 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if pg := pagedGraphOf(e.g); pg != nil {
-		return e.refreshPagedStatistics(ctx, pg)
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return errNotPagedEngine
 	}
-	start := time.Now()
-	byKey, labelN, generation, scanErr := e.scanStatsLocked(ctx)
-	if scanErr != nil {
-		return scanErr
-	}
-	e.statsCollectorOrInit().Publish(finishStatsSnapshot(byKey, labelN, generation))
-	// Every misestimate recorded so far was observed against the snapshot this line
-	// just replaced (rmp #2767), so the set is emptied here rather than accumulated
-	// for the engine's lifetime. See [Engine.StatsMisestimatedPairs].
-	e.misestimated.reset()
-	cmetrics.IncCounter(statsMetricRefresh, 1)
-	cmetrics.ObserveLatency(statsMetricRefreshLatency, time.Since(start))
-	return nil
+	return e.refreshPagedStatistics(ctx, pg)
 }
 
 // RefreshStatistics rebuilds the planner statistics for every (label, property)
@@ -123,33 +62,13 @@ func (e *Engine) RefreshStatistics(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if pg := pagedGraphOf(e.g); pg != nil {
-		// Store-backed engine (task 3458): a bounded block sample, persisted
-		// before it is published (refreshStatisticsPaged).
-		return e.refreshPagedStatistics(ctx, pg)
+	// A bounded block sample, persisted before it is published
+	// (refreshPagedStatistics).
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return errNotPagedEngine
 	}
-	start := time.Now()
-	snap, err := e.buildStatsSnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	// Lazily allocate the collector on this first successful rebuild (task #2101):
-	// a stats-free engine never reaches here, so it never constructs a collector.
-	// A cancelled or failed build returns above without publishing, leaving the
-	// collector nil.
-	e.statsCollectorOrInit().Publish(snap)
-	// The misestimates observed against the OLD snapshot no longer describe
-	// anything (rmp #2767): clearing here is what makes a second non-zero reading of
-	// [Engine.StatsMisestimatedPairs] mean "the fresh statistics are still wrong"
-	// rather than "the old ones once were".
-	e.misestimated.reset()
-	// Observability (#2102): count the successful rebuild and observe its latency.
-	// A cancelled or failed build returned above without publishing and is not
-	// counted. RefreshStatistics is caller-driven and off the write path, so this
-	// emission never perturbs a write (BenchmarkEngWriteAutocommit stays flat).
-	cmetrics.IncCounter(statsMetricRefresh, 1)
-	cmetrics.ObserveLatency(statsMetricRefreshLatency, time.Since(start))
-	return nil
+	return e.refreshPagedStatistics(ctx, pg)
 }
 
 // statsFreqCell is one distinct value and its exact row count within a
@@ -258,151 +177,4 @@ func (a *statsAccum) finalize(generation uint64, labelCount int64) *stats.Stats[
 		LabelCount: labelCount,
 		Buckets:    statsHistogramBuckets,
 	})
-}
-
-// buildStatsSnapshot runs the statistics scan and returns the fresh
-// per-(label, property) statistics map, ready for Publish. It captures the graph
-// generation and each label's exact live count once, so the (g0, N0) stamps come
-// from the same pass as the scanned rows.
-//
-// It takes NO BARRIER. This used to wrap the scan in lpg.Graph.View and claim the
-// result was a consistent read of a graph in which nothing is half-applied. THAT WAS
-// FALSE: Graph.View acquires visMu SHARED, and since rmp #2304 an ordinary write holds
-// it shared too, so the two never excluded each other. The View bought no consistency
-// this scan did not already have — as [Engine.scanStatsLocked] states for the in-query
-// caller, the scan reads the PRESENT while writers may be mid-apply.
-//
-// That is tolerable here for the reason given there and nowhere else: these are
-// best-effort APPROXIMATE planner statistics, consumed only as cardinality estimates,
-// so a torn estimate costs the planner slightly stale numbers and can never make a
-// query return a wrong answer. A scan that needed real consistency would take an MVCC
-// snapshot; that is a deliberate future change, not something the View was providing.
-func (e *Engine) buildStatsSnapshot(ctx context.Context) (map[stats.Key]*stats.Stats[expr.Value], error) {
-	byKey, labelN, generation, scanErr := e.scanStatsLocked(ctx)
-	if scanErr != nil {
-		return nil, scanErr
-	}
-
-	return finishStatsSnapshot(byKey, labelN, generation), nil
-}
-
-// finishStatsSnapshot converts the scan's accumulators into the published snapshot. It is
-// shared by the barrier-taking and barrier-free refresh paths so both produce an identical
-// snapshot from identical input (#2196).
-func finishStatsSnapshot(
-	byKey map[stats.Key]*statsAccum, labelN map[uint32]int64, generation uint64,
-) map[stats.Key]*stats.Stats[expr.Value] {
-	out := make(map[stats.Key]*stats.Stats[expr.Value], len(byKey))
-	for k, acc := range byKey {
-		out[k] = acc.finalize(generation, labelN[k.Label])
-	}
-	return out
-}
-
-// scanStatsLocked is the body of the statistics scan. It acquires no barrier and pins no
-// snapshot (#2196).
-//
-// The split dates from when the scan had two callers with opposite needs:
-// [Engine.RefreshStatistics] wrapped it in Graph.View, and db.stats.refresh(), which runs
-// inside query execution, could not, because Graph.View was not re-entrant. rmp #2344
-// removed Graph.View; both callers now call this directly.
-//
-// # What the in-query caller actually holds (rmp #2290, #2304)
-//
-// This used to say that caller was "already inside Graph.View", and it no longer is:
-// [Engine.Run] has taken no barrier since rmp #2290 — it reads through an MVCC snapshot —
-// and rmp #2304 made ordinary writes shared, so nothing on the read path excludes a writer
-// any more. An in-query refresh therefore scans the PRESENT while writers may be
-// mid-apply, and can accumulate an estimate from a transaction that is not yet visible.
-//
-// That is tolerable here and nowhere else: these are the best-effort APPROXIMATE planner
-// statistics (docs/statistics-design.md), consumed only as cardinality estimates. A torn
-// estimate makes the planner choose from slightly stale numbers, which is what an
-// approximate statistic is for; it can never make a query return a wrong answer.
-//
-// It applies to BOTH callers. This used to end by saying the caller-driven
-// [Engine.RefreshStatistics] still takes the exclusive View and so still scans a graph in
-// which nothing is half-applied — which contradicted the paragraph above it and was
-// false twice over: View acquires visMu SHARED, not exclusively, and a shared holder
-// excludes neither an ordinary write nor anything else. That View has been removed, so
-// the two paths now scan identically and the "Locked" suffix records history rather than
-// a lock.
-//
-// Publishing the result is an atomic pointer swap on engine state, not graph state, so it
-// is safe with or without a barrier.
-func (e *Engine) scanStatsLocked(ctx context.Context) (
-	byKey map[stats.Key]*statsAccum, labelN map[uint32]int64, generation uint64, scanErr error,
-) {
-	g := e.g
-	byKey = make(map[stats.Key]*statsAccum)
-	labelN = make(map[uint32]int64)
-	generation = g.TopoGeneration()
-	mapper := g.AdjList().Mapper()
-	reg := g.Registry()
-	pk := g.PropertyKeys()
-	nodeIdx := g.NodeIndex()
-
-	// Phase 1 snapshots the interned (id, key) pairs; phase 2 reads labels and
-	// properties after Walk has released its last shard lock (rmp #2897). Both
-	// reads Lookup the key in the Mapper, on the shard being walked, and the scan
-	// runs while writers intern (see above), so doing them inside the callback
-	// deadlocked against a writer queued on that shard's write lock.
-	// The pair buffer is pooled ([statsNodeRefPool]).
-	bp := getStatsNodeRefs(mapper.Len())
-	defer putStatsNodeRefs(bp)
-	refs := *bp
-	mapper.Walk(func(id graph.NodeID, key string) bool {
-		refs = append(refs, statsNodeRef{id: id, key: key})
-		return true
-	})
-	*bp = refs
-
-	for i := range refs {
-		if i&statsScanPollMask == 0 {
-			if err := ctx.Err(); err != nil {
-				scanErr = err
-				break
-			}
-		}
-		id, key := refs[i].id, refs[i].key
-		if g.IsTombstonedStored(id) {
-			continue
-		}
-		labels := g.NodeLabelsAsOf(key, nil)
-		if len(labels) == 0 {
-			continue
-		}
-		props := g.NodePropertiesAsOf(key, nil)
-		if len(props) == 0 {
-			continue
-		}
-		for _, lname := range labels {
-			lid, ok := reg.Lookup(lname)
-			if !ok {
-				continue
-			}
-			lidU := uint32(lid)
-			if _, seen := labelN[lidU]; !seen {
-				labelN[lidU] = int64(nodeIdx.Count(lidU))
-			}
-			for pname, pv := range props {
-				pid, ok := pk.Lookup(pname)
-				if !ok {
-					continue
-				}
-				v := lpgPropToExpr(pv)
-				if expr.IsNull(v) {
-					continue
-				}
-				k := stats.Key{Label: lidU, Prop: uint32(pid)}
-				acc := byKey[k]
-				if acc == nil {
-					acc = newStatsAccum()
-					byKey[k] = acc
-				}
-				acc.feed(v)
-			}
-		}
-	}
-	return byKey, labelN, generation, scanErr
 }

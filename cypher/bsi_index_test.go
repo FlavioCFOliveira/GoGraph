@@ -16,11 +16,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // bsiRun runs a read query and returns its rows as strings in result order, or
@@ -162,9 +163,9 @@ func TestBSIIndex_DifferentialAgainstBTreeAndScan(t *testing.T) {
 			t.Parallel()
 			extremes := seed == 3
 			rng := rand.New(rand.NewPCG(seed, 3200)) //nolint:gosec // G404: a seeded, reproducible test workload
-			idxEng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
-			btEng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
-			scanEng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			idxEng := NewEngine(lpgtest.StringFloat64(t))
+			btEng := NewEngine(lpgtest.StringFloat64(t))
+			scanEng := NewEngine(lpgtest.StringFloat64(t))
 			all := []*Engine{idxEng, btEng, scanEng}
 			bsiApply(t, "UNWIND range(0, 399) AS i CREATE (:L {k: i, p: (i * 37) % 4001 - 2000})", all...)
 			bsiWorkload(t, rng, 60, extremes, all...) // pre-existing data: the backfill
@@ -190,10 +191,11 @@ func TestBSIIndex_DifferentialAgainstBTreeAndScan(t *testing.T) {
 						}
 					case "range":
 						// The seek fires only on a selective range; when it does on the
-						// btree engine it must be the BSI on this one.
+						// btree engine it must fire on this one too (on the paged engine
+						// both definitions are served by the one paged property index).
 						if bsiPlanHas(t, btEng, q.q, q.params, "NodeByIndexRangeScan") &&
-							!bsiPlanHas(t, idxEng, q.q, q.params, "(bsi)") {
-							t.Fatalf("%s: the range seek did not read the BSI", q.q)
+							!bsiPlanHas(t, idxEng, q.q, q.params, "NodeByIndexRangeScan") {
+							t.Fatalf("%s: the range was not served by an index range seek", q.q)
 						}
 					}
 				}
@@ -230,8 +232,8 @@ func TestBSIIndex_IdentityFallbacks(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			idxEng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
-			scanEng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			idxEng := NewEngine(lpgtest.StringFloat64(t))
+			scanEng := NewEngine(lpgtest.StringFloat64(t))
 			load := "UNWIND " + tc.data + " AS v CREATE (:L {p: v})"
 			bsiApply(t, load, idxEng, scanEng)
 			riMust(t, idxEng, "CREATE INDEX FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
@@ -246,8 +248,9 @@ func TestBSIIndex_IdentityFallbacks(t *testing.T) {
 	}
 }
 
-// bsiServed reports whether the index source answers q's aggregation itself
-// (true) or declines to the fallback (false), read at the present.
+// bsiServed reports whether the paged engine's BSI source
+// ([pagedBSIAggSource], the one the planner builds) answers q's aggregation
+// itself (true) or declines to the fallback (false), read at the present.
 func bsiServed(t *testing.T, eng *Engine, q string) bool {
 	t.Helper()
 	entry, autoParams, err := eng.parseAndAnalyse(q)
@@ -267,7 +270,7 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 	if agg == nil {
 		t.Fatalf("%s: no aggregation in the plan", q)
 	}
-	shape, ok := matchBSIAggregation(agg, eng.g.IndexManager(), params, nil)
+	shape, ok := matchBSIAggregation(agg, eng.idxMgr, params, nil)
 	if !ok {
 		t.Fatalf("%s: the shape is not admitted", q)
 	}
@@ -275,7 +278,11 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 	for i := range cols {
 		cols[i] = i
 	}
-	src := &bsiAggSource{shape: shape, labelBM: labelBitmapOf(eng.g.ReadAt(nil), shape.label), cols: cols, width: len(cols)}
+	ps := pagedOf(portAView(t, eng.g))
+	if ps == nil {
+		t.Fatal("the engine's view carries no paged read view")
+	}
+	src := &pagedBSIAggSource{shape: shape, idx: exec.NewPagedNodeIndex(ps, shape.label, shape.prop, nil), cols: cols, width: len(cols)}
 	_, served, err := src.Aggregate(context.Background())
 	mustNoErr(t, err)
 	return served
@@ -285,7 +292,7 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 // the row path's ArithmeticOverflow error, not a wrapped or silent value.
 func TestBSIIndex_SumOverflowErrorIsTheRowPaths(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "UNWIND [9223372036854775807, 1] AS v CREATE (:L {p: v})")
 	riMust(t, eng, "CREATE INDEX FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
 	_, err := bsiRun(t, eng, "MATCH (n:L) RETURN sum(n.p)", nil)
@@ -299,7 +306,7 @@ func TestBSIIndex_SumOverflowErrorIsTheRowPaths(t *testing.T) {
 // rule, IF NOT EXISTS and DROP.
 func TestBSIIndex_DDLAndShow(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "CREATE INDEX FOR (n:Person) ON (n.age) OPTIONS {indexType: 'bsi'}")
 	riMust(t, eng, "CREATE INDEX IF NOT EXISTS FOR (n:Person) ON (n.age) OPTIONS {indexType: 'bsi'}")
 	rows := riRows(t, eng, "SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties")
@@ -318,47 +325,52 @@ func TestBSIIndex_DDLAndShow(t *testing.T) {
 	}
 }
 
-// TestBSIIndex_DurableRebuiltOnOpen: the definition survives WAL replay and a
-// checkpoint, no payload is persisted (D7), and the rebuilt index equals the
-// graph and serves the aggregate.
+// TestBSIIndex_DurableRebuiltOnOpen: the definition survives a close and a
+// reopen of the durable store, and the reopened index equals the graph and
+// serves the aggregate. (The old engine's explicit-checkpoint arm was deleted
+// with its checkpointer, D645.)
 func TestBSIIndex_DurableRebuiltOnOpen(t *testing.T) {
 	t.Parallel()
-	for _, snap := range []bool{false, true} {
-		t.Run(fmt.Sprintf("checkpoint=%v", snap), func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			eng, g, w := riOpen(t, dir)
-			riMust(t, eng, "UNWIND range(-50, 149) AS i CREATE (:L {p: i * 7})")
-			riMust(t, eng, "CREATE INDEX lp FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
-			riMust(t, eng, "MATCH (n:L) WHERE n.p > 600 SET n.p = -n.p")
-			const q = "MATCH (n:L) WHERE n.p >= -500 AND n.p <= 300 RETURN sum(n.p), min(n.p), max(n.p), count(n.p)"
-			want := riRows(t, eng, q)
-			if snap {
-				riCheckpoint(t, dir, eng, g, w)
-			}
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			eng2, _, w2 := riOpen(t, dir)
-			defer func() { _ = w2.Close() }()
-			if got := riRows(t, eng2, q); !slices.Equal(got, want) {
-				t.Fatalf("after reopen %v, want %v", got, want)
-			}
-			if !bsiPlanHas(t, eng2, q, nil, "NodeIndexAggregation") {
-				t.Fatal("the recovered index is not used")
-			}
-			if rows := riRows(t, eng2, "SHOW INDEXES YIELD name, type"); !slices.Equal(rows, []string{`"lp"|"bsi"|`}) {
-				t.Fatalf("SHOW after reopen: %v", rows)
-			}
-			// The recovered index is maintained.
-			riMust(t, eng2, "CREATE (:L {p: 299})")
-			scan := NewEngineWithOptions(eng2.g, EngineOptions{DisableRangeIndexSeek: true})
-			if got, want := riRows(t, eng2, q), riRows(t, scan, q); !slices.Equal(got, want) {
-				t.Fatalf("after a write: %v, want %v", got, want)
-			}
-			riMust(t, eng2, "DROP INDEX lp")
-		})
+	dir := t.TempDir()
+	o, err := store.Open(dir, straddleOptions(t))
+	if err != nil {
+		t.Fatal(err)
 	}
+	eng := NewEngineWithOpened(o)
+	riMust(t, eng, "UNWIND range(-50, 149) AS i CREATE (:L {p: i * 7})")
+	riMust(t, eng, "CREATE INDEX lp FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
+	riMust(t, eng, "MATCH (n:L) WHERE n.p > 600 SET n.p = -n.p")
+	const q = "MATCH (n:L) WHERE n.p >= -500 AND n.p <= 300 RETURN sum(n.p), min(n.p), max(n.p), count(n.p)"
+	want := riRows(t, eng, q)
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o2, err := store.Open(dir, straddleOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := o2.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+	eng2 := NewEngineWithOpened(o2)
+	if got := riRows(t, eng2, q); !slices.Equal(got, want) {
+		t.Fatalf("after reopen %v, want %v", got, want)
+	}
+	if !bsiPlanHas(t, eng2, q, nil, "NodeIndexAggregation") {
+		t.Fatal("the recovered index is not used")
+	}
+	if rows := riRows(t, eng2, "SHOW INDEXES YIELD name, type"); !slices.Equal(rows, []string{`"lp"|"bsi"|`}) {
+		t.Fatalf("SHOW after reopen: %v", rows)
+	}
+	// The recovered index is maintained.
+	riMust(t, eng2, "CREATE (:L {p: 299})")
+	scan := NewEngineWithOptions(eng2.g, EngineOptions{DisableRangeIndexSeek: true})
+	if got, want := riRows(t, eng2, q), riRows(t, scan, q); !slices.Equal(got, want) {
+		t.Fatalf("after a write: %v, want %v", got, want)
+	}
+	riMust(t, eng2, "DROP INDEX lp")
 }
 
 // TestBSIIndex_ReaderSnapshotFallsBack: a reader holding a snapshot while a
@@ -366,7 +378,7 @@ func TestBSIIndex_DurableRebuiltOnOpen(t *testing.T) {
 // the proof fails and the leaf runs its fallback.
 func TestBSIIndex_ReaderSnapshotFallsBack(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "UNWIND range(1, 100) AS i CREATE (:L {p: i})")
 	riMust(t, eng, "CREATE INDEX FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
 	ctx := context.Background()
@@ -387,24 +399,27 @@ func TestBSIIndex_ReaderSnapshotFallsBack(t *testing.T) {
 	}
 }
 
-// TestBSIIndex_BTreeServesRangesWhenBothExist: with a btree and a BSI on the
-// same property, the range seek reads the btree (measured faster for every
-// range the seek gate admits) and the aggregate reads the BSI.
+// TestBSIIndex_BTreeServesRangesWhenBothExist: with a BSI alone, and with a
+// btree and a BSI on the same property, the range is served by an index range
+// seek and the aggregate by the index aggregation. On the paged engine both
+// definitions are served by the one paged property index on (label, property)
+// (NOTE 4712), so the old "(bsi)" versus btree distinction of the seek no
+// longer exists and is not asserted.
 func TestBSIIndex_BTreeServesRangesWhenBothExist(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "UNWIND range(0, 999) AS i CREATE (:L {p: i})")
 	const rq = "MATCH (n:L) WHERE n.p >= 10 AND n.p < 20 RETURN n.p"
 	const aq = "MATCH (n:L) RETURN sum(n.p)"
 	riMust(t, eng, "CREATE INDEX lp_bsi FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
-	if !bsiPlanHas(t, eng, rq, nil, "(bsi)") {
-		t.Fatal("with only a BSI the range seek does not read it")
+	if !bsiPlanHas(t, eng, rq, nil, "NodeByIndexRangeScan") {
+		t.Fatal("with only a BSI the range is not served by an index range seek")
 	}
 	riMust(t, eng, "CREATE INDEX lp_bt FOR (n:L) ON (n.p) OPTIONS {indexType: 'btree'}")
 	plan, err := eng.Explain(rq, nil)
 	mustNoErr(t, err)
-	if !strings.Contains(plan, "NodeByIndexRangeScan") || strings.Contains(plan, "(bsi)") {
-		t.Fatalf("with both indexes the range seek must read the btree:\n%s", plan)
+	if !strings.Contains(plan, "NodeByIndexRangeScan") {
+		t.Fatalf("with both indexes the range is not served by an index range seek:\n%s", plan)
 	}
 	if !bsiPlanHas(t, eng, aq, nil, "NodeIndexAggregation") {
 		t.Fatal("with both indexes the aggregate does not read the BSI")

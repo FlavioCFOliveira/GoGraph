@@ -19,12 +19,12 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestColumnarAggArgument_DateReadUnboxed(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	day := time.Date(2013, 5, 17, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < allocGateRows; i++ {
 		k := "n" + strconv.Itoa(i)

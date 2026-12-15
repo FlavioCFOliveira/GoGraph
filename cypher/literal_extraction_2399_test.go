@@ -11,8 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // These tests pin plan-cache literal extraction (rmp #2399,
@@ -84,7 +83,7 @@ func litCanon(v any) string {
 // 'a0'..'a7', with an outgoing :T chain 0->1->...->7.
 func litEngine(t testing.TB, extraction bool) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	e.literalExtractionOff = !extraction
 	var b strings.Builder
 	b.WriteString("CREATE ")

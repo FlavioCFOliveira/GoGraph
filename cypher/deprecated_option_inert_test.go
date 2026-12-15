@@ -11,17 +11,10 @@ package cypher
 // ALLOCATING one worse still, so the assertion covers results and plans
 // byte-for-byte across the whole legal range including zero and negative.
 //
-// # Results and plans alone would NOT be enough, and that is why the counters are here
-//
-// The cache this option sized was a pure AMORTISATION: it never changed a result
-// and never changed a plan, only how often the O(V+E) build ran. So a
-// results-and-plans comparison would have passed even against the old,
-// fully-honoured option, and would prove nothing about inertness. The signal that
-// CAN tell the two apart is the structural one: with a per-type-set cache in
-// force, capacity 1 evicts between the three type sets below and rebuilds where
-// capacity 1 000 000 does not. [slotTypeResolveCount] and
-// [csrPairUncachedBuildCount] are therefore bracketed per arm and required to be
-// IDENTICAL across every capacity, and non-zero, so the test can actually fail.
+// The structural counters this test once bracketed per arm (slot-type
+// resolutions and CSR pair builds) belonged to the in-memory engine deleted by
+// D642; the paged engine keeps no per-type-set cache for the option to size, so
+// the comparison is of results and plans.
 //
 // It lives in package cypher rather than cypher_test deliberately: staticcheck's
 // SA1019 exempts uses of a deprecated identifier from the package that declares
@@ -32,8 +25,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // inertOptionQueries exercise the machinery the retired cache served: typed
@@ -52,7 +45,7 @@ var inertOptionQueries = []string{
 // types and a node with several incoming arcs.
 func buildInertOptionFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := []string{"a", "b", "c", "d"}
 	for _, k := range keys {
 		if err := g.AddNode(k); err != nil {
@@ -68,11 +61,8 @@ func buildInertOptionFixture(t *testing.T) *lpg.Graph[string, float64] {
 	for _, e := range [][3]string{
 		{"a", "b", "K"}, {"b", "c", "M"}, {"c", "d", "K"}, {"a", "d", "M"}, {"d", "b", "K"},
 	} {
-		if err := g.AddEdge(e[0], e[1], 1); err != nil {
-			t.Fatalf("AddEdge(%v): %v", e, err)
-		}
-		if err := g.SetEdgeLabel(e[0], e[1], e[2]); err != nil {
-			t.Fatal(err)
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, e[2]); err != nil {
+			t.Fatalf("AddEdgeLabeled(%v): %v", e, err)
 		}
 	}
 	return g
@@ -90,16 +80,10 @@ func TestEdgeTypeFilterCacheCapacityOptionIsInert(t *testing.T) {
 	capacities := []int{0, -1, 1, DefaultEdgeTypeFilterCacheCapacity, 1_000_000}
 
 	var wantResults, wantPlans []string
-	var wantResolves, wantPairs uint64
 	var wantFrom int
 	for i, capacity := range capacities {
 		g := buildInertOptionFixture(t)
 		eng := NewEngineWithOptions(g, EngineOptions{EdgeTypeFilterCacheCapacity: capacity})
-
-		// Bracket the arm: read the structural counters immediately before and
-		// immediately after the drive, so nothing outside it is folded in.
-		resolvesBefore := slotTypeResolveCount.Load()
-		pairsBefore := csrPairUncachedBuildCount.Load()
 
 		results := make([]string, 0, len(inertOptionQueries))
 		plans := make([]string, 0, len(inertOptionQueries))
@@ -118,9 +102,6 @@ func TestEdgeTypeFilterCacheCapacityOptionIsInert(t *testing.T) {
 			plans = append(plans, q+" => "+plan)
 		}
 
-		resolves := slotTypeResolveCount.Load() - resolvesBefore
-		pairs := csrPairUncachedBuildCount.Load() - pairsBefore
-
 		// Non-vacuity: at least one plan must actually contain an Expand, or the
 		// battery is not exercising typed expansion at all and could not detect a
 		// change in it.
@@ -128,25 +109,9 @@ func TestEdgeTypeFilterCacheCapacityOptionIsInert(t *testing.T) {
 			t.Fatalf("capacity=%d: no plan contains an Expand operator, so the queries do not "+
 				"exercise the typed-expansion path this option used to affect", capacity)
 		}
-		// Non-vacuity: the drive must have done the O(V+E) work at least once, or a
-		// zero-versus-zero counter comparison below would agree about nothing.
-		if resolves == 0 || pairs == 0 {
-			t.Fatalf("capacity=%d: the drive performed %d slot-type resolutions and %d CSR pair "+
-				"builds; a counter that never moves cannot detect a honoured option",
-				capacity, resolves, pairs)
-		}
-
 		if i == 0 {
 			wantResults, wantPlans, wantFrom = results, plans, capacity
-			wantResolves, wantPairs = resolves, pairs
 			continue
-		}
-		if resolves != wantResolves || pairs != wantPairs {
-			t.Errorf("STRUCTURAL WORK DIFFERS between EdgeTypeFilterCacheCapacity=%d and =%d: "+
-				"resolutions %d vs %d, pair builds %d vs %d. The option is still sizing "+
-				"something — a capacity that evicts would rebuild more often than one that "+
-				"does not, which is exactly this difference.",
-				wantFrom, capacity, wantResolves, resolves, wantPairs, pairs)
 		}
 		for k := range results {
 			if results[k] != wantResults[k] {
@@ -161,7 +126,6 @@ func TestEdgeTypeFilterCacheCapacityOptionIsInert(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("inert across %d capacities %v: %d queries; results, plans and structural work "+
-		"(%d slot-type resolutions, %d CSR pair builds per arm) all identical",
-		len(capacities), capacities, len(inertOptionQueries), wantResolves, wantPairs)
+	t.Logf("inert across %d capacities %v: %d queries; results and plans all identical",
+		len(capacities), capacities, len(inertOptionQueries))
 }

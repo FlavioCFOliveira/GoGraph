@@ -12,7 +12,7 @@ import (
 // finite-cap engine and registers teardown. It returns the server.
 func newWireRoundTripServer(t *testing.T) *SimServer {
 	t.Helper()
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

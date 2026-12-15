@@ -9,15 +9,15 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seekProbeRig is a small indexed graph: :Account nodes with an integer id (a
 // btree range index) and a string name, each indexed.
 func seekProbeRig(t *testing.T, n int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -117,14 +117,14 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 			bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
 
 			// A non-empty schema records nothing: the layout would not match.
-			if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{"x": 0}, e.g.IndexManager(), bopts) {
+			if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{"x": 0}, e.idxMgr, bopts) {
 				t.Fatal("probe did not fire on a non-empty schema")
 			}
 			if bopts.seekProbe.sel != nil {
 				t.Fatal("verdict recorded for a non-empty schema")
 			}
 
-			if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{}, e.g.IndexManager(), bopts) {
+			if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{}, e.idxMgr, bopts) {
 				t.Fatal("probe did not fire")
 			}
 			if bopts.seekProbe.kind != tc.kind {
@@ -134,7 +134,7 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 			wantSchema := copySchema(bopts.seekProbe.after)
 
 			schema := map[string]int{}
-			op, err := buildOperator(sel, walker, labelSrc, e.reg, params, schema, e.g.IndexManager(), e.procReg, nil, bopts)
+			op, err := buildOperator(sel, walker, labelSrc, e.reg, params, schema, e.idxMgr, e.procReg, nil, bopts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -155,7 +155,7 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 
 			// A fresh build with no verdict yields the same layout.
 			fresh := map[string]int{}
-			if _, err := buildOperator(sel, walker, labelSrc, e.reg, params, fresh, e.g.IndexManager(), e.procReg, nil, bopts); err != nil {
+			if _, err := buildOperator(sel, walker, labelSrc, e.reg, params, fresh, e.idxMgr, e.procReg, nil, bopts); err != nil {
 				t.Fatal(err)
 			}
 			for k, v := range fresh {

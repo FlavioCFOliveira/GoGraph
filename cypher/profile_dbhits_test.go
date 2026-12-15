@@ -32,8 +32,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/explain"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // nodeCountSource is an exec.Operator that emits exactly n rows,
@@ -210,7 +209,7 @@ func TestProfile_DbHits(t *testing.T) {
 
 		// Verify the engine's Explain output contains both AllNodesScan and
 		// NodeByLabelScan when appropriate queries are used.
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		for i := range 5 {
 			key := fmt.Sprintf("q%d", i)
 			if err := g.AddNode(key); err != nil {

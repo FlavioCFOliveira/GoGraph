@@ -13,6 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 

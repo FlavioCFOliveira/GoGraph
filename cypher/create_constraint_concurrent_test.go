@@ -22,8 +22,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // drainCloseResult iterates res to exhaustion and closes it, returning the
@@ -49,7 +48,7 @@ func drainCloseResult(res *cypher.Result) error {
 func TestCreateConstraint_ConcurrentWriter_NoDeadlock(t *testing.T) {
 	// Deliberately not parallel: this is a timing-sensitive liveness gate that
 	// needs the writer goroutine running unhindered while the scans execute.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

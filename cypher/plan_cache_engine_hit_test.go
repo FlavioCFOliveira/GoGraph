@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -67,7 +67,7 @@ func drainCacheResult(t *testing.T, res *cypher.Result) {
 // for plan-cache tests that do not inspect query results.
 func newEmptyEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -75,7 +75,7 @@ func newEmptyEngine(t *testing.T) *cypher.Engine {
 // capacity and returns both the underlying graph and the engine.
 func newEngineWithCapacity(t *testing.T, capacity int) (*lpg.Graph[string, float64], *cypher.Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{PlanCacheCapacity: capacity})
 	return g, eng
 }

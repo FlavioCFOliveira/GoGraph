@@ -19,8 +19,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -97,7 +97,7 @@ func TestCypher_DeleteSurvivesReopen(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
+	g1 := lpgtest.StringFloat64(t)
 	runCypherCheckpointClose(t, dir, g1, w1, `CREATE (a:Spec {key:'auth'})`)
 
 	// open 2: MATCH (n) DETACH DELETE n
@@ -160,7 +160,7 @@ func TestCypher_DeleteThenRecreateAcrossReopen(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
+	g1 := lpgtest.StringFloat64(t)
 	runCypherCheckpointClose(t, dir, g1, w1, `CREATE (a:Spec {key:'auth'})`)
 
 	res2, err := recovery.Open[string, float64](dir, tombRecOpts())

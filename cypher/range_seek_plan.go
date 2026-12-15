@@ -463,21 +463,9 @@ func pagedRangeCountFn(ps exec.PagedSource, label, prop string, lo, hi *sindex.B
 // (#2266). Sharing the derivation is what keeps the two paths from drifting: the
 // population floor and the selectivity ceiling are defined here and nowhere else.
 func rangeSeekBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
-	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3456): the durable N(label) counter.
-		return pagedLabelBudget(ps, label)
-	}
-	lid, err := g.Registry().Intern(label)
-	if err != nil {
-		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
-		// and no seek can win (rmp #2748).
-		return 0, false
-	}
-	nLabel := g.NodeIndex().Count(uint32(lid))
-	if nLabel < rangeSeekMinLabelPopulation {
-		return 0, false
-	}
-	return uint64(float64(nLabel) * rangeSeekMaxSelectivity), true
+	ps := pagedOf(g)
+	// Paged engine (task 3456): the durable N(label) counter.
+	return pagedLabelBudget(ps, label)
 }
 
 // rangeCountWithinBudget is the selectivity half of the shipped gate, applied to

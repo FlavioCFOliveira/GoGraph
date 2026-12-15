@@ -31,9 +31,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // inljFixture seeds n :P nodes with an indexed numeric `age` and an `id`, then
@@ -204,8 +203,10 @@ func TestIndexNestedLoopJoin_DifferentialAgainstBothPlans(t *testing.T) {
 				t.Fatal("the hash join ALSO fired; the two substitutions must be exclusive")
 			}
 
+			// Every arm reads ONE graph: twin paged stores assign node ids in no
+			// fixed order, so a twin's sequence is not the other's.
 			// Reference 1: the hash join.
-			hjEng := inljFixture(t, n, mod)
+			hjEng := eng
 			beforeHJ = hashJoinBuildCount.Load()
 			beforeINLJ = indexNestedLoopBuildCount.Load()
 			gotHash := inljRunWithoutINLJ(t, hjEng, q, params)
@@ -217,8 +218,7 @@ func TestIndexNestedLoopJoin_DifferentialAgainstBothPlans(t *testing.T) {
 			}
 
 			// Reference 2: the plain nested loop.
-			nlEng := NewEngineWithOptions(inljFixtureGraph(t, n, mod), EngineOptions{DisableHashJoin: true})
-			mustCreateIndex(t, nlEng)
+			nlEng := NewEngineWithOptions(eng.g, EngineOptions{DisableHashJoin: true})
 			beforeHJ = hashJoinBuildCount.Load()
 			beforeINLJ = indexNestedLoopBuildCount.Load()
 			gotNested := inljRun(t, nlEng, q, params)
@@ -290,8 +290,7 @@ func inljRunWithoutINLJ(t *testing.T, eng *Engine, q string, params map[string]a
 // AC3 names, in both directions.
 func inljFixtureGraph(t *testing.T, n, mod int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -477,8 +476,7 @@ func TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
-			g.SetIndexManager(index.NewManager())
+			g := lpgtest.StringFloat64(t)
 			for i := 0; i < n; i++ {
 				key := fmt.Sprintf("n%d", i)
 				if err := g.AddNode(key); err != nil {

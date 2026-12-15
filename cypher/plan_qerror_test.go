@@ -42,8 +42,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -206,7 +206,7 @@ func seedStaleMCVGraphWith(t *testing.T, opts *EngineOptions) (e *Engine, hotAft
 		cold   = staleMCVCold
 		remain = staleMCVRemain
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, label, grp string, rank int64) {
 		t.Helper()
 		if err := g.AddNode(key); err != nil {

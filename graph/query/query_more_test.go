@@ -6,9 +6,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestQuery_NilPattern_NodeIDs verifies the public surface tolerates
@@ -17,7 +16,7 @@ import (
 func TestQuery_NilPattern_NodeIDs(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	p := e.Match() // no Vertex / Out — p.bm is nil
 
 	count := 0
@@ -34,7 +33,7 @@ func TestQuery_NilPattern_NodeIDs(t *testing.T) {
 func TestQuery_NilPattern_Cardinality(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	if got := e.Match().Cardinality(); got != 0 {
 		t.Fatalf("Cardinality on un-seeded Match = %d, want 0", got)
 	}
@@ -45,7 +44,7 @@ func TestQuery_NilPattern_Cardinality(t *testing.T) {
 func TestQuery_NilPattern_Collect(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	if got := e.Match().Collect(); got != nil {
 		t.Fatalf("Collect on un-seeded Match = %v, want nil", got)
 	}
@@ -56,7 +55,7 @@ func TestQuery_NilPattern_Collect(t *testing.T) {
 func TestQuery_Out_NilPattern(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	p := e.Match().Out()
 	if got := p.Cardinality(); got != 0 {
 		t.Fatalf("Out on un-seeded Match: Cardinality = %d, want 0", got)
@@ -71,7 +70,7 @@ func TestQuery_Out_NilPattern(t *testing.T) {
 func TestQuery_SecondVertex_AppliesWithLabel(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().
 		Vertex(WithLabel[string, int64]("Person")).
 		Vertex(WithLabel[string, int64]("Admin")).
@@ -93,7 +92,7 @@ func TestQuery_SecondVertex_WithLabel_UnknownLabel(t *testing.T) {
 	if err := g.SetNodeLabel("frank-the-bot", "Bot"); err != nil {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().
 		Vertex(WithLabel[string, int64]("Person")).
 		Vertex(WithLabel[string, int64]("Bot")).
@@ -108,7 +107,7 @@ func TestQuery_SecondVertex_WithLabel_UnknownLabel(t *testing.T) {
 // indirectly), covering equal, unequal, and kind-mismatch paths.
 func TestQuery_EqualValue_AllKinds(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	t0 := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 	bytesEq := []byte{0x01, 0x02, 0x03}
 	bytesDiffLen := []byte{0x01, 0x02}
@@ -136,8 +135,8 @@ func TestQuery_EqualValue_AllKinds(t *testing.T) {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
 
-	c := csr.BuildFromAdjList(g.AdjList())
-	e := New(g, c)
+	c := lpgtest.CSR(t, g)
+	e := New(t, g, c)
 
 	cases := []struct {
 		name string
@@ -204,13 +203,13 @@ func TestQuery_EqualValue_UnknownKind(t *testing.T) {
 // withLabel struct from inside the package.
 func TestQuery_WithLabel_Match_ResolveMiss(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.SetNodeLabel("alice", "Person"); err != nil {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
 	p := withLabel[string, int64]{name: "Person"}
-	// An id far beyond MaxNodeID cannot Resolve.
-	beyond := graph.NodeID(uint64(g.AdjList().MaxNodeID()) + 1<<20)
+	// An id far beyond every allocated node id names no node.
+	beyond := graph.NodeID(1 << 40)
 	if p.Match(g, beyond) {
 		t.Fatal("withLabel.Match returned true for an unresolvable NodeID")
 	}

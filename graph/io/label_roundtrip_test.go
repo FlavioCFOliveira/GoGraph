@@ -10,15 +10,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func labelledGraph(t *testing.T) *lpg.Graph[string, int64] {
 	t.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for _, k := range []string{"alice", "bob", "carol"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -60,7 +60,8 @@ func TestJSONL_NodeLabelsRoundTrip_1793(t *testing.T) {
 	if _, err := jsonl.WriteWithProps(&buf, labelledGraph(t)); err != nil {
 		t.Fatalf("WriteWithProps: %v", err)
 	}
-	g2, _, err := jsonl.ReadWithProps(&buf, adjlist.Config{})
+	g2, _, err := jsonl.ReadWithProps(&buf, lpg.Config{})
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -73,6 +74,7 @@ func TestGraphML_NodeLabelsRoundTrip_1793(t *testing.T) {
 		t.Fatalf("WriteWithProps: %v", err)
 	}
 	g2, _, err := graphml.ReadWithProps(&buf)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v (out:\n%s)", err, buf.String())
 	}
@@ -82,7 +84,7 @@ func TestGraphML_NodeLabelsRoundTrip_1793(t *testing.T) {
 func TestLabelLessOutputUnchanged_1793(t *testing.T) {
 	// A graph with no labels must not emit any label encoding (byte-stable,
 	// back-compatible output).
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	_ = g.AddNode("x")
 	_ = g.AddNode("y")
 	_ = g.AddEdge("x", "y", 1)

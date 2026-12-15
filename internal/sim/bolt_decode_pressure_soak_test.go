@@ -164,7 +164,7 @@ func TestBoltDecodePool_SoakCeilingSweep(t *testing.T) {
 		2 << 20, 3 << 20, 4 << 20, 5<<20 + 1, 6 << 20, 8 << 20, 12<<20 + 7, 16 << 20, 32 << 20,
 	}
 	for _, ceiling := range ceilings {
-		srv, err := NewSimServerInboundBudget(SimEngineForServer(), clock.Real(), ceiling)
+		srv, err := NewSimServerInboundBudget(nil, clock.Real(), ceiling)
 		if err != nil {
 			t.Fatalf("ceiling %d: %v", ceiling, err)
 		}
@@ -209,7 +209,7 @@ func TestBoltDecodePool_SoakEnduranceNoLeak(t *testing.T) {
 	const ceiling int64 = 4 << 20
 	const rounds = 4000
 
-	srv, err := NewSimServerInboundBudget(SimEngineForServer(), clock.Real(), ceiling)
+	srv, err := NewSimServerInboundBudget(nil, clock.Real(), ceiling)
 	if err != nil {
 		t.Fatalf("server: %v", err)
 	}

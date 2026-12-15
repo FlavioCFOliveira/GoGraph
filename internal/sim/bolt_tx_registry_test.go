@@ -158,7 +158,7 @@ func TestBoltTxClockProbe_RendezvousIsExact(t *testing.T) {
 	// The listener keeps REAL time while the server runs on the probe. Sharing one
 	// fake between them would make every parked connection register a timer of its
 	// own — see NewSimServerTxRegistry.
-	srv, err := NewSimServerTxRegistry(SimEngineForServer(), clock.Real(), probe,
+	srv, err := NewSimServerTxRegistry(nil, clock.Real(), probe,
 		txRegistryMaxTxIdle, txRegistryTxTimeout, 0)
 	if err != nil {
 		t.Fatalf("NewSimServerTxRegistry: %v", err)

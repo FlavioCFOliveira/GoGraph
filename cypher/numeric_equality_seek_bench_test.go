@@ -47,8 +47,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // equalityBenchPopulations spans 16x so a linear curve is unmistakable against a
@@ -62,7 +62,7 @@ var equalityBenchPopulations = []int{4000, 16000, 64000}
 // on (:Person, age). disableSeek selects the scan arm.
 func newEqualityBenchEngine(tb testing.TB, n int, disableSeek bool) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := "p" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

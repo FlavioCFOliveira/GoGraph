@@ -38,8 +38,6 @@ import (
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	labelidx "github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -675,28 +673,4 @@ func lookupStats(src statsSource, label, prop string) (*stats.Stats[expr.Value],
 		return nil, false
 	}
 	return c.Lookup(lid, pid)
-}
-
-// recordStatsNodePropertyWrite is the write-path staleness hook: it bumps Δ (and,
-// when a value was replaced or removed, the delete counter) for every tracked
-// (label, property) the written node carries. It is called only when the engine
-// holds statistics (Collector.Tracking), and is O(tracked-labels-for-prop) atomic
-// bitmap checks with no allocation — the single write-path cost the design permits
-// (design §2). Attribution over a possibly-replayed write only ever over-counts Δ,
-// which closes the firing region sooner (the safe, conservative direction).
-func recordStatsNodePropertyWrite(c *statsCollector, nodeIdx *labelidx.Index, id graph.NodeID, propID uint32, hadPrev bool) {
-	if c == nil || nodeIdx == nil {
-		return
-	}
-	for _, lid := range c.TrackedLabelsForProp(propID) {
-		if !nodeIdx.Has(lid, id) {
-			continue
-		}
-		c.RecordWrite(lid, propID)
-		if hadPrev {
-			// A replaced or removed value: HLL cannot lower a register, so this is
-			// the direction that makes NDV over-estimate.
-			c.RecordDelete(lid, propID)
-		}
-	}
 }

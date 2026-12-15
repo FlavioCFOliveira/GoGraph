@@ -18,7 +18,7 @@ import (
 func TestConcurrent_MixedWorkloadQuiesces(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestConcurrent_MixedWorkloadQuiesces(t *testing.T) {
 func TestConcurrent_ContextCancellationDrains(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestConcurrent_NoLeakAcrossManyRuns(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	for i := 0; i < 8; i++ {
-		srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+		srv, err := NewSimServer(nil, clock.Real())
 		if err != nil {
 			t.Fatalf("run %d NewSimServer: %v", i, err)
 		}

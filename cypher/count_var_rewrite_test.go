@@ -36,8 +36,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countVarGraph is the shared fixture:
@@ -52,7 +52,7 @@ import (
 // property, so a projection of one binds null in every row.
 func countVarGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 10 {
 		k := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(k); err != nil {

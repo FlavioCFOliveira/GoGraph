@@ -349,7 +349,7 @@ func anyViolationMentions(vs []Violation, sub string) bool {
 func TestBoltAuthSurface_NoAuthAdmitsTheWrongPassword(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestBoltAuthSurface_NoAuthAdmitsTheWrongPassword(t *testing.T) {
 func TestBoltAuthSurface_RealAuthRefusesTheWrongPassword(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServerAuth(SimEngineForServer(), clock.Real(), boltAuthValidator())
+	srv, err := NewSimServerAuth(nil, clock.Real(), boltAuthValidator())
 	if err != nil {
 		t.Fatalf("NewSimServerAuth: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestBoltAbuser_CredentialFamilyNeedsRealAuth(t *testing.T) {
 
 	abuser := BoltAbuser{}
 
-	authSrv, err := NewSimServerAuth(SimEngineForServer(), clock.Real(), boltAuthValidator())
+	authSrv, err := NewSimServerAuth(nil, clock.Real(), boltAuthValidator())
 	if err != nil {
 		t.Fatalf("NewSimServerAuth: %v", err)
 	}
@@ -442,7 +442,7 @@ func TestBoltAbuser_CredentialFamilyNeedsRealAuth(t *testing.T) {
 		t.Errorf("BadCredentials refused with %q, want %q", out.FailureMsg, authCodeUnauthorized)
 	}
 
-	noAuthSrv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	noAuthSrv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestBoltAbuser_CredentialFamilyNeedsRealAuth(t *testing.T) {
 func TestBoltAbuser_PostLogoffFamiliesBiteUnderNoAuth(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -511,7 +511,7 @@ func TestBoltAbuser_PostLogoffFamiliesBiteUnderNoAuth(t *testing.T) {
 // cannot be built without an auth handler.
 func TestSimServerAuth_RejectsNilHandler(t *testing.T) {
 	t.Parallel()
-	if _, err := NewSimServerAuth(SimEngineForServer(), clock.Real(), nil); err == nil {
+	if _, err := NewSimServerAuth(nil, clock.Real(), nil); err == nil {
 		t.Fatal("NewSimServerAuth(nil handler) succeeded, want ErrNoAuthHandler")
 	}
 }
@@ -522,7 +522,7 @@ func TestSimServerAuth_RejectsNilHandler(t *testing.T) {
 func TestWireClientHandshakeOffering_SelectsTheOfferedVersion(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -565,7 +565,7 @@ func TestSimServerAuth_UsesTheGivenHandler(t *testing.T) {
 	refuseAll := server.BasicAuthHandler{
 		Validate: func(string, string) error { return server.ErrAuthFailed },
 	}
-	srv, err := NewSimServerAuth(SimEngineForServer(), clock.Real(), refuseAll)
+	srv, err := NewSimServerAuth(nil, clock.Real(), refuseAll)
 	if err != nil {
 		t.Fatalf("NewSimServerAuth: %v", err)
 	}

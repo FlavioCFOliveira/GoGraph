@@ -19,7 +19,7 @@ import (
 func TestBoltAbuser_AllFamiliesAcceptable(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -75,7 +75,7 @@ func assertServerStillHealthy(t *testing.T, srv *SimServer, afterFamily AbuseFam
 func TestBoltAbuser_NoStateCorruption(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

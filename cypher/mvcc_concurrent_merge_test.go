@@ -23,8 +23,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countNodes returns how many :Acct nodes carry the given id.
@@ -74,7 +73,7 @@ func countMergedNodes(t *testing.T, eng *cypher.Engine, id string) int64 {
 // exactly N would encode one it does not make either, since the writers may well
 // serialise by chance.
 func TestConcurrentMerge_WithoutAConstraintMayCreateDuplicates(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const writers = 8
@@ -127,7 +126,7 @@ func TestConcurrentMerge_WithoutAConstraintMayCreateDuplicates(t *testing.T) {
 // than one node — a Consistency violation under the ACID mandate, not a
 // documented MERGE nuance.
 func TestConcurrentMerge_AUniqueConstraintCollapsesTheDuplicates(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -185,7 +184,7 @@ func TestConcurrentMerge_AUniqueConstraintCollapsesTheDuplicates(t *testing.T) {
 // total polluted by its peers — which is what a shared counter would break, and
 // which `-race` would also catch.
 func TestConcurrentCreate_PerStatementCountersAreNotShared(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const (

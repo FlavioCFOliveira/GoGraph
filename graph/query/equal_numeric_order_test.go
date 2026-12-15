@@ -62,78 +62,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// projFloat64Only keys ONLY float values — the hash shape whose equality arm
-// #2601 removed, because under a unified equality it cannot hold the
-// integer-valued nodes the predicate must also match.
-func projFloat64Only(pv lpg.PropertyValue) (float64, bool) {
-	if pv.Kind() != lpg.PropFloat64 {
-		return 0, false
-	}
-	return pv.Float64()
-}
-
-// projBoolOnly keys only boolean values.
-func projBoolOnly(pv lpg.PropertyValue) (bool, bool) {
-	if pv.Kind() != lpg.PropBool {
-		return false, false
-	}
-	return pv.Bool()
-}
-
-// eqIndexShapes are the index configurations every equality case is run
-// against. They are the union of the range test's btree shapes and the hash
-// shapes an equality can be served from, because #2601 had to re-decide BOTH
-// families at once:
-//
-//   - hash-string-keyed stays EXACT: a string equality is not unified with
-//     anything, so a bound string hash index remains a faithful mirror.
-//   - hash-bool-keyed stays EXACT for the same reason.
-//   - hash-int64-keyed and hash-float64-keyed are SUBSETS of a unified numeric
-//     equality and must no longer be consulted at all.
-//   - hash-numeric-unified (a float64-keyed hash keying BOTH kinds) is a
-//     superset rather than a subset, but it is indistinguishable from
-//     hash-float64-keyed through the typed read interface, so it is not
-//     consulted either. Its 2^62 case below is what proves that matters: all
-//     three large integers share one float64 key, so serving it as EXACT would
-//     over-return with no residual filter to repair it.
-//   - numeric-companion-float64 (the engine's btree) serves a numeric equality
-//     as a degenerate range, as a SUPERSET with the per-node comparison as the
-//     exact residual filter.
+// eqIndexShapes are the index configurations every case is run against: no index
+// (the per-node comparison alone) and a paged property index on (rnLabel, rnProp),
+// which [query.StorePattern] seeks to narrow the working set before the
+// same per-node comparison. Both must give the identical answer. The retired
+// in-memory engine's hash and btree shapes (exact versus superset seeks) have
+// no paged counterpart: one ordered tree serves every kind (D10a).
 var eqIndexShapes = []struct {
 	name   string
 	attach func(testing.TB, *lpg.Graph[string, int64])
 }{
 	{name: "no-index", attach: nil},
-	{name: "hash-string-keyed", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_str", projStringOnly)
-	}},
-	{name: "hash-int64-keyed", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_int", projInt64Only)
-	}},
-	{name: "hash-float64-keyed", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_f64", projFloat64Only)
-	}},
-	{name: "hash-numeric-unified", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_num", projNumericUnified)
-	}},
-	{name: "hash-bool-keyed", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_bool", projBoolOnly)
-	}},
-	{name: "numeric-companion-float64", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_num", projNumericUnified)
-	}},
-	{name: "int64-keyed-btree", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_int", projInt64Only)
-	}},
-	{name: "hash-string-and-numeric-btree", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachHashIndex(tb, g, rnLabel, rnProp, "sensor_v_hash_str", projStringOnly)
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_num", projNumericUnified)
+	{name: "paged-property-index", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
+		attachPagedIndex(tb, g, rnLabel, rnProp)
 	}},
 }
 
@@ -212,15 +158,15 @@ func TestWithProperty_UnifiedNumericEquality(t *testing.T) {
 				if shape.attach != nil {
 					shape.attach(t, g)
 				}
-				eng := query.New(g, c)
+				eng := query.New(t, g, c)
 				label := query.WithLabel[string, int64](rnLabel)
 				pred := query.WithProperty[string, int64](rnProp, tc.v)
 
 				// Arm 1: the predicate sits in the SAME Vertex call as the label, so
 				// a covering index may serve it.
 				seek := collectSorted(eng.Match().Vertex(label, pred))
-				// Arm 2: a SECOND Vertex call, so labelsInPreds is empty and
-				// trySeekProperty refuses — the per-node comparison is the only path.
+				// Arm 2: a SECOND Vertex call that constrains no label, so no index
+				// can serve it — the per-node comparison is the only path.
 				scan := collectSorted(eng.Match().Vertex(label).Vertex(pred))
 
 				want := append([]string(nil), tc.want...)
@@ -267,7 +213,7 @@ func TestWithProperty_AgreesWithDegenerateRange(t *testing.T) {
 				if shape.attach != nil {
 					shape.attach(t, g)
 				}
-				eng := query.New(g, c)
+				eng := query.New(t, g, c)
 				label := query.WithLabel[string, int64](rnLabel)
 				eq := query.WithProperty[string, int64](rnProp, tc.v)
 				rng := query.WithRange[string, int64](rnProp, tc.v, tc.v)
@@ -334,15 +280,15 @@ func TestWithProperty_EquatableButNotOrderableKindsDivergeFromRange(t *testing.T
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			g := lpg.New[string, int64](adjlist.Config{})
+			g := lpgtest.StringInt64(t)
 			if err := g.SetNodeLabel("w", eqKindLabel); err != nil {
 				t.Fatalf("SetNodeLabel: %v", err)
 			}
 			if err := g.SetNodeProperty("w", eqKindProp, tc.v); err != nil {
 				t.Fatalf("SetNodeProperty: %v", err)
 			}
-			c := csr.BuildFromAdjList(g.AdjList())
-			eng := query.New(g, c)
+			c := lpgtest.CSR(t, g)
+			eng := query.New(t, g, c)
 			label := query.WithLabel[string, int64](eqKindLabel)
 
 			eq := collectSorted(eng.Match().Vertex(label,
@@ -372,7 +318,7 @@ func TestWithProperty_EquatableButNotOrderableKindsDivergeFromRange(t *testing.T
 func TestWithProperty_NegativeZeroEqualsZero(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	values := []struct {
 		key string
 		v   lpg.PropertyValue
@@ -402,8 +348,8 @@ func TestWithProperty_NegativeZeroEqualsZero(t *testing.T) {
 			f, math.Signbit(f))
 	}
 
-	c := csr.BuildFromAdjList(g.AdjList())
-	eng := query.New(g, c)
+	c := lpgtest.CSR(t, g)
+	eng := query.New(t, g, c)
 	label := query.WithLabel[string, int64](eqKindLabel)
 	want := []string{"fnz", "fz", "iz"}
 	for _, expected := range []lpg.PropertyValue{

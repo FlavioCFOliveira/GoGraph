@@ -18,15 +18,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newThreeNodeGraph creates a plain unlabeled 3-node graph with keys "x", "y",
 // "z". No properties are set — only node identity is needed.
 func newThreeNodeGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, key := range []string{"x", "y", "z"} {
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode %q: %v", key, err)

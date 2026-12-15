@@ -11,7 +11,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -21,7 +20,6 @@ import (
 func spSeed(t *testing.T, n, degree int) *cypher.Engine {
 	t.Helper()
 	g := fixture.TestSeedStringGraph(t)
-	g.SetIndexManager(index.NewManager())
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {

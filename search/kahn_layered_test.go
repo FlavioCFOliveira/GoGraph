@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -35,11 +35,12 @@ func TestTopologicalSort_Layered(t *testing.T) {
 	)
 
 	g, err := shapegen.Layered(L, w, density, seed).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Layered.Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a)
+	a := lpgtest.Project(t, g)
+	c := a.CSR
 
 	order, err := TopologicalSort(c)
 	if err != nil {
@@ -57,7 +58,7 @@ func TestTopologicalSort_Layered(t *testing.T) {
 		pos[uint64(id)] = i
 	}
 
-	mapper := a.Mapper()
+	mapper := a
 
 	// AC 3 & 4: every inter-layer edge u->v must satisfy pos[u] < pos[v].
 	for l := 0; l < L-1; l++ {

@@ -11,56 +11,37 @@ import (
 	"github.com/cucumber/godog"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-// tckEngineEnv selects the storage engine every scenario runs on (rmp #3483).
-// Unset or "paged" runs each scenario on a fresh paged, store-backed engine
-// (store.OpenPaged, the disk-primary engine of sprint 382, D3a/D16a); "legacy"
-// runs it on the in-memory lpg engine, kept selectable until that engine is
-// retired. Any other value fails the scenario.
-//
-//	GOGRAPH_TCK_ENGINE=legacy go test ./cypher/tck/ -run TestTCKExecution
-const tckEngineEnv = "GOGRAPH_TCK_ENGINE"
-
 // tckPagedCacheBytes is the page-cache arena of each scenario's paged store.
 // TCK graphs hold at most a few hundred records, so 4 MiB (256 frames) keeps
 // every scenario resident while 3,897 stores open and close in sequence.
 const tckPagedCacheBytes = 4 << 20
 
-// openScenarioEngine opens the scenario's graph and engine on the engine
-// selected by [tckEngineEnv]. For a paged engine it also returns the opened
-// store and its directory, which [world.closeStore] closes and removes; the
-// directory is created under os.TempDir, so TMPDIR places it (the RAM drive
-// under the project's test rules).
+// openScenarioEngine opens the scenario's graph and engine on a fresh paged
+// store (store.OpenPaged, rmp #3483), and returns the opened store and its
+// directory, which [world.closeStore] closes and removes. The directory is
+// created under os.TempDir, so TMPDIR places it (the RAM drive under the
+// project's test rules).
 func openScenarioEngine() (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
-	switch kind := os.Getenv(tckEngineEnv); kind {
-	case "legacy":
-		g := lpg.New[string, float64](adjlist.Config{})
-		return g, cypher.NewEngineWithOptions(g, tckEngineOptions()), nil, "", nil
-	case "", "paged":
-		dir, err := os.MkdirTemp("", "tck-paged-")
-		if err != nil {
-			return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
-		}
-		o, err := store.OpenPaged(filepath.Join(dir, "db"),
-			store.Options[string, float64]{Codec: txn.NewStringCodec()},
-			&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes})
-		if err != nil {
-			return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
-		}
-		opts := tckEngineOptions()
-		opts.Store = o.Store()
-		g := o.Graph()
-		return g, cypher.NewEngineWithOptions(g, opts), o, dir, nil
-	default:
-		return nil, nil, nil, "", fmt.Errorf("tck: %s=%q: want \"paged\" or \"legacy\"", tckEngineEnv, kind)
+	dir, err := os.MkdirTemp("", "tck-paged-")
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
 	}
+	o, err := store.OpenPaged(filepath.Join(dir, "db"),
+		store.Options[string, float64]{Codec: txn.NewStringCodec()},
+		&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes})
+	if err != nil {
+		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
+	}
+	g := o.Graph()
+	return g, cypher.NewEngineWithOptions(g, tckEngineOptions()), o, dir, nil
 }
 
 // tckEngineOptions returns the EngineOptions every scenario engine is built with.
@@ -113,18 +94,11 @@ type world struct {
 	// It is used to abort result iteration if the engine goroutines hang.
 	queryCancel context.CancelFunc
 
-	// nodesBefore / relsBefore capture graph size before the test query runs,
-	// enabling lightweight side-effect verification.
-	nodesBefore int64
-	relsBefore  int64
-	// Per-direction counters snapshotted before the test query runs.
-	// openCypher's side-effect spec tracks ADDITIONS and REMOVALS
-	// separately (not net change), so the comparator subtracts the
-	// before-snapshot from the after-snapshot of each counter.
-	nodesAddedBefore   uint64
-	nodesRemovedBefore uint64
-	edgesAddedBefore   uint64
-	edgesRemovedBefore uint64
+	// counters are the write effects the test query applied (Result.Counters),
+	// nil when it failed or wrote nothing. openCypher's side-effect spec
+	// tracks ADDITIONS and REMOVALS separately (not net change), which the
+	// counters do.
+	counters *exec.QueryCounters
 
 	// pristine is true from [newWorld] until the scenario's first step ends:
 	// the graph and engine are then exactly what "an empty graph" would build,
@@ -547,13 +521,4 @@ func (w *world) runSetup(ctx context.Context, query string) (retErr error) {
 		return fmt.Errorf("setup query iteration: %w", err)
 	}
 	return res.Close()
-}
-
-// snapshotCounts records the current node and relationship counts and the
-// per-direction side-effect counters before the test query runs so the
-// comparator can verify ADD-vs-REMOVE counts independently.
-func (w *world) snapshotCounts() {
-	w.nodesBefore = int64(w.g.LiveOrder())
-	w.relsBefore = int64(w.g.AdjList().Size())
-	w.nodesAddedBefore, w.nodesRemovedBefore, w.edgesAddedBefore, w.edgesRemovedBefore = w.g.SideEffectCounters()
 }

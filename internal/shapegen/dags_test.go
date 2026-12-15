@@ -2,6 +2,7 @@ package shapegen
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,8 +10,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -334,6 +335,7 @@ func TestDAGs_TransitiveTournament_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n:[0,200] default 5", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -366,6 +368,7 @@ func TestDAGs_TransitiveTournament_PanicsOutOfRange(t *testing.T) {
 func TestDAGs_TransitiveTournament_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := TransitiveTournament(5).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -394,6 +397,7 @@ func TestDAGs_Diamond_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one k:[0,1000] default 3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -471,6 +475,7 @@ func TestDAGs_Diamond_PanicsOutOfRange(t *testing.T) {
 func TestDAGs_Diamond_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Diamond(3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -513,6 +518,7 @@ func TestDAGs_Layered_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want L:[1,100]/3, w:[1,100]/3, density:[0,100]/50", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -567,10 +573,12 @@ func TestDAGs_Layered_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := Layered(4, 4, 60, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := Layered(4, 4, 60, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -583,6 +591,7 @@ func TestDAGs_Layered_Determinism(t *testing.T) {
 func TestDAGs_Layered_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Layered(3, 3, 50, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -613,6 +622,7 @@ func TestDAGs_LengauerTarjanExample_Invariants(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -637,6 +647,7 @@ func TestDAGs_LengauerTarjanExample_Invariants(t *testing.T) {
 func TestDAGs_LengauerTarjanExample_IsCyclic(t *testing.T) {
 	t.Parallel()
 	g, err := LengauerTarjanExample().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -671,6 +682,7 @@ func TestDAGs_LengauerTarjanExample_IsCyclic(t *testing.T) {
 func TestDAGs_LengauerTarjanExample_DominatorTree(t *testing.T) {
 	t.Parallel()
 	g, err := LengauerTarjanExample().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -860,6 +872,7 @@ func reversePostorder(root int, outAdj map[int][]int) []int {
 func TestDAGs_LengauerTarjanExample_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := LengauerTarjanExample().Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -901,6 +914,7 @@ func TestDAGs_BuildDepDAG_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want depth:[0,20]/3, fanIn:[1,10]/2, fanOut:[1,10]/2", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -947,10 +961,12 @@ func TestDAGs_BuildDepDAG_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xDEADBEEF
 	g1, err := BuildDepDAG(4, 2, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := BuildDepDAG(4, 2, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -964,6 +980,7 @@ func TestDAGs_BuildDepDAG_Determinism(t *testing.T) {
 func TestDAGs_BuildDepDAG_DepthZeroIsRootOnly(t *testing.T) {
 	t.Parallel()
 	g, err := BuildDepDAG(0, 1, 1, 0).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -975,6 +992,7 @@ func TestDAGs_BuildDepDAG_DepthZeroIsRootOnly(t *testing.T) {
 func TestDAGs_BuildDepDAG_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := BuildDepDAG(3, 2, 2, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -993,6 +1011,7 @@ func TestDAGs_BuildDepDAG_WidthCapEngages(t *testing.T) {
 	// deepest layer without the cap. With the cap at 1024, layers
 	// must stabilise at <= 1024.
 	g, err := BuildDepDAG(4, 2, 10, 1).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1056,6 +1075,7 @@ func TestDAGs_NegativeWeightAcyclic_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[0,100]/5, signMix:[0,100]/50", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -1117,10 +1137,12 @@ func TestDAGs_NegativeWeightAcyclic_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xFEEDFACE
 	g1, err := NegativeWeightAcyclic(8, 40, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := NegativeWeightAcyclic(8, 40, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
@@ -1134,6 +1156,7 @@ func TestDAGs_NegativeWeightAcyclic_Determinism(t *testing.T) {
 func TestDAGs_NegativeWeightAcyclic_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := NegativeWeightAcyclic(5, 50, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1141,104 +1164,39 @@ func TestDAGs_NegativeWeightAcyclic_Golden(t *testing.T) {
 }
 
 // -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestDAGs_PreservesMaxShardCapacity confirms that every dags
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestDAGs_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"transitive_tournament", TransitiveTournament(5)},
-		{"diamond", Diamond(3)},
-		{"layered", Layered(3, 3, 50, 42)},
-		{"lengauer_tarjan", LengauerTarjanExample()},
-		{"build_dep", BuildDepDAG(3, 2, 2, 42)},
-		{"negative_weight", NegativeWeightAcyclic(5, 50, 42)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
-}
-
-// -------------------------------------------------------------------
 // Error-path coverage
 // -------------------------------------------------------------------
 
-// TestDAGs_TransitiveTournament_ShardFullPropagates exercises the
-// AddEdge error path of buildTransitiveTournament. The harness
-// invokes the production helper buildTransitiveTournament directly
-// with n=300: addNodesRange interns 300 distinct user keys, which
-// FNV-1a routes across the 256 mapper shards so at least one shard
-// holds >= 2 keys. Under MaxShardCapacity=1, the first AddEdge from
-// a source whose NodeID has intraIdx >= 1 triggers adjlist.ErrShardFull,
-// which the build must propagate verbatim through the err-threaded
-// loop guard.
-func TestDAGs_TransitiveTournament_ShardFullPropagates(t *testing.T) {
+// TestDAGs_TransitiveTournament_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestDAGs_TransitiveTournament_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildTransitiveTournament(g, 300); err == nil {
-		t.Fatal("buildTransitiveTournament(g, 300) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildTransitiveTournament(g, 300); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildTransitiveTournament(g, 300) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
-// TestDAGs_Diamond_ShardFullPropagates exercises the AddEdge error
-// path of buildDiamond. With cap=1 a 300-node Diamond is well past
-// the 256-shard threshold; the chain-A and chain-B AddEdge calls
-// must propagate adjlist.ErrShardFull. The harness uses k=150 so
-// the diamond has 2*150 + 2 = 302 nodes — comfortably above the
-// boundary.
-func TestDAGs_Diamond_ShardFullPropagates(t *testing.T) {
+// TestDAGs_Diamond_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestDAGs_Diamond_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildDiamond(g, 150); err == nil {
-		t.Fatal("buildDiamond(g, 150) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildDiamond(g, 150); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildDiamond(g, 150) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
-// TestDAGs_BuildDepDAG_ShardFullPropagates exercises the AddEdge
-// error path of buildDepDAG. fanOut=10 with depth=4 drives the
-// recurrence into the width cap (1024 nodes per layer), and at
-// MaxShardCapacity=1 some AddEdge from a source with intraIdx >= 1
-// must surface adjlist.ErrShardFull. The error must propagate
-// verbatim through the build's err-threaded outer loop.
-func TestDAGs_BuildDepDAG_ShardFullPropagates(t *testing.T) {
+// TestDAGs_NegativeWeightAcyclic_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestDAGs_NegativeWeightAcyclic_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	_, err := BuildDepDAG(4, 2, 10, 1).Build(cfg)
-	if err == nil {
-		t.Fatal("Build returned nil error, want adjlist.ErrShardFull")
-	}
-}
-
-// TestDAGs_NegativeWeightAcyclic_ShardFullPropagates exercises the
-// AddEdge error path of buildNegativeWeightAcyclic via a private
-// 300-node invocation (the public constructor caps n at 100, below
-// the 256-shard threshold; the harness bypasses the cap by calling
-// the helper directly). With cap=1 the AddEdge from a source whose
-// NodeID has intraIdx >= 1 must surface adjlist.ErrShardFull.
-func TestDAGs_NegativeWeightAcyclic_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildNegativeWeightAcyclic(g, 300, 50, 1); err == nil {
-		t.Fatal("buildNegativeWeightAcyclic(g, 300, 50, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildNegativeWeightAcyclic(g, 300, 50, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildNegativeWeightAcyclic(g, 300, 50, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -1260,6 +1218,7 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			n := rapid.IntRange(0, 20).Draw(r, "n")
 			g, err := TransitiveTournament(n).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
@@ -1277,6 +1236,7 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			k := rapid.IntRange(0, 30).Draw(r, "k")
 			g, err := Diamond(k).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("k=%d: Build: %v", k, err)
 			}
@@ -1309,6 +1269,7 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			density := rapid.IntRange(0, 100).Draw(r, "density")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := Layered(L, w, density, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("L=%d w=%d density=%d: Build: %v", L, w, density, err)
 			}
@@ -1330,6 +1291,7 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			fanOut := rapid.IntRange(1, 4).Draw(r, "fanOut")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := BuildDepDAG(depth, fanIn, fanOut, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -1349,6 +1311,7 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			signMix := rapid.IntRange(0, 100).Draw(r, "signMix")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := NegativeWeightAcyclic(n, signMix, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -1372,6 +1335,7 @@ func TestDAGs_TransitiveTournament_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const n = 200
 	g, err := TransitiveTournament(n).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1388,6 +1352,7 @@ func TestDAGs_TransitiveTournament_Soak(t *testing.T) {
 func TestDAGs_Layered_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	g, err := Layered(100, 100, 50, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1404,6 +1369,7 @@ func TestDAGs_Layered_Soak(t *testing.T) {
 func TestDAGs_BuildDepDAG_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	g, err := BuildDepDAG(20, 10, 10, 0xBEAD).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -1421,6 +1387,7 @@ func TestDAGs_NegativeWeightAcyclic_Soak(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const n = 100
 	g, err := NegativeWeightAcyclic(n, 50, 0xFEED).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

@@ -47,8 +47,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // relTypeShapeQueries is the battery. Every query is ORDER-STABLE (an explicit
@@ -88,7 +87,7 @@ var relTypeShapeQueries = []struct{ family, q string }{
 // reverse side has ordinals to get wrong.
 func buildRelTypeShapeFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	stmts := []string{
 		`CREATE (:P {sid:'p'}), (:P {sid:'q'}), (:P {sid:'r'}), (:P {sid:'s'})`,

@@ -41,8 +41,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -194,7 +193,7 @@ func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 		w   *wal.Writer
 	)
 	if wiring == "memory" {
-		eng = cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
 	} else {
 		dir = t.TempDir()
 		var err error
@@ -203,7 +202,7 @@ func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 			t.Fatalf("wal.Open: %v", err)
 		}
 		t.Cleanup(func() { _ = w.Close() })
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
 			Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
 		}))

@@ -44,7 +44,11 @@ func newPagedGraph(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 	if err != nil {
 		return nil, err
 	}
-	return pg.LPG(), nil
+	g, err := lpg.NewWithBackend[int, int64](pg)
+	if err != nil {
+		return nil, errors.Join(err, pg.Close(context.Background()))
+	}
+	return g, nil
 }
 
 // buildOn builds s with newGraph and registers the graph's Close with t.
@@ -223,7 +227,7 @@ type foreignShape struct{}
 func (foreignShape) Name() string  { return "test.foreign" }
 func (foreignShape) Knobs() []Knob { return nil }
 func (foreignShape) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return lpg.New[int, int64](cfg), nil
+	return newGraph[int, int64](cfg)
 }
 
 // TestBuildWith_Contract covers BuildWith's refusals and its failure path: a
@@ -491,12 +495,10 @@ func expectedAdversarial(t *testing.T, g *lpg.Graph[int, int64], keys []int, tim
 // int, float with NaN and infinities, string, bytes, time, bool) to shapes
 // built on lpg.New and on the paged engine. On each engine every node and
 // every pair must hold exactly what the documented bucket rule writes (pair
-// values depend on the engine's Neighbours order, which the two engines do
-// not share). The one divergence is the time range: the paged store refuses
-// a time outside int64 Unix nanoseconds (years 0001 and 9999 of the corpus)
-// with record.ErrInvalidValue, which ApplyAdversarialProps drops; the
-// refusal itself is asserted, and the oracle omits those times on the paged
-// engine only.
+// values depend on the engine's Neighbours order). Both constructors run the
+// paged engine since the in-memory engine was retired (task 3532); the
+// corpus holds only storable times, and the refusal of a time outside int64
+// Unix nanoseconds is asserted by TestPaged_StoreRefusesOutOfRangeTime.
 func TestPaged_AdversarialPropsParity(t *testing.T) {
 	t.Parallel()
 	shapes := []parityCase{
@@ -554,14 +556,18 @@ func TestPaged_AdversarialPropsParity(t *testing.T) {
 	}
 }
 
-// TestPaged_StoreRefusesOutOfRangeTime pins the one divergence
-// TestPaged_AdversarialPropsParity accounts for: on the paged engine a time
-// outside int64 Unix nanoseconds is refused with record.ErrInvalidValue and
-// leaves nothing, while lpg.New stores it.
+// TestPaged_StoreRefusesOutOfRangeTime pins that the paged engine refuses a
+// time outside int64 Unix nanoseconds with record.ErrInvalidValue and leaves
+// nothing, and stores every time of the adversarial corpus (which holds the
+// two extremes of the storable range).
 func TestPaged_StoreRefusesOutOfRangeTime(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for _, tm := range AdversarialTimes() {
+	outOfRange := []time.Time{
+		time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC),
+	}
+	for _, tm := range append(AdversarialTimes(), outOfRange...) {
 		g := buildOn(t, SingleNode(), newPagedGraph)
 		err := g.SetNodeProperty(0, AdvKeyTime, lpg.TimeValue(tm))
 		if storeTimeRange(tm) {
@@ -577,4 +583,19 @@ func TestPaged_StoreRefusesOutOfRangeTime(t *testing.T) {
 			t.Errorf("after the refusal NodePropertyCtx = %v, %v; want absent", ok, err)
 		}
 	}
+}
+
+// closedGraph returns an empty [int, int64] graph that is already closed:
+// every write to it fails with lpg.ErrClosed, which is how the error-path
+// tests make a build helper's write fail.
+func closedGraph(t *testing.T) *lpg.Graph[int, int64] {
+	t.Helper()
+	g, err := newGraph[int, int64](adjlist.Config{})
+	if err != nil {
+		t.Fatalf("newGraph: %v", err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return g
 }

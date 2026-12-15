@@ -97,6 +97,14 @@ type View[N comparable, W any] interface {
 	// cancellation of ctx, stops the iteration and is reported by [View.Err].
 	Neighbours(ctx context.Context, n N) iter.Seq2[N, W]
 
+	// Nodes returns an iterator over every node that exists at the view's
+	// instant and carries a user key: its [NodeID] — the identifier the
+	// implementation's by-id readers accept — and its key, in ascending
+	// NodeID order. A node without a user key is skipped, as [View.Neighbours]
+	// skips it. A failed read, or the cancellation of ctx, stops the
+	// iteration and is reported by [View.Err].
+	Nodes(ctx context.Context) iter.Seq2[NodeID, N]
+
 	// Err returns the first error that stopped an iterator of this view, or
 	// nil when none has. Once non-nil it stays non-nil.
 	Err() error

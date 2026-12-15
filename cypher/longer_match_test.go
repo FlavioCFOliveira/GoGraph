@@ -9,8 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMatch7_BoundNodesWithoutMatches mirrors Match7 scenario [8]:
@@ -22,7 +21,7 @@ import (
 // With a:A, b:B, c:C and a-->c (no a-->b-->c), the OPTIONAL MATCH fails and
 // the row must survive with b=NULL.
 func TestMatch7_BoundNodesWithoutMatches(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("s"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

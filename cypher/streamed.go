@@ -138,7 +138,7 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	life.cancel = cancel
 	rs := exec.Run(opCtx, op, cols)
 	life.rs = rs
-	r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 	r.life = life
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
 	handedOff = true

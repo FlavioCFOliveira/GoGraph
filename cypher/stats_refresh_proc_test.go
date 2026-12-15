@@ -18,15 +18,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // statsProcEngine returns an engine over a small labelled graph with properties, so a
 // refresh has something to build statistics from.
 func statsProcEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 200; i++ {
 		k := "s" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
