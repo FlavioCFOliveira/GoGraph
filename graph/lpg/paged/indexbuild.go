@@ -367,8 +367,10 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		return err
 	}
 	var mem *memtrack.Local
+	chunk := int64(sortChunkBytes)
 	if c.Budget != nil {
-		bctx, stmt, berr := c.Budget.Pool().Begin(ctx, sortChunkBytes, buildAdmissionWait, 0)
+		chunk = sortChunk(c.Budget.Pool())
+		bctx, stmt, berr := c.Budget.Pool().Begin(ctx, chunk, buildAdmissionWait, 0)
 		if berr != nil {
 			return fmt.Errorf("paged: index build memory: %w", berr)
 		}
@@ -378,7 +380,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		mem.Bind(stmt)
 		defer mem.Close()
 	}
-	s := newKeySorter(c.Files.Dir(), mem, sortChunkBytes)
+	s := newKeySorter(c.Files.Dir(), mem, int(chunk))
 	defer func() {
 		if rerr := s.release(); err == nil {
 			err = rerr
@@ -405,6 +407,22 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		return fmt.Errorf("paged: bulk load index tree %d: %w", pd.TreeID, err)
 	}
 	return nil
+}
+
+// sortChunk returns the in-memory chunk an index build admits from pool: what
+// the pool can grant now, at most sortChunkBytes and at least
+// sortMinChunkBytes. The sort is external, so a smaller chunk only means more
+// runs. Admitting a fixed sortChunkBytes instead could never succeed on a
+// budget whose fixed reservations (WAL buffer, RAM metadata) leave less than
+// that free: memtrack.Pool.Begin clamps a reservation to the pool's limit,
+// not to its free bytes (task 3486, FINDING 5585). A tracking-only pool
+// (limit 0) admits nothing and keeps the full chunk.
+func sortChunk(pool *memtrack.Pool) int64 {
+	limit := pool.Limit()
+	if limit <= 0 {
+		return sortChunkBytes
+	}
+	return min(max(limit-pool.Used(), sortMinChunkBytes), sortChunkBytes)
 }
 
 // scanEntities calls fn for every entity of pd's kind, with id in

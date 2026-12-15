@@ -257,6 +257,42 @@ have.
 → 18.092 s** (−89.8 %; CPU 1583 s → 132 s), with the dominant test at
 173.57 s → 13.99 s and all 580 tests still passing.
 
+#### The real-disk exception: `internal/largerthanram`
+
+`internal/largerthanram` (sprint 382 task 3486, decisions D28 and D29) is the one
+suite whose graph data must **not** be on the RAM drive. It proves that the paged
+engine serves a store at least sixteen times its page cache while the process's
+memory stays within the store's budget plus a fixed overhead. A store on the RAM
+drive occupies the RAM the test must exceed, so the result would prove nothing.
+Its data therefore lives on the real disk `/Volumes/DataAUX`.
+
+* **Layer:** soak. `TestLargerThanRAM` calls `testlayers.RequireSoak`, so the
+  short layer skips it.
+* **Data:** a 34 000-paper citation graph loaded through `store/txn`: about
+  630 MiB of data files (about 19.5 times the 32 MiB serving cache), plus up to
+  15 MiB of WAL, under `t.TempDir()`. The test removes it when it ends.
+* **Invocation:** `TMPDIR` and `GOTMPDIR` of the test process both point to a
+  real-disk directory, while the build artefacts stay on `/Volumes/DataAUX` as
+  usual. Run at most 8 workers (`GOMAXPROCS=8`) and one package at a time (`-p 1`):
+
+  ```sh
+  D=/Volumes/DataAUX/<run>/data; mkdir -p "$D"
+  SOAK_FULL=1 GOMAXPROCS=8 go test -p 1 -count=1 -timeout 15m \
+    -exec "env TMPDIR=$D GOTMPDIR=$D" ./internal/largerthanram/...
+  ```
+
+* **Memory bound:** the test samples the process footprint every 10 ms (Darwin
+  `ri_phys_footprint` through `proc_pid_rusage`; Linux `VmRSS`). It asserts the
+  peak against budget plus overhead only in a build without `-race`, because the
+  race detector's shadow memory lies outside the budget.
+* **Linux cgroup run:** `cgroup_linux_test.go` runs a reader child process in a
+  cgroup v2 child of `$GOGRAPH_LTR_CGROUP`, which must be a delegated directory
+  whose `cgroup.subtree_control` enables `memory`. The child runs under
+  `memory.max` = budget + overhead, with `memory.swap.max` = 0 and `GOMEMLIMIT`
+  set to the budget's Go-heap share. Without that variable, or on another
+  platform, the run is an environment-precondition skip, and the hard limit is
+  unverified on that host.
+
 #### The 1024-reader soak variant
 
 `cypher/exec/index_stress_soak_test.go` (`//go:build soak || nightly`,
