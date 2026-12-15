@@ -71,6 +71,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -388,10 +389,42 @@ func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind
 
 // lockPagedDDL takes the engine's schema-statement serialiser, waiting under
 // ctx, and returns its release.
+//
+// The holder is recorded in pagedDDLHolder so that, when ctx carries a
+// waitstate.Session (the isolation harness), a waiting statement is reported
+// parked exactly while ANOTHER statement holds the serialiser. The holder is
+// recorded after the acquisition and cleared before the release, so in either
+// window the predicate reads "not blocked": the harness then polls again,
+// never mistaking a waiter that has just acquired the serialiser for a parked
+// one. A schema statement is a cold path; the extra Context.Value lookup and
+// two atomic stores are not on any hot path.
 func (e *Engine) lockPagedDDL(ctx context.Context) (func(), error) {
+	ws := waitstate.From(ctx)
+	holder := ws
+	if holder == nil {
+		holder = &e.pagedDDLAnon
+	}
+	release := func() {
+		e.pagedDDLHolder.Store(nil)
+		<-e.pagedDDL
+	}
 	select {
 	case e.pagedDDL <- struct{}{}:
-		return func() { <-e.pagedDDL }, nil
+		e.pagedDDLHolder.Store(holder)
+		return release, nil
+	default:
+	}
+	if ws != nil {
+		ws.Park(func() bool {
+			h := e.pagedDDLHolder.Load()
+			return h != nil && h != ws
+		})
+		defer ws.Unpark()
+	}
+	select {
+	case e.pagedDDL <- struct{}{}:
+		e.pagedDDLHolder.Store(holder)
+		return release, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -506,7 +507,17 @@ func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn 
 // registered in the horizon: every transaction that began before the commit
 // at ts was published has ended. It polls the horizon with a bounded
 // back-off and returns ctx's error when ctx ends first.
+//
+// When ctx carries a waitstate.Session (the isolation harness), the wait is
+// reported parked while the horizon is below ts.
 func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
+	if g.c.Horizon.Oldest(g.c.Clock.ReadTS()) >= ts {
+		return nil
+	}
+	if ws := waitstate.From(ctx); ws != nil {
+		ws.Park(func() bool { return g.c.Horizon.Oldest(g.c.Clock.ReadTS()) < ts })
+		defer ws.Unpark()
+	}
 	delay := snapshotWaitFloor
 	var timer *time.Timer
 	defer func() {

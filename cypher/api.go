@@ -137,6 +137,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -2052,6 +2053,11 @@ type Engine struct {
 	// against the others. It excludes no reader and no writer. nil on an
 	// in-memory engine.
 	pagedDDL chan struct{}
+	// pagedDDLHolder is the wait state of the schema statement holding pagedDDL
+	// (pagedDDLAnon when its context carries none), nil while none does. It is
+	// what a parked schema statement's waitstate predicate reads ([Engine.lockPagedDDL]).
+	pagedDDLHolder atomic.Pointer[waitstate.Session]
+	pagedDDLAnon   waitstate.Session
 	// pagedSchemaSeen is the paged schema generation
 	// (paged.Graph.SchemaGeneration) the planner catalogue of a store-backed
 	// engine was last reconciled at; a statement that sees another reconciles
