@@ -77,6 +77,7 @@ type Tx[N comparable, W any] struct {
 	iw  index.Writer
 
 	scratch    scratch
+	spill      record.ChainTx // spiller's value; zero outside a use
 	walDeltas  []wal.CountDelta
 	schema     []schemaChange
 	createdIDs []uint64
@@ -314,6 +315,16 @@ func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
 	return record.ChainWrite{Undo: t.utx.ChainUndo(), TxID: t.txid.Load(), Owner: owner, Hint: t.ukw.Hint}
 }
 
+// spiller returns the transaction's chain spiller for values owned by owner,
+// valid until the next spiller call. It is a field of the pooled Tx rather
+// than a composite literal: a &record.ChainTx{} literal escapes through the
+// record.Spiller interface and cost one allocation per property write
+// (task 3527). finish clears it.
+func (t *Tx[N, W]) spiller(owner uint64) *record.ChainTx {
+	t.spill = record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)}
+	return &t.spill
+}
+
 // leaveWaits removes a bounded transaction from the wait table, after its
 // commit-status entry was published.
 func (t *Tx[N, W]) leaveWaits(txid uint64) {
@@ -507,6 +518,7 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	t.spill = record.ChainTx{}
 	t.g.txPool.Put(t)
 }
 

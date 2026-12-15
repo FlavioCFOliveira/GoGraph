@@ -39,10 +39,13 @@ type scratch struct {
 	newLbl   []uint32
 	otherLbl []uint32
 	props    []record.Prop
-	rels     []uint64
-	weight   []byte
-	srcLbl   []uint32
-	dstLbl   []uint32
+	// lprops holds the properties lpgTx.CreateRel converts for Tx.CreateRel;
+	// it is cleared after each use so it retains no value.
+	lprops []Property
+	rels   []uint64
+	weight []byte
+	srcLbl []uint32
+	dstLbl []uint32
 }
 
 // init pre-sizes the scratch for the common record.
@@ -67,6 +70,9 @@ func (s *scratch) trim() {
 	}
 	if cap(s.props) > 1024 {
 		s.props = nil
+	}
+	if cap(s.lprops) > 1024 {
+		s.lprops = nil
 	}
 }
 
@@ -383,7 +389,7 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
 func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
-	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)}, &t.scratch.block)
+	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner), &t.scratch.block)
 }
 
 // spliceBlock is the body of spliceProps: dst receives the new block of old

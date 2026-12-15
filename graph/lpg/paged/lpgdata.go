@@ -465,11 +465,18 @@ type lpgTx[N comparable, W any] struct {
 	// checks against the store's constraints (checkConstraints).
 	conGen      uint64
 	nodes, rels []uint64
+	// nodeBuf and relBuf back nodes and rels for the common single-edge
+	// transaction (two endpoint merges and one relationship), so noting them
+	// allocates nothing beyond x itself (task 3527).
+	nodeBuf [2]uint64
+	relBuf  [1]uint64
 }
 
 // newLPGTx returns t seen through lpg.BackendTx.
 func newLPGTx[N comparable, W any](t *Tx[N, W]) *lpgTx[N, W] {
-	return &lpgTx[N, W]{t: t, conGen: t.g.c.Constraints.Generation()}
+	x := &lpgTx[N, W]{t: t, conGen: t.g.c.Constraints.Generation()}
+	x.nodes, x.rels = x.nodeBuf[:0], x.relBuf[:0]
+	return x
 }
 
 // checkConstraints enforces the store's schema constraints on the entities x
@@ -750,14 +757,15 @@ func (x *lpgTx[N, W]) CreateRel(ctx context.Context, src, dst graph.NodeID, w W,
 	if x.ended {
 		return 0, ErrTxDone
 	}
-	var pp []Property
-	if len(props) > 0 {
-		pp = make([]Property, len(props))
-		for i, p := range props {
-			pp[i] = Property{Key: p.Key, Value: p.Value}
-		}
+	// The converted properties live in the transaction's scratch: Tx.CreateRel
+	// reads them during the call only (task 3527).
+	pp := x.t.scratch.lprops[:0]
+	for _, p := range props {
+		pp = append(pp, Property{Key: p.Key, Value: p.Value})
 	}
 	rel, err := x.t.CreateRel(ctx, uint64(src), uint64(dst), relType, w, pp)
+	clear(pp)
+	x.t.scratch.lprops = pp[:0]
 	if err == nil {
 		x.noteRel(rel)
 	}

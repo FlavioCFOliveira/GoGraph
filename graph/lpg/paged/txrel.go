@@ -139,7 +139,7 @@ func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Proper
 		out = append(out, ps[i])
 	}
 	t.scratch.props = out
-	b, err := record.EncodeProps(ctx, t.scratch.block[:0], out, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)})
+	b, err := record.EncodeProps(ctx, t.scratch.block[:0], out, t.spiller(owner))
 	if err != nil {
 		return nil, err
 	}
@@ -271,8 +271,7 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 	if rec.PropsChain.Ptr != 0 {
 		t.scratch.chain = old
 	}
-	sp := &record.ChainTx{Store: g.c.Chains, W: t.chainWrite(id)}
-	nb, changed, replaced, dropped, err := spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, sp, &t.scratch.block)
+	nb, changed, replaced, dropped, err := spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, t.spiller(id), &t.scratch.block)
 	if err != nil || !changed {
 		return false, err
 	}

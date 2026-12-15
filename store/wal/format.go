@@ -333,7 +333,21 @@ func putHeaderV2(header *[HeaderSizeV2]byte, version uint16, plen uint32, pos ui
 	binary.LittleEndian.PutUint64(header[12:20], pos)
 	binary.LittleEndian.PutUint32(header[20:24], prevLen)
 	binary.LittleEndian.PutUint64(header[24:32], storeID)
-	binary.LittleEndian.PutUint32(header[32:36], crc32.Update(payloadCRC, castagnoli, header[0:32]))
+	binary.LittleEndian.PutUint32(header[32:36], headerCRC(payloadCRC, header))
+}
+
+// headerCRC continues the CRC32C crc over header[0:32]; it returns exactly
+// crc32.Update(crc, castagnoli, header[0:32]). It is a table loop rather than
+// crc32.Update because the slice crc32.Update receives escapes (its Castagnoli
+// path is an indirect call), which moved every caller's stack header to the
+// heap: one allocation per WAL frame (task 3527 FINDING 5636). The header is
+// 32 bytes, so the loop costs a few tens of nanoseconds.
+func headerCRC(crc uint32, header *[HeaderSizeV2]byte) uint32 {
+	crc = ^crc
+	for _, b := range header[:32] {
+		crc = castagnoli[(crc^uint32(b))&0xff] ^ crc>>8
+	}
+	return ^crc
 }
 
 // writeFrame writes header then payload. bufio.Writer (the production sink)

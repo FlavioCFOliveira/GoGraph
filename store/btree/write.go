@@ -45,8 +45,9 @@ type Logger interface {
 // its leaf change: holding the leaf's exclusive latch, after every check that
 // could still abandon the write (key present or absent, room in the leaf,
 // unique check) and before the change is applied. value is the entry's value
-// bytes inside the encoded leaf entry; FillValue may overwrite them in place
-// (it cannot change their length) — typically by preparing the UPDATE undo
+// bytes inside the encoded leaf entry, valid only during the call (the tree
+// recycles the buffer; FillValue must not retain value); FillValue may
+// overwrite them in place (it cannot change their length) — typically by preparing the UPDATE undo
 // record, which latches the undo tail, and storing the record header that
 // names it. An error abandons the write, the leaf unchanged, and is returned
 // by the tree call. When the write is abandoned after a successful FillValue
@@ -368,7 +369,8 @@ func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
 	if err := t.checkEntry(e); err != nil {
 		return err
 	}
-	var buf [maxEditStack]byte
+	buf := t.env.getBuf()
+	defer t.env.putBuf(buf)
 	ent := t.encodeLeaf(buf[:0], e)
 	for {
 		pe, err := t.lockLeaf(ctx, e.Key)
@@ -417,7 +419,8 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 	if err := t.checkEntry(e); err != nil {
 		return err
 	}
-	var buf [maxEditStack]byte
+	buf := t.env.getBuf()
+	defer t.env.putBuf(buf)
 	ent := t.encodeLeaf(buf[:0], e)
 	for {
 		pe, err := t.lockLeaf(ctx, e.Key)
@@ -546,10 +549,13 @@ func (t *Tree) InsertUnique(ctx context.Context, e Entry, prefixLen int, check U
 	if prefixLen < 1 || prefixLen > len(e.Key) || (t.desc.Layout == LayoutFixed && prefixLen%8 != 0) || check == nil {
 		return fmt.Errorf("%w: unique prefix of %d bytes", ErrInvalidKey, prefixLen)
 	}
-	var buf, lowBuf [maxEditStack]byte
+	buf, lowBuf := t.env.getBuf(), t.env.getBuf()
+	defer t.env.putBuf(lowBuf)
+	defer t.env.putBuf(buf)
 	ent := t.encodeLeaf(buf[:0], e)
 	prefix := e.Key[:prefixLen]
-	low := append(lowBuf[:0], prefix...)
+	low := lowBuf[:0]
+	low = append(low, prefix...)
 	if t.desc.Layout == LayoutFixed {
 		low = append(low, make([]byte, len(e.Key)-prefixLen)...)
 	}

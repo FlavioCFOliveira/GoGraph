@@ -95,16 +95,12 @@ durably persisting hundreds of millions of edges is impractical for an example
 and orthogonal to what this one measures (persistence is covered by examples
 04, 17, 24 and 25).
 
-> **Engine change.** The default-scale figures in [How to run](#how-to-run) and
-> the sample output in [Expected output](#expected-output) were measured on the
-> paged engine (sprint 382 task 3525). The sample outputs of the exercise
-> sections further below and the whole
-> [Memory profile and optimizations](#memory-profile-and-optimizations)
-> section were taken on the retired in-memory engine, whose graph lived on the
-> Go heap (`bytes_per_edge`). On the paged engine the graph's records live in
-> the store's files and the off-heap page cache, so the run reports
-> `# store.disk_bytes` and `# store.bytes_per_edge` instead, and the Go heap
-> holds only the engine's buffers and the query state.
+> **Engine.** Every figure in this README was measured on the paged engine at
+> the code of sprint 382 task 3527 (Apple M4, `go1.27.5`, `GOMAXPROCS=8`, store
+> on an 8 GiB RAM drive). The graph's records live in the store's files and the
+> off-heap page cache, so the run reports `# store.disk_bytes` and
+> `# store.bytes_per_edge`; the Go heap holds only the engine's buffers, the
+> per-transaction working memory and the query state.
 
 ## How to run
 
@@ -114,8 +110,8 @@ go run ./examples/26_social_scale_bench
 
 With **no flags** the example builds **50,000 users**, **30,000 articles**,
 **150–200 friends per user**, and **up to 300 likes per user** — about 80,000
-nodes and **16.3 million edges** — and completes in about **fifteen minutes**
-(873.6 s) using **0.62 GiB** of peak RSS, with a **4.00 GiB** paged store on
+nodes and **16.3 million edges** — and completes in about **sixteen minutes**
+(954.3 s) using **0.62 GiB** of peak RSS, with a **4.08 GiB** paged store on
 disk.
 
 ### What each scale costs
@@ -123,47 +119,45 @@ disk.
 Measured on the reference machine (Apple M4, 10 cores, 32 GiB),
 `-friends-min 150 -friends-max 200 -likes-max 300 -seed 1`, wall-clock and peak
 RSS from `/usr/bin/time -l`, on the paged engine (`go1.27.5`, `GOMAXPROCS=8`,
-store on an 8 GiB RAM drive, sprint 382 task 3525):
+store on an 8 GiB RAM drive, sprint 382 task 3527; host load average 5.6 at the
+start and 3.3 at the end of the run, from a concurrent workload):
 
 | `-users` | `-articles` | edges | wall-clock | peak RSS | store on disk |
 |---:|---:|---:|---:|---:|---:|
-| **50,000** (default) | **30,000** | **16.3 M** | **873.6 s** | **0.62 GiB** | **4.00 GiB** |
+| **50,000** (default) | **30,000** | **16.3 M** | **954.3 s** | **0.62 GiB** | **4.08 GiB** |
 
 Other scales have not been measured on the paged engine. The million-user scale
 was the default until rmp #2385 and was never run to completion on the retired
-in-memory engine; at the default's 264.4 bytes of store per edge, its ~325 M
-edges would need a store of roughly 80 GiB (an extrapolation, not a
+in-memory engine; at the default's 269.3 bytes of store per edge, its ~325 M
+edges would need a store of roughly 82 GiB (an extrapolation, not a
 measurement). It is one flag away:
 
 ```sh
 go run ./examples/26_social_scale_bench -users 1000000
 ```
 
-> **Where the time goes.** At the default, building the graph takes 606 s
-> (26,844 edges/s, one autocommit transaction per edge) and the read battery
-> takes 241 s of the 874. The build is bound by WAL volume: every edge logs both
+> **Where the time goes.** At the default, building the graph takes 666 s
+> (24,406 edges/s, one autocommit transaction per edge) and the read battery
+> takes 262 s of the 954. The build is bound by WAL volume: every edge logs both
 > endpoint nodes' block-versioned adjacency and its undo image, so the bytes per
-> edge grow with node degree. The two typed relationship counts are 19.1 s and
-> 7.0 s of the battery (rmp #2625). During the build the WAL directory peaked at
-> 539 MiB against the 256 MiB checkpoint trigger; with fixed-rate checkpoint
-> pacing it reached 2.2 GiB and the run filled the RAM drive (rmp #3525,
-> decision D619).
+> edge grow with node degree (task 3525). The two typed relationship counts are
+> 23.0 s and 7.1 s of the battery (rmp #2625). Wall-clock figures depend on host
+> load; this run shared the machine with another workload (load average 3.3–5.6).
 >
-> **Build allocation (measured).** The build allocates **191.73 GiB** of Go heap
-> in total (`# mem.total_alloc`): about **12.4 KiB per edge** over the
-> 16,265,613 edges, against a 4.00 GiB store, with 6,578 garbage collections.
-> The live heap stays small (`# mem.heap_growth=26.08 MiB`), so this is
-> short-lived allocation churn per autocommit transaction, not retained memory.
-> Its sources have not been profiled (rmp #3525).
+> **Build allocation (measured).** The build allocates **15.57 GiB** of Go heap
+> in total (`# mem.total_alloc`): about **1,028 bytes per edge** over the
+> 16,265,613 edges, with 535 garbage collections. Before task 3527 the same
+> build allocated 191.73 GiB (~12,657 B/edge, 6,578 collections); see
+> [Memory profile and optimizations](#memory-profile-and-optimizations). The
+> live heap stays small (`# mem.heap_growth=30.48 MiB`), so what remains is
+> short-lived allocation per autocommit transaction, not retained memory.
 
 > **Memory shape.** On the paged engine the graph lives in the store's files and
 > its 256 MiB off-heap page cache, not on the Go heap. At the default the store
-> holds **264.4 bytes per edge** (`# store.bytes_per_edge`, 4.00 GiB on disk),
+> holds **269.3 bytes per edge** (`# store.bytes_per_edge`, 4.08 GiB on disk),
 > each edge carrying its mandatory date property; after the build the Go heap
-> holds **26.43 MiB** (`# mem.heap_alloc`) and the runtime **128.68 MiB**
-> (`# mem.sys`), and peak RSS is 0.62 GiB. The per-edge heap breakdown in
-> [Memory profile and optimizations](#memory-profile-and-optimizations) belongs
-> to the retired in-memory engine.
+> holds **30.83 MiB** (`# mem.heap_alloc`) and the runtime **124.49 MiB**
+> (`# mem.sys`), and peak RSS is 0.62 GiB.
 
 ### Progress output
 
@@ -173,10 +167,10 @@ slow phase from a hung one:
 
 ```
 [    0.0s] build: creating nodes and edges
-[  605.9s] queries: running the read battery
-[  847.2s] statistics: exercising the estimate providers
-[  847.7s] csr-ordering: measuring the ordered neighbour runs
-[  855.0s] done
+[  666.5s] queries: running the read battery
+[  928.0s] statistics: exercising the estimate providers
+[  928.5s] csr-ordering: measuring the ordered neighbour runs
+[  936.0s] done
 ```
 
 At larger scales the build loops also report their own progress within a phase.
@@ -191,7 +185,7 @@ At larger scales the build loops also report their own progress within a phase.
 | `-friends-max` | `200` | maximum `FRIEND` out-degree per user |
 | `-likes-max` | `300` | maximum `LIKE` out-degree per user |
 | `-seed` | `1` | RNG seed (fixes the deterministic data shape) |
-| `-rel-types` | `true` | store explicit `FRIEND`/`LIKE` types. `false`: infer the type from endpoint labels and store no per-edge label (much less memory; see below) |
+| `-rel-types` | `true` | store explicit `FRIEND`/`LIKE` types. `false`: infer the type from endpoint labels and store no per-edge label |
 | `-profile-dir` | `""` | if set, write `cpu.pprof` and `heap.pprof` here. Inspect with `go tool pprof -http=:0 <file>` |
 
 ## Expected output
@@ -212,64 +206,64 @@ nodes.users=50000
 nodes.articles=30000
 edges.friend=8754349
 edges.like=7511264
-# build.elapsed=10m5.932s
-# build.node_rate=132 nodes/s
-# build.edge_rate=26844 edges/s
-# mem.heap_alloc=26.43 MiB
-# mem.heap_growth=26.08 MiB
-# mem.total_alloc=191.73 GiB
-# mem.sys=128.68 MiB
-# mem.num_gc=6578
-# store.disk_bytes=4.00 GiB
-# store.bytes_per_edge=264.4
+# build.elapsed=11m6.447s
+# build.node_rate=120 nodes/s
+# build.edge_rate=24406 edges/s
+# mem.heap_alloc=30.83 MiB
+# mem.heap_growth=30.48 MiB
+# mem.total_alloc=15.57 GiB
+# mem.sys=124.49 MiB
+# mem.num_gc=535
+# store.disk_bytes=4.08 GiB
+# store.bytes_per_edge=269.3
 q.count_users=50000
-# q.count_users.latency=2.054ms
+# q.count_users.latency=1.08ms
 q.count_articles=30000
-# q.count_articles.latency=80µs
+# q.count_articles.latency=58µs
 q.count_friend=8754349
-# q.count_friend.latency=19.124707s
+# q.count_friend.latency=22.982123s
 q.count_like=7511264
-# q.count_like.latency=6.961507s
+# q.count_like.latency=7.091276s
 q.friend_since_filled=8754349
-# q.friend_since_filled.latency=30.852033s
+# q.friend_since_filled.latency=40.333402s
 q.like_when_filled=7511264
-# q.like_when_filled.latency=16.085212s
+# q.like_when_filled.latency=16.353547s
 q.fof_reach=22258
-# q.fof_reach.latency=349.408ms
+# q.fof_reach.latency=372.958ms
 q.top_articles.rows=10
-# q.top_articles.latency=23.034824s
+# q.top_articles.latency=23.293522s
 q.friend_degree.min=150
 q.friend_degree.max=200
 q.friend_degree.avg=175.0870
 q.friend_degree.median=175.0000
-# q.friend_degree.latency=19.882204s
+# q.friend_degree.latency=21.302646s
 q.users_with_like=49835
-# q.users_with_like.latency=565.863ms
+# q.users_with_like.latency=564.104ms
 q.users_without_like=165
-# q.users_without_like.latency=597.945ms
+# q.users_without_like.latency=616.358ms
 q.degree_band.high=16756
 q.degree_band.low=16674
 q.degree_band.mid=16570
-# q.degree_band.latency=20.04109s
+# q.degree_band.latency=21.281581s
 q.union.rows=2
 q.union.users=50000
 q.union.articles=30000
-# q.union.latency=210.309ms
+# q.union.latency=207.608ms
 q.unwind_requested=8
 q.unwind_matched=8
-# q.unwind_batch.latency=252.86ms
+# q.unwind_batch.latency=273.456ms
 q.sample_node_id=1
 q.sample_element_id=1
-# q.id_pair.latency=253.747ms
+# q.id_pair.latency=270.27ms
 q.temporal.window_days=2192
-# q.temporal.window_days.latency=230µs
+# q.temporal.window_days.latency=193µs
 q.temporal.dt_span_seconds=5400
-# q.temporal.dt_span_seconds.latency=60µs
+# q.temporal.dt_span_seconds.latency=64µs
 q.friend_age_days.min=0
 q.friend_age_days.max=2192
-# q.friend_age_days.latency=35.165266s
+# q.friend_age_days.latency=36.294137s
 q.friend_recent_30d=123958
-# q.friend_recent_30d.latency=34.100994s
+# q.friend_recent_30d.latency=35.14609s
 q.friend_by_year.2019=1454669
 q.friend_by_year.2020=1460610
 q.friend_by_year.2021=1458802
@@ -277,10 +271,10 @@ q.friend_by_year.2022=1454561
 q.friend_by_year.2023=1457702
 q.friend_by_year.2024=1463931
 q.friend_by_year.2025=4074
-# q.friend_by_year.latency=33.806643s
+# q.friend_by_year.latency=35.137289s
 # --- planner statistics & cardinality estimates (#2120) ---
 # stats.tracked_pairs=5
-# stats.refresh.latency=253.496ms
+# stats.refresh.latency=259.877ms
 # stats.explain.label_scan:
 #   ProduceResults
 #   └─ Projection
@@ -302,15 +296,15 @@ q.friend_by_year.2025=4074
 # stats.range.abs_row_error=0
 
 # --- CSR neighbour ordering (sprint 313) ---
-# csr.build_elapsed=6.59s
+# csr.build_elapsed=6.767s
 csr.order=80000
 csr.size=16265613
 csr.runs_ordered=true
 csr.arc_bytes=248.19 MiB
 csr.arc_bytes_per_arc=16.0
-# csr.bytes=248.81 MiB
+# csr.bytes=248.80 MiB
 # csr.bytes_per_arc=16.0
-# csr.id_high_water=80267
+# csr.id_high_water=80094
 csr.has_handles=true
 degree.threshold=16
 degree.sources=50000
@@ -338,12 +332,12 @@ degree.distribution=BOUNDED, LIGHT-TAILED (not power-law)
 #   the three fractions SPREAD (23.57% / 50.09% / 87.22%), and that
 #   spread is what skew looks like.
 hub.reverse_expand_rows=29418
-# hub.reverse_expand_warm=379.056ms
-# hub.reverse_expand_cold=308.56ms
-# hub.cache_speedup=0.81x (cold is a fresh engine: empty plan cache;
+# hub.reverse_expand_warm=409.681ms
+# hub.reverse_expand_cold=323.239ms
+# hub.cache_speedup=0.79x (cold is a fresh engine: empty plan cache;
 #   warm reuses the battery's engine; both read the same page cache)
-# csr.mem.heap_growth=248.49 MiB
-# csr.mem.total_alloc=262.94 MiB
+# csr.mem.heap_growth=248.52 MiB
+# csr.mem.total_alloc=263.44 MiB
 # csr.mem.num_gc=2
 # --- columnar execution exercise (#2121) ---
 # columnar.scale.users=1500
@@ -354,8 +348,8 @@ hub.reverse_expand_rows=29418
 # columnar.agg.row_engage=0
 # columnar.agg.col_mallocs=6133
 # columnar.agg.row_mallocs=9172
-# columnar.agg.col_bytes=179096
-# columnar.agg.row_bytes=166024
+# columnar.agg.col_bytes=179000
+# columnar.agg.row_bytes=165944
 # columnar.agg.malloc_ratio=1.50
 # columnar.filter.rows=9010
 # columnar.filter.col_batches=3
@@ -363,35 +357,35 @@ hub.reverse_expand_rows=29418
 # columnar.expand.col_engage=1
 # columnar.expand.row_engage=0
 # columnar.filter.col_mallocs=52909
-# columnar.filter.row_mallocs=106015
+# columnar.filter.row_mallocs=106016
 # columnar.filter.col_bytes=1803112
-# columnar.filter.row_bytes=2721848
+# columnar.filter.row_bytes=2721896
 # columnar.filter.malloc_ratio=2.00
 # columnar.hashjoin.pairs=457
 # columnar.hashjoin.col_engage=1
 # columnar.hashjoin.nested_engage=0
-# columnar.hashjoin.col_mallocs=114969
-# columnar.hashjoin.nested_mallocs=13546090
-# columnar.hashjoin.col_bytes=4780528
-# columnar.hashjoin.nested_bytes=234054504
-# columnar.hashjoin.malloc_ratio=117.82
+# columnar.hashjoin.col_mallocs=115005
+# columnar.hashjoin.nested_mallocs=13545985
+# columnar.hashjoin.col_bytes=4780544
+# columnar.hashjoin.nested_bytes=232858352
+# columnar.hashjoin.malloc_ratio=117.79
 # --- intra-query parallelism exercise (#2122) ---
 # parallel.scale.nodes=60000
 # parallel.scale.threshold=1024
 # parallel.gomaxprocs=8
 # parallel.min.value=0
-# parallel.min.parallel_elapsed=3.638ms
-# parallel.min.serial_elapsed=17.434ms
-# parallel.min.speedup=4.79
+# parallel.min.parallel_elapsed=3.594ms
+# parallel.min.serial_elapsed=17.364ms
+# parallel.min.speedup=4.83
 # parallel.max.value=99997
-# parallel.max.parallel_elapsed=3.595ms
-# parallel.max.serial_elapsed=17.473ms
-# parallel.max.speedup=4.86
+# parallel.max.parallel_elapsed=3.592ms
+# parallel.max.serial_elapsed=17.34ms
+# parallel.max.speedup=4.83
 # parallel.count.nodes=60000
 # parallel.count.value=60000
 # parallel.count.o1_elapsed=2.042µs
-# parallel.count.scan_elapsed=17.262ms
-# parallel.count.speedup=8453.6
+# parallel.count.scan_elapsed=17.23ms
+# parallel.count.speedup=8437.8
 # --- fused cyclic expand exercise (#2157) ---
 # cyclic.friends=12
 # cyclic.n4000.users=4000
@@ -401,13 +395,13 @@ cyclic.n4000.fused_engaged=true
 cyclic.n4000.twoexpand_engaged=false
 cyclic.n4000.labelled_declines=true
 cyclic.n4000.labelled_agrees=true
-# cyclic.n4000.fused.latency=65.301ms
-# cyclic.n4000.twoexpand.latency=269.016ms
-# cyclic.n4000.labelled.latency=772.566ms
+# cyclic.n4000.fused.latency=63.549ms
+# cyclic.n4000.twoexpand.latency=265.549ms
+# cyclic.n4000.labelled.latency=767.652ms
 # cyclic.n4000.fused.alloc_bytes=1519544
-# cyclic.n4000.twoexpand.alloc_bytes=12167784
-# cyclic.n4000.speedup=4.12x
-# cyclic.n4000.alloc_ratio=8.01x
+# cyclic.n4000.twoexpand.alloc_bytes=12242664
+# cyclic.n4000.speedup=4.18x
+# cyclic.n4000.alloc_ratio=8.06x
 # cyclic.n12000.users=12000
 cyclic.n12000.triangles=36000
 cyclic.n12000.plans_agree=true
@@ -415,13 +409,13 @@ cyclic.n12000.fused_engaged=true
 cyclic.n12000.twoexpand_engaged=false
 cyclic.n12000.labelled_declines=true
 cyclic.n12000.labelled_agrees=true
-# cyclic.n12000.fused.latency=191.955ms
-# cyclic.n12000.twoexpand.latency=809.601ms
-# cyclic.n12000.labelled.latency=2.282232s
-# cyclic.n12000.fused.alloc_bytes=4271656
-# cyclic.n12000.twoexpand.alloc_bytes=37228720
-# cyclic.n12000.speedup=4.22x
-# cyclic.n12000.alloc_ratio=8.72x
+# cyclic.n12000.fused.latency=192.332ms
+# cyclic.n12000.twoexpand.latency=802.802ms
+# cyclic.n12000.labelled.latency=2.253375s
+# cyclic.n12000.fused.alloc_bytes=4197416
+# cyclic.n12000.twoexpand.alloc_bytes=37077888
+# cyclic.n12000.speedup=4.17x
+# cyclic.n12000.alloc_ratio=8.83x
 ```
 
 The `edges.*` totals depend on the seed; `q.count_friend` and `q.count_like`
@@ -566,16 +560,18 @@ its race-detector run) fast.
 
 ### Observed win (bounded working set, `colScaleUsers = 1500`)
 
+Measured in the default run above (`# columnar.*` lines):
+
 | Operator | Row-mode allocs | Columnar allocs | Ratio |
 |---|---:|---:|---:|
-| Aggregation (`count(*)` per country) | ~17,900 | ~4,400 | **~4×** |
-| Filter-over-traversal (~9,000 rows) | ~120,900 | ~120 | **~980×** |
-| Disconnected equi-join (nested-loop baseline) | ~8,650,000 | ~73,400 | **~118×** |
+| Aggregation (`count(*)` per country) | 9,172 | 6,133 | **1.50×** |
+| Filter-over-traversal (9,010 rows) | 106,016 | 52,909 | **2.00×** |
+| Disconnected equi-join (nested-loop baseline) | 13,545,985 | 115,005 | **117.79×** |
 
-The filter is the most striking: the columnar `Expand` + filter path is
-effectively **zero-allocation per row** (a fixed ~120 allocations regardless of
-the ~9,000 rows it streams), whereas the boxed baseline allocates roughly one
-boxed value per surviving row. Exact figures are environment-dependent; the
+The equi-join carries the decisive win: the hash join allocates 4.78 MB where
+the nested-loop baseline allocates 232.86 MB. The filter halves the allocations
+(about 5.9 per streamed row against 11.8 for the boxed baseline), and the
+aggregation saves a third. Exact figures are environment-dependent; the
 regression test asserts only the **direction** of each win (and the filter
 engagement counter), never a pinned value.
 
@@ -642,18 +638,21 @@ closed, so the parallel worker pool joins before the exercise returns (the packa
 and the `O(1)` count, the `O(N)` scan, and the known population are asserted to agree,
 **before** any timing is reported — a divergence fails the run loudly.
 
-### Observed figures (idle box, `parScaleUsers = 60000`, `GOMAXPROCS = 10`)
+### Observed figures (`parScaleUsers = 60000`, `GOMAXPROCS = 8`)
+
+Measured in the default run above (`# parallel.*` lines; the host was not idle,
+load average 3.3–5.6):
 
 | Contrast | Serial / `O(N)` | Parallel / `O(1)` | Speedup |
 |---|---:|---:|---:|
-| `min(n.reputation)` | ~28.8 ms | ~8.4 ms | **~3.4×** |
-| `max(n.reputation)` | ~29.2 ms | ~9.4 ms | **~3.1×** |
-| `count(*)` (`O(N)` scan → `O(1)` read) | ~12.4 ms | ~6.5 µs | **~1900×** |
+| `min(n.reputation)` | 17.36 ms | 3.59 ms | **4.83×** |
+| `max(n.reputation)` | 17.34 ms | 3.59 ms | **4.83×** |
+| `count(*)` (`O(N)` scan → `O(1)` read) | 17.23 ms | 2.04 µs | **8,438×** |
 
 **Honest telemetry — the win is idle-core-bound.** Intra-query parallelism is a
 **latency** win that pays only by consuming otherwise-idle cores: speedup ≈
 `min(workers, idle cores) × efficiency`. The figures above are the **single-tenant**
-case (one query at a time on an idle box), which is exactly this example's run. Under
+case (one query at a time), which is this example's run. Under
 concurrent multi-client load the engine's shared worker governor correctly throttles
 each query toward the serial path (a `budget == 1` short-circuit runs the reduce
 inline), so the win narrows toward **parity** — no regression, but no speedup either.
@@ -766,24 +765,28 @@ O(deg(dst)) in the destination's forward run. A purely outward expand walks a
 contiguous run and never probes, so measuring one would report the ordering as
 pure overhead.
 
-Both a warm and a cold measurement are taken. On the in-memory engine the cold
-arm paid the full O(V+E) CSR-pair build and the ordering pass inside the
-measurement and the warm arm hit the #2143 pair cache (1.78 s cold against
-35.8 ms warm at the bounded parameters above). On the paged engine there is no
-pair to build: the expand reads each node's adjacency in the IN direction
-through relationship cursors, the cold arm differs only by a fresh engine's
-empty plan cache, and both arms read the same page cache.
+Both a warm and a cold measurement are taken. On the paged engine there is no
+CSR pair to build for the query: the expand reads each node's adjacency in the
+IN direction through relationship cursors, the cold arm differs only by a fresh
+engine's empty plan cache, and both arms read the same page cache. At the
+bounded parameters above they measure the same (188.9 ms cold, 190.3 ms warm).
 
 ### Sample output
 
+The bounded run above on the paged engine (`csr.*`, `degree.*` and `hub.*`
+lines; the `degree.shape` / `degree.caveat` commentary is omitted):
+
 ```text
 # --- CSR neighbour ordering (sprint 313) ---
-# csr.build_elapsed=103ms
+# csr.build_elapsed=794ms
 csr.order=105000
 csr.size=5993585
 csr.runs_ordered=true
 csr.arc_bytes=91.45 MiB
 csr.arc_bytes_per_arc=16.0
+# csr.bytes=92.26 MiB
+# csr.bytes_per_arc=16.1
+# csr.id_high_water=105101
 csr.has_handles=true
 degree.threshold=16
 degree.sources=100000
@@ -799,8 +802,8 @@ degree.measured=FRIEND+LIKE combined (a CSR run carries both types)
 degree.expected_range=[20,100]
 degree.distribution=BOUNDED, LIGHT-TAILED (not power-law)
 hub.reverse_expand_rows=831
-# hub.reverse_expand_warm=35.83ms
-# hub.reverse_expand_cold=1.777848s
+# hub.reverse_expand_warm=190.275ms
+# hub.reverse_expand_cold=188.941ms
 ```
 
 Full measurement of the ordering itself, across the degree sweep and against the
@@ -869,223 +872,95 @@ the same way: if the recogniser silently declined, both arms would run today's p
 and `plans_agree` would be trivially true. Only the counter separates "identical
 because it is correct" from "identical because it never fired".
 
-### Observed (Apple M4, `-users=1500`)
+### Observed (Apple M4, default run above)
 
 | Scale | fused | two-`Expand` | speed-up | alloc ratio | labelled |
 |---|---:|---:|---:|---:|---:|
-| n=4 000 (12 000 triangles) | 16.8 ms | 64.0 ms | **3.82×** | **7.56×** | 266.9 ms |
-| n=12 000 (36 000 triangles) | 54.6 ms | 204.5 ms | **3.74×** | **7.61×** | 833.1 ms |
+| n=4 000 (12 000 triangles) | 63.5 ms | 265.5 ms | **4.18×** | **8.06×** | 767.7 ms |
+| n=12 000 (36 000 triangles) | 192.3 ms | 802.8 ms | **4.17×** | **8.83×** | 2,253.4 ms |
 
 Both arms scale near-linearly in `n` at fixed degree, with the fused arm a stable
-~3.8× ahead — and the **labelled** spelling is roughly 4× slower than *either*,
-because it pays label predicates on every intermediate row and cannot fuse. That gap
-is the concrete argument for the Selection-hoist follow-on.
+~4.2× ahead — and the **labelled** spelling is about 2.8–2.9× slower than the
+two-`Expand` plan (12× slower than the fused one), because it pays label
+predicates on every intermediate row and cannot fuse. That gap is the concrete
+argument for the Selection-hoist follow-on.
 
 pprof CPU and heap profiles are written to `-profile-dir` when set.
 
 ## Memory profile and optimizations
 
-*Historical: this section records the heap optimizations of the retired
-in-memory engine, whose graph lived on the Go heap. On the paged engine the
-graph is stored in the paged data files and cached off-heap; its footprint is
-`# store.bytes_per_edge`.*
+On the paged engine the graph is stored in the paged data files and cached in
+the off-heap page cache (256 MiB here), so its footprint is
+`# store.bytes_per_edge`, not Go heap. The Go heap carries the engine's
+buffers, each transaction's working memory and the query state. Measured in the
+default run above:
 
-The resident memory of this workload is dominated by the edges. A heap
-profile of the build (captured with `go test -bench=BenchmarkBuild
--benchtime=1x -memprofile=mem.out` and read with `go tool pprof
--inuse_space`) originally showed that **~87 % of live heap was the
-per-edge relationship-type storage** in `graph/lpg`: every labelled edge
-allocated a whole `map[LabelID]struct{}` to hold, almost always, a single
-label — even though this model has only two relationship types.
+| Indicator | Value |
+|---|---:|
+| Store on disk (`# store.disk_bytes`) | 4.08 GiB (269.3 B/edge) |
+| Go heap after the build (`# mem.heap_alloc`) | 30.83 MiB |
+| Runtime memory (`# mem.sys`) | 124.49 MiB |
+| Peak RSS (`/usr/bin/time -l`) | 0.62 GiB |
+| Build allocation (`# mem.total_alloc`) | 15.57 GiB (~1,028 B/edge), 535 GCs |
 
-Three optimizations were applied (all verified against the full openCypher
-TCK, the ACID battery, and `go test -race ./...` — no functional change):
+The heap optimisations of the retired in-memory engine that this section used
+to describe are in this file's git history; they do not apply to the paged
+engine.
 
-1. **Compact single-label storage in `graph/lpg`.** The per-pair edge-label
-   shard now stores the common single-label case as a bare `LabelID` inline
-   in a `map[edgeKey]LabelID`, with a lazily-allocated spill map only for the
-   rare multi-label edge. This removes the per-edge map allocation entirely
-   while preserving multi-label semantics, the persistence format, and every
-   public method's behaviour.
-2. (Same structure as 1 — the inline `LabelID` is exactly the "no per-edge
-   container" win, realised at the LPG layer so the durable CSR/snapshot
-   format is untouched and durability/TCK invariants are preserved.)
-3. **Implicit relationship types (`-rel-types=false`).** In this model the
-   two edge kinds are already disambiguated by their endpoints — `FRIEND` is
-   the only `USER→USER` edge and `LIKE` the only `USER→ARTICLE` edge — so the
-   type can be inferred from endpoint labels and no per-edge label stored at
-   all. The queries switch from `[:FRIEND]`/`[:LIKE]` to untyped `-->`.
+### Build allocation profile (sprint 382 task 3527)
 
-### Measured effect (40k users / 4k articles ≈ 13 M edges, `inuse_space`)
+Each edge is one autocommit `AddEdgeLabeledWithProperty` transaction. The build
+allocated ~12.4 KiB per edge and kept almost none of it, so an allocation
+profile of the build attributes the churn:
 
-| Version | Live heap | B/edge | vs. original |
-|---|---:|---:|---:|
-| Original (per-edge label map) | ~2.28 GiB | ~175 | — |
-| Optimized, explicit types (1+2) | ~0.76 GiB | ~70 | **−66 %** |
-| Optimized, implicit types (3) | ~0.31 GiB | ~24 | **−87 %** |
+```sh
+go build -o /tmp/ex26 ./examples/26_social_scale_bench
+/tmp/ex26 -users 4000 -profile-dir /tmp/ex26prof
+go tool pprof -sample_index=alloc_space -focus='main.build$' -top /tmp/ex26 /tmp/ex26prof/heap.pprof
+```
 
-Confirmed with the full `runtime.ReadMemStats` heap at 60k/6k (≈19.5 M
-edges): **3.60 GiB → 1.28 GiB** (explicit) and **→ 0.44 GiB** (implicit),
-with identical query results in every mode. Extrapolated to the full
-specification (~3.25 × 10⁸ edges): **~60 GiB → ~21 GiB** (explicit) or
-**~7.4 GiB** (implicit) of live heap.
+At `-users 4000` (34,000 nodes, 1,301,928 edges) the build allocated
+13,751.5 MB before the change. Two sites were 86 % of it:
 
-> These are *label-store* figures for a graph with **no** edge property:
-> they predate both the per-node label-bag optimization and the mandatory
-> `since`/`when` date property. With the date property every edge now carries,
-> the current full-scale ceiling is **~48 GiB** — see
-> [The mandatory date property now dominates resident heap](#the-mandatory-date-property-now-dominates-resident-heap)
-> below.
+| Site | Allocated | Share | Cause |
+|---|---:|---:|---|
+| `store/btree.(*Tree).Insert` | 6,509 MB | 47 % | a `[maxEditStack]byte` (~4 KiB) stack scratch escaped through the `ValueFiller` interface: one 4 KiB allocation per write, whatever the entry's size |
+| `store/btree.(*Tree).Update` | 5,251 MB | 38 % | the same scratch |
+| `store/wal.(*pagedLog).appendFrame` | 450 MB (9.83 M objects) | 3 % | the 36-byte frame header escaped through `crc32.Update` |
 
-### Update — per-edge labels moved into the adjacency column
+The scratch is now pooled per data file, the header CRC is a 32-byte table loop
+that keeps the header on the stack (identical CRC), and the per-edge
+transaction no longer allocates a slice per noted endpoint, a converted
+property slice, a chain-spiller literal or a sorted label copy per endpoint
+(they live in the pooled transaction's scratch). The on-disk format, the WAL
+bytes and the isolation rules are unchanged.
 
-A later optimization removed the per-pair edge-label map entirely. A heap
-profile (`inuse_space`) of the explicit-type build at 40k/4k (≈13 M edges)
-showed the `map[edgeKey]LabelID` store at **418.7 MiB = 56.7 % of live
-heap (~32 B/edge)** — the single largest resident consumer, and one that
-redundantly re-stored the `(src, dst)` pair the adjacency list already
-holds. The relationship type is now stored inline as a compact per-slot
-column in the adjacency entry (the same mechanism as the stable-handle
-column), with a small spill structure for the rare multi-label edge and
-for a label left on an already-removed edge. `AddEdgeLabeled` writes the
-edge and its type together so the bulk build stays O(degree) amortised.
-
-Measured at 40k/4k (explicit types), verified against the full openCypher
-TCK (3897/3897), the ACID battery, and `go test -race ./...` — no
-functional change and the on-disk snapshot format is unchanged:
-
-| | Live heap | B/edge | Build |
-|---|---:|---:|---:|
-| Before (per-pair label map) | ~738 MiB | ~57 | ~7.5 s |
-| After (inline label column) | **~375 MiB** | **~29** | **~3.3 s** |
-
-The edge-label store dropped **~85 %** (418.7 → ~60 MiB) and total live
-heap **~49 %**; build time also improved because the fused
-`AddEdgeLabeled` path drops the per-edge existence check the old
-`AddEdge` + `SetEdgeLabel` pair paid.
-
-### Baseline: the date property in the map-backed store
-
-The optimizations above shrank the relationship-**label** store to a few
-bytes per edge. Adding the mandatory `since`/`when` **date property** to
-every edge originally reversed that win in absolute terms. In the first
-implementation a pair-level edge property was held in a per-edge keyed map
-(`map[edgeKey]propBag`), and even the compact `propBag` — a small inline
-slice for the common 1-2-property edge, not a nested map — cost far more per
-edge than the date string it holds, because each edge paid a map slot keyed
-by `(src, dst)` plus a one-element slice plus an interface box around the
-value. The figures below are that **pre-columnar baseline**; the columnar
-tier that replaced it is documented immediately after.
-
-Measured at the 20k/2k scale of the *Expected output* block above (≈6.5 M
-edges), a heap profile (`inuse_space`) of the build attributes the live
-heap between the date-property store and everything else, with explicit
-relationship types:
-
-| | Live heap | B/edge |
+| Measurement | Before | After |
 |---|---:|---:|
-| Everything except the date property (adjacency + labels + nodes) | ~187 MiB | ~29 |
-| The `since`/`when` date-property store | **~833 MiB** | **~128** |
-| **Total** | **~1020 MiB** | **~157** |
+| `-users 4000` build: `# mem.total_alloc` | 13.72 GiB (11,316 B/edge) | **1.16 GiB (957 B/edge)** |
+| `-users 4000` build: `# mem.num_gc` | 533 | **46** |
+| Default build: `# mem.total_alloc` | 191.73 GiB (12,657 B/edge) | **15.57 GiB (1,028 B/edge)** |
+| Default build: `# mem.num_gc` | 6,578 | **535** |
+| `BenchmarkBuild` (1,000 users / 1,000 articles), B/op | 3,415.2 MiB | **291.0 MiB (−91.48 %)** |
+| `BenchmarkBuild`, allocs/op | 8.369 M | **2.533 M (−69.74 %)** |
+| `BenchmarkBuild`, sec/op | 7.990 s ± 9 % | 7.913 s ± 8 % (no significant change, p=0.818) |
 
-The date-property store is **~128 B/edge**, of which only **~16 B** is the
-ISO date string itself; the other **~112 B** is structural overhead — the
-`map[edgeKey]propBag` slot (~65 B), the one-element slice backing (~31 B),
-and the `any`-interface box around the value (~17 B). Two consequences
-follow:
+`BenchmarkBuild` figures are `benchstat` over six interleaved runs each
+(`MEMBENCH_USERS=1000 MEMBENCH_ARTICLES=1000 go test -run '^$' -bench
+'^BenchmarkBuild$' -benchtime 1x -benchmem ./examples/26_social_scale_bench`,
+`GOGRAPH_FSYNC_LATENCY=off`). The build's wall-clock is bound by WAL writes,
+not by allocation, so cutting 91 % of the allocated bytes did not measurably
+change it on this host.
 
-1. **Edge properties, not labels, now set the memory ceiling.** Extrapolated
-   to the full specification (~3.25 × 10⁸ edges) the live heap is **~48 GiB**,
-   of which the edge-property store alone is **~39 GiB**.
-2. **The implicit-type mode (`-rel-types=false`) no longer saves meaningfully.**
-   The date-property store is identical in both modes and dwarfs the
-   label store, so implicit types measure **~156 B/edge (~1.01 GiB)** at
-   20k/2k — within ~2 % of explicit. The flag still changes how the
-   relationship *kind* is encoded and queried, but it is no longer a memory
-   lever once every edge carries a property.
+What the build still allocates at `-users 4000` (1,071 MB):
 
-`lpg.TimeValue` was rejected for a different reason — the Cypher reader maps
-it to null, so it would not be queryable as `r.since` / `r.when` at all. The
-map-backed baseline stored the date as an ISO-8601 string; it is now written
-with `lpg.DateValue` and folded into the `int32` epoch-day column (`#1649`,
-see below).
-
-### The columnar edge-property tier
-
-The map-backed store above was replaced by a **position-aligned columnar
-edge-property tier** (design:
-[`docs/columnar-edge-properties-design.md`](../../docs/columnar-edge-properties-design.md)).
-Edge property values now live in per-`(propertyKeyID, kind)` de-boxed typed
-columns co-located with the adjacency `neighbours` array — the same mechanism
-the relationship-label column uses — so the redundant `(src, dst)` map key,
-the per-edge slice, and the interface box are all gone. A column carries an
-Arrow-style validity bitmap only where some slots are absent (a fully dense
-column pays none), and a column that is sparse within a high-degree node's
-neighbour list (here `since` is set only on `FRIEND` slots and `when` only on
-`LIKE` slots) switches to a compact COO representation. The date round-trips
-through Cypher as a non-null value (never `lpg.PropTime`, which the reader
-maps to null).
-
-Measured at 20k/2k (≈6.5 M edges), explicit types, full `runtime.ReadMemStats`,
-verified against the full openCypher TCK (3897/3897), the ACID battery, and
-`go test -race ./...` — identical query results:
-
-| | Live heap | B/edge | vs. baseline |
-|---|---:|---:|---:|
-| Map-backed baseline | ~1020 MiB | ~157 | — |
-| Columnar tier (dense columns) | ~465 MiB | ~74.8 | **−53 %** |
-| Columnar tier + sparse COO | **~383 MiB** | **~61.8** | **−61 %** |
-
-Extrapolated to the full specification (~3.25 × 10⁸ edges) the live-heap
-ceiling drops from the baseline **~48 GiB to ~20 GiB**. Build throughput is
-preserved: each edge's date is written into the column at insertion time via
-`AddEdgeLabeledWithProperty` (a fused append), so a bulk property-carrying
-build stays O(degree) amortised per source rather than the O(degree²) a
-separate per-edge `SetEdgeProperty` would pay — build allocation stays within
-~1.8× of the label-only baseline (~4.2 GiB total alloc at 20k/2k, vs ~2.3 GiB)
-rather than the ~54 GiB an un-fused build incurs.
-
-### The int32 epoch-day date column (`#1649`)
-
-The columnar tier already implemented a typed `int32` epoch-day date column;
-`#1649` activated it for the Go-API build path. Dates are now written with
-`lpg.DateValue` (a Cypher-visible `Date`) instead of a plain ISO-8601 string,
-so the value folds into the `int32` column (~4 bytes/value) rather than the
-string column (a ~16-byte header plus its backing text). Measured at 20k/2k
-(≈6.5 M edges), explicit types, full `runtime.ReadMemStats`, verified against
-the full openCypher TCK (3897/3897) and `go test -race` — identical query
-results (the `since`/`when` coverage counts are unchanged):
-
-| | Live heap | B/edge | vs. ISO-string column |
-|---|---:|---:|---:|
-| ISO-8601 string date column | ~383 MiB | ~61.8 | — |
-| `int32` epoch-day column (`DateValue`) | **~204 MiB** | **~32.9** | **−47 %** |
-
-Extrapolated to the full specification (~3.25 × 10⁸ edges) the live-heap
-ceiling drops from **~20 GiB to ~10 GiB**.
-
-### The weightless adjacency mode (`#1650`)
-
-This social graph is queried only by relationship type and property — never by
-edge weight — yet the Cypher engine forces `W = float64`, so the adjacency's
-per-edge weight column (8 bytes/edge) is dead. Building the graph with
-`adjlist.Config{Weightless: true}` drops that column entirely: `AddEdge`'s weight
-argument is accepted but ignored, reads return the zero weight, and the
-CSR/snapshot persist no weights (the manifest records `weightless`, so a
-recovered graph stays weightless rather than re-allocating a zero column).
-Measured at 20k/2k, verified against the full openCypher TCK (3897/3897), `go
-test -race`, and a snapshot+recovery round-trip:
-
-| | Live heap | B/edge | vs. weighted |
-|---|---:|---:|---:|
-| int32 date column, weighted | ~204 MiB | ~32.9 | — |
-| int32 date column, weightless (`#1650`) | **~151 MiB** | **~24.4** | **−26 %** |
-
-The two edge-store optimizations together take this example from the ISO-string
-weighted baseline of ~61.8 B/edge to **~24.4 B/edge (−60 %)**; the full-scale
-(~3.25 × 10⁸ edges) live-heap ceiling drops from ~20 GiB to **~8 GiB**.
-Remaining headroom: a global dense edge-record (gated on a universal edge id)
-would suit edge-centric workloads — tracked in the backlog.
+| Site | Allocated | Note |
+|---|---:|---|
+| `graph/index/count.(*Counts).appendLocked` | 421 MB | count-delta log chunks published to lock-free readers; reusing them needs a reclamation scheme |
+| `graph/lpg` `AddEdgeLabeledWithProperty` / `bw` closures and property slice | 281 MB | the API layer's callback into the storage transaction |
+| `graph/lpg/paged.newLPGTx` | 131 MB | the per-transaction handle; a fresh object is what refuses a stale handle after the pooled transaction is reused |
+| `graph/lpg.TemporalValue` | 72 MB | the date value the example creates per edge |
+| `graph/mvcc.NewCommitInfo` | 47 MB | one commit record per transaction |
 
 ## Key APIs
 

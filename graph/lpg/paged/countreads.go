@@ -35,10 +35,31 @@ import (
 // deltas were computed from. It is owned by its transaction.
 type countReads struct {
 	labels map[uint64][]uint32
+	// arena backs the recorded label sets, so recording a read appends to a
+	// buffer the pooled transaction keeps instead of allocating a copy per
+	// node (task 3527). A recorded set is never modified after it is stored;
+	// an append that reallocates leaves the earlier sets in the old array.
+	arena []uint32
 }
 
-// reset forgets every read, keeping the map.
-func (c *countReads) reset() { clear(c.labels) }
+// reset forgets every read, keeping the map and, up to the retained-scratch
+// bound, the arena.
+func (c *countReads) reset() {
+	clear(c.labels)
+	if cap(c.arena)*4 > maxRetainedScratch {
+		c.arena = nil
+	}
+	c.arena = c.arena[:0]
+}
+
+// keep returns a sorted copy of labels held in the arena.
+func (c *countReads) keep(labels []uint32) []uint32 {
+	start := len(c.arena)
+	c.arena = append(c.arena, labels...)
+	out := c.arena[start:len(c.arena):len(c.arena)]
+	slices.Sort(out)
+	return out
+}
 
 // countLabelsOf is [Tx.labelsOf] for labels a count delta is computed from:
 // the read is recorded, and a second read of the same node that disagrees
@@ -60,7 +81,7 @@ func (t *Tx[N, W]) noteCountLabels(id uint64, labels []uint32) error {
 	}
 	prev, seen := t.creads.labels[id]
 	if !seen {
-		t.creads.labels[id] = sortedLabels(labels)
+		t.creads.labels[id] = t.creads.keep(labels)
 		return nil
 	}
 	if sameLabels(prev, labels) {
@@ -81,7 +102,7 @@ func (t *Tx[N, W]) ownLabelWrite(id uint64, oldL, newL []uint32) error {
 	if !sameLabels(prev, oldL) {
 		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, 0, t.startTS, t.txid.Load()))
 	}
-	t.creads.labels[id] = sortedLabels(newL)
+	t.creads.labels[id] = t.creads.keep(newL)
 	return nil
 }
 

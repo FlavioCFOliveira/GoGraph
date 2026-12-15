@@ -70,6 +70,11 @@ type env struct {
 	edits sync.Pool // *pageEdit
 	smos  sync.Pool // *smo
 	scans sync.Pool // *scan
+	// bufs recycles the encoded-entry scratch of Insert, Update and
+	// InsertUnique. A stack array escapes there (the entry reaches the
+	// ValueFiller interface), so without the pool every write allocated a
+	// 4 KiB buffer whatever its entry's size (task 3527 FINDING 5636).
+	bufs sync.Pool // *editBuf
 
 	// nest admits one two-page allocation at a time to the window in which
 	// it holds one allocator slot and waits for a second (newPages).
@@ -98,6 +103,22 @@ func newEnv(cfg Config, k pagefile.FileKind) (*env, error) {
 	e.scans.New = func() any { return new(scan) }
 	return e, nil
 }
+
+// editBuf is the scratch one entry encoding needs (maxEditStack).
+type editBuf [maxEditStack]byte
+
+// getBuf returns a pooled entry scratch; putBuf returns it. No caller keeps
+// a slice of it past putBuf: the tree copies the entry into the page image,
+// and ValueFiller.FillValue may use its value only during the call.
+func (e *env) getBuf() *editBuf {
+	b, _ := e.bufs.Get().(*editBuf)
+	if b == nil {
+		b = new(editBuf)
+	}
+	return b
+}
+
+func (e *env) putBuf(b *editBuf) { e.bufs.Put(b) }
 
 // errRestart is the internal signal of an optimistic section or a latched
 // operation that observed a concurrent change: the operation restarts from

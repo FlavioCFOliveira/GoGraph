@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -12,9 +14,28 @@ import (
 // the columnar exercise, which builds a bounded sub-graph and drives three engines
 // — must terminate every goroutine it starts before the process exits. A leak here
 // fails the whole package, catching a query pipeline or worker pool that outlives
-// its Result.
+// its Result. BenchmarkBuild's pinned graph is closed after the run — after
+// the -memprofile it exists for is written — and before the check (task 3527:
+// without it, running the benchmark failed the leak check with the graph's
+// page-cache goroutines and left its store directory behind).
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	goleak.VerifyTestMain(closingM{m})
+}
+
+// closingM runs the package's tests and benchmarks, then closes the graph
+// BenchmarkBuild keeps alive for the heap profile.
+type closingM struct{ m *testing.M }
+
+func (c closingM) Run() int {
+	code := c.m.Run()
+	if keepAlive != nil {
+		if err := closeGraph(context.Background(), keepAlive); err != nil {
+			fmt.Fprintln(os.Stderr, "close BenchmarkBuild graph:", err)
+			code = max(code, 1)
+		}
+		keepAlive = nil
+	}
+	return code
 }
 
 // TestColumnarExercise pins the columnar-execution observability section (#2121).
