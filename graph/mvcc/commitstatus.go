@@ -105,13 +105,17 @@ const (
 	ringShift  = 8 // log2(CommitRingSlots)
 
 	// State word: the top two bits are the kind, the low 62 bits a timestamp.
-	stKindShift  = 62
-	stTSMask     = 1<<stKindShift - 1
-	stActive     = 0 << stKindShift
-	stAborting   = 1 << stKindShift
-	stAborted    = 2 << stKindShift
-	stCommitted  = 3 << stKindShift
-	stKindMask   = 3 << stKindShift
+	stKindShift = 62
+	stTSMask    = 1<<stKindShift - 1
+	stActive    = 0 << stKindShift
+	stAborting  = 1 << stKindShift
+	stAborted   = 2 << stKindShift
+	stCommitted = 3 << stKindShift
+	stKindMask  = 3 << stKindShift
+	// stCommitting flags an ACTIVE entry whose owner has asked to commit
+	// ([CommitStatus.MarkCommitting]); an ACTIVE state carries no timestamp,
+	// so the bit is free there.
+	stCommitting = 1 << (stKindShift - 1)
 	maxStateTS   = stTSMask
 	minWaitSleep = 20 * time.Microsecond
 	maxWaitSleep = time.Millisecond
@@ -226,7 +230,10 @@ type streamState struct {
 	owner atomic.Uint64
 	// info is the owner's commit record while the owner holds the stream.
 	info atomic.Pointer[CommitInfo]
-	_    [64 - 24]byte
+	// waitsFor is the key of the committing transaction the owner is waiting
+	// for ([Claimant.AwaitCommitting]), 0 when it waits for none.
+	waitsFor atomic.Uint64
+	_        [64 - 32]byte
 }
 
 // paddedWord is one word of the stream-ownership bitmap on its own cache line.
@@ -712,15 +719,59 @@ func (t *CommitStatus) Commit(txid, commitTS uint64) error {
 	return nil
 }
 
-// MarkAborting moves txid from ACTIVE to ABORTING: its rollback starts. Its
-// writes stay invisible and conflicting writers keep waiting on it. A
-// transaction whose [CommitInfo] was marked ready must not abort.
+// MarkAborting moves txid from ACTIVE (committing or not) to ABORTING: its
+// rollback starts. Its writes stay invisible and conflicting writers keep
+// waiting on it. A transaction whose [CommitInfo] was marked ready must not
+// abort.
 func (t *CommitStatus) MarkAborting(txid uint64) error {
 	sl, _ := t.entry(txid)
-	if sl == nil || !sl.state.CompareAndSwap(stActive, stAborting) {
+	if sl == nil {
 		return fmt.Errorf("%w: abort of %#x", ErrUnknownTxID, txid)
 	}
-	return nil
+	for {
+		cur := sl.state.Load()
+		if cur&stKindMask != stActive {
+			return fmt.Errorf("%w: abort of %#x", ErrUnknownTxID, txid)
+		}
+		if sl.state.CompareAndSwap(cur, stAborting) {
+			return nil
+		}
+	}
+}
+
+// MarkCommitting records that txid's owner has asked to commit (sprint 382
+// D651): from now on it runs no caller code, only its commit-time checks and
+// the commit sequence, and ends committed or rolled back. The entry stays
+// ACTIVE — [CommitStatus.Resolve] and visibility are unchanged — and
+// [CommitStatus.Committing] reports it, so a UNIQUE insert it blocks may wait
+// for it ([Claimant.AwaitCommitting]). It is idempotent; the entry must be
+// ACTIVE.
+func (t *CommitStatus) MarkCommitting(txid uint64) error {
+	sl, _ := t.entry(txid)
+	if sl == nil {
+		return fmt.Errorf("%w: commit of %#x", ErrUnknownTxID, txid)
+	}
+	for {
+		cur := sl.state.Load()
+		if cur&stKindMask != stActive {
+			return fmt.Errorf("%w: commit of %#x", ErrUnknownTxID, txid)
+		}
+		if cur&stCommitting != 0 || sl.state.CompareAndSwap(cur, cur|stCommitting) {
+			return nil
+		}
+	}
+}
+
+// Committing reports whether the transaction that wrote stamp is ACTIVE and
+// marked committing ([CommitStatus.MarkCommitting]). It takes no lock and
+// writes nothing.
+func (t *CommitStatus) Committing(stamp uint64) bool {
+	sl, key := t.entry(stamp)
+	if sl == nil {
+		return false
+	}
+	st := sl.state.Load()
+	return st&stKindMask == stActive && st&stCommitting != 0 && sl.tag.Load() == key
 }
 
 // Abort records that txid's rollback ended (its END record is appended):
@@ -1030,4 +1081,43 @@ func (t *CommitStatus) Stats() CommitStatusStats {
 		CommitSlotWaits:       t.commitSlotWaits.Load(),
 		CommitIndexOverwrites: t.indexOverwrite.Load(),
 	}
+}
+
+// setWaitsFor publishes that the owner of waiter's stream waits for the
+// transaction head (0: for none). waiter must hold its stream.
+func (t *CommitStatus) setWaitsFor(waiter, head uint64) {
+	if s := TxIDStream(waiter); s < t.nstreams {
+		t.streams[s].waitsFor.Store(txKey(head))
+	}
+}
+
+// waitCycle reports whether following the published waits-for edges from
+// head leads back to waiter: a cycle of committing transactions waiting for
+// each other's UNIQUE entries. The caller has published its own edge first
+// (setWaitsFor), so of the members of any cycle the last to publish sees
+// every other edge here (sequentially consistent atomics). An edge read from
+// a stream whose owner changed is ignored — that transaction ended — and a
+// chain longer than the streams counts as a cycle, so the walk errs only
+// towards refusing.
+func (t *CommitStatus) waitCycle(waiter, head uint64) bool {
+	me, cur := txKey(waiter), txKey(head)
+	for range t.nstreams + 1 {
+		if cur == me {
+			return true
+		}
+		s := TxIDStream(cur)
+		if cur < TxIDBase || s >= t.nstreams {
+			return false
+		}
+		st := &t.streams[s]
+		if st.owner.Load() != cur {
+			return false
+		}
+		next := st.waitsFor.Load()
+		if st.owner.Load() != cur || next == 0 {
+			return false
+		}
+		cur = next
+	}
+	return true
 }

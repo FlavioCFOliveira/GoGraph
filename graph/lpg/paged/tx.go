@@ -354,6 +354,22 @@ func (t *Tx[N, W]) Commit(ctx context.Context) error {
 	return err
 }
 
+// MarkCommitting records that the caller has decided to commit the
+// transaction (sprint 382 D651): from now on it runs no caller code — only
+// its commit-time constraint checks, then [Tx.Commit] or, when a check
+// refuses it, [Tx.Rollback]. A UNIQUE insert of another transaction that
+// this one blocks then waits for it to end instead of being refused with a
+// serialization conflict, and reports the violation when it committed. A
+// caller that runs commit-time checks marks the transaction before them;
+// [Tx.CommitTS] marks it in any case. It is idempotent and a no-op for a
+// transaction that wrote nothing or has ended.
+func (t *Tx[N, W]) MarkCommitting() error {
+	if t.done || t.utx == nil {
+		return nil
+	}
+	return t.g.c.Status.MarkCommitting(t.txid.Load())
+}
+
 // CommitTS is [Tx.Commit] returning the transaction's commit timestamp: the
 // instant a session records so that its next operation waits for the
 // frontier to reach it (lpg.Session, [Graph.AwaitVisible]). It is 0 when the
@@ -376,6 +392,9 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	if t.utx == nil {
 		return 0, nil
+	}
+	if err := t.MarkCommitting(); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	// The labels and adjacency the count deltas were computed from must
 	// still hold (D593): refused with a serialization conflict otherwise.

@@ -335,6 +335,10 @@ func (e *Engine) runPagedAttempts(
 		if cerr := pagedCheckTxnOps(a.st, e.maxTxnOps); cerr != nil {
 			return cerr
 		}
+		// From here the attempt runs no statement code (D651).
+		if cerr := tx.MarkCommitting(); cerr != nil {
+			return cerr
+		}
 		if cerr := pagedCommitChecks(ctx, pg, tx, a.st); cerr != nil {
 			return cerr
 		}
@@ -501,6 +505,11 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 		}
 	}()
 	cerr := pagedCheckTxnOps(&p.st, tx.eng.maxTxnOps)
+	if cerr == nil {
+		// The client asked to commit: no statement runs any more, so a
+		// UNIQUE insert this transaction blocks may wait for it (D651).
+		cerr = p.tx.MarkCommitting()
+	}
 	if cerr == nil {
 		cerr = pagedCommitChecks(ctx, p.pg, p.tx, &p.st)
 	}

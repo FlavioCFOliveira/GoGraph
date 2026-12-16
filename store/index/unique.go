@@ -33,8 +33,16 @@ package index
 //     committed holder, or the transaction's own other entity, is a
 //     violation; an entity whose newest version is another transaction's
 //     in-flight write that holds the value or replaces a committed version
-//     that holds it is a blocker: the transaction is doomed with a
-//     *mvcc.Conflict (mvcc.Claimant.Doom), and the engine waits it out
+//     that holds it is a blocker. A blocker that is committing
+//     (mvcc.CommitStatus.Committing: its owner asked to commit and runs no
+//     caller code) is waited for with the value stripe released
+//     (mvcc.Claimant.AwaitCommitting), and the value is resolved again: a
+//     blocker that committed is then a violation, one that rolled back frees
+//     the value (D651; Neo4j's second writer of a value waits on the
+//     index-entry lock and then fails with ConstraintValidationFailed). Any
+//     other blocker — or a wait that would close a cycle of committers, or
+//     that reaches its bound — dooms the transaction with a *mvcc.Conflict
+//     (mvcc.Claimant.Doom), and the engine waits it out
 //     (mvcc.CommitStatus.MayWait, mvcc.WaitTable) and runs the attempt again,
 //     holding nothing; anything else is dead and ignored (D9a).
 //  4. Insert the entry with btree.Tree.InsertUnique under the entity stripe:
@@ -211,15 +219,17 @@ func (c *Constraints) putScratch(sc *uniqueScratch) {
 // entity, or another entity of the same transaction, holds an equal value;
 // the *mvcc.Conflict that dooms the transaction (cl.Doom, wrapping
 // mvcc.ErrSerializationConflict) when another transaction in flight decides
-// it — the engine waits for it when mvcc.CommitStatus.MayWait(conflict.HeadTS)
-// allows, and runs the attempt again; cl's error when the transaction is
+// it and is not committing (a committing one is waited for first, then the
+// value is resolved again) — the engine waits for it when
+// mvcc.CommitStatus.MayWait(conflict.HeadTS) allows, and runs the attempt
+// again; cl's error when the transaction is
 // already doomed; an error wrapping ErrInvalidConfig for a constraint that is
 // not UNIQUE or a transaction without a txid; an error wrapping
 // record.ErrInvalidValue for a value the property store refuses; and the
 // errors of the stores, the undo handle, the tree, the WAL and ctx.
 //
-// It waits for the value stripe, page I/O, undo space and WAL credits,
-// honouring ctx.
+// It waits for the value stripe, page I/O, undo space, WAL credits and a
+// committing blocker (bounded by mvcc.DefaultWaitBudget), honouring ctx.
 func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer, cl *mvcc.Claimant, v value.PropertyValue, id uint64) error {
 	if k == nil || k.Kind != ConstraintUnique || k.Index == nil || w == nil || cl == nil {
 		return fmt.Errorf("%w: a UNIQUE insert needs a UNIQUE constraint, the writer and the claimant", ErrInvalidConfig)
@@ -263,9 +273,25 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 			return err
 		}
 		vmu.Lock()
-		if err := c.resolve(ctx, k, sc, cl, me, v, id); err != nil {
+		head, err := c.resolve(ctx, k, sc, me, v, id)
+		if err != nil {
 			vmu.Unlock()
 			return err
+		}
+		if head != 0 {
+			// Blocked by another transaction in flight. One that is
+			// committing (or has ended, or is rolling back since) is waited
+			// for, holding no stripe, latch or credit, and the value
+			// resolved again (D651); any other dooms.
+			vmu.Unlock()
+			ended, err := cl.AwaitCommitting(ctx, head)
+			if err != nil {
+				return err
+			}
+			if ended {
+				continue
+			}
+			return cl.Doom(mvcc.NewConflict(uniqueStore(k), head, cl.StartTS(), cl.TxID()))
 		}
 		emu := c.x.lockEntity(p.def.Entity, id)
 		if err := w.takeCredits(ctx, c.x); err != nil {
@@ -274,7 +300,7 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 			return err
 		}
 		w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: key}
-		err := p.tree.InsertUnique(ctx, btree.Entry{Key: key, Flags: flags}, len(key)-idBytes, sc.check, &w.log)
+		err = p.tree.InsertUnique(ctx, btree.Entry{Key: key, Flags: flags}, len(key)-idBytes, sc.check, &w.log)
 		w.log.AbandonFill()
 		// A retry waits for the value stripe again: hold no credits there.
 		c.x.wal.ReleaseCredits(&w.credits)
@@ -305,29 +331,35 @@ func (c *Constraints) valueHash(sc *uniqueScratch) uint64 {
 	return maphash.Bytes(c.seed, sc.fold)
 }
 
+// uniqueStore is the conflict store a UNIQUE refusal on k is attributed to.
+func uniqueStore(k *Constraint) string {
+	if k.Entity == EntityRel {
+		return mvcc.StoreAdjacency
+	}
+	return mvcc.StoreNodeConstraint
+}
+
 // resolve gathers the candidates of sc.enc in k's index and classifies each
 // at the present state seen by me: it returns the violation of a holder, the
-// doom of a blocker, or nil with sc.ok holding the dead candidates.
-func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScratch, cl *mvcc.Claimant, me mvcc.Snapshot, v value.PropertyValue, id uint64) error {
+// mapped stamp of the first blocker (head, non-zero; the caller waits for it
+// or dooms), or zero and nil with sc.ok holding the dead candidates.
+func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScratch, me mvcc.Snapshot, v value.PropertyValue, id uint64) (head uint64, err error) {
 	if err := c.gather(ctx, k.Index, sc); err != nil {
-		return err
+		return 0, err
 	}
 	sc.ok = sc.ok[:0]
-	var (
-		blocked bool
-		head    uint64
-	)
+	blocked := false
 	for _, cand := range sc.cands {
 		if cand == id {
 			continue
 		}
 		st, ts, err := c.classify(ctx, k, sc, cand, me)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		switch st {
 		case uqHeld:
-			return &ConstraintError{Constraint: k, Value: v, EntityID: id, Holder: cand, Reason: ReasonDuplicate}
+			return 0, &ConstraintError{Constraint: k, Value: v, EntityID: id, Holder: cand, Reason: ReasonDuplicate}
 		case uqBlocked:
 			if !blocked {
 				blocked, head = true, ts
@@ -336,14 +368,7 @@ func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScra
 			sc.ok = append(sc.ok, cand)
 		}
 	}
-	if blocked {
-		store := mvcc.StoreNodeConstraint
-		if k.Entity == EntityRel {
-			store = mvcc.StoreAdjacency
-		}
-		return cl.Doom(mvcc.NewConflict(store, head, cl.StartTS(), cl.TxID()))
-	}
-	return nil
+	return head, nil
 }
 
 // classify resolves candidate id of k at the present state: its newest

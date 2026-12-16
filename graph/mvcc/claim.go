@@ -49,7 +49,13 @@ package mvcc
 // stamp claim costs no shared write at all.
 
 import (
+	"context"
+	"fmt"
+	"runtime"
 	"sync/atomic"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // Claimant is the write-claim state of one transaction of the paged engine:
@@ -174,4 +180,100 @@ func (t *CommitStatus) MayWait(head uint64) bool {
 	}
 	st, _ := t.Resolve(head)
 	return st == StatusAborting
+}
+
+// AwaitCommitting waits for the transaction head ([Conflict.HeadTS] of a
+// refusal of c's UNIQUE insert) to end, when head is committing
+// ([CommitStatus.Committing]): it runs no caller code and ends committed or
+// rolled back (sprint 382 D651; PostgreSQL _bt_doinsert waits with
+// XactLockTableWait and searches again). The caller re-resolves afterwards:
+// head committed is a violation, head rolled back frees the value.
+//
+// It reports ended, true once head committed or rolled back — at once when
+// it already had. A head whose rollback is running is waited for as well. It
+// returns false at once, waiting for nothing, when c has no txid, when head
+// is in flight and not committing, and when waiting would close a cycle of
+// committing transactions each waiting for another (the caller then dooms
+// with its conflict: the deadlock victim). It returns false after
+// [DefaultWaitBudget], ctx's error when ctx ends first, and an error
+// wrapping [ErrInvalidStamp] for a txid never minted.
+//
+// The caller must hold no latch, stripe or WAL credit: a committing
+// transaction may need them to finish. While it waits the edge c → head is
+// published on c's stream, so a committer that would wait for c sees the
+// cycle. The wait re-reads head's state, yielding briefly and then sleeping
+// with a doubling backoff from 1 µs to 256 µs.
+func (c *Claimant) AwaitCommitting(ctx context.Context, head uint64) (bool, error) {
+	t, waiter := c.status, c.TxID()
+	if waiter == 0 {
+		return false, nil
+	}
+	// head was in flight when the caller classified it; it may have ended
+	// since (resolve again at once), or moved from committing to its
+	// rollback (bounded, runs no caller code: wait for it as for a
+	// committing transaction).
+	switch st, _ := t.Resolve(head); st {
+	case StatusActive:
+		if !t.Committing(head) {
+			return false, nil
+		}
+	case StatusAborting:
+	case StatusInvalid:
+		return false, fmt.Errorf("%w: %#x", ErrInvalidStamp, head)
+	default:
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	t.setWaitsFor(waiter, head)
+	defer t.setWaitsFor(waiter, 0)
+	if t.waitCycle(waiter, head) {
+		metrics.IncCounter("lpg.mvcc.unique_commit_wait_cycles", 1)
+		return false, nil
+	}
+	metrics.IncCounter("lpg.mvcc.unique_commit_waits", 1)
+	deadline := time.Now().Add(DefaultWaitBudget)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	sleep := pollMinSleep
+	for i := 0; ; i++ {
+		switch st, _ := t.Resolve(head); st {
+		case StatusActive, StatusAborting:
+		case StatusInvalid:
+			return false, fmt.Errorf("%w: %#x", ErrInvalidStamp, head)
+		default:
+			return true, nil
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			metrics.IncCounter("lpg.mvcc.unique_commit_wait_timeouts", 1)
+			return false, nil
+		}
+		if i < pollSpins {
+			runtime.Gosched()
+			if err := ctx.Err(); err != nil {
+				metrics.IncCounter("lpg.mvcc.unique_commit_wait_cancels", 1)
+				return false, err
+			}
+			continue
+		}
+		d := min(sleep, deadline.Sub(now))
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			timer.Reset(d)
+		}
+		select {
+		case <-ctx.Done():
+			metrics.IncCounter("lpg.mvcc.unique_commit_wait_cancels", 1)
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+		sleep = min(2*sleep, pollMaxSleep)
+	}
 }

@@ -57,6 +57,9 @@ func (g *Graph[N, W]) WriteImplicit(ctx context.Context, fn func(BackendWriter[N
 		if err := fn(x); err != nil {
 			return err
 		}
+		if err := tx.MarkCommitting(); err != nil {
+			return err
+		}
 		return x.checkConstraints(ctx)
 	})
 }
@@ -838,7 +841,11 @@ func (x *lpgTx[N, W]) Commit(ctx context.Context) (uint64, error) {
 		return 0, ErrTxDone
 	}
 	x.ended = true
-	if err := x.checkConstraints(ctx); err != nil {
+	err := x.t.MarkCommitting()
+	if err == nil {
+		err = x.checkConstraints(ctx)
+	}
+	if err != nil {
 		return 0, errors.Join(err, x.t.Rollback(context.WithoutCancel(ctx)))
 	}
 	return x.t.CommitTS(ctx)
