@@ -31,7 +31,7 @@ const (
 // :AWARDED_TO entity; every municipality is :PART_OF one district.
 func procurementGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	tb.Cleanup(func() { _ = g.Close() })
 	must := func(err error) {
 		if err != nil {

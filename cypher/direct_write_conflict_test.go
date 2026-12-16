@@ -6,8 +6,8 @@ package cypher_test
 // Before the fix every case below acknowledged the direct write with nil and
 // then lost it when the peer rolled back: the peer's undo restored its
 // pre-image over a write the caller had been told succeeded (a dirty write).
-// The contract now is that the direct write refuses with
-// lpg.ErrDirectWriteConflict, changes nothing, and succeeds once the peer
+// The contract now is that the direct write refuses with a retryable
+// mvcc.ErrSerializationConflict, changes nothing, and succeeds once the peer
 // commits or rolls back. Each case asserts all three, and the exact final state
 // on both peer outcomes.
 
@@ -20,6 +20,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -61,29 +62,24 @@ func execTx(t *testing.T, tx *cypher.ExplicitTx, q string) {
 
 // nodeState renders everything a case can change on n1, so "the refused call
 // changed nothing" and "the final state is exact" are both one comparison.
-func nodeState(g *directGraph) string {
+func nodeState(t *testing.T, g *directGraph) string {
+	t.Helper()
 	k, hasK := g.NodeProperties("n1")["k"]
 	labels := g.NodeLabels("n1")
 	slices.Sort(labels)
-	id, _ := g.AdjList().Mapper().Lookup("n1")
+	_, exists := lpgtest.Project(t, g).Lookup("n1")
 	ks, _ := k.String()
-	return fmt.Sprintf("k=%v/%v labels=%v removed=%v", ks, hasK, labels, g.IsTombstoned(id))
+	return fmt.Sprintf("k=%v/%v labels=%v removed=%v", ks, hasK, labels, !exists)
 }
 
 func requireDirectConflict(t *testing.T, err error) {
 	t.Helper()
-	if !errors.Is(err, lpg.ErrDirectWriteConflict) {
-		t.Fatalf("direct write against a pending peer returned %v, want ErrDirectWriteConflict", err)
-	}
 	var c *mvcc.Conflict
 	if !errors.As(err, &c) || !c.ConcurrentWriter() {
 		t.Fatalf("refusal %v does not carry an in-flight *mvcc.Conflict", err)
 	}
 	if !errors.Is(err, mvcc.ErrSerializationConflict) {
 		t.Fatalf("refusal %v does not match mvcc.ErrSerializationConflict", err)
-	}
-	if errors.Is(err, lpg.ErrIndexedRawWrite) {
-		t.Fatalf("refusal %v is indistinguishable from ErrIndexedRawWrite", err)
 	}
 }
 
@@ -93,8 +89,13 @@ func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
 		peer   string
 		direct func(g *directGraph) error
 		// wantCommit and wantRollback are the exact final states after the peer
-		// commits or rolls back and the direct write is retried.
+		// commits or rolls back and the direct write is retried. A removed node
+		// reads as having no properties and no labels.
 		wantCommit, wantRollback string
+		// retryErrCommit, when set, is the error the retry must return after
+		// the peer commits: the committed peer write makes the direct write
+		// illegal, so it is refused and changes nothing.
+		retryErrCommit error
 	}{
 		{
 			name:         "property delete vs pending remove",
@@ -137,21 +138,28 @@ func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
 			name:         "node removal vs pending property set",
 			peer:         `MATCH (n {id:'1'}) SET n.k = 'peer'`,
 			direct:       func(g *directGraph) error { return g.RemoveNode("n1") },
-			wantCommit:   "k=peer/true labels=[L] removed=true",
-			wantRollback: "k=v/true labels=[L] removed=true",
+			wantCommit:   "k=/false labels=[] removed=true",
+			wantRollback: "k=/false labels=[] removed=true",
 		},
 		{
-			name:         "node removal vs pending relationship create",
-			peer:         `MATCH (a {id:'1'}) CREATE (a)-[:R]->(:Other)`,
-			direct:       func(g *directGraph) error { return g.RemoveNode("n1") },
-			wantCommit:   "k=v/true labels=[L] removed=true",
-			wantRollback: "k=v/true labels=[L] removed=true",
+			// The paged engine refuses to delete a node that still has a
+			// relationship (referential integrity), so once the peer's
+			// relationship is committed the retried removal is refused and n1
+			// survives intact.
+			name:           "node removal vs pending relationship create",
+			peer:           `MATCH (a {id:'1'}) CREATE (a)-[:R]->(:Other)`,
+			direct:         func(g *directGraph) error { return g.RemoveNode("n1") },
+			wantCommit:     "k=v/true labels=[L] removed=false",
+			wantRollback:   "k=/false labels=[] removed=true",
+			retryErrCommit: paged.ErrNodeHasRelationships,
 		},
 		{
-			name:         "property set vs pending node delete",
-			peer:         `MATCH (n {id:'1'}) DETACH DELETE n`,
-			direct:       func(g *directGraph) error { return g.SetNodeProperty("n1", "k", lpg.StringValue("direct")) },
-			wantCommit:   "k=direct/true labels=[] removed=true",
+			name:   "property set vs pending node delete",
+			peer:   `MATCH (n {id:'1'}) DETACH DELETE n`,
+			direct: func(g *directGraph) error { return g.SetNodeProperty("n1", "k", lpg.StringValue("direct")) },
+			// SetNodeProperty inserts the node when it is absent, so after the
+			// peer's committed delete the retry creates a fresh, unlabelled n1.
+			wantCommit:   "k=direct/true labels=[] removed=false",
 			wantRollback: "k=direct/true labels=[L] removed=false",
 		},
 	}
@@ -168,10 +176,10 @@ func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 				execTx(t, tx, c.peer)
-				before := nodeState(g)
+				before := nodeState(t, g)
 
 				requireDirectConflict(t, c.direct(g))
-				if got := nodeState(g); got != before {
+				if got := nodeState(t, g); got != before {
 					t.Fatalf("the refused direct write changed state: %s -> %s", before, got)
 				}
 
@@ -183,18 +191,23 @@ func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
 				if err != nil {
 					t.Fatalf("peer %s: %v", outcome, err)
 				}
-				// Retryable: once the peer has finished, the same call succeeds.
-				// A rolled-back peer's versions are withdrawn by the vacuum, which
-				// a reclaim drives to completion here.
-				g.ReclaimNow()
-				if err := c.direct(g); err != nil {
+				// Retryable: once the peer has finished, the same call is no
+				// longer a conflict. It succeeds, or returns retryErrCommit when
+				// the peer's committed write makes it illegal.
+				err = c.direct(g)
+				switch {
+				case commit && c.retryErrCommit != nil:
+					if !errors.Is(err, c.retryErrCommit) {
+						t.Fatalf("retry after the peer's %s: err = %v, want %v", outcome, err, c.retryErrCommit)
+					}
+				case err != nil:
 					t.Fatalf("retry after the peer's %s: %v", outcome, err)
 				}
 				want := c.wantRollback
 				if commit {
 					want = c.wantCommit
 				}
-				if got := nodeState(g); got != want {
+				if got := nodeState(t, g); got != want {
 					t.Fatalf("final state after peer %s and the retried direct write = %s, want %s",
 						outcome, got, want)
 				}
@@ -248,7 +261,6 @@ func TestDirectWrite_UntouchedObjectIsNotCapturedByAnOpenTransaction(t *testing.
 			if err != nil {
 				t.Fatalf("peer %s: %v", outcome, err)
 			}
-			g.ReclaimNow()
 			snap = g.BeginRead()
 			_, sawProp = g.ReadAt(snap).NodeProperties("n2")["x"]
 			sawLabel = g.ReadAt(snap).HasNodeLabel("n2", "D")
@@ -284,10 +296,11 @@ func edgeFixture(t *testing.T) (*directGraph, *cypher.Engine) {
 }
 
 // edgeState renders what an edge case can change on n1→n2.
-func edgeState(g *directGraph) string {
+func edgeState(t *testing.T, g *directGraph) string {
+	t.Helper()
 	k, hasK := g.EdgeProperties("n1", "n2")["k"]
 	ks, _ := k.String()
-	return fmt.Sprintf("edge=%v k=%v/%v", g.AdjList().HasEdge("n1", "n2"), ks, hasK)
+	return fmt.Sprintf("edge=%v k=%v/%v", lpgtest.HasEdge(t, g, "n1", "n2"), ks, hasK)
 }
 
 // TestDirectWrite_EdgeRefusesAPendingPeerWrite is the probe14 edge matrix
@@ -344,10 +357,10 @@ func TestDirectWrite_EdgeRefusesAPendingPeerWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 				execTx(t, tx, c.peer)
-				before := edgeState(g)
+				before := edgeState(t, g)
 
 				requireDirectConflict(t, c.direct(g))
-				if got := edgeState(g); got != before {
+				if got := edgeState(t, g); got != before {
 					t.Fatalf("the refused direct write changed state: %s -> %s", before, got)
 				}
 
@@ -359,7 +372,6 @@ func TestDirectWrite_EdgeRefusesAPendingPeerWrite(t *testing.T) {
 				if err != nil {
 					t.Fatalf("peer %s: %v", outcome, err)
 				}
-				g.ReclaimNow()
 				if err := c.direct(g); err != nil {
 					t.Fatalf("retry after the peer's %s: %v", outcome, err)
 				}
@@ -367,69 +379,11 @@ func TestDirectWrite_EdgeRefusesAPendingPeerWrite(t *testing.T) {
 				if commit {
 					want = c.wantCommit
 				}
-				if got := edgeState(g); got != want {
+				if got := edgeState(t, g); got != want {
 					t.Fatalf("final state after peer %s and the retried direct write = %s, want %s",
 						outcome, got, want)
 				}
 			})
 		}
-	}
-}
-
-// TestDirectWrite_ZeroViewReviveRefusesAPendingDelete is audit finding F6: a
-// revival through a WriteView over the zero WriteTx ran no check at all, so it
-// cleared the tombstone of a node a peer was deleting, and once the peer
-// committed the node's existence record said dead while the tombstone set said
-// alive. It now runs as a direct write (rmp #2947): refused, changing nothing,
-// while the delete is pending, and the delete's outcome stands either way.
-func TestDirectWrite_ZeroViewReviveRefusesAPendingDelete(t *testing.T) {
-	for _, commit := range []bool{true, false} {
-		outcome := "rollback"
-		if commit {
-			outcome = "commit"
-		}
-		t.Run(outcome, func(t *testing.T) {
-			g, eng := directFixture(t)
-			id, _ := g.AdjList().Mapper().Lookup("n1")
-			tx, err := eng.BeginTx(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			execTx(t, tx, `MATCH (n:L) DETACH DELETE n`)
-			if !g.IsTombstonedStored(id) {
-				t.Fatal("setup: the pending delete has not retired the node")
-			}
-
-			rerr := zeroViewRevive(g, "n1")
-			if !g.IsTombstonedStored(id) {
-				t.Error("a zero-view revival undid a pending delete")
-			}
-			if rerr != nil {
-				requireDirectConflict(t, rerr)
-			}
-
-			if commit {
-				err = tx.Commit()
-			} else {
-				err = tx.Rollback()
-			}
-			if err != nil {
-				t.Fatalf("peer %s: %v", outcome, err)
-			}
-			g.ReclaimNow()
-			snap := g.BeginRead()
-			exists := g.NodeExistsAsOf(id, snap)
-			g.EndRead(snap)
-			if exists == g.IsTombstoned(id) {
-				t.Fatalf("the existence record (exists=%v) and the tombstone set (tombstoned=%v) disagree",
-					exists, g.IsTombstoned(id))
-			}
-			if exists == commit {
-				t.Fatalf("after the delete's %s the node exists=%v", outcome, exists)
-			}
-			if !commit && !slices.Contains(g.NodeLabels("n1"), "L") {
-				t.Fatalf("after the delete's rollback the node lost its label: %v", g.NodeLabels("n1"))
-			}
-		})
 	}
 }

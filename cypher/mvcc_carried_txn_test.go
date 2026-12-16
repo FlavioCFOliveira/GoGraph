@@ -1,8 +1,8 @@
 package cypher_test
 
-// mvcc_carried_txn_test.go — rmp #2320's acceptance gates: the Cypher write path
-// CARRIES its transaction, so no write on it resolves a commit record through the
-// graph's ambient slot, and every version of one statement lands on ONE record.
+// mvcc_carried_txn_test.go — rmp #2320's acceptance gate: the Cypher write path
+// CARRIES its transaction, so every version of one statement lands on ONE
+// record.
 //
 // # Why these two assertions and not "the tests are green"
 //
@@ -14,18 +14,10 @@ package cypher_test
 // the damage (a statement split across two commit records) is only observable to a
 // reader that happens to snapshot between the two commit instants.
 //
-// So the gates assert the MECHANISM rather than a downstream symptom:
-//
-//   - TestWritePath_ResolvesNoCommitRecordThroughTheAmbientSlot counts ambient
-//     resolutions across a representative write surface and requires ZERO;
-//   - TestWritePath_OneStatementLandsOnOneCommitRecord plants a DECOY transaction
-//     on the slot and requires the statement to ignore it.
-//
-// Both fail against a build where the threading is bypassed. That the counter
-// moves when a write does resolve through the slot is pinned inside lpg by
-// TestWriteView_CarriesTheTransactionRatherThanResolvingIt, because no exported
-// write path resolves through the slot any more (rmp #2967); see
-// TestAmbientSlotGate_NoExportedWriteResolvesThroughTheSlot below.
+// TestWritePath_OneStatementLandsOnOneCommitRecord plants a DECOY transaction
+// and requires the statement to ignore it. The old engine's ambient-slot
+// resolution counter and its gates were deleted with that engine (rmp #3532):
+// the paged engine has no ambient slot.
 
 import (
 	"context"
@@ -37,134 +29,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
-
-// writeSurface is the set of statements the gates drive. It is deliberately broad
-// rather than minimal: the threading had to reach node labels, node properties,
-// node existence, the adjacency, the per-pair relationship type and the columnar
-// edge properties, and three of those (topology, per-slot type, columnar edge
-// property) had NO transaction-carrying form before this task because they write
-// through the adjacency rather than through a node-side store.
-var writeSurface = []string{
-	`CREATE (:Acct {id:'a', bal:100})`,
-	`CREATE (:Acct {id:'b', bal:100})`,
-	`MATCH (a:Acct {id:'a'}) SET a.bal = a.bal - 10, a.note = 'debited'`,
-	`MATCH (a:Acct {id:'a'}), (b:Acct {id:'b'}) CREATE (a)-[:PAID {amt:10}]->(b)`,
-	`MATCH (a:Acct {id:'a'})-[r:PAID]->(b:Acct {id:'b'}) SET r.amt = 11, r.ok = true`,
-	`MATCH (a:Acct {id:'a'}) SET a:Settled`,
-	`MATCH (a:Acct {id:'a'}) REMOVE a:Settled`,
-	`MATCH (a:Acct {id:'a'}) REMOVE a.note`,
-	`MERGE (c:Acct {id:'c'}) ON CREATE SET c.bal = 0`,
-	`MATCH (a:Acct {id:'a'})-[r:PAID]->() DELETE r`,
-	`MATCH (c:Acct {id:'c'}) DELETE c`,
-}
-
-// TestWritePath_ResolvesNoCommitRecordThroughTheAmbientSlot is acceptance
-// criterion 1: no write on the autocommit Cypher path resolves its commit record
-// through the graph's ambient slot.
-//
-// [lpg.Graph.AmbientVersionResolutions] counts exactly that resolution, and it is
-// counted on the ambient branch only — a threaded write never enters it — so the
-// assertion is a direct observation and the instrument costs the measured path
-// nothing.
-func TestWritePath_ResolvesNoCommitRecordThroughTheAmbientSlot(t *testing.T) {
-	g := lpgtest.StringFloat64(t)
-	eng := cypher.NewEngine(g)
-
-	before := g.AmbientVersionResolutions()
-	for _, q := range writeSurface {
-		r, err := eng.RunAny(context.Background(), q, nil)
-		if err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-		if err := drain(r); err != nil {
-			t.Fatalf("%s: drain: %v", q, err)
-		}
-	}
-	if n := g.AmbientVersionResolutions() - before; n != 0 {
-		t.Fatalf("the write path resolved %d version(s) through the ambient slot; "+
-			"every write must CARRY its transaction (rmp #2320). With two brackets open "+
-			"an ambient resolution adopts a concurrent transaction's commit record and "+
-			"splits one statement across two commit instants", n)
-	}
-}
-
-// TestAmbientSlotGate_NoExportedWriteResolvesThroughTheSlot is the gate's
-// companion: no write an exported API makes resolves its commit record through
-// the slot while an unrelated exclusive bracket is published on it. A direct
-// Go-API mutator runs as an implicit transaction of its own (rmp #2947), and a
-// raw adjacency write is its own transaction too (rmp #2967); either one joining
-// the bracket would be lost if the bracket aborted. A write made with NO bracket
-// open is not an ambient resolution either: it takes a fresh commit timestamp of
-// its own.
-//
-// The counter's liveness — that it MOVES when a write does resolve through the
-// slot, so a zero means "threaded" and not "the instrument is dead" — can no
-// longer be shown from outside lpg, because no exported write path resolves
-// through the slot. It is pinned inside lpg by
-// TestWriteView_CarriesTheTransactionRatherThanResolvingIt.
-func TestAmbientSlotGate_NoExportedWriteResolvesThroughTheSlot(t *testing.T) {
-	g := lpgtest.StringFloat64(t)
-
-	// Half one: no bracket open. An untransacted write is NOT an ambient
-	// resolution.
-	before := g.AmbientVersionResolutions()
-	mustSetProp(t, g, "n", 1)
-	mustSetProp(t, g, "n", 2)
-	if n := g.AmbientVersionResolutions() - before; n != 0 {
-		t.Fatalf("a write made outside any bracket counted %d ambient resolution(s); "+
-			"it resolves no transaction at all and must not be conflated with one that "+
-			"adopts a live transaction's record", n)
-	}
-
-	// Half two: a bracket IS open and the write does not carry it. This is the
-	// resolution rmp #2320 removed from the engine's write path, and the counter
-	// must see it. The bracket is EXCLUSIVE because only an exclusive bracket
-	// claims the ambient slot since rmp #2947; a shared one leaves an
-	// untransacted write untransacted.
-	open := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = g.ApplyAtomically(func() error {
-			close(open)
-			<-release
-			return nil
-		})
-	}()
-	<-open
-	before = g.AmbientVersionResolutions()
-	mustSetProp(t, g, "n", 3)
-	mustSetProp(t, g, "n", 4)
-	direct := g.AmbientVersionResolutions() - before
-	before = g.AmbientVersionResolutions()
-	if err := g.AdjList().AddEdge("n", "m", 1); err != nil {
-		t.Fatalf("raw AddEdge: %v", err)
-	}
-	got := g.AmbientVersionResolutions() - before
-	close(release)
-	<-done
-
-	if direct != 0 {
-		t.Fatalf("a direct write made while an unrelated bracket was open counted %d ambient "+
-			"resolution(s): it joined that bracket's transaction, so the bracket's abort "+
-			"would withdraw a write its caller was told had succeeded (rmp #2947)", direct)
-	}
-	if got != 0 {
-		t.Fatalf("a raw adjacency write made while an unrelated bracket was open counted %d "+
-			"ambient resolution(s): it joined that bracket's transaction, so the bracket's "+
-			"abort would lose a write its caller was told had succeeded (rmp #2967)", got)
-	}
-}
-
-// mustSetProp writes one node property through the direct Go API, which carries no
-// transaction.
-func mustSetProp(t *testing.T, g *lpg.Graph[string, float64], key string, v int64) {
-	t.Helper()
-	if err := g.SetNodeProperty(key, "v", lpg.Int64Value(v)); err != nil {
-		t.Fatalf("SetNodeProperty: %v", err)
-	}
-}
 
 // TestWritePath_OneStatementLandsOnOneCommitRecord is acceptance criterion 3, and
 // it is the assertion that actually reproduces the shipped defect's mechanism.
@@ -221,13 +85,9 @@ func TestWritePath_OneStatementLandsOnOneCommitRecord(t *testing.T) {
 		})
 	}()
 	<-decoyOpen
-	// A shared bracket does not claim the ambient slot (rmp #2947), so nothing
-	// can resolve through the decoy at all; the assertions below still prove the
-	// statement's own atomicity and visibility.
-	if g.AmbientWriteTx() != (lpg.WriteTx{}) {
-		t.Fatal("a shared write bracket claimed the ambient slot: a direct write made " +
-			"anywhere in the process would now join that transaction")
-	}
+	// A shared bracket does not claim an ambient slot, so nothing can resolve
+	// through the decoy at all; the assertions below prove the statement's own
+	// atomicity and visibility.
 	// Released exactly once however this test exits, so a failure cannot leak the
 	// bracket and wedge the package's remaining tests on the schema barrier.
 	released := false
@@ -306,7 +166,7 @@ func TestWritePath_OneStatementLandsOnOneCommitRecord(t *testing.T) {
 func soleNodeKey(t *testing.T, g *lpg.Graph[string, float64]) string {
 	t.Helper()
 	var keys []string
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		keys = append(keys, key)
 		return true
 	})

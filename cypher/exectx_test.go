@@ -25,7 +25,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // storelessEngineWithGraph builds a store-less engine over a fresh directed
@@ -48,17 +47,10 @@ func drainExec(t *testing.T, res *cypher.Result) error {
 	return err
 }
 
-// liveNodeCount counts non-tombstoned nodes in g.
-func liveNodeCount(g *lpg.Graph[string, float64]) int {
-	live := 0
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if realID, ok := g.AdjList().Mapper().Lookup(key); ok && !g.IsTombstonedStored(realID) {
-			_ = id
-			live++
-		}
-		return true
-	})
-	return live
+// liveNodeCount counts the nodes of g at its newest committed state.
+func liveNodeCount(t *testing.T, g *lpg.Graph[string, float64]) int {
+	t.Helper()
+	return int(lpgtest.Order(t, g))
 }
 
 // TestExplicitTx_Rollback_DurableAbsent is the #1280 atomic-rollback AC for the
@@ -66,7 +58,7 @@ func liveNodeCount(g *lpg.Graph[string, float64]) int {
 // must observe :Doomed ABSENT (nothing was made durable) and the live graph must
 // also be clean.
 func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
-	eng, g, w, dir := walEngineWithGraph(t)
+	eng, g, st := walEngineWithGraph(t)
 
 	tx, err := eng.BeginTx(context.Background())
 	if err != nil {
@@ -80,10 +72,10 @@ func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
 		t.Fatalf("drain CREATE: %v", derr)
 	}
 
-	// Before rollback the eager write IS visible in the live graph (read-uncommitted
-	// for readers — the documented isolation scope).
-	if n := liveNodeCount(g); n != 1 {
-		t.Fatalf("pre-rollback live node count = %d, want 1 (eager apply)", n)
+	// Before rollback the uncommitted write is NOT visible to a reader of the
+	// committed state: the paged engine isolates uncommitted writes.
+	if n := liveNodeCount(t, g); n != 0 {
+		t.Fatalf("pre-rollback committed node count = %d, want 0 (uncommitted write visible)", n)
 	}
 
 	if err := tx.Rollback(); err != nil {
@@ -91,27 +83,14 @@ func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
 	}
 
 	// (1) The live in-memory graph must be clean: the undo log unwound the CREATE.
-	if n := liveNodeCount(g); n != 0 {
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Errorf("post-rollback live node count = %d, want 0 (in-memory undo)", n)
 	}
 
-	// (2) A fresh recovery from the WAL must observe NO :Doomed node: the
-	// transaction never committed, so nothing was fsynced.
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	rres, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	got := 0
-	rres.Graph.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if realID, ok := rres.Graph.AdjList().Mapper().Lookup(key); ok && !rres.Graph.IsTombstoned(realID) {
-			got++
-		}
-		return true
-	})
-	if got != 0 {
+	// (2) A fresh recovery of the store must observe NO :Doomed node: the
+	// transaction never committed, so nothing was made durable.
+	st.Reopen()
+	if got := liveNodeCount(t, st.Graph()); got != 0 {
 		t.Errorf("recovered graph has %d live nodes, want 0 (durable rollback)", got)
 	}
 }
@@ -127,7 +106,7 @@ func TestExplicitTx_Rollback_StorelessUnchanged(t *testing.T) {
 	if err := runWrite(t, eng, "CREATE (:Seed {k:1})"); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if n := liveNodeCount(g); n != 1 {
+	if n := liveNodeCount(t, g); n != 1 {
 		t.Fatalf("after seed, live = %d, want 1", n)
 	}
 
@@ -145,8 +124,8 @@ func TestExplicitTx_Rollback_StorelessUnchanged(t *testing.T) {
 			t.Fatalf("drain[%d]: %v", i, derr)
 		}
 	}
-	if n := liveNodeCount(g); n != 3 {
-		t.Fatalf("mid-tx live = %d, want 3 (eager apply)", n)
+	if n := liveNodeCount(t, g); n != 1 {
+		t.Fatalf("mid-tx committed node count = %d, want 1 (uncommitted writes visible)", n)
 	}
 
 	if err := tx.Rollback(); err != nil {
@@ -154,7 +133,7 @@ func TestExplicitTx_Rollback_StorelessUnchanged(t *testing.T) {
 	}
 
 	// The two Tmp nodes are gone; the seeded node survives.
-	if n := liveNodeCount(g); n != 1 {
+	if n := liveNodeCount(t, g); n != 1 {
 		t.Errorf("post-rollback live = %d, want 1 (only the seed survives)", n)
 	}
 }
@@ -179,7 +158,7 @@ func TestExplicitTx_Commit_StorelessVisible(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	if n := liveNodeCount(g); n != 1 {
+	if n := liveNodeCount(t, g); n != 1 {
 		t.Errorf("post-commit live = %d, want 1", n)
 	}
 
@@ -203,8 +182,7 @@ func TestExplicitTx_Commit_StorelessVisible(t *testing.T) {
 // defect. What "write-write isolation" means under MVCC is that B cannot SEE A's
 // uncommitted work and that a genuine collision is REFUSED, not that B waits.
 func TestExplicitTx_WriteWriteIsolation_WALBacked(t *testing.T) {
-	eng, _, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, _, _ := walEngineWithGraph(t)
 	assertWriteWriteIsolation(t, eng)
 }
 
@@ -374,7 +352,7 @@ func TestExplicitTx_PanicMidStatementRollsBackAndReleases(t *testing.T) {
 
 	// (a) No node may carry touched/bad: the panic rolled the eager writes back
 	// inside the barrier.
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "touched"); ok {
 			t.Errorf("node %q still has touched after panic rollback", key)
 		}
@@ -465,10 +443,10 @@ func TestExplicitTx_PerStatementErrorKeepsTxOpen(t *testing.T) {
 	}
 
 	// Everything the transaction did is gone; only the two seeded Items remain.
-	if n := liveNodeCount(g); n != 2 {
+	if n := liveNodeCount(t, g); n != 2 {
 		t.Errorf("post-rollback live = %d, want 2 (only seeds survive)", n)
 	}
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "x"); ok {
 			t.Errorf("node %q still has x after rollback (partial SET not unwound)", key)
 		}
@@ -508,7 +486,7 @@ func TestExplicitTx_SequentialTransactionsRace(t *testing.T) {
 	go run("y")
 	wg.Wait()
 
-	if n := liveNodeCount(g); n != 2 {
+	if n := liveNodeCount(t, g); n != 2 {
 		t.Errorf("after two concurrent committed transactions, live = %d, want 2", n)
 	}
 }

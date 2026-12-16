@@ -87,7 +87,7 @@ func TestExplain_NoExec(t *testing.T) {
 				t.Fatalf("AddNode: %v", err)
 			}
 		}
-		before := g.AdjList().Order()
+		before := lpgtest.Order(t, g)
 		eng := cypher.NewEngine(g)
 
 		_, err := eng.Explain("MATCH (n) RETURN n", nil)
@@ -95,7 +95,7 @@ func TestExplain_NoExec(t *testing.T) {
 			t.Fatalf("Explain: %v", err)
 		}
 
-		after := g.AdjList().Order()
+		after := lpgtest.Order(t, g)
 		if after != before {
 			t.Errorf("Explain mutated graph: node count before=%d after=%d", before, after)
 		}

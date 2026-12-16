@@ -39,12 +39,7 @@ func TestCreate_MultiPattern_ThreePatterns(t *testing.T) {
 	assertCount(ctx, t, eng, `MATCH ()-[r:KNOWS]->() RETURN count(r) AS n`, 1)
 
 	// Both Person labels in the registry.
-	lid, ok := g.Registry().Lookup("Person")
-	if !ok {
-		t.Fatal("label Person not registered after CREATE")
-	}
-	bm := g.NodeIndex().Intersect(uint32(lid))
-	if bm.IsEmpty() {
+	if len(portILabelled(t, g, "Person")) == 0 {
 		t.Fatal("no Person nodes in index after CREATE")
 	}
 }

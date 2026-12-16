@@ -40,7 +40,7 @@ const (
 // (i+1), (i+2), ..., (i+degree) modulo the population.
 func seedExpandIntoGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	keys := make([]string, expandIntoNodes)
 	for i := 0; i < expandIntoNodes; i++ {
 		k := "n" + strconv.Itoa(i)
@@ -55,11 +55,8 @@ func seedExpandIntoGraph(b *testing.B) *lpg.Graph[string, float64] {
 	for i := 0; i < expandIntoNodes; i++ {
 		for d := 1; d <= expandIntoDegree; d++ {
 			j := (i + d) % expandIntoNodes
-			if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
+			if err := g.AddEdgeLabeled(keys[i], keys[j], 1.0, "K"); err != nil {
 				b.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(keys[i], keys[j], "K"); err != nil {
-				b.Fatal(err)
 			}
 		}
 	}

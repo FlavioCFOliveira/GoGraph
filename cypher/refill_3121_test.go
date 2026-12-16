@@ -40,10 +40,12 @@ import (
 const (
 	refillCreates      = 1000
 	refillBytesPerNode = 512
-	// refillMinIssued is larger than minIssued so that the cost of re-allocating
-	// the released slots (16 B per id before rmp #3121) stands well clear of the
-	// bound below.
-	refillMinIssued = 250_000
+	// refillMinIssued equals minIssued. It was 250 000, sized so the old
+	// engine's 16 B per released id stood clear of the bound; the paged engine
+	// (rmp #3532) has no mapper reverse table and draws ids about ten times
+	// slower, so the old target exceeded the cut's doubling cap under -race.
+	// The bound below still catches a retention of about 35 B per id or more.
+	refillMinIssued = 50_000
 	// refillBytesPerIssuedID is what one released id may still cost once new
 	// keys arrive. A released id costs nothing once the new keys start a shard's
 	// tail; the allowance leaves room for the tail pages the new keys open.
@@ -60,10 +62,9 @@ func TestRefillAfterLargeRollbackStaysSmall_3121(t *testing.T) {
 	eng := cypher.NewEngine(g)
 	const committed = 600
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 
 	before := liveHeap()
-	issued := cutUntilIssued(t, m, refillMinIssued, func(ctx context.Context) error {
+	issued := cutUntilIssued(t, g, refillMinIssued, func(ctx context.Context) error {
 		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
 	})
 	mustRun3119(t, eng, `UNWIND range(1, $n) AS i CREATE (:R {i: i})`, map[string]any{"n": refillCreates})

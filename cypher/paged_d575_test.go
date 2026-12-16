@@ -46,7 +46,7 @@ func openPagedD575(t *testing.T, seed ...string) (*cypher.Engine, func(cypher.En
 		d575Rows(t, eng, q)
 	}
 	with := func(opts cypher.EngineOptions) *cypher.Engine {
-		return cypher.NewEngineWithOptions(o.Paged().LPG(), opts)
+		return cypher.NewEngineWithOptions(o.Graph(), opts)
 	}
 	return eng, with
 }

@@ -1,19 +1,20 @@
-package cypher_test
+package cypher
 
 // plan_cache_ddl_window_test.go — rmp #2854.
 //
-// A plan-cache entry memoises paramTypes, which is inferred from the index
-// catalog while the entry is compiled. A DDL statement registers or drops an
-// index and then clears the plan cache. The question is whether a compilation
-// that read the catalog BEFORE the DDL can publish its entry AFTER the clear,
-// so that the pre-change inference survives the invalidation.
+// A plan-cache entry memoises paramTypes, which is inferred from the schema
+// while the entry is compiled: since D655 from the property-type constraints
+// ([constrainedPropKind]). A constraint statement registers or drops a
+// constraint and then clears the plan cache. The question is whether a
+// compilation that read the registry BEFORE the DDL can publish its entry AFTER
+// the clear, so that the pre-change inference survives the invalidation.
 //
-// The interleaving is forced without sleeps. A gated hash subscriber parks the
-// compiling goroutine inside the catalog read (hashIndexKind calls its
-// DistinctValues); the DDL runs to completion while it is parked; the
-// subscriber is then released and the compilation finishes. The verdict is
-// read from a SEQUENTIAL control engine that runs the same DDL and the same
-// query with no interleaving: the raced engine must give the same answer.
+// The interleaving is forced without sleeps. The engine's
+// paramTypeResolveHookForTest parks the compiling goroutine just before the
+// registry read; the DDL runs to completion while it is parked; the hook is then
+// released and the compilation finishes. The verdict is read from a SEQUENTIAL
+// control engine that runs the same DDL and the same query with no
+// interleaving: the raced engine must give the same answer.
 //
 // Layer: short. goleak-clean: the compiling goroutine is joined before return.
 
@@ -24,68 +25,68 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
-	ddlWindowQuery = "MATCH (n:P) WHERE n.name = $p RETURN n.name"
-	ddlWindowWait  = 10 * time.Second
+	ddlWindowQuery      = "MATCH (n:P) WHERE n.name = $p RETURN n.name"
+	ddlWindowWait       = 10 * time.Second
+	ddlWindowCreateType = "CREATE CONSTRAINT p_name_str FOR (n:P) REQUIRE n.name IS :: STRING"
+	ddlWindowDropType   = "DROP CONSTRAINT p_name_str"
 )
 
-// gatedHashSub is a string-keyed hash subscriber whose first DistinctValues
-// call after arm parks until release is closed. distinct is the population it
-// reports: 0 gives the parameter inference no signal, >0 proves String.
-type gatedHashSub struct {
-	armed    atomic.Bool
-	reached  chan struct{}
-	release  chan struct{}
-	distinct uint64
+// ddlGate parks the first registry read after arm until release is closed.
+type ddlGate struct {
+	armed   atomic.Bool
+	reached chan struct{}
+	release chan struct{}
 }
 
-func newGatedHashSub(distinct uint64) *gatedHashSub {
-	return &gatedHashSub{reached: make(chan struct{}), release: make(chan struct{}), distinct: distinct}
+func newDDLGate() *ddlGate {
+	return &ddlGate{reached: make(chan struct{}), release: make(chan struct{})}
 }
 
-func (s *gatedHashSub) Apply(index.Change)                           {}
-func (s *gatedHashSub) Kind() string                                 { return "hash" }
-func (s *gatedHashSub) LookupAppend(_ string, dst []uint64) []uint64 { return dst }
-
-func (s *gatedHashSub) DistinctValues() uint64 {
-	if s.armed.CompareAndSwap(true, false) {
-		close(s.reached)
-		<-s.release
+func (g *ddlGate) hook() {
+	if g.armed.CompareAndSwap(true, false) {
+		close(g.reached)
+		<-g.release
 	}
-	return s.distinct
 }
 
-func ddlWindowEngine(t *testing.T) (*cypher.Engine, *index.Manager) {
+// ddlWindowEngine returns a seeded engine whose parameter type inference calls
+// gate's hook; gate may be nil.
+func ddlWindowEngine(t *testing.T, gate *ddlGate) *Engine {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	eng := cypher.NewEngine(g)
-	res, err := eng.RunAny(context.Background(), "CREATE (:P {name: 'a'}), (:P {name: 'b'})", nil)
-	if err != nil {
-		t.Fatalf("seed: %v", err)
+	eng := NewEngine(g)
+	if gate != nil {
+		eng.paramTypeResolveHookForTest = gate.hook
 	}
-	_ = res.Close()
-	return eng, g.IndexManager()
+	ddlWindowExec(t, eng, "CREATE (:P {name: 'a'}), (:P {name: 'b'})")
+	return eng
 }
 
-func ddlWindowExec(t *testing.T, eng *cypher.Engine, stmt string) {
+func ddlWindowExec(t *testing.T, eng *Engine, stmt string) {
 	t.Helper()
 	res, err := eng.RunAny(context.Background(), stmt, nil)
 	if err != nil {
 		t.Fatalf("%s: %v", stmt, err)
 	}
-	_ = res.Close()
+	for res.Next() {
+	}
+	if err := res.Err(); err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
+	if err := res.Close(); err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
 }
 
 // ddlWindowVerdict runs the query with an INTEGER parameter and reports
 // whether the parameter type check rejected it.
-func ddlWindowVerdict(t *testing.T, eng *cypher.Engine) bool {
+func ddlWindowVerdict(t *testing.T, eng *Engine) bool {
 	t.Helper()
 	res, err := eng.Run(context.Background(), ddlWindowQuery, map[string]expr.Value{"p": expr.IntegerValue(1)})
 	if err == nil {
@@ -100,9 +101,10 @@ func ddlWindowVerdict(t *testing.T, eng *cypher.Engine) bool {
 }
 
 // raceCompileAgainstDDL starts the query on a cache miss, parks it inside the
-// catalog read, runs ddl to completion, releases the compile and joins it.
-func raceCompileAgainstDDL(t *testing.T, eng *cypher.Engine, gate *gatedHashSub, ddl string) {
+// registry read, runs ddl to completion, releases the compile and joins it.
+func raceCompileAgainstDDL(t *testing.T, eng *Engine, gate *ddlGate, ddl string) {
 	t.Helper()
+	eng.ClearPlanCache() // the query must compile, not hit a cached entry
 	gate.armed.Store(true)
 	done := make(chan struct{})
 	go func() {
@@ -115,9 +117,10 @@ func raceCompileAgainstDDL(t *testing.T, eng *cypher.Engine, gate *gatedHashSub,
 	select {
 	case <-gate.reached:
 	case <-time.After(ddlWindowWait):
+		gate.armed.Store(false)
 		close(gate.release)
 		<-done
-		t.Fatal("the compilation never read the gated index: the fixture does not reach the catalog read")
+		t.Fatal("the compilation never reached the registry read: the fixture does not drive the inference")
 	}
 	ddlWindowExec(t, eng, ddl)
 	close(gate.release)
@@ -129,62 +132,46 @@ func raceCompileAgainstDDL(t *testing.T, eng *cypher.Engine, gate *gatedHashSub,
 }
 
 func TestPlanCache_CompileOverlappingDDLDoesNotPublishStaleEntry(t *testing.T) {
-	t.Run("CREATE INDEX", func(t *testing.T) {
-		const ddl = "CREATE INDEX FOR (n:P) ON (n.name)"
-		// Control: the DDL, then the query, with no interleaving. The gated
-		// subscriber is registered here too, unarmed, so both engines hold the
-		// same catalog.
-		control, controlMgr := ddlWindowEngine(t)
-		if err := controlMgr.CreateIndex("gate_hash", newGatedHashSub(0)); err != nil {
-			t.Fatalf("register gate: %v", err)
-		}
+	t.Run("CREATE CONSTRAINT", func(t *testing.T) {
+		// Control: the DDL, then the query, with no interleaving.
+		control := ddlWindowEngine(t, nil)
 		if ddlWindowVerdict(t, control) {
-			t.Fatal("control premise: before the index the integer parameter must be accepted")
+			t.Fatal("control premise: before the constraint the integer parameter must be accepted")
 		}
-		ddlWindowExec(t, control, ddl)
+		ddlWindowExec(t, control, ddlWindowCreateType)
 		want := ddlWindowVerdict(t, control)
 		if !want {
-			t.Fatal("control premise: after CREATE INDEX over string data the integer parameter must be rejected")
+			t.Fatal("control premise: after IS :: STRING the integer parameter must be rejected")
 		}
 
-		eng, mgr := ddlWindowEngine(t)
-		gate := newGatedHashSub(0)
-		if err := mgr.CreateIndex("gate_hash", gate); err != nil {
-			t.Fatalf("register gate: %v", err)
-		}
-		raceCompileAgainstDDL(t, eng, gate, ddl)
+		gate := newDDLGate()
+		eng := ddlWindowEngine(t, gate)
+		raceCompileAgainstDDL(t, eng, gate, ddlWindowCreateType)
 		if got := ddlWindowVerdict(t, eng); got != want {
-			t.Fatalf("after CREATE INDEX the integer parameter is rejected=%v, want %v: a plan compiled "+
-				"from the pre-DDL catalog was published after the DDL cleared the plan cache", got, want)
+			t.Fatalf("after CREATE CONSTRAINT the integer parameter is rejected=%v, want %v: a plan compiled "+
+				"from the pre-DDL registry was published after the DDL cleared the plan cache", got, want)
 		}
 	})
 
-	t.Run("DROP INDEX", func(t *testing.T) {
-		const ddl = "DROP INDEX p_name_hash"
-		// The gated subscriber IS the index the DDL drops: while registered it
-		// proves the property String, once dropped nothing does.
-		control, controlMgr := ddlWindowEngine(t)
-		if err := controlMgr.CreateIndex("p_name_hash", newGatedHashSub(1)); err != nil {
-			t.Fatalf("register gate: %v", err)
-		}
+	t.Run("DROP CONSTRAINT", func(t *testing.T) {
+		control := ddlWindowEngine(t, nil)
+		ddlWindowExec(t, control, ddlWindowCreateType)
 		if !ddlWindowVerdict(t, control) {
-			t.Fatal("control premise: with the index the integer parameter must be rejected")
+			t.Fatal("control premise: with the constraint the integer parameter must be rejected")
 		}
-		ddlWindowExec(t, control, ddl)
+		ddlWindowExec(t, control, ddlWindowDropType)
 		want := ddlWindowVerdict(t, control)
 		if want {
-			t.Fatal("control premise: after DROP INDEX the integer parameter must be accepted")
+			t.Fatal("control premise: after DROP CONSTRAINT the integer parameter must be accepted")
 		}
 
-		eng, mgr := ddlWindowEngine(t)
-		gate := newGatedHashSub(1)
-		if err := mgr.CreateIndex("p_name_hash", gate); err != nil {
-			t.Fatalf("register gate: %v", err)
-		}
-		raceCompileAgainstDDL(t, eng, gate, ddl)
+		gate := newDDLGate()
+		eng := ddlWindowEngine(t, gate)
+		ddlWindowExec(t, eng, ddlWindowCreateType)
+		raceCompileAgainstDDL(t, eng, gate, ddlWindowDropType)
 		if got := ddlWindowVerdict(t, eng); got != want {
-			t.Fatalf("after DROP INDEX the integer parameter is rejected=%v, want %v: a plan compiled "+
-				"from the pre-DDL catalog was published after the DDL cleared the plan cache", got, want)
+			t.Fatalf("after DROP CONSTRAINT the integer parameter is rejected=%v, want %v: a plan compiled "+
+				"from the pre-DDL registry was published after the DDL cleared the plan cache", got, want)
 		}
 	})
 }

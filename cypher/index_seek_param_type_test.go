@@ -44,22 +44,18 @@ func TestIndexSeekParam_IntegerPropertyAcceptsIntegerParam(t *testing.T) {
 		{"Dave", 30},
 	}
 	g := buildAgeGraph(t, persons)
-	eng := cypher.NewEngine(g) // installs index.Manager on g
-	installAgeIndex(g)         // hash.Index[int64] named "age_hash"
+	eng := cypher.NewEngine(g)
+	installAgeIndex(t, eng)
 
 	const q = "MATCH (n:Person) WHERE n.age = $age RETURN n.name"
 	param := map[string]expr.Value{"age": expr.IntegerValue(30)}
 
-	// The planner must actually pick an index seek for this shape, otherwise the
-	// test would not exercise the seek path. Explain must be given the parameter
-	// value, since the seek can only resolve a bound parameter.
-	plan, err := eng.Explain(q, param)
-	if err != nil {
-		t.Fatalf("Explain: %v", err)
-	}
-	if !strings.Contains(plan, "NodeByIndexSeek") {
-		t.Fatalf("expected NodeByIndexSeek in plan; got:\n%s", plan)
-	}
+	// The in-memory engine's int64 hash seek is gone: on the paged engine a
+	// numeric equality is a range seek over the paged index, cost-gated by the
+	// label population, so this four-node fixture plans a label scan. The seek
+	// form of a parameterised integer equality is covered, with its plan, by
+	// TestNumericEqualitySeek_ParameterisedSeek; this test keeps the parameter
+	// type contract (rmp #1125, D655): an Integer parameter is never refused.
 
 	res, err := eng.Run(context.Background(), q, param)
 	if err != nil {
@@ -89,7 +85,7 @@ func TestIndexSeekParam_IntegerPropertyAcceptsIntegerParam(t *testing.T) {
 func TestIndexSeekParam_StringPropertyStillAcceptsStringParam(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(10, true) // string "name" hash index
+	_, eng := newPersonGraph(t, 10, true) // string "name" hash index
 
 	const q = "MATCH (n:Person) WHERE n.name = $name RETURN n"
 	param := map[string]expr.Value{"name": expr.StringValue("Alice")}
@@ -120,13 +116,16 @@ func TestIndexSeekParam_StringParamAgainstIntegerPropertyRejected(t *testing.T) 
 	persons := []personAgeEntry{{"Alice", 30}, {"Bob", 25}}
 	g := buildAgeGraph(t, persons)
 	eng := cypher.NewEngine(g)
-	installAgeIndex(g)
+	installAgeIndex(t, eng)
+	if err := drainWrite(eng.Run(context.Background(),
+		"CREATE CONSTRAINT person_age_int FOR (n:Person) REQUIRE n.age IS :: INTEGER", nil)); err != nil {
+		t.Fatalf("CREATE CONSTRAINT: %v", err)
+	}
 
-	// The int64 index proves n.age is Integer; a String parameter is a genuine
-	// type error and must be rejected — symmetric with TestRun_ParamTypeMismatch_Error,
-	// which rejects an Integer parameter against a String-keyed property. This
-	// engine deliberately surfaces a type-incompatible parameter as a typed
-	// error rather than silently matching nothing.
+	// The INTEGER type constraint proves n.age is Integer (D655); a String
+	// parameter is a genuine type error and must be rejected — symmetric with
+	// TestRun_ParamTypeMismatch_Error. The index alone proves nothing: a paged
+	// index holds values of every type.
 	_, err := eng.Run(context.Background(),
 		"MATCH (n:Person) WHERE n.age = $age RETURN n.name",
 		map[string]expr.Value{"age": expr.StringValue("30")})
@@ -151,7 +150,7 @@ func TestIndexSeekParam_LiteralTypeMismatchFallsBackToZeroRows(t *testing.T) {
 	persons := []personAgeEntry{{"Alice", 30}, {"Bob", 25}}
 	g := buildAgeGraph(t, persons)
 	eng := cypher.NewEngine(g)
-	installAgeIndex(g)
+	installAgeIndex(t, eng)
 
 	// A type-incompatible *literal* equality is not seen by the parameter type
 	// check. Per openCypher, n.age (Integer) = 'thirty' (String) is false, so
@@ -179,7 +178,7 @@ func TestIndexSeekParam_IntegerParamNotForcedString(t *testing.T) {
 	persons := []personAgeEntry{{"Alice", 30}}
 	g := buildAgeGraph(t, persons)
 	eng := cypher.NewEngine(g)
-	installAgeIndex(g)
+	installAgeIndex(t, eng)
 
 	_, err := eng.Run(context.Background(),
 		"MATCH (n:Person) WHERE n.age = $age RETURN n.name",

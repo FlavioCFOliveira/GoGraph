@@ -57,7 +57,7 @@ const (
 	// to this same control plan, where before #2657 only count(*) did.
 	lcPlanSerial = "Project\n" +
 		"└─ CountRows\n" +
-		"   └─ PagedNodeScan"
+		"   └─ NodeByLabelScan [Item]"
 )
 
 // buildLeanLabelGraph creates total nodes carrying `label`, with no properties

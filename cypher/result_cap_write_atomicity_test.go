@@ -26,14 +26,12 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // liveNodeCount (tombstone-aware, exectx_test.go) is the "0 nodes exist"
@@ -74,13 +72,8 @@ func TestRunInTx_RowCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
 		"UNWIND range(1, 8) AS i CREATE (n:Item {idx: i}) RETURN n",
 		cypher.ErrResultRowsExceeded)
 
-	if n := liveNodeCount(g); n != 0 {
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Fatalf("live graph holds %d nodes after a cap-tripped write, want 0 (partial commit)", n)
-	}
-	// The rollback must also revert the side-effect bookkeeping (#1282): a
-	// statement that kept nothing created nothing.
-	if na, nr, ea, er := g.SideEffectCounters(); na != 0 || nr != 0 || ea != 0 || er != 0 {
-		t.Errorf("side-effect counters = (na=%d nr=%d ea=%d er=%d), want all zero", na, nr, ea, er)
 	}
 }
 
@@ -95,59 +88,53 @@ func TestRunInTx_ByteCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
 		"UNWIND range(1, 8) AS i CREATE (n:Item {name: 'padding-padding-padding'}) RETURN n",
 		cypher.ErrResultBytesExceeded)
 
-	if n := liveNodeCount(g); n != 0 {
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Fatalf("live graph holds %d nodes after a byte-cap-tripped write, want 0 (partial commit)", n)
 	}
 }
 
 // TestRunInTx_RowCapTrip_RollsBackAtomically_WALBacked is the WAL-backed half
 // of the #1338 gate. Beyond the live-graph assertion, it proves DURABILITY was
-// never granted to the truncated statement: after closing the WAL writer, a
-// fresh recovery.Open of the directory must reconstruct an EMPTY graph. On the
-// pre-fix code CommitWALOnly fsynced the partial transaction, so recovery finds
-// the nodes and this test fails.
+// never granted to the truncated statement: after the store is reopened,
+// recovery must reconstruct only the follow-up node. On the pre-fix code
+// CommitWALOnly fsynced the partial transaction, so recovery found the nodes.
 func TestRunInTx_RowCapTrip_RollsBackAtomically_WALBacked(t *testing.T) {
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{Store: store, MaxResultRows: 3})
+	st := portINewStore(t, store.Options[string, float64]{})
+	g := st.Graph()
+	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 3})
+	t.Cleanup(func() { _ = eng.Close() })
 
 	runCappedWrite(t, eng,
 		"UNWIND range(1, 8) AS i CREATE (n:Item {idx: i}) RETURN n",
 		cypher.ErrResultRowsExceeded)
 
-	// (1) Live in-memory graph: the eager mutations were rolled back under the
-	// barrier, so nothing is visible.
-	if n := liveNodeCount(g); n != 0 {
+	// (1) Live graph: the eager mutations were rolled back, so nothing is
+	// visible.
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Fatalf("live graph holds %d nodes after a cap-tripped write, want 0 (partial commit)", n)
 	}
 
-	// (2) Durability: nothing was fsynced for the rolled-back statement. Close
-	// the writer (flushing any buffered frames a buggy commit would have
-	// appended) and recover from disk.
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	rec, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	if n := liveNodeCount(rec.Graph); n != 0 {
-		t.Fatalf("recovered graph holds %d nodes after a cap-tripped write, want 0 (partial write made durable)", n)
+	// (2) The writer was released: a follow-up write on the same engine must
+	// not deadlock.
+	done := make(chan error, 1)
+	go func() { done <- runWrite(t, eng, `CREATE (:Other {idx: 99})`) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("post-trip write: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("post-trip write deadlocked: the writer was not released")
 	}
 
-	// (3) The single-writer mutex was released inside the barrier: a follow-up
-	// write on the same engine must not deadlock. It fails (the WAL is closed)
-	// but must return promptly rather than block on Begin.
-	if err := runWrite(t, eng, `CREATE (:Item {idx: 99})`); err == nil {
-		t.Error("expected the post-trip write to fail on the closed WAL, got nil")
+	// (3) Durability: nothing was made durable for the rolled-back statement.
+	// Close the engine and reopen the store from disk.
+	if err := eng.Close(); err != nil {
+		t.Fatalf("eng.Close: %v", err)
+	}
+	st.Reopen()
+	if n := lpgtest.Order(t, st.Graph()); n != 1 {
+		t.Fatalf("recovered graph holds %d nodes after a cap-tripped write and one follow-up node, want 1 "+
+			"(partial write made durable)", n)
 	}
 }

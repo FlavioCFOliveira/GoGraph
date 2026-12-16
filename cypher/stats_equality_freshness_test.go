@@ -92,7 +92,7 @@ func seedMCVEngine(t *testing.T, hot, cold int) *Engine {
 // the RENDERING path does.
 func mcvEstimate(t *testing.T, e *Engine) (estimate, statsFallbackReason) {
 	t.Helper()
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	return statsEqualityEstimateInner(src, "Person", "grp",
 		expr.StringValue("hot"), resolveLabelPopulation(src, "Person"))
 }
@@ -165,7 +165,7 @@ func TestStatsEqualityFreshness_StaleMCVIsNotRenderedAsExact(t *testing.T) {
 
 	// Premise: the statistic really is stale by the counters it maintains. Without
 	// this the gates below could pass because no estimate was derivable at all.
-	st, ok := lookupStats(liveResolver(e), "Person", "grp")
+	st, ok := lookupStats(liveResolver(t, e), "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
 	}
@@ -244,7 +244,7 @@ func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
 		}
 	}
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
@@ -282,7 +282,7 @@ func TestStatsEqualityFreshness_EmptiedLabelDemotesAndNamesTheReason(t *testing.
 		t.Fatalf("REMOVE label: %v", err)
 	}
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
@@ -318,7 +318,7 @@ func TestStatsEqualityFreshness_DemotionIsCountedAndNamed(t *testing.T) {
 	cmetrics.SetBackend(probe)
 	defer cmetrics.SetBackend(nil)
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	if got := statsEqualityEstimate(src, "Person", "grp", expr.StringValue("hot")); got.source != estFallback {
 		t.Fatalf("the provider returned %v, want %v; there is no demotion to count",
 			got.source, estFallback)
@@ -367,7 +367,7 @@ func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := seedMCVEngine(t, 1000, 400)
 			tc.dirty(t, e)
-			src := liveResolver(e)
+			src := liveResolver(t, e)
 			drain := labelCardinalityEstimate(src, "Person")
 			bare := statsEqualityEstimateWith(src, "Person", "grp",
 				expr.StringValue("hot"), populationFromDrain(drain))
@@ -395,7 +395,7 @@ func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
 func TestStatsEqualityFreshness_NaNLiteralSurvivesStaleness(t *testing.T) {
 	e := seedMCVEngine(t, 1000, 400)
 	dirtyByReplacingGrp(t, e, 990)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 
 	scan := &ir.NodeByLabelScan{NodeVar: "p", Label: "Person"}
 	sel := &ir.Selection{Child: scan, PredicateExpr: &ast.BinaryOp{

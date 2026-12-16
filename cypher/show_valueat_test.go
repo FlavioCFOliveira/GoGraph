@@ -18,14 +18,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func showFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	g.SetIndexManager(index.NewManager())
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:P {name: 'x'})`,

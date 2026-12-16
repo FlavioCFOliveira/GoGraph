@@ -9,7 +9,6 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -17,31 +16,19 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-// newWALStoreEngine returns a WAL-backed engine and the underlying WAL writer.
-// The wal.Writer is registered for Close via t.Cleanup so individual tests do
-// not have to track it.
-func newWALStoreEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *wal.Writer) {
+// newWALStoreEngine returns an engine over a fresh durable paged store, its
+// graph, and the store; both are closed when the test ends.
+func newWALStoreEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store), g, w
+	o, eng := portIOpenTemp(t, nil)
+	return eng, o.Graph(), o
 }
 
 // drainOK runs query through eng.RunInTx, drains the result, and returns the
@@ -80,11 +67,11 @@ func TestNewEngineWithStore_HappyPath_CreateNode(t *testing.T) {
 	drainOK(t, eng, `CREATE (n:Person {name: "Alice"})`)
 
 	// Underlying graph reflects the write.
-	if _, ok := g.AdjList().Mapper().Lookup("Person:1"); ok {
+	if _, ok := lpgtest.Project(t, g).Lookup("Person:1"); ok {
 		t.Fatal("unexpected synthetic key Person:1")
 	}
 	// At least one node exists.
-	if g.AdjList().MaxNodeID() == 0 {
+	if lpgtest.Order(t, g) == 0 {
 		t.Fatal("expected at least one node in the graph after CREATE")
 	}
 
@@ -100,11 +87,7 @@ func TestNewEngineWithStore_HappyPath_CreateNode(t *testing.T) {
 // DDL works without preconfiguration.
 func TestNewEngineWithStore_InstallsIndexManager(t *testing.T) {
 	t.Parallel()
-	eng, g, _ := newWALStoreEngine(t)
-
-	if g.IndexManager() == nil {
-		t.Fatal("IndexManager must be installed by NewEngineWithStore")
-	}
+	eng, _, _ := newWALStoreEngine(t)
 
 	// Issue DDL through the engine to confirm the manager is usable.
 	res, err := eng.Run(context.Background(), `CREATE INDEX idx_name FOR (n:Person) ON (n.name)`, nil)
@@ -128,8 +111,8 @@ func TestWALMutator_FullMutationSurface(t *testing.T) {
 	t.Run("AddNode_AddEdge", func(t *testing.T) {
 		eng, g, _ := newWALStoreEngine(t)
 		drainOK(t, eng, `CREATE (a:Person)-[:KNOWS]->(b:Person)`)
-		if g.AdjList().MaxNodeID() < 2 {
-			t.Fatalf("expected >=2 nodes, got MaxNodeID=%d", g.AdjList().MaxNodeID())
+		if n := lpgtest.Order(t, g); n < 2 {
+			t.Fatalf("expected >=2 nodes, got %d", n)
 		}
 	})
 
@@ -310,14 +293,15 @@ func TestResult_Close_ErrorPathRollsBack(t *testing.T) {
 // TestRunInTx_WAL_ParamTypeError verifies that RunInTx on a WAL-backed engine
 // surfaces a sema.ParamTypeError before any transaction is opened — so the
 // store mutex is never acquired and a follow-up RunInTx works immediately.
-// An index is installed so the resolver has an authoritative String signal for
-// (Person, name); without it the type is unknown and the param would be accepted.
+// A property-type constraint gives the resolver its String signal for
+// (Person, name) (D655); without it the type is unknown and the param would be
+// accepted.
 func TestRunInTx_WAL_ParamTypeError(t *testing.T) {
 	t.Parallel()
-	eng, g, _ := newWALStoreEngine(t)
+	eng, _, _ := newWALStoreEngine(t)
 
 	drainOK(t, eng, `CREATE (n:Person {name: "seed"})`)
-	installPersonNameIndex(g) // String hash index proves n.name is KindString.
+	drainOK(t, eng, `CREATE CONSTRAINT person_name_str FOR (n:Person) REQUIRE n.name IS :: STRING`)
 
 	params := map[string]expr.Value{"p": expr.IntegerValue(99)}
 	_, err := eng.RunInTx(context.Background(), `MATCH (n:Person) WHERE n.name = $p RETURN n`, params)

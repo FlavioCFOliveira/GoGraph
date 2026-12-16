@@ -37,9 +37,13 @@ import (
 // newGoAPIReciprocalEngine builds Persons A, B, C and three KNOWS edges through
 // the Go API, in this order:
 //
-//	A->B {tag:'AB'}  (handle 1)
-//	B->A {tag:'BA'}  (handle 2)
-//	B->C {tag:'BC'}  (handle 3)
+//	A->B {tag:'AB'}
+//	B->A {tag:'BA'}
+//	B->C {tag:'BC'}
+//
+// The relationship ids are assigned by the engine and are not deterministic
+// (rmp FINDING 5763); the expectations name them by tag ({AB}, {BA}, {BC}) and
+// [expectRelRows] renders the ids read back from the graph.
 //
 // A->B / B->A are the reciprocal pair; B->C is the non-reciprocal control and
 // the tail a variable-length hop continues along.
@@ -57,16 +61,9 @@ func newGoAPIReciprocalEngine(t *testing.T) *cypher.Engine {
 			t.Fatalf("SetNodeProperty(%q): %v", k, err)
 		}
 	}
-	for i, e := range [][2]string{{"A", "B"}, {"B", "A"}, {"B", "C"}} {
-		h, err := g.AddEdgeH(e[0], e[1], 1)
-		if err != nil {
-			t.Fatalf("AddEdgeH(%s,%s): %v", e[0], e[1], err)
-		}
-		if h != uint64(i+1) {
-			t.Fatalf("AddEdgeH(%s,%s) handle = %d, want %d", e[0], e[1], h, i+1)
-		}
-		if err := g.SetEdgeLabel(e[0], e[1], "KNOWS"); err != nil {
-			t.Fatal(err)
+	for _, e := range [][2]string{{"A", "B"}, {"B", "A"}, {"B", "C"}} {
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, "KNOWS"); err != nil {
+			t.Fatalf("AddEdgeLabeled(%s,%s): %v", e[0], e[1], err)
 		}
 		if err := g.SetEdgeProperty(e[0], e[1], "tag", lpg.StringValue(e[0]+e[1])); err != nil {
 			t.Fatalf("SetEdgeProperty(%s,%s): %v", e[0], e[1], err)
@@ -127,10 +124,11 @@ func collectPaths(t *testing.T, eng *cypher.Engine, query string) []string {
 }
 
 // Each pattern below is paired with the relationships its rows must render, in
-// "id tag start end" form. The reverse and undirected hops are the defect's
+// "id tag start end" form, the id written as the {TAG} placeholder of
+// [expectRelRows]. The reverse and undirected hops are the defect's
 // surface; the forward hop is the control for the expression routes and, on
-// the RETURN p route, a failing case of its own (rmp #2875: handle 1 read as
-// CSR position 1 is the edge B->A).
+// the RETURN p route, a failing case of its own (rmp #2875: the A->B handle read
+// as a CSR position named the edge B->A).
 //
 // varlen marks the cases whose path ends in a variable-length hop. An
 // expression reading such a path straight after its MATCH currently yields null
@@ -144,37 +142,37 @@ var namedPathReciprocalCases = []struct {
 	{
 		"forward",
 		`MATCH p=(a:Person {name:'A'})-[:KNOWS]->(b:Person {name:'B'})`,
-		[]string{"1 AB A B"},
+		[]string{"{AB} AB A B"},
 		false,
 	},
 	{
 		"reverse",
 		`MATCH p=(a:Person {name:'A'})<-[:KNOWS]-(b:Person {name:'B'})`,
-		[]string{"2 BA B A"},
+		[]string{"{BA} BA B A"},
 		false,
 	},
 	{
 		"undirected",
 		`MATCH p=(a:Person {name:'A'})-[:KNOWS]-(b:Person {name:'B'})`,
-		[]string{"1 AB A B", "2 BA B A"},
+		[]string{"{AB} AB A B", "{BA} BA B A"},
 		false,
 	},
 	{
 		"leading-forward-then-varlen",
 		`MATCH p=(a:Person {name:'A'})-[:KNOWS]->(b:Person {name:'B'})-[:KNOWS*1..1]->(c:Person {name:'C'})`,
-		[]string{"1 AB A B | 3 BC B C"},
+		[]string{"{AB} AB A B | {BC} BC B C"},
 		true,
 	},
 	{
 		"leading-reverse-then-varlen",
 		`MATCH p=(a:Person {name:'A'})<-[:KNOWS]-(b:Person {name:'B'})-[:KNOWS*1..1]->(c:Person {name:'C'})`,
-		[]string{"2 BA B A | 3 BC B C"},
+		[]string{"{BA} BA B A | {BC} BC B C"},
 		true,
 	},
 	{
 		"leading-undirected-then-varlen",
 		`MATCH p=(a:Person {name:'A'})-[:KNOWS]-(b:Person {name:'B'})-[:KNOWS*1..1]->(c:Person {name:'C'})`,
-		[]string{"1 AB A B | 3 BC B C", "2 BA B A | 3 BC B C"},
+		[]string{"{AB} AB A B | {BC} BC B C", "{BA} BA B A | {BC} BC B C"},
 		true,
 	},
 }
@@ -184,10 +182,13 @@ var namedPathReciprocalCases = []struct {
 // builder's leading hop (rmp #2874).
 func TestNamedPathReciprocal_ReturnPath(t *testing.T) {
 	eng := newGoAPIReciprocalEngine(t)
+	ids := reciprocalRelIDs(t, eng)
 	for _, tc := range namedPathReciprocalCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := collectPaths(t, eng, tc.match+` RETURN p`)
-			assertRows(t, tc.name, got, tc.want)
+			want := expectRelRows(t, ids, false, tc.want...)
+			sort.Strings(want)
+			assertRows(t, tc.name, got, want)
 		})
 	}
 }
@@ -199,6 +200,7 @@ func TestNamedPathReciprocal_ReturnPath(t *testing.T) {
 // the pattern variables.
 func TestNamedPathReciprocal_PathExpression(t *testing.T) {
 	eng := newGoAPIReciprocalEngine(t)
+	ids := reciprocalRelIDs(t, eng)
 	for _, tc := range namedPathReciprocalCases {
 		t.Run(tc.name, func(t *testing.T) {
 			q := tc.match
@@ -210,7 +212,7 @@ func TestNamedPathReciprocal_PathExpression(t *testing.T) {
 			got := collectRowStrings(t, eng, q, "rid", "tag", "sn", "en")
 			sort.Strings(got)
 			var want []string
-			for _, w := range tc.want {
+			for _, w := range expectRelRows(t, ids, false, tc.want...) {
 				want = append(want, strings.Split(w, " | ")...)
 			}
 			sort.Strings(want)

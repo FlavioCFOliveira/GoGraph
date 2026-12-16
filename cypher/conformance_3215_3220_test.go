@@ -34,7 +34,7 @@ func TestWriteThroughAliasIsVisible_3215(t *testing.T) {
 		{"CREATE ()-[r:T]->() WITH r UNWIND [r] AS z SET z.p = 4 RETURN r.p AS v", "v", expr.IntegerValue(4)},
 	}
 	for _, tc := range cases {
-		eng := newEngine3040()
+		eng := newEngine3040(t)
 		if got := singleValue3040(t, eng, tc.q, tc.col); !sameValue3040(got, tc.want) {
 			t.Errorf("%s = %v, want %v", tc.q, got, tc.want)
 		}
@@ -53,7 +53,7 @@ func TestDeleteTargetKinds_3216(t *testing.T) {
 		"CALL { RETURN 2 AS x } DETACH DELETE x",
 	}
 	for _, q := range invalid {
-		eng := newEngine3040()
+		eng := newEngine3040(t)
 		mustRun3040(t, eng, "UNWIND range(1, 5) AS i CREATE (:V {i: i})")
 		if _, _, err := run3040(t, eng, q); err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
 			t.Errorf("%s: error %v, want InvalidArgumentType", q, err)
@@ -73,7 +73,7 @@ func TestDeleteTargetKinds_3216(t *testing.T) {
 		{"CREATE p = ()-[:T]->() WITH p DETACH DELETE head([p])", 0, 0},
 	}
 	for _, tc := range valid {
-		eng := newEngine3040()
+		eng := newEngine3040(t)
 		mustRun3040(t, eng, tc.q)
 		if got := singleValue3040(t, eng, "MATCH (n) RETURN count(n) AS c", "c"); !sameValue3040(got, expr.IntegerValue(tc.nodes)) {
 			t.Errorf("%s: %v nodes left, want %d", tc.q, got, tc.nodes)
@@ -95,7 +95,7 @@ func TestMergeNamedPath_3217(t *testing.T) {
 		{"(a:A2)-[:R]->(:B)-[:S]->(:C)", `["A2", "B", "C"]`, `["R", "S"]`},
 		{"(a:A3)<-[:R]-(:B)-[:S]->(:C)-[:R]->(:D)", `["A3", "B", "C", "D"]`, `["R", "S", "R"]`},
 	}
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	for _, tc := range cases {
 		q := "MERGE p = " + tc.pattern + " RETURN length(p) AS l, [x IN nodes(p) | labels(x)[0]] AS ns, [r IN relationships(p) | type(r)] AS ts"
 		// The first run creates the pattern, the second matches it.
@@ -126,7 +126,7 @@ func TestMergeNamedPath_3217(t *testing.T) {
 
 func TestDigitLedWordIsNotAName_3219(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	for _, q := range []string{"RETURN 1f", "RETURN 1abc", "RETURN 1d AS x", "RETURN 1e", "RETURN 0f"} {
 		_, _, err := run3040(t, eng, q)
 		if err == nil || !strings.Contains(err.Error(), "invalid number literal") {
@@ -150,7 +150,7 @@ func TestDigitLedWordIsNotAName_3219(t *testing.T) {
 
 func TestSetSubscriptedPropertyTarget_3220(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE ({i: 1})")
 	for _, tc := range []struct {
 		q    string

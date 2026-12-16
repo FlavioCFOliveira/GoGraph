@@ -86,7 +86,7 @@ func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := NewEngine(g)
-	stored := g.ReadAt(nil).EdgeLabels("h", "t")
+	stored := g.EdgeLabels("h", "t")
 	if len(stored) != 2 {
 		t.Fatalf("fixture stored %v, want two types on the pair", stored)
 	}

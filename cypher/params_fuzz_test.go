@@ -578,7 +578,7 @@ func FuzzParams(f *testing.F) {
 	// target exercises the engine even when the corpus directory is absent.
 	f.Add([]byte{11, 3, 2, 0, 0, 0, 0, 0, 0, 0, 1, 8, 2, 'h', 'i', 9, 0x07, 0xea, 6, 14, 10, 11, 12, 0, 0, 0, 0, 0})
 
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(f)
 	eng := cypher.NewEngine(g)
 	f.Cleanup(func() { _ = eng.Close() }) // in-memory graph: Close releases nothing durable
 

@@ -40,34 +40,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // lostRmEngine builds an engine on the named wiring and runs setup, each
 // statement in its own autocommit transaction.
 func lostRmEngine(t *testing.T, walBacked bool, setup ...string) *cypher.Engine {
 	t.Helper()
-	g := lpgtest.StringFloat64(t)
 	var eng *cypher.Engine
 	if walBacked {
-		wr, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = wr.Close() })
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
+		_, eng = portIOpenTemp(t, nil)
 	} else {
-		eng = cypher.NewEngine(g)
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
 	}
 	for _, q := range setup {
 		if err := lostRmAutocommit(eng, q); err != nil {

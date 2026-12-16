@@ -17,13 +17,11 @@ import (
 //	n.prop = $name   or   $name = n.prop
 //
 // The query text alone does not reveal the type of n.prop: it depends on the
-// data stored under that property. The only authoritative, declared type signal
-// the engine has is an index on (label, prop) — an int64 hash index proves the
-// property is Integer, a string hash index proves String, and so on. Callers
-// supply a PropTypeResolver that maps (label, prop) to the indexed key kind;
-// only when the resolver returns ok=true is the parameter recorded. Parameters
-// whose type cannot be determined are omitted from the map and thus accepted
-// unconditionally by CheckParams.
+// data stored under that property. Callers supply a PropTypeResolver that maps
+// (label, prop) to a kind declared by the schema (the engine uses a
+// property-type constraint, D655); only when the resolver returns ok=true is
+// the parameter recorded. Parameters whose type cannot be determined are
+// omitted from the map and thus accepted unconditionally by CheckParams.
 //
 // Callers use the returned map with CheckParams to validate that the params map
 // supplied at Run time is type-compatible before query execution.
@@ -46,8 +44,8 @@ func (e *ParamTypeError) Error() string {
 }
 
 // PropTypeResolver returns the declared expr.Kind of a (nodeLabel, property)
-// pair when an authoritative type signal exists for it — in practice, an index
-// whose key type is known. label is empty when the property is read from an
+// pair when an authoritative type signal exists for it — in practice, a
+// property-type constraint. label is empty when the property is read from an
 // unlabelled scan. ok is false when no type is known, in which case the caller
 // keeps its conservative default.
 //
@@ -170,7 +168,10 @@ func recordParam(out map[string]expr.Kind, name, label, prop string, resolve Pro
 // mismatch found, or nil when all checked parameters are type-compatible.
 //
 // Parameters present in params but absent from inferred are silently accepted
-// (they may be referenced in positions the pass does not yet analyse).
+// (they may be referenced in positions the pass does not yet analyse). An
+// INTEGER and a FLOAT are compatible with each other: openCypher numeric
+// equality is cross-type (5 = 5.0 is true), so neither can be refused for the
+// other.
 func CheckParams(inferred map[string]expr.Kind, params map[string]expr.Value) error {
 	for name, wantKind := range inferred {
 		v, ok := params[name]
@@ -182,8 +183,8 @@ func CheckParams(inferred map[string]expr.Kind, params map[string]expr.Value) er
 			// NULL is compatible with any expected type per Cypher three-valued logic.
 			continue
 		}
-		if v.Kind() != wantKind {
-			return &ParamTypeError{Name: name, Expected: wantKind, Got: v.Kind()}
+		if got := v.Kind(); got != wantKind && (!isNumericKind(got) || !isNumericKind(wantKind)) {
+			return &ParamTypeError{Name: name, Expected: wantKind, Got: got}
 		}
 	}
 	return nil
@@ -497,3 +498,6 @@ func sortStrings(s []string) {
 		s[j+1] = key
 	}
 }
+
+// isNumericKind reports whether k is INTEGER or FLOAT.
+func isNumericKind(k expr.Kind) bool { return k == expr.KindInteger || k == expr.KindFloat }

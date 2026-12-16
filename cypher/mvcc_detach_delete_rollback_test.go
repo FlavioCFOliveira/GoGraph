@@ -36,6 +36,7 @@ package cypher_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"testing"
@@ -43,6 +44,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -68,16 +70,17 @@ func detachRollbackEdges(t *testing.T, eng *cypher.Engine) []string {
 	return out
 }
 
-// detachRollbackRawEdges reads the PHYSICAL adjacency, bypassing every query and
-// snapshot path — this is what `search/` traverses and what `AdjList().Size()`
-// counts.
+// detachRollbackRawEdges reads the committed adjacency through the CSR
+// projection, bypassing every query path — this is what `search/` traverses.
+// (The paged engine has no physical layer distinct from its committed state.)
 func detachRollbackRawEdges(t *testing.T, g *lpg.Graph[string, float64]) []string {
 	t.Helper()
-	a := g.AdjList()
+	p := lpgtest.Project(t, g)
 	out := []string{}
-	for id := graph.NodeID(0); id <= a.MaxNodeID(); id++ {
-		nbs, _ := a.LoadEntry(id)
-		for _, dst := range nbs {
+	var ids []graph.NodeID
+	portIWalk(t, g, func(id graph.NodeID, _ string) bool { ids = append(ids, id); return true })
+	for _, id := range ids {
+		for dst := range p.CSR.NeighboursByID(id) {
 			out = append(out, fmt.Sprintf("%s->%s",
 				detachRollbackName(g, id), detachRollbackName(g, dst)))
 		}
@@ -124,6 +127,10 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
 					if err != nil {
 						t.Fatalf("begin A: %v", err)
 					}
+					// A failed assertion must not leave a transaction open for
+					// the graph's close to wait on; Rollback of a finished
+					// transaction is a no-op error.
+					t.Cleanup(func() { _ = txA.Rollback() })
 					if _, err := txA.ExecAny(
 						"MATCH (x:P {n:'X'}),(z:P {n:'Z'}) CREATE (x)-[:K]->(z)", nil); err != nil {
 						t.Fatalf("A create: %v", err)
@@ -132,8 +139,12 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
 					if err != nil {
 						t.Fatalf("begin B: %v", err)
 					}
-					if _, err := txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); err != nil {
-						t.Fatalf("B detach delete: %v", err)
+					t.Cleanup(func() { _ = txB.Rollback() })
+					// The paged engine refuses the second writer at the
+					// statement (first-writer-wins): B's sweep meets A's
+					// uncommitted arc on X's adjacency and changes nothing.
+					if _, err := txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); !errors.Is(err, mvcc.ErrSerializationConflict) {
+						t.Fatalf("B detach delete over A's uncommitted arc: err = %v, want mvcc.ErrSerializationConflict", err)
 					}
 
 					finishA := func() {
@@ -149,11 +160,14 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
 					}
 					finishB := func() {
 						if bCommits {
-							// B lost the race on X's adjacency; it must be told so
-							// rather than reporting a delete it never performed.
-							if err := txB.Commit(); err == nil {
-								t.Fatal("B committed a DETACH DELETE that was refused " +
-									"on the adjacency: the delete is silently lost")
+							// B's refused statement poisoned it: it must be told
+							// so rather than report a delete it never performed,
+							// and only Rollback ends it.
+							if err := txB.Commit(); !errors.Is(err, cypher.ErrTxPoisoned) {
+								t.Fatalf("B commit after its refused DETACH DELETE: err = %v, want cypher.ErrTxPoisoned", err)
+							}
+							if err := txB.Rollback(); err != nil {
+								t.Fatalf("B rollback after the refused commit: %v", err)
 							}
 							return
 						}
@@ -186,7 +200,7 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
 					if got := detachRollbackRawEdges(t, g); fmt.Sprint(got) != fmt.Sprint(wantRaw) {
 						t.Errorf("raw adjacency = %v, want %v", got, wantRaw)
 					}
-					if got, want := g.AdjList().Size(), uint64(len(wantRaw)); got != want {
+					if got, want := lpgtest.Size(t, g), uint64(len(wantRaw)); got != want {
 						t.Errorf("AdjList().Size() = %d, want %d", got, want)
 					}
 				})

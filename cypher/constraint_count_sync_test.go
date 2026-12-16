@@ -1,6 +1,6 @@
 package cypher_test
 
-// constraint_count_sync_test.go — regression for #1917: Graph.HasConstraints
+// constraint_count_sync_test.go — regression for #1917: Engine.Constraints
 // must reflect a just-created constraint. The count is now flipped inside the
 // ApplyAtomically barrier (atomically with registration) rather than only on a
 // deferred call after the writer lock is released, closing the window in which
@@ -22,20 +22,20 @@ func TestCreateConstraint_HasConstraintsSynced(t *testing.T) {
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
-	if g.HasConstraints() {
+	if len(eng.Constraints()) > 0 {
 		t.Fatal("fresh graph must report no constraints")
 	}
 	if _, err := eng.Run(ctx, `CREATE CONSTRAINT u FOR (n:User) REQUIRE n.email IS UNIQUE`, nil); err != nil {
 		t.Fatalf("CREATE CONSTRAINT: %v", err)
 	}
-	if !g.HasConstraints() {
-		t.Fatal("Graph.HasConstraints must be true after CREATE CONSTRAINT")
+	if len(eng.Constraints()) == 0 {
+		t.Fatal("Engine.Constraints must be true after CREATE CONSTRAINT")
 	}
 
 	if err := runDDL(ctx, eng, `DROP CONSTRAINT u`); err != nil {
 		t.Fatalf("DROP CONSTRAINT: %v", err)
 	}
-	if g.HasConstraints() {
-		t.Fatal("Graph.HasConstraints must be false after the last constraint is dropped")
+	if len(eng.Constraints()) > 0 {
+		t.Fatal("Engine.Constraints must be false after the last constraint is dropped")
 	}
 }

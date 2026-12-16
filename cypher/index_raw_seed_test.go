@@ -12,22 +12,21 @@ package cypher_test
 // RemoveNode or DelNodeProperty left the index holding a node the scan no longer
 // found.
 //
-// The resolution: while an index is registered, every raw mutator that can
-// change indexed state is refused with lpg.ErrIndexedRawWrite and changes
-// nothing, so the index and the graph cannot diverge through that path.
+// On the paged engine every raw lpg.Graph mutator is a store transaction that
+// maintains every index (the old resolution, lpg.ErrIndexedRawWrite, went with
+// the old engine, rmp #3532). These tests pin the property that matters: after
+// raw writes on an indexed graph, the index seek and the label scan agree.
 //
 // Layer: short.
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -36,8 +35,8 @@ const rawSeedNodes = 100
 
 const rawSeedSeekQ = "MATCH (n:USER) WHERE n.id = $id RETURN n"
 
-func rawSeedGraph() (*cypher.Engine, *lpg.Graph[string, float64]) {
-	g := lpgtest.StringFloat64(t)
+func rawSeedGraph(tb testing.TB) (*cypher.Engine, *lpg.Graph[string, float64]) {
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngine(g), g
 }
 
@@ -96,43 +95,26 @@ func rawSeedSeekAll(t *testing.T, eng *cypher.Engine) int {
 	return seek
 }
 
-func wantIndexedRawWrite(t *testing.T, op string, err error) {
-	t.Helper()
-	if !errors.Is(err, lpg.ErrIndexedRawWrite) {
-		t.Fatalf("%s on an indexed graph returned %v, want lpg.ErrIndexedRawWrite", op, err)
-	}
-}
-
-// TestRawSeedAfterIndexIsRefusedLoudly reproduces the divergence and pins the
-// resolution: a raw seed after CREATE INDEX is refused with the typed error,
-// nothing it attempted is applied, and seek and scan agree.
-func TestRawSeedAfterIndexIsRefusedLoudly(t *testing.T) {
-	eng, g := rawSeedGraph()
+// TestRawSeedAfterIndexIsMaintained: a raw seed after CREATE INDEX is
+// applied, and the index seek returns what the label scan returns.
+func TestRawSeedAfterIndexIsMaintained(t *testing.T) {
+	eng, g := rawSeedGraph(t)
 	rawSeedCreateIndex(t, eng)
-
-	for i := range rawSeedNodes {
-		k := fmt.Sprintf("u%d", i)
-		// Creating a bare node changes no indexed state and stays admitted.
-		if err := g.AddNode(k); err != nil {
-			t.Fatalf("AddNode(%s) of a fresh node on an indexed graph: %v", k, err)
-		}
-		wantIndexedRawWrite(t, "SetNodeLabel", g.SetNodeLabel(k, "USER"))
-		wantIndexedRawWrite(t, "SetNodeProperty", g.SetNodeProperty(k, "id", lpg.StringValue(k)))
-	}
+	rawSeedSupported(t, g)
 
 	scan := rawSeedCount(t, eng, "MATCH (n:USER) RETURN n", nil)
-	if scan != 0 {
-		t.Fatalf("a refused raw seed left %d :USER nodes behind; a refusal must change nothing", scan)
+	if scan != rawSeedNodes {
+		t.Fatalf("label scan after a raw seed returned %d :USER nodes, want %d", scan, rawSeedNodes)
 	}
 	if seek := rawSeedSeekAll(t, eng); seek != scan {
-		t.Fatalf("index seek returned %d rows, label scan %d: the raw seed bypassed index maintenance silently", seek, scan)
+		t.Fatalf("index seek returned %d rows, label scan %d: the raw seed bypassed index maintenance", seek, scan)
 	}
 }
 
 // TestRawSeedBeforeIndexBackfills pins the supported ordering: the raw API
 // populates an UNINDEXED graph, and CREATE INDEX afterwards backfills from it.
 func TestRawSeedBeforeIndexBackfills(t *testing.T) {
-	eng, g := rawSeedGraph()
+	eng, g := rawSeedGraph(t)
 	rawSeedSupported(t, g)
 	rawSeedCreateIndex(t, eng)
 	if seek := rawSeedSeekAll(t, eng); seek != rawSeedNodes {
@@ -140,41 +122,42 @@ func TestRawSeedBeforeIndexBackfills(t *testing.T) {
 	}
 }
 
-// TestRawRetireAfterIndexIsRefusedLoudly covers the other direction: after a
-// supported seed-then-index, the raw mutators that would retire indexed state —
-// node removal, label removal, property deletion, revival — are refused with the
-// typed error and change nothing, so the seek still agrees with the scan.
-func TestRawRetireAfterIndexIsRefusedLoudly(t *testing.T) {
-	eng, g := rawSeedGraph()
+// TestRawRetireAfterIndexIsMaintained covers the other direction: after a
+// supported seed-then-index, the raw mutators that retire indexed state — node
+// removal, label removal, property deletion — are applied with index
+// maintenance, so the seek still agrees with the scan.
+func TestRawRetireAfterIndexIsMaintained(t *testing.T) {
+	eng, g := rawSeedGraph(t)
 	rawSeedSupported(t, g)
 	rawSeedCreateIndex(t, eng)
 
-	wantIndexedRawWrite(t, "RemoveNode", g.RemoveNode("u0"))
-	wantIndexedRawWrite(t, "RemoveNodeLabel", g.RemoveNodeLabel("u1", "USER"))
-	wantIndexedRawWrite(t, "DelNodeProperty", g.DelNodeProperty("u2", "id"))
-	wantIndexedRawWrite(t, "Revive", g.Revive("u3"))
-	if id, ok := g.AdjList().Mapper().Lookup("u4"); ok {
-		wantIndexedRawWrite(t, "RestoreTombstones", g.RestoreTombstones([]graph.NodeID{id}))
-	} else {
-		t.Fatal("premise: u4 is not interned")
+	if err := g.RemoveNode("u0"); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
 	}
+	if err := g.RemoveNodeLabel("u1", "USER"); err != nil {
+		t.Fatalf("RemoveNodeLabel: %v", err)
+	}
+	if err := g.DelNodeProperty("u2", "id"); err != nil {
+		t.Fatalf("DelNodeProperty: %v", err)
+	}
+	const retired = 3
 
-	scan := rawSeedCount(t, eng, "MATCH (n:USER) RETURN n", nil)
-	if scan != rawSeedNodes {
-		t.Fatalf("label scan returned %d :USER nodes after refused raw retirements, want %d: a refusal changed the graph",
-			scan, rawSeedNodes)
+	scan := rawSeedCount(t, eng, "MATCH (n:USER) WHERE n.id IS NOT NULL RETURN n", nil)
+	if scan != rawSeedNodes-retired {
+		t.Fatalf("label scan returned %d :USER nodes with an id after raw retirements, want %d",
+			scan, rawSeedNodes-retired)
 	}
 	if seek := rawSeedSeekAll(t, eng); seek != scan {
 		t.Fatalf("index seek returned %d rows, label scan %d, after raw retirements on an indexed graph", seek, scan)
 	}
 
 	// The engine's own write path is unaffected: it maintains the index.
-	res, err := eng.RunAny(context.Background(), "MATCH (n:USER {id: 'u0'}) DETACH DELETE n", nil)
+	res, err := eng.RunAny(context.Background(), "MATCH (n:USER {id: 'u3'}) DETACH DELETE n", nil)
 	if err != nil {
 		t.Fatalf("DETACH DELETE through the engine on an indexed graph: %v", err)
 	}
 	_ = res.Close()
-	if seek := rawSeedSeekAll(t, eng); seek != rawSeedNodes-1 {
-		t.Fatalf("index seek after an engine DETACH DELETE returned %d rows, want %d", seek, rawSeedNodes-1)
+	if seek := rawSeedSeekAll(t, eng); seek != rawSeedNodes-retired-1 {
+		t.Fatalf("index seek after an engine DETACH DELETE returned %d rows, want %d", seek, rawSeedNodes-retired-1)
 	}
 }

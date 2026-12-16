@@ -18,9 +18,8 @@ package cypher_test
 
 import (
 	"context"
+	"strings"
 	"testing"
-
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -105,17 +104,18 @@ func requireIndexMatchesGraph(t *testing.T, eng *cypher.Engine, g *lpg.Graph[str
 	if scan, ok := rows[0][0].(expr.IntegerValue); !ok || uint64(scan) != want {
 		t.Fatalf("setup: %v :L nodes hold %s = %q, want %d", rows[0][0], k.prop, v, want)
 	}
-	sub, err := g.IndexManager().GetIndex(k.index)
-	if err != nil {
-		t.Fatal(err)
+	// The paged store's index is not reachable from outside the engine: read
+	// it through the equality seek the planner serves from it.
+	if !portIHasIndex(eng, k.index) {
+		t.Fatalf("index %s is not in the catalogue %v", k.index, eng.ListIndexes())
 	}
-	ix, ok := sub.(interface {
-		Lookup(string) *roaring64.Bitmap
-	})
-	if !ok {
-		t.Fatalf("index %s (%T) has no string Lookup", k.index, sub)
+	sq := "MATCH (m:L) WHERE m." + k.prop + " = $v RETURN count(m)"
+	if plan, err := eng.Explain(sq, map[string]expr.Value{"v": expr.StringValue(v)}); err != nil || !strings.Contains(plan, "Index") {
+		t.Fatalf("the %s equality is not served by an index (err %v):\n%s", k.name, err, plan)
 	}
-	if got := ix.Lookup(v).GetCardinality(); got != want {
+	sres, serr := eng.Run(context.Background(), sq, map[string]expr.Value{"v": expr.StringValue(v)})
+	srows := noopDrain(t, sq, sres, serr)
+	if got, ok := srows[0][0].(expr.IntegerValue); !ok || uint64(got) != want {
 		t.Errorf("%s index holds %d nodes under %q, the graph %d: the index drifted (rmp #2989)",
 			k.name, got, v, want)
 	}

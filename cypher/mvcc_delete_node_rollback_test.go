@@ -58,12 +58,17 @@ package cypher_test
 //
 // B hit a write-write conflict — on C's property store here, on whatever store
 // the schedule chose in the DST — so it can no longer commit: reporting success
-// would be a delete silently lost. That is pre-existing behaviour (the refusal
-// is recorded on the transaction by [writeCtx.conflictErr] however the caller
-// treats the return) and the matrix below pins it.
+// would be a delete silently lost. The matrix below pins it.
+//
+// On the paged engine (rmp #3532) the second writer is refused at the
+// statement (first-writer-wins): B's SET on C returns the serialization
+// conflict, the failed statement poisons B, B's DETACH DELETE is refused
+// without touching X, and B's Commit returns cypher.ErrTxPoisoned, after which
+// only Rollback ends it.
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -71,6 +76,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -104,16 +110,20 @@ func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
 					// X's NodeID, and the winner's commit removes the `n` property
 					// that identifies it.
 					idX := deleteNodeRollbackIDOf(t, g, "X")
-					_, removedBefore, _, _ := g.SideEffectCounters()
 
 					txA, err := eng.NewSession().BeginTx(ctx)
 					if err != nil {
 						t.Fatalf("begin A: %v", err)
 					}
+					// A failed assertion must not leave a transaction open for
+					// the graph's close to wait on; Rollback of a finished
+					// transaction is a no-op error.
+					t.Cleanup(func() { _ = txA.Rollback() })
 					txB, err := eng.NewSession().BeginTx(ctx)
 					if err != nil {
 						t.Fatalf("begin B: %v", err)
 					}
+					t.Cleanup(func() { _ = txB.Rollback() })
 					// B is doomed on an UNRELATED node, which is what makes X still
 					// LIVE when B's delete runs — the difference that matters. Had
 					// the two raced on X itself, A's delete would have tombstoned it
@@ -122,12 +132,16 @@ func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
 					if _, err := txA.ExecAny("MATCH (c:P {n:'C'}) SET c.v = 1", nil); err != nil {
 						t.Fatalf("A set: %v", err)
 					}
-					// Expected to conflict; the transaction is doomed either way and
-					// the engine may report it here or at commit.
-					_, _ = txB.ExecAny("MATCH (c:P {n:'C'}) SET c.v = 2", nil)
-					// The refused delete: X is live, so B's pre-probe says so, and
-					// removeNodeInfo refuses the death claim before mutating anything.
-					_, _ = txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil)
+					// First-writer-wins: A holds an uncommitted write on C, so B's
+					// write is refused at the statement and poisons B.
+					if _, err := txB.ExecAny("MATCH (c:P {n:'C'}) SET c.v = 2", nil); !errors.Is(err, mvcc.ErrSerializationConflict) {
+						t.Fatalf("B set over A's uncommitted write: err = %v, want mvcc.ErrSerializationConflict", err)
+					}
+					// The refused delete: X is live, and the poisoned B must not
+					// delete it.
+					if _, err := txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); err == nil {
+						t.Fatal("B, poisoned by its refused SET, ran a DETACH DELETE")
+					}
 					// A's delete is the real one.
 					if _, err := txA.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); err != nil {
 						t.Fatalf("A detach delete: %v", err)
@@ -148,11 +162,12 @@ func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
 						if bCommits {
 							// B is doomed on C and its delete of X was refused; it
 							// must be told so rather than reporting a delete it
-							// never performed.
-							if err := txB.Commit(); err == nil {
-								t.Fatal("B committed after a write-write conflict and a " +
-									"DETACH DELETE its own doom refused: the delete is " +
-									"silently lost")
+							// never performed, and only Rollback ends it.
+							if err := txB.Commit(); !errors.Is(err, cypher.ErrTxPoisoned) {
+								t.Fatalf("B commit after its refused statements: err = %v, want cypher.ErrTxPoisoned", err)
+							}
+							if err := txB.Rollback(); err != nil {
+								t.Fatalf("B rollback after the refused commit: %v", err)
 							}
 							return
 						}
@@ -195,32 +210,12 @@ func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
 					if got := detachRollbackEdges(t, eng); fmt.Sprint(got) != fmt.Sprint(wantEdges) {
 						t.Errorf("engine edges = %v, want %v", got, wantEdges)
 					}
-					// The substrate must agree with the query. IsTombstoned is the
-					// present-time authority on existence and is what the resurrection
-					// actually flips, so a query-only assertion could pass on a
-					// half-repaired graph.
-					if got, wantDead := g.IsTombstoned(idX), aCommits; got != wantDead {
-						t.Errorf("IsTombstoned(X) = %v, want %v", got, wantDead)
-					}
-					// THE SIDE-EFFECT COUNTER GATES ON THE OUTCOME TOO, and it has
-					// to gate WITH the journal: the inverse's DecrNodesRemoved is
-					// what reverses this increment, so a counter raised for a
-					// retirement whose inverse is (correctly) not journalled stays
-					// raised for good. This is the graph-scoped counter the
-					// openCypher TCK side-effect comparator reads, so the drift
-					// would be observable as a wrong -nodes on a later statement.
-					//
-					// A=commit is also the NON-VACUITY control for this assertion:
-					// exactly one node really was removed, so a build that never
-					// counted would fail here rather than passing silently.
-					_, removedAfter, _, _ := g.SideEffectCounters()
-					wantRemoved := uint64(0)
-					if aCommits {
-						wantRemoved = 1
-					}
-					if got := removedAfter - removedBefore; got != wantRemoved {
-						t.Errorf("SideEffectCounters nodesRemoved delta = %d, want %d",
-							got, wantRemoved)
+					// The substrate must agree with the query: the committed store
+					// state, read through the projection, so a query-only assertion
+					// could not pass on a half-repaired graph.
+					_, alive := lpgtest.Project(t, g).Resolve(idX)
+					if gotDead, wantDead := !alive, aCommits; gotDead != wantDead {
+						t.Errorf("X deleted = %v, want %v", gotDead, wantDead)
 					}
 				})
 			}
@@ -273,8 +268,9 @@ func deleteNodeRollbackUnlabelled(t *testing.T, eng *cypher.Engine) []string {
 // property value.
 func deleteNodeRollbackIDOf(t *testing.T, g *lpg.Graph[string, float64], name string) graph.NodeID {
 	t.Helper()
-	a := g.AdjList()
-	for id := graph.NodeID(0); id <= a.MaxNodeID(); id++ {
+	var ids []graph.NodeID
+	portIWalk(t, g, func(id graph.NodeID, _ string) bool { ids = append(ids, id); return true })
+	for _, id := range ids {
 		v, ok := g.NodePropertyByID(id, "n")
 		if !ok {
 			continue

@@ -1,133 +1,90 @@
 package cypher_test
 
-// commit_apply_gate_panic_wedge_test.go — full-stack gate for rmp #2727, on the
-// production path the defect was actually reported from:
+// commit_apply_gate_panic_wedge_test.go — full-stack gate for rmp #2727, ported
+// to the paged engine (rmp #3532): a panic AFTER the commit has been handed to
+// the storage layer, between the moment the COMMIT record is durable and the
+// moment the commit is published, must not wedge the store.
 //
-//	store/txn.(*Tx[...]).waitApplyTurn   [chan receive]
-//	store/txn.(*Tx[...]).CommitWALOnly
-//	cypher.(*Result).commitUnderBarrier
+// On the old engine the window lay between the WAL sequence mint and the apply
+// gate. The paged engine has no apply gate; its equivalent window is the one
+// between paged.Tx.CommitTS's durable COMMIT record and its publication
+// (commit status, clock publication, writer gauge), which later commits wait on
+// because the clock publishes commits in order. The injection point is the
+// paged commit path's test seam for exactly that window, the AfterDurable hook
+// of internal/commithold (D591).
 //
-// The mechanism, the injection point and the ordering argument are documented
-// once, in store/txn/apply_gate_panic_wedge_test.go, which gates the defect at
-// the layer that owns it. This file adds the one thing that file cannot show:
-// that the two containment boundaries COMPOSE. A panic in the pre-fsync window
-// leaves two obligations outstanding — the store's writer registration (rmp
-// #2707, discharged by cypher's recoverFinishPanic calling walTx.Rollback) and
-// the apply gate's advance (rmp #2727, which Rollback cannot reach) — and the
-// engine must survive both being owed at once.
-//
-// The injection is POST-MINT, which is what makes this gate independent of
-// #2707's: #2707's sibling injects PRE-mint, deliberately, so that the two
-// boundaries are proven separately rather than one masking the other.
+// The injection is POST-durable, which is what makes this gate independent of
+// commit_finish_panic_writer_leak_test.go, whose injection is pre-commit.
 
 import (
 	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 )
 
-// appendRunLatencySample is the latency sample [wal.Writer.AppendRun] records
-// from its own deferred Stopwatch. It fires AFTER the transaction's WAL sequence
-// has been minted and after AppendRun released the writer mutex, but before the
-// commit has taken its apply-gate turn — the window rmp #2727 describes.
-const appendRunLatencySample = "store.wal.AppendRun"
-
-// panicOnceLatencyBackend raises exactly one panic, the first time it observes a
-// latency sample under the named operation, and is a no-op otherwise. A
-// third-party backend that panics is an ordinary embedder fault; the module's
-// contract is that the panic must be contained, not that it cannot happen.
-type panicOnceLatencyBackend struct {
-	target string
-	fired  atomic.Bool
+// panicOnceAfterDurable is an AfterDurable hook that raises exactly one panic,
+// the first time it runs while armed, and is a no-op otherwise.
+type panicOnceAfterDurable struct {
+	armed atomic.Bool
+	fired atomic.Bool
 }
 
-func (b *panicOnceLatencyBackend) IncCounter(string, uint64) {}
-
-func (b *panicOnceLatencyBackend) ObserveLatency(name string, _ time.Duration) {
-	if name == b.target && b.fired.CompareAndSwap(false, true) {
-		panic("injected metrics-backend panic for rmp #2727")
+func (h *panicOnceAfterDurable) afterDurable(uint64, uint64) {
+	if h.armed.Load() && h.fired.CompareAndSwap(false, true) {
+		panic("injected commit-path panic for rmp #2727")
 	}
 }
 
-func (b *panicOnceLatencyBackend) SetGauge(string, float64) {}
-
-func (b *panicOnceLatencyBackend) didFire() bool { return b.fired.Load() }
-
 // TestCommit_PanicAfterSequenceMint_DoesNotWedgeTheStore is the gate.
 //
-// Gate invariant:
-//   - On the UNFIXED code the doomed transaction consumed a sequence and never
-//     advanced the apply gate, so the NEXT write parks for ever inside
-//     txn.Tx.waitApplyTurn and the test fails on its own watchdog.
-//   - On the FIXED code the gate is discharged from a defer registered before the
-//     mint — the turn is still TAKEN before it is advanced, so nothing publishes
-//     out of order — and both the quiesce and the subsequent write complete.
+// Gate invariant: the panic is converted to cypher.ErrInternalPanic, no write
+// transaction is left registered, a subsequent ordinary write completes (its
+// commit is not parked behind the panicked commit's unpublished timestamp), and
+// the store closes.
 //
-// It installs the process-wide metrics backend, so it must NOT run in parallel.
+// It runs no other committing goroutine while the hook is armed, so the panic
+// can only strike the transaction under test.
 func TestCommit_PanicAfterSequenceMint_DoesNotWedgeTheStore(t *testing.T) {
 	quietLogs(t)
-	eng, store := newBoomWALEngine(t)
+	hook := &panicOnceAfterDurable{}
+	o, eng, closeStore := openPanicStore(t, &paged.Options{
+		CommitHooks: &commithold.Hooks{AfterDurable: hook.afterDurable},
+	})
 	ctx := context.Background()
 
-	// One ordinary write first, so the apply gate is warm and the doomed
-	// transaction below is not the store's first sequence.
+	// One ordinary write first, so the doomed transaction below is not the
+	// store's first commit.
 	assertWriteCompletes(t, eng)
 
 	tx, err := eng.BeginTx(ctx)
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	res, execErr := tx.Exec("CREATE (:Wedge2)", nil)
-	if execErr != nil {
-		t.Fatalf("Exec CREATE: %v", execErr)
-	}
-	for res.Next() { // intentional full drain
-	}
-	if drainErr := res.Err(); drainErr != nil {
-		t.Fatalf("result drain: %v", drainErr)
-	}
-	_ = res.Close()
+	execPanicTx(t, tx, "CREATE (:Wedge2)")
 
-	fired, commitErr := commitUnderPanickingLatencyBackend(tx)
+	hook.armed.Store(true)
+	commitErr := tx.Commit()
+	hook.armed.Store(false)
 
 	// (a) The injection must have landed where the test claims. Without this the
-	// gate could pass vacuously on a build where the sample moved or was renamed.
-	if !fired {
-		t.Fatalf("the injected backend never saw the %q latency sample: the commit did not reach "+
-			"wal.Writer.AppendRun, so this test proves nothing", appendRunLatencySample)
+	// gate could pass vacuously on a build where the hook moved.
+	if !hook.fired.Load() {
+		t.Fatal("the AfterDurable hook never fired: the commit did not reach its durable, " +
+			"unpublished window, so this test proves nothing")
 	}
 	// (b) The panic must have been CONTAINED and converted, not propagated.
-	if commitErr == nil {
-		t.Fatal("Commit returned nil; expected an error wrapping cypher.ErrInternalPanic")
-	}
 	if !errors.Is(commitErr, cypher.ErrInternalPanic) {
 		t.Fatalf("Commit error %v does not wrap cypher.ErrInternalPanic", commitErr)
 	}
-
-	// (c) The rmp #2707 obligation: the writer registration must be back, so a
-	// quiesce completes. This is the boundary the panic ALSO crosses, and it must
-	// still hold with the apply-gate obligation outstanding at the same instant.
-	assertQuiesceCompletes(t, store, "after a panic between the WAL sequence mint and the apply gate")
-
-	// (d) THE rmp #2727 GATE. A subsequent write must complete. Its own sequence
-	// is the doomed one's successor, so a hole in the dense chain parks it for
-	// ever inside txn.Tx.waitApplyTurn.
+	// (c) No write transaction is left registered.
+	assertNoWriterRemains(t, o, "after a panic between the durable COMMIT record and its publication")
+	// (d) THE rmp #2727 GATE. A subsequent write must complete.
 	assertWriteCompletes(t, eng)
-}
-
-// commitUnderPanickingLatencyBackend installs the panicking backend for the
-// duration of tx.Commit and restores the default immediately afterwards, so no
-// other test — and no later step of this one — can observe the injected fault. It
-// reports whether the injection actually fired.
-func commitUnderPanickingLatencyBackend(tx *cypher.ExplicitTx) (fired bool, err error) {
-	backend := &panicOnceLatencyBackend{target: appendRunLatencySample}
-	cmetrics.SetBackend(backend)
-	defer cmetrics.SetBackend(nil)
-	err = tx.Commit()
-	return backend.didFire(), err
+	// (e) And the store shuts down.
+	assertCloseCompletes(t, closeStore)
 }

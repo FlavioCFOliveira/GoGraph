@@ -26,7 +26,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // profileWriteFixture seeds eng with four :Person nodes (age 20..23) on a
@@ -352,7 +351,7 @@ func pwMustRun(t *testing.T, eng *cypher.Engine, q string) *cypher.Result {
 // some rows — is rolled back in memory and absent from the log.
 func TestProfileWrite_IsDurableAndAtomicOnTheWAL(t *testing.T) {
 	ctx := context.Background()
-	eng, g, w, dir := walEngineWithGraph(t)
+	eng, g, st := walEngineWithGraph(t)
 	profileWriteFixture(t, eng)
 
 	r, err := eng.RunInTx(ctx, "PROFILE CREATE (:Q {name: 'durable'})", nil)
@@ -382,16 +381,10 @@ func TestProfileWrite_IsDurableAndAtomicOnTheWAL(t *testing.T) {
 		t.Errorf("a failed profiled SET left %s nodes with x in memory, want 0", got[0])
 	}
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	res, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	rg := res.Graph
+	st.Reopen()
+	rg := st.Graph()
 	var qNodes, withX int
-	rg.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, rg, func(_ graph.NodeID, key string) bool {
 		if v, ok := rg.GetNodeProperty(key, "name"); ok && func() bool { s, _ := v.String(); return s == "durable" }() {
 			qNodes++
 		}

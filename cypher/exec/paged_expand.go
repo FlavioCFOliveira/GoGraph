@@ -95,6 +95,12 @@ type PagedExpand struct {
 	intoOn     bool
 	intoDst    uint64
 	dstAdmit   DstAdmit
+	// intoSeeks and intoSeeksRev count the bound-destination seeks of the
+	// outgoing and incoming segments since the last Close, which adds them to
+	// [ExpandIntoSeekCount] and [ExpandIntoSeekReverseCount], as [Expand]
+	// does: one shared atomic write per operator, not per row.
+	intoSeeks    uint64
+	intoSeeksRev uint64
 
 	ctx   context.Context //nolint:containedctx // stored for the per-Next ctx check
 	snap  mvcc.Snapshot
@@ -176,6 +182,12 @@ func (op *PagedExpand) startCursor(src, dst uint64, hasDst bool) {
 	op.intoOn, op.intoDst = hasDst && op.intoFilter, dst
 	if hasDst && !op.intoFilter {
 		op.tc.InitInto(op.ctx, op.snap, src, op.dir, op.types, dst)
+		if op.dir != record.Incoming {
+			op.intoSeeks++
+		}
+		if op.dir != record.Outgoing {
+			op.intoSeeksRev++
+		}
 		return
 	}
 	op.tc.Init(op.ctx, op.snap, src, op.dir, op.types)
@@ -407,6 +419,14 @@ func (op *PagedExpand) rowsRemovedByFilter() int64 { return op.rejected }
 func (op *PagedExpand) Close() error {
 	op.active = false
 	op.inputRow = nil
+	if op.intoSeeks != 0 {
+		expandIntoSeekCount.Add(op.intoSeeks)
+		op.intoSeeks = 0
+	}
+	if op.intoSeeksRev != 0 {
+		expandIntoSeekRevCount.Add(op.intoSeeksRev)
+		op.intoSeeksRev = 0
+	}
 	if op.tc != nil {
 		op.tc.Close()
 		op.tc = nil

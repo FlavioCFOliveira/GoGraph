@@ -14,50 +14,38 @@ package cypher_test
 // barrier (commitUnderBarrier): the transaction becomes durable and visible as
 // one atomic step.
 //
-// These tests drive the PUBLIC Cypher engine. They cover:
-//   - DurableThenVisible_RecoversWithoutClose: a CREATE that is visible (drained
-//     from RunInTx) is already durable — recovery.Open of the WAL WITHOUT ever
-//     calling Result.Close still finds the node. This is the assertion that
-//     FAILS on the pre-fix code (node ABSENT) and PASSES after (node PRESENT).
-//   - DurableThenVisible_ConcurrentReader: under -race, concurrent readers
-//     hammering the graph during a stream of CREATEs never observe a torn or
-//     partially-applied write, and every committed write is durable afterwards.
-//   - WALFsyncFailure_RollsBackAndSurfaces: an injected WAL fsync failure rolls
-//     the eager in-memory mutation back (not visible) AND surfaces the error —
-//     never a visible-but-lost write — and releases the single-writer mutex.
+// These tests drive the PUBLIC Cypher engine over a durable paged store.
+// DurableThenVisible_ConcurrentReader: under -race, concurrent readers
+// hammering the graph during a stream of CREATEs never observe a torn or
+// partially-applied write, and every committed write is durable afterwards
+// (the store is reopened and recovery must return every node).
+//
+// The old engine's in-process crash models (reading the WAL without closing
+// its writer; closing the writer to fail the next fsync) were deleted with
+// that engine (rmp #3532): the paged store holds its directory exclusively,
+// and durability under kill -9 and fsync failure is proven by the crash
+// battery (internal/crashinject) and the paged store's own failure tests.
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// recoveredPersonNames opens dir via recovery.Open and returns the set of
-// :Person node "name" properties found in the recovered graph. It is the
-// durability oracle the #1281 AC turns on: a write that became visible must be
-// found here even when Result.Close was never called.
-func recoveredPersonNames(t *testing.T, dir string) map[string]bool {
+// recoveredPersonNames reopens s and returns the set of :Person node "name"
+// properties found in the recovered graph. It is the durability oracle the
+// #1281 AC turns on: a write that became visible must be found here.
+func recoveredPersonNames(t *testing.T, s *portIStore) map[string]bool {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	rg := res.Graph
+	s.Reopen()
+	rg := s.Graph()
 	names := make(map[string]bool)
-	rg.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if rg.IsTombstoned(id) {
-			return true
-		}
+	portIWalk(t, rg, func(_ graph.NodeID, key string) bool {
 		if !rg.HasNodeLabel(key, "Person") {
 			return true
 		}
@@ -71,65 +59,6 @@ func recoveredPersonNames(t *testing.T, dir string) map[string]bool {
 	return names
 }
 
-// TestRunInTx_DurableThenVisible_RecoversWithoutClose is the core #1281
-// acceptance-criteria test.
-//
-// It CREATEs a node via RunInTx and drains the result so the write is visible
-// to a concurrent Run reader, then DISCARDS the Result without ever calling
-// Close and opens the same WAL via recovery.Open.
-//
-//   - Pre-fix: the fsync was deferred to Result.Close, which never ran, so the
-//     WAL held no frames and the recovered graph was EMPTY — the node was
-//     visible (a concurrent reader saw it) but NOT durable. This assertion
-//     fails on the old code.
-//   - Post-fix: the fsync runs inside the barrier before the row is visible, so
-//     the recovered graph contains the node. Once visible, it is durable.
-func TestRunInTx_DurableThenVisible_RecoversWithoutClose(t *testing.T) {
-	eng, _, w, dir := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
-	ctx := context.Background()
-
-	// CREATE a node and drain it through RunInTx so its writes execute and
-	// become visible. We deliberately DO NOT call res.Close().
-	res, err := eng.RunInTx(ctx, `CREATE (n:Person {name: "alice"})`, nil)
-	if err != nil {
-		t.Fatalf("RunInTx CREATE: %v", err)
-	}
-	for res.Next() { // intentional full drain
-	}
-	if derr := res.Err(); derr != nil {
-		t.Fatalf("drain error: %v", derr)
-	}
-	// Model a CRASH before Close: a process killed with kill -9 runs no Go
-	// finalizers, so the Result's leak-net finalizer must not be allowed to
-	// commit the WAL behind our back. Disarm it; from here the only thing that
-	// could have made the write durable is the in-barrier fsync. (Pre-fix that
-	// fsync was deferred to the finalizer/Close — exactly what a crash skips —
-	// so the recovered graph is empty; post-fix it already ran in the barrier.)
-	runtime.SetFinalizer(res, nil)
-	res = nil //nolint:wastedassign // drop the reference; the crash is now modelled
-
-	// (1) A concurrent Run on the SAME engine observes the row — it is visible.
-	count, err := eng.Run(ctx, `MATCH (n:Person {name: "alice"}) RETURN count(*) AS c`, nil)
-	if err != nil {
-		t.Fatalf("concurrent Run: %v", err)
-	}
-	rows := drainRecords(t, count)
-	if len(rows) != 1 || fmtAny(rows[0]["c"]) != "1" {
-		t.Fatalf("concurrent reader did not observe the visible row: rows=%v", rows)
-	}
-	_ = count.Close()
-
-	// (2) Recover from disk WITHOUT closing the writer (a crash flushes no
-	// buffers). The in-barrier fsync (post-fix) already pushed the frames to
-	// stable storage, so a fresh read handle observes them; pre-fix nothing was
-	// ever appended, so recovery finds an empty graph and this assertion fails.
-	names := recoveredPersonNames(t, dir)
-	if !names["alice"] {
-		t.Fatalf("recovered graph is missing the visible node 'alice' (visible-but-not-durable): got %v", names)
-	}
-}
-
 // TestRunInTx_DurableThenVisible_ConcurrentReader is the -race assertion the AC
 // asks for: a concurrent reader must never observe a write before it is durable.
 //
@@ -140,11 +69,10 @@ func TestRunInTx_DurableThenVisible_RecoversWithoutClose(t *testing.T) {
 // any write it observes is already durable. The test runs many concurrent MATCH readers against the live engine
 // while a writer streams CREATEs; under -race it proves the in-barrier fsync
 // does not introduce a torn read, and afterwards it proves every committed write
-// is durable by recovering the WAL. A reader that observes a node must observe a
+// is durable by reopening the store. A reader that observes a node must observe a
 // CONSISTENT node (correct label + name), never a half-built one.
 func TestRunInTx_DurableThenVisible_ConcurrentReader(t *testing.T) {
-	eng, _, w, dir := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, _, st := walEngineWithGraph(t)
 	ctx := context.Background()
 
 	const nWrites = 60
@@ -225,98 +153,13 @@ func TestRunInTx_DurableThenVisible_ConcurrentReader(t *testing.T) {
 		t.Fatalf("reader observed inconsistency: %v", *ep)
 	}
 
-	// Every committed write must be durable: recover the WAL and confirm all
+	// Every committed write must be durable: reopen the store and confirm all
 	// nWrites Person nodes are present (durable-then-visible end-to-end).
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	names := recoveredPersonNames(t, dir)
+	names := recoveredPersonNames(t, st)
 	for i := 0; i < nWrites; i++ {
 		want := fmt.Sprintf("p%d", i)
 		if !names[want] {
 			t.Errorf("recovered graph missing durable node %q", want)
 		}
-	}
-}
-
-// TestRunInTx_WALFsyncFailure_RollsBackAndSurfaces injects a WAL fsync failure
-// and asserts the #1281 failure contract: a write whose durability cannot be
-// secured is rolled back (its eager in-memory mutation is NOT visible) and the
-// error is surfaced — the engine never acknowledges a visible-but-lost write.
-//
-// The fsync is failed deterministically by closing the WAL writer before the
-// CREATE: txn.Tx.CommitWALOnly then fails at its first Append/Sync with
-// wal.ErrWriterClosed, inside the barrier, which drives commitUnderBarrier's
-// fsync-failure branch (replay undo, roll back the index buffer and WAL tx).
-func TestRunInTx_WALFsyncFailure_RollsBackAndSurfaces(t *testing.T) {
-	quietLogs(t)
-	eng, g, w, _ := walEngineWithGraph(t)
-	ctx := context.Background()
-
-	// Seed one durable node BEFORE breaking the WAL, so we can prove the
-	// rollback removed ONLY the failed write and left the prior state intact.
-	if err := runWrite(t, eng, `CREATE (:Person {name: "seed"})`); err != nil {
-		t.Fatalf("seed CREATE: %v", err)
-	}
-
-	// Break durability: a closed writer fails every subsequent Append and Sync.
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-
-	// The CREATE must fail: RunInTx surfaces the WAL error directly (the write is
-	// neither visible nor durable, so no Result is handed back).
-	res, err := eng.RunInTx(ctx, `CREATE (n:Person {name: "ghost"})`, nil)
-	if err == nil {
-		if res != nil {
-			_ = res.Close()
-		}
-		t.Fatal("expected RunInTx to fail when the WAL fsync fails, got nil error")
-	}
-	if !errors.Is(err, wal.ErrWriterClosed) {
-		t.Fatalf("error %v does not wrap wal.ErrWriterClosed", err)
-	}
-
-	// (1) The failed write must NOT be visible: the eager in-memory mutation was
-	// rolled back inside the barrier. Only the seed node remains live.
-	live := 0
-	hasGhost := false
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if g.IsTombstoned(id) {
-			return true
-		}
-		live++
-		if v, ok := g.GetNodeProperty(key, "name"); ok {
-			if s, sok := v.String(); sok && s == "ghost" {
-				hasGhost = true
-			}
-		}
-		return true
-	})
-	if hasGhost {
-		t.Error("failed write 'ghost' is visible in the live graph (visible-but-not-durable)")
-	}
-	if live != 1 {
-		t.Errorf("live node count = %d after fsync-failure rollback, want 1 (only the seed)", live)
-	}
-
-	// (2) Side-effect counters must not retain the rolled-back CREATE.
-	na, nr, ea, er := g.SideEffectCounters()
-	if na != 1 || nr != 0 || ea != 0 || er != 0 {
-		t.Errorf("side-effect counters = (na=%d nr=%d ea=%d er=%d), want (1,0,0,0) — only the seed", na, nr, ea, er)
-	}
-
-	// (3) The single-writer mutex must have been released inside the barrier (the
-	// WAL tx was rolled back), so a subsequent RunInTx does not deadlock on
-	// Begin. It still fails (the WAL is closed) but must return promptly.
-	done := make(chan struct{}, 1)
-	go func() {
-		_, _ = eng.RunInTx(ctx, `CREATE (n:Person {name: "after"})`, nil)
-		done <- struct{}{}
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("subsequent RunInTx deadlocked: single-writer mutex leaked on fsync-failure path")
 	}
 }

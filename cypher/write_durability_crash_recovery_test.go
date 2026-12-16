@@ -9,17 +9,15 @@ package cypher_test
 //
 // Architecture (cross-process clean-exit):
 //   Child  (mode "cypher-write-and-exit"):
-//     1. Open WAL at <dir>/wal.
-//     2. Build lpg.Graph + txn.Store + cypher.Engine.
-//     3. Create 5 Person nodes via RunInTx.
-//     4. Close WAL (flushes and syncs).
-//     5. Exit 0.
+//     1. Open the paged store at <dir>/store and the engine over it.
+//     2. Create 5 Person nodes via RunInTx.
+//     3. Close the engine and the store.
+//     4. Exit 0.
 //
 //   Parent:
 //     1. Spawn child with t.TempDir() as the shared dir.
-//     2. Open the same dir via recovery.Open[string, float64].
-//     3. Build a read-only cypher.Engine on the recovered graph.
-//     4. MATCH (n:Person) RETURN count(*) → assert count == 5.
+//     2. Open the same store (recovery) and the engine over it.
+//     3. MATCH (n:Person) RETURN count(*) → assert count == 5.
 //
 // Layer: short. Race-clean; goleak-clean.
 
@@ -30,12 +28,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 func init() {
@@ -48,18 +41,12 @@ func init() {
 		}
 		dir := args[0]
 
-		w, err := wal.Open(filepath.Join(dir, "wal"))
+		o, eng, err := portDOpenErr(filepath.Join(dir, "store"))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cypher-write-and-exit: wal.Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "cypher-write-and-exit: store.OpenCtx: %v\n", err)
 			return 1
 		}
-
-		g := lpgtest.StringFloat64(t)
-		store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		eng := cypher.NewEngineWithStore(store)
+		w := portIEngineStoreCloser{o: o, eng: eng}
 		ctx := context.Background()
 
 		// Create 5 distinct Person nodes.
@@ -111,17 +98,8 @@ func TestWrite_DurabilityCleanExit(t *testing.T) {
 		t.Logf("child stderr: %s", stderr)
 	}
 
-	// Parent: recover the graph written by the child.
-	recRes, openErr := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if openErr != nil {
-		t.Fatalf("recovery.Open: %v", openErr)
-	}
-
-	// Read-only engine on the recovered graph.
-	recEng := cypher.NewEngine(recRes.Graph)
+	// Parent: recover the store written by the child.
+	_, recEng, _ := portIOpenDir(t, filepath.Join(dir, "store"))
 	ctx := context.Background()
 
 	countResult, err := recEng.Run(ctx, `MATCH (n:Person) RETURN count(*) AS c`, nil)

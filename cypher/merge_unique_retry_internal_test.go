@@ -13,9 +13,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -92,11 +92,25 @@ func TestMergeUniqueRace_VisibleHolderIsNotRetried(t *testing.T) {
 	}
 }
 
-// TestMergeUniqueRace_AutocommitConvergesOnInFlightHolder CONSTRUCTS the race the
-// retry exists for: an explicit transaction holds k=0 uncommitted, an autocommit
-// MERGE of k=0 loses to it, and the holder commits between the loser's first and
-// second attempt (inside the seam, so the interleaving is not left to the
-// scheduler). The loser must then match the holder's node.
+// mergeRaceLoseToExplicit runs q as an autocommit statement while an explicit
+// transaction holds k=0 uncommitted, and requires the paged engine's answer:
+// a retriable serialization conflict, at once. A writer blocked by an explicit
+// transaction in flight is never parked, because that transaction may stay
+// open across client round-trips (mvcc.CommitStatus.MayWait); the rmp #2987
+// re-run is for a holder that has COMMITTED after the loser's snapshot, which
+// raises the marked UNIQUE violation instead. Converging is then the client's
+// retry once the holder has ended (rmp #3532, lane E).
+func mergeRaceLoseToExplicit(t *testing.T, e *Engine, q string) {
+	t.Helper()
+	if err := mergeRetryRun(context.Background(), e, q); !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("%s against an explicit in-flight holder: err = %v, want a serialization conflict", q, err)
+	}
+}
+
+// TestMergeUniqueRace_AutocommitConvergesOnInFlightHolder: an explicit
+// transaction holds k=0 uncommitted; an autocommit MERGE of k=0 is refused
+// retriably; once the holder commits, the retried MERGE matches the holder's
+// node and creates nothing.
 func TestMergeUniqueRace_AutocommitConvergesOnInFlightHolder(t *testing.T) {
 	t.Parallel()
 	var retries atomic.Int64
@@ -107,36 +121,17 @@ func TestMergeUniqueRace_AutocommitConvergesOnInFlightHolder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
+	t.Cleanup(func() { _ = holder.Rollback() }) // a failed assertion must not leave the store waiting on it at Close
 	if _, err := drainExecForRetry(holder.Exec("MERGE (n:K {k: 0}) ON CREATE SET n.who = 'holder'", nil)); err != nil {
 		t.Fatalf("holder MERGE: %v", err)
 	}
-	var commitErr error
-	committed := false
-	e.mergeRaceRetryHookForTest = func(attempt int) {
-		retries.Add(1)
-		if attempt == 1 && !committed {
-			committed = true
-			commitErr = holder.Commit()
-		}
+	const q = "MERGE (n:K {k: 0}) ON CREATE SET n.who = 'loser'"
+	mergeRaceLoseToExplicit(t, e, q)
+	if err := holder.Commit(); err != nil {
+		t.Fatalf("holder commit: %v", err)
 	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- mergeRetryRun(ctx, e, "MERGE (n:K {k: 0}) ON CREATE SET n.who = 'loser'")
-	}()
-	select {
-	case err = <-done:
-	case <-time.After(30 * time.Second): // liveness guard only; never the verdict
-		t.Fatal("autocommit MERGE did not return")
-	}
-	if commitErr != nil {
-		t.Fatalf("holder commit: %v", commitErr)
-	}
-	if !committed {
-		t.Fatal("the autocommit MERGE never lost the race; the precondition was not constructed")
-	}
-	if err != nil {
-		t.Fatalf("autocommit MERGE against an in-flight holder that then committed: %v", err)
+	if err := mergeRetryRun(ctx, e, q); err != nil {
+		t.Fatalf("retried autocommit MERGE after the holder committed: %v", err)
 	}
 	if c := mergeRetryCount(t, e); c != 1 {
 		t.Fatalf("count(K {k:0}) = %d, want 1", c)
@@ -152,8 +147,8 @@ func TestMergeUniqueRace_AutocommitConvergesOnInFlightHolder(t *testing.T) {
 }
 
 // TestMergeUniqueRace_AutocommitCreatesAfterHolderAborts is the other outcome of
-// the holder: it rolls back between the loser's attempts, so the value is free
-// and the loser's re-run CREATES.
+// the holder: it rolls back, so the value is free and the retried MERGE
+// CREATES.
 func TestMergeUniqueRace_AutocommitCreatesAfterHolderAborts(t *testing.T) {
 	t.Parallel()
 	var retries atomic.Int64
@@ -167,32 +162,33 @@ func TestMergeUniqueRace_AutocommitCreatesAfterHolderAborts(t *testing.T) {
 	if _, err := drainExecForRetry(holder.Exec("MERGE (n:K {k: 0})", nil)); err != nil {
 		t.Fatalf("holder MERGE: %v", err)
 	}
-	var rbErr error
-	aborted := false
-	e.mergeRaceRetryHookForTest = func(attempt int) {
-		if attempt == 1 && !aborted {
-			aborted = true
-			rbErr = holder.Rollback()
-		}
+	const q = "MERGE (n:K {k: 0}) ON CREATE SET n.who = 'loser'"
+	mergeRaceLoseToExplicit(t, e, q)
+	if err := holder.Rollback(); err != nil {
+		t.Fatalf("holder rollback: %v", err)
 	}
-	if err := mergeRetryRun(ctx, e, "MERGE (n:K {k: 0}) ON CREATE SET n.who = 'loser'"); err != nil {
-		t.Fatalf("autocommit MERGE after the holder aborted: %v", err)
-	}
-	if rbErr != nil {
-		t.Fatalf("holder rollback: %v", rbErr)
-	}
-	if !aborted {
-		t.Fatal("the autocommit MERGE never lost the race; the precondition was not constructed")
+	if err := mergeRetryRun(ctx, e, q); err != nil {
+		t.Fatalf("retried autocommit MERGE after the holder aborted: %v", err)
 	}
 	if c := mergeRetryCount(t, e); c != 1 {
 		t.Fatalf("count(K {k:0}) = %d, want 1", c)
+	}
+	res, err := e.Run(ctx, "MATCH (n:K {k: 0}) RETURN n.who AS who", nil)
+	if err != nil {
+		t.Fatalf("MATCH: %v", err)
+	}
+	defer func() { _ = res.Close() }()
+	if !res.Next() || strings.Trim(fmt.Sprint(res.Record()["who"]), `"`) != "loser" {
+		t.Fatalf("the surviving node's ON CREATE marker = %v, want the loser's", res.Record())
 	}
 }
 
 // TestMergeUniqueRace_ExplicitTxLoserUnchanged pins the behaviour the retry
 // deliberately leaves alone: a statement of an EXPLICIT transaction that loses the
-// race still fails with the constraint violation, and is never re-run — its
-// snapshot is the transaction's, so a re-run inside it could not see the winner.
+// race fails and is never re-run — its snapshot is the transaction's, so a re-run
+// inside it could not see the winner. On the paged engine an in-flight holder
+// dooms the loser with a retriable serialization conflict (first updater wins on
+// the UNIQUE entry); a constraint violation is reserved for a committed holder.
 func TestMergeUniqueRace_ExplicitTxLoserUnchanged(t *testing.T) {
 	t.Parallel()
 	var retries atomic.Int64
@@ -203,6 +199,7 @@ func TestMergeUniqueRace_ExplicitTxLoserUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx holder: %v", err)
 	}
+	t.Cleanup(func() { _ = holder.Rollback() }) // a failed assertion must not leave the store waiting on it at Close
 	if _, err := drainExecForRetry(holder.Exec("MERGE (n:K {k: 0})", nil)); err != nil {
 		t.Fatalf("holder MERGE: %v", err)
 	}
@@ -211,8 +208,8 @@ func TestMergeUniqueRace_ExplicitTxLoserUnchanged(t *testing.T) {
 		t.Fatalf("BeginTx loser: %v", err)
 	}
 	_, err = drainExecForRetry(loser.Exec("MERGE (n:K {k: 0})", nil))
-	if !errors.Is(err, exec.ErrConstraintViolation) {
-		t.Fatalf("explicit-tx loser: err = %v, want a constraint violation", err)
+	if !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("explicit-tx loser: err = %v, want a serialization conflict", err)
 	}
 	_ = loser.Rollback() // the loser's statement already failed; its outcome is the assertion above
 	if err := holder.Commit(); err != nil {

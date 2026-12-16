@@ -714,10 +714,7 @@ func TestMatch_GoAPIEdge_PropertiesReadThroughPerPair(t *testing.T) {
 	if err := g.AddNode("tk"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.AddEdgeH("d", "tk", 1.0); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("d", "tk", "ASSIGNED_TO"); err != nil {
+	if err := g.AddEdgeLabeled("d", "tk", 1.0, "ASSIGNED_TO"); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.SetEdgeProperty("d", "tk", "state", lpg.StringValue("planned")); err != nil {

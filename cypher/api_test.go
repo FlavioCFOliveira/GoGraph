@@ -23,7 +23,7 @@ import (
 // newGraph creates an lpg.Graph populated with n nodes.
 func newGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(string(rune('A'+i%26)) + string(rune('0'+i%10))); err != nil {
 			tb.Fatalf("AddNode: %v", err)

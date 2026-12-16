@@ -270,7 +270,7 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 	if agg == nil {
 		t.Fatalf("%s: no aggregation in the plan", q)
 	}
-	shape, ok := matchBSIAggregation(agg, eng.idxMgr, params, nil)
+	shape, ok := matchBSIAggregation(agg, eng.idxMgr, params)
 	if !ok {
 		t.Fatalf("%s: the shape is not admitted", q)
 	}

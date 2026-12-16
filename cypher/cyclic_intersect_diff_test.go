@@ -68,11 +68,8 @@ func richGraph(t testing.TB) *lpg.Graph[string, float64] {
 		add(k, "P", int64(i))
 	}
 	edge := func(u, v, typ string) {
-		if err := g.AddEdge(u, v, 1.0); err != nil {
+		if err := g.AddEdgeLabeled(u, v, 1.0, typ); err != nil {
 			t.Fatalf("AddEdge(%s->%s): %v", u, v, err)
-		}
-		if err := g.SetEdgeLabel(u, v, typ); err != nil {
-			t.Fatal(err)
 		}
 	}
 	// Triangle a→b→c→a, with a parallel edge on b→c and a reciprocal b→a.
@@ -325,11 +322,8 @@ func TestCyclicDiff_Rapid(t *testing.T) {
 		for e := 0; e < nEdges; e++ {
 			u := rapid.IntRange(0, n-1).Draw(rt, fmt.Sprintf("u%d", e))
 			v := rapid.IntRange(0, n-1).Draw(rt, fmt.Sprintf("v%d", e))
-			if err := g.AddEdge(keys[u], keys[v], 1.0); err != nil {
+			if err := g.AddEdgeLabeled(keys[u], keys[v], 1.0, "K"); err != nil {
 				rt.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(keys[u], keys[v], "K"); err != nil {
-				t.Fatal(err)
 			}
 		}
 

@@ -839,6 +839,7 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 		a.countPropertySet()
 	}
 	a.touchNode(id)
+	a.recordStatsCreate(id, props)
 	return graph.NodeID(id), nil
 }
 
@@ -929,6 +930,7 @@ func (a *pagedMutatorAdapter) RemoveNode(n string) {
 	if !exists {
 		return
 	}
+	a.recordStatsDelete(id)
 	if err := a.tx.DeleteNode(a.ctx, id); err != nil {
 		if errors.Is(err, paged.ErrNodeNotFound) {
 			return
@@ -967,9 +969,11 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	return nil
 }
 
-// DelNodeProperty implements [exec.GraphMutator]. A removal under a NOT NULL
-// constraint of one of the node's labels is refused at the write, as the
-// in-memory engine refuses it. During a DELETE's teardown it writes nothing
+// DelNodeProperty implements [exec.GraphMutator]. A NOT NULL constraint is not
+// checked here: it holds on the transaction's final state, checked at commit
+// ([pagedCommitChecks] over the touched nodes), so a later clause of the same
+// transaction may still remove the constrained label or set the property again
+// (REMOVE n.email REMOVE n:Acct). During a DELETE's teardown it writes nothing
 // (see RemoveNodeLabel).
 func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 	if err := lpg.CheckToken("node property key", key); err != nil {
@@ -980,9 +984,6 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 	}
 	id, ok, err := a.nodeOf(n)
 	if err != nil || !ok {
-		return err
-	}
-	if err := a.notNullOnRemove(pagedindex.EntityNode, id, key); err != nil {
 		return err
 	}
 	present, err := a.tx.RemoveNodeProperty(a.ctx, id, key)
@@ -1008,38 +1009,6 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 func pagedInsertUnique(ctx context.Context, tx *paged.Tx[string, float64], k *pagedindex.Constraint, v lpg.PropertyValue, id uint64, names pagedConstraintNames) error {
 	if err := tx.InsertUnique(ctx, k, v, id); err != nil {
 		return exec.FromPagedConstraintError(err, names)
-	}
-	return nil
-}
-
-// notNullOnRemove refuses the removal of property key from entity id of kind
-// e when a NOT NULL constraint of one of its tokens covers key
-// ([pagedindex.Constraints.CheckSet], the write-time "value is null").
-func (a *pagedMutatorAdapter) notNullOnRemove(e pagedindex.Entity, id uint64, key string) error {
-	c := a.pg.Constraints()
-	if !c.AnyChecked() {
-		return nil
-	}
-	keyTok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenPropKey, key)
-	if err != nil || !ok {
-		return err
-	}
-	var toks []uint32
-	if e == pagedindex.EntityNode {
-		var exists bool
-		if toks, exists, err = a.nodeLabelTokens(id); err != nil || !exists {
-			return err
-		}
-	} else {
-		_, _, typ, exists, rerr := pagedRelInfo(a.ctx, a.kernel(), a.tx.Snapshot(), id)
-		if rerr != nil || !exists {
-			return rerr
-		}
-		a.lbl = append(a.lbl[:0], typ)
-		toks = a.lbl
-	}
-	if err := c.CheckSet(e, toks, keyTok, lpg.PropertyValue{}, id); err != nil {
-		return exec.FromPagedConstraintError(err, a.names())
 	}
 	return nil
 }
@@ -1557,13 +1526,11 @@ func (a *pagedMutatorAdapter) setRelProp(id uint64, key string, value lpg.Proper
 	return nil
 }
 
-// delRelProp removes key from relationship id, refusing it under a NOT NULL
-// constraint of the relationship's type.
+// delRelProp removes key from relationship id. A NOT NULL constraint of the
+// relationship's type is checked on the final state at commit, as for nodes
+// (see DelNodeProperty).
 func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 	if err := lpg.CheckToken("edge property key", key); err != nil {
-		return err
-	}
-	if err := a.notNullOnRemove(pagedindex.EntityRel, id, key); err != nil {
 		return err
 	}
 	present, err := a.tx.RemoveRelProperty(a.ctx, id, key)

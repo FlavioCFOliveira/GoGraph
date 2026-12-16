@@ -29,7 +29,7 @@ import (
 //   - an isolated node z.
 func pruneCapGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`UNWIND range(0, 11) AS i CREATE (:N {key: 'c' + toString(i)})`,
 		`MATCH (x:N), (y:N) WHERE x <> y CREATE (x)-[:R]->(y)`,
@@ -151,7 +151,7 @@ func TestShortestPathElemPrune_Differential(t *testing.T) {
 
 	for _, seed := range []uint64{3315, 20261209} {
 		rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // G404: seeded test-graph generator, not security-relevant
-		eng := scNewEng(true)
+		eng := scNewEng(t, true)
 		const nodes, edges = 6, 11
 		for i := range nodes {
 			props := fmt.Sprintf("id: %d", i)
@@ -224,7 +224,7 @@ func pruneSigs(t *testing.T, eng *cypher.Engine, q string) pruneResult {
 // raises an error behaves as the unpruned search does: the pruned search
 // abandons and replays the #1786 search with the full predicate.
 func TestShortestPathElemPrune_ErrorFallback(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng, `CREATE (:N {k: 1})-[:R]->(:N {k: 2})-[:R]->(:N {k: 3})`)
 	for _, fn := range []string{"shortestPath", "allShortestPaths"} {
 		const q = `MATCH (a:N {k: 1}), (b:N {k: 3}) MATCH p = %s((a)-[*]->(b)) WHERE %s RETURN length(p) AS len`

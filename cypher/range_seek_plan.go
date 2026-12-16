@@ -140,22 +140,44 @@ type boundNumericRange interface {
 }
 
 // numericRangePred is the extracted numeric range predicate on a single node
-// property: the float64 bounds and their inclusivity. An absent bound (nil) is
-// unbounded on that side. A bound that came from an integer or a parameter is
-// already coerced to float64 (the unified numeric order). The original AST
-// operand is preserved in loVal/hiVal so the executed NodeByIndexRangeScan
-// receives an inclusive superset bound (see [tryNumericRangeSeek]).
+// property: the bounds and their inclusivity. An absent bound (nil) is
+// unbounded on that side. Each bound keeps the operand exactly as written
+// (numericBound.exact) beside its float64 image (numericBound.value).
 type numericRangePred struct {
 	lo      *numericBound // nil = unbounded below
 	hi      *numericBound // nil = unbounded above
 	propKey string
 }
 
-// numericBound is one endpoint of a numeric range: the float64 value and
+// numericBound is one endpoint of a numeric range: the operand exactly as
+// written (an expr.IntegerValue or expr.FloatValue), its float64 image, and
 // whether the bound is inclusive.
+//
+// value orders bounds against each other and feeds the float64-keyed counts;
+// it is lossy above 2^53, where distinct integers share one image. exact is
+// what every seek and exact count is given: the paged index compares under
+// exact openCypher ordering, so a bound rounded to float64 would exclude the
+// integer it was written as (9007199254740993 rounds to 9007199254740992.0,
+// and 9007199254740993 > 9007199254740992.0).
 type numericBound struct {
+	exact   expr.Value
 	value   float64
 	include bool
+}
+
+// prop returns b's exact operand in stored property form.
+func (b *numericBound) prop() lpg.PropertyValue {
+	if n, ok := b.exact.(expr.IntegerValue); ok {
+		return lpg.Int64Value(int64(n))
+	}
+	return lpg.Float64Value(b.value)
+}
+
+// sameExact reports whether a and b are the same exact operand, so that the
+// range [a, b] is the single point a. Equal float64 images are not enough
+// above 2^53.
+func (b *numericBound) sameExact(o *numericBound) bool {
+	return b.exact.Kind() == o.exact.Kind() && expr.IsTruthy(b.exact.Equal(o.exact))
 }
 
 // buildRangeSeekIfEnabled is the gated entry point: it returns no range seek
@@ -895,10 +917,10 @@ func tryNumericRangeSeek(
 	loB := exec.RangeBound{}
 	hiB := exec.RangeBound{}
 	if pred.lo != nil {
-		loB = exec.RangeBound{Value: expr.FloatValue(pred.lo.value), Include: true}
+		loB = exec.RangeBound{Value: pred.lo.exact, Include: true}
 	}
 	if pred.hi != nil {
-		hiB = exec.RangeBound{Value: expr.FloatValue(pred.hi.value), Include: true}
+		hiB = exec.RangeBound{Value: pred.hi.exact, Include: true}
 	}
 	// See the string path: the label must still restrict the result (rmp #2423).
 	// On the paged engine (task 3455) the paged index's recheck guarantees it.
@@ -1080,12 +1102,13 @@ func extractSingleNumericCmp(e ast.Expression, nodeVar string, params map[string
 // operator's side when the property was on the right of the comparison
 // (mirrored == true). A range operator yields one bound; "=" yields the
 // degenerate closed range [value, value] (see [extractSingleNumericCmp]).
-func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRangePred {
+func numericBoundFor(propKey, op string, value expr.Value, mirrored bool) numericRangePred {
+	f := numericImage(value)
 	if op == "=" {
 		// Equality is symmetric, so mirroring is a no-op. Both bounds are
 		// inclusive and distinct values so neither aliases the other.
-		lo := numericBound{value: value, include: true}
-		hi := numericBound{value: value, include: true}
+		lo := numericBound{exact: value, value: f, include: true}
+		hi := numericBound{exact: value, value: f, include: true}
 		return numericRangePred{propKey: propKey, lo: &lo, hi: &hi}
 	}
 	if mirrored {
@@ -1100,7 +1123,7 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 			op = ">="
 		}
 	}
-	nb := numericBound{value: value, include: op == ">=" || op == "<="}
+	nb := numericBound{exact: value, value: f, include: op == ">=" || op == "<="}
 	switch op {
 	case ">", ">=":
 		return numericRangePred{propKey: propKey, lo: &nb}
@@ -1118,29 +1141,37 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 // still be correct, but the bound cannot be represented as a same-class scalar
 // here, so the scan+filter path handles it. A parameter that is absent or
 // non-numeric declines.
-func numericOperand(e ast.Expression, params map[string]expr.Value) (float64, bool) {
+func numericOperand(e ast.Expression, params map[string]expr.Value) (expr.Value, bool) {
 	switch lit := e.(type) {
 	case *ast.IntLiteral:
-		return float64(lit.Value), true
+		return expr.IntegerValue(lit.Value), true
 	case *ast.FloatLiteral:
 		if math.IsNaN(lit.Value) {
-			return 0, false
+			return nil, false
 		}
-		return lit.Value, true
+		return expr.FloatValue(lit.Value), true
 	case *ast.Parameter:
 		v, ok := params[lit.Name]
 		if !ok || v == nil {
-			return 0, false
+			return nil, false
 		}
 		switch n := v.(type) {
 		case expr.IntegerValue:
-			return float64(n), true
+			return n, true
 		case expr.FloatValue:
 			if math.IsNaN(float64(n)) {
-				return 0, false
+				return nil, false
 			}
-			return float64(n), true
+			return n, true
 		}
 	}
-	return 0, false
+	return nil, false
+}
+
+// numericImage returns the float64 image of a value [numericOperand] returned.
+func numericImage(v expr.Value) float64 {
+	if n, ok := v.(expr.IntegerValue); ok {
+		return float64(n)
+	}
+	return float64(v.(expr.FloatValue))
 }

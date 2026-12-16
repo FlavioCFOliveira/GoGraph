@@ -51,7 +51,7 @@ const planCacheSeedNodes = 64
 // newPlanCacheEngine builds a small :Account graph for the literal benchmarks.
 func newPlanCacheEngine(tb testing.TB) *cypher.Engine {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngine(g)
 	for i := range planCacheSeedNodes {
 		res, err := eng.RunInTx(context.Background(),

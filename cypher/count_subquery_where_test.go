@@ -53,7 +53,7 @@ func TestCountSubquery_HonoursInlineWhere(t *testing.T) {
 
 	// Pin the fixture with an enumerating form, so a case failing below is the
 	// classifier's fault and not a wrong assumption about the graph.
-	if got := degreeRun(t, eng, "MATCH (a:P {id: 3}) RETURN [(a)-[:K]->(b) | b.id]"); got[0] != "[4, 6]\x1f" {
+	if got := degreeRun(t, eng, "MATCH (a:P {id: 3}) UNWIND [(a)-[:K]->(b) | b.id] AS i WITH i ORDER BY i RETURN collect(i)"); got[0] != "[4, 6]\x1f" {
 		t.Fatalf("fixture assumption broken: n3's :K targets are %v, want [4, 6]", got)
 	}
 	if got := degreeRun(t, eng, "MATCH (a:P {id: 3}) RETURN [(a)-[:K]->(b:Q) | b.id]"); got[0] != "[6]\x1f" {

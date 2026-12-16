@@ -52,18 +52,12 @@ func intoRing(t *testing.T, n, degree int) (*lpg.Graph[string, float64], map[int
 	for i := 0; i < n; i++ {
 		for d := 1; d <= degree; d++ {
 			j := (i + d) % n
-			if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
+			if err := g.AddEdgeLabeled(keys[i], keys[j], 1.0, "K"); err != nil {
 				t.Fatalf("AddEdge: %v", err)
 			}
-			if err := g.SetEdgeLabel(keys[i], keys[j], "K"); err != nil {
-				t.Fatal(err)
-			}
 			adj[i] = append(adj[i], j)
-			if err := g.AddEdge(keys[j], keys[i], 1.0); err != nil {
+			if err := g.AddEdgeLabeled(keys[j], keys[i], 1.0, "K"); err != nil {
 				t.Fatalf("AddEdge reverse: %v", err)
-			}
-			if err := g.SetEdgeLabel(keys[j], keys[i], "K"); err != nil {
-				t.Fatal(err)
 			}
 			adj[j] = append(adj[j], i)
 		}
@@ -175,18 +169,12 @@ func TestExpandInto_ParallelEdgesPreserveCardinality(t *testing.T) {
 	}
 	// Two parallel a->b edges, one b->a.
 	for i := 0; i < 2; i++ {
-		if err := g.AddEdge("a", "b", 1.0); err != nil {
+		if err := g.AddEdgeLabeled("a", "b", 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge a->b: %v", err)
 		}
 	}
-	if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.AddEdge("b", "a", 1.0); err != nil {
+	if err := g.AddEdgeLabeled("b", "a", 1.0, "K"); err != nil {
 		t.Fatalf("AddEdge b->a: %v", err)
-	}
-	if err := g.SetEdgeLabel("b", "a", "K"); err != nil {
-		t.Fatal(err)
 	}
 
 	eng := cypher.NewEngine(g)
@@ -218,23 +206,14 @@ func TestExpandInto_SelfLoopAndDirections(t *testing.T) {
 			t.Fatalf("SetNodeLabel: %v", err)
 		}
 	}
-	if err := g.AddEdge("a", "a", 1.0); err != nil { // self-loop
+	if err := g.AddEdgeLabeled("a", "a", 1.0, "K"); err != nil { // self-loop
 		t.Fatalf("AddEdge a->a: %v", err)
 	}
-	if err := g.SetEdgeLabel("a", "a", "K"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.AddEdge("a", "b", 1.0); err != nil {
+	if err := g.AddEdgeLabeled("a", "b", 1.0, "K"); err != nil {
 		t.Fatalf("AddEdge a->b: %v", err)
 	}
-	if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.AddEdge("b", "a", 1.0); err != nil {
+	if err := g.AddEdgeLabeled("b", "a", 1.0, "K"); err != nil {
 		t.Fatalf("AddEdge b->a: %v", err)
-	}
-	if err := g.SetEdgeLabel("b", "a", "K"); err != nil {
-		t.Fatal(err)
 	}
 
 	eng := cypher.NewEngine(g)

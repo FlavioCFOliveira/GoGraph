@@ -81,13 +81,15 @@ func pagedRangeScan(ps exec.PagedSource, label, prop string, lo, hi exec.RangeBo
 	return exec.NewNodeByIndexRangeScan(exec.NewPagedNodeIndex(ps, label, prop, nil), lo, hi)
 }
 
-// pagedNumericBound returns the exact index bound of a numeric range end: nil
-// (unbounded) for an absent or infinite end, exclusive for a strict comparison.
+// pagedNumericBound returns the exact index bound of a numeric range end, the
+// operand as written (an integer stays an integer: its float64 image is lossy
+// above 2^53): nil (unbounded) for an absent or infinite end, exclusive for a
+// strict comparison.
 func pagedNumericBound(b *numericBound) *sindex.Bound {
 	if b == nil || math.IsInf(b.value, 0) {
 		return nil
 	}
-	return &sindex.Bound{Value: lpg.Float64Value(b.value), Exclusive: !b.include}
+	return &sindex.Bound{Value: b.prop(), Exclusive: !b.include}
 }
 
 // pagedStringRangeBound returns the exact index bound of a string range end:

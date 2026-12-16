@@ -38,17 +38,13 @@ func TestDetachDelete_Hub1M_Soak(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:HubM) DETACH DELETE n`)
 
 	// Hub must be absent from the label index.
-	lid, ok := g.Registry().Lookup("HubM")
-	if ok {
-		bm := g.NodeIndex().Intersect(uint32(lid))
-		if !bm.IsEmpty() {
-			t.Fatal("hub still in HubM label index after DETACH DELETE")
-		}
+	if len(portILabelled(t, g, "HubM")) != 0 {
+		t.Fatal("hub still carries the HubM label after DETACH DELETE")
 	}
 
 	// Spot-check: first and last leaf must still be reachable in the mapper.
 	alive := 0
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if len(key) >= 1 && key[0] == 'm' {
 			alive++
 		}

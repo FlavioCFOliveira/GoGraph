@@ -87,7 +87,7 @@ RETURN c.name AS name, c.age AS age, c.score AS score`,
 // fixed -benchtime (for example 300x): each iteration pays a full GC untimed.
 func BenchmarkColdFirstExecution(b *testing.B) {
 	for _, s := range coldShapes() {
-		g := lpgtest.StringFloat64(t)
+		g := lpgtest.StringFloat64(b)
 		warm := cypher.NewEngine(g)
 		for _, q := range s.setup {
 			coldDrain(b, warm, q, nil)

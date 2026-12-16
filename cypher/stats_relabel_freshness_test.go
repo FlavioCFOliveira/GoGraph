@@ -102,7 +102,7 @@ func TestStatsRelabelFreshness_EveryRouteThatInvalidatesTheMCVDemotes(t *testing
 			e := seedMCVEngine(t, hot, cold)
 			tc.mutate(t, e)
 
-			src := liveResolver(e)
+			src := liveResolver(t, e)
 			st, ok := lookupStats(src, "Person", "grp")
 			if !ok {
 				t.Fatal("the (Person, grp) statistic vanished; this row has no subject")
@@ -195,7 +195,7 @@ func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *te
 	e := seedMCVEngine(t, hot, cold)
 	relabelHot(t, e, keep)
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")

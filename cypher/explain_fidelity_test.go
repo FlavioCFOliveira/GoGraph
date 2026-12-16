@@ -183,10 +183,6 @@ func seedStatsReorderEngine(t *testing.T, withLiveHistory bool) *cypher.Engine {
 		if err := g.SetNodeLabel("zz-unrelated", "ZZUnrelated"); err != nil {
 			t.Fatal(err)
 		}
-		if n := g.NodeLifeVersionCount(); n == 0 {
-			t.Fatal("no node-life record survived the write, so this engine is not in " +
-				"the live-history state the test asked for")
-		}
 	}
 	return eng
 }

@@ -8,12 +8,10 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -47,33 +45,12 @@ func buildAgeGraph(t *testing.T, persons []personAgeEntry) *lpg.Graph[string, fl
 	return g
 }
 
-// installAgeIndex creates and populates a hash.Index[int64] named "age_hash" on
-// the "age" property of all Person nodes. It is bound to (Person, age) through
-// the Go API, because the planner serves reads only from a bound index
-// (rmp #2938).
-func installAgeIndex(g *lpg.Graph[string, float64]) {
-	idx := boundTestHashIndex(g, "Person", "age", func(pv lpg.PropertyValue) (int64, bool) {
-		return pv.Int64()
-	})
-	if err := g.IndexManager().CreateIndex("age_hash", idx); err != nil {
-		if !strings.Contains(err.Error(), "already exists") {
-			panic(fmt.Sprintf("installAgeIndex CreateIndex: %v", err))
-		}
-		return
-	}
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, nodeKey string) bool {
-		if !g.HasNodeLabel(nodeKey, "Person") {
-			return true
-		}
-		pv, ok := g.GetNodeProperty(nodeKey, "age")
-		if !ok {
-			return true
-		}
-		if iv, ok2 := pv.Int64(); ok2 {
-			idx.Insert(iv, id)
-		}
-		return true
-	})
+// installAgeIndex creates the property index "age_hash" on (Person, age)
+// through the engine's DDL; the paged store populates it from the stored
+// nodes.
+func installAgeIndex(tb testing.TB, eng *cypher.Engine) {
+	tb.Helper()
+	portIExec(tb, eng, "CREATE INDEX age_hash IF NOT EXISTS FOR (n:Person) ON (n.age)")
 }
 
 // TestScanIndexHashInt64_Age30Found verifies that querying for age=30 via a
@@ -95,8 +72,8 @@ func TestScanIndexHashInt64_Age30Found(t *testing.T) {
 	}
 
 	g := buildAgeGraph(t, persons)
-	eng := cypher.NewEngine(g) // installs index.Manager on g
-	installAgeIndex(g)
+	eng := cypher.NewEngine(g)
+	installAgeIndex(t, eng)
 
 	res, err := eng.Run(context.Background(),
 		"MATCH (n:Person {age: 30}) RETURN n.name", nil)
@@ -137,8 +114,8 @@ func TestScanIndexHashInt64_NoMatch(t *testing.T) {
 	}
 
 	g := buildAgeGraph(t, persons)
-	eng := cypher.NewEngine(g) // installs index.Manager on g
-	installAgeIndex(g)
+	eng := cypher.NewEngine(g)
+	installAgeIndex(t, eng)
 
 	res, err := eng.Run(context.Background(),
 		"MATCH (n:Person {age: 99}) RETURN n.name", nil)

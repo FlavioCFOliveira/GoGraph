@@ -274,7 +274,9 @@ func TestParallelLabelScan_ExactValueSet(t *testing.T) {
 // TestParallelLabelScan_NoGoroutineLeak pins that the partitioned leaf leaves no worker
 // behind, on both the projection and the aggregate path.
 func TestParallelLabelScan_NoGoroutineLeak(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	g := buildSubsetLabelGraph(t, 600)
 	on, _ := engines(g)
 	for _, q := range []string{

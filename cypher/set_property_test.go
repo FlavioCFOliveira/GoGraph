@@ -28,7 +28,7 @@ func TestSet_NonExistentPropertyIsCreated(t *testing.T) {
 
 	// Verify via graph walk.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if ev, ok := props["email"]; ok {
 			if sv, ok2 := ev.String(); ok2 && sv == "dave@example.com" {

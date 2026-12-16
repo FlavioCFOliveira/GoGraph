@@ -19,7 +19,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -28,16 +27,11 @@ import (
 // label in g. It panics when no such node exists.
 func synthKeyForLabel(tb testing.TB, g *lpg.Graph[string, float64], label string) string {
 	tb.Helper()
-	lid, ok := g.Registry().Lookup(label)
-	if !ok {
-		tb.Fatalf("label %q not registered", label)
-	}
-	bm := g.NodeIndex().Intersect(uint32(lid))
-	if bm.IsEmpty() {
+	keys := portILabelled(tb, g, label)
+	if len(keys) == 0 {
 		tb.Fatalf("no node with label %q", label)
 	}
-	key, _ := g.AdjList().Mapper().Resolve(graph.NodeID(bm.Minimum()))
-	return key
+	return keys[0]
 }
 
 // TestDelete_RejectsNodeWithRelationships creates a directed edge alice→bob

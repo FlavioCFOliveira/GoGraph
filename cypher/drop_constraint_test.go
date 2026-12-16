@@ -116,10 +116,7 @@ func TestDropConstraint_RemovesBackingIndex(t *testing.T) {
 	drainResult(t, mustRun(t, ctx, eng,
 		`CREATE CONSTRAINT user_login ON (n:User) ASSERT n.login IS UNIQUE`))
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	if _, err := mgr.GetIndex(exec.UniqueIndexName("User", "login")); err != nil {
 		t.Fatalf("backing index missing before drop: %v", err)
 	}

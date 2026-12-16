@@ -24,7 +24,7 @@ import (
 func TestPlannerLabelScan_LabeledQueryUsesLabelScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(20, false /* no property index */)
+	_, eng := newPersonGraph(t, 20, false /* no property index */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {
@@ -40,7 +40,7 @@ func TestPlannerLabelScan_LabeledQueryUsesLabelScan(t *testing.T) {
 func TestPlannerLabelScan_NotAllNodesScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(20, false /* no property index */)
+	_, eng := newPersonGraph(t, 20, false /* no property index */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {
@@ -121,7 +121,7 @@ func TestPlannerLabelScan_LabelScanWithPropertyIndexPresent(t *testing.T) {
 	t.Parallel()
 
 	// Graph with property index installed but no equality filter in the query.
-	_, eng := newPersonGraph(20, true /* withIndex */)
+	_, eng := newPersonGraph(t, 20, true /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {

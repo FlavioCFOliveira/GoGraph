@@ -22,7 +22,7 @@ import (
 )
 
 func benchEngine(b *testing.B) *cypher.Engine {
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	b.Cleanup(func() { _ = g.Close() })
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

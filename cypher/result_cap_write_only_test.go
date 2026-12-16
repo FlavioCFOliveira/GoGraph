@@ -69,7 +69,7 @@ func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 	_ = res.Close()
 
 	// All mutations must have been rolled back; the live graph must be empty.
-	if n := liveNodeCount(g); n != 0 {
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Fatalf("live graph holds %d nodes after write-only cap trip, want 0 (partial commit)", n)
 	}
 }
@@ -95,7 +95,7 @@ func TestWriteOnlyCap_BelowCapCommits(t *testing.T) {
 	}
 	_ = res.Close()
 
-	if n := liveNodeCount(g); n != 10 {
+	if n := liveNodeCount(t, g); n != 10 {
 		t.Fatalf("live graph holds %d nodes, want 10 after successful sub-cap write", n)
 	}
 }

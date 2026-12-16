@@ -73,7 +73,7 @@ func seedScalarFnGraph(b *testing.B, eng *cypher.Engine, nNodes, fanout int) {
 // entity-introspection projection whose per-row cost #1659 targets. The shape
 // (~800 rows, 3-property edges) mirrors the audit H1 measurement.
 func benchmarkScalarFnEntity(b *testing.B, q string) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	seedScalarFnGraph(b, eng, 400, 2) // ~800 relationships, 3 properties each
 	b.ReportAllocs()

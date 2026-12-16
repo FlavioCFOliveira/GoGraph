@@ -21,16 +21,13 @@ import (
 	"math"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	indexbtree "github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // buildNumericDiffGraph builds a :Person graph of n nodes whose "age" property
@@ -402,13 +399,13 @@ func TestRangeSeekNumeric_SharedCompanionSurvivesPartialDrop(t *testing.T) {
 // ─── Recovery: the numeric companion is rebuilt on reopen ────────────────────
 
 // TestRangeSeekNumeric_SurvivesReopen creates a numeric-ranged graph and its
-// btree index, persists to a WAL+snapshot, reopens via recovery.Open, and
-// confirms the numeric range query still uses the companion and returns correct
-// rows after recovery — proving registerRecoveredIndexes rebuilt the companion
-// from the single persisted btree def (no new storage format).
+// btree index, closes the store, reopens it, and confirms the numeric range
+// query is still served by the index and returns correct rows after recovery.
+// (On the paged engine one property index serves both the string and the
+// numeric ordering, NOTE 4712, so there is no separate numeric companion.)
 func TestRangeSeekNumeric_SurvivesReopen(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "store")
 
 	// Cycle 1: create the btree index and seed mixed integer/float ages, enough
 	// to clear the selectivity-gate population floor.
@@ -417,114 +414,49 @@ func TestRangeSeekNumeric_SurvivesReopen(t *testing.T) {
 		t.Fatalf("cycle 1: %v", err)
 	}
 
-	// Cycle 2: reopen and inspect the recovered manager + run the query.
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open cycle 2: %v", err)
-	}
-	if len(res.Indexes) != 1 {
-		t.Fatalf("expected exactly 1 persisted index def, got %d: %v", len(res.Indexes), res.Indexes)
-	}
-	if res.Indexes[0].Kind != txn.IndexKindBTree {
-		t.Fatalf("expected btree index kind, got %v", res.Indexes[0].Kind)
+	// Cycle 2: reopen and inspect the recovered catalogue, then run the query.
+	_, eng, _ := portIOpenDir(t, dir)
+	if info, err := portICatalog(t, eng).GetIndex("person_age"); err != nil {
+		t.Fatalf("index person_age absent after reopen: %v", err)
+	} else if info.Kind() != "btree" {
+		t.Fatalf("recovered index kind %q, want btree", info.Kind())
 	}
 
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, idxStoreOpts())
-	eng := cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
-
-	// The numeric companion must be present in the manager under its internal
-	// name, backfilled (a Cypher query alone cannot distinguish a backfilled
-	// companion from a scan fallback). The user index name is "person_age";
-	// the companion is "person_age"→ numericBTreeName(Person, age).
-	numName := "person_age_btree_num"
-	sub, gerr := res.Graph.IndexManager().GetIndex(numName)
-	if gerr != nil {
-		t.Fatalf("numeric companion %q absent after reopen: %v", numName, gerr)
-	}
-	nidx, ok := sub.(*indexbtree.Index[float64])
-	if !ok {
-		t.Fatalf("recovered companion is %T, want *btree.Index[float64]", sub)
-	}
-	// The companion must be backfilled: a closed range over the recovered data
-	// must report a non-zero exact count.
-	cnt, exact := nidx.RangeCount(10, 20, 1<<30)
-	if !exact || cnt == 0 {
-		t.Fatalf("recovered numeric companion not backfilled: RangeCount(10,20)=(%d,%v)", cnt, exact)
-	}
-
-	// The companion must NOT be surfaced by db.indexes(): the user sees exactly
-	// the one index they created.
+	// The user sees exactly the one index they created.
 	introspect := idxQuery(t, eng, `CALL db.indexes() YIELD name, type RETURN name`)
-	for _, row := range introspect {
-		if name, ok := row["name"].(expr.StringValue); ok && string(name) == numName {
-			t.Fatalf("internal companion %q leaked into db.indexes()", numName)
-		}
+	if len(introspect) != 1 {
+		t.Fatalf("db.indexes() lists %d indexes after reopen, want the 1 created: %v", len(introspect), introspect)
 	}
 
-	// End-to-end: the numeric range query must use the seek and return correct
-	// rows after reopen. Compare against a seek-disabled engine over the SAME
-	// recovered graph state is impractical (one store), so assert the expected
-	// closed-range cardinality directly: [10,20) over the seeded data holds the
-	// even integers 10,12,14,16,18 and the odd-index floats 11.5,13.5,15.5,
+	// End-to-end: the numeric range query must use the index and return
+	// correct rows after reopen: [10,20) over the seeded data holds the even
+	// integers 10,12,14,16,18 and the odd-index floats 11.5,13.5,15.5,
 	// 17.5,19.5 → 10 rows.
-	rows := idxQuery(t, eng, `MATCH (p:Person) WHERE p.age >= 10 AND p.age < 20 RETURN p.age`)
-	if len(rows) != 10 {
-		t.Fatalf("expected 10 rows in [10,20) after reopen, got %d", len(rows))
+	const q = `MATCH (p:Person) WHERE p.age >= 10 AND p.age < 20 RETURN p.age`
+	plan, err := eng.Explain(q, nil)
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
 	}
-	if serr := w.Sync(); serr != nil {
-		t.Errorf("wal.Sync: %v", serr)
+	if !strings.Contains(plan, "Index") {
+		t.Fatalf("the recovered index does not serve the numeric range:\n%s", plan)
+	}
+	if rows := idxQuery(t, eng, q); len(rows) != 10 {
+		t.Fatalf("expected 10 rows in [10,20) after reopen, got %d", len(rows))
 	}
 }
 
-// numericReopenCycle1 opens dir, creates the btree index, seeds n mixed
-// integer/float :Person nodes via Cypher writes (so they go through the WAL),
-// then syncs and closes cleanly.
+// numericReopenCycle1 opens the store in dir, creates the btree index, seeds n
+// mixed integer/float :Person nodes through Cypher (even i: integer age i; odd
+// i: float age i.5), then closes cleanly.
 func numericReopenCycle1(t *testing.T, dir string, n int) error {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, idxStoreOpts())
-	eng := cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
+	o, eng := portDOpen(t, dir)
+	defer portDClose(t, o, eng)
 
 	if err := idxRunOne(t, eng,
 		`CREATE INDEX person_age FOR (n:Person) ON (n.age) OPTIONS {indexType:'btree'}`); err != nil {
 		return err
 	}
-	// Seed via UNWIND so a single statement creates all nodes; alternate
-	// integer and float ages. We build a literal list query.
-	for i := 0; i < n; i++ {
-		var q string
-		if i%2 == 0 {
-			q = `CREATE (:Person {age: ` + itoa(i) + `})`
-		} else {
-			q = `CREATE (:Person {age: ` + itoa(i) + `.5})`
-		}
-		if err := idxRunOne(t, eng, q); err != nil {
-			return err
-		}
-	}
-	if serr := w.Sync(); serr != nil {
-		t.Fatalf("wal.Sync: %v", serr)
-	}
-	return nil
+	return idxRunOne(t, eng, `UNWIND range(0, `+itoa(n-1)+`) AS i `+
+		`CREATE (:Person {age: CASE WHEN i % 2 = 0 THEN i ELSE i + 0.5 END})`)
 }

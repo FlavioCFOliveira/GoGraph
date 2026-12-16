@@ -25,11 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 func init() {
@@ -42,18 +38,12 @@ func init() {
 		}
 		dir := args[0]
 
-		w, err := wal.Open(filepath.Join(dir, "wal"))
+		o, eng, err := portDOpenErr(filepath.Join(dir, "store"))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cypher-property-write-and-exit: wal.Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "cypher-property-write-and-exit: store.OpenCtx: %v\n", err)
 			return 1
 		}
-
-		g := lpgtest.StringFloat64(t)
-		store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		eng := cypher.NewEngineWithStore(store)
+		w := portIEngineStoreCloser{o: o, eng: eng}
 		ctx := context.Background()
 
 		// 1. CREATE a Person node — inline property literal must reach WAL.
@@ -119,16 +109,8 @@ func TestWrite_PropertyDurability(t *testing.T) {
 		t.Logf("child stderr: %s", stderr)
 	}
 
-	// Parent: recover the graph written by the child (WAL-only, no snapshot).
-	recRes, openErr := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if openErr != nil {
-		t.Fatalf("recovery.Open: %v", openErr)
-	}
-
-	recEng := cypher.NewEngine(recRes.Graph)
+	// Parent: recover the graph written by the child (recovery of the paged store).
+	recO, recEng, _ := portIOpenDir(t, filepath.Join(dir, "store"))
 	ctx := context.Background()
 
 	// The Person node must exist.
@@ -142,11 +124,11 @@ func TestWrite_PropertyDurability(t *testing.T) {
 
 	// Verify directly on the graph for kind correctness — assertCount only
 	// reads the count, so a coincidental zero would not detect a kind drift.
-	props := recRes.Graph.NodeProperties("__cx_1")
+	props := recO.Graph().NodeProperties("__cx_1")
 	if len(props) == 0 {
 		// Fall back to a graph walk: keys are synthetic and not deterministic.
-		recRes.Graph.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
-			p := recRes.Graph.NodeProperties(key)
+		portIWalk(t, recO.Graph(), func(_ graph.NodeID, key string) bool {
+			p := recO.Graph().NodeProperties(key)
 			if len(p) > 0 {
 				props = p
 				return false
@@ -189,19 +171,13 @@ func init() {
 		}
 		dir := args[0]
 
-		w, err := wal.Open(filepath.Join(dir, "wal"))
+		o, eng, err := portDOpenErr(filepath.Join(dir, "store"))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "cypher-property-write-then-block: wal.Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "cypher-property-write-then-block: store.OpenCtx: %v\n", err)
 			return 1
 		}
+		w := portIEngineStoreCloser{o: o, eng: eng}
 		defer func() { _ = w.Close() }()
-
-		g := lpgtest.StringFloat64(t)
-		store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		eng := cypher.NewEngineWithStore(store)
 		ctx := context.Background()
 
 		if err := runOnce(ctx, eng, `CREATE (n:Account {id: "A1"})`); err != nil {
@@ -291,16 +267,8 @@ func TestWrite_PropertyDurability_SIGKILLPostCommit(t *testing.T) {
 		}
 	}
 
-	// Parent: recover from the WAL (no snapshot was written).
-	recRes, openErr := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if openErr != nil {
-		t.Fatalf("recovery.Open: %v", openErr)
-	}
-
-	recEng := cypher.NewEngine(recRes.Graph)
+	// Parent: recover the store the killed child left.
+	_, recEng, _ := portIOpenDir(t, filepath.Join(dir, "store"))
 	ctx := context.Background()
 
 	// The node and the SET property must both have survived.

@@ -82,8 +82,8 @@ func TestEdgeDate_StoredAsInt32EpochDay(t *testing.T) {
 	// The lpg public surface returns a PropTemporal Date (rmp #3186), which is
 	// what the int32 column reconstitutes.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, srcKey string) bool {
-		g.AdjList().Mapper().Walk(func(_ graph.NodeID, dstKey string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, srcKey string) bool {
+		portIWalk(t, g, func(_ graph.NodeID, dstKey string) bool {
 			props := g.EdgeProperties(srcKey, dstKey)
 			if v, ok := props["since"]; ok {
 				d, isTemporal := v.Temporal()

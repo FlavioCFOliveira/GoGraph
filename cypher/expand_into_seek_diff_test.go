@@ -63,11 +63,8 @@ func seekFixture(t *testing.T, n int, arcs []seekArc) *lpg.Graph[string, float64
 	}
 	for _, a := range arcs {
 		from, to := fmt.Sprintf("n%d", a.from), fmt.Sprintf("n%d", a.to)
-		if err := g.AddEdge(from, to, 1.0); err != nil {
+		if err := g.AddEdgeLabeled(from, to, 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge(%s->%s): %v", from, to, err)
-		}
-		if err := g.SetEdgeLabel(from, to, "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

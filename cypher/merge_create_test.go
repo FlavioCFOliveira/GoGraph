@@ -49,7 +49,7 @@ func TestMerge_OnCreateSet(t *testing.T) {
 
 	// Verify: some Person node must carry created=true.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if bv, ok := props["created"]; ok {
 			if b, ok2 := bv.Bool(); ok2 && b {

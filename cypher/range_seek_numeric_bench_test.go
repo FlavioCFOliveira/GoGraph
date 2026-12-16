@@ -26,7 +26,7 @@ import (
 // seeks.
 func buildNumericBenchGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "p" + itoa(i)
 		if err := g.AddNode(k); err != nil {

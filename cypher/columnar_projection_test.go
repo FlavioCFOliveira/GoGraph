@@ -197,9 +197,12 @@ func TestColumnarProjection_ByteIdentity_Heterogeneous(t *testing.T) {
 		return g
 	}
 
-	colRes, colVals := drainScalarProjection(t, build(), "MATCH (n) RETURN n.val AS v")
+	// One graph for both arms: the paged engine assigns ids in no fixed order
+	// (FINDING 5763), so twin graphs scan in different orders.
+	shared := build()
+	colRes, colVals := drainScalarProjection(t, shared, "MATCH (n) RETURN n.val AS v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainScalarProjection(t, build(), "MATCH (n) RETURN coalesce(n.val) AS v")
+	rowRes, rowVals := drainScalarProjection(t, shared, "MATCH (n) RETURN coalesce(n.val) AS v")
 	defer func() { _ = rowRes.Close() }()
 
 	if colRes.matChunk == nil {

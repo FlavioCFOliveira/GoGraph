@@ -36,10 +36,7 @@ func TestCreateIndex_AppearInManager(t *testing.T) {
 	}
 	drainResult(t, res)
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil after NewEngine")
-	}
+	mgr := portICatalog(t, eng)
 
 	// The engine registers the index; at least one index must now exist.
 	names := mgr.ListIndexes()
@@ -88,10 +85,7 @@ func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 	}
 	drainResult(t, res)
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	// Index is registered — the manager must list it.
 	names := mgr.ListIndexes()
 	if len(names) == 0 {

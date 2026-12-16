@@ -169,7 +169,7 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 // profilePagedArm is an engine over a paged store (sprint 382) holding the
 // corpus graph — the same nodes, labels, properties and K relationships as
 // [profileCorpusGraph], written through Cypher — and the indexed arm's
-// indexes, so the corpus reaches the paged engine's operators (PagedNodeScan,
+// indexes, so the corpus reaches the paged engine's operators (AllNodesScan, NodeByLabelScan,
 // PagedExpand, ...) and the parity gates hold on that engine too (rmp #3483).
 // It also returns the store-backed graph, for engines with other options over
 // the same store. The store closes at cleanup.
@@ -474,12 +474,10 @@ var profileCorpusExcluded = map[string]string{
 	// arm plans them. Candidate dead operators; if one becomes reachable this gate
 	// fails and the corpus must cover it.
 	"AllNodesCountScan": "in-memory engine only (D645); the paged planner answers the shape with its own count operator",
-	"AllNodesScan":      "in-memory engine only (D645); the paged planner scans with PagedNodeScan",
 	"AllShortestPaths":  "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"Expand":            "in-memory engine only (D645); the paged planner expands with PagedExpand",
 	"ExpandIntersect":   "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"LabelCountScan":    "in-memory engine only (D645); the paged planner answers the shape with its own count operator",
-	"NodeByLabelScan":   "in-memory engine only (D645); the paged planner scans with PagedNodeScan",
 	"ShortestPath":      "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"VarLengthExpand":   "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"columnarExpand":    "in-memory engine only (D645); the paged planner's column-major expand is columnarPagedExpand",

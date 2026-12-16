@@ -98,9 +98,7 @@ func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
 					"want ErrSerializationConflict (rmp #2997)", delErr)
 			}
 
-			g.ReclaimNow()
-			g.ReclaimNow()
-			live, dead := adjacencyArcs(g)
+			live, dead := adjacencyArcs(t, g)
 			if dead != 0 {
 				t.Fatalf("%d adjacency entries touch a dead node after the DETACH DELETE "+
 					"(live arcs %d): a node delete committed beside a live arc (rmp #2997)", dead, live)

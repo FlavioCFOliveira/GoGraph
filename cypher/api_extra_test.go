@@ -25,7 +25,7 @@ import (
 // newLabeledGraph creates a graph with n nodes all tagged with the given label.
 func newLabeledGraph(tb testing.TB, n int, label string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := range n {
 		node := string(rune('A'+i%26)) + string(rune('0'+i%10))
 		if err := g.SetNodeLabel(node, label); err != nil {
@@ -483,12 +483,15 @@ func TestRunInTxAny_Basic(t *testing.T) {
 }
 
 func TestRun_ParamTypeMismatch_Error(t *testing.T) {
-	// The engine can only enforce param types when an index provides an
-	// authoritative type signal. Build a graph with a String hash index on
-	// (Person, name) — the index proves n.name is String, so an Integer param
-	// is a genuine type mismatch.
-	g, eng := newPersonGraph(2, true) // installs person_name_hash (String)
+	// The engine enforces parameter types only where a property-type constraint
+	// declares the property's type (D655): IS :: STRING proves n.name is a
+	// String, so an Integer parameter is a genuine type mismatch.
+	g, eng := newPersonGraph(t, 2, true)
 	_ = g
+	if err := drainWrite(eng.Run(context.Background(),
+		"CREATE CONSTRAINT person_name_str FOR (n:Person) REQUIRE n.name IS :: STRING", nil)); err != nil {
+		t.Fatalf("CREATE CONSTRAINT: %v", err)
+	}
 
 	params := map[string]expr.Value{"p": expr.IntegerValue(42)}
 	_, err := eng.Run(context.Background(), "MATCH (n:Person) WHERE n.name = $p RETURN n", params)

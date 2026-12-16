@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -23,7 +22,6 @@ import (
 func newBtreeStringEngine(t testing.TB, n int, extra ...map[string]any) *cypher.Engine {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	g.SetIndexManager(index.NewManager())
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -60,7 +58,6 @@ func newBtreeStringEngine(t testing.TB, n int, extra ...map[string]any) *cypher.
 func newBtreeStringScanEngine(t *testing.T, n int, extra ...map[string]any) *cypher.Engine {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	g.SetIndexManager(index.NewManager())
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableRangeIndexSeek: true})
 	ctx := context.Background()
 	run := func(cy string, params map[string]any) {
@@ -273,7 +270,6 @@ func TestBTreeStringEq_TemporalIsNotSeekMatchable(t *testing.T) {
 	t.Parallel()
 
 	g := lpgtest.StringFloat64(t)
-	g.SetIndexManager(index.NewManager())
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

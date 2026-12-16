@@ -61,7 +61,7 @@ func runRowCtxBench(b *testing.B, eng *cypher.Engine, q string) {
 }
 
 func BenchmarkRowCtxWidth(b *testing.B) {
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	for _, w := range []int{1, 2, 4, 8, 16, 32} {
 		b.Run(fmt.Sprintf("w=%d", w), func(b *testing.B) { runRowCtxBench(b, eng, rowCtxWidthQuery(w)) })
 	}
@@ -71,7 +71,7 @@ func BenchmarkRowCtxWidth(b *testing.B) {
 // comprehension and a reduce per row, whose iteration variables never have a
 // plan-time slot.
 func BenchmarkRowCtxComprehension(b *testing.B) {
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	q := fmt.Sprintf("UNWIND range(1, %d) AS x WITH x, x + 1 AS y RETURN sum(size([e IN [x, y, 3] WHERE e > 1 | e * y]) + reduce(a = 0, e IN [x, y] | a + e)) AS s", rowCtxBenchRows)
 	runRowCtxBench(b, eng, q)
 }
@@ -79,7 +79,7 @@ func BenchmarkRowCtxComprehension(b *testing.B) {
 // BenchmarkRowCtxNodeFilter measures the gated (pooled) binding path over nodes: a
 // filter and a projection reading node properties.
 func BenchmarkRowCtxNodeFilter(b *testing.B) {
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	res, err := eng.RunInTx(ctx, fmt.Sprintf("UNWIND range(1, %d) AS i CREATE (:P {a: i, b: i %% 7})", rowCtxBenchRows), nil)

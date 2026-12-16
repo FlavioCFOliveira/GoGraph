@@ -86,15 +86,15 @@ func TestNewEngineWithOpened_ReRegistersRecoveredSchema(t *testing.T) {
 		t.Fatal("a duplicate id was accepted after reopen: the recovered UNIQUE constraint is not enforced")
 	}
 	names := map[string]bool{}
-	for _, c := range eng2.ConstraintSpecsForSnapshot() {
+	for _, c := range eng2.Constraints() {
 		names[c.Name] = true
 	}
 	if !names["person_id"] {
 		t.Fatalf("the reopened engine does not carry constraint person_id under its original name; got %v", names)
 	}
 	idx := map[string]bool{}
-	for _, s := range eng2.IndexSpecsForSnapshot() {
-		idx[s.Name] = true
+	for _, n := range eng2.ListIndexes() {
+		idx[n] = true
 	}
 	if !idx["person_name"] {
 		t.Fatalf("the reopened engine does not carry index person_name; got %v", idx)

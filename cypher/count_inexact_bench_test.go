@@ -21,13 +21,12 @@ import (
 
 func BenchmarkCountInexactCounter_Big(b *testing.B) {
 	silenceBenchLogs(b)
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < benchBigN; i++ {
 		if err := g.AddNode("n" + itoaBench(i)); err != nil {
 			b.Fatalf("AddNode: %v", err)
 		}
 	}
-	g.ReclaimNow()
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{ParallelScanThreshold: 1})
 
 	tx, err := eng.BeginTx(context.Background())

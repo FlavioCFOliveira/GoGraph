@@ -31,7 +31,7 @@ import (
 // TestShortestPath_RightBoundEndpoint pins #3322 on a 3-node chain 0->1->2:
 // the bound node a (id 2) written on the right must be the path's end.
 func TestShortestPath_RightBoundEndpoint(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng, `CREATE (:N {id: 0})-[:R]->(:N {id: 1})-[:R]->(:N {id: 2})`)
 	for _, fn := range []string{"shortestPath", "allShortestPaths"} {
 		for _, q := range []string{
@@ -58,7 +58,7 @@ func TestShortestPath_RightBoundEndpoint(t *testing.T) {
 // between x and y give six ordered 2-cycles from x (every ordered pair of
 // distinct relationships), in both the undirected and the directed search.
 func TestAllShortestPaths_ParallelCycles(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (x:N {id: 0}), (y:N {id: 1})
 		 CREATE (x)-[:R]->(y), (x)-[:R]->(y), (y)-[:R]->(x)`)
@@ -87,7 +87,7 @@ func TestAllShortestPaths_ParallelCycles(t *testing.T) {
 // search (found by the #3323 differential): on a 5-node ring the only cycle has
 // 5 hops, so `*..4` must return no cycle and `*..5` the ring.
 func TestShortestPath_CycleMaxHops(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng, `CREATE (n0:N {id: 0})-[:R]->(:N {id: 1})-[:R]->(:N {id: 2})-[:R]->(:N {id: 3})-[:R]->(:N {id: 4})-[:R]->(n0)`)
 	for _, tc := range []struct {
 		fn   string
@@ -253,7 +253,7 @@ func TestShortestPath_BoundAndCycle_Differential(t *testing.T) {
 	for _, fam := range families {
 		for _, seed := range fam.seeds {
 			rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // G404: seeded test-graph generator
-			eng := scNewEng(true)
+			eng := scNewEng(t, true)
 			for i := range fam.nodes {
 				scSeed(t, eng, fmt.Sprintf("CREATE (:N {id: %d})", i))
 			}

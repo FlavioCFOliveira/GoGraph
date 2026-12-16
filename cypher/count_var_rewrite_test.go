@@ -192,7 +192,7 @@ func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 			name:        "bare_label_scan",
 			varQ:        `MATCH (n:A) RETURN count(n) AS c`,
 			strQ:        `MATCH (n:A) RETURN count(*) AS c`,
-			wantOp:      "LabelCountScan",
+			wantOp:      "PagedNodeCount", // the paged count leaf; the in-memory LabelCountScan is gone
 			preexisting: true,
 			want:        "10",
 		},

@@ -15,8 +15,8 @@ import (
 )
 
 // newEngine3040 returns an engine over a fresh, empty in-memory graph.
-func newEngine3040() *cypher.Engine {
-	return cypher.NewEngine(lpgtest.StringFloat64(t))
+func newEngine3040(tb testing.TB) *cypher.Engine {
+	return cypher.NewEngine(lpgtest.StringFloat64(tb))
 }
 
 // run3040 executes q through the write-capable entry point, drains it, and

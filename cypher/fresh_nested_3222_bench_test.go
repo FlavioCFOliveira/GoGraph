@@ -15,7 +15,7 @@ import (
 
 func BenchmarkWriteOverCollectedList_3222(b *testing.B) {
 	const nodes = 2000
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	ctx := context.Background()
 	setup, err := eng.RunInTxAny(ctx, "UNWIND range(1, $n) AS i CREATE (:B {i: i})", map[string]any{"n": nodes})
 	if err != nil {

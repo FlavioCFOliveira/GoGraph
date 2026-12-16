@@ -37,7 +37,7 @@ import (
 // third contract.
 func portalShapeGraph(tb testing.TB, buyers, suppliers, contracts, bidsPer int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)

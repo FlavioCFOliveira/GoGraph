@@ -29,7 +29,7 @@ import (
 // seedCountRowsChunkGraph builds n nodes labelled Item, each with an int64 `v`.
 func seedCountRowsChunkGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

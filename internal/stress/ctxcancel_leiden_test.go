@@ -19,7 +19,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/search/community"
 )
@@ -50,7 +50,7 @@ func TestCtxCancel_Leiden_MidRun(t *testing.T) {
 		cancelDelay = 5 * time.Millisecond
 	}
 
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // first cleanup: runs after the graph closes
 
 	shape := shapegen.LFR(nodes, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 42)
 	g, err := shape.Build(adjlist.Config{})
@@ -59,7 +59,8 @@ func TestCtxCancel_Leiden_MidRun(t *testing.T) {
 		// skip rather than fail — this test exercises cancellation, not topology.
 		t.Skipf("LFR.Build: %v (skipping)", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	lpgtest.Own(t, g)
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	var ctx context.Context
 	var cancel context.CancelFunc

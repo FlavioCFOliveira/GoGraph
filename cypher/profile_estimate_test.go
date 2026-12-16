@@ -127,10 +127,10 @@ func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *t
 			"given it:\n%s", estCol, rowsCol, table)
 	}
 
-	gotEst, foundEst := estTableCell(table, "PagedNodeScan", estCol)
-	gotRows, foundRows := estTableCell(table, "PagedNodeScan", rowsCol)
+	gotEst, foundEst := estTableCell(table, "NodeByLabelScan", estCol)
+	gotRows, foundRows := estTableCell(table, "NodeByLabelScan", rowsCol)
 	if !foundEst || !foundRows {
-		t.Fatalf("no PagedNodeScan row in the table, so this gate covers nothing:\n%s", table)
+		t.Fatalf("no NodeByLabelScan row in the table, so this gate covers nothing:\n%s", table)
 	}
 	want := strconv.Itoa(n)
 	if gotEst != want {
@@ -338,9 +338,9 @@ func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testin
 	// The label scan's count is unaffected by property staleness, so its exact
 	// estimate must survive. Without this the test would pass on a build that
 	// dropped every estimate the moment anything went stale.
-	scanCell, found := estTableCell(stale, "PagedNodeScan", estCol)
+	scanCell, found := estTableCell(stale, "NodeByLabelScan", estCol)
 	if !found {
-		t.Fatalf("no PagedNodeScan row in the stale table:\n%s", stale)
+		t.Fatalf("no NodeByLabelScan row in the stale table:\n%s", stale)
 	}
 	if scanCell != strconv.Itoa(n) {
 		t.Errorf("the scan's Est.Rows cell is %q, want %q: a stale PROPERTY statistic does "+
@@ -411,7 +411,7 @@ func TestProfileEstimate_PhysicalAndLogicalAgreeAboutTheSameNode(t *testing.T) {
 		t.Fatalf("both tables must carry an Est.Rows column\nlogical:\n%s\nphysical:\n%s", logical, physical)
 	}
 	for _, pair := range []struct{ logicalOp, physicalOp string }{
-		{"NodeByLabelScan", "PagedNodeScan"},
+		{"NodeByLabelScan", "NodeByLabelScan"},
 		{"Selection", "Filter"},
 	} {
 		lCell, foundL := estTableCell(logical, pair.logicalOp, lEst)
@@ -570,12 +570,12 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 	}{
 		{
 			name: "AllNodesScan", query: "MATCH (n) RETURN n",
-			operator: "PagedNodeScan", want: "4",
+			operator: "AllNodesScan", want: "4",
 			why: "the exact live-node total; an unlabelled scan reads every live node",
 		},
 		{
 			name: "NodeByLabelScan", query: "MATCH (n:Person) RETURN n",
-			operator: "PagedNodeScan", want: "4",
+			operator: "NodeByLabelScan", want: "4",
 			why: "the label's exact live count from the label index",
 		},
 		{

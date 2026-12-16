@@ -33,7 +33,7 @@ func TestSet_MultiplePropertiesAtOnce(t *testing.T) {
 		found  bool
 	}
 	var s snap
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		nv, ok := props["name"]
 		if !ok {

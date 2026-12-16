@@ -153,7 +153,6 @@ func TestExplicitTx_CommitFanOutCannotEscapeADDLBarrier(t *testing.T) {
 			raced := 0
 			for trial := 0; trial < trials; trial++ {
 				e := NewEngine(schemaGateSeed(t, seed))
-				e.parallelBackfillEnabled = false
 				ctx := context.Background()
 
 				// Pay the parse and plan-cache cost outside the raced window.

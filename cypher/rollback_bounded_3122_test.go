@@ -61,7 +61,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -99,9 +99,9 @@ func heapObjects(s []metrics.Sample) uint64 {
 
 // runCut runs the reporter's cut statement once under deadline d, sampling the
 // heap every millisecond from the deadline until the statement returns.
-func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Duration) cutRun {
+func runCut(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], d time.Duration) cutRun {
 	t.Helper()
-	issued0 := issuedIDs(m)
+	issued0 := issuedIDs(t, g)
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	var (
@@ -147,7 +147,7 @@ func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Du
 	return cutRun{
 		deadline:   d,
 		elapsed:    elapsed,
-		issued:     issuedIDs(m) - issued0,
+		issued:     issuedIDs(t, g) - issued0,
 		heapAtCut:  atCut.Load(),
 		heapPeak:   peak.Load(),
 		sampledCut: cut.Load(),
@@ -165,9 +165,8 @@ func cutUntilLarge(t *testing.T) cutRun {
 	t.Cleanup(func() { _ = g.Close() })
 	eng := cypher.NewEngine(g)
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 	for d := 100 * time.Millisecond; ; {
-		r := runCut(t, eng, m, d)
+		r := runCut(t, eng, g, d)
 		t.Logf("deadline %v: %d ids, returned after %v (overrun %v), heap %d at the deadline, peak %d",
 			d, r.issued, r.elapsed, r.elapsed-d, r.heapAtCut, r.heapPeak)
 		if got := countNodes3119(t, eng); got != 600 {

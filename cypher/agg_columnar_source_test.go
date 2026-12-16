@@ -377,11 +377,8 @@ func aggDiffGraph(t *testing.T) *lpg.Graph[string, float64] {
 		src := fmt.Sprintf("n%d", i)
 		for d := 1; d <= 3; d++ {
 			dst := fmt.Sprintf("n%d", (i+d*11)%n)
-			if err := g.AddEdge(src, dst, float64(d)); err != nil {
+			if err := g.AddEdgeLabeled(src, dst, float64(d), "K"); err != nil {
 				t.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(src, dst, "K"); err != nil {
-				t.Fatal(err)
 			}
 		}
 	}

@@ -56,7 +56,7 @@ func TestRemove_OneOfMultipleProperties(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:Person) REMOVE n.score`)
 
 	// "score" must be gone.
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if _, ok := props["score"]; ok {
 			t.Errorf("score property still present after REMOVE n.score")

@@ -11,10 +11,18 @@ package cypher
 // label's population left every statistic fresh. Attribution is made at the
 // write, before the transaction commits: a write that is rolled back
 // over-counts Δ, which only closes the firing region sooner.
+//
+// The routes are those the in-memory engine attributed through its
+// node-property write path: SET and REMOVE of a property, a node created with
+// properties (one write per property, no replaced value), and a deleted node
+// (one write and one delete per property it held, as its teardown removed
+// each). A label write attributes nothing: its staleness is the population
+// shrinkage [statsSnapshotFresh] reads (rmp #2785).
 
 import (
 	"slices"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -73,6 +81,35 @@ func (a *pagedMutatorAdapter) recordStatsWrite(t pagedStatsTarget, id uint64, ha
 		t.c.RecordWrite(l, t.prop)
 		if hadPrev {
 			t.c.RecordDelete(l, t.prop)
+		}
+	}
+}
+
+// recordStatsCreate attributes the properties of node id, created with props,
+// to the statistics of its labels: one write each, no replaced value.
+func (a *pagedMutatorAdapter) recordStatsCreate(id uint64, props []exec.PropEntry) {
+	for i := range props {
+		if st, tracked := a.statsTarget(props[i].Key); tracked {
+			a.recordStatsWrite(st, id, false)
+		}
+	}
+}
+
+// recordStatsDelete attributes the deletion of node id, called before its
+// delete stamp: every property it holds is a removed value of every tracked
+// label it carries. A read failure costs the statistic its attribution, never
+// the delete: statistics are advisory.
+func (a *pagedMutatorAdapter) recordStatsDelete(id uint64) {
+	if c := a.eng.statsCollector.Load(); c == nil || !c.Tracking() {
+		return
+	}
+	_, props, ok, err := a.nodeState(id, false, true)
+	if err != nil || !ok {
+		return
+	}
+	for key := range props {
+		if st, tracked := a.statsTarget(key); tracked {
+			a.recordStatsWrite(st, id, true)
 		}
 	}
 }

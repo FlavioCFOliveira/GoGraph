@@ -315,10 +315,10 @@ func recogniseIndexedConjunct(
 			if rangeCountWithinBudget(count, exact, budget) {
 				loB, hiB := exec.RangeBound{}, exec.RangeBound{}
 				if pred.lo != nil {
-					loB = exec.RangeBound{Value: expr.FloatValue(pred.lo.value), Include: true}
+					loB = exec.RangeBound{Value: pred.lo.exact, Include: true}
 				}
 				if pred.hi != nil {
-					hiB = exec.RangeBound{Value: expr.FloatValue(pred.hi.value), Include: true}
+					hiB = exec.RangeBound{Value: pred.hi.exact, Include: true}
 				}
 				return indexRangeConjunct{
 					propKey: pred.propKey,

@@ -23,20 +23,13 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // parallelEdgeSeed builds a directed multigraph whose pairs carry parallel edges
@@ -193,46 +186,13 @@ func TestRollback_ParallelEdges_InMemory_2885(t *testing.T) {
 	})
 }
 
-// parallelEdgeStoreOpts / parallelEdgeRecOpts are the string-key, float64-weight
-// codec wiring the durable tests share. A fresh directory recovers as a directed
-// multigraph, the recovery default; the test asserts it rather than assuming it.
-func parallelEdgeStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-func parallelEdgeRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-// TestRollback_ParallelEdges_Durable_2885 covers the WAL-backed engine and what
-// recovery returns afterwards. The WAL never carries a rolled-back transaction,
-// so WAL replay alone cannot see the defect; a CHECKPOINT can, because it
-// snapshots the in-memory graph. The durable graph is therefore closed through
-// [store.DB] with a final checkpoint, reopened from that snapshot, and compared
-// with the baseline.
+// TestRollback_ParallelEdges_Durable_2885 covers the durable paged store and
+// what recovery returns afterwards: the store is checkpointed and closed,
+// reopened, and compared with the baseline, so a rollback that left a trace in
+// the data files shows after the reopen.
 func TestRollback_ParallelEdges_Durable_2885(t *testing.T) {
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
-
-	open := func() (*cypher.Engine, *lpg.Graph[string, float64], *wal.Writer) {
-		res, err := recovery.Open[string, float64](dir, parallelEdgeRecOpts())
-		if err != nil {
-			t.Fatalf("recovery.Open: %v", err)
-		}
-		w, err := wal.Open(walPath)
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-			if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-				t.Errorf("wal.Close: %v", err)
-			}
-		})
-		st := txn.NewStoreWithOptions[string, float64](res.Graph, w, parallelEdgeStoreOpts())
-		return cypher.NewEngineWithStore(st), res.Graph, w
-	}
-
-	eng, g, w := open()
+	st := portINewStore(t, store.Options[string, float64]{})
+	eng := st.eng
 	seedParallelEdges(t, eng)
 	base := graphDump(t, eng)
 	if len(base) == 0 {
@@ -242,30 +202,9 @@ func TestRollback_ParallelEdges_Durable_2885(t *testing.T) {
 		assertRollbackLeavesGraphUnchanged(t, eng, base, stmt)
 	}
 
-	var mu sync.Mutex
-	cp := checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, g, w, &mu)
-	cctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cp.Start(cctx)
-	// Final checkpoint, then stop the checkpointer before the WAL is closed.
-	if err := cp.Trigger(); err != nil {
-		t.Fatalf("final checkpoint: %v", err)
-	}
-	cp.Stop()
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	if st := cp.Stats(); st.LastError != "" {
-		t.Fatalf("final checkpoint failed: %v", st.LastError)
-	}
-
-	eng2, _, w2 := open()
-	defer func() {
-		if err := w2.Close(); err != nil {
-			t.Errorf("wal.Close: %v", err)
-		}
-	}()
-	if got := graphDump(t, eng2); !slices.Equal(got, base) {
+	portDCheckpoint(t, st.o)
+	st.Reopen()
+	if got := graphDump(t, st.eng); !slices.Equal(got, base) {
 		t.Fatalf("after checkpoint + reopen the recovered graph differs from the committed one:\n got  %v\n want %v", got, base)
 	}
 }

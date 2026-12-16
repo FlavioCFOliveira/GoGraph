@@ -88,8 +88,14 @@ func rangePredOn(nodeVar, key string, v int64) ast.Expression {
 // liveResolver returns the engine's own label resolver, the concrete type the
 // planner gate is handed on the read path. It is the only resolver that satisfies
 // statsSource, which some gates below depend on and one deliberately does not.
-func liveResolver(e *Engine) *lpgLabelResolver {
-	return &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
+//
+// The paged engine serves reads only through a registered snapshot, so the
+// resolver's view is pinned at a snapshot begun now and ended when tb ends.
+func liveResolver(tb testing.TB, e *Engine) *lpgLabelResolver {
+	tb.Helper()
+	snap := e.g.BeginRead()
+	tb.Cleanup(func() { e.g.EndRead(snap) })
+	return &lpgLabelResolver{g: e.g.ReadAt(snap), eng: e}
 }
 
 // bareLabelResolver satisfies labelResolverIface and NOTHING else — in particular
@@ -177,7 +183,7 @@ func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
 	g := buildRangeSkewGraph(t, 2000, 50)
 	e := NewEngine(g)
 	refreshStats(t, e)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 
 	rangeArm := ir.NewSelectionExpr("(a.x > 1980)", rangePredOn("a", "x", 1980),
 		&ir.NodeByLabelScan{NodeVar: "a", Label: "A"})
@@ -206,7 +212,7 @@ func TestReorderFilteredRows_CertifiedErrorIsScaledByTheLabelCount(t *testing.T)
 	g := buildRangeSkewGraph(t, nA, 50)
 	e := NewEngine(g)
 	refreshStats(t, e)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}
 	drain := labelCardinalityEstimate(src, "A")
 	if drain.rows != nA {
@@ -534,7 +540,7 @@ func TestJoinReorderStats_EmptiedLabelDemotes(t *testing.T) {
 	}
 	mustWrite(t, on, "MATCH (a:A) REMOVE a:A")
 
-	src := liveResolver(on)
+	src := liveResolver(t, on)
 	if n := labelCardinalityEstimate(src, "A"); n.rows != 0 {
 		t.Fatalf("live :A count = %g, want 0", n.rows)
 	}
@@ -586,7 +592,7 @@ func TestJoinReorderStats_GrowthDemotesWhereTheProviderDoesNot(t *testing.T) {
 		t.Fatal("expected the histogram-driven swap to fire on a fresh statistic")
 	}
 
-	src := liveResolver(on)
+	src := liveResolver(t, on)
 	st, ok := lookupStats(src, "A", "x")
 	if !ok {
 		t.Fatal("the statistics bundle vanished; the test premise is gone")
@@ -602,6 +608,9 @@ func TestJoinReorderStats_GrowthDemotesWhereTheProviderDoesNot(t *testing.T) {
 		mustWrite(t, on, fmt.Sprintf("CREATE (a:A {x: %d})", -1-i))
 	}
 
+	// The resolver reads at the snapshot it pinned; the growth is read through a
+	// fresh one.
+	src = liveResolver(t, on)
 	live := labelCardinalityEstimate(src, "A")
 	if live.rows != 5500 {
 		t.Fatalf("live :A count = %g, want 5500", live.rows)

@@ -32,7 +32,7 @@ import (
 // encoded size relative to its row count.
 func newWideGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	blob := strings.Repeat("x", blobLen)
 	for i := 0; i < n; i++ {
 		key := string(rune('A'+i%26)) + string(rune('0'+i%10)) + string(rune('a'+i/26))

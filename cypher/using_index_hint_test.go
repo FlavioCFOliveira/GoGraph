@@ -32,7 +32,7 @@ import (
 func TestUsingIndexHint_AutomaticSelectionWithHashIndex(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(50, true /* withIndex */)
+	_, eng := newPersonGraph(t, 50, true /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {
@@ -48,7 +48,7 @@ func TestUsingIndexHint_AutomaticSelectionWithHashIndex(t *testing.T) {
 func TestUsingIndexHint_NoIndexFallsBackToScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(50, false /* withIndex */)
+	_, eng := newPersonGraph(t, 50, false /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {

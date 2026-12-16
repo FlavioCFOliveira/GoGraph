@@ -62,7 +62,7 @@ var equalityBenchPopulations = []int{4000, 16000, 64000}
 // on (:Person, age). disableSeek selects the scan arm.
 func newEqualityBenchEngine(tb testing.TB, n int, disableSeek bool) *cypher.Engine {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		k := "p" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

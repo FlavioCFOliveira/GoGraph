@@ -15,7 +15,7 @@ import (
 
 func benchSetup(b *testing.B, qs ...string) *cypher.Engine {
 	b.Helper()
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	for _, q := range qs {
 		res, err := eng.RunAny(context.Background(), q, nil)
 		if err != nil {

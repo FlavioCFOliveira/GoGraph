@@ -17,30 +17,17 @@ package cypher_test
 // closed via t.Cleanup).
 
 import (
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // walParallelEdgeEngine returns a WAL-backed engine over a fresh directed
 // multigraph, exercising the walMutatorAdapter write path.
 func walParallelEdgeEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store)
+	_, eng := portIOpenTemp(t, nil)
+	return eng
 }
 
 // removePerInstanceCounters drives the #2500 shape against eng: two parallel

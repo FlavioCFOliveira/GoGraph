@@ -114,11 +114,8 @@ func shapeIdentityGraph(t *testing.T) *lpg.Graph[string, float64] {
 	}
 	// A chain of K edges so every traversal shape has edges to walk.
 	for i := 0; i+1 < len(keys); i++ {
-		if err := g.AddEdge(keys[i], keys[i+1], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[i], keys[i+1], 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[i+1], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

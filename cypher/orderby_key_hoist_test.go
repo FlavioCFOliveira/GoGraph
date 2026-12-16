@@ -83,11 +83,8 @@ func hoistGraph(t testing.TB, n int) *lpg.Graph[string, float64] {
 	}
 	for i := 0; i+1 < n; i++ {
 		src, dst := fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1)
-		if err := g.AddEdge(src, dst, 0); err != nil {
+		if err := g.AddEdgeLabeled(src, dst, 0, "KNOWS"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(src, dst, "KNOWS"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

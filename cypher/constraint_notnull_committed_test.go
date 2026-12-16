@@ -106,7 +106,6 @@ func notNullEngine(tb testing.TB, emails map[string]string) *Engine {
 		tb.Fatalf("seed tag o1: %v", err)
 	}
 	e := NewEngine(g)
-	e.parallelBackfillEnabled = false
 	return e
 }
 

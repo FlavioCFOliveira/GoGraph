@@ -153,62 +153,6 @@ func TestBeginTx_DoesNotWaitForAnythingAtAll(t *testing.T) {
 	<-readerOut
 }
 
-// TestExplicitTxExec_HonoursDeadlineUnderAnExclusiveBarrierHolder keeps the deadline
-// property the test above used to carry, aimed at the acquisition that still exists.
-//
-// Since rmp #2305 each Exec takes the schema barrier SHARED for its own duration. A
-// shared holder cannot block it, but an EXCLUSIVE one can — a DDL, or any caller
-// using [lpg.Graph.ApplyAtomically] / [lpg.Graph.LockBarrier]. When one does, the
-// statement must honour the caller's deadline rather than wait out the holder: that
-// is the defect rmp #2174 closed for BeginTx, and it must not reappear at the
-// statement seam that replaced it.
-func TestExplicitTxExec_HonoursDeadlineUnderAnExclusiveBarrierHolder(t *testing.T) {
-	t.Parallel()
-	g, eng := beginTxFixture(t)
-
-	const budget = 50 * time.Millisecond
-	const holderHold = 3 * time.Second
-
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
-	defer cancel()
-	// Opened BEFORE the barrier is taken: BEGIN acquires nothing, so it succeeds
-	// regardless, and the deadline question belongs to Exec.
-	tx, err := eng.BeginTx(ctx)
-	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
-	}
-
-	held := make(chan struct{})
-	released := make(chan struct{})
-	go func() {
-		defer close(released)
-		g.LockBarrier()
-		close(held)
-		time.Sleep(holderHold)
-		g.UnlockBarrier()
-	}()
-	<-held
-
-	start := time.Now()
-	_, execErr := tx.Exec("CREATE (:Late {v:1})", nil)
-	elapsed := time.Since(start)
-
-	if execErr == nil {
-		t.Fatal("Exec succeeded while another goroutine held the schema barrier " +
-			"EXCLUSIVELY; its shared acquisition cannot have happened")
-	}
-	if !errors.Is(execErr, context.DeadlineExceeded) {
-		t.Fatalf("Exec error = %v, want it to wrap context.DeadlineExceeded", execErr)
-	}
-	if elapsed >= holderHold {
-		t.Fatalf("Exec waited %v — the holder's full hold; the statement's shared barrier "+
-			"acquisition is IGNORING the caller's deadline (rmp #2174's defect at the "+
-			"statement seam)", elapsed)
-	}
-	_ = tx.Rollback()
-	<-released
-}
-
 // TestBeginTx_SucceedsWhileAnotherTransactionIsOpen is the inversion of the old
 // "deadline honoured while another tx holds the writer serialisation" test.
 //

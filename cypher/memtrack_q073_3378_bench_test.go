@@ -27,7 +27,7 @@ LIMIT $limit`
 		budget int64
 	}{{"tracking=off", -1}, {"tracking=on", 0}} {
 		b.Run(bc.name, func(b *testing.B) {
-			eng := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), cypher.EngineOptions{MemoryBudget: bc.budget})
+			eng := cypher.NewEngineWithOptions(lpgtest.StringFloat64(b), cypher.EngineOptions{MemoryBudget: bc.budget})
 			defer func() { _ = eng.Close() }()
 			ctx := context.Background()
 			drain := func(q string, params map[string]any) {

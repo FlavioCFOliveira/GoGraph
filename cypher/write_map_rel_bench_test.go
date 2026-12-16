@@ -23,7 +23,7 @@ import (
 
 func newWriteMapRelEngine(b *testing.B) *cypher.Engine {
 	b.Helper()
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	runWriteMapRel(b, eng, `UNWIND range(1, 256) AS i CREATE (:A {id: i})-[:T {p: i}]->(:B {id: i})`)
 	runWriteMapRel(b, eng, `CREATE (:X {id: 1})`)
 	return eng

@@ -485,9 +485,7 @@ counter is a subset of its `.engage` counter.
 | `cypher.exec.columnar_project.engage` | `ColumnarProject` filled its first chunk (column-major output). |
 | `cypher.exec.columnar_limit.engage` | `ColumnarLimit` filled its first chunk (the LIMIT kept the chunk chain unbroken). |
 | `cypher.exec.parallel_aggregate.engage` / `.serial` | `ParallelAggregateScan` dispatched its morsels / with a budget of one worker, run inline. |
-| `cypher.exec.parallel_count.engage` / `.serial` | `ParallelCountScan` dispatched its morsels / with a budget of one worker. |
 | `cypher.exec.parallel_scan_project.engage` / `.serial` | `ParallelScanProject` dispatched its morsels / with a budget of one worker. |
-| `cypher.exec.allnodes_count.engage` / `.fallback` | `AllNodesCountScan` answered a count / by walking every live node because the O(1) live count declined. |
 
 Plan-cache event counters (no latency dimension; incremented as raw counters):
 
@@ -702,8 +700,6 @@ left the pool and were not returned.
 
 | Counter prefix | Pool | Acquire site |
 | --- | --- | --- |
-| `cypher.pool.stats_node_ref` | `cypher` `statsNodeRefPool` | `(key, id)` pair buffer of a statistics scan (`RefreshStatistics`). |
-| `cypher.pool.commit_node_states` | `cypher` `commitNodeStates` | Per-commit resolution state of an index-maintaining commit. |
 | `cypher.pool.node_id_chunk` | `cypher/exec` `nodeIDChunkPool` | Default-capacity node-id chunk handed out by the node scans. |
 | `cypher.pool.transpose_cursor` | `cypher/exec` `transposeCursorPool` | Per-vertex cursor of the transpose replay in a CSR pair build. |
 | `lpg.pool.commit_apply_snaps` | `graph/lpg` `Graph.commitApplySnaps` | Snapshot of a commit whose `CommitApplier` holds no shard lock. |

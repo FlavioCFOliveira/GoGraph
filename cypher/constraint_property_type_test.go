@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -195,6 +196,14 @@ func TestPropertyTypeConstraint_PreExistingData(t *testing.T) {
 
 // TestPropertyTypeConstraint_ExplicitTxStraddler: a transaction that began
 // before the constraint and writes a violating value is refused at its commit.
+//
+// On the paged engine CREATE CONSTRAINT registers the constraint, so every
+// commit from then on checks it, and then waits until every transaction that
+// began before it has ended (paged.Graph.awaitSnapshotsFrom, ctx-bounded)
+// before it validates the committed data. The DDL therefore runs on its own
+// goroutine: run on the straddler's goroutine it waited on the straddler, which
+// could only end after the DDL returned — the test waited on itself forever
+// (rmp #3532, lane E).
 func TestPropertyTypeConstraint_ExplicitTxStraddler(t *testing.T) {
 	t.Parallel()
 	eng := ptEngine(t)
@@ -210,11 +219,38 @@ func TestPropertyTypeConstraint_ExplicitTxStraddler(t *testing.T) {
 	for res.Next() {
 	}
 	_ = res.Close()
-	ptMust(t, eng, "CREATE CONSTRAINT age FOR (n:P) REQUIRE n.age IS :: INTEGER")
-	err = tx.Commit()
-	ptViolation(t, "straddling COMMIT", err, "P", "age")
-	if rows := ptRows(t, eng, "MATCH (n:P {id: 1}) RETURN n.age"); rows[0][0] != expr.Null {
-		t.Fatalf("straddler's write survived: %v", rows)
+
+	const ddl = "CREATE CONSTRAINT age FOR (n:P) REQUIRE n.age IS :: INTEGER"
+	done := make(chan error, 1)
+	go func() { done <- cdRunOne(t, eng, ddl) }()
+	select {
+	case err := <-done:
+		t.Fatalf("%s completed (%v) while an older transaction was still open", ddl, err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Either serial order is legal. The DDL registers the constraint before it
+	// waits, so the straddler normally commits after it and is refused; a commit
+	// that won the race instead leaves the value, and the DDL's validation then
+	// refuses the constraint. Never both.
+	commitErr := tx.Commit()
+	var ddlErr error
+	select {
+	case ddlErr = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s did not complete after the older transaction ended", ddl)
+	}
+	rows := ptRows(t, eng, "MATCH (n:P {id: 1}) RETURN n.age")
+	shown := ptRows(t, eng, "SHOW CONSTRAINTS")
+	if commitErr != nil {
+		ptViolation(t, "straddling COMMIT", commitErr, "P", "age")
+		if ddlErr != nil || rows[0][0] != expr.Null || len(shown) != 1 {
+			t.Fatalf("straddler refused: DDL = %v, n.age = %v, constraints = %v; want nil, null, one", ddlErr, rows, shown)
+		}
+		return
+	}
+	ptViolation(t, "CREATE CONSTRAINT after the straddler committed", ddlErr, "P", "age")
+	if rows[0][0] != expr.StringValue("old") || len(shown) != 0 {
+		t.Fatalf("straddler committed: n.age = %v, constraints = %v; want 'old', none", rows, shown)
 	}
 }
 
@@ -253,10 +289,6 @@ func TestPropertyTypeConstraint_ConstraintDefs(t *testing.T) {
 	defs := eng.Constraints()
 	if len(defs) != 1 || defs[0].Kind != cypher.ConstraintKindPropertyType || defs[0].PropertyType != "INTEGER" || defs[0].Unique {
 		t.Fatalf("Constraints() = %+v", defs)
-	}
-	specs := eng.ConstraintSpecsForSnapshot()
-	if len(specs) != 1 || specs[0].Kind != 2 || specs[0].PropertyType != "INTEGER" {
-		t.Fatalf("ConstraintSpecsForSnapshot() = %+v", specs)
 	}
 	if !strings.Contains(defs[0].Name, "age") {
 		t.Fatalf("name %q", defs[0].Name)

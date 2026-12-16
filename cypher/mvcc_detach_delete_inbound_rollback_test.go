@@ -45,10 +45,12 @@ package cypher_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -84,6 +86,10 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
 					if err != nil {
 						t.Fatalf("begin A: %v", err)
 					}
+					// A failed assertion must not leave a transaction open for
+					// the graph's close to wait on; Rollback of a finished
+					// transaction is a no-op error.
+					t.Cleanup(func() { _ = txA.Rollback() })
 					if _, err := txA.ExecAny(
 						"MATCH (x:P {n:'X'}),(z:P {n:'Z'}) CREATE (z)-[:K]->(x)", nil); err != nil {
 						t.Fatalf("A create: %v", err)
@@ -92,8 +98,12 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
 					if err != nil {
 						t.Fatalf("begin B: %v", err)
 					}
-					if _, err := txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); err != nil {
-						t.Fatalf("B detach delete: %v", err)
+					t.Cleanup(func() { _ = txB.Rollback() })
+					// The paged engine refuses the second writer at the
+					// statement (first-writer-wins): B's sweep meets A's
+					// uncommitted arc on Z's adjacency and changes nothing.
+					if _, err := txB.ExecAny("MATCH (n:P {n:'X'}) DETACH DELETE n", nil); !errors.Is(err, mvcc.ErrSerializationConflict) {
+						t.Fatalf("B detach delete over A's uncommitted arc: err = %v, want mvcc.ErrSerializationConflict", err)
 					}
 
 					finishA := func() {
@@ -109,12 +119,14 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
 					}
 					finishB := func() {
 						if bCommits {
-							// B lost the race on Z's adjacency; it must be told so
-							// rather than reporting a delete it never performed.
-							if err := txB.Commit(); err == nil {
-								t.Fatal("B committed a DETACH DELETE whose in-edge " +
-									"removal was refused on the adjacency: the delete " +
-									"is silently lost")
+							// B's refused statement poisoned it: it must be told
+							// so rather than report a delete it never performed,
+							// and only Rollback ends it.
+							if err := txB.Commit(); !errors.Is(err, cypher.ErrTxPoisoned) {
+								t.Fatalf("B commit after its refused DETACH DELETE: err = %v, want cypher.ErrTxPoisoned", err)
+							}
+							if err := txB.Rollback(); err != nil {
+								t.Fatalf("B rollback after the refused commit: %v", err)
 							}
 							return
 						}
@@ -147,7 +159,7 @@ func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
 					if got := detachRollbackRawEdges(t, g); fmt.Sprint(got) != fmt.Sprint(wantRaw) {
 						t.Errorf("raw adjacency = %v, want %v", got, wantRaw)
 					}
-					if got, want := g.AdjList().Size(), uint64(len(wantRaw)); got != want {
+					if got, want := lpgtest.Size(t, g), uint64(len(wantRaw)); got != want {
 						t.Errorf("AdjList().Size() = %d, want %d", got, want)
 					}
 				})

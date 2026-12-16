@@ -25,7 +25,6 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -33,8 +32,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // withdrawnGateWriters is every autocommit write entry point the second write can
@@ -66,21 +63,13 @@ func TestDDL_WithdrawnSchemaGateRequestAdmitsNewWrites(t *testing.T) {
 }
 
 func runWithdrawnGateCase(t *testing.T, wiring string, writer ddlGateEntry) {
-	g := lpgtest.StringFloat64(t)
 	var eng *cypher.Engine
 	if wiring == "memory" {
-		eng = cypher.NewEngine(g)
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
+		t.Cleanup(func() { _ = eng.Close() })
 	} else {
-		w, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = w.Close() })
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
+		_, eng = portIOpenTemp(t, synclatency.ForTest(t))
 	}
-	t.Cleanup(func() { _ = eng.Close() })
 	bg := context.Background()
 	setup := func(ctx context.Context, q string) (*cypher.Result, error) { return eng.RunInTx(ctx, q, nil) }
 	if err := ddlGateExec(bg, setup, "CREATE (:L {s:'x'})"); err != nil {

@@ -22,7 +22,7 @@ const relHubDegree = 2000
 
 func relHubGoAPI(b *testing.B) *cypher.Engine {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	must := func(err error) {
 		if err != nil {
 			b.Fatal(err)
@@ -40,7 +40,7 @@ func relHubGoAPI(b *testing.B) *cypher.Engine {
 
 func relHubCypher(b *testing.B) *cypher.Engine {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunInTx(context.Background(), fmt.Sprintf(
 		"CREATE (h:H) WITH h UNWIND range(1, %d) AS i CREATE (h)-[:FRIEND {since: i}]->(:T)", relHubDegree), nil)

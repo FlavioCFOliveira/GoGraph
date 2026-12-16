@@ -37,7 +37,7 @@ func nodePropKind(t *testing.T, g *lpg.Graph[string, float64], key string) (lpg.
 		kind  lpg.PropertyKind
 		found bool
 	)
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, nodeKey string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, nodeKey string) bool {
 		props := g.NodeProperties(nodeKey)
 		if pv, ok := props[key]; ok {
 			kind = pv.Kind()

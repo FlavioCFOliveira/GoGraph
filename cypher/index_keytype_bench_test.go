@@ -38,7 +38,7 @@ import (
 // Cypher seed would dominate the setup.
 func newKeyTypeEngine(b *testing.B, n int, indexed, idxType string) *cypher.Engine {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("k%d", i)
 		if err := g.AddNode(key); err != nil {

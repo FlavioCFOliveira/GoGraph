@@ -59,7 +59,6 @@ func newCountStoreEngine(t *testing.T) *cypher.Engine {
 			t.Fatalf("SetNodeLabel %s: %v", id, err)
 		}
 	}
-	g.ReclaimNow()
 	return cypher.NewEngine(g)
 }
 

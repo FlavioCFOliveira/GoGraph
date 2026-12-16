@@ -30,7 +30,7 @@ import (
 // first pull). It fails the test if the query completes without any error.
 func runReduceQueryExpectErr(tb testing.TB, q string) error {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {

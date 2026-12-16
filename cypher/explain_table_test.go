@@ -58,11 +58,8 @@ func tableGraph(t *testing.T) *lpg.Graph[string, float64] {
 	}
 	for i := range 19 {
 		src, dst := "p"+strconv.Itoa(i), "p"+strconv.Itoa(i+1)
-		if err := g.AddEdge(src, dst, 1); err != nil {
+		if err := g.AddEdgeLabeled(src, dst, 1, "KNOWS"); err != nil {
 			t.Fatalf("AddEdge(%s,%s): %v", src, dst, err)
-		}
-		if err := g.SetEdgeLabel(src, dst, "KNOWS"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g
@@ -318,7 +315,7 @@ func TestProfileTable_AgreesWithProfile(t *testing.T) {
 func TestProfileTable_RefusesAWritingStatement(t *testing.T) {
 	g := tableGraph(t)
 	eng := cypher.NewEngine(g)
-	before := g.LiveOrder()
+	before := lpgtest.Order(t, g)
 
 	table, err := eng.ProfileTable(t.Context(), "CREATE (n:Person {name: 'zz'}) RETURN n", nil)
 	if err != nil {
@@ -327,7 +324,7 @@ func TestProfileTable_RefusesAWritingStatement(t *testing.T) {
 	if !strings.Contains(table, "CreateNode") {
 		t.Errorf("the table does not measure the write operator:\n%s", table)
 	}
-	if after := g.LiveOrder(); after != before+1 {
+	if after := lpgtest.Order(t, g); after != before+1 {
 		t.Errorf("ProfileTable applied the CREATE %d times, want exactly once (%d nodes before, %d after)",
 			after-before, before, after)
 	}
@@ -450,12 +447,12 @@ func tableColumnIndex(out, header string) (int, bool) {
 func TestExplainTable_DoesNotExecute(t *testing.T) {
 	g := tableGraph(t)
 	eng := cypher.NewEngine(g)
-	before := g.LiveOrder()
+	before := lpgtest.Order(t, g)
 
 	if _, err := eng.ExplainTable("CREATE (n:Person {name: 'zz'}) RETURN n", nil); err != nil {
 		t.Fatalf("ExplainTable on a write: %v", err)
 	}
-	if after := g.LiveOrder(); after != before {
+	if after := lpgtest.Order(t, g); after != before {
 		t.Errorf("ExplainTable wrote to the graph: %d nodes before, %d after", before, after)
 	}
 }

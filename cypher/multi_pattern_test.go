@@ -26,13 +26,14 @@ import (
 )
 
 // newDirectedTestGraph creates a directed labelled property graph for the tests.
-func newDirectedTestGraph() *lpg.Graph[string, float64] {
-	return lpgtest.StringFloat64(t)
+func newDirectedTestGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // nodeID looks up the interned NodeID for a node name.
-func nodeID(g *lpg.Graph[string, float64], name string) int64 {
-	id, _ := g.AdjList().Mapper().Lookup(name)
+func nodeID(tb testing.TB, g *lpg.Graph[string, float64], name string) int64 {
+	tb.Helper()
+	id, _ := lpgtest.Project(tb, g).Lookup(name)
 	return int64(id)
 }
 
@@ -40,7 +41,7 @@ func nodeID(g *lpg.Graph[string, float64], name string) int64 {
 // MATCH (a)-[]->(b), (c) return one row per (edge, c-node) combination, with
 // each variable column carrying the correct value.
 func TestMultiPattern_CartesianProduct(t *testing.T) {
-	g := newDirectedTestGraph()
+	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -53,9 +54,9 @@ func TestMultiPattern_CartesianProduct(t *testing.T) {
 	if err := g.AddEdge("alice", "bob", 0); err != nil { // single edge alice → bob
 		t.Fatalf("AddEdge: %v", err)
 	}
-	aliceID := nodeID(g, "alice")
-	bobID := nodeID(g, "bob")
-	charlieID := nodeID(g, "charlie")
+	aliceID := nodeID(t, g, "alice")
+	bobID := nodeID(t, g, "bob")
+	charlieID := nodeID(t, g, "charlie")
 
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), "MATCH (a)-[]->(b), (c) RETURN a, b, c", nil)
@@ -105,7 +106,7 @@ func TestMultiPattern_CartesianProduct(t *testing.T) {
 // variable join on that variable's value, producing only the rows where the
 // shared variable binds consistently.
 func TestMultiPattern_SharedVariableJoin(t *testing.T) {
-	g := newDirectedTestGraph()
+	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -121,9 +122,9 @@ func TestMultiPattern_SharedVariableJoin(t *testing.T) {
 	if err := g.AddEdge("bob", "charlie", 0); err != nil { // b → c
 		t.Fatalf("AddEdge: %v", err)
 	}
-	aliceID := nodeID(g, "alice")
-	bobID := nodeID(g, "bob")
-	charlieID := nodeID(g, "charlie")
+	aliceID := nodeID(t, g, "alice")
+	bobID := nodeID(t, g, "bob")
+	charlieID := nodeID(t, g, "charlie")
 
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), "MATCH (a)-[]->(b), (b)-[]->(c) RETURN a, b, c", nil)
@@ -165,7 +166,7 @@ func TestMultiPattern_SharedVariableJoin(t *testing.T) {
 // one row per outer-matching node when the inner pattern fails to match: the
 // inner-only variable is bound to NULL.
 func TestOptionalMatch_NullRowEmission(t *testing.T) {
-	g := newDirectedTestGraph()
+	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -174,8 +175,8 @@ func TestOptionalMatch_NullRowEmission(t *testing.T) {
 	}
 	// No relationships at all → the OPTIONAL MATCH (a)-[:R]->(b) must fail
 	// for every a-node, and each row must survive with b = NULL.
-	aliceID := nodeID(g, "alice")
-	bobID := nodeID(g, "bob")
+	aliceID := nodeID(t, g, "alice")
+	bobID := nodeID(t, g, "bob")
 
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), "MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) RETURN a, b", nil)
@@ -223,7 +224,7 @@ func TestOptionalMatch_NullRowEmission(t *testing.T) {
 // TestOptionalMatch_MatchedRow verifies that an OPTIONAL MATCH which DOES match
 // emits the joined row (NOT the NULL row).
 func TestOptionalMatch_MatchedRow(t *testing.T) {
-	g := newDirectedTestGraph()
+	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -234,8 +235,8 @@ func TestOptionalMatch_MatchedRow(t *testing.T) {
 		t.Fatalf("AddEdge: %v", err)
 	}
 
-	aliceID := nodeID(g, "alice")
-	bobID := nodeID(g, "bob")
+	aliceID := nodeID(t, g, "alice")
+	bobID := nodeID(t, g, "bob")
 
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), "MATCH (a) OPTIONAL MATCH (a)-[]->(b) RETURN a, b", nil)

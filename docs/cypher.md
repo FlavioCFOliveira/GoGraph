@@ -1260,14 +1260,23 @@ truncated to `int64`), `float32`/`float64`, `string`, `[]any` (recursively),
 `map[string]any` (recursively), and any `expr.Value` (passed through
 unchanged). Other types return an error.
 
-Parameters are type-checked at plan time and a type mismatch returns a
-`*sema.ParamTypeError` before execution begins. Inference is index-aware: a
-property-vs-parameter equality (`n.prop = $p`) is typed from the index that
-backs `n.prop` when one exists — an integer-keyed index proves an `Integer`
-parameter, a string-keyed index a `String` parameter. Absent a matching index
-the inference defaults to `String`. This means an integer parameter is accepted
-on an integer-property index seek, while a string parameter against an
-integer-keyed index is rejected.
+A property-vs-parameter equality (`n.prop = $p` or `$p = n.prop`, with `n`
+scanned by a label) is type-checked at plan time only when a property-type
+constraint fixes the property's type (`CREATE CONSTRAINT … REQUIRE n.prop IS
+:: <TYPE>`). A parameter whose type cannot equal any value of that type then
+returns a `*sema.ParamTypeError` before execution begins. `NULL` is always
+accepted, and `INTEGER` and `FLOAT` are accepted for each other, because
+openCypher numeric equality is cross-type (`5 = 5.0` is `true`). A union type
+other than `INTEGER | FLOAT` gives no type, so no parameter is refused.
+
+Without a property-type constraint no parameter is refused. The comparison
+follows openCypher: a value of another type compares `false`, so the query
+returns no row. An index does not type its property, because one index holds
+values of every type.
+
+The inferred types are cached with the query's plan. Creating or dropping a
+constraint, through this engine or through another engine over the same store,
+clears the plan cache, so the next run checks against the current schema.
 
 ---
 

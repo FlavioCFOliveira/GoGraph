@@ -252,7 +252,7 @@ func seedStaleMCVGraphWith(t *testing.T, opts *EngineOptions) (e *Engine, hotAft
 	// bumping Δ here, or a tightening of the staleness screen, would silently demote
 	// the estimate and turn those gates into assertions about an absent sample, which
 	// is not what they claim to hold.
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, okStats := lookupStats(src, "Person", "grp")
 	if !okStats {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")

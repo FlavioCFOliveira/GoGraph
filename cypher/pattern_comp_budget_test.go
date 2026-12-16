@@ -30,7 +30,7 @@ import (
 // to distinct leaves — a supernode anchor for pattern-comprehension tests.
 func newStar(tb testing.TB, degree int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	if err := g.AddNode("c"); err != nil {
 		tb.Fatalf("AddNode centre: %v", err)
 	}

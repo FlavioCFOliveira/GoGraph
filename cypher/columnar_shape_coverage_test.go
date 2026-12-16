@@ -67,11 +67,8 @@ func coverageGraph(t *testing.T) *lpg.Graph[string, float64] {
 		}
 	}
 	for i := 0; i+1 < coverageNodes; i++ {
-		if err := g.AddEdge(keys[i], keys[i+1], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[i], keys[i+1], 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[i+1], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

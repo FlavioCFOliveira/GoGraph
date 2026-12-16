@@ -35,7 +35,7 @@ const labelBenchN = 200_000
 // multiset — which is what makes the pair a controlled comparison.
 func seedLabelBenchGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < labelBenchN; i++ {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

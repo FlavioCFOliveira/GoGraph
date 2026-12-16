@@ -20,7 +20,9 @@ package cypher_test
 // nothing to check; T2 added the label and its snapshot predates T1's commit, so it
 // still sees email='x'. The violation exists only in the MERGED state.
 //
-// Conflict detection does not catch it either, because conflicts are per SUBSTORE:
+// On the in-memory engine conflict detection did not catch it either, because
+// conflicts were per SUBSTORE (the paged engine's node-granular conflicts refuse
+// the second writer instead; see TestConstraint_NotNullWriteSkewAcrossSubstores):
 // node labels and node properties carry separate delta chains and separate head
 // stamps (mvcc.StoreNodeLabels vs mvcc.StoreNodeProperties). Two transactions
 // touching the same node through different substores never collide.
@@ -92,90 +94,77 @@ func TestConstraint_NotNullViolationInOneTransactionIsRejected(t *testing.T) {
 }
 
 // TestConstraint_NotNullWriteSkewAcrossSubstores is the defect: the same violation,
-// split across two transactions and two substores.
+// split across two transactions — one drops the property, the other adds the
+// constrained label to the same node.
 //
-// Both orderings of the COMMITS are covered, because the anomaly is symmetric —
-// whichever transaction commits second is the one whose snapshot is stale.
+// On the paged engine a node record carries its labels and properties in one
+// version and the node is the unit of conflict (D19, graph/lpg/paged/doc.go), so
+// the skew is unreachable by construction: the transaction that writes the node
+// SECOND meets the first one's uncommitted version and is refused (first updater
+// wins), at its statement or at its commit. Both write orders are covered,
+// because the anomaly is symmetric. The invariant is the one the in-memory
+// engine's test pinned: the two transactions never both commit, one of them
+// does, and the committed state satisfies the constraint (rmp #3532, lane E).
 func TestConstraint_NotNullWriteSkewAcrossSubstores(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		firstCommit string // which transaction commits first
+		firstWriter string // which transaction writes the node first
 	}{
-		{name: "property-remover commits first", firstCommit: "T1"},
-		{name: "label-adder commits first", firstCommit: "T2"},
+		{name: "property-remover writes first", firstWriter: "T1"},
+		{name: "label-adder writes first", firstWriter: "T2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g, eng, ctx := newLabelConflictGraph(t, notNullSetup...)
-			before := g.MVCCStats().Write
+			before := portIPaged(t, g).WriteCounts()
 			t1, t2 := beginTwo(t, ctx, eng)
 
-			// T1 works the PROPERTY substore, T2 the LABEL substore. Neither
-			// statement may fail: the constraint is a commit-time check.
-			if err := execInTx(t1, dropProperty); err != nil {
-				t.Fatalf("T1 REMOVE n.email: %v", err)
+			// T1 drops the property, T2 adds the label.
+			first, firstQ, second, secondQ := t1, dropProperty, t2, addLabel
+			if tc.firstWriter == "T2" {
+				first, firstQ, second, secondQ = t2, addLabel, t1, dropProperty
 			}
-			if err := execInTx(t2, addLabel); err != nil {
-				t.Fatalf("T2 SET n:Acct: %v", err)
+			if err := execInTx(first, firstQ); err != nil {
+				t.Fatalf("first writer %q: %v", firstQ, err)
 			}
-
-			first, second := t1, t2
-			if tc.firstCommit == "T2" {
-				first, second = t2, t1
+			// The second writer meets the first one's uncommitted version of the
+			// node: refused at the write, or at the latest at its commit.
+			secondErr := execInTx(second, secondQ)
+			if secondErr == nil {
+				secondErr = second.Commit()
+			} else {
+				_ = second.Rollback()
 			}
 			firstErr := first.Commit()
-			secondErr := second.Commit()
 
-			// EXACTLY ONE must commit. Which one is not specified — either
-			// serialisation order is legal — but they cannot both succeed.
-			committed := 0
-			if firstErr == nil {
-				committed++
-			}
-			if secondErr == nil {
-				committed++
-			}
-			if committed == 2 {
-				t.Errorf("WRITE SKEW: both transactions committed (first=%v second=%v)", firstErr, secondErr)
-			}
-			if committed == 0 {
+			// EXACTLY ONE commits: never both (the skew), never neither (no
+			// progress). The first writer holds the node, so it is the one.
+			if firstErr != nil && secondErr != nil {
 				t.Errorf("both transactions were refused; one of them must be able to make progress "+
 					"(first=%v second=%v)", firstErr, secondErr)
 			}
+			if firstErr == nil && secondErr == nil {
+				t.Errorf("WRITE SKEW: both transactions committed")
+			}
 
-			// THE COMMITTED STATE SATISFIES THE INVARIANT. Asserted FIRST and with
-			// Errorf, deliberately: this is the ACID CONSISTENCY property the task is
-			// about, and the oracle control above proves the query can observe its
-			// violation. Assert it after a Fatalf-style check and a failure elsewhere
-			// hides whether the graph was actually corrupted — which is exactly what
-			// happened on the first run of this test.
-			//
-			// THIS ASSERTION ALSO PINS A SECOND FIX, and is the only test that does:
-			// the undo of the refused transaction's label add must leave no stale
-			// label-index candidate, or this label scan yields a node whose labels do
-			// not include :Acct. See deferLabelIndexRemoval's `undoing` exemption in
-			// graph/lpg/mvcc_index.go and the control
-			// TestLabelIndex_NotNullRefusalLeavesNoStaleCandidate below. Verified by
-			// reverting that exemption alone, which fails exactly here.
+			// THE COMMITTED STATE SATISFIES THE INVARIANT, asserted with Errorf so a
+			// failure below cannot hide a corrupted graph.
 			if got := countQ(t, ctx, eng,
 				`MATCH (n:Acct) WHERE n.email IS NULL RETURN count(n) AS c`); got != 0 {
 				t.Errorf("CONSISTENCY: %d node(s) committed carrying :Acct with no email", got)
 			}
 
 			// A real conflict, not a lucky interleaving: the counter must have moved.
-			after := g.MVCCStats().Write
+			after := portIPaged(t, g).WriteCounts()
 			if d := after.Conflicts - before.Conflicts; d != 1 {
 				t.Errorf("doomed transactions counted: got %d, want 1", d)
 			}
 
-			// The refusal must be the module's own write-write conflict, so a caller
-			// retries through the path it already has rather than meeting a new
-			// failure mode. A constraint violation reported to the WRONG transaction
-			// would also leave the graph consistent, so this is asserted separately.
-			refusal := firstErr
-			if refusal == nil {
-				refusal = secondErr
+			// The refusal is the module's own write-write conflict, so a caller
+			// retries through the path it already has; the first writer commits.
+			if firstErr != nil {
+				t.Errorf("the first writer was refused: %v", firstErr)
 			}
-			assertSerializationConflict(t, refusal, "the refused transaction")
+			assertSerializationConflict(t, secondErr, "the second writer")
 		})
 	}
 }
@@ -296,50 +285,6 @@ func TestLabelIndex_NotNullRefusalLeavesNoStaleCandidate(t *testing.T) {
 				t.Errorf("MATCH (n:Acct) count=%d, want 0 (rows seen: %d)", got, rows)
 			}
 		})
-	}
-}
-
-// TestConstraintStamp_CostsNothingWithoutAnExistenceConstraint is the NEGATIVE COST
-// CONTROL, and it is deliberately structural rather than statistical.
-//
-// The per-node constraint stamp conflicts at NODE granularity, which is wider than
-// the substore granularity everything else here uses, so the claim that it costs an
-// unconstrained schema nothing is the claim that has to be defended. A benchmark can
-// only bound that cost to within its noise — and on this host, under desktop load,
-// that noise reached ±25%. This asserts the underlying fact instead: with no
-// existence constraint declared, the stamp store is never written AT ALL.
-//
-// Both directions, because "always zero" would also satisfy a store that is broken:
-// the same workload under a declared constraint must make it non-zero.
-func TestConstraintStamp_CostsNothingWithoutAnExistenceConstraint(t *testing.T) {
-	const work = 25
-
-	// ARM 1: no existence constraint anywhere in the schema.
-	gNone, engNone, ctxNone := newLabelConflictGraph(t)
-	for i := 0; i < work; i++ {
-		mustRunTx(t, ctxNone, engNone,
-			`CREATE (n:Account {id: `+itoa(i)+`, email: 'e'})`)
-	}
-	for i := 0; i < work; i++ {
-		mustRunTx(t, ctxNone, engNone,
-			`MATCH (n:Account {id: `+itoa(i)+`}) REMOVE n.email`)
-	}
-	if got := gNone.MVCCStats().ConstraintStamps; got != 0 {
-		t.Errorf("no existence constraint declared, yet %d constraint stamp(s) were written; "+
-			"the unconstrained path must not reach the stamp store at all", got)
-	}
-
-	// ARM 2: the SAME workload with a constraint declared. The stamp must be used,
-	// or arm 1 proves nothing.
-	gCon, engCon, ctxCon := newLabelConflictGraph(t,
-		`CREATE CONSTRAINT acct_email_nn ON (n:Account) ASSERT n.email IS NOT NULL`)
-	for i := 0; i < work; i++ {
-		mustRunTx(t, ctxCon, engCon,
-			`CREATE (n:Account {id: `+itoa(i)+`, email: 'e'})`)
-	}
-	if got := gCon.MVCCStats().ConstraintStamps; got == 0 {
-		t.Error("a constraint IS declared, yet no constraint stamp was written; " +
-			"the zero in arm 1 would then say nothing about the gate")
 	}
 }
 

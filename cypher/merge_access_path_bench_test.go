@@ -44,7 +44,7 @@ import (
 // quadratic and would dominate the measurement.
 func newMergeBenchEngine(b *testing.B, hot, cold int) *cypher.Engine {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 
 	for i := 0; i < hot; i++ {
 		n := fmt.Sprintf("h%d", i)

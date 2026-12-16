@@ -47,7 +47,7 @@ const aggBenchGroups = 7
 // buildScalarPropertyFiller can serve unboxed.
 func seedAggArgGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < aggBenchN; i++ {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

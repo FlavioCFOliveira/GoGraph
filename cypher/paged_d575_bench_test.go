@@ -30,7 +30,7 @@ func benchPagedD575(b *testing.B, seed ...string) (def, fused *cypher.Engine) {
 	for _, q := range seed {
 		benchDrain(b, def, q)
 	}
-	return def, cypher.NewEngineWithOptions(o.Paged().LPG(), cypher.EngineOptions{EnableCyclicIntersect: true})
+	return def, cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{EnableCyclicIntersect: true})
 }
 
 // benchDrain runs q and drains its rows, returning how many there were.

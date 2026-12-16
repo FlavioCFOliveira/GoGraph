@@ -189,13 +189,13 @@ func TestExpandIntoBoxedTarget_LiveAndSnapshot(t *testing.T) {
 	boxedQ := `MATCH (a:P), (b:P) WITH DISTINCT a, b MATCH (a)<-[r1:K]-(c:P)-[r2:K]->(b) WITH a, b, c, r1, r2`
 	unboxedQ := `MATCH (a:P), (b:P) MATCH (a)<-[r1:K]-(c:P)-[r2:K]->(b) WITH a, b, c, r1, r2`
 	setHit, ret := ` SET c.hit = true`, ` RETURN a.i, b.i, c.i, id(r1), id(r2)`
-	served := exec.LiveOutRunServedCount()
+	// The paged engine has no separate live adjacency: every hop of a write
+	// statement reads the transaction's MVCC view through the kernel cursor, so
+	// the in-memory engine's live-run counter (exec.LiveOutRunServedCount) has
+	// nothing to observe here (rmp #3532, lane E).
 	var boxed []string
 	if fired := seekFired(func() { boxed = write(boxedQ + setHit + ret) }); fired == 0 {
 		t.Fatalf("the seek never fired on the boxed destination in a write statement")
-	}
-	if exec.LiveOutRunServedCount() == served {
-		t.Fatalf("no run was served live: the write-statement arm did not exercise the live adjacency")
 	}
 	unboxed := write(unboxedQ + setHit + ret)
 	if !slices.Equal(sortedBoxedRows(boxed), sortedBoxedRows(unboxed)) {

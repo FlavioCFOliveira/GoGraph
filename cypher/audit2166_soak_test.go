@@ -55,7 +55,7 @@ func TestAudit2166_BackfillStallsReaders(t *testing.T) {
 	}()
 	// Let the DDL enter its backfill before probing.
 	for {
-		if _, err := g.IndexManager().GetIndex("tw"); err == nil {
+		if _, err := eng.idxMgr.GetIndex("tw"); err == nil {
 			break
 		}
 		if strings.Contains(auditAllStacks(), "backfillRelIndex") {

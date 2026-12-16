@@ -28,9 +28,9 @@ func TestDropIndex_ThenReCreate(t *testing.T) {
 	drainResult(t, mustRun(t, ctx, eng, `CREATE INDEX recyclable FOR (n:T) ON (n.x)`))
 
 	// Verify it exists.
-	if _, err := g.IndexManager().GetIndex("recyclable_hash"); err != nil {
+	if _, err := portICatalog(t, eng).GetIndex("recyclable_hash"); err != nil {
 		// Try bare name fallback.
-		if _, err2 := g.IndexManager().GetIndex("recyclable"); err2 != nil {
+		if _, err2 := portICatalog(t, eng).GetIndex("recyclable"); err2 != nil {
 			t.Fatalf("expected index in manager after CREATE: %v / %v", err, err2)
 		}
 	}
@@ -39,7 +39,7 @@ func TestDropIndex_ThenReCreate(t *testing.T) {
 	drainResult(t, mustRun(t, ctx, eng, `DROP INDEX recyclable`))
 
 	// Manager must not contain the index any more.
-	mgr := g.IndexManager()
+	mgr := portICatalog(t, eng)
 	for _, n := range mgr.ListIndexes() {
 		if n == "recyclable" || n == "recyclable_hash" {
 			t.Errorf("index %q still present after DROP INDEX", n)
@@ -76,7 +76,7 @@ func TestDropIndex_ExplainShowsLabelScan(t *testing.T) {
 
 	// Use the newPersonGraph helper from index_seek_test.go: it builds a graph
 	// with a populated hash index on Person.name.
-	g, eng := newPersonGraph(5, true /* withIndex */)
+	_, eng := newPersonGraph(t, 5, true /* withIndex */)
 
 	// Before drop: NodeByIndexSeek expected.
 	planBefore, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
@@ -87,10 +87,8 @@ func TestDropIndex_ExplainShowsLabelScan(t *testing.T) {
 		t.Fatalf("expected NodeByIndexSeek before drop; got:\n%s", planBefore)
 	}
 
-	// Drop the index directly via the manager.
-	if err := g.IndexManager().DropIndex("person_name_hash"); err != nil {
-		t.Fatalf("DropIndex: %v", err)
-	}
+	// Drop the index through the engine's DDL.
+	portIExec(t, eng, "DROP INDEX person_name_hash")
 
 	// After drop: plan must revert to LabelScan or Selection.
 	planAfter, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)

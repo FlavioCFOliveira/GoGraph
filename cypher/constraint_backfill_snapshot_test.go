@@ -465,7 +465,6 @@ func constraintDupEngine(tb testing.TB, names map[string]string, stmt string) (*
 		}
 	}
 	e := NewEngine(g)
-	e.parallelBackfillEnabled = false
 	tx, err := e.BeginTx(context.Background())
 	if err != nil {
 		tb.Fatalf("BeginTx: %v", err)
@@ -498,7 +497,6 @@ func TestUniqueValueSeed_CoversNonStringValues(t *testing.T) {
 		}
 	}
 	e := NewEngine(g)
-	e.parallelBackfillEnabled = false
 
 	if err := runConstraintWrite(t, e,
 		`CREATE CONSTRAINT c_num FOR (n:Acct) REQUIRE n.num IS UNIQUE`); err != nil {

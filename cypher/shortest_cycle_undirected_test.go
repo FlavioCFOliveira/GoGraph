@@ -17,7 +17,7 @@ import "testing"
 // #1785 undirected: single physical edge a-b traversed both ways is NOT a
 // 2-cycle (relationship-uniqueness). No other path back -> 0 rows.
 func TestShortestPath_Cycle_UndirectedSingleEdgeNoReuse(t *testing.T) {
-	eng := scNewEng(false)
+	eng := scNewEng(t, false)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`,
@@ -39,7 +39,7 @@ func TestShortestPath_Cycle_UndirectedSingleEdgeNoReuse(t *testing.T) {
 // cycle a-b-c-a, with the correct per-hop relationship type in order. The three
 // edges carry DISTINCT types so a wrong/merged hydration is caught.
 func TestShortestPath_Cycle_UndirectedTriangle(t *testing.T) {
-	eng := scNewEng(false)
+	eng := scNewEng(t, false)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`, `CREATE (c:N {k:2})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:AB]->(b)`,
@@ -72,7 +72,7 @@ func TestShortestPath_Cycle_UndirectedTriangle(t *testing.T) {
 // (a Cypher path is orientation-ordered even over an undirected pattern), each
 // with the correct per-hop types in order.
 func TestAllShortestPaths_Cycle_UndirectedTriangle(t *testing.T) {
-	eng := scNewEng(false)
+	eng := scNewEng(t, false)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`, `CREATE (c:N {k:2})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:AB]->(b)`,
@@ -111,7 +111,7 @@ func TestAllShortestPaths_Cycle_UndirectedTriangle(t *testing.T) {
 
 // #1785 undirected self-loop: a self-edge {a,a} is a valid length-1 cycle.
 func TestShortestPath_Cycle_UndirectedSelfLoop(t *testing.T) {
-	eng := scNewEng(false)
+	eng := scNewEng(t, false)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`,
 		`MATCH (a:N {k:0}) CREATE (a)-[:SELF]->(a)`,

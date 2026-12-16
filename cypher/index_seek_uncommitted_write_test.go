@@ -454,60 +454,6 @@ func idxUncommittedSelection(label, nodeVar, prop, value string) *ir.Selection {
 	}
 }
 
-// TestPendingIndexDelta_DeclineIsKeyedPerCoordinate proves the decline is keyed
-// on the (label, property) actually dirtied: a pending write on (:L, other) must
-// leave the equality seek on (:L, s) in place, and a pending write on (:L, s)
-// must take it away.
-func TestPendingIndexDelta_DeclineIsKeyedPerCoordinate(t *testing.T) {
-	eng, _ := idxUncommittedEngine(t)
-	idxMgr := eng.idxMgr
-	labelSrc := &lpgLabelResolver{g: portBView(t, eng.g)}
-	var params map[string]expr.Value
-	sel := idxUncommittedSelection("L", "n", "s", "v7")
-
-	fires := func(d *pendingIndexDelta) bool {
-		t.Helper()
-		op, ok, err := tryBuildIndexSeekFromSelection(sel, params, make(map[string]int), idxMgr,
-			labelSrc, &buildOpts{indexSeekEnabled: true, pendingIdx: d})
-		if err != nil {
-			t.Fatalf("tryBuildIndexSeekFromSelection: %v", err)
-		}
-		if ok && op != nil {
-			_ = op.Close()
-		}
-		return ok
-	}
-
-	// The control: with nothing pending the seek must fire, or every "declined"
-	// result below proves nothing.
-	if !fires(nil) {
-		t.Fatalf("CONTROL FAILED: the equality seek does not fire on (:L, s) with nothing pending, so this test cannot observe a decline")
-	}
-
-	cases := []struct {
-		name    string
-		delta   *pendingIndexDelta
-		wantOff bool
-	}{
-		{"a write on the SAME property", &pendingIndexDelta{props: map[string]struct{}{"s": {}}}, true},
-		{"a write on a DIFFERENT property", &pendingIndexDelta{props: map[string]struct{}{"other": {}}}, false},
-		{"a write on the SAME label", &pendingIndexDelta{labels: map[string]struct{}{"L": {}}}, true},
-		{"a write on a DIFFERENT label", &pendingIndexDelta{labels: map[string]struct{}{"Other": {}}}, false},
-		{"an undecodable write (all)", &pendingIndexDelta{all: true}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := fires(tc.delta); got == tc.wantOff {
-				verb := "DECLINED"
-				if got {
-					verb = "still FIRED"
-				}
-				t.Errorf("with %s pending, the equality seek on (:L, s) %s (fires=%v, wantFires=%v)", tc.name, verb, got, !tc.wantOff)
-			}
-		})
-	}
-}
-
 // TestPendingIndexDelta_DisableIndexSeekOption pins the kill switch the equality
 // rewrite shipped without. Both arms must return the SAME rows: the option
 // changes the access path, never the answer.

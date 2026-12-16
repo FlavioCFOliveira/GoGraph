@@ -47,7 +47,7 @@ LIMIT 100`
 // Every contract carries a signingDate spread over ten years and a price.
 func q076Graph(tb testing.TB, buyers, suppliers, contracts int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)

@@ -102,10 +102,13 @@ func TestColumnarScalarPassthrough_ByteIdentity_Scalars(t *testing.T) {
 // scan → ColumnarFilter → ColumnarProject → scalar-passthrough ColumnarProject
 // chain — across every kind in the mixed graph.
 func TestColumnarScalarPassthrough_ByteIdentity_Filtered(t *testing.T) {
-	colRes, colVals := drainFilteredValues(t, mixedFilterGraph(t),
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := mixedFilterGraph(t)
+	colRes, colVals := drainFilteredValues(t, shared,
 		"MATCH (n) WHERE n.v >= 0 WITH n.v AS v RETURN v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainFilteredValues(t, mixedFilterGraph(t),
+	rowRes, rowVals := drainFilteredValues(t, shared,
 		"MATCH (n) WHERE coalesce(n.v) >= 0 WITH coalesce(n.v) AS v RETURN v")
 	defer func() { _ = rowRes.Close() }()
 
@@ -198,9 +201,12 @@ func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
 	// Row reference: coalesce disqualifies the inner columnar projection.
 	const rowQ = "MATCH (n) WITH coalesce(n.v) AS v, coalesce(n.w) AS w RETURN w AS b, v AS a"
 
-	colRes, colPairs := drainTwoCols(t, heteroTwoPropGraph(t), colQ, "b", "a")
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := heteroTwoPropGraph(t)
+	colRes, colPairs := drainTwoCols(t, shared, colQ, "b", "a")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowPairs := drainTwoCols(t, heteroTwoPropGraph(t), rowQ, "b", "a")
+	rowRes, rowPairs := drainTwoCols(t, shared, rowQ, "b", "a")
 	defer func() { _ = rowRes.Close() }()
 
 	if colRes.matChunk == nil {
@@ -222,10 +228,13 @@ func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
 // TestColumnarScalarPassthrough_SelectSubset proves selecting a subset of the
 // materialised scalar columns is byte-identical to the row path.
 func TestColumnarScalarPassthrough_SelectSubset(t *testing.T) {
-	colRes, colVals := drainScalarProjection(t, heteroTwoPropGraph(t),
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := heteroTwoPropGraph(t)
+	colRes, colVals := drainScalarProjection(t, shared,
 		"MATCH (n) WITH n.v AS v, n.w AS w RETURN v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainScalarProjection(t, heteroTwoPropGraph(t),
+	rowRes, rowVals := drainScalarProjection(t, shared,
 		"MATCH (n) WITH coalesce(n.v) AS v, coalesce(n.w) AS w RETURN v")
 	defer func() { _ = rowRes.Close() }()
 

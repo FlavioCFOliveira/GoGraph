@@ -23,7 +23,7 @@ import (
 
 func newDirGraph(tb testing.TB, nodes ...string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range nodes {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -204,8 +204,8 @@ func TestRunInTx_EdgeWithProperties(t *testing.T) {
 	// CREATE relationship with a property → exercises lpgMutatorAdapter.SetEdgeProperty.
 	drainTx(t, eng, `MATCH (a:Alice), (b:Bob) CREATE (a)-[:KNOWS {since: 2020}]->(b)`)
 
-	if g.AdjList().Order() < 2 {
-		t.Errorf("expected at least 2 nodes after CREATE, got %d", g.AdjList().Order())
+	if lpgtest.Order(t, g) < 2 {
+		t.Errorf("expected at least 2 nodes after CREATE, got %d", lpgtest.Order(t, g))
 	}
 }
 

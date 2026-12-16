@@ -10,16 +10,11 @@ package cypher_test
 // res.Graph.IndexManager().ListIndexes() nil-dereferenced before an Engine was
 // attached.
 //
-// The fix:
-//   - txn.Tx gains CreateIndex/DropIndex, emitting OpCreateIndex/OpDropIndex.
-//   - recovery.Open accumulates those ops into Result.Indexes.
-//   - NewEngineWithStoreAndSchema re-registers AND backfills each recovered
-//     index so a post-restart seek serves the correct nodes.
-//   - index.Manager's GetIndex/ListIndexes/Count are nil-safe.
-//
-// GATE: the durability assertions below (Result.Indexes populated,
-// ListIndexes shows the index, the recovered hash index is backfilled) fail on
-// the unfixed code and pass after the fix.
+// On the paged engine CREATE INDEX / DROP INDEX are durable store operations,
+// and an engine over a reopened store re-registers every recovered index. The
+// assertions below (the catalogue lists the recovered index with its kind, the
+// planned seek returns the indexed node, a dropped index stays dropped) pin
+// that.
 //
 // Layer: short.  Goroutine-leak coverage is the package-level
 // goleak.VerifyTestMain in testmain_test.go (every store/WAL here is local and
@@ -28,63 +23,27 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	indexhash "github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-func idxRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
-func idxStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
-// idxCycle opens dir, runs every query through a WAL-backed engine, then
-// closes the WAL cleanly.  It uses NewEngineWithStoreAndSchema so recovered
-// index definitions are re-registered.  The last query's error is returned.
+// idxCycle opens the paged store in dir (creating it when absent; recovery
+// re-registers the durable index definitions), runs every query through the
+// engine over it, then closes it cleanly. The last query's error is returned.
 func idxCycle(t *testing.T, dir string, queries ...string) error {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, idxStoreOpts())
-	eng := cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
-
+	o, eng := portDOpen(t, dir)
+	defer portDClose(t, o, eng)
 	var lastErr error
 	for _, q := range queries {
 		lastErr = idxRunOne(t, eng, q)
-	}
-	if serr := w.Sync(); serr != nil {
-		t.Fatalf("wal.Sync: %v", serr)
 	}
 	return lastErr
 }
@@ -137,53 +96,47 @@ func idxQuery(t *testing.T, eng *cypher.Engine, q string) []map[string]any {
 
 // ─── 1. nil-manager ListIndexes must not panic ───────────────────────────────
 
-// TestIndexDurability_ListIndexesOnFreshRecovery guards the nil-deref: calling
-// ListIndexes() on the graph returned by recovery.Open before an Engine is
-// attached must not panic and must return nil (no indexes yet).
+// TestIndexDurability_ListIndexesOnFreshRecovery guards the nil-deref: the
+// catalogue of an engine over a freshly created and reopened store must be
+// readable and empty.
 func TestIndexDurability_ListIndexesOnFreshRecovery(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	// First open: create an empty WAL so the dir is well-formed.
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
+	dir := filepath.Join(t.TempDir(), "store")
+	if err := idxCycle(t, dir); err != nil {
+		t.Fatalf("cycle 1: %v", err)
 	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	if serr := w.Sync(); serr != nil {
-		t.Fatalf("wal.Sync: %v", serr)
-	}
-	if cerr := w.Close(); cerr != nil {
-		t.Fatalf("wal.Close: %v", cerr)
-	}
-
-	// Before any engine is attached, IndexManager() may return nil on a brand-
-	// new LPG.  ListIndexes() must not panic in that case.
-	idxMgr := res.Graph.IndexManager()
-	names := idxMgr.ListIndexes() // must not panic on a nil manager
-	if len(names) != 0 {
-		t.Fatalf("expected empty index list on fresh graph, got %v", names)
+	_, eng, _ := portIOpenDir(t, dir)
+	if names := eng.ListIndexes(); len(names) != 0 {
+		t.Fatalf("expected empty index list on a fresh store, got %v", names)
 	}
 }
 
 // ─── 2. Hash index survives a plain WAL reopen ───────────────────────────────
 
+// idxRequireRecovered reopens dir and requires its catalogue to hold name with
+// the given kind; it returns the engine, closed at cleanup.
+func idxRequireRecovered(t *testing.T, dir, name, kind string) *cypher.Engine {
+	t.Helper()
+	_, eng, _ := portIOpenDir(t, dir)
+	info, err := portICatalog(t, eng).GetIndex(name)
+	if err != nil {
+		t.Fatalf("index %q not recovered: %v", name, err)
+	}
+	if info.Kind() != kind {
+		t.Fatalf("recovered index %q has kind %q, want %q", name, info.Kind(), kind)
+	}
+	return eng
+}
+
 // TestIndexDurability_HashSurvivesWALReopen is the primary acceptance criterion
-// for task #1343 (hash path): a CREATE INDEX op persisted to the WAL is
-// replayed by recovery.Open, and the engine re-registers and backfills the
-// index so a subsequent lookup returns the correct nodes.
+// for task #1343 (hash path): a CREATE INDEX is durable, and after a reopen the
+// index is registered and populated, so the planned equality seek returns the
+// node.
 func TestIndexDurability_HashSurvivesWALReopen(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "store")
 
 	// Cycle 1: create the index and insert a node.
 	if err := idxCycle(t, dir,
@@ -193,64 +146,20 @@ func TestIndexDurability_HashSurvivesWALReopen(t *testing.T) {
 		t.Fatalf("cycle 1: %v", err)
 	}
 
-	// Cycle 2: reopen. The durable definition must reappear in Result.Indexes
-	// (this is what the unfixed code never produced).
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
+	// Cycle 2: reopen. The durable definition must reappear.
+	eng := idxRequireRecovered(t, dir, "person_name", "hash")
+
+	// The index must serve the equality, and hold Alice's node: the seek reads
+	// only the index, so a row proves the index is populated.
+	const q = `MATCH (n:Person) WHERE n.name = 'Alice' RETURN n.name AS name`
+	plan, err := eng.Explain(q, nil)
 	if err != nil {
-		t.Fatalf("recovery.Open cycle 2: %v", err)
+		t.Fatalf("Explain: %v", err)
 	}
-	if len(res.Indexes) != 1 {
-		t.Fatalf("expected 1 recovered index, got %d: %v", len(res.Indexes), res.Indexes)
+	if !strings.Contains(plan, "Index") {
+		t.Fatalf("the recovered index does not serve the equality:\n%s", plan)
 	}
-	if res.Indexes[0].Name != "person_name" {
-		t.Fatalf("expected index name %q, got %q", "person_name", res.Indexes[0].Name)
-	}
-	if res.Indexes[0].Kind != txn.IndexKindHash {
-		t.Fatalf("expected hash index kind, got %v", res.Indexes[0].Kind)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open cycle 2: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, idxStoreOpts())
-	eng := cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
-
-	// The index must be present in the manager.
-	names := eng.ListIndexes()
-	found := false
-	for _, n := range names {
-		if n == "person_name" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("index %q not found in engine after reopen; got %v", "person_name", names)
-	}
-
-	// The index must be BACKFILLED, not merely registered: the recovered hash
-	// index must already contain Alice's node. The engine installs its index
-	// manager on res.Graph, so we inspect it directly to prove the backfill ran
-	// (a Cypher equality query alone cannot distinguish a backfilled index from
-	// a scan fallback, since both return the correct row).
-	sub, gerr := res.Graph.IndexManager().GetIndex("person_name")
-	if gerr != nil {
-		t.Fatalf("GetIndex(person_name) after reopen: %v", gerr)
-	}
-	hidx, ok := sub.(*indexhash.Index[string])
-	if !ok {
-		t.Fatalf("recovered index is %T, want *hash.Index[string]", sub)
-	}
-	if c := hidx.Cardinality("Alice"); c != 1 {
-		t.Fatalf("recovered hash index not backfilled: Cardinality(%q) = %d, want 1", "Alice", c)
-	}
-
-	// End-to-end: the auto-planned equality query must return Alice after reopen.
-	rows := idxQuery(t, eng, `MATCH (n:Person) WHERE n.name = 'Alice' RETURN n.name AS name`)
+	rows := idxQuery(t, eng, q)
 	if len(rows) != 1 {
 		t.Fatalf("expected 1 row after reopen, got %d", len(rows))
 	}
@@ -261,9 +170,6 @@ func TestIndexDurability_HashSurvivesWALReopen(t *testing.T) {
 	if string(got) != "Alice" {
 		t.Fatalf("expected name=Alice, got %q", string(got))
 	}
-	if serr := w.Sync(); serr != nil {
-		t.Errorf("wal.Sync: %v", serr)
-	}
 }
 
 // ─── 3. BTree index survives a plain WAL reopen ──────────────────────────────
@@ -273,62 +179,23 @@ func TestIndexDurability_HashSurvivesWALReopen(t *testing.T) {
 func TestIndexDurability_BTreeSurvivesWALReopen(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-
+	dir := filepath.Join(t.TempDir(), "store")
 	if err := idxCycle(t, dir,
 		`CREATE INDEX person_age FOR (n:Person) ON (n.age) OPTIONS {indexType: 'btree'}`,
 	); err != nil {
 		t.Fatalf("cycle 1: %v", err)
 	}
-
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open cycle 2: %v", err)
-	}
-	if len(res.Indexes) != 1 {
-		t.Fatalf("expected 1 recovered index, got %d", len(res.Indexes))
-	}
-	if res.Indexes[0].Name != "person_age" {
-		t.Fatalf("expected index name %q, got %q", "person_age", res.Indexes[0].Name)
-	}
-	if res.Indexes[0].Kind != txn.IndexKindBTree {
-		t.Fatalf("expected btree index kind, got %v", res.Indexes[0].Kind)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, idxStoreOpts())
-	eng := cypher.NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes)
-
-	names := eng.ListIndexes()
-	found := false
-	for _, n := range names {
-		if n == "person_age" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("btree index %q not found after reopen; got %v", "person_age", names)
-	}
-	if serr := w.Sync(); serr != nil {
-		t.Errorf("wal.Sync: %v", serr)
-	}
+	idxRequireRecovered(t, dir, "person_age", "btree")
 }
 
 // ─── 4. DROP INDEX is durable ─────────────────────────────────────────────────
 
-// TestIndexDurability_DropSurvivesWALReopen confirms that a DROP INDEX op is
-// also recorded in the WAL: after reopen the index must be absent.
+// TestIndexDurability_DropSurvivesWALReopen confirms that a DROP INDEX is
+// durable too: after reopen the index must be absent.
 func TestIndexDurability_DropSurvivesWALReopen(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "store")
 
 	// Cycle 1: create then drop the index.
 	if err := idxCycle(t, dir,
@@ -337,13 +204,9 @@ func TestIndexDurability_DropSurvivesWALReopen(t *testing.T) {
 	); err != nil {
 		t.Fatalf("cycle 1: %v", err)
 	}
-
-	res, err := recovery.Open[string, float64](dir, idxRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open cycle 2: %v", err)
-	}
-	if len(res.Indexes) != 0 {
-		t.Fatalf("expected 0 recovered indexes after DROP, got %d: %v", len(res.Indexes), res.Indexes)
+	_, eng, _ := portIOpenDir(t, dir)
+	if portIHasIndex(eng, "drop_me") {
+		t.Fatalf("a dropped index was recovered: %v", eng.ListIndexes())
 	}
 }
 

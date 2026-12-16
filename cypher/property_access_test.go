@@ -19,8 +19,8 @@ import (
 )
 
 // newPropTestGraph builds a fresh *lpg.Graph[string, float64].
-func newPropTestGraph() *lpg.Graph[string, float64] {
-	return lpgtest.StringFloat64(t)
+func newPropTestGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // propRecVal extracts a column from a Record as expr.Value, returning expr.Null
@@ -56,7 +56,7 @@ func collectCol(t *testing.T, result *cypher.Result, col string) map[string]int 
 // TestNodePropertyAccess_StringProperty verifies that MATCH (n) RETURN n.name
 // returns the stored string property for each node.
 func TestNodePropertyAccess_StringProperty(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("alice", "name", lpg.StringValue("Alice")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestNodePropertyAccess_StringProperty(t *testing.T) {
 
 // TestNodePropertyAccess_IntegerProperty verifies integer property retrieval.
 func TestNodePropertyAccess_IntegerProperty(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("p1", "age", lpg.Int64Value(30)); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestNodePropertyAccess_IntegerProperty(t *testing.T) {
 // TestNodePropertyAccess_MissingPropertyIsNull verifies that accessing a
 // property that does not exist on a node returns NULL — not an error.
 func TestNodePropertyAccess_MissingPropertyIsNull(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("n1", "name", lpg.StringValue("N1")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestNodePropertyAccess_MissingPropertyIsNull(t *testing.T) {
 // TestNodePropertyAccess_LabelScan verifies property access when a
 // NodeByLabelScan is used.
 func TestNodePropertyAccess_LabelScan(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeLabel("carol", "Person"); err != nil {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestNodePropertyAccess_LabelScan(t *testing.T) {
 // value because the parser represents bare integer literals in WHERE clauses as
 // variable references (a pre-existing grammar gap; tracked separately).
 func TestNodePropertyAccess_WhereFilter(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("young", "name", lpg.StringValue("young")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestNodePropertyAccess_WhereFilter(t *testing.T) {
 // TestNodePropertyAccess_WhereFilterByName verifies that WHERE n.name = "literal"
 // filters nodes correctly using string equality.
 func TestNodePropertyAccess_WhereFilterByName(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("n1", "name", lpg.StringValue("Alice")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestNodePropertyAccess_WhereFilterByName(t *testing.T) {
 // TestNodePropertyAccess_Alias verifies that AS aliases work with property
 // expressions (RETURN n.name AS name).
 func TestNodePropertyAccess_Alias(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("x", "name", lpg.StringValue("Xavier")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestNodePropertyAccess_Alias(t *testing.T) {
 
 // TestNodePropertyAccess_FloatProperty verifies float64 property retrieval.
 func TestNodePropertyAccess_FloatProperty(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("node1", "score", lpg.Float64Value(3.14)); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestNodePropertyAccess_FloatProperty(t *testing.T) {
 
 // TestNodePropertyAccess_BoolProperty verifies bool property retrieval.
 func TestNodePropertyAccess_BoolProperty(t *testing.T) {
-	g := newPropTestGraph()
+	g := newPropTestGraph(t)
 	if err := g.SetNodeProperty("t", "active", lpg.BoolValue(true)); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}

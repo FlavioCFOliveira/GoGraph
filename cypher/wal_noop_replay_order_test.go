@@ -2,17 +2,12 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // noopExecInTx runs q inside tx and drains its result.
@@ -88,19 +83,8 @@ func TestCypherWAL_NoOpWriteIsNotLoggedSoReplayMatchesMemory(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			w, err := wal.Open(filepath.Join(dir, "wal"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("wal.Close: %v", err)
-				}
-			})
-			g := lpgtest.StringFloat64(t)
-			opts := txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-			eng := cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, opts))
+			st := portINewStore(t, store.Options[string, float64]{})
+			g, eng := st.Graph(), st.eng
 			noopRunAuto(t, eng, c.seed)
 			t1, err := eng.BeginTx(context.Background())
 			if err != nil {
@@ -112,14 +96,8 @@ func TestCypherWAL_NoOpWriteIsNotLoggedSoReplayMatchesMemory(t *testing.T) {
 				t.Fatalf("T1 commit: %v", err)
 			}
 			mem := noopScalar(t, g, c.probe)
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			res, err := recovery.Open[string, float64](dir, recovery.OptionsFromTxn(opts))
-			if err != nil {
-				t.Fatalf("recovery: %v", err)
-			}
-			if rec := noopScalar(t, res.Graph, c.probe); rec != mem {
+			st.Reopen()
+			if rec := noopScalar(t, st.Graph(), c.probe); rec != mem {
 				t.Errorf("%s: acknowledged memory %q, recovered %q", c.probe, mem, rec)
 			}
 		})

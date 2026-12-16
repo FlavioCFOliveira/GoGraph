@@ -19,16 +19,13 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // newWALStoreEngineWithStore is newWALStoreEngine plus a handle to the underlying
@@ -36,18 +33,8 @@ import (
 // quiesce — to contend against the engine.
 func newWALStoreEngineWithStore(t *testing.T) (*cypher.Engine, *txn.Store[string, float64]) {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store), store
+	o, eng := portIOpenTemp(t, synclatency.ForTest(t))
+	return eng, o.Store()
 }
 
 // holdStoreQuiesce closes the store's writer-admission gate and returns once it is

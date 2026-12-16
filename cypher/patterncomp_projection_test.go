@@ -217,9 +217,8 @@ func TestPatternComp_Projection_MatchesSubqueryOracle(t *testing.T) {
 	if err := g.AddEdge("a", "d", 1); err != nil {
 		t.Fatalf("AddEdge: %v", err)
 	}
-	if err := g.RemoveNode("z"); err != nil {
-		t.Fatalf("g.RemoveNode(\"z\"): %v", err)
-	}
+	// The paged engine refuses RemoveNode on a connected node.
+	lpgtest.DetachDelete(t, g, "z")
 
 	cases := []struct{ name, projection, oracle string }{
 		{"typed, rewrite eligible", `size([ (a)-[:K]->(x) | 1 ])`, `COUNT { (a)-[:K]->() }`},
@@ -252,24 +251,13 @@ func TestPatternComp_Projection_MatchesSubqueryOracle(t *testing.T) {
 // rmp #2268 in bench/cyclicjoin. Before the fix this test measures the
 // list-building path and fails by two orders of magnitude.
 func TestPatternComp_Projection_UsesDegreeRewrite(t *testing.T) {
-	const deg = 200000
+	// 20 000 keeps the two paths two orders of magnitude apart (ceiling 200)
+	// and is built in one statement: 200 000 single-write transactions took
+	// over five minutes under -race on the paged engine (rmp #3532).
+	const deg = 20000
 	g := lpgtest.StringFloat64(t)
-	if err := g.AddNode("a"); err != nil {
-		t.Fatalf("AddNode: %v", err)
-	}
-	if err := g.SetNodeLabel("a", "Hub"); err != nil {
-		t.Fatalf("SetNodeLabel: %v", err)
-	}
-	for i := 0; i < deg; i++ {
-		k := "b" + fmt.Sprint(i)
-		if err := g.AddNode(k); err != nil {
-			t.Fatalf("AddNode: %v", err)
-		}
-		if err := g.AddEdgeLabeled("a", k, 1, "K"); err != nil {
-			t.Fatalf("AddEdgeLabeled: %v", err)
-		}
-	}
 	eng := cypher.NewEngine(g)
+	portIExec(t, eng, fmt.Sprintf(`CREATE (a:Hub) WITH a UNWIND range(1, %d) AS i CREATE (a)-[:K]->(:B)`, deg))
 
 	// Correctness first: a fast wrong answer is not a fix.
 	if got := pcRunScalar(t, eng, `MATCH (a:Hub) RETURN size([ (a)-[:K]->(x) | 1 ]) AS n`, "n"); fmt.Sprint(got) != fmt.Sprint(deg) {

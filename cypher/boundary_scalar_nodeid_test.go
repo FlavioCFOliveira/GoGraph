@@ -46,8 +46,8 @@ func bsEngine(t *testing.T) *cypher.Engine {
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ipExec(t, eng, `CREATE (:A {n: 1})-[:R {w: 1}]->(:B {n: 2}), (:C)`)
-	m := g.AdjList().Mapper()
 	live := func() bool {
+		m := lpgtest.Project(t, g)
 		for _, id := range bsLiveIDs {
 			if _, ok := m.Resolve(id); !ok {
 				return false

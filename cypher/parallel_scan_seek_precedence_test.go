@@ -198,7 +198,7 @@ func TestParallelScanReusesPendingSeekVerdict(t *testing.T) {
 	var sc readBuildScaffold
 	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, newNowAwareRegistry(e.reg, time.Now()))
 	bopts.indexSeekEnabled = e.indexSeekEnabled
-	bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
+	bopts.idxSnap = indexSeekSnapshotOf(rv)
 	bopts.parallelScanEnabled = true
 	bopts.parallelScanThreshold = 10
 

@@ -69,8 +69,9 @@ func TestAggregationPreProjection_DoesNotMaterialiseAnUnnamedRelationship(t *tes
 			if err := g.AddEdgeLabeledWithProperty(src, dst, 1, "R", "w", lpg.Int64Value(int64(d))); err != nil {
 				t.Fatalf("AddEdgeLabeledWithProperty %s->%s: %v", src, dst, err)
 			}
-			if err := g.SetEdgePropertyAt(src, dst, 0, "tag", lpg.StringValue("edge-property-payload")); err != nil {
-				t.Fatalf("SetEdgePropertyAt %s->%s: %v", src, dst, err)
+			// Each (src, dst) pair carries one edge, so the per-pair write names it.
+			if err := g.SetEdgeProperty(src, dst, "tag", lpg.StringValue("edge-property-payload")); err != nil {
+				t.Fatalf("SetEdgeProperty %s->%s: %v", src, dst, err)
 			}
 		}
 	}

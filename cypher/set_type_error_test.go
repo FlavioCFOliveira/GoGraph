@@ -30,8 +30,8 @@ import (
 // Shared helpers (also used by set_map_param_type_test.go)
 // ─────────────────────────────────────────────────────────────────────────────
 
-func setEngine() *cypher.Engine {
-	g := lpgtest.StringFloat64(t)
+func setEngine(tb testing.TB) *cypher.Engine {
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngine(g)
 }
 
@@ -176,7 +176,7 @@ func TestSet_LabelOnRelationship_IsTypeError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			eng := setEngine()
+			eng := setEngine(t)
 			setMustExec(t, eng, `CREATE (:A)-[:R]->(:B)`)
 			err := setExec(t, eng, tc.q, nil)
 			if err == nil {
@@ -207,7 +207,7 @@ func TestSet_LabelOnRelationship_IsTypeError(t *testing.T) {
 // Node label-set / label-remove must remain unaffected.
 func TestSet_LabelOnNode_StillWorks(t *testing.T) {
 	t.Parallel()
-	eng := setEngine()
+	eng := setEngine(t)
 	setMustExec(t, eng, `CREATE (:A)`)
 	setMustExec(t, eng, `MATCH (n:A) SET n:Foo:Bar`)
 	if l := setNodeLabels(t, eng, "(n:A)"); !setStrsEqual(l, "A", "Bar", "Foo") {
@@ -236,7 +236,7 @@ func TestSet_WholeEntity_NonMapLiteralRHS_IsTypeError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			eng := setEngine()
+			eng := setEngine(t)
 			setMustExec(t, eng, `CREATE (:L {a: 1})`)
 			err := setExec(t, eng, tc.q, nil)
 			if err == nil {
@@ -262,7 +262,7 @@ func TestSet_WholeEntity_NullLiteral(t *testing.T) {
 
 	t.Run("replace_null_clears_all", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1, b: 2})`)
 		setMustExec(t, eng, `MATCH (n:L) SET n = null`)
 		if k := setNodeKeys(t, eng, "(n:L)"); len(k) != 0 {
@@ -272,7 +272,7 @@ func TestSet_WholeEntity_NullLiteral(t *testing.T) {
 
 	t.Run("merge_null_is_noop", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1, b: 2})`)
 		setMustExec(t, eng, `MATCH (n:L) SET n += null`)
 		if k := setNodeKeys(t, eng, "(n:L)"); !setStrsEqual(k, "a", "b") {
@@ -284,7 +284,7 @@ func TestSet_WholeEntity_NullLiteral(t *testing.T) {
 // Whole-entity forms that remain legal: empty/non-empty map, and entity copy.
 func TestSet_WholeEntity_LegalForms_Unaffected(t *testing.T) {
 	t.Parallel()
-	eng := setEngine()
+	eng := setEngine(t)
 	setMustExec(t, eng, `CREATE (:L {a: 1, old: 9})`)
 	setMustExec(t, eng, `MATCH (n:L) SET n = {a: 10, b: 20}`)
 	if k := setNodeKeys(t, eng, "(n:L)"); !setStrsEqual(k, "a", "b") {

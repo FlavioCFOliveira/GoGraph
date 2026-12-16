@@ -30,6 +30,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
 )
@@ -66,7 +68,12 @@ func init() {
 	// across the cypher package test binary so that subproc.Dispatch routes
 	// to the correct handler when the binary is re-executed as a child.
 	subproc.Register("cypher-plan-cache-key-child", func(_ []string) int {
-		g := lpgtest.StringFloat64(t)
+		g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+		if err != nil {
+			fmt.Printf("ERR%slpg.New%s%v\n", sep, sep, err)
+			return 1
+		}
+		defer func() { _ = g.Close() }()
 		eng := cypher.NewEngine(g)
 		for _, q := range canonicalQueries {
 			explain, err := eng.Explain(q, nil)

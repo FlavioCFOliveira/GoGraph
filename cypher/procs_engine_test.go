@@ -21,8 +21,8 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 // newProcTestGraph creates a new directed graph for procedure tests.
-func newProcTestGraph() *lpg.Graph[string, float64] {
-	return lpgtest.StringFloat64(t)
+func newProcTestGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // collectProc drains a Result and returns all rows as []map[string]string for
@@ -63,7 +63,7 @@ func collectProc(t *testing.T, res *cypher.Result) []map[string]string {
 
 func TestProcsEngine_DbIndexes_Empty(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), `CALL db.indexes() YIELD name, type`, nil)
@@ -79,7 +79,7 @@ func TestProcsEngine_DbIndexes_Empty(t *testing.T) {
 
 func TestProcsEngine_DbIndexes_AfterCreateIndex(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -114,7 +114,7 @@ func TestProcsEngine_DbIndexes_AfterCreateIndex(t *testing.T) {
 
 func TestProcsEngine_DbLabels_Empty(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), `CALL db.labels() YIELD label`, nil)
@@ -134,7 +134,7 @@ func TestProcsEngine_DbLabels_Empty(t *testing.T) {
 
 func TestProcsEngine_UnknownProcedure(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	_, err := eng.Run(context.Background(), `CALL custom.myProc() YIELD result`, nil)
@@ -149,7 +149,7 @@ func TestProcsEngine_UnknownProcedure(t *testing.T) {
 
 func TestProcsEngine_DbConstraints_Empty(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(),

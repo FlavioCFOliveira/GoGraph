@@ -31,13 +31,7 @@ func TestCreate_MultipleLabels(t *testing.T) {
 	_ = drainRecords(t, res)
 
 	for _, label := range []string{"Person", "Employee"} {
-		lid, ok := g.Registry().Lookup(label)
-		if !ok {
-			t.Errorf("label %q not registered after CREATE", label)
-			continue
-		}
-		bm := g.NodeIndex().Intersect(uint32(lid))
-		if bm.IsEmpty() {
+		if len(portILabelled(t, g, label)) == 0 {
 			t.Errorf("no node with label %q in node index after CREATE", label)
 		}
 	}
@@ -67,7 +61,7 @@ func TestCreate_AllPropertyTypes(t *testing.T) {
 		found  bool
 	}
 	var snap propSnapshot
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		ns, ok := props["name"]
 		if !ok {

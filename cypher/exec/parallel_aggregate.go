@@ -78,7 +78,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
@@ -165,7 +164,7 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	// A budget of one worker, known before the walk, runs the source's serial
 	// plan and collects nothing (rmp #2125); see [serialPlanner].
 	if op.gov.budget(0) == 1 {
-		if done, err := op.runSerialPlan(ctx, true); done {
+		if done, err := op.runSerialPlan(ctx); done {
 			return err
 		}
 	}
@@ -191,7 +190,7 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	if abandoned {
 		// Peers registered during the walk and the budget fell to one: run the
 		// serial plan rather than finish collecting (rmp #2125).
-		_, err := op.runSerialPlan(ctx, true)
+		_, err := op.runSerialPlan(ctx)
 		return err
 	}
 	op.idBuf = buf
@@ -208,12 +207,10 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	// concurrent scans don't each spawn GOMAXPROCS workers. The leaf registered at
 	// the top of Init; the budget reads the in-flight count as it stands now.
 	nWorkers := op.gov.budget(len(morsels))
-	metrics.IncCounter(metricParallelCountEngage, 1)
 	if nWorkers == 1 {
-		metrics.IncCounter(metricParallelCountSerial, 1)
 		// Concurrent leaves registered during the walk: the serial plan still
 		// beats a lone worker, the walk notwithstanding.
-		if done, err := op.runSerialPlan(ctx, false); done {
+		if done, err := op.runSerialPlan(ctx); done {
 			return err
 		}
 	}
@@ -251,10 +248,8 @@ func (op *ParallelCountScan) startRanged(ctx context.Context, rm *nodeRangeMorse
 		return nil // nothing to scan: the single row carries a count of zero
 	}
 	nWorkers := op.gov.budget(rm.count())
-	metrics.IncCounter(metricParallelCountEngage, 1)
 	if nWorkers == 1 {
-		metrics.IncCounter(metricParallelCountSerial, 1)
-		if done, err := op.runSerialPlan(ctx, false); done {
+		if done, err := op.runSerialPlan(ctx); done {
 			return err
 		}
 	}
@@ -368,19 +363,14 @@ func (op *ParallelCountScan) countWorker(ctx context.Context, workCh <-chan []gr
 func (op *ParallelCountScan) storageAccesses() int64 { return op.storageReads.Load() }
 
 // runSerialPlan switches the leaf to its source's serial plan when the source
-// offers one ([serialPlanner]), reporting whether it did. count records the
-// engagement metrics, which the post-walk caller has already recorded. A build or
-// Init error is the leaf's Init error.
-func (op *ParallelCountScan) runSerialPlan(ctx context.Context, count bool) (bool, error) {
+// offers one ([serialPlanner]), reporting whether it did. A build or Init error
+// is the leaf's Init error.
+func (op *ParallelCountScan) runSerialPlan(ctx context.Context) (bool, error) {
 	plan, ok, err := startSerialPlan(ctx, op.g)
 	if !ok {
 		return false, nil
 	}
 	op.serial = plan
-	if count {
-		metrics.IncCounter(metricParallelCountEngage, 1)
-		metrics.IncCounter(metricParallelCountSerial, 1)
-	}
 	if err != nil {
 		op.initErr = err
 	}

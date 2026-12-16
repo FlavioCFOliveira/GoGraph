@@ -28,7 +28,7 @@ import (
 // collapse to a single DISTINCT value and never exercise this cap).
 func newDistinctBlobGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		key := "n" + string(rune('A'+i))
 		blob := string(rune('a'+i)) + strings.Repeat("x", blobLen)

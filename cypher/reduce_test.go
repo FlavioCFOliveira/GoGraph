@@ -21,7 +21,7 @@ import (
 // Fails the test on any error.
 func runReduceQuery(tb testing.TB, q string) expr.Value {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {

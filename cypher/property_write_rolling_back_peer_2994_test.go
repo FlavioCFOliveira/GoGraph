@@ -35,14 +35,11 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // peerEngine2994 builds one engine flavour seeded with node 0 holding p = 1 and
@@ -60,17 +57,7 @@ var peerEngines2994 = []peerEngine2994{
 		return eng
 	}},
 	{name: "wal", open: func(t *testing.T) *cypher.Engine {
-		w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		g := lpgtest.StringFloat64(t)
-		st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		eng := cypher.NewEngineWithStore(st)
-		t.Cleanup(func() { _ = eng.Close(); _ = w.Close() })
+		_, eng := portIOpenTemp(t, nil)
 		return eng
 	}},
 }

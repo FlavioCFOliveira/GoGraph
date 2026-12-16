@@ -114,7 +114,7 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 			bopts.rangeSeekEnabled = e.rangeSeekEnabled
 			bopts.prefixSeekEnabled = e.prefixSeekEnabled
 			bopts.bitmapIntersectEnabled = e.bitmapIntersectEnabled
-			bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
+			bopts.idxSnap = indexSeekSnapshotOf(rv)
 
 			// A non-empty schema records nothing: the layout would not match.
 			if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{"x": 0}, e.idxMgr, bopts) {

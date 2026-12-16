@@ -25,7 +25,7 @@ import (
 // because lpg.Graph[string,float64] treats the label as the node key.
 func newNNodeGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(fmt.Sprintf("node%d", i)); err != nil {
 			tb.Fatalf("AddNode: %v", err)

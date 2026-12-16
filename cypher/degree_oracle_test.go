@@ -108,9 +108,9 @@ func buildDegreeFixture(t *testing.T, seed int64, nodes, edges int) *degreeFixtu
 			continue
 		}
 		removed[n] = true
-		if err := g.RemoveNode(key(n)); err != nil {
-			t.Fatalf("g.RemoveNode(key(n)): %v", err)
-		}
+		// The paged engine refuses RemoveNode on a connected node: the node
+		// and its relationships are deleted in one transaction.
+		lpgtest.DetachDelete(t, g, key(n))
 	}
 
 	f := &degreeFixture{

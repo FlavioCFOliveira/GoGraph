@@ -26,6 +26,7 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -202,8 +203,12 @@ func TestColumnarYieldsToIndexSeek_ResultsIdentical(t *testing.T) {
 		`MATCH (p:Person {age: 500}) RETURN p.tag`,
 	} {
 		t.Run(q, func(t *testing.T) {
+			// An index seek and a label scan emit in different orders and
+			// RETURN has no ORDER BY: compare the rows as multisets.
 			withIdx := drain(indexed, q)
 			without := drain(unindexed, q)
+			slices.Sort(withIdx)
+			slices.Sort(without)
 			if len(withIdx) != len(without) {
 				t.Fatalf("row count differs: indexed=%d unindexed=%d", len(withIdx), len(without))
 			}

@@ -35,7 +35,7 @@ func TestShortestPathAnchor_Differential(t *testing.T) {
 
 	for _, seed := range []uint64{3320, 20261209} {
 		rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // G404: seeded test-graph generator
-		eng := scNewEng(true)
+		eng := scNewEng(t, true)
 		const nodes, edges = 7, 13
 		for i := range nodes {
 			label := "N"

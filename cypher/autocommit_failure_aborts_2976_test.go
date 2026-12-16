@@ -87,7 +87,7 @@ func TestAutocommitFailureAborts_2976(t *testing.T) {
 				if err != nil {
 					t.Fatalf("BeginTx T2: %v", err)
 				}
-				before := g.MVCCStats().Write
+				before := portIPaged(t, g).WriteCounts()
 				// A drain error travels on the Result, not on RunAny's own return.
 				if res, err := e.RunAny(ctx, f.query, nil); err == nil {
 					rerr := res.Err()
@@ -96,14 +96,13 @@ func TestAutocommitFailureAborts_2976(t *testing.T) {
 						t.Fatalf("RunAny(%q) succeeded; the statement must fail", f.query)
 					}
 				}
-				after := g.MVCCStats().Write
+				after := portIPaged(t, g).WriteCounts()
 				if after.Commits != before.Commits {
 					t.Errorf("failed statement counted as a commit: Commits %d -> %d", before.Commits, after.Commits)
 				}
 				if after.Aborts != before.Aborts+1 {
 					t.Errorf("failed statement not counted as an abort: Aborts %d -> %d, want +1", before.Aborts, after.Aborts)
 				}
-				g.ReclaimNow()
 				if _, err := t2.Exec("MATCH (n:Item {name: 'n'}) SET n.x = 2", nil); err != nil {
 					_ = t2.Rollback() // the failure under test is already reported
 					t.Fatalf("T2 write after the failed statement: %v", err)

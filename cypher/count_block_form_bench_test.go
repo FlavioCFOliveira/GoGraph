@@ -55,7 +55,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -88,8 +87,7 @@ func blockFormGraph(tb testing.TB, rows int) *lpg.Graph[string, float64] {
 	if g, ok := blockFormGraphs.Load(rows); ok {
 		return g.(*lpg.Graph[string, float64])
 	}
-	g := lpgtest.StringFloat64(t)
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(tb)
 
 	for i := 0; i < rows; i++ {
 		a := fmt.Sprintf("a%d", i)
@@ -113,11 +111,8 @@ func blockFormGraph(tb testing.TB, rows int) *lpg.Graph[string, float64] {
 					tb.Fatalf("SetNodeLabel(%s): %v", d, err)
 				}
 			}
-			if err := g.AddEdge(a, d, 1); err != nil {
+			if err := g.AddEdgeLabeled(a, d, 1, "K"); err != nil {
 				tb.Fatalf("AddEdge(%s,%s): %v", a, d, err)
-			}
-			if err := g.SetEdgeLabel(a, d, "K"); err != nil {
-				tb.Fatal(err)
 			}
 		}
 	}

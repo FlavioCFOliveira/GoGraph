@@ -295,7 +295,7 @@ func TestExplainEstimate_LazyCollectorNilUntilRefresh(t *testing.T) {
 		t.Fatalf("fresh engine collector = %p, want nil (lazy: unallocated until first RefreshStatistics)", c)
 	}
 	// The write-path resolver reports absence, and lookupStats tolerates it.
-	if got := statsTestSource(e).Statistics(); got != nil {
+	if got := statsTestSource(t, e).Statistics(); got != nil {
 		t.Errorf("resolver Statistics() over a stats-free engine = %p, want nil", got)
 	}
 

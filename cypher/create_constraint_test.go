@@ -47,10 +47,7 @@ func TestCreateConstraint_IfNotExists_Idempotent(t *testing.T) {
 	drainResult(t, res2)
 
 	// Backing index must still be present (not double-registered, not dropped).
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	if _, err := mgr.GetIndex("__uniq__User.login"); err != nil {
 		t.Fatalf("backing unique index missing after idempotent CREATE CONSTRAINT: %v", err)
 	}
@@ -111,10 +108,7 @@ func TestCreateConstraint_BackingIndexName(t *testing.T) {
 	drainResult(t, mustRun(t, ctx, eng,
 		`CREATE CONSTRAINT order_ref ON (n:Order) ASSERT n.ref IS UNIQUE`))
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	sub, err := mgr.GetIndex("__uniq__Order.ref")
 	if err != nil {
 		t.Fatalf("backing index __uniq__Order.ref not found: %v", err)

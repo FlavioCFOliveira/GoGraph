@@ -19,7 +19,7 @@ import (
 // whether the duration is returned or added to a temporal value.
 func TestDurationNonNumericComponent_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	_, _, ref := run3040(t, eng, "RETURN duration(true) AS v")
 	var refTE *funcs.TypeError
 	if !errors.As(ref, &refTE) {
@@ -45,7 +45,7 @@ func TestDurationNonNumericComponent_3349(t *testing.T) {
 // months (CIP2015-08-06 § Constructing Duration values).
 func TestDurationQuarters_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	for _, tc := range []struct{ q, want string }{
 		{"RETURN duration({quarters: 1}) AS v", "P3M"},
 		{"RETURN duration({years: 1, quarters: 2, months: 1}) AS v", "P1Y7M"},
@@ -62,7 +62,7 @@ func TestDurationQuarters_3349(t *testing.T) {
 // unparsable duration string yields NULL, not an error.
 func TestDurationUnparsableStringIsNull_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	if got := singleValue3040(t, eng, "RETURN duration('not a duration') AS v", "v"); !expr.IsNull(got) {
 		t.Errorf("duration('not a duration') = %v, want null", got)
 	}
@@ -79,7 +79,7 @@ func isArithmeticOverflow(err error) bool {
 // ArithmeticOverflow error, not a wrapped value.
 func TestDurationConstructionOverflow_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	if _, _, ref := run3040(t, eng, "RETURN 9223372036854775807 + 1 AS v"); !isArithmeticOverflow(ref) {
 		t.Fatalf("integer overflow reference: error %v, want ArithmeticOverflow", ref)
 	}
@@ -105,7 +105,7 @@ func TestDurationConstructionOverflow_3349(t *testing.T) {
 // second shift, and the negation of a subtracted duration.
 func TestTemporalDurationArithmeticOverflow_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	temporals := []string{
 		"date('2012-02-01')",
 		"localdatetime('2012-02-01T10:00')",
@@ -150,7 +150,7 @@ func TestTemporalDurationArithmeticOverflow_3349(t *testing.T) {
 // int64 nanosecond range (about 292 years) is applied exactly, not wrapped.
 func TestTemporalDurationLargeSecondsExact_3349(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	const secs = int64(100_000_000_000) // ~3169 years; secs*1e9 overflows int64
 	base := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	wantInstant := time.Unix(base.Unix()+secs, 0).UTC()

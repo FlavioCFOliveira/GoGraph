@@ -20,7 +20,7 @@ import (
 // buildIsolated builds a directed graph with n nodes and zero edges.
 func buildIsolated(tb testing.TB, names ...string) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range names {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode %q: %v", n, err)

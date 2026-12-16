@@ -39,8 +39,8 @@ import (
 // mintWindow is how many counter values the test occupies ahead of the counter.
 const mintWindow = 64
 
-func newMintGraph() *lpg.Graph[string, float64] {
-	return lpgtest.StringFloat64(t)
+func newMintGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // mintInts runs q and returns column 0 of every row as an integer.
@@ -79,10 +79,10 @@ func mintOne(t *testing.T, eng *cypher.Engine, q string) int64 {
 // next, read from the key a throwaway CREATE was given.
 func nextCounterValue(t *testing.T) uint64 {
 	t.Helper()
-	g := newMintGraph()
+	g := newMintGraph(t)
 	defer func() { _ = g.Close() }()
 	id := mintOne(t, cypher.NewEngine(g), `CREATE (n) RETURN id(n)`)
-	key, ok := g.AdjList().Mapper().Resolve(graph.NodeID(id))
+	key, ok := lpgtest.Project(t, g).Resolve(graph.NodeID(id))
 	if !ok {
 		t.Fatalf("node %d has no key", id)
 	}
@@ -145,7 +145,7 @@ func assertDistinctNodes(t *testing.T, eng *cypher.Engine) {
 func TestNodeKeyMintSkipsHeldKeys_3015(t *testing.T) { //nolint:paralleltest // occupies the process-wide counter's next values
 	t.Run("memory", func(t *testing.T) { //nolint:paralleltest // see the parent
 		next := nextCounterValue(t)
-		g := newMintGraph()
+		g := newMintGraph(t)
 		defer func() { _ = g.Close() }()
 		if err := g.ApplyVersioned(func(tx lpg.WriteTx) error {
 			w := g.Writer(tx)

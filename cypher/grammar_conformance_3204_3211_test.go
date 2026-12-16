@@ -24,7 +24,7 @@ import (
 
 func TestNumericLiterals_3204(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	cases := []struct {
 		lit  string
 		want expr.Value
@@ -65,7 +65,7 @@ func TestNumericLiterals_3204(t *testing.T) {
 
 func TestSubtractionIsNotNegativeHex_3206(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	cases := []struct {
 		q    string
 		want int64
@@ -109,7 +109,7 @@ func TestNonReservedKeywordsAsNames_3210(t *testing.T) {
 	if len(nonReservedWords3210) != 62 {
 		t.Fatalf("the grammar lists 62 non-reserved words; the table has %d", len(nonReservedWords3210))
 	}
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	// Where a keyword reading and a name reading are both viable the keyword
 	// wins, so a bare reference to a variable named NULL, TRUE or FALSE is the
 	// literal; the declaration itself is still legal.
@@ -156,7 +156,7 @@ func TestNonReservedKeywordsAsNames_3210(t *testing.T) {
 
 func TestClausesAfterCallSubquery_3211(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (:N {v: 1})")
 	cases := []struct {
 		q    string
@@ -190,7 +190,7 @@ func sameValue3040(got, want expr.Value) bool {
 // cancellation is not cached: the same text then runs under a live context.
 func TestEngineParseHonoursContext_3205(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	const q = "UNWIND [1, 2, 3] AS x RETURN sum(x) AS v"
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()

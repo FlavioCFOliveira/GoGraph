@@ -46,11 +46,8 @@ func TestPlanLineDepth_ReconstructsTheWalksOwnNesting(t *testing.T) {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	if err := g.AddEdge("a", "b", 1); err != nil {
+	if err := g.AddEdgeLabeled("a", "b", 1, "KNOWS"); err != nil {
 		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "KNOWS"); err != nil {
-		t.Fatal(err)
 	}
 	eng := NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })

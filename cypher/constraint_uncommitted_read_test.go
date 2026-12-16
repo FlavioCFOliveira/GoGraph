@@ -126,7 +126,7 @@ func TestConstraint_NotNullCheck_IgnoresUncommittedWrites(t *testing.T) {
 
 	// T1 adds the constrained LABEL — a different substore from T2's property write,
 	// so no write-write conflict fires and both transactions are legal.
-	_, t1Err := eng.RunInTx(ctx, `MATCH (n:Plain {k:'n1'}) SET n:Acct`, nil)
+	t1Err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Plain {k:'n1'}) SET n:Acct`, nil))
 
 	if rbErr := t2.Rollback(); rbErr != nil {
 		t.Fatalf("T2 Rollback: %v", rbErr)

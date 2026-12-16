@@ -21,64 +21,30 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-func cdRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-func cdStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-// cdCycle reopens dir, runs each query through the WAL-backed engine, and
-// closes the WAL. When snap is true it first writes a full snapshot carrying
-// the engine's constraints and truncates the WAL (the checkpoint path);
-// otherwise it only fsyncs the WAL (pure WAL-replay recovery on the next open).
+// cdCycle opens the paged store in dir (creating it when absent; recovery
+// re-registers its constraints), runs each query through the engine over it,
+// and closes it. When snap is true it first runs a checkpoint, so the next
+// open recovers from the checkpointed data files rather than from WAL replay.
 // It returns the terminal error of the LAST query (nil on success) so a test
 // can assert a duplicate insert is rejected after recovery.
 func cdCycle(t *testing.T, dir string, snap bool, queries ...string) error {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, cdRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, cdStoreOpts())
-	// Re-register the recovered constraints so they are enforced again — the
-	// crux of #1316. Using the plain NewEngineWithStore here would leave the
-	// registry empty and the test (a duplicate insert) would wrongly succeed.
-	eng := cypher.NewEngineWithStoreAndConstraints(store, res.Constraints)
+	o, eng := portDOpen(t, dir)
+	defer portDClose(t, o, eng)
 
 	var lastErr error
 	for _, q := range queries {
 		lastErr = cdRunOne(t, eng, q)
 	}
-
 	if snap {
-		if werr := checkpointTestStore(dir, res.Graph, w, eng.ConstraintSpecsForSnapshot); werr != nil {
-			t.Fatalf("checkpoint: %v", werr)
-		}
-	}
-	if serr := w.Sync(); serr != nil {
-		t.Fatalf("wal.Sync: %v", serr)
+		portDCheckpoint(t, o)
 	}
 	return lastErr
 }
@@ -147,8 +113,8 @@ func TestConstraint_SurvivesWALReopen(t *testing.T) {
 }
 
 // TestConstraint_SurvivesCheckpointReopen is the #1316 checkpoint variant: the
-// constraint survives a checkpoint that truncates the WAL prefix which first
-// declared it, because the snapshot's constraints.bin carries it forward.
+// constraint survives a checkpoint, which moves the redo position past the WAL
+// records that declared it.
 func TestConstraint_SurvivesCheckpointReopen(t *testing.T) {
 	t.Parallel()
 	runConstraintReopen(t, true)

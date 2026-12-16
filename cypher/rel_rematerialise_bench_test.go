@@ -26,7 +26,7 @@ import (
 // relationships to its successor carrying w, k and s.
 func newRematerialiseEngine(b testing.TB, n int) *cypher.Engine {
 	b.Helper()
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	ctx := context.Background()
 	run := func(q string) {
 		res, err := eng.RunInTx(ctx, q, nil)

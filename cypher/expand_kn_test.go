@@ -21,7 +21,7 @@ import (
 // directed edges.
 func buildK4(tb testing.TB) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 
 	nodes := []string{"a", "b", "c", "d"}
 	for _, n := range nodes {

@@ -16,9 +16,7 @@ package cypher_test
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,7 +26,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 )
 
 type tsfStore struct {
@@ -165,21 +162,6 @@ func assertConverted(t *testing.T, s tsfStore, what string) {
 	}
 }
 
-// fileVersion reports the uint32 format version at bytes [4,8) of a snapshot
-// component, or 0 when the component is absent.
-func fileVersion(t *testing.T, dir, name string) uint32 {
-	t.Helper()
-	path := findFile(t, dir, name)
-	if path == "" {
-		return 0
-	}
-	b, err := os.ReadFile(path) //nolint:gosec // test-owned path
-	if err != nil {
-		t.Fatal(err)
-	}
-	return binary.LittleEndian.Uint32(b[4:8])
-}
-
 func findFile(t *testing.T, dir, name string) string {
 	t.Helper()
 	var found string
@@ -190,44 +172,6 @@ func findFile(t *testing.T, dir, name string) string {
 		return nil
 	})
 	return found
-}
-
-// setFileVersion rewrites the format version of a published snapshot component
-// and re-stamps its manifest entry, so the image is internally consistent.
-func setFileVersion(t *testing.T, dir, name string, version uint32) {
-	t.Helper()
-	path := findFile(t, dir, name)
-	if path == "" {
-		t.Fatalf("no %s under %s", name, dir)
-	}
-	b, err := os.ReadFile(path) //nolint:gosec // test-owned path
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary.LittleEndian.PutUint32(b[4:8], version)
-	if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: a test-owned path under t.TempDir()
-		t.Fatal(err)
-	}
-	mPath := filepath.Join(filepath.Dir(path), "manifest.json")
-	m, err := snapshot.ReadManifestFile(mPath)
-	if err != nil {
-		t.Fatalf("manifest: %v", err)
-	}
-	for i := range m.Files {
-		if m.Files[i].Name == name {
-			m.Files[i].CRC32C = crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli))
-		}
-	}
-	f, err := os.OpenFile(mPath, os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // test-owned path
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := snapshot.WriteManifest(f, m); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // TestTemporalStore_CurrentFormatKeepsStrings: in a store written by this

@@ -38,7 +38,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // relSeekPlan is the access path chosen for one hop.
@@ -367,9 +366,9 @@ func pagedRelPropertySeek(ps exec.PagedSource, idx *relprop.Index, name, relVar,
 	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
 	ctx := context.Background()
 	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
-		if np.lo != nil && np.hi != nil && np.lo.value == np.hi.value {
+		if np.lo != nil && np.hi != nil && np.lo.sameExact(np.hi) {
 			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
-				fetchCtx: pagedRelEqFetch(ps, relType, prop, lpg.Float64Value(np.lo.value))}, true
+				fetchCtx: pagedRelEqFetch(ps, relType, prop, np.lo.prop())}, true
 		}
 		lo, hi := pagedNumericBound(np.lo), pagedNumericBound(np.hi)
 		if idx.IndexKind() != relprop.KindBTree || (!hinted && !pagedRelRangeSelective(ctx, ps, relType, prop, lo, hi)) {

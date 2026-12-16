@@ -11,13 +11,10 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -51,29 +48,12 @@ func buildCityGraph(t *testing.T, cities []cityEntry) *lpg.Graph[string, float64
 	return g
 }
 
-// installPopulationIndex creates and populates a btree.Index[int64] named
-// "city_population_btree" on the "population" property of all City nodes.
-func installPopulationIndex(g *lpg.Graph[string, float64]) {
-	idx := btree.New[int64]()
-	if err := g.IndexManager().CreateIndex("city_population_btree", idx); err != nil {
-		if !strings.Contains(err.Error(), "already exists") {
-			panic(fmt.Sprintf("installPopulationIndex CreateIndex: %v", err))
-		}
-		return
-	}
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, nodeKey string) bool {
-		if !g.HasNodeLabel(nodeKey, "City") {
-			return true
-		}
-		pv, ok := g.GetNodeProperty(nodeKey, "population")
-		if !ok {
-			return true
-		}
-		if iv, ok2 := pv.Int64(); ok2 {
-			idx.Insert(iv, id)
-		}
-		return true
-	})
+// installPopulationIndex creates the property index "city_population_btree"
+// on (City, population) through the engine's DDL; the paged store populates
+// it from the stored nodes and serves equality and range seeks from it.
+func installPopulationIndex(tb testing.TB, eng *cypher.Engine) {
+	tb.Helper()
+	portIExec(tb, eng, "CREATE INDEX city_population_btree IF NOT EXISTS FOR (n:City) ON (n.population) OPTIONS {indexType: 'btree'}")
 }
 
 // citiesInRange runs the inclusive range query and returns the set of city
@@ -120,13 +100,12 @@ var testCities = []cityEntry{
 }
 
 // newCityEngine creates a city graph engine with the population btree index
-// installed. NewEngine is called first to ensure the index manager is
-// initialised before installPopulationIndex runs.
+// installed.
 func newCityEngine(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine) {
 	t.Helper()
 	g := buildCityGraph(t, testCities)
-	eng := cypher.NewEngine(g) // installs index.Manager on g
-	installPopulationIndex(g)
+	eng := cypher.NewEngine(g)
+	installPopulationIndex(t, eng)
 	return g, eng
 }
 

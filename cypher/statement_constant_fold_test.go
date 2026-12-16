@@ -20,8 +20,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-func foldEngine() *cypher.Engine {
-	return cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), cypher.EngineOptions{})
+func foldEngine(tb testing.TB) *cypher.Engine {
+	return cypher.NewEngineWithOptions(lpgtest.StringFloat64(tb), cypher.EngineOptions{})
 }
 
 // foldColumn runs q and returns column col of every row.
@@ -49,7 +49,7 @@ func foldColumn(t *testing.T, eng *cypher.Engine, q string, params map[string]ex
 }
 
 func TestStatementConstantFold_Semantics(t *testing.T) {
-	eng := foldEngine()
+	eng := foldEngine(t)
 	d := func(y, m, day int) expr.Value { return expr.DateValue{Year: y, Month: m, Day: day} }
 
 	t.Run("parameter call is constant and per statement", func(t *testing.T) {

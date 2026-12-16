@@ -1702,6 +1702,12 @@ type Engine struct {
 	// the counters are never written.
 	// Written only by in-package tests, before the engine is shared.
 	countMemoHitsForTest bool
+	// paramTypeResolveHookForTest, when set, runs before the parameter type
+	// inference reads the constraint registry for one (label, property), so a
+	// test can park a compilation inside that read while a schema statement runs
+	// (rmp #2854, plan_cache_ddl_window_test.go). Written only by in-package
+	// tests, before the engine is shared.
+	paramTypeResolveHookForTest func()
 
 	// forceColumnarChainDeclineForTest makes all three columnar read-chain
 	// recognisers — the two shipping ones and [tryBuildColumnarAggSource] (#2655) —
@@ -2303,10 +2309,9 @@ func (e *Engine) Procs() *procs.Registry {
 //
 // checkParamTypesCached validates the supplied params against the per-parameter
 // types memoised on entry by [Engine.parseAndAnalyse]: inferred once from the
-// plan and the index schema (an int64 index proves an Integer property, a string
-// index a String property; absent an index the inference defaults to String),
-// and invalidated with the entry by [Engine.ClearPlanCache] on any schema
-// change. Using the memoised map avoids repeating the InferParamTypes walk on
+// plan and the property-type constraints ([constrainedPropKind], D655; absent
+// a constraint no type is inferred), and invalidated with the entry by
+// [Engine.ClearPlanCache] on any constraint change. Using the memoised map avoids repeating the InferParamTypes walk on
 // every Run. It is a no-op when params is empty (entry.paramTypes is then nil,
 // which CheckParams treats as no inferred constraints — identical behaviour).
 func checkParamTypesCached(entry *planCacheEntry, params map[string]expr.Value) error {
@@ -5332,9 +5337,12 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// order-safe, with no per-query gate, so the memo is the decision.
 		pruneVLE = collectPruneVLE(plan)
 		if len(paramRefs) > 0 {
-			idxMgr := e.idxMgr
+			reg, hook := e.constraintReg, e.paramTypeResolveHookForTest
 			resolve := func(label, property string) (expr.Kind, bool) {
-				return indexedPropKind(idxMgr, label, property)
+				if hook != nil {
+					hook()
+				}
+				return constrainedPropKind(reg, label, property)
 			}
 			paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
 		}
@@ -14613,23 +14621,6 @@ func indexCoversNode(sub index.Subscriber, label, propKey string) bool {
 	return bound && bl == label && bp == propKey
 }
 
-// indexDeclaresNodeKey reports whether sub declares the key type of the
-// (label, propKey) property for parameter type inference ([indexedPropKind]). It
-// keeps the coverage rule [indexCoversNode] had before rmp #2938, under which an
-// index with no binding is accepted: that change is confined to the access paths
-// that read an index's contents, and type inference reads only its key type.
-func indexDeclaresNodeKey(sub index.Subscriber, label, propKey string) bool {
-	b, ok := sub.(boundNodeIndex)
-	if !ok {
-		return true
-	}
-	bl, bp, bound := b.BoundNode()
-	if !bound {
-		return true
-	}
-	return bl == label && bp == propKey
-}
-
 // extractEqFromAST extracts (propKey, seekVal, true) from a
 // BinaryOp{=, Property{nodeVar, key}, literal/param} or its mirror form.
 // params may be nil.
@@ -14896,82 +14887,61 @@ func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard *hash
 	return nil, false
 }
 
-// indexedPropKind returns the declared key kind of the hash index that backs
-// (label, property), suitable for a [sema.PropTypeResolver]. It tries the
-// auto-named "<label>_<property>_hash" index first, then falls back to any
-// registered hash index that covers the (label, property) predicate (the same
-// coverage gate used by tryAnyHashSeek). ok is false when label is empty — a
-// label-less scan has no basis to pick the relevant index — or when no
-// covering hash index is found. Only hash indexes carry a Go-typed key the
-// engine can map to an expr.Kind; label and btree indexes return (0, false).
-func indexedPropKind(idxMgr *index.Manager, label, property string) (expr.Kind, bool) {
-	if idxMgr == nil || label == "" || property == "" {
+// constrainedPropKind returns the kind a property-type constraint fixes for
+// (label, property), suitable for a [sema.PropTypeResolver] (D655). It is the
+// only type signal parameter checking uses: a constraint is schema, so the
+// inference memoised on a plan-cache entry stays correct until a schema change
+// clears the cache (a constraint created or dropped through this engine, or
+// through another engine over the same store and reconciled by
+// [Engine.syncPagedSchema]). Without a constraint the comparison follows
+// openCypher: a value of another type compares false and yields no row.
+//
+// ok is false for an empty label (a label-less scan has no constraint to
+// consult), for no constraint, and for a type no single kind describes: a union
+// other than the numeric INTEGER | FLOAT, where a parameter of any member could
+// match.
+func constrainedPropKind(reg *exec.ConstraintRegistry, label, property string) (expr.Kind, bool) {
+	if reg == nil || label == "" || property == "" || !reg.HasAnyPropertyType() {
 		return 0, false
 	}
-	wantName := strings.ToLower(label) + "_" + strings.ToLower(property) + "_hash"
-	if sub, err := idxMgr.GetIndex(wantName); err == nil && sub.Kind() == "hash" &&
-		indexDeclaresNodeKey(sub, label, property) {
-		if k, ok := hashIndexKind(sub); ok {
-			return k, true
-		}
+	typ, ok := reg.PropertyTypeOf(label, property)
+	if !ok {
+		return 0, false
 	}
-	// Fallback: scan all registered indexes with the same coverage gate used by
-	// tryAnyHashSeek. Only runs when label is known, so we cannot pick the wrong
-	// index for an unrelated label.
-	for _, name := range idxMgr.ListIndexes() {
-		sub, err := idxMgr.GetIndex(name)
-		if err != nil || sub.Kind() != "hash" || !indexDeclaresNodeKey(sub, label, property) {
-			continue
-		}
-		if k, ok := hashIndexKind(sub); ok {
-			return k, true
-		}
+	if strings.HasPrefix(typ, "LIST<") && !strings.Contains(typ, "|") {
+		return expr.KindList, true
 	}
-	return 0, false
+	return propertyTypeKind(typ)
 }
 
-// distinctValueCounter is satisfied by hash.Index[V]; DistinctValues() reports
-// how many distinct keys the index currently holds. Used by [hashIndexKind] to
-// defer a string index's key-type determination until it actually holds data.
-type distinctValueCounter interface {
-	DistinctValues() uint64
-}
-
-// hashIndexKind maps a hash index Subscriber to the expr.Kind of its key, by
-// the same type assertions tryNewHashSeek uses to bind the seek operator.
-//
-// A Cypher CREATE INDEX always builds a STRING-keyed hash index regardless of
-// the indexed property's actual value type (hash indexes are string-keyed; see
-// newBoundNodeHashIndex / projectStringPropValue). So an EMPTY string hash
-// index is not an authoritative "this property is String" type signal: it may
-// have been created over an empty graph, or over a property that only ever
-// holds non-string (e.g. integer) values, which projectStringPropValue never
-// indexes. Reporting KindString for such an index wrongly pins a parameter
-// compared against that property to String — e.g. an integer property seeded
-// after CREATE INDEX on an empty graph then rejects an integer parameter with a
-// spurious ParamTypeError (rmp #1983).
-//
-// The key type is therefore deferred to the first value indexed: a string hash
-// index is an authoritative String signal only once it holds at least one
-// entry (DistinctValues() > 0), which proves the property actually stores
-// string data. An empty string index yields no signal (0, false), so the
-// parameter is accepted and the query falls back to scan+filter, returning the
-// spec-faithful rows. A populated string index still proves String, so the
-// deliberate type-mismatch rejection (TestRun_ParamTypeMismatch_Error) holds.
-//
-// An int64 hash index is a Go-API-only construct whose key type the caller
-// declared explicitly by parameterising hash.Index[int64]; that declaration is
-// authoritative independent of the index's current population, so it is not
-// gated on emptiness.
-func hashIndexKind(sub index.Subscriber) (expr.Kind, bool) {
-	if _, ok := sub.(hashStringLookup); ok {
-		if dc, ok := sub.(distinctValueCounter); ok && dc.DistinctValues() == 0 {
-			return 0, false
-		}
+// propertyTypeKind maps the canonical text of a single-member property type
+// ([proptype.Type.String]) to the expression kind of its values. INTEGER |
+// FLOAT maps to INTEGER, which [sema.CheckParams] treats as compatible with
+// FLOAT.
+func propertyTypeKind(typ string) (expr.Kind, bool) {
+	switch typ {
+	case "BOOLEAN":
+		return expr.KindBool, true
+	case "STRING":
 		return expr.KindString, true
-	}
-	if _, ok := sub.(hashInt64Lookup); ok {
+	case "INTEGER", "INTEGER | FLOAT":
 		return expr.KindInteger, true
+	case "FLOAT":
+		return expr.KindFloat, true
+	case "DATE":
+		return expr.KindDate, true
+	case "LOCAL TIME":
+		return expr.KindLocalTime, true
+	case "ZONED TIME":
+		return expr.KindTime, true
+	case "LOCAL DATETIME":
+		return expr.KindLocalDateTime, true
+	case "ZONED DATETIME":
+		return expr.KindDateTime, true
+	case "DURATION":
+		return expr.KindDuration, true
+	case "POINT":
+		return expr.KindPoint, true
 	}
 	return 0, false
 }

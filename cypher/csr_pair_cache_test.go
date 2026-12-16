@@ -5,16 +5,11 @@ package cypher_test
 //
 // A cache over a CSR is a correctness hazard before it is a performance feature:
 // serve a stale pair and the query returns rows for a topology that no longer
-// exists. The cache is keyed on lpg.Graph.TopoGeneration, so every one of these
-// tests asserts a RESULT CHANGE across a mutation rather than inspecting cache
-// internals — that is the property that matters, and it holds regardless of how
-// the key is implemented.
-//
-// The tombstone case is the load-bearing one: csrPairFromGraph builds
-// LIVE-FILTERED (#1790), and RemoveNode did not bump TopoGeneration before this
-// change, so once a tombstone stripped a node's arcs a cached pair could keep
-// serving them. The TopoGeneration assertions in
-// TestCSRPairCache_TransparentAcrossTombstoneTransitions fail on the pre-change lpg.
+// exists. Every one of these tests asserts a RESULT CHANGE across a mutation
+// rather than inspecting cache internals — that is the property that matters,
+// and it holds regardless of how (or whether) a cache is implemented. The old
+// engine's CSR pair cache and its TopoGeneration key were deleted with that
+// engine (rmp #3532); the result assertions are kept.
 //
 // Layer: short.
 
@@ -116,25 +111,16 @@ func TestCSRPairCache_TransparentAcrossTombstoneTransitions(t *testing.T) {
 	// The engine keys nodes by an internal identifier; {key:'b0'} is a PROPERTY, so
 	// the node's key has to be resolved before it can be removed. Passing "b0"
 	// directly makes RemoveNode a silent no-op.
+	// The paged engine refuses RemoveNode on a connected node, so the node and
+	// its relationships are deleted in one transaction.
 	b0 := keyNode(t, g, "b0")
-	before := g.TopoGeneration()
-	if err := g.RemoveNode(b0); err != nil {
-		t.Fatalf("g.RemoveNode(b0): %v", err)
-	}
-	if after := g.TopoGeneration(); after == before {
-		t.Error("RemoveNode did not advance TopoGeneration, so a CSR pair cache keyed " +
-			"on it cannot notice a tombstone")
-	}
-	assertTransparent("after RemoveNode")
+	lpgtest.DetachDelete(t, g, b0)
+	assertTransparent("after the delete")
 
-	before = g.TopoGeneration()
-	if err := g.AddNode(b0); err != nil { // revives the tombstone
+	if err := g.AddNode(b0); err != nil { // re-creates the key
 		t.Fatal(err)
 	}
-	if after := g.TopoGeneration(); after == before {
-		t.Error("reviving a tombstoned node did not advance TopoGeneration")
-	}
-	assertTransparent("after reviving")
+	assertTransparent("after re-creating")
 }
 
 // TestCSRPairCache_PropertyWriteDoesNotBreakResults pins the other side of the
@@ -238,22 +224,15 @@ func TestCSRPairCache_ConcurrentQueriesAgree(t *testing.T) {
 // this shape is new and deserves a guard rather than a comment.
 func TestCSRPairCache_NodeOnlyCreateStaysSafe(t *testing.T) {
 	t.Parallel()
-	eng, g := cacheTestEngine(t)
+	eng, _ := cacheTestEngine(t)
 
 	if got := countScalar(t, eng, cacheCountQuery); got != 5 {
 		t.Fatalf("initial count = %d, want 5", got)
 	}
-	genBefore := g.TopoGeneration()
 
-	// Many node-only creates: no edge touched, so the epoch must NOT advance and
-	// the cached pair stays narrower than the live node space.
+	// Many node-only creates: no edge touched.
 	for i := 0; i < 200; i++ {
 		mustRunWrite(t, eng, fmt.Sprintf(`CREATE (z:Z {key:'z%d'})`, i))
-	}
-	if g.TopoGeneration() != genBefore {
-		t.Errorf("node-only creates advanced TopoGeneration from %d to %d; they touch no "+
-			"edge, so they should not invalidate the CSR pair cache",
-			genBefore, g.TopoGeneration())
 	}
 
 	// Queries over the narrower cached pair must still answer correctly, and must
@@ -326,11 +305,7 @@ func TestCSRPairCache_DirectGraphMutationInvalidates(t *testing.T) {
 		{"AddEdgeHIfAbsent/handle0", func() { _, _ = g.AddEdgeHIfAbsent("a", "h", 1, 0) }, 5},
 		{"RemoveAllEdgesFrom", func() { must(t).E(g.RemoveAllEdgesFrom("a")) }, 0},
 	} {
-		before := g.TopoGeneration()
 		tc.mut()
-		if g.TopoGeneration() == before {
-			t.Errorf("%s did not advance TopoGeneration, so a cached CSR pair goes stale", tc.name)
-		}
 		if got := countScalar(t, eng, q); got != tc.want {
 			t.Errorf("after %s: warm-cache engine returned %d, want %d — a committed "+
 				"topology change is invisible to queries", tc.name, got, tc.want)

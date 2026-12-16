@@ -263,9 +263,9 @@ func TestQueryCounters_CrossCheckedAgainstTheGraph(t *testing.T) {
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
-	before := g.LiveOrder()
+	before := lpgtest.Order(t, g)
 	c := runCounted(t, eng, `CREATE (:A {p: 1}), (:B {q: 2}), (:C)`)
-	after := g.LiveOrder()
+	after := lpgtest.Order(t, g)
 
 	if delta := int64(after) - int64(before); delta != c.NodesCreated {
 		t.Fatalf("graph gained %d nodes but the counter reports %d created", delta, c.NodesCreated)

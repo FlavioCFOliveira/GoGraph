@@ -41,11 +41,8 @@ func newPrefixGraph(t *testing.T, count int) *lpg.Graph[string, float64] {
 	}
 	for i := 1; i < count; i++ {
 		src, dst := fmt.Sprintf("p%d", i-1), fmt.Sprintf("p%d", i)
-		if err := g.AddEdge(src, dst, 1); err != nil {
+		if err := g.AddEdgeLabeled(src, dst, 1, "KNOWS"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(src, dst, "KNOWS"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g
@@ -352,7 +349,7 @@ func TestPlanPrefix_ProfileRefusesWritingStatement(t *testing.T) {
 	if tree == nil || tree.Name != "CreateNode" || tree.Rows != 1 || !tree.Profiled {
 		t.Errorf("want a measured CreateNode root with rows=1, got %+v", tree)
 	}
-	if c := g.LiveOrder(); c != 4 {
+	if c := lpgtest.Order(t, g); c != 4 {
 		t.Errorf("the profiled CREATE left %d nodes, want exactly 4 (3 seeded + 1)", c)
 	}
 }

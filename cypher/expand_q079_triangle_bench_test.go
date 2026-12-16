@@ -46,7 +46,7 @@ LIMIT 100`
 // pattern closes triangles.
 func q079TriangleGraph(tb testing.TB, entities, buyers, contracts, cpvs int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)

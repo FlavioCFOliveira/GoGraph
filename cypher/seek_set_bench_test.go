@@ -19,7 +19,7 @@ func BenchmarkSeekSet_Lookup(b *testing.B) {
 		{"absent", "['x1','x2','x3']"},
 	}
 	for _, n := range []int{64, 2000, 20000} {
-		g := lpgtest.StringFloat64(t)
+		g := lpgtest.StringFloat64(b)
 		eng := cypher.NewEngine(g)
 		ctx := context.Background()
 		for _, q := range []string{

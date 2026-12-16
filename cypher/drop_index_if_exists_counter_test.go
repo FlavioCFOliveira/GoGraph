@@ -19,14 +19,11 @@ package cypher_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // runDDLCounted executes a DDL statement and returns its counters, which are nil
@@ -120,18 +117,8 @@ func TestDropIndexIfExists_CounterIsAppliedNotAttempted_InMemory(t *testing.T) {
 // and previously used it only to decide whether to append a WAL record.
 func TestDropIndexIfExists_CounterIsAppliedNotAttempted_WALStore(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	runDropIndexSteps(t, cypher.NewEngineWithStore(store))
+	_, eng := portIOpenTemp(t, nil)
+	runDropIndexSteps(t, eng)
 }
 
 // runDropIndexSteps drives [dropIndexCounterSteps] against eng, asserting both

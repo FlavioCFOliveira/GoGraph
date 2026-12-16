@@ -37,7 +37,7 @@ func buildCycle(tb testing.TB, n int) (*lpg.Graph[string, float64], *cypher.Engi
 	if n > 26 {
 		tb.Fatal("buildCycle: n must be ≤ 26")
 	}
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	names := make([]string, n)
 	for i := range n {
 		names[i] = string(rune('a' + i))

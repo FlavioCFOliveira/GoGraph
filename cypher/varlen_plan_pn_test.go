@@ -28,7 +28,7 @@ import (
 // buildLongPath builds a directed path v0→v1→…→v{n-1} (n nodes, n-1 edges).
 func buildLongPath(tb testing.TB, n int) *cypher.Engine {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	for i := range n {
 		key := fmt.Sprintf("v%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -133,14 +133,14 @@ func TestVarlenPlan_PnExplainNoExecution(t *testing.T) {
 			t.Fatalf("AddNode: %v", err)
 		}
 	}
-	before := g.AdjList().Order()
+	before := lpgtest.Order(t, g)
 	eng := cypher.NewEngine(g)
 
 	if _, err := eng.ExplainLogical("MATCH (a)-[*1..3]->(b) RETURN a, b", nil); err != nil {
 		t.Fatalf("Explain: %v", err)
 	}
 
-	after := g.AdjList().Order()
+	after := lpgtest.Order(t, g)
 	if after != before {
 		t.Errorf("Explain mutated graph: order before=%d after=%d", before, after)
 	}

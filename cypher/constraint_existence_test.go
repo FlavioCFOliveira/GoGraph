@@ -41,7 +41,7 @@ func newExistenceEngine(t *testing.T) (*cypher.Engine, context.Context) {
 func expectViolation(t *testing.T, eng *cypher.Engine, ctx context.Context, query string, wantNodes int64) { //nolint:revive // t first, ctx follows
 	t.Helper()
 	before := countNodes(t, ctx, eng)
-	if _, err := eng.RunInTx(ctx, query, nil); err == nil {
+	if err := drainWrite(eng.RunInTx(ctx, query, nil)); err == nil {
 		t.Fatalf("%s: expected NOT NULL constraint violation, got nil", query)
 	} else if !errors.Is(err, exec.ErrConstraintViolation) {
 		t.Fatalf("%s: expected ErrConstraintViolation, got %v", query, err)
@@ -63,7 +63,7 @@ func TestExistence_CreateOmittingProp_Rejected(t *testing.T) {
 // succeeds.
 func TestExistence_CreateWithProp_Accepted(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("valid CREATE rejected: %v", err)
 	}
 	if got := countNodes(t, ctx, eng); got != 1 {
@@ -77,11 +77,11 @@ func TestExistence_CreateWithProp_Accepted(t *testing.T) {
 func TestExistence_SetLabelOnNodeLackingProp_Rejected(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
 	// Seed an unrelated node that lacks email.
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Person {id:7})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Person {id:7})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
 	// Adding :Acct to it must be rejected (node would carry :Acct without email).
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Person {id:7}) SET n:Acct`, nil); err == nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Person {id:7}) SET n:Acct`, nil)); err == nil {
 		t.Fatal("expected violation for SET n:Acct on node lacking email, got nil")
 	} else if !errors.Is(err, exec.ErrConstraintViolation) {
 		t.Fatalf("expected ErrConstraintViolation, got %v", err)
@@ -107,10 +107,10 @@ func TestExistence_SetLabelOnNodeLackingProp_Rejected(t *testing.T) {
 // already has the property succeeds.
 func TestExistence_SetLabelOnNodeWithProp_Accepted(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Person {id:7, email:'p@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Person {id:7, email:'p@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Person {id:7}) SET n:Acct`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Person {id:7}) SET n:Acct`, nil)); err != nil {
 		t.Fatalf("valid SET n:Acct rejected: %v", err)
 	}
 }
@@ -119,10 +119,10 @@ func TestExistence_SetLabelOnNodeWithProp_Accepted(t *testing.T) {
 // carrying :Acct is rejected atomically; the property survives.
 func TestExistence_RemovePropOnConstrainedNode_Rejected(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) REMOVE n.email`, nil); err == nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) REMOVE n.email`, nil)); err == nil {
 		t.Fatal("expected violation for REMOVE n.email on :Acct node, got nil")
 	} else if !errors.Is(err, exec.ErrConstraintViolation) {
 		t.Fatalf("expected ErrConstraintViolation, got %v", err)
@@ -146,10 +146,10 @@ func TestExistence_RemovePropOnConstrainedNode_Rejected(t *testing.T) {
 // existing SET-to-null enforcement, preserved.
 func TestExistence_SetPropNullOnConstrainedNode_Rejected(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) SET n.email = null`, nil); err == nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) SET n.email = null`, nil)); err == nil {
 		t.Fatal("expected violation for SET n.email = null on :Acct node, got nil")
 	} else if !errors.Is(err, exec.ErrConstraintViolation) {
 		t.Fatalf("expected ErrConstraintViolation, got %v", err)
@@ -160,10 +160,10 @@ func TestExistence_SetPropNullOnConstrainedNode_Rejected(t *testing.T) {
 // needs no check — the node is absent from the final committed state.
 func TestExistence_DeleteConstrainedNode_Accepted(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) DELETE n`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) DELETE n`, nil)); err != nil {
 		t.Fatalf("DELETE of constrained node wrongly rejected: %v", err)
 	}
 	if got := countNodes(t, ctx, eng); got != 0 {
@@ -176,7 +176,7 @@ func TestExistence_DeleteConstrainedNode_Accepted(t *testing.T) {
 // per-clause. (CREATE (n:Acct) SET n.email = 'x'.)
 func TestExistence_CreateThenSetWithinTx_Accepted(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct {id:1}) SET n.email = 'a@x'`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1}) SET n.email = 'a@x'`, nil)); err != nil {
 		t.Fatalf("CREATE-then-SET within one statement wrongly rejected: %v", err)
 	}
 	if got := countNodes(t, ctx, eng); got != 1 {
@@ -203,7 +203,7 @@ func TestExistence_MultipleConstrainedLabels(t *testing.T) {
 	// Has :A,:B and a but not b → rejected (b missing).
 	expectViolation(t, eng, ctx, `CREATE (n:A:B {a:1})`, 0)
 	// Has both a and b → accepted.
-	if _, err := eng.RunInTx(ctx, `CREATE (n:A:B {a:1, b:2})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:A:B {a:1, b:2})`, nil)); err != nil {
 		t.Fatalf("node satisfying both constraints wrongly rejected: %v", err)
 	}
 	if got := countNodes(t, ctx, eng); got != 1 {
@@ -215,7 +215,7 @@ func TestExistence_MultipleConstrainedLabels(t *testing.T) {
 // label is unaffected by the existence constraint (and pays nothing for it).
 func TestExistence_UnrelatedCreate_Unaffected(t *testing.T) {
 	eng, ctx := newExistenceEngine(t)
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Widget {id:1})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Widget {id:1})`, nil)); err != nil {
 		t.Fatalf("unrelated CREATE rejected: %v", err)
 	}
 	if got := countNodes(t, ctx, eng); got != 1 {
@@ -232,7 +232,7 @@ func TestExistence_RemoveLabelExemptsNode(t *testing.T) {
 	ctx := context.Background()
 	// Seed a valid :Acct node BEFORE the constraint exists, carrying email, then
 	// add a second label so REMOVE :Acct leaves a live node.
-	if _, err := eng.RunInTx(ctx, `CREATE (n:Acct:Tmp {id:1, email:'a@x'})`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct:Tmp {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
 	}
 	res, err := eng.Run(ctx, `CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`, nil)
@@ -242,7 +242,7 @@ func TestExistence_RemoveLabelExemptsNode(t *testing.T) {
 	_ = res.Close()
 	// Remove the email AND the :Acct label together: final state carries :Tmp
 	// only, so the constraint does not apply. Must be accepted.
-	if _, err := eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) REMOVE n.email REMOVE n:Acct`, nil); err != nil {
+	if err := drainWrite(eng.RunInTx(ctx, `MATCH (n:Acct {id:1}) REMOVE n.email REMOVE n:Acct`, nil)); err != nil {
 		t.Fatalf("REMOVE label + prop together wrongly rejected: %v", err)
 	}
 }

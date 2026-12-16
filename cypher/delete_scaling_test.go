@@ -459,7 +459,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 			ctx := context.Background()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				g := lpgtest.StringFloat64(t)
+				g := lpgtest.StringFloat64(b)
 				eng := cypher.NewEngine(g)
 				if accumulated > 0 {
 					seedTmp(ctx, b, eng, accumulated, 10_000)
@@ -482,7 +482,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 func BenchmarkCreateRelationships(b *testing.B) {
 	const perStatement = 500
 	ctx := context.Background()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -509,7 +509,7 @@ func benchDetachDeleteHubs(b *testing.B, hubs, fanIn int) {
 	ctx := context.Background()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		g := lpgtest.StringFloat64(t)
+		g := lpgtest.StringFloat64(b)
 		eng := cypher.NewEngine(g)
 		runStmt(ctx, b, eng, fmt.Sprintf(
 			`UNWIND range(1, %d) AS h CREATE (hub:Hub) WITH hub UNWIND range(1, %d) AS i CREATE (:Leaf)-[:R]->(hub)`,

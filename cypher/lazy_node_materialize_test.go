@@ -24,7 +24,7 @@ import (
 // labels, the fixture for the lazy-materialisation guards.
 func newLazyGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(tb)
 	if err := g.AddNode("n0"); err != nil {
 		tb.Fatalf("AddNode: %v", err)
 	}

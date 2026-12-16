@@ -12,13 +12,19 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // ExampleNewEngine shows the minimal setup: build an empty labelled property
 // graph and bind it to an Engine ready to run queries.
 func ExampleNewEngine() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	// A fresh engine over an empty graph runs queries that return no rows.
@@ -41,7 +47,12 @@ func ExampleNewEngine() {
 // ExampleEngine_Run runs a read query against a populated graph and reads a
 // scalar aggregate from the streaming result. Result must always be closed.
 func ExampleEngine_Run() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	for _, key := range []string{"a", "b", "c"} {
 		if err := g.AddNode(key); err != nil {
 			fmt.Println("error:", err)
@@ -72,7 +83,12 @@ func ExampleEngine_Run() {
 // ExampleEngine_RunInTx executes a CREATE inside a transaction (atomic and, for
 // WAL-backed engines, durable) and then reads the data back in a second query.
 func ExampleEngine_RunInTx() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	// Write: CREATE two labelled nodes atomically.
@@ -108,7 +124,12 @@ func ExampleEngine_RunInTx() {
 // the engine binds automatically. This is the convenient entry point for
 // callers that do not want to import the internal value types.
 func ExampleEngine_RunAny() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	if _, err := drainTxAny(eng,
@@ -146,7 +167,12 @@ func ExampleEngine_RunAny() {
 // an exact count of zero. An operator the planner had no estimate for prints
 // nothing rather than a fabricated number, which is why Project has no annotation.
 func ExampleEngine_Explain() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	plan, err := eng.Explain("MATCH (n:Person) RETURN n", nil)
@@ -167,7 +193,12 @@ func ExampleEngine_Explain() {
 // counterpart on a built operator, so they are visible only here — use this to
 // understand why a plan was chosen, and [cypher.Engine.Explain] to see what runs.
 func ExampleEngine_ExplainLogical() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	plan, err := eng.ExplainLogical("MATCH (n:Person) RETURN n", nil)
@@ -188,7 +219,12 @@ func ExampleEngine_ExplainLogical() {
 // label scan over an empty graph — and the Vars column the variables each
 // operator exposes, which no tree rendering prints.
 func ExampleEngine_ExplainTable() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 
 	table, err := eng.ExplainTable("MATCH (n:Person) RETURN n", nil)
@@ -215,7 +251,12 @@ func ExampleEngine_ExplainTable() {
 // rows across the plan, so it is a cost measure and not the result's row count —
 // the result's row count is the ROOT operator's Rows, on the first data line.
 func ExampleEngine_ProfileTable() {
-	g := lpgtest.StringFloat64(t)
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
 	for _, key := range []string{"a", "b", "c"} {
 		if err := g.AddNode(key); err != nil {
 			fmt.Println("error:", err)

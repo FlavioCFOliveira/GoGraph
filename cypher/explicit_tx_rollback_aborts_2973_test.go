@@ -82,18 +82,17 @@ func TestExplicitTxRollbackAborts_2973(t *testing.T) {
 					t.Fatalf("T1 %s: %v", c.extra, err)
 				}
 			}
-			before := g.MVCCStats().Write
+			before := portIPaged(t, g).WriteCounts()
 			if err := c.finish(t1); err != nil {
 				t.Fatalf("T1 finish: %v", err)
 			}
-			after := g.MVCCStats().Write
+			after := portIPaged(t, g).WriteCounts()
 			if after.Commits != before.Commits {
 				t.Errorf("rollback counted as a commit: Commits %d -> %d", before.Commits, after.Commits)
 			}
 			if after.Aborts != before.Aborts+1 {
 				t.Errorf("rollback not counted as an abort: Aborts %d -> %d, want +1", before.Aborts, after.Aborts)
 			}
-			g.ReclaimNow()
 			if _, err := t2.Exec("MATCH (n:Item {name: 'n'}) SET n.x = 2", nil); err != nil {
 				t.Fatalf("T2 write after T1's rollback: %v", err)
 			}

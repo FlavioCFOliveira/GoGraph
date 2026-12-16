@@ -45,11 +45,8 @@ func mixedPairFixture(t *testing.T) (*lpg.Graph[string, float64], *Engine) {
 			"MATCH (x:P {id: 0}), (y:P {id: %d}) CREATE (x)-[:%s {w: %d}]->(y)", dst, typ, w))
 	}
 	create(2, "X", 1)
-	if err := g.AddEdge("a", "b", 1); err != nil {
+	if err := g.AddEdgeLabeled("a", "b", 1, "G"); err != nil {
 		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "G"); err != nil {
-		t.Fatalf("SetEdgeLabel: %v", err)
 	}
 	create(1, "T", 2)
 	create(1, "U", 3)

@@ -10,14 +10,13 @@ package cypher_test
 // query.
 //
 // These tests drive the PUBLIC Cypher engine and assert the live graph is clean
-// after a failed write, plus (for the AC) that a fresh recovery.Open of the WAL
+// after a failed write, plus (for the AC) that a reopen of the store (recovery)
 // observes none of the partial writes.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"sync/atomic"
 	"testing"
@@ -29,9 +28,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // nthSetRejector is a lpg.SchemaValidator that rejects the Nth Validate call for
@@ -57,28 +54,14 @@ func (v *nthSetRejector) Validate(propertyName string, _ lpg.PropertyValue) erro
 	return nil
 }
 
-// walEngineWithGraph builds a WAL-backed engine over a fresh directed graph and
+// walEngineWithGraph builds an engine over a fresh durable paged store and
 // returns the engine, the graph (so a test can install a validator or inspect
-// it directly), the WAL writer, and the directory holding the WAL. The writer is
-// NOT auto-closed: the recovery tests close it explicitly before reopening.
-func walEngineWithGraph(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *wal.Writer, string) {
+// it directly), and the store, which a recovery test reopens to read what
+// recovery returns. The store is closed when the test ends.
+func walEngineWithGraph(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *portIStore) {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g := lpgtest.StringFloat64(t)
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store), g, w, dir
+	s := portINewStore(t, store.Options[string, float64]{SyncLatency: synclatency.ForTest(t)})
+	return s.eng, s.Graph(), s
 }
 
 // runWrite runs a write query to completion and returns the error surfaced by
@@ -100,20 +83,12 @@ func runWrite(t *testing.T, eng *cypher.Engine, query string) error {
 	return closeErr
 }
 
-// recOpts returns recovery options matching the store codecs.
-func recOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
 // TestRunInTx_ErrorRollsBackInMemoryMutations is the acceptance-criteria test
 // for #1282. A SchemaValidator rejects the 3rd SET; `MATCH (n) SET n.x=1` over 5
 // nodes must error AND leave x unset on ALL 5 nodes in the live in-memory graph,
-// while a fresh recovery.Open of the WAL observes none.
+// while a reopen of the store (recovery) observes none.
 func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
-	eng, g, w, dir := walEngineWithGraph(t)
+	eng, g, s := walEngineWithGraph(t)
 
 	// Seed five nodes n0..n4 with no x property. Done before the validator is
 	// installed so the seeding writes are not counted by the rejector.
@@ -135,30 +110,24 @@ func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
 
 	// (1) The live in-memory graph must show x UNSET on all five nodes: the two
 	// rows applied before the rejection were rolled back inside the barrier.
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "x"); ok {
 			t.Errorf("node %q still has x set after rollback (in-memory divergence)", key)
 		}
 		return true
 	})
 
-	// Drop the validator so the checkpoint/close path is unconstrained, then
-	// flush the WAL and reopen from disk.
+	// Drop the validator so the close path is unconstrained, then close the
+	// store and reopen it from disk.
 	g.SetValidator(nil)
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
+	s.Reopen()
 
-	// (2) A fresh recovery from the WAL must observe NO node carrying x: the
-	// failed statement never committed, so its (rolled-back) writes are not in
-	// the log.
-	res, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	rg := res.Graph
+	// (2) A fresh recovery of the store must observe NO node carrying x: the
+	// failed statement never committed, so its (rolled-back) writes are not
+	// durable.
+	rg := s.Graph()
 	withX := 0
-	rg.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, rg, func(_ graph.NodeID, key string) bool {
 		if _, ok := rg.GetNodeProperty(key, "x"); ok {
 			withX++
 		}
@@ -179,8 +148,7 @@ func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
 // Run under -race to confirm the in-barrier undo replay does not race a reader.
 func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) {
 	quietLogs(t)
-	eng, g, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed two nodes a and b.
 	if err := runWrite(t, eng, "CREATE (:N {name:'a'})"); err != nil {
@@ -205,7 +173,7 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 
 	// (a) No node may carry `touched` or `bad`: the panic mid-statement rolled
 	// the eager writes back inside the barrier.
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "touched"); ok {
 			t.Errorf("node %q still has touched set after panic rollback", key)
 		}
@@ -235,8 +203,7 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 // errors on a later property write must leave the graph completely empty of the
 // partial structure.
 func TestRunInTx_PartialCreateRollsBackNodesEdgesLabelsProps(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, g, _ := walEngineWithGraph(t)
 
 	// Reject the write of property key "trip" so a CREATE that builds
 	// (a:A)-[:R {trip:…}]->(b:B) fails AFTER the nodes, the edge, and the labels
@@ -251,23 +218,15 @@ func TestRunInTx_PartialCreateRollsBackNodesEdgesLabelsProps(t *testing.T) {
 	// The whole structure must be gone: no live nodes, no edge.
 	g.SetValidator(nil)
 	live := 0
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
-		if id, ok := g.AdjList().Mapper().Lookup(key); ok && !g.IsTombstoned(id) {
-			live++
-		}
+	portIWalk(t, g, func(graph.NodeID, string) bool {
+		live++
 		return true
 	})
 	if live != 0 {
 		t.Errorf("live node count = %d after rollback, want 0", live)
 	}
-	if g.AdjList().HasEdge("a", "b") {
-		t.Error("edge a->b still present after rollback")
-	}
-	// Side-effect counters must be back to zero: a rolled-back CREATE must not
-	// inflate the per-query +nodes / +relationships the TCK asserts.
-	na, nr, ea, er := g.SideEffectCounters()
-	if na != 0 || nr != 0 || ea != 0 || er != 0 {
-		t.Errorf("side-effect counters = (na=%d nr=%d ea=%d er=%d), want all 0", na, nr, ea, er)
+	if n := lpgtest.Size(t, g); n != 0 {
+		t.Errorf("%d relationships after rollback, want 0", n)
 	}
 }
 
@@ -281,8 +240,7 @@ func TestRunInTx_PartialCreateRollsBackNodesEdgesLabelsProps(t *testing.T) {
 // graph and compares the restored edge against the pre-delete snapshot captured
 // against those keys, rather than hard-coding endpoint names or a weight.
 func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed a-[:LINK {w:7}]->b plus a node c to give the failing statement a
 	// second matched row to reach after the DELETE.
@@ -294,11 +252,11 @@ func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
 	}
 
 	// Resolve the real endpoint keys of the single seeded edge.
-	srcKey, dstKey, found := findOneEdge(g)
+	srcKey, dstKey, found := findOneEdge(t, g)
 	if !found {
 		t.Fatal("precondition: a seeded edge should exist")
 	}
-	wantW, _ := g.EdgeWeight(srcKey, dstKey)
+	wantW, _ := portIEdgeWeight(t, g, srcKey, dstKey)
 	wantLabels := g.EdgeLabels(srcKey, dstKey)
 	wantProps := g.EdgeProperties(srcKey, dstKey)
 
@@ -313,10 +271,10 @@ func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
 
 	g.SetValidator(nil)
 	// The edge must be restored at the same endpoints.
-	if !g.AdjList().HasEdge(srcKey, dstKey) {
+	if !lpgtest.HasEdge(t, g, srcKey, dstKey) {
 		t.Fatal("edge was not restored after DELETE-then-fail rollback")
 	}
-	if gotW, ok := g.EdgeWeight(srcKey, dstKey); !ok || gotW != wantW {
+	if gotW, ok := portIEdgeWeight(t, g, srcKey, dstKey); !ok || gotW != wantW {
 		t.Errorf("restored edge weight = %v (ok=%v), want %v", gotW, ok, wantW)
 	}
 	if got := g.EdgeLabels(srcKey, dstKey); !sameStringSet(got, wantLabels) {
@@ -353,8 +311,7 @@ func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
 // the survivor — an Atomicity gap: the rollback left a state that neither fully
 // contained nor fully excluded the removed instance.
 func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed two distinctly-typed parallel edges between the same ordered pair,
 	// each with its own property value, plus a node c so the failing statement
@@ -368,7 +325,7 @@ func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing
 		t.Fatalf("seed c: %v", err)
 	}
 
-	srcKey, dstKey, ok := findEdgeBetweenKeys(g, "x", "y")
+	srcKey, dstKey, ok := findEdgeBetweenKeys(t, g, "x", "y")
 	if !ok {
 		t.Fatal("precondition: the x→y parallel edges should exist")
 	}
@@ -376,11 +333,10 @@ func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing
 	// Snapshot the pre-delete per-handle metadata for the pair: handle → type,
 	// handle → p. This is the authoritative per-instance surface in multigraph
 	// mode; the rollback must reproduce it exactly.
-	wantByHandle := snapshotHandleMeta(g, srcKey, dstKey)
+	wantByHandle := snapshotHandleMeta(t, g, srcKey, dstKey)
 	if len(wantByHandle) != 2 {
 		t.Fatalf("precondition: want 2 distinct handles, got %d (%v)", len(wantByHandle), wantByHandle)
 	}
-	wantCreateCount := g.EdgeCreateCount(srcKey, dstKey)
 
 	// Remove the :R1 instance on an early row, then fail on a later row: the
 	// validator rejects the `boom` write the second MATCH issues.
@@ -395,7 +351,7 @@ func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing
 	// (1) Both parallel slots must be live again with their original handles
 	// and per-handle metadata — the removed instance fully restored, the
 	// survivor untouched.
-	gotByHandle := snapshotHandleMeta(g, srcKey, dstKey)
+	gotByHandle := snapshotHandleMeta(t, g, srcKey, dstKey)
 	if len(gotByHandle) != len(wantByHandle) {
 		t.Fatalf("after rollback: %d live handles, want %d (want=%v got=%v)",
 			len(gotByHandle), len(wantByHandle), wantByHandle, gotByHandle)
@@ -421,13 +377,10 @@ func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing
 		t.Errorf("type(r) over parallels = %v, want [R1 R2] (handle path mis-mapped)", gotTypes)
 	}
 
-	// (3) The per-pair union must be intact: both types present, edge live, and
-	// the CREATE-multiplicity counter back at its pre-delete value.
-	if !g.AdjList().HasEdge(srcKey, dstKey) {
+	// (3) The per-pair union must be intact: both types present and the edge
+	// live.
+	if !lpgtest.HasEdge(t, g, srcKey, dstKey) {
 		t.Fatal("pair has no live edge after rollback")
-	}
-	if got := g.EdgeCreateCount(srcKey, dstKey); got != wantCreateCount {
-		t.Errorf("EdgeCreateCount = %d after rollback, want %d", got, wantCreateCount)
 	}
 	if unionLabels := g.EdgeLabels(srcKey, dstKey); !sameStringSet(unionLabels, []string{"R1", "R2"}) {
 		t.Errorf("per-pair union labels = %v, want {R1, R2}", unionLabels)
@@ -444,32 +397,26 @@ type handleMeta struct {
 
 // snapshotHandleMeta returns, for the LIVE directed edges between srcKey and
 // dstKey, a map from each slot's stable handle to its per-handle type and `p`
-// property. It walks only handles that are live in the adjacency (via
-// [lpg.Graph.WalkEdgeHandles]), so it captures exactly the parallel instances
-// the read path can resolve — the property #1327 must preserve across a
-// removal-then-fail rollback.
-func snapshotHandleMeta(g *lpg.Graph[string, float64], srcKey, dstKey string) map[uint64]handleMeta {
-	srcID, _ := g.AdjList().Mapper().Lookup(srcKey)
-	dstID, _ := g.AdjList().Mapper().Lookup(dstKey)
+// property. It reads only the relationships live at the newest committed state,
+// so it captures exactly the parallel instances the read path can resolve — the
+// property #1327 must preserve across a removal-then-fail rollback.
+func snapshotHandleMeta(t *testing.T, g *lpg.Graph[string, float64], srcKey, dstKey string) map[uint64]handleMeta {
+	t.Helper()
 	out := make(map[uint64]handleMeta)
-	g.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-		if tr.Src != srcID || tr.Dst != dstID {
-			return true
-		}
+	for _, h := range portIHandles(t, g, srcKey, dstKey) {
 		m := handleMeta{}
-		if labels := g.EdgeLabelsByHandle(srcKey, dstKey, tr.Handle); len(labels) > 0 {
+		if labels := g.EdgeLabelsByHandle(srcKey, dstKey, h); len(labels) > 0 {
 			m.typ = labels[0]
 		}
-		if props := g.EdgePropertiesByHandle(srcKey, dstKey, tr.Handle); props != nil {
+		if props := g.EdgePropertiesByHandle(srcKey, dstKey, h); props != nil {
 			if pv, ok := props["p"]; ok {
 				if i, ok := pv.Int64(); ok {
 					m.p = i
 				}
 			}
 		}
-		out[tr.Handle] = m
-		return true
-	})
+		out[h] = m
+	}
 	return out
 }
 
@@ -498,8 +445,9 @@ func readParallelTypes(t *testing.T, eng *cypher.Engine) []string {
 // `key` property equals srcVal and dstVal, and reports whether a directed edge
 // connects them. Used to address the multigraph parallel edges by their real
 // internal keys (the synthetic identifiers, not the Cypher variables).
-func findEdgeBetweenKeys(g *lpg.Graph[string, float64], srcVal, dstVal string) (srcKey, dstKey string, found bool) {
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+func findEdgeBetweenKeys(t *testing.T, g *lpg.Graph[string, float64], srcVal, dstVal string) (srcKey, dstKey string, found bool) {
+	t.Helper()
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if v, ok := g.GetNodeProperty(key, "key"); ok {
 			if s, _ := v.String(); s == srcVal {
 				srcKey = key
@@ -512,7 +460,7 @@ func findEdgeBetweenKeys(g *lpg.Graph[string, float64], srcVal, dstVal string) (
 	if srcKey == "" || dstKey == "" {
 		return "", "", false
 	}
-	return srcKey, dstKey, g.AdjList().HasEdge(srcKey, dstKey)
+	return srcKey, dstKey, lpgtest.HasEdge(t, g, srcKey, dstKey)
 }
 
 // TestRunInTx_FailedStatementPreservesPreexistingState guards the idempotent-
@@ -523,8 +471,7 @@ func findEdgeBetweenKeys(g *lpg.Graph[string, float64], srcVal, dstVal string) (
 // no-op re-set records nothing. Without the hadLabel guard the rollback would
 // wrongly detach the pre-existing :Tag (over-revert).
 func TestRunInTx_FailedStatementPreservesPreexistingState(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	t.Cleanup(func() { _ = w.Close() })
+	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed a node carrying label :Tag and property kept=1, plus a second node so
 	// the failing statement has a later row to reach.
@@ -550,7 +497,7 @@ func TestRunInTx_FailedStatementPreservesPreexistingState(t *testing.T) {
 	// Locate the seeded 'keep' node and assert its pre-existing state is intact
 	// and the statement's own additions (touched, bad) are gone.
 	var keepKey string
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
+	portIWalk(t, g, func(id graph.NodeID, key string) bool {
 		if v, ok := g.GetNodeProperty(key, "name"); ok {
 			if s, _ := v.String(); s == "keep" {
 				keepKey = key
@@ -579,18 +526,15 @@ func TestRunInTx_FailedStatementPreservesPreexistingState(t *testing.T) {
 // findOneEdge returns the synthetic keys of the first directed edge it finds in
 // g, plus a found flag. Used by the DELETE-then-fail test to address the edge by
 // its real internal keys.
-func findOneEdge(g *lpg.Graph[string, float64]) (src, dst string, found bool) {
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		nbs, _ := g.AdjList().LoadEntry(id)
-		if len(nbs) == 0 {
-			return true
+func findOneEdge(t *testing.T, g *lpg.Graph[string, float64]) (src, dst string, found bool) {
+	t.Helper()
+	p := lpgtest.Project(t, g)
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
+		for dstKey := range p.Neighbours(key) {
+			src, dst, found = key, dstKey, true
+			return false // stop at the first edge
 		}
-		dstKey, ok := g.AdjList().Mapper().Resolve(nbs[0])
-		if !ok {
-			return true
-		}
-		src, dst, found = key, dstKey, true
-		return false // stop at the first edge
+		return true
 	})
 	return src, dst, found
 }

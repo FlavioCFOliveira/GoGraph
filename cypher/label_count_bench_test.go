@@ -33,7 +33,7 @@ import (
 // the given label, so a labelled-count benchmark fixture builds quickly.
 func seedGraphLabeled(b *testing.B, n int, label string) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpgtest.StringFloat64(t)
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "n" + itoaBench(i)
 		if err := g.AddNode(k); err != nil {

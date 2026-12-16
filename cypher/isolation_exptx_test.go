@@ -818,7 +818,6 @@ func TestExplicitTx_StackedRelationshipWriteCannotCommitARolledBackRelationship(
 			}
 			_ = t1.Rollback()
 			_ = t2.Commit()
-			g.ReclaimNow()
 			r, err := eng.RunAny(ctx, "MATCH (:N {id:'a'})-[r:R]->(m) RETURN count(r) AS n, collect(m.id) AS ids", nil)
 			if err != nil {
 				t.Fatal(err)

@@ -11,12 +11,9 @@ package cypher_test
 // was rejected with "cypher: parameter $id: expected String value, got Integer"
 // instead of returning the node.
 //
-// The fix defers key-type determination until the first value is indexed: an
-// EMPTY string hash index yields no authoritative type signal, so the parameter
-// is accepted and the query falls back to scan+filter, returning the correct
-// rows per openCypher. A non-empty string hash index still proves String (see
-// TestRun_ParamTypeMismatch_Error), so the deliberate type-mismatch rejection
-// for a genuinely string-populated property is unchanged.
+// Since D655 (sprint 382) no index types a property at all: only a
+// property-type constraint does (cypher/param_type_constraint_test.go), so the
+// parameter is accepted and the node returned whatever index exists.
 
 import (
 	"context"

@@ -83,14 +83,25 @@ func TestLabelEstimates_PlanChoiceIsBoundExactIsCancellable_3010(t *testing.T) {
 	if err != nil || !pop.known || pop.n != 200 {
 		t.Fatalf("reorderPopulation = (%+v, %v), want a known exact 200", pop, err)
 	}
-	if _, err := reorderPopulation(cancelledContext(), src, src, "A", "x", e); !errors.Is(err, context.Canceled) {
-		t.Fatalf("reorderPopulation on a cancelled context = %v, want context.Canceled", err)
+	// Only a bound estimate resolves the population, so only it can observe a
+	// cancellation; an exact one is read as N without resolution (below).
+	if e.source == estBound {
+		if _, err := reorderPopulation(cancelledContext(), src, src, "A", "x", e); !errors.Is(err, context.Canceled) {
+			t.Fatalf("reorderPopulation on a cancelled context = %v, want context.Canceled", err)
+		}
 	}
 	// ... and not resolved at all when none does: the providers would never read
-	// it, so even a cancelled context costs nothing and reports nothing.
+	// it, so even a cancelled context costs nothing. A bound drain then reports
+	// nothing; an exact one (the paged durable counter) is N itself, read with
+	// no resolution whether or not a statistic exists (rmp #2771).
 	pop, err = reorderPopulation(cancelledContext(), src, src, "A", "no_such_property", e)
-	if err != nil || pop.known {
-		t.Fatalf("reorderPopulation without a statistic = (%+v, %v), want unknown and no error", pop, err)
+	switch {
+	case err != nil:
+		t.Fatalf("reorderPopulation without a statistic on a cancelled context: %v, want no error", err)
+	case e.source == estBound && pop.known:
+		t.Fatalf("reorderPopulation without a statistic over a bound drain = %+v, want unknown", pop)
+	case e.source == estExact && (!pop.known || pop.n != e.rows):
+		t.Fatalf("reorderPopulation without a statistic over an exact drain = %+v, want the drain's %v", pop, e.rows)
 	}
 	// An exact drain is still read as N, with no resolution.
 	pop, err = reorderPopulation(cancelledContext(), src, src, "A", "x", estimate{rows: 7, source: estExact})

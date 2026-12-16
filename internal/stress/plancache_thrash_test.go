@@ -22,8 +22,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -64,7 +63,7 @@ func TestPlanCache_Thrash(t *testing.T) {
 		n = 1_000
 	}
 
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // first cleanup: runs after the graph closes
 
 	// Install the eviction probe before constructing the engine so that cache
 	// misses from the very first query are counted. This must NOT run parallel
@@ -73,7 +72,7 @@ func TestPlanCache_Thrash(t *testing.T) {
 	metrics.SetBackend(probe)
 	t.Cleanup(func() { metrics.SetBackend(nil) })
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{PlanCacheCapacity: cacheCapacity})
 	ctx := context.Background()
 

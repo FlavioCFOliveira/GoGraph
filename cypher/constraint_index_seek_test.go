@@ -23,8 +23,8 @@ import (
 )
 
 // constraintIndexSeekEngine returns a fresh engine backed by a directed LPG.
-func constraintIndexSeekEngine() *cypher.Engine {
-	g := lpgtest.StringFloat64(t)
+func constraintIndexSeekEngine(tb testing.TB) *cypher.Engine {
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngine(g)
 }
 
@@ -33,7 +33,7 @@ func constraintIndexSeekEngine() *cypher.Engine {
 // the real row count, not 0 (task #1407).
 func TestConstraintIndex_EqualitySeek_ReturnsCorrectCount(t *testing.T) {
 	t.Parallel()
-	eng := constraintIndexSeekEngine()
+	eng := constraintIndexSeekEngine(t)
 	ctx := context.Background()
 
 	if _, err := eng.RunAny(ctx, `CREATE CONSTRAINT u ON (n:T) ASSERT n.p IS UNIQUE`, nil); err != nil {
@@ -71,7 +71,7 @@ func TestConstraintIndex_EqualitySeek_ReturnsCorrectCount(t *testing.T) {
 // values under the constraint are each seekable.
 func TestConstraintIndex_EqualitySeek_MultipleNodes(t *testing.T) {
 	t.Parallel()
-	eng := constraintIndexSeekEngine()
+	eng := constraintIndexSeekEngine(t)
 	ctx := context.Background()
 
 	if _, err := eng.RunAny(ctx, `CREATE CONSTRAINT u ON (n:User) ASSERT n.email IS UNIQUE`, nil); err != nil {
@@ -107,7 +107,7 @@ func TestConstraintIndex_EqualitySeek_MultipleNodes(t *testing.T) {
 // value absent from the constrained (label, prop) returns 0, not an error.
 func TestConstraintIndex_EqualitySeek_MissingValue(t *testing.T) {
 	t.Parallel()
-	eng := constraintIndexSeekEngine()
+	eng := constraintIndexSeekEngine(t)
 	ctx := context.Background()
 
 	if _, err := eng.RunAny(ctx, `CREATE CONSTRAINT u ON (n:T) ASSERT n.p IS UNIQUE`, nil); err != nil {

@@ -11,6 +11,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -78,6 +80,22 @@ func commitStateCount(t *testing.T, eng *Engine, q string) int64 {
 }
 
 // commitStateExec runs a write statement on the autocommit path.
+// commitStateRun runs q autocommit and returns the error of the run, the drain
+// or the commit.
+func commitStateRun(eng *Engine, q string) error {
+	res, err := eng.RunAny(context.Background(), q, nil)
+	if err != nil {
+		return err
+	}
+	for res.Next() {
+	}
+	err = res.Err()
+	if cerr := res.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
 func commitStateExec(t *testing.T, eng *Engine, q string) {
 	t.Helper()
 	res, err := eng.RunAny(context.Background(), q, nil)
@@ -144,9 +162,19 @@ func TestIndexCommitState_PeerRollbackDoesNotPolluteIndex(t *testing.T) {
 			for res.Next() {
 			}
 			_ = res.Close()
-			commitStateExec(t, eng, `MATCH (n {tag: 't33'}) SET n:L`)
+			// The paged engine versions the whole node record, so the label add
+			// on a node the open transaction has written is refused retryably
+			// (first updater wins); it is retried once the transaction ends.
+			// Either way the index must agree with the graph.
+			labelErr := commitStateRun(eng, `MATCH (n {tag: 't33'}) SET n:L`)
+			if labelErr != nil && !errors.Is(labelErr, mvcc.ErrSerializationConflict) {
+				t.Fatalf("label add beside an open writer: %v", labelErr)
+			}
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
+			}
+			if labelErr != nil {
+				commitStateExec(t, eng, `MATCH (n {tag: 't33'}) SET n:L`)
 			}
 
 			for _, v := range []string{"s33", "polluted"} {
