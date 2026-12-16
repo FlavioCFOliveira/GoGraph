@@ -731,9 +731,11 @@ type DirEntry struct {
 	HeadPageSeq uint64
 	// FreeFrom is the oldest page of the stream not yet freed by purge: Head's
 	// page when every page before it is free, an earlier page of the stream
-	// while purge still has pages to free (§13.2, D614). 0 in an entry written
-	// before the field existed: the pages to free are then found by the walk
-	// back from Head's page ([Purger.Start]).
+	// while purge still has pages to free (§13.2, D614), a later page when
+	// Head's transaction is purged, its advance is deferred and purge freed
+	// pages past Head's page (D646; Head's page is then free). 0 in an entry
+	// written before the field existed: the pages to free are then found by
+	// the walk back from Head's page ([Purger.Start]).
 	FreeFrom uint64
 }
 

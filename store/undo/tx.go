@@ -1142,7 +1142,11 @@ func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
 			st.lastTxHdr = last
 			break
 		}
-		if pi.Seq <= e.HeadPageSeq || pi.Prev == 0 {
+		// The walk stops at the head's page, and at the free-from page: purge
+		// frees the pages before it, the head's page included when an advance
+		// is deferred (purge.go, D646). The previous TXHDR is then unknown;
+		// the history-list link is never followed past the head.
+		if pi.Seq <= e.HeadPageSeq || pi.Prev == 0 || page == e.FreeFrom {
 			st.lastTxHdr = 0
 			break
 		}

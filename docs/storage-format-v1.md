@@ -754,6 +754,8 @@ Capacity is always 4 096 streams; purge visits every non-empty entry.
 
 `freeFromPage` [D614, 3523] is set to the stream's first page by its first `UNDO_PAGE_INIT` and moved only by `PURGE ADVANCE`, in the same record as the `MAP_SET FREE` of the pages before it, so redo restores both or neither: after a crash the entry names exactly the pages still to free. Open reads that page's header and space-map code instead of walking the pages before the head, so its cost does not grow with a lagging purge (D29). Compatibility: an entry written before the field existed holds 0 there; open then finds the pages to free by the walk back from the head's page through `prevPage` while each page is ALLOCATED, of the stream and in sequence, and the stream's next `PURGE ADVANCE` sets the field. No format version changes: 0 was the only value the word could hold.
 
+Deferred head [D646]: when the purged head transaction ends at the very end of a full page, the head cannot move until a later transaction links that page. Purge then frees the pages before that end page with a `PURGE ADVANCE` that leaves `headPtr` unchanged, so `freeFromPage` may follow the head's page. Open recognises this state by a `freeFromPage` sequence above `headPageSeq`: it reads neither the head's page nor the head transaction's records, counts the pages from `freeFromPage` to the tail as live, and resumes purge at `freeFromPage`. A binary built before D646 rejects this state as corrupt.
+
 ### 13.3 Undo records
 Common frame: header u64 = `kind u8 | flags u8 | reserved u16 | bytes u32` (total bytes, multiple of 8), body, trailer u64 = `bytes u32 | reserved u32` (backward walk). Kinds:
 

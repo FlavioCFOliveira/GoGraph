@@ -108,13 +108,25 @@ const (
 // advance is then deferred until the next transaction links its page (T is
 // already forgotten and its data-side work done; only the head waits).
 //
+// While the advance is deferred, purge frees T's pages before the page T ends
+// at, by ADVANCE records that do not move the head (D646). The free-from page
+// then follows the head's page: the head names a purged TXHDR whose page may
+// be freed and reused, so purge never reads it again, and the stream holds one
+// live page instead of every page of T. Without these frees, a store whose
+// live undo space reached its limit on such a stream admitted no writer — none
+// could link the page the advance waits for — for ever (task 3532 FINDING).
+// [Purger.Start] recognises the state by a free-from page whose sequence
+// exceeds the head's page sequence: it reads neither the head's page nor T's
+// records, and resumes the walk at the free-from page.
+//
 // # Goroutine
 //
 // One purge worker per store (3390 C13), labelled gograph=undo-purge and
 // store=<PurgeConfig.Label>, started by [Purger.Start] and stopped by
 // [Purger.Close] or its context. It wakes on
 // [Purger.Notify] (the commit path, space pressure) and otherwise backs off
-// from 1 ms to 100 ms between passes that freed nothing, the bounds of the
+// from 1 ms to 100 ms between passes that freed nothing (a pass that only
+// re-deferred an advance frees nothing), the bounds of the
 // current engine's vacuum (graph/lpg/mvcc_vacuum.go). A pass is bounded by
 // [PurgeConfig.MaxTxs] transactions and [PurgeConfig.MaxRecords] records; a
 // transaction larger than the record budget is resumed at the next pass.
@@ -305,6 +317,12 @@ type purgeStream struct {
 	freeFrom uint64 // oldest page not yet freed; head's page when none
 	freeSeq  uint64
 	gen      uint64 // last seen Store stream gen
+	// deferPage and deferSeq name the full page the purged head transaction
+	// ends at while its advance is deferred: pages before it may be freed
+	// although the head is not moved. 0 when no advance is deferred or the
+	// end is not yet found again after an open.
+	deferPage uint64
+	deferSeq  uint64
 
 	tx       Ptr // head transaction's TXHDR; 0 = none
 	txid     uint64
@@ -320,6 +338,19 @@ type purgeStream struct {
 	class    uint8
 	hpos     int32
 }
+
+// freeLimit returns the page before which the stream's pages may be freed, and
+// its sequence: the page of a deferred advance, otherwise the head's page.
+func (ps *purgeStream) freeLimit() (page, seq uint64) {
+	if ps.deferPage != 0 {
+		return ps.deferPage, ps.deferSeq
+	}
+	return ps.head.Page(), ps.headSeq
+}
+
+// headFreed reports whether frees under a deferred advance passed the head's
+// page: the head's page is freed, and may be reused, so it must not be read.
+func (ps *purgeStream) headFreed() bool { return ps.freeSeq > ps.headSeq }
 
 // PurgeStats is a point-in-time view of purge. It is a plain value.
 type PurgeStats struct {
@@ -501,7 +532,8 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 // Start must run at open, after recovery and before the first transaction
 // writes (format §15.7): the live page count it adds would otherwise double
 // count a page linked concurrently. It reads one directory entry per stream
-// and, for every non-empty stream, its head and tail page and, while purge
+// and, for every non-empty stream, its head and tail page (not the head's
+// page when frees under a deferred advance passed it, D646) and, while purge
 // has pages left to free, its free-from page and that page's space-map page:
 // a bounded number of pages per stream, whatever purge left behind (D29,
 // D614). A stream whose entry predates the free-from page is walked instead
@@ -742,7 +774,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			ps.class = classPending
 			continue
 		}
-		fin, err := p.purgeHead(ctx, i, &budget)
+		fin, worked, err := p.purgeHead(ctx, i, &budget)
 		if err != nil {
 			return progress, false, err
 		}
@@ -753,7 +785,9 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 				p.heapRemove(i)
 				ps.class = classPending
 			}
-			progress = true
+			// A re-deferred advance that freed nothing is no progress: the
+			// worker backs off instead of spinning until the page is linked.
+			progress = progress || worked
 			continue
 		}
 		txs++
@@ -775,7 +809,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			break
 		}
 		ps := &p.streams[i]
-		if ps.freeFrom != 0 && ps.freeFrom != ps.head.Page() {
+		if lp, ls := ps.freeLimit(); ps.freeFrom != 0 && ps.freeFrom != lp && ps.freeSeq < ls {
 			if f := p.holdFrees.Load(); f != nil && (*f)(i) {
 				continue
 			}
@@ -917,12 +951,35 @@ func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if tail.Next != 0 || tail.Seq < e.HeadPageSeq {
+		return 0, s.fail(corruptPage(e.TailPage, "undo directory tail is not the stream's tail"))
+	}
 	headPage := e.Head.Page()
+	var fp PageInfo
+	if e.FreeFrom != 0 && e.FreeFrom != headPage {
+		if fp, err = p.freeFromPage(ctx, i, e.FreeFrom, e.HeadPageSeq, e.TailPage, tail); err != nil {
+			return 0, err
+		}
+		if fp.Seq > e.HeadPageSeq {
+			// Frees under a deferred advance passed the head's page (D646):
+			// the head transaction is purged and its page may be reused, so
+			// neither is read. The walk resumes at the free-from page; the
+			// pages from there hold only the head transaction's records, which
+			// it skips, up to the end where the advance waits.
+			ps.head, ps.headSeq = e.Head, e.HeadPageSeq
+			ps.freeFrom, ps.freeSeq = e.FreeFrom, fp.Seq
+			ps.tx, ps.walk, ps.done, ps.absent = e.Head, MakePtr(e.FreeFrom, PageHeaderBytes), true, true
+			if err := p.refresh(ctx, i); err != nil {
+				return 0, err
+			}
+			return int64(tail.Seq - fp.Seq + 1), nil //nolint:gosec // G115: bounded by the file's extent.
+		}
+	}
 	hp, err := p.pageHeader(ctx, headPage, i)
 	if err != nil {
 		return 0, err
 	}
-	if hp.Seq != e.HeadPageSeq || tail.Seq < hp.Seq || tail.Next != 0 {
+	if hp.Seq != e.HeadPageSeq {
 		return 0, s.fail(corruptPage(headPage, "undo directory head or tail disagrees with its pages"))
 	}
 	ps.head, ps.headSeq = e.Head, e.HeadPageSeq
@@ -930,10 +987,6 @@ func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 	live := int64(tail.Seq - hp.Seq + 1) //nolint:gosec // G115: bounded by the file's extent.
 	if e.FreeFrom != 0 {
 		if e.FreeFrom != headPage {
-			fp, err := p.freeFromPage(ctx, i, e.FreeFrom, hp.Seq)
-			if err != nil {
-				return 0, err
-			}
 			ps.freeFrom, ps.freeSeq = e.FreeFrom, fp.Seq
 			live += int64(hp.Seq - fp.Seq) //nolint:gosec // G115: fp.Seq < hp.Seq, checked.
 		}
@@ -982,11 +1035,14 @@ func (p *Purger) load(ctx context.Context, i int) (int64, error) {
 }
 
 // freeFromPage reads and checks the free-from page of stream i, whose head
-// page has sequence headSeq: an undo page of the stream, ALLOCATED in the space
-// map, with a sequence below headSeq and a successor. A failed check is
+// page has sequence headSeq and whose tail page tailPage has header tail: an
+// undo page of the stream, ALLOCATED in the space map, with either a sequence
+// below headSeq and a successor, or — frees under a deferred advance passed
+// the head's page (D646) — a sequence above headSeq, no greater than the
+// tail's, and a successor unless it is the tail page. A failed check is
 // corruption: the free-from page and the frees before it are logged in one
 // record.
-func (p *Purger) freeFromPage(ctx context.Context, i int, page, headSeq uint64) (PageInfo, error) {
+func (p *Purger) freeFromPage(ctx context.Context, i int, page, headSeq, tailPage uint64, tail PageInfo) (PageInfo, error) {
 	s := p.s
 	if err := s.checkPage(page); err != nil {
 		return PageInfo{}, s.fail(err)
@@ -1002,8 +1058,13 @@ func (p *Purger) freeFromPage(ctx context.Context, i int, page, headSeq uint64) 
 	if err != nil {
 		return PageInfo{}, err
 	}
-	if fp.Seq >= headSeq || fp.Next == 0 {
-		return PageInfo{}, s.fail(corruptPage(page, "undo free-from page does not precede the directory head"))
+	switch {
+	case fp.Seq < headSeq:
+		if fp.Next == 0 {
+			return PageInfo{}, s.fail(corruptPage(page, "undo free-from page before the directory head has no successor"))
+		}
+	case fp.Seq == headSeq || fp.Seq > tail.Seq || fp.Seq < tail.Seq && fp.Next == 0 || fp.Seq == tail.Seq && page != tailPage:
+		return PageInfo{}, s.fail(corruptPage(page, "undo free-from page is neither before the directory head nor in the chain to the tail"))
 	}
 	return fp, nil
 }
@@ -1191,6 +1252,18 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 		p.heapRemove(i)
 	}
 	ps.class = classIdle
+	if ps.headFreed() {
+		// The head transaction is purged and its page freed under a deferred
+		// advance (D646): the head's page must not be read. The walk resumes
+		// from the deferred end, or from the free-from page after an open.
+		if !ps.done {
+			return p.s.fail(corruptPtr(ps.head, "undo pages freed past the head of an unpurged transaction"))
+		}
+		ps.key = 0
+		ps.class = classHeap
+		p.heapPush(i)
+		return nil
+	}
 	if ps.head == 0 {
 		// An empty stream gains a head only through its first UNDO_PAGE_INIT.
 		e, err := p.readDirEntry(ctx, i)
@@ -1248,6 +1321,7 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 	ptr := MakePtr(hdrPage, uint16(hdrOff))
 	if ps.tx != ptr || ps.txid != r.TxID {
 		ps.tx, ps.txid, ps.walk, ps.end, ps.endSeq, ps.done = ptr, r.TxID, 0, 0, 0, false
+		ps.deferPage, ps.deferSeq = 0, 0
 	}
 	ps.state, ps.commitTS, ps.txFlags = r.State, r.CommitTS, r.TxFlags
 	if r.State == TxActive {
@@ -1296,35 +1370,50 @@ func (p *Purger) nextPage(ctx context.Context, next, seq, page uint64, i int) (P
 // purgeHead purges the head transaction of stream i: the record walk (resumed
 // where a previous pass stopped), Forget, and the head advance with the first
 // chunk of page frees. fin is false when the record budget ran out or the
-// advance had to be deferred.
-func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin bool, err error) {
+// advance had to be deferred. worked reports that the call walked records,
+// forgot the transaction or freed pages; a deferred advance re-checked with
+// nothing to free is not work.
+func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin, worked bool, err error) {
 	ps := &p.streams[i]
+	worked = !ps.done
 	if ps.end == 0 {
 		found, err := p.walk(ctx, i, budget)
 		if err != nil || !found {
-			return false, err
+			return false, worked, err
 		}
 	}
 	if !ps.done {
 		if !ps.absent {
 			if err := p.status.Forget(ps.txid); err != nil {
-				return false, p.failWith(fmt.Errorf("forget %#x: %w", ps.txid, err))
+				return false, worked, p.failWith(fmt.Errorf("forget %#x: %w", ps.txid, err))
 			}
 		}
 		ps.done = true
 	}
 	if !ps.end.shapeOK() {
 		// The stream ends at the end of a full page: the head has no valid
-		// pointer until the next page is linked.
+		// pointer until the next page is linked. The pages before that page
+		// are freed now, the head staying where it is (D646): admission may
+		// be waiting for exactly that space, and only a new writer links the
+		// page the advance waits for.
 		p.deferred.Add(1)
+		ps.deferPage, ps.deferSeq = ps.end.Page(), ps.endSeq
 		ps.end, ps.walk = 0, MakePtr(ps.end.Page(), ps.end.Offset())
-		return false, nil
+		if f := p.holdFrees.Load(); f != nil && (*f)(i) {
+			return false, worked, nil
+		}
+		n, err := p.freeChunk(ctx, i, 0, 0)
+		if err != nil {
+			return false, worked, err
+		}
+		*budget -= n
+		return false, worked || n > 0, nil
 	}
 	if _, err := p.freeChunk(ctx, i, ps.end, ps.endSeq); err != nil {
-		return false, err
+		return false, worked, err
 	}
 	*budget--
-	return true, nil
+	return true, true, nil
 }
 
 // walk visits the records of stream i's head transaction from ps.walk until the
@@ -1348,7 +1437,10 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 	if ps.state == TxCommitted {
 		tx.CommitTS = ps.commitTS
 	}
-	needRecords := ps.state == TxRolledBack || ps.txFlags&TxFlagHasPurgeWork != 0
+	// A purged transaction (a deferred advance re-checked, or the stream of
+	// an open whose head's page was freed, D646) needs only its end found:
+	// its records were handed already and must not be handed again.
+	needRecords := !ps.done && (ps.state == TxRolledBack || ps.txFlags&TxFlagHasPurgeWork != 0)
 	pos := ps.walk
 	if pos == 0 {
 		pos = MakePtr(ps.tx.Page(), ps.tx.Offset()+TxHdrBytes)
@@ -1489,10 +1581,12 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 // freeChunk logs one PURGE ADVANCE record for stream i: when newHead is non-zero
 // it moves the directory head there (its page's sequence newSeq), and it frees
 // up to advanceMaxPages pages from ps.freeFrom, ascending, that lie wholly
-// before the head page. It returns the number of pages freed.
+// before the head page — before the page of a deferred advance when the head
+// does not move and an advance is deferred (D646). It returns the number of
+// pages freed.
 func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint64) (int, error) {
 	s, ps := p.s, &p.streams[i]
-	headPage, headSeq := ps.head.Page(), ps.headSeq
+	headPage, headSeq := ps.freeLimit()
 	if newHead != 0 {
 		headPage, headSeq = newHead.Page(), newSeq
 	}
@@ -1538,6 +1632,12 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 	}
 	txid := ps.txid
 	if newHead == 0 || txid == 0 {
+		if n == 0 {
+			// A head advance with no page to free, of a stream whose head
+			// transaction is unknown (loaded with its page freed): the
+			// free-from page cannot be the new head's page.
+			return 0, s.fail(corruptPtr(newHead, "undo head advance of an unknown transaction frees no page"))
+		}
 		txid = p.frees[0].txid
 	}
 	// The free-from page after the record: the first page this chunk leaves
@@ -1564,6 +1664,7 @@ func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint6
 	}
 	if newHead != 0 {
 		ps.head, ps.headSeq = newHead, newSeq
+		ps.deferPage, ps.deferSeq = 0, 0
 		if ps.freeFrom == ps.head.Page() {
 			ps.freeSeq = newSeq
 		}
