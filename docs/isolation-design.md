@@ -184,7 +184,9 @@ invisible to `s`: its writer is in flight or committed at `c > s.StartTS ≥
 horizon`. Purge frees a transaction's undo only after its commit ts is at or
 below the horizon, or, for a rollback, after every registered reader began
 after it ended (§9). The undo record a registered, non-revoked reader
-follows is therefore live.
+follows is therefore live. A revoked reader's pointer may name a freed or
+reused page (§9); its failed chain walk returns `mvcc.ErrSnapshotTooOld`
+and leaves the undo store healthy (task 3560).
 
 ## 6. cid stability — statement-level own writes
 
@@ -359,8 +361,18 @@ purge revokes the oldest revocable reader (`Horizon.RevokeOldest`);
 reader: it may observe newer versions (absent stamps resolve visible). Its
 results are discarded by its next revocation check
 (`ReadView.checkRevoked`, which runs before each read operation and after an
-iteration ends), which returns `mvcc.ErrSnapshotTooOld`. Open defect: see
-§12.
+iteration ends), which returns `mvcc.ErrSnapshotTooOld`.
+
+Inside one chain step, purge may forget a writer and free and reuse its undo
+page between the revoked reader's `StampTS` and its `undo.Store.Read`. The
+pinned snapshot carries the reader's horizon slot (`paged.Graph.pin`,
+`mvcc.Snapshot.WithSlot`). When a check of `undo.Store.Read` fails and
+`Horizon.SnapshotRevoked` reports the reader revoked, `Store.failRead`
+returns `mvcc.ErrSnapshotTooOld` without `Store.fail`; `Visibility.Resolve`
+returns the same error for any other failed step of a revoked reader. This
+is exact: `RevokeOldest` sets the mark before `Horizon.Oldest` can skip the
+slot, so a reader that copied reused bytes observes the mark. A failed check
+of a reader that is not revoked still fail-stops the store (task 3560).
 
 ## 10. Concurrent MERGE and UNIQUE
 
@@ -480,20 +492,16 @@ Hence: durable before acknowledged, and durable before visible.
   undoes it in the background. Stamps of committed transactions of the
   previous incarnation have no entry and resolve absent: committed, visible.
 
-## 12. Open defect found by this proof
+## 12. Defect found by this proof (fixed)
 
-**A revoked reader can fail-stop the undo store inside one chain step**
-(rmp 3493 FINDING 5987). `Visibility.Resolve` maps a stamp with `StampTS`
-and then calls `undo.Store.Read` on the undo pointer. For a revoked reader,
-purge may forget the writer and free and reuse its undo page between those
-two calls (`Horizon.Oldest` skips the revoked slot). `undo.Store.Read` then
-fails the stale pointer as corruption through `Store.fail`, which is sticky:
-every later write fails with `undo.ErrFailed` and the store stops
-(`ErrStoreUnavailable`). Isolation is not violated — the revoked reader's
-results are discarded — but availability is. The window is one chain step
-wide; a broad reproduction (read at a revoked snapshot after pages were
-freed and reused) does not hit it, because the forgotten stamp resolves
-visible first (§9). Not reproduced by execution.
+**A revoked reader could fail-stop the undo store inside one chain step**
+(rmp 3493 FINDING 5987). Purge may free and reuse a writer's undo page
+between a revoked reader's `StampTS` and its `undo.Store.Read`, and the
+stale pointer was failed as corruption. Fixed by task 3560: the read path
+returns `mvcc.ErrSnapshotTooOld` for a revoked reader and the store stays
+healthy (§5, §9). Regression tests: `store/record`
+`TestResolveRevokedReaderUndoReused` and
+`TestResolveCorruptPointerNotRevokedFailsStop`.
 
 ## 13. Tests that pin these properties
 

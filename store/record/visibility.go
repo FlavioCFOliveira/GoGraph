@@ -3,6 +3,7 @@ package record
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -103,6 +104,12 @@ type VisibilityConfig struct {
 	Status *mvcc.CommitStatus
 	// Undo is the undo store; required.
 	Undo *undo.Store
+	// Horizon is the reader horizon. When set, a chain walk of a snapshot
+	// bound to a reader ([mvcc.Snapshot.WithSlot]) that fails after the reader
+	// was revoked returns mvcc.ErrSnapshotTooOld instead of a corruption
+	// error, and leaves the undo store healthy (task 3560). Nil disables the
+	// check.
+	Horizon *mvcc.Horizon
 	// Nodes is the node store; nil refuses node reads with ErrInvalidConfig.
 	Nodes *NodeStore
 	// Rels is the relationship store; nil refuses relationship reads.
@@ -119,12 +126,17 @@ type VisibilityConfig struct {
 // Visibility holds no mutable state and is safe for concurrent use by any
 // number of goroutines; each goroutine passes its own [VisBuffer].
 type Visibility struct {
-	status *mvcc.CommitStatus
-	undo   *undo.Store
-	nodes  *NodeStore
-	rels   *RelStore
-	dense  *DenseStore
-	chains *ChainStore
+	status  *mvcc.CommitStatus
+	undo    *undo.Store
+	horizon *mvcc.Horizon
+	nodes   *NodeStore
+	rels    *RelStore
+	dense   *DenseStore
+	chains  *ChainStore
+	// beforeUndoRead is a test seam (task 3560, export_test.go): when set, a
+	// chain step calls it with the step's target after it resolved the stamp
+	// and before it reads the undo record. Nil in production: one atomic load.
+	beforeUndoRead atomic.Pointer[func(Target)]
 }
 
 // NewVisibility returns the visibility resolver over cfg. It fails with an
@@ -133,7 +145,7 @@ func NewVisibility(cfg VisibilityConfig) (*Visibility, error) {
 	if cfg.Status == nil || cfg.Undo == nil {
 		return nil, fmt.Errorf("%w: visibility needs the commit-status table and the undo store", ErrInvalidConfig)
 	}
-	return &Visibility{status: cfg.Status, undo: cfg.Undo, nodes: cfg.Nodes, rels: cfg.Rels, dense: cfg.Dense, chains: cfg.Chains}, nil
+	return &Visibility{status: cfg.Status, undo: cfg.Undo, horizon: cfg.Horizon, nodes: cfg.Nodes, rels: cfg.Rels, dense: cfg.Dense, chains: cfg.Chains}, nil
 }
 
 // VisBuffer is the goroutine-local memory of visibility resolution: the undo
@@ -214,7 +226,25 @@ func (v *Visibility) Sees(h Header, s mvcc.Snapshot) (bool, error) {
 // mismatch returns an error wrapping [ErrCorrupt] (the undo store fail-stops
 // on its own checks). Resolve waits only on latches and page I/O, honouring
 // ctx; it allocates nothing on the hot path.
+//
+// A reader that has been revoked no longer holds the purge horizon, so purge
+// may forget a writer and free and reuse its undo page between the step that
+// resolved the writer's stamp and the read of its undo record. When s is bound
+// to a reader ([mvcc.Snapshot.WithSlot]) and that reader is revoked, a failed
+// walk therefore returns mvcc.ErrSnapshotTooOld, and the undo store does not
+// fail (task 3560); ctx's errors and an already failed undo store are returned
+// as they are.
 func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer) (Version, error) {
+	ver, err := v.resolve(ctx, h, t, s, b)
+	if err != nil && v.horizon != nil && !errors.Is(err, mvcc.ErrSnapshotTooOld) && !errors.Is(err, undo.ErrFailed) &&
+		ctx.Err() == nil && v.horizon.SnapshotRevoked(s) {
+		return Version{}, mvcc.ErrSnapshotTooOld
+	}
+	return ver, err
+}
+
+// resolve is [Visibility.Resolve] without the revoked-reader translation.
+func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer) (Version, error) {
 	var (
 		older        bool
 		prevTS       uint64
@@ -272,7 +302,10 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		if err := ctx.Err(); err != nil {
 			return Version{}, err
 		}
-		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: t.Kind, TargetID: t.ID}
+		if f := v.beforeUndoRead.Load(); f != nil {
+			(*f)(t)
+		}
+		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: t.Kind, TargetID: t.ID, Horizon: v.horizon, Reader: s}
 		if h.Uncommitted() {
 			want.TxID = h.Stamp
 		}

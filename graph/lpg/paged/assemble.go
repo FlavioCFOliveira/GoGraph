@@ -528,7 +528,7 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 	if c.RelWriter, err = record.NewRelWriter(c.Rels, c.Dense); err != nil {
 		return fmt.Errorf("paged: relationship writer: %w", err)
 	}
-	if c.Vis, err = record.NewVisibility(record.VisibilityConfig{Status: c.Status, Undo: c.Undo, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains}); err != nil {
+	if c.Vis, err = record.NewVisibility(record.VisibilityConfig{Status: c.Status, Undo: c.Undo, Horizon: c.Horizon, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains}); err != nil {
 		return fmt.Errorf("paged: visibility: %w", err)
 	}
 	tacct, err := c.account("record.tokens")

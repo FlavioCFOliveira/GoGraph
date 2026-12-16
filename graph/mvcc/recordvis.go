@@ -45,6 +45,30 @@ type Snapshot struct {
 	// cid below CID are visible, later ones are not (Halloween protection).
 	// [AllOwnWrites] sees every own version.
 	CID uint32
+	// slot is the horizon slot of the reader plus one, 0 when the snapshot
+	// names no reader ([Snapshot.WithSlot]).
+	slot uint32
+}
+
+// WithSlot returns s bound to the reader registered in horizon slot slot, so a
+// read path can tell, when a check fails, whether that reader was revoked
+// ([Horizon.SnapshotRevoked]). A slot outside the horizon returns s unbound.
+func (s Snapshot) WithSlot(slot int) Snapshot {
+	if slot < 0 || slot >= horizonSlots {
+		s.slot = 0
+		return s
+	}
+	s.slot = uint32(slot) + 1
+	return s
+}
+
+// Slot returns the horizon slot of the reader s is bound to ([Snapshot.WithSlot])
+// and true, or false when s names no reader.
+func (s Snapshot) Slot() (int, bool) {
+	if s.slot == 0 {
+		return 0, false
+	}
+	return int(s.slot) - 1, true
 }
 
 // StampTS maps the record stamp stamp, read by a reader running as txID, into

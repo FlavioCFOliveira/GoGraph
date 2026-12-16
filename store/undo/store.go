@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -389,6 +390,13 @@ type Expect struct {
 	Kind Kind
 	// TargetKind is the expected UPDATE target kind.
 	TargetKind TargetKind
+	// Horizon and Reader identify the reader following the pointer: when
+	// Horizon is set and Reader's reader has been revoked
+	// ([mvcc.Horizon.SnapshotRevoked]), a failed check is the reader's
+	// snapshot age, not corruption (task 3560). Stream walkers leave Horizon
+	// nil.
+	Horizon *mvcc.Horizon
+	Reader  mvcc.Snapshot
 }
 
 // Read copies the undo record at p into buf, decodes it and checks it against
@@ -398,7 +406,12 @@ type Expect struct {
 // the record lies inside the page's appended bytes, its frame, the
 // kind-specific layout, that its owner is a transaction of the page's stream,
 // and want. Every failed check is a *[CorruptError] and fail-stops the store:
-// a stale or wrong pointer is never answered with a wrong version.
+// a stale or wrong pointer is never answered with a wrong version. The one
+// exception is a reader that has been revoked (want.Horizon, want.Reader):
+// purge no longer protects its pointers and may have freed and reused the page,
+// so Read returns mvcc.ErrSnapshotTooOld and leaves the store healthy (task
+// 3560). A corrupt pointer followed by a reader that is not revoked still
+// fail-stops the store.
 //
 // Read takes no lock: it copies with optimistic sections and falls back to the
 // shared latch (3390 C4). A reader follows an undo pointer only while the purge
@@ -409,7 +422,7 @@ func (s *Store) Read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (
 		return Record{}, err
 	}
 	if err := s.checkPtr(p); err != nil {
-		return Record{}, s.fail(err)
+		return Record{}, s.failRead(want, err)
 	}
 	page, off := p.Page(), int(p.Offset())
 	if err := s.copyWords(ctx, page, off/8, buf.words[:1], &buf.hdr); err != nil {
@@ -417,17 +430,17 @@ func (s *Store) Read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (
 	}
 	n := int(buf.words[0] >> 32)
 	if n < FrameBytes || n%8 != 0 || n > MaxRecordBytes || n > pagefile.PageSize-off {
-		return Record{}, s.fail(corruptPtr(p, "undo record size out of range"))
+		return Record{}, s.failRead(want, corruptPtr(p, "undo record size out of range"))
 	}
 	if err := s.copyWords(ctx, page, off/8, buf.words[:n/8], &buf.hdr); err != nil {
 		return Record{}, err
 	}
 	pi, err := pageInfo(&buf.hdr, page)
 	if err != nil {
-		return Record{}, s.fail(err)
+		return Record{}, s.failRead(want, err)
 	}
 	if n > int(pi.Header.Lower)-off {
-		return Record{}, s.fail(corruptPtr(p, "undo record extends past the page's appended bytes"))
+		return Record{}, s.failRead(want, corruptPtr(p, "undo record extends past the page's appended bytes"))
 	}
 	b := buf.bytes[:n]
 	for i := range n / 8 {
@@ -435,13 +448,25 @@ func (s *Store) Read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (
 	}
 	r, err := decodeRecord(b, p, pi.Stream)
 	if err != nil {
-		return Record{}, s.fail(err)
+		return Record{}, s.failRead(want, err)
 	}
 	if err := want.check(&r); err != nil {
-		return Record{}, s.fail(err)
+		return Record{}, s.failRead(want, err)
 	}
 	r.PageSeq = pi.Seq
 	return r, nil
+}
+
+// failRead is [Store.fail] for a failed check of [Store.Read]: when the reader
+// of want has been revoked it returns mvcc.ErrSnapshotTooOld and records
+// nothing, since purge may have freed and reused what a revoked reader follows
+// (the revocation mark precedes any such free, so a reader that saw reused
+// bytes sees the mark).
+func (s *Store) failRead(want Expect, cause error) error {
+	if want.Horizon != nil && want.Horizon.SnapshotRevoked(want.Reader) {
+		return mvcc.ErrSnapshotTooOld
+	}
+	return s.fail(cause)
 }
 
 // check reports a mismatch between r and the expectation.

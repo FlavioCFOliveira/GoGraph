@@ -101,6 +101,24 @@ func (h *Horizon) Revoked(slot int) bool {
 	return sl != nil && sl.ts.Load()&slotRevoked != 0
 }
 
+// SnapshotRevoked reports whether the reader s is bound to
+// ([Snapshot.WithSlot]) has been revoked: [Horizon.Revoked] of its slot, and
+// false for a snapshot bound to no reader. One atomic load.
+//
+// A read path that finds a version or an undo record inconsistent calls it
+// before it treats the inconsistency as corruption: a revoked reader no longer
+// holds the horizon, so purge may have freed and reused what it was following,
+// and the inconsistency is its snapshot's age, answered with
+// [ErrSnapshotTooOld]. The revocation mark is set before purge can free
+// anything the reader needed (see the validation argument above), so a reader
+// that observed reused memory observes the mark.
+//
+// Safe for concurrent use.
+func (h *Horizon) SnapshotRevoked(s Snapshot) bool {
+	slot, ok := s.Slot()
+	return ok && h.Revoked(slot)
+}
+
 // RevokeResult is the outcome of [Horizon.RevokeOldest].
 type RevokeResult uint8
 

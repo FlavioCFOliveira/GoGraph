@@ -338,12 +338,14 @@ type readState[N comparable, W any] struct {
 
 // pin registers a reader in the horizon, then reads the visible frontier
 // (register first: see mvcc.Horizon.EnterHolding), and returns its slot and
-// snapshot.
+// snapshot. The snapshot is bound to the slot (mvcc.Snapshot.WithSlot), so a
+// read that fails after the reader was revoked returns mvcc.ErrSnapshotTooOld
+// instead of failing the undo store (task 3560).
 func (g *Graph[N, W]) pin() (int, mvcc.Snapshot) {
 	slot := g.c.Horizon.EnterHolding()
 	ts := g.c.Clock.ReadTS()
 	g.c.Horizon.Publish(slot, ts)
-	return slot, mvcc.Snapshot{StartTS: ts}
+	return slot, mvcc.Snapshot{StartTS: ts}.WithSlot(slot)
 }
 
 // unpin releases a horizon slot and lets purge advance.
