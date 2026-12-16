@@ -240,11 +240,11 @@ func TestRandom_ErdosRenyiNP_ExpectedEdgeCount(t *testing.T) {
 	var totalEdges float64
 	for seed := uint64(0); seed < samples; seed++ {
 		g, err := ErdosRenyiNP(n, pPercent, seed).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
 		totalEdges += float64(mustSize(t, g))
+		lpgtest.Close(t, g)
 	}
 	sampleMean := totalEdges / float64(samples)
 	if math.Abs(sampleMean-mean) > tolerance {
@@ -473,11 +473,11 @@ func TestRandom_ErdosRenyiNM_UniformSamplingChiSquared(t *testing.T) {
 	bins := make(map[[2]int]int, pairs)
 	for seed := uint64(0); seed < samples; seed++ {
 		g, err := ErdosRenyiNM(n, m, seed).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
 		set := uniqueUndirectedPairs(t, g)
+		lpgtest.Close(t, g)
 		if len(set) != 1 {
 			t.Fatalf("seed=%d: produced %d unique pairs, want 1", seed, len(set))
 		}

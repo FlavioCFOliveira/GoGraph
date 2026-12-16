@@ -1,12 +1,12 @@
 package shapegen
 
 // paged_parity_test.go — every catalogue shape built on the paged engine
-// (sprint 382 task 3504; D3a, D16a). The store-backed constructor opens the
-// paged engine's in-memory mode (paged.OpenInMemory: a temporary store with no
-// fsync, deleted at Close) and hands the generator its lpg.Graph, whose
-// AddNode/AddEdge route to the store. Parity then compares the graph built on
-// lpg.New with the one built on the paged engine for fixed seeds, through the
-// fallible read API only: Order, Size, every node's out-neighbours with their
+// (sprint 382 tasks 3504 and 3532; D3a, D16a, D648). Shape.Build records the
+// shape and materialises it with the bulk builder; BuildWith replays the
+// recorded writes into the graph of a store-backed constructor (the paged
+// engine's in-memory mode, paged.OpenInMemory), one implicit transaction per
+// write. Parity then compares the bulk-built graph with the replayed one for
+// fixed seeds, through the fallible read API only: Order, Size, every node's out-neighbours with their
 // weights and multiplicities, and the exact node-key set of the paged store.
 
 import (
@@ -23,6 +23,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -58,13 +59,7 @@ func buildOn(t *testing.T, s Shape[int, int64], newGraph GraphConstructor[int, i
 	if err != nil {
 		t.Fatalf("BuildWith(%s): %v", s.Name(), err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := g.CloseCtx(ctx); err != nil {
-			t.Errorf("Close(%s): %v", s.Name(), err)
-		}
-	})
+	lpgtest.Own(t, g)
 	return g
 }
 
@@ -179,28 +174,32 @@ func assertPagedKeys(t *testing.T, g *lpg.Graph[int, int64], first int, order ui
 	}
 }
 
-// TestPaged_ShapeParity builds every catalogue shape on lpg.New and on the
-// paged engine and asserts the two graphs are equal: Order, Size, every edge
-// with its weight and multiplicity, and the paged store's exact key set.
+// TestPaged_ShapeParity builds every catalogue shape through Shape.Build (the
+// recording constructor materialised by the bulk builder) and through
+// BuildWith on the paged engine (the recorded writes replayed one implicit
+// transaction at a time, the insertion path every shape used before task
+// 3532) and asserts the two graphs are equal: Order, Size, every edge with its
+// weight and multiplicity, and both stores' exact key sets.
 func TestPaged_ShapeParity(t *testing.T) {
 	t.Parallel()
 	for _, c := range parityCatalogue() {
 		t.Run(c.shape.Name(), func(t *testing.T) {
 			t.Parallel()
-			mem := buildOn(t, c.shape, newLPG[int, int64])
+			mem := buildBulk(t, c.shape)
 			pgd := buildOn(t, c.shape, newPagedGraph)
 			if got, want := mustOrder(t, pgd), mustOrder(t, mem); got != want {
-				t.Fatalf("Order: paged %d, lpg.New %d", got, want)
+				t.Fatalf("Order: replayed %d, bulk %d", got, want)
 			}
 			if got, want := mustSize(t, pgd), mustSize(t, mem); got != want {
-				t.Fatalf("Size: paged %d, lpg.New %d", got, want)
+				t.Fatalf("Size: replayed %d, bulk %d", got, want)
 			}
 			got, want := adjacencyOf(t, pgd, c.first), adjacencyOf(t, mem, c.first)
 			if !slices.Equal(got, want) {
-				t.Fatalf("adjacency differs:\n--- paged ---\n%s\n--- lpg.New ---\n%s",
+				t.Fatalf("adjacency differs:\n--- replayed ---\n%s\n--- bulk ---\n%s",
 					strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 			assertPagedKeys(t, pgd, c.first, mustOrder(t, mem))
+			assertPagedKeys(t, mem, c.first, mustOrder(t, pgd))
 		})
 	}
 }
@@ -231,7 +230,7 @@ func (foreignShape) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 }
 
 // TestBuildWith_Contract covers BuildWith's refusals and its failure path: a
-// foreign Shape is refused rather than built on lpg.New, a nil constructor is
+// foreign Shape is refused rather than built on the default graph, a nil constructor is
 // refused, a constructor error is returned, and a failed build closes the
 // graph it constructed and returns no graph.
 func TestBuildWith_Contract(t *testing.T) {
@@ -244,7 +243,7 @@ func TestBuildWith_Contract(t *testing.T) {
 		cfg      adjlist.Config
 		wantErr  error
 	}{
-		{name: "foreign shape", shape: foreignShape{}, newGraph: newLPG[int, int64], wantErr: ErrConstructorUnsupported},
+		{name: "foreign shape", shape: foreignShape{}, newGraph: newGraph[int, int64], wantErr: ErrConstructorUnsupported},
 		{name: "constructor error", shape: Path(3), wantErr: boom,
 			newGraph: func(adjlist.Config) (*lpg.Graph[int, int64], error) { return nil, boom }},
 	}
@@ -260,25 +259,44 @@ func TestBuildWith_Contract(t *testing.T) {
 			}
 		})
 	}
-	t.Run("failed build closes its graph", func(t *testing.T) {
+	t.Run("invalid shape opens no graph", func(t *testing.T) {
 		t.Parallel()
-		// SBM validates its matrix inside the build, after the constructor
-		// opened the store.
-		var built *lpg.Graph[int, int64]
+		// SBM validates its matrix while recording, before any graph is
+		// constructed.
+		called := false
 		capture := func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g, err := newPagedGraph(cfg)
-			built = g
-			return g, err
+			called = true
+			return newPagedGraph(cfg)
 		}
 		g, err := BuildWith(SBM([]int{2, 2}, [][]int{{50}}, 1), capture, adjlist.Config{})
 		if !errors.Is(err, ErrSBMBlockMismatch) || g != nil {
 			t.Fatalf("BuildWith = (%p, %v), want (nil, ErrSBMBlockMismatch)", g, err)
 		}
+		if called {
+			t.Fatal("the constructor was called for a shape that failed validation")
+		}
+	})
+	t.Run("failed replay closes its graph", func(t *testing.T) {
+		t.Parallel()
+		var built *lpg.Graph[int, int64]
+		capture := func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newPagedGraph(cfg)
+			if err == nil {
+				// The validator refuses SBM's block_id property.
+				g.SetValidator(refuseProps{})
+			}
+			built = g
+			return g, err
+		}
+		g, err := BuildWith(SBM([]int{2, 2}, [][]int{{50, 10}, {10, 50}}, 1), capture, adjlist.Config{})
+		if !errors.Is(err, errRefusedProp) || g != nil {
+			t.Fatalf("BuildWith = (%p, %v), want (nil, errRefusedProp)", g, err)
+		}
 		if built == nil {
 			t.Fatal("the constructor was not called")
 		}
 		if _, err := built.Order(context.Background()); err == nil {
-			t.Fatal("the graph of a failed build is still open")
+			t.Fatal("the graph of a failed replay is still open")
 		}
 	})
 	t.Run("nil constructor", func(t *testing.T) {
@@ -288,6 +306,14 @@ func TestBuildWith_Contract(t *testing.T) {
 		}
 	})
 }
+
+// errRefusedProp is the error of [refuseProps].
+var errRefusedProp = errors.New("test: property refused")
+
+// refuseProps is a schema validator that refuses every property write.
+type refuseProps struct{}
+
+func (refuseProps) Validate(string, lpg.PropertyValue) error { return errRefusedProp }
 
 // renderValue renders a property value canonically for comparison: its kind
 // and its exact value (a float by its bits, so NaN and -0 compare exactly; a
@@ -423,10 +449,11 @@ func assertStoreHasLabelsAndProps(t *testing.T, g *lpg.Graph[int, int64], first 
 	}
 }
 
-// TestPaged_ShapeLabelPropertyParity builds every catalogue shape on lpg.New
-// and on the paged engine and asserts equal node labels, node properties and
-// per-pair edge properties, read through the error-returning readers; on the
-// paged graph it also proves the labels and properties are in the store
+// TestPaged_ShapeLabelPropertyParity builds every catalogue shape through
+// Shape.Build (bulk) and through BuildWith on the paged engine (replay) and
+// asserts equal node labels, node properties and
+// per-pair edge properties, read through the error-returning readers; on both
+// graphs it also proves the labels and properties are in the store
 // (D563). The shapes
 // that set labels (Petersen, Dodecahedral, Goldner-Harary, Moser spindle,
 // Kneser, Lengauer-Tarjan) and properties (SBM, planted partition, RGG, LFR)
@@ -436,14 +463,15 @@ func TestPaged_ShapeLabelPropertyParity(t *testing.T) {
 	for _, c := range parityCatalogue() {
 		t.Run(c.shape.Name(), func(t *testing.T) {
 			t.Parallel()
-			mem := buildOn(t, c.shape, newLPG[int, int64])
+			mem := buildBulk(t, c.shape)
 			pgd := buildOn(t, c.shape, newPagedGraph)
 			got, want := labelsAndPropsOf(t, pgd, c.first), labelsAndPropsOf(t, mem, c.first)
 			if !slices.Equal(got, want) {
-				t.Fatalf("labels/properties differ:\n--- paged ---\n%s\n--- lpg.New ---\n%s",
+				t.Fatalf("labels/properties differ:\n--- replayed ---\n%s\n--- bulk ---\n%s",
 					strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 			assertStoreHasLabelsAndProps(t, pgd, c.first)
+			assertStoreHasLabelsAndProps(t, mem, c.first)
 		})
 	}
 }
@@ -493,7 +521,8 @@ func expectedAdversarial(t *testing.T, g *lpg.Graph[int, int64], keys []int, tim
 
 // TestPaged_AdversarialPropsParity applies ApplyAdversarialProps (every kind:
 // int, float with NaN and infinities, string, bytes, time, bool) to shapes
-// built on lpg.New and on the paged engine. On each engine every node and
+// built through BuildWith on the fixture constructor and on a separately
+// configured paged engine. On each engine every node and
 // every pair must hold exactly what the documented bucket rule writes (pair
 // values depend on the engine's Neighbours order). Both constructors run the
 // paged engine since the in-memory engine was retired (task 3532); the
@@ -517,7 +546,7 @@ func TestPaged_AdversarialPropsParity(t *testing.T) {
 				newGraph GraphConstructor[int, int64]
 				timeOK   func(time.Time) bool
 			}{
-				{"lpg.New", newLPG[int, int64], func(time.Time) bool { return true }},
+				{"fixture", newGraph[int, int64], storeTimeRange},
 				{"paged", newPagedGraph, storeTimeRange},
 			}
 			for _, e := range engines {
@@ -585,17 +614,59 @@ func TestPaged_StoreRefusesOutOfRangeTime(t *testing.T) {
 	}
 }
 
-// closedGraph returns an empty [int, int64] graph that is already closed:
-// every write to it fails with lpg.ErrClosed, which is how the error-path
-// tests make a build helper's write fail.
-func closedGraph(t *testing.T) *lpg.Graph[int, int64] {
+// closedGraph returns a recorder whose every write fails with lpg.ErrClosed,
+// as a closed graph's would: the error-path tests make a build helper's write
+// fail through it.
+func closedGraph(t *testing.T) *recorder[int, int64] {
 	t.Helper()
-	g, err := newGraph[int, int64](adjlist.Config{})
+	r, err := newRecorder[int, int64](adjlist.Config{})
 	if err != nil {
-		t.Fatalf("newGraph: %v", err)
+		t.Fatalf("newRecorder: %v", err)
 	}
-	if err := g.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	r.fail = lpg.ErrClosed
+	return r
+}
+
+// testRecorder returns an empty recorder for a test that drives a build
+// helper directly.
+func testRecorder(t *testing.T) *recorder[int, int64] {
+	t.Helper()
+	r, err := newRecorder[int, int64](adjlist.Config{})
+	if err != nil {
+		t.Fatalf("newRecorder: %v", err)
 	}
+	return r
+}
+
+// recordedArcs returns the arcs s records, as (source key, target key) pairs
+// in insertion order, without materialising a graph.
+func recordedArcs(t *testing.T, s Shape[int, int64]) [][2]int {
+	t.Helper()
+	rs, ok := s.(interface {
+		record(adjlist.Config) (*recorder[int, int64], error)
+	})
+	if !ok {
+		t.Fatalf("%s: %T records nothing", s.Name(), s)
+	}
+	r, err := rs.record(defaultCfg)
+	if err != nil {
+		t.Fatalf("%s: record: %v", s.Name(), err)
+	}
+	out := make([][2]int, len(r.edges))
+	for i, e := range r.edges {
+		out[i] = [2]int{r.nodes[e.src].key, r.nodes[e.dst].key}
+	}
+	return out
+}
+
+// buildBulk builds s through Shape.Build (the recording constructor and the
+// bulk builder) and registers the graph's Close with t.
+func buildBulk(t *testing.T, s Shape[int, int64]) *lpg.Graph[int, int64] {
+	t.Helper()
+	g, err := s.Build(adjlist.Config{})
+	if err != nil {
+		t.Fatalf("Build(%s): %v", s.Name(), err)
+	}
+	lpgtest.Own(t, g)
 	return g
 }

@@ -401,28 +401,26 @@ func TestTrees_PruferTree_Distribution(t *testing.T) {
 		counts[i] = make([]int, n)
 	}
 	for seed := uint64(0); seed < trials; seed++ {
-		g, err := PruferTree(n, seed).Build(defaultCfg)
-		lpgtest.Own(t, g)
-		if err != nil {
-			t.Fatalf("seed=%d: Build: %v", seed, err)
-		}
+		// The generator's output is read from its recording: building
+		// and closing 10 000 graphs would test the store, not the
+		// distribution (TestPaged_ShapeParity proves a recording
+		// materialises to the same graph).
+		arcs := recordedArcs(t, PruferTree(n, seed))
 		// Count each undirected edge once via the canonical (u<v)
 		// ordering: the trees-family Build emits a single directed
-		// entry per edge, so iterating Neighbours and applying the
-		// min/max canonicalisation recovers the undirected set.
+		// entry per edge, so applying the min/max canonicalisation
+		// recovers the undirected set.
 		seen := make(map[[2]int]bool, n-1)
-		for u := 0; u < n; u++ {
-			for v := range mustNeighbours(t, g, u) {
-				a, b := u, v
-				if a > b {
-					a, b = b, a
-				}
-				if seen[[2]int{a, b}] {
-					continue
-				}
-				seen[[2]int{a, b}] = true
-				counts[a][b]++
+		for _, arc := range arcs {
+			a, b := arc[0], arc[1]
+			if a > b {
+				a, b = b, a
 			}
+			if seen[[2]int{a, b}] {
+				continue
+			}
+			seen[[2]int{a, b}] = true
+			counts[a][b]++
 		}
 		if len(seen) != n-1 {
 			t.Fatalf("seed=%d: tree has %d unique edges, want %d", seed, len(seen), n-1)

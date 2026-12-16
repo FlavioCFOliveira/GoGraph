@@ -72,7 +72,7 @@ import (
 // helpers (Name, Knobs, Build) carry the exact same semantics.
 type treesBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -85,12 +85,18 @@ func (s treesBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s treesBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [treesBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s treesBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s treesBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // BalancedBinary returns a Shape that builds the perfect (a.k.a.
@@ -124,7 +130,7 @@ func BalancedBinary(depth int) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.balanced-binary",
 		knobs: []Knob{{Name: "depth", Min: 0, Max: 20, Default: 3}},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -137,7 +143,7 @@ func BalancedBinary(depth int) Shape[int, int64] {
 // buildBalancedBinary interns nodes 0..2^(d+1)-2 in g and inserts the
 // N-1 parent edges in ascending child order. The first AddEdge error
 // short-circuits the loop.
-func buildBalancedBinary(g *lpg.Graph[int, int64], depth int) error {
+func buildBalancedBinary(g *recorder[int, int64], depth int) error {
 	n := (1 << (depth + 1)) - 1
 	err := addNodesRange(g, n)
 	for i := 1; i < n && err == nil; i++ {
@@ -187,7 +193,7 @@ func CompleteKAry(k, depth int) Shape[int, int64] {
 			{Name: "k", Min: 1, Max: 10, Default: 3},
 			{Name: "depth", Min: 0, Max: 12, Default: 2},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -203,7 +209,7 @@ func CompleteKAry(k, depth int) Shape[int, int64] {
 // The k == 1 case produces a chain of d+1 nodes. The k >= 2 case
 // uses the canonical (k^(d+1) - 1) / (k - 1) closed form. The first
 // AddEdge error short-circuits the loop.
-func buildCompleteKAry(g *lpg.Graph[int, int64], k, depth int) error {
+func buildCompleteKAry(g *recorder[int, int64], k, depth int) error {
 	n := completeKAryOrder(k, depth)
 	err := addNodesRange(g, n)
 	if k == 0 {
@@ -276,7 +282,7 @@ func PruferTree(n int, seed uint64) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.prufer",
 		knobs: []Knob{{Name: "n", Min: 2, Max: 5000, Default: 10}},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -295,7 +301,7 @@ func PruferTree(n int, seed uint64) Shape[int, int64] {
 // remaining sequence. The first AddEdge error short-circuits every
 // stage; the per-stage helpers keep the cyclomatic complexity of
 // the top-level Build closure within the project lint budget.
-func buildPruferTree(g *lpg.Graph[int, int64], n int, seed uint64) error {
+func buildPruferTree(g *recorder[int, int64], n int, seed uint64) error {
 	err := addNodesRange(g, n)
 	switch {
 	case err != nil, n < 2:
@@ -367,7 +373,7 @@ func smallestLeaf(degree []int, from int) int {
 // err short-circuits the loop on the first AddEdge failure; the
 // caller is responsible for closing the final edge between the
 // two remaining leaves via [addFinalPruferEdge].
-func addPruferDecodedEdges(g *lpg.Graph[int, int64], seq, degree []int) error {
+func addPruferDecodedEdges(g *recorder[int, int64], seq, degree []int) error {
 	var err error
 	leaf := smallestLeaf(degree, 0)
 	for i := 0; i < len(seq) && err == nil; i++ {
@@ -389,7 +395,7 @@ func addPruferDecodedEdges(g *lpg.Graph[int, int64], seq, degree []int) error {
 // the decoding loop has consumed the entire sequence. A linear
 // scan of degree recovers their indices; the helper is
 // allocation-free.
-func addFinalPruferEdge(g *lpg.Graph[int, int64], degree []int) error {
+func addFinalPruferEdge(g *recorder[int, int64], degree []int) error {
 	a, b := -1, -1
 	for v := 0; v < len(degree); v++ {
 		if degree[v] != 1 {
@@ -480,7 +486,7 @@ func Caterpillar(spine int, leafDist []int) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.caterpillar",
 		knobs: []Knob{{Name: "spine", Min: 1, Max: 1000, Default: 3}},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -493,7 +499,7 @@ func Caterpillar(spine int, leafDist []int) Shape[int, int64] {
 // buildCaterpillar interns the spine + sum(leafDist) nodes of the
 // caterpillar and inserts its N-1 edges in the order documented at
 // Caterpillar. The first AddEdge error short-circuits every loop.
-func buildCaterpillar(g *lpg.Graph[int, int64], spine int, leafDist []int) error {
+func buildCaterpillar(g *recorder[int, int64], spine int, leafDist []int) error {
 	total := spine
 	for _, l := range leafDist {
 		total += l
@@ -551,7 +557,7 @@ func Spider(legs, legLen int) Shape[int, int64] {
 			{Name: "legs", Min: 1, Max: 100, Default: 3},
 			{Name: "legLen", Min: 1, Max: 100, Default: 2},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -564,7 +570,7 @@ func Spider(legs, legLen int) Shape[int, int64] {
 // buildSpider interns the 1 + legs*legLen nodes of S(legs, legLen)
 // and inserts its N-1 edges in the order documented at Spider. The
 // first AddEdge error short-circuits every loop.
-func buildSpider(g *lpg.Graph[int, int64], legs, legLen int) error {
+func buildSpider(g *recorder[int, int64], legs, legLen int) error {
 	err := addNodesRange(g, 1+legs*legLen)
 	for j := 0; j < legs && err == nil; j++ {
 		base := 1 + j*legLen
@@ -626,7 +632,7 @@ func Lobster(depths []int) Shape[int, int64] {
 	copy(owned, depths)
 	return treesBase{
 		name: "trees.lobster",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -639,7 +645,7 @@ func Lobster(depths []int) Shape[int, int64] {
 // buildLobster interns the len(depths) + sum(depths) nodes of the
 // lobster and inserts its N-1 edges in the order documented at
 // Lobster. The first AddEdge error short-circuits every loop.
-func buildLobster(g *lpg.Graph[int, int64], depths []int) error {
+func buildLobster(g *recorder[int, int64], depths []int) error {
 	spine := len(depths)
 	total := spine
 	for _, d := range depths {

@@ -1,12 +1,15 @@
 package shapegen
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ErrNoCodec is returned by the default graph constructor for a key or weight
@@ -14,11 +17,28 @@ import (
 // caller-supplied constructor.
 var ErrNoCodec = errors.New("shapegen: no codec for the graph's key or weight type")
 
+// Fixture store sizing (sprint 382 task 3532, decisions D648 and sprint
+// comment 669): a test fixture needs neither the default 64 MiB page cache
+// nor the default 16 MiB WAL buffer. The smallest sizes cut each open graph's
+// memory to about a quarter.
+const (
+	// fixturePageCacheBytes is the page cache of a fixture graph.
+	fixturePageCacheBytes int64 = 4 << 20
+)
+
+// fixtureOptions returns the paged-engine options of a fixture graph: the
+// page cache [fixturePageCacheBytes] and the smallest WAL buffer
+// (wal.MinBufferBytes); every other field selects its default.
+func fixtureOptions() *paged.Options {
+	return &paged.Options{PageCacheBytes: fixturePageCacheBytes, WALBufferBytes: wal.MinBufferBytes}
+}
+
 // newGraph returns an empty graph over the paged engine's in-memory mode
-// ([lpg.New]) for the key and weight types the catalogue builds: keys string,
-// int, int64 or uint64; weights int64, int, float64, float32, or struct{}
-// (weightless). cfg.Weightless is honoured for a weight type with a codec.
-// The caller owns the graph and must close it.
+// ([paged.OpenInMemory] with [fixtureOptions]) for the key and weight types
+// the catalogue builds: keys string, int, int64 or uint64; weights int64,
+// int, float64, float32, or struct{} (weightless). cfg.Weightless is honoured
+// for a weight type with a codec. The caller owns the graph and must close
+// it.
 func newGraph[N comparable, W any](cfg adjlist.Config) (*lpg.Graph[N, W], error) {
 	keys, ok := keyCodec[N]()
 	if !ok {
@@ -31,7 +51,17 @@ func newGraph[N comparable, W any](cfg adjlist.Config) (*lpg.Graph[N, W], error)
 	if cfg.Weightless {
 		weights = nil
 	}
-	return lpg.New[N, W](lpg.Config{Weightless: weights == nil}, keys, weights)
+	ctx := context.Background()
+	pg, err := paged.OpenInMemory[N, W](ctx,
+		paged.Config[N, W]{Codec: keys, WeightCodec: weights, Weightless: weights == nil}, fixtureOptions())
+	if err != nil {
+		return nil, err
+	}
+	g, err := lpg.NewWithBackend[N, W](pg)
+	if err != nil {
+		return nil, errors.Join(err, pg.Close(ctx))
+	}
+	return g, nil
 }
 
 // keyCodec returns the codec of key type N, and false when there is none.
@@ -73,11 +103,4 @@ func weightCodec[W any]() (codec.WeightCodec[W], bool) {
 	}
 	w, ok := c.(codec.WeightCodec[W])
 	return w, ok
-}
-
-// closeOnError closes g when *err is non-nil, joining the close error.
-func closeOnError[N comparable, W any](g *lpg.Graph[N, W], err *error) {
-	if *err != nil && g != nil {
-		*err = errors.Join(*err, g.Close())
-	}
 }

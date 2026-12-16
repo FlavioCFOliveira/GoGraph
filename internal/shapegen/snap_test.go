@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSNAP_RegistryHasCanonicalDatasets pins the three SNAP entries
@@ -92,6 +94,7 @@ func TestSNAP_ParseHandCraftedArchive(t *testing.T) {
 		"4\t1\n"
 	path := writeGzipFixture(t, "hand.txt.gz", body)
 	g, err := parseSNAPArchive(path)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("parseSNAPArchive: %v", err)
 	}

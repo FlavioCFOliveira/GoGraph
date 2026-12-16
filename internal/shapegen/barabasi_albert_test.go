@@ -321,11 +321,11 @@ func TestRandom_BarabasiAlbert_PowerLawExponent(t *testing.T) {
 	passes := 0
 	for s := uint64(0); s < seeds; s++ {
 		g, err := BarabasiAlbert(n, m0, 0xBA0000+s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", s, err)
 		}
 		degHist := degreeHistogram(t, g)
+		lpgtest.Close(t, g)
 		gamma, ok := fitPowerLawExponentCCDF(degHist, n, kMin)
 		if !ok {
 			t.Logf("seed=%d: CCDF power-law fit skipped (insufficient tail bins)", s)

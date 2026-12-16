@@ -1,4 +1,4 @@
-package csrfile
+package csrfile_test
 
 import (
 	"bytes"
@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
@@ -123,16 +125,16 @@ func (st identityStore) tokens(t *testing.T, rel bool, names []string) []uint32 
 	return out
 }
 
-// identityPair exports st through ExportFromStore and through
-// WriteToFile(storecsr.Build) with the same snapshot and filter, and fails t
+// identityPair exports st through csrfile.ExportFromStore and through
+// csrfile.WriteToFile(storecsr.Build) with the same snapshot and filter, and fails t
 // unless the two files and headers are byte-identical.
 func identityPair[W any](t *testing.T, st identityStore, labels, types []uint32,
-	exportDec WeightDecoder[W], buildDec storecsr.WeightDecoder[W]) {
+	exportDec csrfile.WeightDecoder[W], buildDec storecsr.WeightDecoder[W]) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	pe, pw := filepath.Join(dir, "export.csr"), filepath.Join(dir, "write.csr")
-	he, err := ExportFromStore(ctx, pe, &StoreExport[W]{
+	he, err := csrfile.ExportFromStore(ctx, pe, &csrfile.StoreExport[W]{
 		Kernel: st.g.Kernel(), Snapshot: st.snap, Weights: st.g.WeightEncoding(),
 		Decoder: exportDec, Labels: labels, Types: types,
 	})
@@ -153,7 +155,7 @@ func identityPair[W any](t *testing.T, st identityStore, labels, types []uint32,
 		t.Fatalf("storecsr.Build: %v", err)
 	}
 	defer c.Release()
-	hw, err := WriteToFile(pw, c)
+	hw, err := csrfile.WriteToFile(pw, c)
 	if err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
@@ -173,8 +175,8 @@ func identityPair[W any](t *testing.T, st identityStore, labels, types []uint32,
 	}
 }
 
-// TestExportFromStoreIdentity proves ExportFromStore is byte-identical to
-// WriteToFile of the storecsr.Build projection of the same snapshot and
+// TestExportFromStoreIdentity proves csrfile.ExportFromStore is byte-identical to
+// csrfile.WriteToFile of the storecsr.Build projection of the same snapshot and
 // filter, across shapes (multigraph, self-loops, a run above the ordering
 // cutoffs, negative weights, empty), weight modes (D18 copy, record weights,
 // weightless store, weighted store projected without weights) and label/type
@@ -216,7 +218,7 @@ func TestExportFromStoreIdentity(t *testing.T) {
 					labels := st.tokens(t, false, f.labels)
 					types := st.tokens(t, true, f.types)
 					if mode.weighted {
-						identityPair(t, st, labels, types, WeightDecoder[int64](int64Dec), buildDec)
+						identityPair(t, st, labels, types, csrfile.WeightDecoder[int64](int64Dec), buildDec)
 					}
 					identityPair[struct{}](t, st, labels, types, nil, nil)
 				})

@@ -289,7 +289,6 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 	betaPasses := 0
 	for s := uint64(0); s < seeds; s++ {
 		g, err := LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 0xCAFE0000+s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
@@ -304,6 +303,7 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 			t.Logf("seed=%d: MLE gamma fit skipped (insufficient tail samples)", s)
 		}
 		comSizeHist, _ := lfrCommunitySizeHistogram(t, g)
+		lpgtest.Close(t, g)
 		beta, ok := fitTruncatedPowerLawMLE(comSizeHist, minCom, maxCom)
 		if ok {
 			t.Logf("seed=%d: beta_hat = %.3f (target %.3f, |diff| = %.3f)", s, beta, betaTarget, math.Abs(beta-betaTarget))
@@ -433,11 +433,11 @@ func TestRandom_LFR_MixingFraction_Soak(t *testing.T) {
 	var totalEdges, totalInter int
 	for s := uint64(0); s < seeds; s++ {
 		g, err := LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 0xCAFE1000+s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
 		edges, inter := lfrCountInterEdges(t, g, n)
+		lpgtest.Close(t, g)
 		totalEdges += edges
 		totalInter += inter
 		t.Logf("seed=%d: edges=%d inter=%d frac=%.4f", s, edges, inter, float64(inter)/float64(edges))

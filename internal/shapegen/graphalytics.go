@@ -494,11 +494,10 @@ func parseGraphalyticsEdgeList(root, name string) (_ *lpg.Graph[int64, struct{}]
 		return nil, fmt.Errorf("shapegen: open %s: %w", ePath, err)
 	}
 	defer func() { _ = ef.Close() }()
-	g, err := newGraph[int64, struct{}](adjlist.Config{})
+	g, err := newRecorder[int64, struct{}](adjlist.Config{})
 	if err != nil {
 		return nil, err
 	}
-	defer closeOnError(g, &err)
 	// Vertices.
 	vs := bufio.NewScanner(vf)
 	vs.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -545,5 +544,5 @@ func parseGraphalyticsEdgeList(root, name string) (_ *lpg.Graph[int64, struct{}]
 	if err := es.Err(); err != nil {
 		return nil, fmt.Errorf("shapegen: scan %s: %w", ePath, err)
 	}
-	return g, nil
+	return g.bulkGraph(adjlist.Config{})
 }

@@ -16,6 +16,7 @@ package lpgtest
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"testing"
 	"time"
@@ -28,27 +29,46 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // CloseTimeout bounds the Close each graph runs at the end of its test.
 const CloseTimeout = 30 * time.Second
 
-// New returns lpg.New(cfg, keys, weights), failing tb on error, and registers
-// its CloseCtx (bounded by [CloseTimeout]) with tb.Cleanup, so the engine's
-// goroutines are gone before goleak checks.
+// PageCacheBytes is the page cache of a test graph whose lpg.Config leaves
+// it zero (sprint 382 task 3532, decision D648): a test graph needs neither
+// the engine's 64 MiB default nor, with the smallest WAL buffer
+// (wal.MinBufferBytes, sprint comment 669), more than a few MiB of memory.
+const PageCacheBytes int64 = 4 << 20
+
+// New returns a graph over the paged engine's in-memory mode configured by
+// cfg — the graph lpg.NewCtx(cfg, keys, weights) returns, but with a
+// [PageCacheBytes] page cache when cfg.PageCacheBytes is zero and the
+// smallest WAL buffer — failing tb on error, and registers its CloseCtx
+// (bounded by [CloseTimeout]) with tb.Cleanup, so the engine's goroutines are
+// gone before goleak checks.
 func New[N comparable, W any](tb testing.TB, cfg lpg.Config, keys codec.Codec[N], weights codec.WeightCodec[W]) *lpg.Graph[N, W] {
 	tb.Helper()
-	g, err := lpg.NewCtx[N, W](context.Background(), cfg, keys, weights)
-	if err != nil {
-		tb.Fatalf("lpg.NewCtx: %v", err)
+	if cfg.PageCacheBytes == 0 {
+		cfg.PageCacheBytes = PageCacheBytes
 	}
-	tb.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), CloseTimeout)
-		defer cancel()
-		if err := g.CloseCtx(ctx); err != nil {
-			tb.Errorf("lpg.Graph.CloseCtx: %v", err)
-		}
-	})
+	ctx := context.Background()
+	pg, err := paged.OpenInMemory[N, W](ctx, paged.Config[N, W]{Codec: keys, WeightCodec: weights, Weightless: cfg.Weightless},
+		&paged.Options{
+			PageCacheBytes:    cfg.PageCacheBytes,
+			MemoryBudgetBytes: cfg.MemoryBudgetBytes,
+			PageSize:          cfg.PageSize,
+			EvictionReserve:   cfg.EvictionReserve,
+			WALBufferBytes:    wal.MinBufferBytes,
+		})
+	if err != nil {
+		tb.Fatalf("paged.OpenInMemory: %v", err)
+	}
+	g, err := lpg.NewWithBackend[N, W](pg)
+	if err != nil {
+		tb.Fatalf("lpg.NewWithBackend: %v", errors.Join(err, pg.Close(ctx)))
+	}
+	Own(tb, g)
 	return g
 }
 
@@ -90,18 +110,34 @@ func StringWeightless(tb testing.TB) *lpg.Graph[string, struct{}] {
 
 // Own registers g's CloseCtx (bounded by [CloseTimeout]) with tb.Cleanup, for
 // a graph built elsewhere (a shape generator, a reader). A nil g is ignored, so
-// it may be called before the constructor's error is checked.
+// it may be called before the constructor's error is checked. The registered
+// cleanup drops its reference to g once it has run (see cleanupDropping).
 func Own[N comparable, W any](tb testing.TB, g *lpg.Graph[N, W]) {
 	tb.Helper()
 	if g == nil {
 		return
 	}
-	tb.Cleanup(func() {
+	cleanupDropping(tb, g, func(g *lpg.Graph[N, W]) {
 		ctx, cancel := context.WithTimeout(context.Background(), CloseTimeout)
 		defer cancel()
 		if err := g.CloseCtx(ctx); err != nil {
 			tb.Errorf("lpg.Graph.CloseCtx: %v", err)
 		}
+	})
+}
+
+// cleanupDropping registers fn(v) with tb.Cleanup without the registered
+// function keeping v reachable once it has run. The testing package keeps a
+// finished parallel subtest, and the backing array of its cleanup list, until
+// the parent test ends; a cleanup that captured v directly kept every closed
+// graph of a parent's subtests (and its WAL buffer) in the heap until then —
+// 4 GB of closed stores in internal/shapegen (sprint 382 task 3532).
+func cleanupDropping[T any](tb testing.TB, v *T, fn func(*T)) {
+	h := &v
+	tb.Cleanup(func() {
+		x := *h
+		*h = nil
+		fn(x)
 	})
 }
 
@@ -277,7 +313,7 @@ func buildCSR[N comparable, W any](tb testing.TB, pg *paged.Graph[N, W], v *page
 	if err != nil {
 		tb.Fatalf("lpgtest: storecsr.Build: %v", err)
 	}
-	tb.Cleanup(c.Release)
+	cleanupDropping(tb, c, func(c *csr.CSR[W]) { c.Release() })
 	return c
 }
 

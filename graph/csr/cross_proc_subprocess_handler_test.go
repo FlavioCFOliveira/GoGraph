@@ -1,4 +1,4 @@
-package csr
+package csr_test
 
 import (
 	"cmp"
@@ -12,11 +12,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
 )
 
+// The handler lives in the external test package: internal/shapegen imports
+// store/bulk, which imports graph/csr, so an in-package test of csr cannot
+// import shapegen (import cycle).
 func init() {
 	// Register the child handler before subproc.Dispatch() is called from
 	// TestMain. The handler builds BarabasiAlbert(1000, 3, 42), converts it
@@ -40,7 +44,7 @@ func init() {
 			fmt.Printf("csr-build-sha256: adjacency: %v\n", err)
 			return 1
 		}
-		c := BuildFromAdjList(a)
+		c := csr.BuildFromAdjList(a)
 
 		vh := sha256Uint64Slice(c.VerticesSlice())
 		eh := sha256NodeIDSlice(c.EdgesSlice())
@@ -89,8 +93,7 @@ func sha256NodeIDSlice(s []graph.NodeID) string {
 // weight). The paged engine allocates node and relationship ids per
 // transaction stream, so two builds of one shape hold the same keys and
 // relationships under different ids; the key order is what is deterministic.
-// The external test's sortedAdjList is the same copy (it cannot share this
-// in-package helper).
+// cross_process_byte_equal_test.go's sortedAdjList is the same copy.
 func shapeAdjList(g *lpg.Graph[int, int64]) (*adjlist.AdjList[int, int64], error) {
 	ctx := context.Background()
 	v, err := g.View(ctx)

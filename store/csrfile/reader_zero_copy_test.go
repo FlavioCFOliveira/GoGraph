@@ -1,10 +1,12 @@
-package csrfile
+package csrfile_test
 
 import (
 	"path/filepath"
 	"sort"
 	"testing"
 	"unsafe"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -15,7 +17,7 @@ import (
 //  1. The edges slice returned by Reader.Edges() aliases the mmap region
 //     directly (no copy).
 //  2. The neighbour list for every node matches the in-memory CSR.
-//  3. A second Open produces identical results.
+//  3. A second csrfile.Open produces identical results.
 //  4. Reader.Close returns no error.
 func TestReader_ZeroCopyRoundTrip(t *testing.T) {
 	t.Parallel()
@@ -24,14 +26,14 @@ func TestReader_ZeroCopyRoundTrip(t *testing.T) {
 	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(10, 10, false)))
 
 	path := filepath.Join(t.TempDir(), "grid.csr")
-	if _, err := WriteToFile[int64](path, c); err != nil {
+	if _, err := csrfile.WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
 
 	openAndVerify := func(label string) {
-		r, err := Open(path)
+		r, err := csrfile.Open(path)
 		if err != nil {
-			t.Fatalf("[%s] Open: %v", label, err)
+			t.Fatalf("[%s] csrfile.Open: %v", label, err)
 		}
 		defer func() {
 			if err := r.Close(); err != nil {
@@ -41,10 +43,10 @@ func TestReader_ZeroCopyRoundTrip(t *testing.T) {
 
 		// 1. Check that the edges data pointer lies within the mmap region.
 		edgesSlice := r.Edges()
-		if len(edgesSlice) > 0 && len(r.mm) > 0 {
-			edgePtr := uintptr(unsafe.Pointer(&edgesSlice[0])) //nolint:gosec // intentional: verifying mmap aliasing
-			mmBase := uintptr(unsafe.Pointer(&r.mm[0]))        //nolint:gosec // intentional: verifying mmap aliasing
-			mmEnd := mmBase + uintptr(len(r.mm))
+		if len(edgesSlice) > 0 && len(csrfile.MappingForTest(r)) > 0 {
+			edgePtr := uintptr(unsafe.Pointer(&edgesSlice[0]))               //nolint:gosec // intentional: verifying mmap aliasing
+			mmBase := uintptr(unsafe.Pointer(&csrfile.MappingForTest(r)[0])) //nolint:gosec // intentional: verifying mmap aliasing
+			mmEnd := mmBase + uintptr(len(csrfile.MappingForTest(r)))
 			if edgePtr < mmBase || edgePtr >= mmEnd {
 				t.Errorf("[%s] edges slice data pointer %x not in mmap [%x, %x)", label, edgePtr, mmBase, mmEnd)
 			}

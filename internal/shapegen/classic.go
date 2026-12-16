@@ -70,7 +70,7 @@ var ErrCycleTooSmall = errors.New("shapegen: cycle requires n >= 3 (undirected) 
 // Build) carry the exact same semantics.
 type classicBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -83,12 +83,18 @@ func (s classicBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s classicBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [classicBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s classicBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s classicBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // classicNodeKnob is the canonical knob for shapes parameterised by a
@@ -129,7 +135,7 @@ func Path(n int) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.path",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -146,7 +152,7 @@ func Path(n int) Shape[int, int64] {
 // explicit if/return after each phase, which would leave dead
 // branches uncovered while the [adjlist.AdjList] contract makes
 // AddNode infallible.
-func buildPath(g *lpg.Graph[int, int64], n int) error {
+func buildPath(g *recorder[int, int64], n int) error {
 	err := addNodesRange(g, n)
 	for i := 0; i < n-1 && err == nil; i++ {
 		err = g.AddEdge(canonicalNode(i), canonicalNode(i+1), unweightedSentinel)
@@ -193,7 +199,7 @@ func Cycle(n int, directed bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.cycle",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			if directed && n < 1 {
 				return nil, fmt.Errorf("%w: directed cycle, got n=%d", ErrCycleTooSmall, n)
 			}
@@ -213,7 +219,7 @@ func Cycle(n int, directed bool) Shape[int, int64] {
 // ascending source order: (0,1), (1,2), ..., (n-2, n-1), (n-1, 0).
 // For n == 1 the loop body runs once and inserts (0, 0). Returning
 // early on the first error keeps the build branch-free.
-func addCycleEdges(g *lpg.Graph[int, int64], n int) error {
+func addCycleEdges(g *recorder[int, int64], n int) error {
 	var err error
 	for i := 0; i < n && err == nil; i++ {
 		err = g.AddEdge(canonicalNode(i), canonicalNode((i+1)%n), unweightedSentinel)
@@ -248,7 +254,7 @@ func Star(n int, outgoing bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.star",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -262,7 +268,7 @@ func Star(n int, outgoing bool) Shape[int, int64] {
 // the star S_n in ascending leaf order. Direction follows the
 // outgoing flag. See buildPath for the rationale behind the combined
 // helper.
-func buildStar(g *lpg.Graph[int, int64], n int, outgoing bool) error {
+func buildStar(g *recorder[int, int64], n int, outgoing bool) error {
 	err := addNodesRange(g, n)
 	for v := 1; v < n && err == nil; v++ {
 		if outgoing {
@@ -304,7 +310,7 @@ func DoubleStar(k1, k2 int) Shape[int, int64] {
 			{Name: "k1", Min: 0, Max: 50_000, Default: 3},
 			{Name: "k2", Min: 0, Max: 50_000, Default: 3},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -323,7 +329,7 @@ func DoubleStar(k1, k2 int) Shape[int, int64] {
 //
 // All three phases share a single err variable so the surrounding
 // Build closure stays branch-free; see buildPath for the rationale.
-func buildDoubleStar(g *lpg.Graph[int, int64], k1, k2 int) error {
+func buildDoubleStar(g *recorder[int, int64], k1, k2 int) error {
 	err := addNodesRange(g, 2+k1+k2)
 	if err == nil {
 		err = g.AddEdge(canonicalNode(0), canonicalNode(1), unweightedSentinel)
@@ -363,7 +369,7 @@ func Complete(n int, directed bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.complete",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -378,7 +384,7 @@ func Complete(n int, directed bool) Shape[int, int64] {
 // (i, j) with i != j in row-major order; the undirected variant
 // iterates every unordered pair {i, j} with i < j. The first error
 // short-circuits both phases.
-func buildComplete(g *lpg.Graph[int, int64], n int, directed bool) error {
+func buildComplete(g *recorder[int, int64], n int, directed bool) error {
 	err := addNodesRange(g, n)
 	if directed {
 		for i := 0; i < n && err == nil; i++ {
@@ -431,7 +437,7 @@ func CompleteBipartite(m, n int) Shape[int, int64] {
 			{Name: "m", Min: 0, Max: 1000, Default: 5},
 			{Name: "n", Min: 0, Max: 1000, Default: 5},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -445,7 +451,7 @@ func CompleteBipartite(m, n int) Shape[int, int64] {
 // every cross-side edge in row-major order: for each left index i
 // in [0, m), for each right index j in [0, n), AddEdge(i, m+j). The
 // first error short-circuits both phases.
-func buildBipartite(g *lpg.Graph[int, int64], m, n int) error {
+func buildBipartite(g *recorder[int, int64], m, n int) error {
 	err := addNodesRange(g, m+n)
 	for i := 0; i < m && err == nil; i++ {
 		for j := 0; j < n && err == nil; j++ {
@@ -486,7 +492,7 @@ func Multipartite(parts []int) Shape[int, int64] {
 	copy(owned, parts)
 	return classicBase{
 		name: "classic.multipartite",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -502,7 +508,7 @@ func Multipartite(parts []int) Shape[int, int64] {
 // groups (i, j) with i < j; the inner loops walk node pairs within
 // those groups in ascending id order. Returning early on the first
 // error keeps the build branch-free.
-func buildMultipartite(g *lpg.Graph[int, int64], parts []int) error {
+func buildMultipartite(g *recorder[int, int64], parts []int) error {
 	offsets := make([]int, len(parts))
 	total := 0
 	for i, p := range parts {

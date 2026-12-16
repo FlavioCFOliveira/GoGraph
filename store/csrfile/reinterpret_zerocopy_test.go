@@ -1,15 +1,17 @@
-package csrfile
+package csrfile_test
 
 import (
 	"path/filepath"
 	"testing"
 	"unsafe"
 
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
-// TestReinterpret_ZeroCopy asserts two properties of [Reinterpret]:
+// TestReinterpret_ZeroCopy asserts two properties of [csrfile.Reinterpret]:
 //
 //  1. AllocsPerRun == 0: the function must not allocate heap memory.
 //  2. The returned slice's data pointer lies within the source buffer —
@@ -17,7 +19,7 @@ import (
 //
 // The test uses [Reader.Edges] (already a zero-copy view of the mmap
 // region) as its input so the pointer-range check verifies that
-// Reinterpret's result still lives inside the mapped file. Content
+// csrfile.Reinterpret's result still lives inside the mapped file. Content
 // correctness and roundtrip semantics are covered by
 // TestReinterpret_Uint64Roundtrip and TestReader_ZeroCopyRoundTrip.
 func TestReinterpret_ZeroCopy(t *testing.T) {
@@ -33,11 +35,11 @@ func TestReinterpret_ZeroCopy(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "reinterpret.csr")
-	if _, err := WriteToFile[int64](path, c); err != nil {
+	if _, err := csrfile.WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
 
-	r, err := Open(path)
+	r, err := csrfile.Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -48,23 +50,23 @@ func TestReinterpret_ZeroCopy(t *testing.T) {
 		t.Fatal("NEdges = 0 in written file")
 	}
 
-	// 1. AllocsPerRun == 0 — Reinterpret must be allocation-free.
-	edgeBytes := r.mm[h.EdgesOffset : h.EdgesOffset+8*h.NEdges]
+	// 1. AllocsPerRun == 0 — csrfile.Reinterpret must be allocation-free.
+	edgeBytes := csrfile.MappingForTest(r)[h.EdgesOffset : h.EdgesOffset+8*h.NEdges]
 	n := testing.AllocsPerRun(100, func() {
-		_ = Reinterpret[uint64](edgeBytes, int(h.NEdges))
+		_ = csrfile.Reinterpret[uint64](edgeBytes, int(h.NEdges))
 	})
 	if n > 0 {
 		t.Errorf("Reinterpret allocs = %v, want 0", n)
 	}
 
 	// 2. The resulting slice's data pointer must lie within the mmap region.
-	got := Reinterpret[uint64](edgeBytes, int(h.NEdges))
+	got := csrfile.Reinterpret[uint64](edgeBytes, int(h.NEdges))
 	if len(got) == 0 {
 		t.Fatal("Reinterpret returned empty slice")
 	}
-	gotPtr := uintptr(unsafe.Pointer(&got[0]))  //nolint:gosec // intentional: verifying zero-copy aliasing
-	mmBase := uintptr(unsafe.Pointer(&r.mm[0])) //nolint:gosec // intentional: verifying zero-copy aliasing
-	mmEnd := mmBase + uintptr(len(r.mm))
+	gotPtr := uintptr(unsafe.Pointer(&got[0]))                       //nolint:gosec // intentional: verifying zero-copy aliasing
+	mmBase := uintptr(unsafe.Pointer(&csrfile.MappingForTest(r)[0])) //nolint:gosec // intentional: verifying zero-copy aliasing
+	mmEnd := mmBase + uintptr(len(csrfile.MappingForTest(r)))
 	if gotPtr < mmBase || gotPtr >= mmEnd {
 		t.Errorf("Reinterpret result data pointer %x not in mmap [%x, %x)",
 			gotPtr, mmBase, mmEnd)

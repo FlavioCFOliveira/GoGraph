@@ -87,7 +87,7 @@ import (
 // carry the exact same semantics across families.
 type rggBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -100,12 +100,18 @@ func (s rggBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s rggBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [rggBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s rggBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s rggBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // RGG returns a Shape that builds a random geometric graph on n
@@ -191,7 +197,7 @@ func RGG(n, radiusPercent, dim int, seed uint64) Shape[int, int64] {
 			{Name: "r", Min: 0, Max: 100, Default: 30},
 			{Name: "dim", Min: 2, Max: 3, Default: 2},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -214,7 +220,7 @@ func RGG(n, radiusPercent, dim int, seed uint64) Shape[int, int64] {
 // other generators in this package.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see RGG godoc.
-func buildRGG(g *lpg.Graph[int, int64], n, radiusPercent, dim int, seed uint64) error {
+func buildRGG(g *recorder[int, int64], n, radiusPercent, dim int, seed uint64) error {
 	err := addNodesRange(g, n)
 	// coords[i] holds the dim-dimensional coordinate of node i, laid
 	// out as a flat slice [x_0, y_0, (z_0,) x_1, y_1, ...]. The
@@ -257,7 +263,7 @@ func buildRGG(g *lpg.Graph[int, int64], n, radiusPercent, dim int, seed uint64) 
 // names form a stable contract with downstream A* heuristics.
 //
 // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see RGG godoc.
-func rggSamplePoints(g *lpg.Graph[int, int64], coords []float64, r *rand.Rand, n, dim int) error {
+func rggSamplePoints(g *recorder[int, int64], coords []float64, r *rand.Rand, n, dim int) error {
 	var err error
 	for i := 0; i < n && err == nil; i++ {
 		base := i * dim
@@ -295,7 +301,7 @@ func rggSamplePoints(g *lpg.Graph[int, int64], coords []float64, r *rand.Rand, n
 // defined; the catalogue accepts the rounding because the brief's
 // AC #1 test budgets >= 0.85 * C(n, 2) at radius=1.0 (well below the
 // IEEE-754 floor of measurable disagreement).
-func rggEmitEdges(g *lpg.Graph[int, int64], coords []float64, n, radiusPercent, dim int) error {
+func rggEmitEdges(g *recorder[int, int64], coords []float64, n, radiusPercent, dim int) error {
 	radius := float64(radiusPercent) / 100.0
 	radiusSq := radius * radius
 	var err error

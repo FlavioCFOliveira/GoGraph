@@ -1,4 +1,4 @@
-package csrfile
+package csrfile_test
 
 import (
 	"fmt"
@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -29,9 +31,9 @@ func init() {
 		}
 		path := args[0]
 
-		r, err := Open(path)
+		r, err := csrfile.Open(path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "csrfile-mmap-readers: Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "csrfile-mmap-readers: csrfile.Open: %v\n", err)
 			return 1
 		}
 		defer func() {
@@ -94,7 +96,7 @@ func TestCSRFile_CrossProc_MmapNeighbours(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "graph.csrfile")
-	if _, err := WriteToFile[int64](path, c); err != nil {
+	if _, err := csrfile.WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
 

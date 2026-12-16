@@ -1,10 +1,12 @@
-package csrfile
+package csrfile_test
 
 import (
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
@@ -17,7 +19,7 @@ import (
 func TestCSRFile_V1Fixture(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join("testdata", "v1", "sample.csr")
-	r, err := Open(path)
+	r, err := csrfile.Open(path)
 	if err != nil {
 		t.Fatalf("Open(%s): %v", path, err)
 	}
@@ -51,40 +53,40 @@ func TestCSRFile_V1Fixture(t *testing.T) {
 }
 
 // TestCSRFile_FutureVersionRejected creates a fresh csrfile, patches
-// the two-byte version field to CurrentVersion+1 via the Open path,
-// and asserts that [Open] (not just [DecodeHeader]) returns
-// [ErrUnsupportedVersion]. The TestCompat_FutureVersionRejected test
+// the two-byte version field to csrfile.CurrentVersion+1 via the csrfile.Open path,
+// and asserts that [csrfile.Open] (not just [DecodeHeader]) returns
+// [csrfile.ErrUnsupportedVersion]. The TestCompat_FutureVersionRejected test
 // already verifies DecodeHeader in isolation; this variant proves that
-// the Open entry point surfaces the same error.
+// the csrfile.Open entry point surfaces the same error.
 func TestCSRFile_FutureVersionRejected(t *testing.T) {
 	t.Parallel()
 
 	// Build and write a valid csrfile first.
 	c := csr.BuildFromAdjList(shapeAdj(t, shapegen.Grid(3, 3, false)))
 	path := filepath.Join(t.TempDir(), "future.csr")
-	if _, err := WriteToFile[int64](path, c); err != nil {
+	if _, err := csrfile.WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
 
 	// Read the raw bytes, patch version bytes 4:6 to a value beyond
-	// CurrentVersion, and write back.
+	// csrfile.CurrentVersion, and write back.
 	data, err := os.ReadFile(path) //nolint:gosec // testdata under t.TempDir
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	if len(data) < HeaderSize {
-		t.Fatalf("file shorter than HeaderSize")
+	if len(data) < csrfile.HeaderSize {
+		t.Fatalf("file shorter than csrfile.HeaderSize")
 	}
 	bumped := append([]byte(nil), data...)
 	// bytes 4:6 are the little-endian version uint16.
-	bumped[4] = byte(CurrentVersion + 1)
+	bumped[4] = byte(csrfile.CurrentVersion + 1)
 	bumped[5] = 0
 	if err := os.WriteFile(path, bumped, 0o600); err != nil { //nolint:gosec // path under t.TempDir
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	_, err = Open(path)
-	if !errors.Is(err, ErrUnsupportedVersion) {
-		t.Fatalf("Open with future version = %v, want ErrUnsupportedVersion", err)
+	_, err = csrfile.Open(path)
+	if !errors.Is(err, csrfile.ErrUnsupportedVersion) {
+		t.Fatalf("Open with future version = %v, want csrfile.ErrUnsupportedVersion", err)
 	}
 }

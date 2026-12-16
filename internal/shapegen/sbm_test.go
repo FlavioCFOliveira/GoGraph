@@ -597,11 +597,11 @@ func TestRandom_SBM_BlockEdgeSums_Soak(t *testing.T) {
 	var sumIntra0, sumIntra1, sumInter int
 	for s := uint64(0); s < seeds; s++ {
 		g, err := SBM(blockSizes, probPercent, s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
 		intra0, intra1, inter := countSBMBlockEdges(t, g, blockSizes)
+		lpgtest.Close(t, g)
 		sumIntra0 += intra0
 		sumIntra1 += intra1
 		sumInter += inter
@@ -684,11 +684,11 @@ func TestRandom_PlantedPartition_Recoverability_Soak(t *testing.T) {
 	worstPairInterSum := make(map[[2]int]int)
 	for s := uint64(0); s < seeds; s++ {
 		g, err := PlantedPartition(k, blockSize, pIn, pOut, s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
 		intra, inter := countPlantedPartitionBlockEdges(t, g, blockSizes)
+		lpgtest.Close(t, g)
 		for _, got := range intra {
 			sumIntraTotal += float64(got)
 		}

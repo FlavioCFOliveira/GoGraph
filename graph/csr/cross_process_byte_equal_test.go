@@ -87,7 +87,7 @@ func TestCSR_CrossProcess_ByteEqual(t *testing.T) {
 
 // sortedAdjList copies g into an adjacency list in KEY order (nodes by
 // ascending key, each node's relationships by ascending (neighbour key,
-// weight)), exactly as the in-package shapeAdjList of the subprocess
+// weight)), exactly as the shapeAdjList of the subprocess
 // handler does. The paged engine allocates node and relationship ids per
 // transaction stream, so two builds of one shape agree on keys, not ids.
 func sortedAdjList(t *testing.T, g *lpg.Graph[int, int64]) *adjlist.AdjList[int, int64] {

@@ -196,7 +196,7 @@ func TestRandom_Regular_AddErrorPropagates(t *testing.T) {
 // bypasses the guard to pin the surfacing branch.
 func TestRandom_Regular_BuildExhaustsBudget(t *testing.T) {
 	t.Parallel()
-	g := lpgtest.IntInt64(t)
+	g := testRecorder(t)
 	err := buildRandomRegular(g, 2, 2, 1)
 	if !errors.Is(err, ErrRegularConstruction) {
 		t.Fatalf("buildRandomRegular(2, 2): err = %v, want ErrRegularConstruction", err)
@@ -608,7 +608,6 @@ func TestRandom_Regular_Soak(t *testing.T) {
 	)
 	for s := uint64(0); s < seeds; s++ {
 		g, err := RandomRegular(n, d, s).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
@@ -623,6 +622,7 @@ func TestRandom_Regular_Soak(t *testing.T) {
 			t.Fatalf("seed=%d: graph contains a self-loop", s)
 		}
 		degs := nodeDegreesUndirected(t, g)
+		lpgtest.Close(t, g)
 		for i := 0; i < n; i++ {
 			if degs[i] != d {
 				t.Fatalf("seed=%d: deg(%d) = %d, want %d", s, i, degs[i], d)

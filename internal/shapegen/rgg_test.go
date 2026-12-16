@@ -219,11 +219,11 @@ func TestRandom_RGG_EdgeCountMonotoneInRadius(t *testing.T) {
 			sizes := make([]uint64, len(radii))
 			for i, r := range radii {
 				g, err := RGG(n, r, dim, seed).Build(defaultCfg)
-				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build at r=%d: %v", r, err)
 				}
 				sizes[i] = mustSize(t, g)
+				lpgtest.Close(t, g)
 			}
 			t.Logf("dim=%d sizes across radii %v: %v", dim, radii, sizes)
 			for i := 1; i < len(sizes); i++ {

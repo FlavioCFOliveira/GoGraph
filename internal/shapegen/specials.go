@@ -70,7 +70,7 @@ import (
 // carry the exact same semantics.
 type specialsBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -83,12 +83,18 @@ func (s specialsBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s specialsBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [specialsBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s specialsBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s specialsBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // petersenEdges is the canonical edge list of the Petersen graph in
@@ -151,7 +157,7 @@ var petersenLabels = [...]string{
 func Petersen() Shape[int, int64] {
 	return specialsBase{
 		name: "specials.petersen",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -212,7 +218,7 @@ var dodecahedralLabels = [...]string{
 func Dodecahedral() Shape[int, int64] {
 	return specialsBase{
 		name: "specials.dodecahedral",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -302,7 +308,7 @@ var goldnerHararyLabels = [...]string{
 func GoldnerHarary() Shape[int, int64] {
 	return specialsBase{
 		name: "specials.goldner-harary",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -360,7 +366,7 @@ var moserSpindleLabels = [...]string{
 func MoserSpindle() Shape[int, int64] {
 	return specialsBase{
 		name: "specials.moser-spindle",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -381,7 +387,7 @@ func MoserSpindle() Shape[int, int64] {
 // (declared above), so their lengths and contents are checked at
 // compile time. The function does not re-validate them at runtime
 // for the same reason addNodesRange in trivial.go does not.
-func buildLabelledEdgeList(g *lpg.Graph[int, int64], labels []string, edges [][2]int) error {
+func buildLabelledEdgeList(g *recorder[int, int64], labels []string, edges [][2]int) error {
 	var err error
 	for i := 0; i < len(labels) && err == nil; i++ {
 		err = g.SetNodeLabel(canonicalNode(i), labels[i])
@@ -454,7 +460,7 @@ func Kneser(n, k int) Shape[int, int64] {
 			{Name: "n", Min: 1, Max: kneserMaxN, Default: 5},
 			{Name: "k", Min: 0, Max: kneserMaxK, Default: 2},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -474,7 +480,7 @@ func Kneser(n, k int) Shape[int, int64] {
 // Edge insertion is O(C(n, k)^2 * k) — quadratic in the vertex
 // count with a small linear factor for the disjointness check —
 // which is acceptable at the short-layer cap C(16, 8) = 12_870.
-func buildKneser(g *lpg.Graph[int, int64], n, k int) error {
+func buildKneser(g *recorder[int, int64], n, k int) error {
 	subsets := kSubsetsLex(n, k)
 	var err error
 	// Phase 1: register every vertex with its canonical label.

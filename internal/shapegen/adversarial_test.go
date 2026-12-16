@@ -290,7 +290,10 @@ func TestAdversarial_ApplyIsIdempotent(t *testing.T) {
 	rapid.Check(t, func(r *rapid.T) {
 		n := rapid.IntRange(2, 12).Draw(r, "n")
 		mix := drawMix(r)
-		g1 := buildAdversarialFixture(t, n)
+		g1 := buildAdversarialFixture(r, n)
+		// Closed with the iteration: a graph per check kept to the end of
+		// the test held 100 stores at once (sprint comment 670, D649).
+		defer lpgtest.Close(r, g1)
 		keys := nodeKeys(r, g1, 0)
 		if err := ApplyAdversarialProps(context.Background(), g1, keys, mix); err != nil {
 			r.Fatalf("ApplyAdversarialProps: %v", err)
@@ -362,6 +365,7 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 	t.Parallel()
 	const n = 4
 	g := buildAdversarialFixture(t, n)
+	lpgtest.Own(t, g)
 	if err := ApplyAdversarialProps(t.Context(), g, nodeKeys(t, g, 0), AllMix()); err != nil {
 		t.Fatalf("ApplyAdversarialProps: %v", err)
 	}
@@ -390,10 +394,14 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 }
 
 // buildAdversarialFixture returns a small directed path-and-back
-// graph with int keys 0..n-1 used by the idempotency property tests.
-func buildAdversarialFixture(t *testing.T, n int) *lpg.Graph[int, int64] {
+// graph with int keys 0..n-1 used by the idempotency property tests. The
+// caller closes it.
+func buildAdversarialFixture(t fataler, n int) *lpg.Graph[int, int64] {
 	t.Helper()
-	g := lpgtest.IntInt64(t)
+	g, err := newGraph[int, int64](defaultCfg)
+	if err != nil {
+		t.Fatalf("newGraph: %v", err)
+	}
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(i); err != nil {
 			t.Fatalf("AddNode(%d): %v", i, err)

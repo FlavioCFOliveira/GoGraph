@@ -270,11 +270,10 @@ func parseSNAPArchive(path string) (_ *lpg.Graph[int64, struct{}], err error) {
 		return nil, fmt.Errorf("shapegen: SNAP gzip header: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
-	g, err := newGraph[int64, struct{}](adjlist.Config{})
+	g, err := newRecorder[int64, struct{}](adjlist.Config{})
 	if err != nil {
 		return nil, err
 	}
-	defer closeOnError(g, &err)
 	sc := bufio.NewScanner(gz)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	lineNo := 0
@@ -296,7 +295,7 @@ func parseSNAPArchive(path string) (_ *lpg.Graph[int64, struct{}], err error) {
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("shapegen: SNAP scan: %w", err)
 	}
-	return g, nil
+	return g.bulkGraph(adjlist.Config{})
 }
 
 // splitSNAPEdge parses a "FromNodeId TAB ToNodeId" line into two

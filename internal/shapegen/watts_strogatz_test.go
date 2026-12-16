@@ -375,11 +375,12 @@ func TestRandom_WattsStrogatz_UniformAtBeta100ChiSquared(t *testing.T) {
 	bins := make(map[[2]int]int, pairsCount)
 	for seed := uint64(0); seed < samples; seed++ {
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		for p := range uniqueUndirectedPairs(t, g) {
+		pairs := uniqueUndirectedPairs(t, g)
+		lpgtest.Close(t, g)
+		for p := range pairs {
 			bins[p]++
 		}
 	}
@@ -438,11 +439,11 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 	coeffs := make([]float64, len(betas))
 	for i, beta := range betas {
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
-		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build at beta=%d: %v", beta, err)
 		}
 		coeffs[i] = globalClusteringCoefficient(t, g)
+		lpgtest.Close(t, g)
 		t.Logf("beta=%d: global clustering coefficient = %.4f", beta, coeffs[i])
 	}
 	for i := 1; i < len(coeffs); i++ {

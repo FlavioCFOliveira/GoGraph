@@ -128,7 +128,7 @@ var ErrSBMProbOutOfRange = errors.New("shapegen: SBM probPercent entry outside [
 // families.
 type sbmBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -141,12 +141,18 @@ func (s sbmBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s sbmBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [sbmBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s sbmBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s sbmBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // SBM returns a Shape that builds a stochastic block model graph
@@ -259,7 +265,7 @@ func newSBM(blockSizes []int, probPercent [][]int, seed uint64) sbmBase {
 	}
 	return sbmBase{
 		name: "random.sbm",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -394,7 +400,7 @@ func PlantedPartition(k, blockSize, pInPercent, pOutPercent int, seed uint64) Sh
 // therefore a pure function of (blockSizes, probPercent, seed).
 //
 // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see SBM godoc.
-func buildSBM(g *lpg.Graph[int, int64], blockSizes []int, probPercent [][]int, seed uint64) error {
+func buildSBM(g *recorder[int, int64], blockSizes []int, probPercent [][]int, seed uint64) error {
 	if err := validateSBM(blockSizes, probPercent); err != nil {
 		return err
 	}
@@ -465,7 +471,7 @@ func sbmBlockOffsets(blockSizes []int) (offsets []int, total int) {
 // matching the branch-free err-thread convention shared across the
 // random family. SetNodeProperty surfaces the same shard-full error
 // from the underlying [adjlist.AdjList.AddNode] guard.
-func sbmAttachBlockLabels(g *lpg.Graph[int, int64], blockSizes, offsets []int) error {
+func sbmAttachBlockLabels(g *recorder[int, int64], blockSizes, offsets []int) error {
 	var err error
 	for b := 0; b < len(blockSizes) && err == nil; b++ {
 		label := lpg.Int64Value(int64(b))
@@ -497,7 +503,7 @@ func sbmAttachBlockLabels(g *lpg.Graph[int, int64], blockSizes, offsets []int) e
 // PRNG stream for subsequent draws.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see SBM godoc.
-func sbmEmitEdges(g *lpg.Graph[int, int64], blockSizes []int, probPercent [][]int, offsets []int, total int, seed uint64) error {
+func sbmEmitEdges(g *recorder[int, int64], blockSizes []int, probPercent [][]int, offsets []int, total int, seed uint64) error {
 	blocks := sbmNodeBlocks(blockSizes, offsets, total)
 	r := rand.New(rand.NewPCG(seed, ^seed))
 	var err error

@@ -1,4 +1,4 @@
-package csrfile
+package csrfile_test
 
 import (
 	"context"

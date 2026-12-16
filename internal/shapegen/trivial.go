@@ -69,7 +69,7 @@ func canonicalNode(i int) int { return i }
 // helpers like Knobs delegate to a per-generator slice.
 type trivialBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -83,12 +83,18 @@ func (s trivialBase) Knobs() []Knob { return s.knobs }
 // configuration override policy documented at the head of this file.
 // The closure is responsible for any topology-specific cfg overrides.
 func (s trivialBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [trivialBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s trivialBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s trivialBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // EmptyGraph returns a Shape that builds the empty graph E0: zero
@@ -104,7 +110,7 @@ func (s trivialBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlis
 func EmptyGraph() Shape[int, int64] {
 	return trivialBase{
 		name: "trivial.empty",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			return newGraph(cfg)
 		},
 	}
@@ -129,7 +135,7 @@ func EmptyGraph() Shape[int, int64] {
 func SingleNode() Shape[int, int64] {
 	return trivialBase{
 		name: "trivial.k1",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -176,7 +182,7 @@ func SingleEdge(weighted, selfLoop bool) Shape[int, int64] {
 	if selfLoop {
 		return trivialBase{
 			name: "trivial.k1.selfloop",
-			build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 				g, err := newGraph(cfg)
 				if err != nil {
 					return nil, err
@@ -188,7 +194,7 @@ func SingleEdge(weighted, selfLoop bool) Shape[int, int64] {
 	}
 	return trivialBase{
 		name: "trivial.k2",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -234,7 +240,7 @@ func ParallelDigon(k int) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "k", Min: 1, Max: 1000, Default: 2},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -248,7 +254,7 @@ func ParallelDigon(k int) Shape[int, int64] {
 // g, returning the first error encountered (or nil). It exists so
 // that the ParallelDigon build closure stays a single expression
 // with no in-function branching to cover.
-func addParallelEdges(g *lpg.Graph[int, int64], src, dst int, w int64, cnt int) error {
+func addParallelEdges(g *recorder[int, int64], src, dst int, w int64, cnt int) error {
 	var err error
 	for i := 0; i < cnt && err == nil; i++ {
 		err = g.AddEdge(src, dst, w)
@@ -291,7 +297,7 @@ func IsolatedOnly(n int) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "n", Min: 0, Max: 1000, Default: 5},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -304,7 +310,7 @@ func IsolatedOnly(n int) Shape[int, int64] {
 // addNodesRange interns nodes 0..n-1 in g, returning the first
 // error from g.AddNode (or nil). Like [addParallelEdges] it exists
 // to keep the build closure free of in-function branches.
-func addNodesRange(g *lpg.Graph[int, int64], n int) error {
+func addNodesRange(g *recorder[int, int64], n int) error {
 	var err error
 	for i := 0; i < n && err == nil; i++ {
 		err = g.AddNode(canonicalNode(i))
@@ -345,7 +351,7 @@ func UniversalSelfLoops(n int, weighted bool) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "n", Min: 0, Max: 1000, Default: 4},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -358,7 +364,7 @@ func UniversalSelfLoops(n int, weighted bool) Shape[int, int64] {
 // addSelfLoops inserts a self-loop at every node 0..n-1 in g with
 // the supplied weight, returning the first error (or nil). Same
 // rationale as [addParallelEdges].
-func addSelfLoops(g *lpg.Graph[int, int64], n int, w int64) error {
+func addSelfLoops(g *recorder[int, int64], n int, w int64) error {
 	var err error
 	for i := 0; i < n && err == nil; i++ {
 		err = g.AddEdge(canonicalNode(i), canonicalNode(i), w)

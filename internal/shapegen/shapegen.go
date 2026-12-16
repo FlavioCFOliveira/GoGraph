@@ -96,11 +96,11 @@ type Shape[N comparable, W any] interface {
 	Knobs() []Knob
 }
 
-// GraphConstructor creates the empty graph a catalogue Shape builds into, from
-// the caller's adjacency-list configuration. [lpg.New] is the default; a
-// store-backed constructor (the paged engine's in-memory mode, D3a) builds the
-// same shape on the paged engine. The constructor must be safe for concurrent
-// use when the Shape is built concurrently.
+// GraphConstructor creates the empty graph [BuildWith] replays a catalogue
+// Shape into, from the caller's adjacency-list configuration. Shape.Build
+// needs none: it materialises the recorded shape with the bulk builder
+// (recorder.go). The constructor must be safe for concurrent use when the
+// Shape is built concurrently.
 type GraphConstructor[N comparable, W any] func(cfg adjlist.Config) (*lpg.Graph[N, W], error)
 
 // ErrConstructorUnsupported is returned by [BuildWith] for a Shape that does
@@ -114,15 +114,13 @@ type constructorBuilder[N comparable, W any] interface {
 	buildWith(newGraph GraphConstructor[N, W], cfg adjlist.Config) (*lpg.Graph[N, W], error)
 }
 
-// newLPG is the default [GraphConstructor]: [lpg.New] with the codec of the
-// key and weight types (newgraph.go).
-func newLPG[N comparable, W any](cfg adjlist.Config) (*lpg.Graph[N, W], error) {
-	return newGraph[N, W](cfg)
-}
-
-// BuildWith builds s exactly as s.Build(cfg) does, but into the graph that
-// newGraph constructs instead of one from [lpg.New]. It is a pure function of
-// its inputs and safe for concurrent use under the same terms as Build.
+// BuildWith builds s into the graph that newGraph constructs: the shape is
+// recorded exactly as s.Build(cfg) records it, then replayed write by write
+// (nodes with their labels and properties in first-appearance order, then
+// edges in insertion order), so the result equals s.Build(cfg) at key level.
+// A shape that fails while recording constructs no graph. It is a pure
+// function of its inputs and safe for concurrent use under the same terms as
+// Build.
 //
 // When the build fails, BuildWith closes the graph it constructed and returns
 // (nil, err), so a store-backed graph never outlives a failed build. It returns

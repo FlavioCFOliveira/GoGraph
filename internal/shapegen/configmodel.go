@@ -127,7 +127,7 @@ const randomRegularRetryBudget = 100
 // (Name, Knobs, Build) carry the exact same semantics across families.
 type configModelBase struct {
 	name  string
-	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -140,12 +140,18 @@ func (s configModelBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s configModelBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newLPG[int, int64], cfg)
+	return materialise(s.build, nil, cfg)
 }
 
 // buildWith is [configModelBase.Build] on the graph newGraph constructs; see [BuildWith].
 func (s configModelBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(newGraph, cfg)
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s configModelBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // RandomRegular returns a Shape that builds a uniformly-random
@@ -227,7 +233,7 @@ func RandomRegular(n, d int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 1, Max: 1000, Default: 20},
 			{Name: "d", Min: 0, Max: 50, Default: 3},
 		},
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -252,7 +258,7 @@ func RandomRegular(n, d int, seed uint64) Shape[int, int64] {
 // (n, d) pair.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see RandomRegular godoc.
-func buildRandomRegular(g *lpg.Graph[int, int64], n, d int, seed uint64) error {
+func buildRandomRegular(g *recorder[int, int64], n, d int, seed uint64) error {
 	err := addNodesRange(g, n)
 	if err != nil || d == 0 {
 		return err
@@ -441,7 +447,7 @@ func ConfigurationModel(degSeq []int, allowMulti bool, seed uint64) Shape[int, i
 	copy(owned, degSeq)
 	return configModelBase{
 		name: "random.configuration",
-		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
 			g, err := newGraph(cfg)
 			if err != nil {
 				return nil, err
@@ -464,7 +470,7 @@ func ConfigurationModel(degSeq []int, allowMulti bool, seed uint64) Shape[int, i
 // golden format for multigraphs.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see ConfigurationModel godoc.
-func buildConfigurationModel(g *lpg.Graph[int, int64], degSeq []int, allowMulti bool, seed uint64) error {
+func buildConfigurationModel(g *recorder[int, int64], degSeq []int, allowMulti bool, seed uint64) error {
 	n := len(degSeq)
 	err := addNodesRange(g, n)
 	total := 0
@@ -508,7 +514,7 @@ func buildConfigurationModel(g *lpg.Graph[int, int64], degSeq []int, allowMulti 
 // Simple-graph branch: the helper deduplicates the pair list via a
 // set before sorting; the set membership is the strict semantic of
 // the Erased Configuration Model.
-func emitConfigurationEdges(g *lpg.Graph[int, int64], halfEdges []int, allowMulti bool) error {
+func emitConfigurationEdges(g *recorder[int, int64], halfEdges []int, allowMulti bool) error {
 	if allowMulti {
 		return emitMultiConfigurationEdges(g, halfEdges)
 	}
@@ -519,7 +525,7 @@ func emitConfigurationEdges(g *lpg.Graph[int, int64], halfEdges []int, allowMult
 // slice of (u, v) pairs (with u <= v so self-loops appear as (i, i)),
 // sorts ascending, and inserts every pairing — including duplicates —
 // into g. The first AddEdge error short-circuits the loop.
-func emitMultiConfigurationEdges(g *lpg.Graph[int, int64], halfEdges []int) error {
+func emitMultiConfigurationEdges(g *recorder[int, int64], halfEdges []int) error {
 	edges := make([][2]int, 0, len(halfEdges)/2)
 	for k := 0; k < len(halfEdges); k += 2 {
 		u, v := halfEdges[k], halfEdges[k+1]
@@ -546,7 +552,7 @@ func emitMultiConfigurationEdges(g *lpg.Graph[int, int64], halfEdges []int) erro
 // pairings (Erased Configuration Model semantics), then inserts the
 // surviving edges into g in lexicographic order. The first AddEdge
 // error short-circuits the loop.
-func emitSimpleConfigurationEdges(g *lpg.Graph[int, int64], halfEdges []int) error {
+func emitSimpleConfigurationEdges(g *recorder[int, int64], halfEdges []int) error {
 	pairs := make(map[[2]int]struct{}, len(halfEdges)/2)
 	for k := 0; k < len(halfEdges); k += 2 {
 		u, v := halfEdges[k], halfEdges[k+1]
