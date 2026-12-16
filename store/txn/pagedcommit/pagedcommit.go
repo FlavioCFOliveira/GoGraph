@@ -46,12 +46,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -156,48 +153,32 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 }
 
 // update applies ops in one bounded storage transaction and commits it
-// ([paged.Graph.UpdateTS], which waits out a transaction still writing what
-// the attempt writes). An attempt refused because a version it overwrites was
-// committed after its snapshot (first-committer-wins: [mvcc.Conflict] with a
-// committed head) is re-run whole on a fresh snapshot, paced by
-// [mvcc.WaitTable.Backoff], until it commits, fails otherwise, ctx ends, or
-// [mvcc.DefaultWaitBudget] has passed — then the conflict is returned. The
-// re-run is safe because an op buffer reads nothing: each op names its target
-// by user key, handle or record id, so a re-run applies the same ops to the
-// newest committed state, as the in-memory engine's commit re-runs its apply
-// (txn.Tx.CommitCtx; sprint decision 557). A committed attempt is never
-// re-run.
+// ([paged.Graph.UpdateTS]). UpdateTS waits out a transaction still writing
+// what the attempt writes, and re-runs at once an attempt refused because a
+// version it overwrites was committed after its snapshot (first-committer-
+// wins), keeping its place ahead of later writers (tasks 3550, 3553), until
+// it commits, fails otherwise, ctx ends, or graph/mvcc.DefaultWaitBudget has
+// passed — then an error wrapping graph/mvcc.ErrWaitBudgetExceeded is
+// returned.
+// The re-run is safe because an op buffer reads nothing: each op names its
+// target by user key, handle or record id, so a re-run applies the same ops
+// to the newest committed state, as the in-memory engine's commit re-runs
+// its apply (txn.Tx.CommitCtx; sprint decision 557). A committed attempt is
+// never re-run.
 func (b *Backend[N, W]) update(ctx context.Context, a *applier[N, W], ops []txn.Op[N, W]) error {
-	fn := func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) }
-	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
-	for attempt := 0; ; attempt++ {
-		ts, err := b.g.UpdateTS(ctx, fn)
-		if ts != 0 && err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			// The attempt committed — durable and published — and only the
-			// wait for it to become visible was cut short by ctx
-			// ([paged.Graph.UpdateTS]). The commit stands, so it is reported
-			// as committed: an error here would tell the caller that a
-			// committed transaction failed (a ghost commit). The visibility
-			// wait is finished without ctx so the commit is still visible on
-			// return (D577); it ends once every earlier commit has
-			// published, which those commits do on their own.
-			return b.g.AwaitVisible(context.WithoutCancel(ctx), ts)
-		}
-		if err == nil || ts != 0 || !staleSnapshot(err) || !time.Now().Before(deadline) {
-			return err
-		}
-		metrics.IncCounter("store.txn.pagedcommit.rerun", 1)
-		if berr := b.g.Components().Waits.Backoff(ctx, attempt); berr != nil {
-			return errors.Join(err, berr)
-		}
+	ts, err := b.g.UpdateTS(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
+	if ts != 0 && err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		// The attempt committed — durable and published — and only the
+		// wait for it to become visible was cut short by ctx
+		// ([paged.Graph.UpdateTS]). The commit stands, so it is reported as
+		// committed: an error here would tell the caller that a committed
+		// transaction failed (a ghost commit). The visibility wait is
+		// finished without ctx so the commit is still visible on return
+		// (D577); it ends once every earlier commit has published, which
+		// those commits do on their own.
+		return b.g.AwaitVisible(context.WithoutCancel(ctx), ts)
 	}
-}
-
-// staleSnapshot reports whether err is a write refused by a version committed
-// after the writer's snapshot.
-func staleSnapshot(err error) bool {
-	var c *mvcc.Conflict
-	return errors.As(err, &c) && !c.ConcurrentWriter()
+	return err
 }
 
 // pendingEdge is an edge creation held back so the label and property ops

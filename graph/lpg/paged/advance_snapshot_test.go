@@ -15,7 +15,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
 // openKeyed opens an in-memory paged graph keyed by strings.
@@ -77,7 +76,10 @@ func nodeProp(t *testing.T, g *paged.Graph[string, int64], key, prop string) (lp
 // TestAdvanceSnapshot_CommitBetweenStatements: a commit of the hub lands
 // after the transaction's first statement. Without AdvanceSnapshot the
 // second statement's write of the hub is refused (first committer wins, no
-// wait can cure it); with it, the write lands over the commit and keeps it.
+// wait can cure it) and Update re-runs the attempt at once on a fresh
+// snapshot (task 3553), so it commits on its second attempt; with it, the
+// write lands over the commit in the first attempt. Either way both writes
+// survive.
 func TestAdvanceSnapshot_CommitBetweenStatements(t *testing.T) {
 	t.Parallel()
 	for _, advance := range []bool{false, true} {
@@ -107,15 +109,9 @@ func TestAdvanceSnapshot_CommitBetweenStatements(t *testing.T) {
 				}
 				return tx.SetNodeProperty(ctx, ids["hub"], "w", lpg.Int64Value(2))
 			})
-			if !advance {
-				var c *mvcc.Conflict
-				if !errors.As(err, &c) || c.ConcurrentWriter() {
-					t.Fatalf("Update = %v, want a first-committer-wins conflict", err)
-				}
-				return
-			}
-			if err != nil || attempts != 1 {
-				t.Fatalf("Update = %v after %d attempts, want success in one", err, attempts)
+			want := map[bool]int{false: 2, true: 1}[advance]
+			if err != nil || attempts != want {
+				t.Fatalf("Update = %v after %d attempts, want success in %d", err, attempts, want)
 			}
 			for prop, want := range map[string]int64{"v": 100, "w": 2} {
 				pv, ok := nodeProp(t, g, "hub", prop)

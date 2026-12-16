@@ -525,24 +525,21 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 
 // implicitWrite runs fn as [Graph.Update] does and runs it again on a fresh
 // snapshot, paced by [mvcc.WaitTable.Backoff], when Update returns a
-// serialization conflict a new attempt may cure: a version committed after
-// the attempt's snapshot (first-committer-wins: an [mvcc.Conflict] whose
-// blocker is not in flight), or a conflict the record layer reports without
-// an [mvcc.Conflict], which Update cannot wait out: the dense adjacency
-// store's when a node's adjacency kept changing form through all its retry
-// attempts. A dense-store write blocked by an in-flight writer is instead
-// refused with an [mvcc.Conflict] naming that writer, as any other
-// in-flight conflict. It stops when fn commits or fails otherwise, when
-// ctx ends, or once [mvcc.DefaultWaitBudget] has passed since the first
-// attempt, returning the last refusal wrapped in [mvcc.ErrWaitBudgetExceeded]
-// (task 3550: the store is saturated on the objects fn writes; a caller
-// asserting on outcomes must expect it under contention). A woken writer
-// keeps its place inside Update ([Graph.UpdateTS]). A refusal by an explicit transaction
-// still in flight (an mvcc.Conflict Update neither waited out nor re-ran) is
-// returned at once. The graph.GraphV2 writes use it: like the old engine's
-// direct writes, a single write the caller cannot re-run itself does not
-// surface a conflict a fresh snapshot cures (sprint decision 557, task 3477
-// NOTE 5115). Explicit transactions ([Graph.Begin]) and Update are unchanged.
+// serialization conflict the record layer reports without an
+// [mvcc.Conflict], which Update cannot wait out: the dense adjacency store's
+// when a node's adjacency kept changing form through all its retry attempts.
+// Update itself re-runs at once a version committed after the attempt's
+// snapshot, keeping the writer's place, and waits out an in-flight writer
+// (tasks 3550, 3553), so an [mvcc.Conflict] it returns is final: a refusal by
+// an explicit transaction still in flight, returned at once. It stops when fn
+// commits or fails otherwise, when ctx ends, or once [mvcc.DefaultWaitBudget]
+// has passed since the first attempt, returning the last refusal wrapped in
+// [mvcc.ErrWaitBudgetExceeded] (the store is saturated on the objects fn
+// writes; a caller asserting on outcomes must expect it under contention).
+// The graph.GraphV2 writes use it: like the old engine's direct writes, a
+// single write the caller cannot re-run itself does not surface a conflict a
+// fresh snapshot cures (sprint decision 557, task 3477 NOTE 5115). Explicit
+// transactions ([Graph.Begin]) are unchanged.
 func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	for attempt := 0; ; attempt++ {
@@ -553,8 +550,8 @@ func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) e
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
 		}
-		if c := (*mvcc.Conflict)(nil); errors.As(err, &c) && c.ConcurrentWriter() {
-			return err
+		if c := (*mvcc.Conflict)(nil); errors.As(err, &c) {
+			return err // final: Update already re-ran or waited out what it could
 		}
 		if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
 			return errors.Join(err, berr)
@@ -619,7 +616,11 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // fn when the transaction was refused by a writer it may wait out (the write
 // loop of task 3426): end the attempt; when mvcc.CommitStatus.MayWait allows
 // it, wait for the blocker (mvcc.WaitTable.Wait) — or pace with Backoff for a
-// version being withdrawn — and run again, within mvcc.DefaultWaitBudget. Any
+// version being withdrawn — and run again; when the refusal is a version
+// committed after the attempt's snapshot, run again at once, keeping the
+// writer's place ([Graph.UpdateTS], tasks 3550, 3553); all within
+// mvcc.DefaultWaitBudget, after which the refusal is returned wrapped in
+// mvcc.ErrWaitBudgetExceeded. Any
 // other error of fn or of the commit is returned after the rollback. fn must
 // not keep tx after it returns and must be safe to run more than once.
 //
@@ -642,21 +643,27 @@ func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) e
 // that committed ([Tx.CommitTS]): 0 when that attempt wrote nothing or when
 // an error is returned before any commit was published.
 //
-// A writer that a hand-off woke ([mvcc.WaitTable.HandOff]) keeps its place
-// ahead of the writers it inherited until it commits or gives up (task 3550):
-// when its attempt is refused by a version committed after its snapshot — a
-// newcomer that outlasted [mvcc.BargeDeferLimit] committed first — it runs
-// again at once, keeping its hand-off token and its queue; when it is refused
-// by a writer still in flight it waits at the head of that writer's queue
-// ([mvcc.WaitTable.WaitAhead]). Once mvcc.DefaultWaitBudget has passed, a
-// refusal is returned wrapped in [mvcc.ErrWaitBudgetExceeded].
+// A writer keeps its place until it commits or gives up (tasks 3550, 3553):
+//
+//   - refused by a version committed after its snapshot, it runs again at
+//     once — it never retries blind after a backoff — holding a hand-off
+//     token ([mvcc.WaitTable.HoldHandoff]) so that fresh writers defer to its
+//     attempt for the adaptive limit ([mvcc.WaitTable.DeferLimit]);
+//   - woken by a hand-off ([mvcc.WaitTable.HandOff]), it keeps that token and
+//     the queue it inherited across such re-runs;
+//   - refused by a writer still in flight, it retires its token and waits at
+//     the head of that writer's queue ([mvcc.WaitTable.WaitAhead]).
+//
+// Every attempt run while holding a token is timed into the adaptive limit
+// ([mvcc.WaitTable.ObserveHandoff]). Once mvcc.DefaultWaitBudget has passed,
+// a refusal is returned wrapped in [mvcc.ErrWaitBudgetExceeded].
 func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error) (uint64, error) {
 	g.c.Waits.YieldToHandoffs()
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	var (
 		queue mvcc.WaitQueue // the writers queued behind this one, owned by it
 		owed  bool           // it holds a hand-off token (mvcc.WaitTable.HandoffDone)
-		ahead bool           // a hand-off woke it: it keeps its place (task 3550)
+		ahead bool           // it keeps its place: woken, or refused (tasks 3550, 3553)
 	)
 	// On every return, panic included (a commit path calls the store's
 	// metrics backend, D653): the queue is handed on and the token retired,
@@ -678,7 +685,13 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 		if ahead {
 			keep = &queue
 		}
+		start := time.Now()
 		ts, err := g.attempt(ctx, fn, in, keep)
+		if owed {
+			// The attempt fresh writers deferred to: its duration sets how
+			// long they defer next time (task 3553).
+			g.c.Waits.ObserveHandoff(time.Since(start))
+		}
 		if err == nil || ts != 0 {
 			// Committed: a schema-apply error after the publish is returned
 			// with the timestamp, never re-run. The commit is returned only
@@ -698,13 +711,19 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 			return 0, fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
 		}
 		if !g.c.Status.MayWait(c.HeadTS) {
-			if ahead && g.ended(c.HeadTS) {
-				// A version committed after this attempt's snapshot: a woken
-				// writer runs again at once, keeping its token and its
-				// queue (task 3550).
+			if g.ended(c.HeadTS) {
+				// A version committed after this attempt's snapshot: the
+				// writer runs again at once and keeps its place — its queue,
+				// and a hand-off token fresh writers defer to (tasks 3550,
+				// 3553).
+				ahead = true
+				if !owed {
+					g.c.Waits.HoldHandoff()
+					owed = true
+				}
 				continue
 			}
-			return 0, err
+			return 0, err // an explicit transaction still in flight
 		}
 		// Parked, the writer runs nothing: later writers need not defer to
 		// it until a hand-off wakes it again.

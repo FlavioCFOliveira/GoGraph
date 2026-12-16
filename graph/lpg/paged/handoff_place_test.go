@@ -21,8 +21,9 @@ import (
 // TestWokenWriterKeepsItsPlace drives the interleaving that starved implicit
 // writers: holder H writes the hub; writer W is refused and parks behind H;
 // H commits and its hand-off wakes W; W's woken attempt takes its snapshot,
-// then — standing in for an attempt slower than mvcc.BargeDeferLimit — waits
-// while newcomer N, past its deferral, writes the hub and commits. W's write
+// then — standing in for an attempt slower than the defer limit
+// (mvcc.WaitTable.DeferLimit) — waits while newcomer N, past its deferral,
+// writes the hub and commits. W's write
 // is then refused by a version committed after its snapshot. W must run again
 // at once and commit within the same Update, its hand-off token retired.
 // Not parallel: it installs the process-wide metrics backend, whose
@@ -161,4 +162,104 @@ func hasEdgeOK(ctx context.Context, pg *paged.Graph[int, int64], src, dst int) (
 	}
 	defer v.Close()
 	return v.HasEdge(ctx, src, dst)
+}
+
+// TestRefusedWriterKeepsItsPlace (task 3553): a writer refused by a version a
+// newcomer committed after its snapshot is not handed back the refusal to
+// retry blind. It runs again at once inside the same Update, holding a
+// hand-off token, and a second newcomer that arrives during that attempt
+// defers to it for the adaptive limit instead of committing first. The
+// writer commits on its second attempt, before the second newcomer.
+func TestRefusedWriterKeepsItsPlace(t *testing.T) {
+	t.Parallel()
+	pg, markClosed := openPanicFamily(t, &paged.Options{})
+	ctx := context.Background()
+	commitKeyed(t, pg, 1)
+	hub, _ := nodeIDOf(t, pg, 1)
+	set := func(tx *paged.Tx[int, int64], v int64) error {
+		return tx.SetNodeProperty(ctx, hub, "v", value.Int64Value(v))
+	}
+	newcomer := func(v int64) (uint64, error) {
+		return pg.UpdateTS(ctx, func(tx *paged.Tx[int, int64]) error { return set(tx, v) })
+	}
+	// Protected attempts measured slow: newcomers defer for the cap.
+	waits := pg.Components().Waits
+	for range mvcc.BargeDeferSamples {
+		waits.ObserveHandoff(time.Second)
+	}
+	if got := waits.DeferLimit(); got != mvcc.MaxBargeDefer {
+		t.Fatalf("DeferLimit = %v, want %v", got, mvcc.MaxBargeDefer)
+	}
+
+	type step struct{ snapshot, write chan struct{} }
+	steps := [2]step{{make(chan struct{}), make(chan struct{})}, {make(chan struct{}), make(chan struct{})}}
+	var attempts atomic.Int32
+	type result struct {
+		ts  uint64
+		err error
+	}
+	writer := make(chan result, 1)
+	go func() {
+		ts, err := pg.UpdateTS(ctx, func(tx *paged.Tx[int, int64]) error {
+			if k := int(attempts.Add(1)); k <= len(steps) {
+				close(steps[k-1].snapshot) // the attempt has its snapshot
+				<-steps[k-1].write
+			}
+			return set(tx, 2)
+		})
+		writer <- result{ts, err}
+	}()
+	awaitStep := func(ch chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case r := <-writer:
+			t.Fatalf("the writer ended (%v) before %s", r.err, what)
+		case <-time.After(commitPanicBound):
+			t.Fatalf("%s did not happen", what)
+		}
+	}
+	// Attempt 1: a newcomer commits the hub after the writer's snapshot.
+	awaitStep(steps[0].snapshot, "the first attempt")
+	if _, err := newcomer(3); err != nil {
+		t.Fatalf("first newcomer: %v", err)
+	}
+	close(steps[0].write)
+	// Attempt 2 (the re-run): a second newcomer arrives and must defer.
+	awaitStep(steps[1].snapshot, "the re-run")
+	second := make(chan result, 1)
+	go func() {
+		ts, err := newcomer(4)
+		second <- result{ts, err}
+	}()
+	time.Sleep(2 * time.Millisecond) // well inside the 50 ms deferral
+	close(steps[1].write)
+
+	var w, n result
+	select {
+	case w = <-writer:
+	case <-time.After(commitPanicBound):
+		t.Fatal("the refused writer did not end")
+	}
+	select {
+	case n = <-second:
+	case <-time.After(commitPanicBound):
+		t.Fatal("the second newcomer did not end")
+	}
+	if w.err != nil {
+		t.Fatalf("refused writer: %v, want it to keep its place and commit", w.err)
+	}
+	if k := attempts.Load(); k != 2 {
+		t.Fatalf("refused writer ran %d attempts, want 2 (refused once, then committed)", k)
+	}
+	if n.err != nil || n.ts <= w.ts {
+		t.Fatalf("second newcomer committed at %d (%v), want after the writer's %d", n.ts, n.err, w.ts)
+	}
+	if h := waits.Handoffs(); h != 0 {
+		t.Fatalf("WaitTable.Handoffs() = %d, want 0", h)
+	}
+	markClosed()
+	if err := closeBounded(pg); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }

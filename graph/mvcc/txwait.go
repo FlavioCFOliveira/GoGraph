@@ -30,9 +30,13 @@ package mvcc
 //     only, handing it every waiter queued behind it. That waiter enters its
 //     next bounded attempt with the queue it inherited ([WaitTable.Enter]) or
 //     hands it on ([WaitTable.HandOff]) once its one-operation attempt ends.
-//   - A fresh writer defers to a woken waiter for at most [BargeDeferLimit]
-//     ([WaitTable.YieldToHandoffs]), so the waiter the queue chose takes its
-//     claims first.
+//   - A fresh writer defers to a writer holding a hand-off token — one a
+//     hand-off woke, or one refused by a version committed after its
+//     snapshot — for at most the adaptive defer limit
+//     ([WaitTable.YieldToHandoffs], [MinBargeDefer]..[MaxBargeDefer], task
+//     3553), so that writer takes its claims first. With the old fixed
+//     200 µs, an attempt slower than that (about 4 ms at the median under
+//     the race detector, rmp 3553 FINDING 5952) lost to the newcomers again.
 //   - A woken waiter keeps its place (task 3550): when its attempt is refused
 //     again — a newcomer that outlasted the deferral committed first, or
 //     claimed first and is in flight — it does not hand its queue on. Its
@@ -80,6 +84,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,9 +108,26 @@ const DefaultWaitBudget = time.Second
 // committed; the caller may run its operation again later.
 var ErrWaitBudgetExceeded = errors.New("mvcc: wait budget exceeded: the writer kept being refused by concurrent writers")
 
-// BargeDeferLimit bounds how long a fresh writer defers to woken waiters
-// ([WaitTable.YieldToHandoffs]). It is a priority hint, not an exclusion.
-const BargeDeferLimit = 200 * time.Microsecond
+// MinBargeDefer and MaxBargeDefer bound how long a fresh writer defers to
+// writers holding a hand-off token ([WaitTable.YieldToHandoffs]). Between
+// them the limit adapts (task 3553): it is the [BargeDeferPercentile]th
+// percentile of the last [BargeDeferSamples] durations of attempts run while
+// holding a token ([WaitTable.ObserveHandoff]), so newcomers defer for about
+// as long as a protected attempt takes on this machine and load — 200 µs
+// with no measurement or fast attempts, up to 50 ms when attempts are slow
+// (the race detector, CPU saturation). The cap bounds what a newcomer pays
+// behind one slow attempt. It is a priority hint, not an exclusion.
+const (
+	MinBargeDefer = 200 * time.Microsecond
+	MaxBargeDefer = 50 * time.Millisecond
+	// BargeDeferPercentile is the percentile of the observed protected
+	// attempt durations the adaptive defer limit follows.
+	BargeDeferPercentile = 95
+	// BargeDeferSamples is how many of the most recent observations the
+	// percentile is taken over: older ones age out, so the limit falls back
+	// as attempts get faster.
+	BargeDeferSamples = 64
+)
 
 const (
 	// waitShards is the shard count of [WaitTable]: a power of two, so the
@@ -200,9 +222,20 @@ type waitShard struct {
 // bounded by the in-flight bounded transactions and the parked writers.
 type WaitTable struct {
 	shards [waitShards]waitShard
-	// handoffs counts woken waiters that have not yet run the attempt they
-	// were woken for; while it is non-zero fresh writers defer.
+	// handoffs counts the hand-off tokens held — waiters woken that have not
+	// yet run the attempt they were woken for, and writers keeping their
+	// place after a refusal ([WaitTable.HoldHandoff]); while it is non-zero
+	// fresh writers defer.
 	handoffs atomic.Int64
+	// deferNS is the current defer limit in nanoseconds (0: MinBargeDefer);
+	// one atomic load on every fresh writer's path.
+	deferNS atomic.Int64
+	// samples is the ring of the last protected-attempt durations, guarded by
+	// sampleMu (ObserveHandoff only).
+	sampleMu sync.Mutex
+	samples  [BargeDeferSamples]int64
+	nsamples int
+	next     int
 }
 
 func (t *WaitTable) shard(key uint64) *waitShard {
@@ -210,14 +243,14 @@ func (t *WaitTable) shard(key uint64) *waitShard {
 }
 
 // YieldToHandoffs defers a fresh writer — one that has not been refused —
-// while a hand-off is in flight, for at most [BargeDeferLimit], so the waiter
-// the FIFO queue woke takes its claims first. One atomic load when no
-// hand-off is in flight.
+// while a hand-off token is held, for at most [WaitTable.DeferLimit], so the
+// writer holding it takes its claims first. One atomic load when no token is
+// held.
 func (t *WaitTable) YieldToHandoffs() {
 	if t.handoffs.Load() == 0 {
 		return
 	}
-	deadline := time.Now().Add(BargeDeferLimit)
+	deadline := time.Now().Add(t.DeferLimit())
 	for t.handoffs.Load() > 0 && time.Now().Before(deadline) {
 		runtime.Gosched()
 	}
@@ -225,9 +258,48 @@ func (t *WaitTable) YieldToHandoffs() {
 
 // Handoffs returns the number of hand-off tokens owed now: waiters woken
 // with a hand-off whose next attempt has not yet run. A token never retired
-// makes every later bounded attempt yield for [BargeDeferLimit]; the count
+// makes every later bounded attempt yield for [WaitTable.DeferLimit]; the count
 // is exported for observability and tests. Safe for concurrent use.
 func (t *WaitTable) Handoffs() int64 { return t.handoffs.Load() }
+
+// DeferLimit returns how long a fresh writer currently defers to a held
+// hand-off token: the adaptive limit of [MinBargeDefer]. Safe for concurrent
+// use; one atomic load.
+func (t *WaitTable) DeferLimit() time.Duration {
+	if ns := t.deferNS.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return MinBargeDefer
+}
+
+// ObserveHandoff records d, the duration of one attempt run while holding a
+// hand-off token, and recomputes the defer limit: the
+// [BargeDeferPercentile]th percentile of the last [BargeDeferSamples]
+// observations, clamped to [MinBargeDefer, MaxBargeDefer] (task 3553). It
+// runs once per protected attempt, off the fresh writers' path. Safe for
+// concurrent use.
+func (t *WaitTable) ObserveHandoff(d time.Duration) {
+	var sorted [BargeDeferSamples]int64
+	t.sampleMu.Lock()
+	t.samples[t.next] = int64(d)
+	t.next = (t.next + 1) % BargeDeferSamples
+	if t.nsamples < BargeDeferSamples {
+		t.nsamples++
+	}
+	n := t.nsamples
+	copy(sorted[:n], t.samples[:n])
+	t.sampleMu.Unlock()
+	s := sorted[:n]
+	slices.Sort(s)
+	p := s[(n*BargeDeferPercentile+99)/100-1] // nearest-rank percentile
+	t.deferNS.Store(min(max(p, int64(MinBargeDefer)), int64(MaxBargeDefer)))
+}
+
+// HoldHandoff takes a hand-off token for a writer that keeps its place
+// without having been woken: one refused by a version committed after its
+// snapshot, which re-runs at once (task 3553). Fresh writers defer to it as
+// to a woken waiter; it owes one [WaitTable.HandoffDone].
+func (t *WaitTable) HoldHandoff() { t.handoffs.Add(1) }
 
 // HandoffDone retires the hand-off token a woken waiter owes once its next
 // attempt has run (its claims are taken, or it was refused), on every path.

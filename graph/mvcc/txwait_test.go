@@ -266,3 +266,48 @@ func TestWaitTable_TakeAndWaitAhead(t *testing.T) {
 		close(r.release)
 	}
 }
+
+// TestWaitTable_AdaptiveDeferLimit (task 3553): the defer limit starts at
+// MinBargeDefer, follows the BargeDeferPercentile-th percentile of the last
+// BargeDeferSamples protected-attempt durations — not their maximum — stays
+// within MaxBargeDefer however slow the attempts, and falls back as faster
+// attempts replace the slow ones. HoldHandoff takes a token HandoffDone
+// retires.
+func TestWaitTable_AdaptiveDeferLimit(t *testing.T) {
+	t.Parallel()
+	var wt WaitTable
+	if got := wt.DeferLimit(); got != MinBargeDefer {
+		t.Fatalf("initial DeferLimit = %v, want %v", got, MinBargeDefer)
+	}
+	observe := func(n int, d time.Duration) {
+		for range n {
+			wt.ObserveHandoff(d)
+		}
+	}
+	steps := []struct {
+		name string
+		n    int
+		d    time.Duration
+		want time.Duration
+	}{
+		{"grows with slow attempts", BargeDeferSamples, 10 * time.Millisecond, 10 * time.Millisecond},
+		{"a few outliers do not move the percentile", 3, time.Second, 10 * time.Millisecond},
+		{"bounded by the cap", BargeDeferSamples, time.Second, MaxBargeDefer},
+		{"falls back as attempts get faster", BargeDeferSamples, 50 * time.Microsecond, MinBargeDefer},
+		{"tracks a middle value", BargeDeferSamples, 3 * time.Millisecond, 3 * time.Millisecond},
+	}
+	for _, s := range steps {
+		observe(s.n, s.d)
+		if got := wt.DeferLimit(); got != s.want {
+			t.Fatalf("%s: DeferLimit = %v, want %v", s.name, got, s.want)
+		}
+	}
+	wt.HoldHandoff()
+	if n := wt.Handoffs(); n != 1 {
+		t.Fatalf("Handoffs() = %d after HoldHandoff, want 1", n)
+	}
+	wt.HandoffDone()
+	if n := wt.Handoffs(); n != 0 {
+		t.Fatalf("Handoffs() = %d after HandoffDone, want 0", n)
+	}
+}
