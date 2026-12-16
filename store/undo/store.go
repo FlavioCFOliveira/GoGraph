@@ -160,6 +160,10 @@ type Store struct {
 
 	failed atomic.Pointer[error]
 
+	// logFault, when set, runs while a TXHDR state change is latched and
+	// not yet logged (logTxHdrState). Test-only seam (sprint 382 D653).
+	logFault atomic.Pointer[func(typ wal.RecordType)]
+
 	pagesInit    atomic.Uint64
 	records      atomic.Uint64
 	bytes        atomic.Uint64

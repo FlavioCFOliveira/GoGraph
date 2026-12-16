@@ -716,12 +716,37 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	base := off / 8
 	tx.changes = append(tx.changes[:0], pagecache.PageChange{Ops: ob, Frame: f})
 	s.logger.BeginChange(f)
+	oldTS, oldState := atomic.LoadUint64(&words[base+2]), atomic.LoadUint64(&words[base+4])
 	atomic.StoreUint64(&words[base+2], commitTS)
 	atomic.StoreUint64(&words[base+4], uint64(state)|uint64(flags)<<8)
 	// The record ends the transaction: its ATT entry goes, under the shard
 	// latch held across the append (3390 C6).
 	s.att.LockTx(tx.txid)
+	logged := false
+	defer func() {
+		if logged {
+			return
+		}
+		// A panic before the record's LSN came back (the WAL append calls
+		// the store's metrics backend), sprint 382 D653. The change is
+		// reverted under the latch: the page LSN was not stamped, so the
+		// frame then matches the log whether or not the record was
+		// appended — an appended one is redone over it — and a write-back
+		// cannot persist a change the log lacks. The store fail-stops, as
+		// on a failed append, and the latch and the shard lock are released
+		// so that no later operation (Close's checkpoint among them) waits
+		// on them for ever. The panic propagates.
+		atomic.StoreUint64(&words[base+2], oldTS)
+		atomic.StoreUint64(&words[base+4], oldState)
+		_ = s.fail(fmt.Errorf("log TXHDR state %d of %#x: panic before the record was logged", state, tx.txid)) // recorded as the store's fail-stop cause
+		s.att.UnlockTx(tx.txid)
+		s.frames.ExclusiveRelease(f)
+	}()
+	if h := s.logFault.Load(); h != nil {
+		(*h)(typ) // test seam (D653); nil in production
+	}
 	lsn, err := tx.logRecord(&tx.credits, typ)
+	logged = true
 	if err == nil {
 		s.att.ClearLocked(tx.txid)
 	}

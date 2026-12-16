@@ -588,20 +588,23 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 	txid := t.txid.Load()
 	utx := t.utx
 	t.utx = nil
+	// Deferred, so a panic raised inside the undo rollback (its steps call
+	// the store's metrics backend) still releases the waiters and the
+	// writer; the undo pool finishes that rollback (sprint 382 D653).
+	defer func() {
+		t.leaveWaits(txid)
+		g.counters.Abort(txid)
+		g.counters.EndWriter(txid)
+		g.c.Purger.Notify()
+	}()
 	err := g.c.Rollback.Rollback(ctx, utx)
 	if errors.Is(err, undo.ErrTxState) {
 		// The undo side was not rolled back (an applied, unlogged record:
 		// the store has failed). Release it; the store refuses further work.
 		utx.Release()
-		err = g.failStop(err)
-	} else {
-		err = g.stopIfFatal(err)
+		return g.failStop(err)
 	}
-	t.leaveWaits(txid)
-	g.counters.Abort(txid)
-	g.counters.EndWriter(txid)
-	g.c.Purger.Notify()
-	return err
+	return g.stopIfFatal(err)
 }
 
 // stopIfFatal fail-stops the store ([Graph.failStop]) when err reports a

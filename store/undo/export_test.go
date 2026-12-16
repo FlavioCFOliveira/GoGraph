@@ -1,5 +1,7 @@
 package undo
 
+import "github.com/FlavioCFOliveira/GoGraph/store/wal"
+
 // SetPurgeLoadFault installs f as the purge worker's page-load fault: every
 // undo page purge copies afterwards first calls f and fails with its error.
 // A nil f removes it. Test-only seam (task 3498).
@@ -33,4 +35,16 @@ func SetPurgeHoldFrees(p *Purger, f func(stream int) bool) {
 		return
 	}
 	p.holdFrees.Store(&f)
+}
+
+// SetTxHdrLogFault installs f as the store's TXHDR logging fault: every COMMIT
+// or END record first calls f with its type while the TXHDR page latch and the
+// active-transaction shard lock are held, before the record is logged. A nil f
+// removes it. Test-only seam (sprint 382 D653).
+func SetTxHdrLogFault(s *Store, f func(typ wal.RecordType)) {
+	if f == nil {
+		s.logFault.Store(nil)
+		return
+	}
+	s.logFault.Store(&f)
 }

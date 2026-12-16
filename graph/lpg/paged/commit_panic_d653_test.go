@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,8 +12,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // commitPanicBound bounds every wait of the D653 gates: the defect they guard
@@ -34,27 +38,35 @@ func (p *panicOnce) fire() {
 	}
 }
 
-// syncGroupPanicBackend is a metrics backend that panics, through p, on the
-// group commit's leader or coalesced-follower counter — both are emitted only
-// once the caller's COMMIT record is durable — and only on a goroutine running
-// paged.Tx.CommitTS, so a background WAL flush of the store never meets it.
-type syncGroupPanicBackend struct{ p *panicOnce }
+// panicBackend is a metrics backend that panics, through p, on a counter
+// named in names, and only on a goroutine whose stack holds frame, so the
+// store's background goroutines never meet it.
+type panicBackend struct {
+	p     *panicOnce
+	names []string
+	frame string
+}
 
-func (b syncGroupPanicBackend) IncCounter(name string, _ uint64) {
-	if name != "store.wal.SyncGroup.leader" && name != "store.wal.SyncGroup.coalesced" {
+func (b panicBackend) IncCounter(name string, _ uint64) {
+	if !b.p.armed.Load() || !slices.Contains(b.names, name) {
 		return
 	}
-	if !b.p.armed.Load() {
-		return
-	}
-	buf := make([]byte, 16<<10)
-	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").CommitTS(") {
+	buf := make([]byte, 64<<10)
+	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), b.frame) {
 		b.p.fire()
 	}
 }
 
-func (syncGroupPanicBackend) ObserveLatency(string, time.Duration) {}
-func (syncGroupPanicBackend) SetGauge(string, float64)             {}
+func (panicBackend) ObserveLatency(string, time.Duration) {}
+func (panicBackend) SetGauge(string, float64)             {}
+
+// installPanicBackend installs b as the process-wide metrics backend for the
+// rest of the test. Tests that call it are not parallel.
+func installPanicBackend(t *testing.T, b panicBackend) {
+	t.Helper()
+	metrics.SetBackend(b)
+	t.Cleanup(func() { metrics.SetBackend(nil) })
+}
 
 // TestCommitPanicAfterDurablePublishesTheCommit is the engine gate of sprint
 // 382 D653 (FINDING 5847, the paged analogue of rmp #2727). A panic raised
@@ -75,8 +87,10 @@ func TestCommitPanicAfterDurablePublishesTheCommit(t *testing.T) {
 			return &paged.Options{CommitHooks: &commithold.Hooks{AfterDurable: func(uint64, uint64) { p.fire() }}}
 		}},
 		{"metrics backend in SyncGroup", func(t *testing.T, p *panicOnce) *paged.Options {
-			metrics.SetBackend(syncGroupPanicBackend{p: p})
-			t.Cleanup(func() { metrics.SetBackend(nil) })
+			// Both counters are emitted only once the caller's COMMIT record
+			// is durable.
+			installPanicBackend(t, panicBackend{p: p, frame: ").CommitTS(",
+				names: []string{"store.wal.SyncGroup.leader", "store.wal.SyncGroup.coalesced"}})
 			return &paged.Options{}
 		}},
 	}
@@ -139,6 +153,24 @@ func TestCommitPanicAfterDurablePublishesTheCommit(t *testing.T) {
 	}
 }
 
+// errCloseWedged is closeBounded's report of a Close that did not end.
+var errCloseWedged = errors.New("close did not end within the bound: the store is wedged")
+
+// updateBounded runs pg.Update(fn), giving up after commitPanicBound: a
+// write parked behind an unfinished commit does not end.
+func updateBounded(pg *paged.Graph[int, int64], fn func(tx *paged.Tx[int, int64]) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), commitPanicBound)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- pg.Update(ctx, fn) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(commitPanicBound + time.Second):
+		return errors.New("the write did not end within the bound: the store is wedged")
+	}
+}
+
 // closeBounded closes pg, giving up after commitPanicBound: a wedged Close
 // does not honour its context (FINDING 5847), so it runs on its own goroutine.
 func closeBounded(pg *paged.Graph[int, int64]) error {
@@ -150,7 +182,7 @@ func closeBounded(pg *paged.Graph[int, int64]) error {
 	case err := <-done:
 		return err
 	case <-time.After(commitPanicBound + time.Second):
-		return errors.New("Close did not end within the bound: the store is wedged")
+		return errCloseWedged
 	}
 }
 
@@ -316,4 +348,137 @@ func hasEdge(t *testing.T, pg *paged.Graph[int, int64], src, dst int) bool {
 		t.Fatal(err)
 	}
 	return ok
+}
+
+// TestCommitPanicBeforeDurableFailStops is the D653 gate for a panic inside
+// the group commit before the COMMIT record is durable (FINDING 5847 open
+// item 1): the record's fate is unknown — a later fsync may still make it
+// durable — so the commit is neither published nor rolled back, the store
+// fail-stops with its sentinel error, the panic reaches the caller and Close
+// completes.
+//
+// The injection is the WAL's segment-rollover counter, emitted by the group
+// commit's leader once the full segment was fsynced and the next one opened,
+// before the frames past the boundary are written and fsynced. Commits of
+// 256 KiB values fill the 16 MiB segment; the rollover the gate needs is the
+// one that happens inside a commit. Not parallel: it installs the
+// process-wide metrics backend.
+func TestCommitPanicBeforeDurableFailStops(t *testing.T) {
+	ctx := context.Background()
+	p := &panicOnce{}
+	installPanicBackend(t, panicBackend{p: p, frame: ").CommitTS(", names: []string{"store.wal.segment.rollover"}})
+	pg, err := paged.OpenInMemory(ctx, intConfig(), &paged.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = closeBounded(pg) // best effort after a failed gate; the failure is already reported
+		}
+	})
+	commitKeyed(t, pg, 1)
+	id, _ := nodeIDOf(t, pg, 1)
+	big := value.StringValue(strings.Repeat("x", 256<<10))
+	// At most three segments' worth of commits; the first rollover inside a
+	// commit fires.
+	const maxCommits = 3 * (wal.DefaultSegmentSize / (256 << 10))
+	var recovered any
+	p.armed.Store(true)
+	for i := int64(0); i < maxCommits && !p.fired.Load(); i++ {
+		tx, err := pg.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.SetNodeProperty(ctx, id, "v", big); err != nil {
+			t.Fatal(err)
+		}
+		recovered = commitRecovering(ctx, tx)
+	}
+	p.armed.Store(false)
+
+	if !p.fired.Load() {
+		t.Fatalf("no segment rollover happened inside a commit in %d commits", maxCommits)
+	}
+	if recovered != commitPanicValue {
+		t.Fatalf("Commit raised %v, want the injected panic re-raised to the caller", recovered)
+	}
+	// The store fail-stopped: a new write is refused with its sentinel.
+	uerr := updateBounded(pg, func(tx *paged.Tx[int, int64]) error {
+		_, _, err := tx.CreateKeyedNode(ctx, 3, nil, nil)
+		return err
+	})
+	if !errors.Is(uerr, pagefile.ErrStoreUnavailable) {
+		t.Fatalf("write after the panicked commit: %v, want an error wrapping pagefile.ErrStoreUnavailable", uerr)
+	}
+	closed = true
+	if err := closeBounded(pg); errors.Is(err, errCloseWedged) {
+		t.Fatal(err)
+	}
+}
+
+// TestRollbackPanicReleasesTheWriter is the D653 gate for a panic inside the
+// synchronous undo rollback (FINDING 5847 open item 2): the panic reaches the
+// caller, the writer is released, the rest of the rollback finishes in the
+// background, a later write of the same node commits and Close completes.
+//
+// The injection is the rollback's per-step counter, on the goroutine running
+// Tx.Rollback. Not parallel: it installs the process-wide metrics backend.
+func TestRollbackPanicReleasesTheWriter(t *testing.T) {
+	ctx := context.Background()
+	p := &panicOnce{}
+	installPanicBackend(t, panicBackend{p: p, frame: ").Rollback(", names: []string{"undo.rollback.steps"}})
+	pg, err := paged.OpenInMemory(ctx, intConfig(), &paged.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = closeBounded(pg) // best effort after a failed gate; the failure is already reported
+		}
+	})
+	commitKeyed(t, pg, 1)
+	id, _ := nodeIDOf(t, pg, 1)
+
+	tx, err := pg.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.SetNodeProperty(ctx, id, "v", value.Int64Value(1)); err != nil {
+		t.Fatal(err)
+	}
+	p.armed.Store(true)
+	recovered := rollbackRecovering(ctx, tx)
+	p.armed.Store(false)
+
+	if !p.fired.Load() {
+		t.Fatal("the injected panic never fired: the rollback undid no record on the caller's goroutine")
+	}
+	if recovered != commitPanicValue {
+		t.Fatalf("Rollback raised %v, want the injected panic re-raised to the caller", recovered)
+	}
+	if w := pg.WriteCounts().Writers; w != 0 {
+		t.Fatalf("WriteCounts().Writers = %d after the panicked rollback, want 0", w)
+	}
+	// The node's next writer waits out the rolled-back one, then commits.
+	wctx, cancel := context.WithTimeout(ctx, commitPanicBound)
+	defer cancel()
+	if err := pg.Update(wctx, func(tx *paged.Tx[int, int64]) error {
+		return tx.SetNodeProperty(wctx, id, "v", value.Int64Value(2))
+	}); err != nil {
+		t.Fatalf("write of the node after the panicked rollback: %v", err)
+	}
+	closed = true
+	if err := closeBounded(pg); err != nil {
+		t.Fatalf("Close after the panicked rollback: %v", err)
+	}
+}
+
+// rollbackRecovering rolls tx back and returns the value of the panic
+// Rollback raised, or nil.
+func rollbackRecovering(ctx context.Context, tx *paged.Tx[int, int64]) (r any) {
+	defer func() { r = recover() }()
+	_ = tx.Rollback(ctx) // a panic is the expected outcome; an error is asserted through r == nil
+	return nil
 }

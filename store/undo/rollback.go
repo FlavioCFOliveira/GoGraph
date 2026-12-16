@@ -302,6 +302,23 @@ func (p *RollbackPool) Rollback(ctx context.Context, tx *Tx) error {
 	}
 	tx.Cancel()
 	j := rollbackJob{tx: tx, next: tx.last}
+	defer func() {
+		if j.tx == nil || j.ended {
+			return // the job was released, ended or handed over: nothing to settle
+		}
+		if r := recover(); r != nil {
+			// A panic while the rollback runs on the caller's goroutine
+			// (a step calls the store's metrics backend): the job, whose
+			// next pointer names the first record not yet undone, is handed
+			// to the background pool, as on a step's error, so the
+			// transaction still ends ABORTED and its stream is released
+			// (sprint 382 D653). The panic propagates.
+			if p.enqueue(j) == nil {
+				p.handedOff.Add(1)
+			}
+			panic(r)
+		}
+	}()
 	if err := p.s.Err(); err != nil {
 		p.failJob(&j, err)
 		return err
@@ -320,7 +337,9 @@ func (p *RollbackPool) Rollback(ctx context.Context, tx *Tx) error {
 		p.failJob(&j, err)
 		return err
 	}
-	if herr := p.enqueue(j); herr != nil {
+	herr := p.enqueue(j)
+	j.tx = nil // enqueue owns the job now: queued, abandoned or failed
+	if herr != nil {
 		return errors.Join(err, herr)
 	}
 	p.handedOff.Add(1)
@@ -567,8 +586,10 @@ func (p *RollbackPool) walk(ctx context.Context, j *rollbackJob, b *rollbackBuff
 		if logged {
 			p.clrs.Add(1)
 		}
-		metrics.IncCounter("undo.rollback.steps", 1)
 		j.next = prev
+		// Counted after the step is recorded in j, so a panic raised by the
+		// metrics backend leaves j resumable at the next record (D653).
+		metrics.IncCounter("undo.rollback.steps", 1)
 	}
 }
 
