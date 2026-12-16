@@ -278,12 +278,18 @@ type pagedTxState struct {
 	// and deduplicate them.
 	nodes []uint64
 	rels  []uint64
+	// ops counts the transaction's writes in the granularity of a
+	// store/txn op — a node or relationship created or deleted, and each
+	// label or property written or removed — for the store's per-transaction
+	// op cap ([pagedCheckTxnOps]).
+	ops int
 }
 
 // reset prepares s for a new transaction started at catalogue generation gen.
 func (s *pagedTxState) reset(gen uint64) {
 	s.conGen = gen
 	s.nodes, s.rels = s.nodes[:0], s.rels[:0]
+	s.ops = 0
 }
 
 // pagedConstraintNames resolves the token ids a paged constraint violation
@@ -765,6 +771,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		}
 		a.minted.add(n, id)
 		a.counters.NodesCreated++
+		a.st.ops++
 		a.touchNode(id)
 		return graph.NodeID(id), nil
 	}
@@ -774,6 +781,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	}
 	if created {
 		a.counters.NodesCreated++
+		a.st.ops++
 		a.touchNode(id)
 	}
 	return graph.NodeID(id), nil
@@ -821,6 +829,7 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	}
 	a.minted.add(key, id)
 	a.counters.NodesCreated++
+	a.st.ops += 1 + len(labels) + len(props)
 	for i, l := range labels {
 		if !slices.Contains(labels[:i], l) {
 			a.countLabelAdded()
@@ -873,6 +882,7 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 		return nil
 	}
 	a.countLabelAdded()
+	a.st.ops++
 	a.touchNode(id)
 	return nil
 }
@@ -897,6 +907,7 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 	}
 	if removed {
 		a.countLabelRemoved()
+		a.st.ops++
 		a.touchNode(id)
 	}
 	return nil
@@ -926,6 +937,7 @@ func (a *pagedMutatorAdapter) RemoveNode(n string) {
 		return
 	}
 	a.counters.NodesDeleted++
+	a.st.ops++
 	a.src.wrote()
 	a.written.mark()
 }
@@ -939,11 +951,19 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	if err != nil {
 		return err
 	}
+	// Statistics staleness (FINDING 5777): whether a value is replaced is read
+	// before the write, and only when a statistic tracks key.
+	st, tracked := a.statsTarget(key)
+	hadPrev := tracked && a.hadValue(st, id)
 	if err := a.tx.SetNodeProperty(a.ctx, id, key, value); err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
+	a.st.ops++
 	a.countPropertySet()
 	a.touchNode(id)
+	if tracked {
+		a.recordStatsWrite(st, id, hadPrev)
+	}
 	return nil
 }
 
@@ -970,8 +990,12 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 		return err
 	}
 	if present {
+		a.st.ops++
 		a.countPropertyRemoved()
 		a.touchNode(id)
+		if st, tracked := a.statsTarget(key); tracked {
+			a.recordStatsWrite(st, id, true) // a removed value (FINDING 5777)
+		}
 	}
 	return nil
 }
@@ -1369,6 +1393,7 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 		return 0, 0, 0, exec.FromPagedConstraintError(err, a.names())
 	}
 	a.counters.RelationshipsCreated++
+	a.st.ops += 1 + len(props)
 	for range props {
 		a.countPropertySet()
 	}
@@ -1409,6 +1434,7 @@ func (a *pagedMutatorAdapter) deleteRel(id uint64) {
 		return
 	}
 	a.counters.RelationshipsDeleted++
+	a.st.ops++
 	a.src.wrote()
 }
 
@@ -1525,6 +1551,7 @@ func (a *pagedMutatorAdapter) setRelProp(id uint64, key string, value lpg.Proper
 	if err := a.tx.SetRelProperty(a.ctx, id, key, value); err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
+	a.st.ops++
 	a.countPropertySet()
 	a.touchRel(id)
 	return nil
@@ -1544,6 +1571,7 @@ func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 		return err
 	}
 	if present {
+		a.st.ops++
 		a.countPropertyRemoved()
 		a.touchRel(id)
 	}

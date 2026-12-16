@@ -189,7 +189,7 @@ func buildRangeSeekIfEnabled(
 		return nil, false
 	}
 	return tryBuildRangeSeekChild(sel, schema, idxMgr, g, params,
-		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.pendingIdx, bopts.idxSnap, bopts.hints)
+		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints)
 }
 
 // tryBuildRangeSeekChild attempts to build a NodeByIndexRangeScan to replace
@@ -224,18 +224,6 @@ func labelBitmapOf(g *lpg.ReadView[string, float64], label string) func() *roari
 	return func() *roaring64.Bitmap { return src.ResolveLabelBitmap(label) }
 }
 
-// pending is the enclosing write transaction's unflushed index delta (rmp
-// #2814), threaded rather than read off bopts because every function in this file
-// takes its inputs explicitly. It reaches the two bound-btree lookups
-// [findBoundStringBTree] and [findBoundNumericBTree], which are the single funnels
-// through which this whole family — string range, prefix, numeric range and the
-// multi-property intersection — obtains an index.
-//
-// The range family retains the original predicate as a residual Filter, so a stale
-// index here cannot FABRICATE a row the way the equality seek can; it can still
-// LOSE one, when the value the transaction has already written into the graph is in
-// range but the index still holds the out-of-range value it replaced. That is the
-// same defect, one direction of it, and the same decline closes it.
 func tryBuildRangeSeekChild(
 	sel *ir.Selection,
 	schema map[string]int,
@@ -244,8 +232,6 @@ func tryBuildRangeSeekChild(
 	params map[string]expr.Value,
 	prefixSeek bool,
 	intersectSeek bool,
-	pending *pendingIndexDelta,
-	snap seekSnapshot,
 	hints *hintState,
 ) (exec.Operator, bool) {
 	if idxMgr == nil || g == nil || sel.PredicateExpr == nil {
@@ -281,38 +267,23 @@ func tryBuildRangeSeekChild(
 	// shipped gate, and the residual Filter is retained as always, so a declined
 	// composition falls straight through to the single-property paths below.
 	if intersectSeek && hint == nil {
-		if op, ok := tryIndexIntersectionSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending); ok {
-			return rangeScanAtSnapshot(op, snap), true
+		if op, ok := tryIndexIntersectionSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
+			return op, true
 		}
 	}
 	// Try the string-btree path first (a string range over a string-typed
 	// index). When the predicate is not a string range — typically a numeric
 	// range n.age > 30 — fall through to the unified numeric companion.
-	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending, hint); ok {
+	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
 		hints.claim(hintIdx)
-		return rangeScanAtSnapshot(op, snap), true
+		return op, true
 	}
-	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, pending, hint)
+	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, hint)
 	if !ok {
 		return nil, false
 	}
 	hints.claim(hintIdx)
-	return rangeScanAtSnapshot(op, snap), true
-}
-
-// rangeScanAtSnapshot makes a range, prefix or intersection scan built above ask,
-// after its lookups, whether the index described the reader's snapshot, and emit
-// the label scan it replaced when it did not (rmp #2937). Every one of them is
-// built with the label restriction of the scan leaf it replaces, which is that
-// fallback, and keeps the original predicate as the residual Filter the caller
-// stacks on top, which refines it. The range family cannot fabricate a row
-// through a stale index — the Filter reads the snapshot — but it loses one when a
-// peer's commit has moved a node the snapshot still holds in range out of it.
-func rangeScanAtSnapshot(op exec.Operator, snap seekSnapshot) exec.Operator {
-	if rs, ok := op.(*exec.NodeByIndexRangeScan); ok && snap.guarded() {
-		rs.AtSnapshot(snap.proof, snap.startTS)
-	}
-	return op
+	return op, true
 }
 
 // tryStringRangeSeek builds a NodeByIndexRangeScan over a bound string btree
@@ -328,7 +299,6 @@ func tryStringRangeSeek(
 	nodeVar string,
 	params map[string]expr.Value,
 	prefixSeek bool,
-	pending *pendingIndexDelta,
 	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractStringRangePred(sel.PredicateExpr, nodeVar, params, prefixSeek)
@@ -336,7 +306,7 @@ func tryStringRangeSeek(
 		return nil, false
 	}
 
-	sub, ok := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey, pending)
+	sub, ok := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey)
 	if !ok {
 		return nil, false
 	}
@@ -485,15 +455,7 @@ func rangeCountWithinBudget(count uint64, exact bool, budget uint64) bool {
 // findBoundStringBTree returns the first bound string btree index covering
 // (label, propKey). Coverage is the same exact (label, property) match the hash
 // path uses; an unbound btree (BoundNode ok == false) is never returned.
-// pending declines the lookup outright when the enclosing transaction has already
-// mutated (label, propKey) in the graph without this index being told (rmp #2814).
-// Expressing the decline as "no covering index" rather than as a separate branch at
-// each caller is what makes ONE edit cover the string range, the prefix rewrite and
-// the multi-property intersection: all three reach an index only through here.
-func findBoundStringBTree(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundStringRange, bool) {
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
+func findBoundStringBTree(idxMgr *index.Manager, label, propKey string) (boundStringRange, bool) {
 	// Auto-named index first ("<label>_<property>_btree"), matching the naming
 	// the DDL parser assigns, then any covering bound btree.
 	wantName := strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_btree"
@@ -903,7 +865,6 @@ func tryNumericRangeSeek(
 	lblScan *ir.NodeByLabelScan,
 	nodeVar string,
 	params map[string]expr.Value,
-	pending *pendingIndexDelta,
 	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractNumericRangePred(sel.PredicateExpr, nodeVar, params)
@@ -911,7 +872,7 @@ func tryNumericRangeSeek(
 		return nil, false
 	}
 
-	sub, ok := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, pending)
+	sub, ok := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey)
 	if !ok {
 		return nil, false
 	}
@@ -956,13 +917,10 @@ func tryNumericRangeSeek(
 // covering (label, propKey). It probes the deterministic internal companion
 // name ("<label>_<property>_btree_num") first, then any covering bound numeric
 // btree as a fallback. An unbound btree (BoundNode ok == false) and a string
-// btree (whose Range signature differs) are never returned.
-// pending: see [findBoundStringBTree]. This helper is the funnel for the numeric
-// range seek AND for the index nested-loop join's inner-arm probe (rmp #2814).
-func findBoundNumericBTree(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundNumericRange, bool) {
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
+// btree (whose Range signature differs) are never returned. This helper is the
+// funnel for the numeric range seek AND for the index nested-loop join's
+// inner-arm probe.
+func findBoundNumericBTree(idxMgr *index.Manager, label, propKey string) (boundNumericRange, bool) {
 	wantName := numericBTreeName(label, propKey)
 	if sub, err := idxMgr.GetIndex(wantName); err == nil && sub.Kind() == "btree" {
 		if br, ok := asBoundNumericRange(sub, label, propKey); ok {

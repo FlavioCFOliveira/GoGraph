@@ -55,7 +55,10 @@ func (e *Engine) CountStoreCells() int {
 
 // CountSnapshot returns a point-in-time copy of the relationship count store's
 // live cells and dirty markings, for observability and differential testing. It
-// returns the zero Snapshot when the engine holds no count store.
+// returns the zero Snapshot when the engine holds no count store, which is
+// every engine: the paged engine (D645) keeps its counts in the store's
+// durable count store ([Engine.CountStoreCells]), and the engine maintains no
+// in-memory one (rmp #3532, FINDING 5785).
 //
 // The returned maps are freshly allocated and owned by the caller. Their keys are
 // the graph's interned label and relationship-type ids
@@ -79,8 +82,5 @@ func (e *Engine) CountStoreCells() int {
 // shard and dirty read locks, so it may be called alongside writers, which are
 // NOT serialised against each other.
 func (e *Engine) CountSnapshot() count.Snapshot {
-	if e.countStore == nil {
-		return count.Snapshot{}
-	}
-	return e.countStore.Snapshot()
+	return count.Snapshot{}
 }

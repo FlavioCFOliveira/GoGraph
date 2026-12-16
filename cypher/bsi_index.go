@@ -80,9 +80,9 @@ func (e *Engine) recordBSIIndexDef(name, label, property string) {
 }
 
 // findBoundBSI returns the bit-sliced index covering (label, propKey) and its
-// name. pending declines exactly as for [findBoundNumericBTree] (rmp #2814).
-func findBoundBSI(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (*bsi.Index, string, bool) {
-	if idxMgr == nil || pending.blocksNodeIndex(label, propKey) {
+// name.
+func findBoundBSI(idxMgr *index.Manager, label, propKey string) (*bsi.Index, string, bool) {
+	if idxMgr == nil {
 		return nil, "", false
 	}
 	for _, name := range idxMgr.ListIndexes() {
@@ -107,11 +107,11 @@ func findBoundBSI(idxMgr *index.Manager, label, propKey string, pending *pending
 // was measured faster for every range the seek gate admits: a btree range costs
 // O(log n + k), a BSI range O(n · planes / 64) (rmp #3200, design §11). The BSI
 // still serves aggregates through NodeIndexAggregation.
-func findBoundNumericRange(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundNumericRange, bool) {
-	if bt, ok := findBoundNumericBTree(idxMgr, label, propKey, pending); ok {
+func findBoundNumericRange(idxMgr *index.Manager, label, propKey string) (boundNumericRange, bool) {
+	if bt, ok := findBoundNumericBTree(idxMgr, label, propKey); ok {
 		return bt, true
 	}
-	if x, _, ok := findBoundBSI(idxMgr, label, propKey, pending); ok {
+	if x, _, ok := findBoundBSI(idxMgr, label, propKey); ok {
 		return x, true
 	}
 	return nil, false
@@ -128,10 +128,10 @@ func bsiRangeDetail(sel *ir.Selection, idxMgr *index.Manager, params map[string]
 	if !ok {
 		return ""
 	}
-	if _, ok := findBoundNumericBTree(idxMgr, scan.Label, pred.propKey, nil); ok {
+	if _, ok := findBoundNumericBTree(idxMgr, scan.Label, pred.propKey); ok {
 		return ""
 	}
-	if _, name, ok := findBoundBSI(idxMgr, scan.Label, pred.propKey, nil); ok {
+	if _, name, ok := findBoundBSI(idxMgr, scan.Label, pred.propKey); ok {
 		return " [index=" + name + " (bsi)]"
 	}
 	return ""
@@ -172,10 +172,10 @@ type bsiAggShape struct {
 //   - the child is a bare NodeByLabelScan, or a Selection over one whose whole
 //     predicate is a conjunction of comparisons of nodeVar.prop with INTEGER
 //     literals or parameters ([extractExactIntRange]);
-//   - a bit-sliced index covers (label, prop), with no pending delta on it.
+//   - a bit-sliced index covers (label, prop).
 //
 // Every other shape is declined and costs nothing.
-func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params map[string]expr.Value, pending *pendingIndexDelta) (bsiAggShape, bool) {
+func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params map[string]expr.Value) (bsiAggShape, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) == 0 || idxMgr == nil {
 		return bsiAggShape{}, false
 	}
@@ -231,7 +231,7 @@ func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params m
 		}
 		shape.lo, shape.hi, shape.ranged = lo, hi, true
 	}
-	x, name, ok := findBoundBSI(idxMgr, shape.label, shape.prop, pending)
+	x, name, ok := findBoundBSI(idxMgr, shape.label, shape.prop)
 	if !ok {
 		return bsiAggShape{}, false
 	}
@@ -443,19 +443,17 @@ func tryBuildBSIAggregation(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
-	// Read path only: a statement that reads a pinned snapshot, whose index
-	// proof can hold. A writer's view has no snapshot, so its proof never holds
-	// and the leaf would always fall back.
-	// A paged build carries no proof: its index answers at the snapshot (D9a).
+	// Read path only: a statement that reads a pinned snapshot of the paged
+	// engine, whose index answers at that snapshot (D9a).
 	if bopts == nil || !bopts.rangeSeekEnabled || !bopts.pinnedRead || bopts.bsiAggSkip == p ||
-		(!bopts.idxSnap.guarded() && bopts.idxSnap.paged == nil) {
+		bopts.idxSnap.paged == nil {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
 	if !ok || lw.morsel != nil || lw.g == nil {
 		return nil, false, nil
 	}
-	shape, ok := matchBSIAggregation(p, idxMgr, params, bopts.pendingIdx)
+	shape, ok := matchBSIAggregation(p, idxMgr, params)
 	if !ok || !bopts.hints.admitsIndex(shape.nodeVar, shape.label, shape.prop) {
 		return nil, false, nil
 	}
@@ -493,9 +491,7 @@ func tryBuildBSIAggregation(
 		cols:    cols,
 		width:   schemaWidth(schema),
 	}
-	op := exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)").
-		AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
-	return op, true, nil
+	return exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)"), true, nil
 }
 
 // pagedBSIAggSource is [bsiAggSource] on the paged engine (sprint 382 task

@@ -49,9 +49,9 @@ const (
 // its chain rendered as the current engine renders the same violation: a
 // *ConstraintViolationError (wrapping [ErrConstraintViolation]) of Kind
 // "UNIQUE" with detail "value <v> already exists", "NOT NULL" with the
-// write-time or commit-time detail, or "PROPERTY TYPE" wrapped with the
-// constraint's name, exactly as [ConstraintRegistry.CheckPropertyType] builds
-// it. A token id names cannot resolve is shown as "#<id>". Any other error,
+// write-time detail, or with the commit-time detail wrapped with the
+// constraint's name, or "PROPERTY TYPE" wrapped with the constraint's name,
+// exactly as [ConstraintRegistry.CheckPropertyType] builds it. A token id names cannot resolve is shown as "#<id>". Any other error,
 // nil included, is returned unchanged.
 //
 // FromPagedConstraintError is safe for concurrent use when names is.
@@ -72,7 +72,16 @@ func FromPagedConstraintError(err error, names PagedConstraintNames) error {
 	case pagedindex.ReasonNullValue:
 		return &ConstraintViolationError{Label: label, Property: prop, Kind: "NOT NULL", Detail: pagedNullValueDetail}
 	case pagedindex.ReasonMissing:
-		return &ConstraintViolationError{Label: label, Property: prop, Kind: "NOT NULL", Detail: pagedMissingDetail}
+		// A commit-time refusal names the constraint, as the current engine's
+		// refusal of a transaction that straddles the constraint's creation does
+		// (rmp #3532, FINDING 5782): the committing statement may not be the
+		// one that wrote the node, so the name is what tells the client which
+		// rule refused the commit.
+		cv := &ConstraintViolationError{Label: label, Property: prop, Kind: "NOT NULL", Detail: pagedMissingDetail}
+		if k.Name == "" {
+			return cv
+		}
+		return fmt.Errorf("constraint %q: %w", k.Name, cv)
 	case pagedindex.ReasonType:
 		return propertyTypeViolation(k.Name, label, prop, k.Type, ce.Value)
 	}

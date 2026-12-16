@@ -347,7 +347,7 @@ func (prog *bindProgram) rowLayout() *expr.RowLayout {
 	if l := prog.layout.Load(); l != nil {
 		return l
 	}
-	l := newWalkLayout(prog.rs.walk)
+	l := newProgramLayout(prog)
 	if !prog.layout.CompareAndSwap(nil, l) {
 		return prog.layout.Load()
 	}
@@ -505,6 +505,21 @@ func newWalkLayout(walk schemaWalk) *expr.RowLayout {
 		names[i] = w.name
 	}
 	return expr.NewRowLayout(names)
+}
+
+// newProgramLayout is [newWalkLayout] for a bind program: it also marks the
+// slots of the scalar columns [populateRowCtx] passes through unchanged, so a
+// subquery correlated on such a variable keeps it a scalar inside its body
+// ([outerScalars]). vars[i] is the variable of walk[i].
+func newProgramLayout(prog *bindProgram) *expr.RowLayout {
+	walk := prog.rs.walk
+	names := make([]string, len(walk))
+	scalar := make([]bool, len(walk))
+	for i, w := range walk {
+		names[i] = w.name
+		scalar[i] = i < len(prog.vars) && prog.vars[i].kind&bindScalarPassThrough != 0
+	}
+	return expr.NewScalarRowLayout(names, scalar)
 }
 
 // flushBindPlans resolves every [rowBindPlan] made since the last flush and

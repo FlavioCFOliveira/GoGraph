@@ -131,7 +131,7 @@ func (e *Engine) initPaged(pg *paged.Graph[string, float64]) {
 		if def.State != record.SchemaOnline {
 			continue
 		}
-		if err := e.registerPagedDef(ctx, pg, &def); err != nil {
+		if err := e.registerPagedDef(ctx, pg, &def, true); err != nil {
 			slog.Default().Warn("cypher: a paged schema definition is not in the planner catalogue",
 				slog.String("name", def.Name), slog.String("error", err.Error()))
 		}
@@ -140,7 +140,8 @@ func (e *Engine) initPaged(pg *paged.Graph[string, float64]) {
 
 // registerPagedDef registers the catalogue entry of the ONLINE definition def.
 // A relationship constraint, which the Cypher DDL cannot express, has none.
-func (e *Engine) registerPagedDef(ctx context.Context, pg *paged.Graph[string, float64], def *record.SchemaDef) error {
+// invalidate is passed to [Engine.registerPagedIndexCatalogue] for an index.
+func (e *Engine) registerPagedDef(ctx context.Context, pg *paged.Graph[string, float64], def *record.SchemaDef, invalidate bool) error {
 	token, prop, err := pagedDefNames(ctx, pg.Tokens(), def)
 	if err != nil {
 		return err
@@ -150,7 +151,7 @@ func (e *Engine) registerPagedDef(ctx context.Context, pg *paged.Graph[string, f
 		if !ok {
 			return fmt.Errorf("cypher: paged index %q has unknown kind %d", def.Name, def.SubKind)
 		}
-		return e.registerPagedIndexCatalogue(p)
+		return e.registerPagedIndexCatalogue(p, invalidate)
 	}
 	if def.Entity != record.SchemaNodes {
 		return nil
@@ -259,9 +260,16 @@ func pagedKindOfExec(k exec.ConstraintKind) pagedindex.ConstraintKind {
 // registerPagedIndexCatalogue registers the catalogue descriptor of the index
 // p describes — the in-memory index of its kind (with the numeric companion a
 // node hash or btree index carries), never populated on the paged engine — and
-// records its definition, then invalidates the cached plans. An index already
-// registered under p's name is left as it is.
-func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
+// records its definition, then, when invalidate is set, invalidates the cached
+// plans. An index already registered under p's name is left as it is.
+//
+// The reconciliation with a schema change made through another engine
+// (syncPagedSchema) passes invalidate false: every plan-cache decision that
+// depends on the catalogue is filed under the [index.Manager.CatalogEpoch] it
+// was derived at and re-derived once the epoch advances (rmp #3099, #3329), so
+// a cached plan stays valid across that change, as it did when engines shared
+// one catalogue. A schema statement of this engine passes true.
+func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex, invalidate bool) error {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(p.Name); err == nil {
 		// The graph's index manager is shared by every engine over the
@@ -269,7 +277,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 		// definition in this engine's registry, which is its own.
 		if _, recorded := e.indexDefReg.get(p.Name); !recorded {
 			e.recordPagedIndexDef(p)
-			e.ClearPlanCache()
+			e.invalidatePlansIf(invalidate)
 		}
 		return nil
 	}
@@ -280,7 +288,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 		}
 		e.recordPagedIndexDef(p)
-		e.ClearPlanCache()
+		e.invalidatePlansIf(invalidate)
 		return nil
 	}
 	var sub index.Subscriber
@@ -315,8 +323,16 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 		}
 	}
 	e.recordPagedIndexDef(p)
-	e.ClearPlanCache()
+	e.invalidatePlansIf(invalidate)
 	return nil
+}
+
+// invalidatePlansIf clears the plan cache when invalidate is set; see
+// [Engine.registerPagedIndexCatalogue].
+func (e *Engine) invalidatePlansIf(invalidate bool) {
+	if invalidate {
+		e.ClearPlanCache()
+	}
 }
 
 // recordPagedIndexDef records the definition of the index p describes in this
@@ -334,8 +350,9 @@ func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
 
 // unregisterPagedIndexCatalogue removes the catalogue entry of index name, with
 // its numeric companion when no other index covers the pair, and reports
-// whether one was registered.
-func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
+// whether one was registered. invalidate is as for
+// [Engine.registerPagedIndexCatalogue].
+func (e *Engine) unregisterPagedIndexCatalogue(name string, invalidate bool) bool {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(name); err != nil {
 		// Another engine over the graph dropped the shared descriptor: only
@@ -344,7 +361,7 @@ func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
 			return false
 		}
 		e.forgetIndexDef(name)
-		e.ClearPlanCache()
+		e.invalidatePlansIf(invalidate)
 		return true
 	}
 	lbl, prop, hadCoverage := indexCoverage(idxMgr, name)
@@ -353,7 +370,7 @@ func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
 	if hadCoverage {
 		dropNumericCompanionIfOrphaned(idxMgr, lbl, prop)
 	}
-	e.ClearPlanCache()
+	e.invalidatePlansIf(invalidate)
 	return true
 }
 
@@ -511,7 +528,7 @@ func (e *Engine) createPagedIndex(ctx context.Context, pg *paged.Graph[string, f
 	if err := e.lockSchemaForDDL(ctx); err != nil {
 		return nil, errors.Join(err, e.undoPagedCreate(ctx, pg, id))
 	}
-	rerr := e.registerPagedIndexCatalogue(p)
+	rerr := e.registerPagedIndexCatalogue(p, true)
 	e.schemaGate.StrongUnlock()
 	if rerr != nil {
 		return nil, errors.Join(rerr, e.undoPagedCreate(ctx, pg, id))
@@ -526,7 +543,7 @@ func (e *Engine) registerPagedSchemaLocked(ctx context.Context, pg *paged.Graph[
 		return err
 	}
 	defer e.schemaGate.StrongUnlock()
-	return e.registerPagedDef(ctx, pg, def)
+	return e.registerPagedDef(ctx, pg, def, true)
 }
 
 // undoPagedCreate drops definition id after its catalogue registration
@@ -553,7 +570,7 @@ func (e *Engine) dropPagedIndex(ctx context.Context, pg *paged.Graph[string, flo
 	if err := e.lockSchemaForDDL(ctx); err != nil {
 		return nil, err
 	}
-	catalogued := e.unregisterPagedIndexCatalogue(p.Name)
+	catalogued := e.unregisterPagedIndexCatalogue(p.Name, true)
 	e.schemaGate.StrongUnlock()
 	if found {
 		if err := dropPagedSchema(ctx, pg, def.ID); err != nil {

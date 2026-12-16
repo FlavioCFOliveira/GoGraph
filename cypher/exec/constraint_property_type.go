@@ -9,8 +9,9 @@ package exec
 // Manual 5, constraints/syntax). Like NOT NULL it is a COMMIT-TIME invariant
 // over the transaction's final state, checked by the engine over the nodes the
 // transaction touched ([ConstraintRegistry.CheckPropertyType]) and, for a
-// transaction that straddles the constraint's registration, by
-// [ConstraintRegistry.ValidateStraddler]. The type language lives in
+// transaction that straddles the constraint's registration, by the
+// commit-time checks of the paged write path (cypher, pagedCommitChecks). The
+// type language lives in
 // internal/proptype.
 
 import (

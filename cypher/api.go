@@ -124,7 +124,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -581,16 +580,6 @@ type buildOpts struct {
 	// relIndexSeekEnabled gates the relationship index access paths (rmp #2166);
 	// set on the read path only, see rel_index_plan.go.
 	relIndexSeekEnabled bool
-	// pendingIdx names the (label, property) coordinates the enclosing WRITE
-	// transaction has already mutated in the graph without the property indexes
-	// having been told, so a property-index access path on those coordinates
-	// declines and the plan falls back to the scan+filter that reads the writer
-	// view (rmp #2814). nil — the state of every read-only build — means nothing is
-	// pending, and costs one nil check per guarded access path.
-	//
-	// See [pendingIndexDelta] for the measured defect this closes and for why the
-	// two-dimensional key is exactly as tight as the change buffer allows.
-	pendingIdx *pendingIndexDelta
 	// idxSnap is the proof every property-index access path of this build asks
 	// for after its lookup, and the reader's start instant: when the index cannot
 	// be proved to describe the snapshot the build reads at, the access path
@@ -833,8 +822,10 @@ func rollUpItemsFromBopts(bopts *buildOpts) int {
 // the schema, the counts and the statistics are durable in the store, and the
 // following fields configure structures that engine does not build; they are
 // ignored: Store (the paged graph is its own durable store, and schema changes
-// go through it), MaxLabelRecountEdges (counts come from the durable count
-// store) and DisableParallelBackfill (no index is backfilled by the engine).
+// go through it; only the store's per-transaction op cap is read, and the
+// engine enforces it on its own writes), MaxLabelRecountEdges (counts come from
+// the durable count store) and DisableParallelBackfill (no index is backfilled
+// by the engine).
 type EngineOptions struct {
 	// Registry, when non-nil, overrides the default built-in function
 	// registry used to resolve scalar function calls.
@@ -1013,11 +1004,13 @@ type EngineOptions struct {
 	//   - A negative value switches tracking off; [MaxStatementMemory] is then
 	//     not enforced either.
 	//
-	// When the graph carries a shared memory budget (a store with a page cache,
-	// sprint 382 decision D17a), MemoryBudget is ignored: statements are
-	// admitted against the budget's shared remainder, the memory the page cache
-	// leaves to query memory and RAM metadata together, and tracking cannot be
-	// switched off.
+	// When the graph's store has a finite memory budget (lpg.Config or
+	// store.Options MemoryBudgetBytes > 0, sprint 382 decision D17a),
+	// MemoryBudget is ignored: statements are admitted against the budget's
+	// shared remainder, the memory the page cache leaves to query memory and
+	// RAM metadata together, and tracking cannot be switched off. A store whose
+	// budget is 0 only tracks, and MemoryBudget then applies as above to a pool
+	// that holds query memory only (D650).
 	MemoryBudget int64
 
 	// MaxStatementMemory bounds, in bytes, the memory a single statement may
@@ -1026,7 +1019,7 @@ type EngineOptions struct {
 	// completely. Zero or a negative value sets no per-statement bound. It is
 	// enforced whenever tracking is on, including when MemoryBudget is zero.
 	//
-	// When the graph carries a shared memory budget with a finite remainder,
+	// When the graph's store has a finite memory budget,
 	// zero or a negative value selects half of that remainder instead of no
 	// bound, so one statement cannot take the memory the store's RAM metadata
 	// also draws from.
@@ -1339,22 +1332,6 @@ const DefaultMaxLabelRecountEdges = 4096
 // recounted exactly, whatever the node's out-degree.
 const MaxLabelRecountEdgesUnlimited = -1
 
-// resolveMaxLabelRecountEdges maps the public EngineOptions field onto the count
-// store's internal budget: 0 → the finite default, the unlimited sentinel → 0
-// (the store treats 0/negative as no ceiling), and any other value verbatim.
-func resolveMaxLabelRecountEdges(v int) int {
-	switch {
-	case v == 0:
-		return DefaultMaxLabelRecountEdges
-	case v == MaxLabelRecountEdgesUnlimited:
-		return 0
-	case v < 0:
-		return DefaultMaxLabelRecountEdges
-	default:
-		return v
-	}
-}
-
 // DefaultParallelScanThreshold is the default minimum live node count above
 // which the planner prefers the morsel-parallel count reduce over the serial
 // EagerAggregation pipeline (#1672). It is set well above one morsel
@@ -1556,6 +1533,13 @@ type Engine struct {
 	// >0 → active) rather than the resolved internal form, because
 	// buildEagerAggregation performs the final resolution at the build boundary.
 	maxCollectItems int
+
+	// maxTxnOps is the per-transaction write-op cap of the store the engine was
+	// built over (EngineOptions.Store, [txn.Store.MaxTxnOps]): 0 for none. The
+	// paged write path enforces it at commit ([pagedCheckTxnOps]), because its
+	// writes go through the paged engine rather than through the store's
+	// buffer, which is where the store enforces it (rmp #3532, FINDING 5769).
+	maxTxnOps int
 
 	// parallelScanThreshold is the minimum live node count (strict >) above which
 	// the planner prefers the parallel count reduce over the serial
@@ -1812,12 +1796,6 @@ type Engine struct {
 	// obtain a serial control arm. False on every Engine a caller can construct.
 	labelCountPushdownDisabled bool
 
-	// parallelBackfillEnabled gates the morsel-parallel phase-2 of a CREATE INDEX
-	// backfill. True by default; set false by EngineOptions.DisableParallelBackfill.
-	// When false the backfill always runs serially. Both paths produce identical
-	// index contents.
-	parallelBackfillEnabled bool
-
 	// adjacencyCountRewritesEnabled gates BOTH adjacency-answered count rewrites —
 	// the degree rewrite (#2232) and the labelled single-hop count (#2235). True by
 	// default; set false by EngineOptions.DisableAdjacencyCountRewrites. When false
@@ -1825,22 +1803,6 @@ type Engine struct {
 	// by the pre-rewrite path. See [EngineOptions.DisableAdjacencyCountRewrites] for
 	// the four dispatch sites it gates and why one field covers two rewrites.
 	adjacencyCountRewritesEnabled bool
-
-	// countStore is the derived, non-durable relationship count-store (task
-	// #2082, docs/count-store-design.md). It maintains exact E(relType) /
-	// D(label,relType,dir) / T(labelA,relType,labelB) statistics from the write
-	// path (via the mutator adapters' CountBuffer, flushed in commitUnderBarrier
-	// after the WAL fsync) and feeds estExact estimates to the planner via the
-	// count-estimate provider (task #2083). It is always non-nil.
-	//
-	// The provider is NOT inert, and the three statistics differ. D is consumed on
-	// the query path by the anchor swap ([swapCandidate.gate]), so a count-store
-	// read can change a plan. E and T have no non-test consumer: their providers
-	// ([relCardinalityEstimate], [tripleCardinalityEstimate]) are proven correct in
-	// isolation and wired to nothing. The blanket "inert" this comment carried was
-	// already false when D reached the anchor swap, and is corrected here rather
-	// than left to be believed (rmp #2768).
-	countStore *count.Store
 
 	// statsCollector holds the best-effort approximate planner statistics (NDV /
 	// MCV / equi-depth histograms per (label, property), tasks #2097/#2098,
@@ -2063,9 +2025,15 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// the statement's view (pagedStatementRegistry).
 	// The graph is backed by the paged engine (graph/lpg/paged), which is its
 	// own durable store: every write path goes through it, so the engine keeps
-	// no WAL store and EngineOptions.Store is ignored (D645).
+	// no WAL store and EngineOptions.Store is read only for its per-transaction op
+	// cap (D645).
 	pg := pagedGraphOf(g)
+	var maxTxnOps int
+	if opts.Store != nil {
+		maxTxnOps = opts.Store.MaxTxnOps()
+	}
 	e := &Engine{
+		maxTxnOps:              maxTxnOps,
 		g:                      g,
 		reg:                    reg,
 		constraintReg:          exec.NewConstraintRegistry(),
@@ -2093,13 +2061,11 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		anchorSwapEnabled:      !opts.DisableAnchorSwap,
 		vlePruneEnabled:        !opts.DisableVarLengthPruning,
 
-		parallelScanEnabled:     !opts.DisableParallelScan,
-		parallelBackfillEnabled: !opts.DisableParallelBackfill,
+		parallelScanEnabled: !opts.DisableParallelScan,
 
 		adjacencyCountRewritesEnabled: !opts.DisableAdjacencyCountRewrites,
 		parallelScanThreshold:         resolveParallelScanThreshold(opts.ParallelScanThreshold),
 		parallelGov:                   &exec.ParallelGovernor{},
-		countStore:                    count.New(resolveMaxLabelRecountEdges(opts.MaxLabelRecountEdges)),
 	}
 	// On a store-backed graph the lpg skeleton holds nothing: the name
 	// procedures read the paged store instead (task 3458, same in-use
@@ -2919,18 +2885,14 @@ func (e *Engine) buildReadPhysicalNotes(
 	bopts.forceColumnarChainDecline = e.forceColumnarChainDeclineForTest
 	bopts.rangeSeekEnabled = e.rangeSeekEnabled
 	bopts.prefixSeekEnabled = e.prefixSeekEnabled
-	// Equality / key-set seek gating (rmp #2814). This build path is the READ path,
-	// so bopts.pendingIdx is deliberately left nil: a read-only statement enqueues
-	// no index change, and the transaction it reads through — if any — cannot have
-	// an unflushed delta of its own. A statement inside an OPEN write transaction
-	// does not come through here; it comes through [Engine.execUnderBarrier].
+	// Equality / key-set seek gating (rmp #2814).
 	bopts.indexSeekEnabled = e.indexSeekEnabled
 	// Relationship index access paths (rmp #2166) are built on this read path
 	// only; see rel_index_plan.go.
 	bopts.relIndexSeekEnabled = e.relIndexSeekEnabled
 	// The snapshot proof every property-index access path asks for (rmp #2937),
 	// resolved from the ONE view this whole build reads through.
-	bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
+	bopts.idxSnap = indexSeekSnapshotOf(rv)
 	// Min-label scan gating (#2077): enable the smallest-cardinality
 	// multi-label anchor substitution when the Engine permits it. The
 	// substitution is result-identical (a label conjunction is commutative)
@@ -3692,7 +3654,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil, seekSnapshot{}, nil); fired {
+		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -6655,26 +6617,24 @@ type lpgLabelResolver struct {
 	ctx context.Context //nolint:containedctx // per-statement scope, mirrors buildOpts.queryCtx
 }
 
-// Counts returns the relationship count-store this resolver reads, or nil when
-// the resolver was built without an engine.
-func (s *lpgLabelResolver) Counts() *count.Store {
-	if s.eng == nil {
-		return nil
-	}
-	return s.eng.countStore
-}
-
 // Statistics returns the approximate-statistics collector this resolver reads,
-// or nil when the resolver has no engine or the engine never enabled statistics
-// (the lazy collector is unallocated). It implements the statsSource capability
-// the statistics providers consume; a nil result makes them fall back.
+// or nil when the resolver has no engine or the engine holds no statistics. It
+// implements the statsSource capability the statistics providers consume; a nil
+// result makes them fall back without counting a lookup.
+//
+// A store-backed engine (task 3458) loads its persisted statistics on the
+// planner's first lookup into a collector it always allocates, so an engine
+// whose store holds no statistics reports nil here: the providers' zero-cost
+// contract on a stats-free engine rests on that nil (rmp #3532, FINDING 5790).
 func (s *lpgLabelResolver) Statistics() *statsCollector {
 	if s.eng == nil {
 		return nil
 	}
-	// Store-backed engine (task 3458): the persisted statistics are loaded
-	// on the planner's first lookup.
-	return s.eng.pagedStatisticsCollector(s.resolverCtx())
+	c := s.eng.pagedStatisticsCollector(s.resolverCtx())
+	if c == nil || c.Size() == 0 {
+		return nil
+	}
+	return c
 }
 
 // pagedStatistics reports whether the resolver reads a store-backed engine,
@@ -7163,12 +7123,6 @@ type planGates struct {
 	// so there was no way to turn it off when it answered wrongly (rmp #2814).
 	// Wired from EngineOptions.DisableIndexSeek.
 	indexSeek bool
-	// pendingIdx names the (label, property) coordinates this transaction has
-	// already mutated in the graph without the property indexes having been told,
-	// so every property-index access path can decline on them and fall back to
-	// the scan+filter that reads the writer view (rmp #2814). nil means nothing
-	// is pending, which is the state of every read-only build.
-	pendingIdx *pendingIndexDelta
 	// trustIndexSnapshot is the engine's rmp #2937 test seam
 	// ([Engine.trustIndexSnapshotForTest]) carried to the write-path build.
 	trustIndexSnapshot bool
@@ -7257,7 +7211,6 @@ func buildPlanWithMutatorFull(
 	// property indexes it reads still described the graph as it was before the
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
-	bopts.pendingIdx = gates.pendingIdx
 	bopts.hints = gates.hints
 	if gates.inTx != nil {
 		// One hint state spans the statement's builds; its outcome is judged once,
@@ -7268,7 +7221,7 @@ func buildPlanWithMutatorFull(
 	// through — the writing transaction's own view on the engine's write path. A
 	// caller-supplied resolver carries no view, and its build reads unguarded.
 	if r, ok := labelSrc.(*lpgLabelResolver); ok {
-		bopts.idxSnap = indexSeekSnapshotOf(r.g, gates.trustIndexSnapshot)
+		bopts.idxSnap = indexSeekSnapshotOf(r.g)
 	}
 	// The expression-level evaluators (rmp #2660). Without them [evalRow] saw two
 	// nil fields and degraded to the bare [expr.Eval] path for every expression in
@@ -14490,7 +14443,7 @@ func buildIndexSeekOperator(
 	// guards its lookup exactly as the Selection rewrite does (rmp #2937).
 	guard := hashSeekGuard{admit: admit, label: p.Label, key: p.Property}
 	if r, ok := labelSrc.(*lpgLabelResolver); ok {
-		guard.snap = indexSeekSnapshotOf(r.g, false)
+		guard.snap = indexSeekSnapshotOf(r.g)
 	}
 	names := idxMgr.ListIndexes()
 	for _, name := range names {
@@ -14560,9 +14513,6 @@ func tryBuildIndexSeekFromSelection(
 	if len(extra) > 0 {
 		leaf = leafLabels{scan: scanLabel, extra: extra}
 	}
-	// The statement's sole seek leaf is judged against the earlier statements'
-	// unflushed changes only; see [soleSeekLeaf] (rmp #3056).
-	pending := bopts.pendingIdx.forSeekFrom(sel)
 	for i := 0; i <= len(extra); i++ {
 		label := scanLabel
 		if i > 0 {
@@ -14571,27 +14521,14 @@ func tryBuildIndexSeekFromSelection(
 		if hint != nil && hint.label != label {
 			continue
 		}
-		// The seek subsumes the Selection, so it has no residual value check: what it
-		// returns must be its reader's snapshot, which the guard proves after every
-		// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
-		// check is the guard's; only an unguarded build allocates the closure.
+		// The seek subsumes the Selection, so it has no residual value check; its
+		// label check is the guard's admit closure.
 		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
-		if !guard.snapshotBound() {
-			admit, canVerify := labelsAdmitFn(labelSrc, label, leaf)
-			if !canVerify {
-				return nil, false, nil
-			}
-			guard.admit = admit
+		admit, canVerify := labelsAdmitFn(labelSrc, label, leaf)
+		if !canVerify {
+			return nil, false, nil
 		}
-		// The transaction has already moved this coordinate in the graph without
-		// the index being told, so the index's posting list is not this reader's
-		// answer (rmp #2814). Declining hands the shape back to the scan+filter,
-		// which reads the writer view and is right in both directions — the lost
-		// row and the fabricated one. Checked before the catalog is consulted, so
-		// a blocked coordinate costs no index lookup.
-		if pending.blocksNodeIndex(label, propKey) {
-			continue
-		}
+		guard.admit = admit
 		// The covering hash indexes, in the order the seek tries them: the
 		// auto-named one first, then every other in catalog order. Resolved once
 		// per catalog epoch per cached plan (rmp #3329); see
@@ -14901,8 +14838,7 @@ type hashInt64Lookup interface {
 // index described the reader's snapshot (rmp #2937). It is passed by value so a
 // seek that is declined allocates nothing for it.
 type hashSeekGuard struct {
-	// admit is the label check of an unguarded build; a snapshot-bound build
-	// checks the label through its residual instead.
+	// admit is the seek's label check; nil admits every candidate.
 	admit      func(uint64) bool
 	snap       seekSnapshot
 	label, key string
@@ -14911,20 +14847,10 @@ type hashSeekGuard struct {
 	leaf leafLabels
 }
 
-// snapshotBound reports whether the seek is built for a reader at a snapshot and
-// can fall back to that snapshot's label scan.
-func (g *hashSeekGuard) snapshotBound() bool {
-	return g.snap.guarded() && g.label != "" && g.key != ""
-}
-
 // newHashSeekOp builds the seek operator with or without a residual predicate, so
 // the forms are chosen in ONE place and a future seek site cannot silently pick an
 // unguarded one (rmp #2423, rmp #2937).
 func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard *hashSeekGuard) *exec.NodeByIndexSeek {
-	if guard.snapshotBound() {
-		return exec.NewNodeByIndexSeekAtSnapshot(idx, seekVal,
-			guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
-	}
 	if guard.admit == nil {
 		return exec.NewNodeByIndexSeek(idx, seekVal)
 	}
@@ -20306,9 +20232,12 @@ func rowNodeID(row exec.Row, b *boundVar, bp *rowBindPlan) (graph.NodeID, bool) 
 	id := graph.NodeID(iv)
 	// The identity gate both node upgrades apply: an unresolved integer stays an
 	// integer in the boxed path, which the typed leaves do not model. On the
-	// paged engine (task 3452) identity is existence at the snapshot.
+	// paged engine (task 3452) identity is existence at the snapshot. A view
+	// with no paged seam — a view of a paged graph without a snapshot
+	// (lpg.Graph.ReadAt(nil)) — cannot answer it, so the row is left undecided
+	// and the boxed path answers it (rmp #3532, FINDING 5785).
 	ps := pagedOf(bp.g)
-	if iv < 0 || !pagedNodeExists(ps, id) {
+	if ps == nil || iv < 0 || !pagedNodeExists(ps, id) {
 		return 0, false
 	}
 	return id, true

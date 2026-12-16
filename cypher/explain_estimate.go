@@ -353,7 +353,7 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 	// String range over a bound string btree.
 	ps := pagedOf(g)
 	if pred, okPred := extractStringRangePred(sel.PredicateExpr, lblScan.NodeVar, params, prefixSeek); okPred {
-		if sub, okSub := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
+		if sub, okSub := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey); okSub {
 			if ps != nil {
 				// Paged engine (D575): the catalogued index has no in-memory
 				// content; count the paged index at the view's snapshot, as the
@@ -388,7 +388,7 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 
 	// Numeric range over the unified float64 btree companion.
 	if pred, okPred := extractNumericRangePred(sel.PredicateExpr, lblScan.NodeVar, params); okPred {
-		if sub, okSub := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
+		if sub, okSub := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey); okSub {
 			if ps != nil {
 				cnt, exact := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(fullBudget)
 				return int64(cnt), exact

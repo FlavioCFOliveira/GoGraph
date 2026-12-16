@@ -119,14 +119,12 @@ package exec
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 )
 
-// StraddleReader describes, for [ConstraintRegistry.ValidateStraddler], the
+// StraddleReader describes, for [ConstraintRegistry.adoptStraddledRelease], the
 // nodes a committing transaction touched and their state before and after its
 // commit.
 type StraddleReader interface {
@@ -165,215 +163,6 @@ func (r *ConstraintRegistry) releaseInGeneration(key ckey, val string, gen uint6
 	}
 }
 
-// straddledConstraint is one constraint registered after a generation.
-type straddledConstraint struct {
-	key    ckey
-	name   string
-	unique bool
-	// ptype is set for a property-type constraint (rmp #2202); typed reports it.
-	ptype proptype.Type
-	typed bool
-}
-
-// straddled returns the constraints registered after generation since.
-func (r *ConstraintRegistry) straddled(since uint64) []straddledConstraint {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var out []straddledConstraint
-	for key, at := range r.uniqueSince {
-		if at > since {
-			out = append(out, straddledConstraint{key: key, name: r.uniqueNames[key], unique: true})
-		}
-	}
-	for key, at := range r.notNullSince {
-		if at > since {
-			out = append(out, straddledConstraint{key: key, name: r.notNullNames[key]})
-		}
-	}
-	for key, at := range r.propTypeSince {
-		if at > since {
-			out = append(out, straddledConstraint{key: key, name: r.propTypeNames[key], ptype: r.propType[key], typed: true})
-		}
-	}
-	return out
-}
-
-// straddleViolation wraps a violation of the named constraint.
-func straddleViolation(c straddledConstraint, kind, detail string) error {
-	return fmt.Errorf("constraint %q: %w", c.name, &ConstraintViolationError{
-		Label: c.key.label, Property: c.key.prop, Kind: kind, Detail: detail,
-	})
-}
-
-// ValidateStraddler enforces, over a committing transaction's writes merged into
-// the latest committed state, every UNIQUE and NOT NULL constraint registered
-// after generation since; see the file comment for the model. It returns nil at
-// once when none has been. ct is the transaction's constraint contribution and
-// journal records the inverse of every change this makes, so a rollback
-// withdraws it; journal must not be nil.
-//
-// It returns an error wrapping a [*ConstraintViolationError] and naming the
-// constraint on the first violation. A violation found after some changes were
-// made leaves them to the caller's rollback, which the journal undoes.
-//
-// The caller must have stamped every touched node's constraint slot first.
-//
-// Safe for concurrent use; ct belongs to the calling transaction.
-func (r *ConstraintRegistry) ValidateStraddler(ct *ConstraintTxn, since uint64, rd StraddleReader, journal func(inv func())) error {
-	if r == nil || r.gen.Load() == since {
-		return nil
-	}
-	cs := r.straddled(since)
-	if len(cs) == 0 {
-		return nil
-	}
-	nodes := rd.Touched()
-	for _, c := range cs {
-		if c.unique {
-			continue
-		}
-		if c.typed {
-			// A property-type constraint (rmp #2202): every node that carries the
-			// label after the commit and has the property must hold the type.
-			for _, id := range nodes {
-				if has, v := rd.After(id, c.key.label, c.key.prop); has && !c.ptype.Accepts(v) {
-					return straddleViolation(c, "PROPERTY TYPE",
-						fmt.Sprintf("value of type %s is not %s", proptype.ValueTypeName(v), c.ptype.String()))
-				}
-			}
-			continue
-		}
-		for _, id := range nodes {
-			if has, v := rd.After(id, c.key.label, c.key.prop); has && v.Kind() == 0 {
-				return straddleViolation(c, "NOT NULL", "value is null")
-			}
-		}
-	}
-	for _, c := range cs {
-		if c.unique {
-			if err := r.validateStraddledUnique(ct, c, nodes, rd, journal); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// validateStraddledUnique is ValidateStraddler for one UNIQUE constraint: the
-// graph is read first, and the value-set is then checked and changed in one
-// critical section.
-func (r *ConstraintRegistry) validateStraddledUnique(
-	ct *ConstraintTxn, c straddledConstraint, nodes []graph.NodeID, rd StraddleReader, journal func(inv func()),
-) error {
-	before := make(map[string]struct{}, len(nodes)) // B
-	after := make(map[string]lpg.PropertyValue, len(nodes))
-	holder := make(map[string]graph.NodeID, len(nodes))
-	for _, id := range nodes {
-		if had, v := rd.Before(id, c.key.label, c.key.prop); had {
-			if s, ok := propertyValueToString(v); ok {
-				before[s] = struct{}{}
-			}
-		}
-		has, v := rd.After(id, c.key.label, c.key.prop)
-		if !has {
-			continue
-		}
-		s, ok := propertyValueToString(v)
-		if !ok {
-			continue // null: UNIQUE does not constrain it
-		}
-		if other, dup := holder[s]; dup && other != id {
-			return straddleViolation(c, "UNIQUE", fmt.Sprintf("value %s already exists", humanConstraintValue(v)))
-		}
-		holder[s], after[s] = id, v
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	vs := r.valueSets[c.key]
-	if vs == nil {
-		return nil // dropped again since: nothing to enforce
-	}
-	gen := r.uniqueSince[c.key]
-	anyMark := r.straddleAnyMarkForTest
-	// A\B must be free of every other holder. A value this transaction itself
-	// INSERTED in THIS value-set is its own; B, which it releases, cannot
-	// contain a value it still needs, because A∩B is left alone.
-	//
-	// A reservation that inserted nothing is no claim on the value. A write may
-	// take a value its transaction released, and the release was judged from
-	// the transaction's snapshot: a peer that committed before the constraint
-	// existed may since have moved the value to a node this transaction never
-	// touched, and no conflict reports it, the label and the property being
-	// separate substores. The value is then in the set, held by that node, and
-	// must refuse this transaction (audit R5-1).
-	var take []string
-	for s := range after {
-		if _, held := before[s]; held {
-			continue // A∩B: the value stays where the graph already has it
-		}
-		if ct.insertedIn(c.key, s, gen, anyMark) {
-			continue
-		}
-		if vs.has(s) {
-			return straddleViolation(c, "UNIQUE", fmt.Sprintf("value %s already exists", humanConstraintValue(after[s])))
-		}
-		take = append(take, s)
-	}
-	for _, s := range take {
-		vs.add(s)
-		ct.markReserved(c.key, s, gen|reservationInserted)
-		key, val := c.key, s
-		journal(func() {
-			r.releaseInGeneration(key, val, gen)
-			ct.unmarkReserved(key, val)
-		})
-	}
-	// The releases at commit are exactly B\A, plus any value this transaction
-	// inserted in this value-set and no longer holds. A value it reserved
-	// without inserting is left alone: it was in the set before, for another
-	// holder, and releasing it would free a value that holder still has (audit
-	// R5-1, the reservation given up before commit). Whatever the statements
-	// marked for this key before is replaced: they reasoned over the
-	// transaction's snapshot, not over what its commit leaves.
-	var prior []string
-	ct.forEachReleased(func(kv ckeyval) {
-		if kv.key == c.key {
-			prior = append(prior, kv.val)
-		}
-	})
-	for _, s := range prior {
-		ct.unmarkReleased(c.key, s)
-	}
-	var marked []string
-	for s := range before {
-		if _, kept := after[s]; !kept {
-			ct.markReleased(c.key, s)
-			marked = append(marked, s)
-		}
-	}
-	ct.forEachInsertedIn(c.key, gen, anyMark, func(s string) {
-		if _, kept := after[s]; kept {
-			return
-		}
-		if _, isBefore := before[s]; isBefore {
-			return
-		}
-		ct.markReleased(c.key, s)
-		marked = append(marked, s)
-	})
-	key := c.key
-	journal(func() {
-		for _, s := range marked {
-			ct.unmarkReleased(key, s)
-		}
-		for _, s := range prior {
-			ct.markReleased(key, s)
-		}
-	})
-	return nil
-}
-
 // straddlesUnique reports whether the UNIQUE constraint on (label, prop) was
 // registered after the transaction owning ct began, so the transaction's
 // writes may predate it. False when ct tracks nothing.
@@ -403,9 +192,8 @@ func (r *ConstraintRegistry) straddlesUnique(ct *ConstraintTxn, label, prop stri
 // the transaction touched holds the value in the latest committed state without
 // its writes and no longer holds it with them, the release is marked now and
 // true is returned, so the caller retries the reservation. The decision is then
-// the commit's ([ConstraintRegistry.ValidateStraddler]), which validates the
-// final state against the latest committed one and replaces every release mark
-// the statements recorded for the constraint. A value held by any other writer
+// the commit's, which validates the final state against the latest committed
+// one. A value held by any other writer
 // — a committed node the transaction never touched, or a live peer's
 // reservation — was not released by the transaction, and the refusal stands.
 //

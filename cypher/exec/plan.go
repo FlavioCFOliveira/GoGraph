@@ -244,7 +244,7 @@ func PlanTreeWithEstimates(op Operator, est PlanEstimates) PlanNode {
 		n.Profiled = true
 	}
 
-	n.Name = operatorName(inner)
+	n.Name = planName(inner)
 	if d, ok := inner.(PlanDetail); ok {
 		n.Detail = d.PlanDetail()
 	}
@@ -260,6 +260,25 @@ func PlanTreeWithEstimates(op Operator, est PlanEstimates) PlanNode {
 		}
 	}
 	return n
+}
+
+// PlanNamer is implemented by an operator whose name in a rendered plan is
+// not its Go type name: an operator of the paged engine that does the work of
+// an operator the plan vocabulary already names (Neo4j's, which the drivers'
+// plan tooling reads, rmp #3532 FINDING 5770). An operator without it is named
+// after its type.
+type PlanNamer interface {
+	// PlanName returns the operator's name in a rendered plan.
+	PlanName() string
+}
+
+// planName returns op's name in a rendered plan: its [PlanNamer] name, or its
+// type name.
+func planName(op Operator) string {
+	if pn, ok := op.(PlanNamer); ok {
+		return pn.PlanName()
+	}
+	return operatorName(op)
 }
 
 // operatorName returns the concrete type name of op, without its package

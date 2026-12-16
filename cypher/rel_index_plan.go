@@ -199,8 +199,6 @@ func tryBuildRelIndexChild(
 	}
 	cfg := exec.RelIndexScanConfig{
 		Fallback: fallback,
-		Proof:    bopts.idxSnap.proof,
-		StartTS:  bopts.idxSnap.startTS,
 		Fetch:    plan.fetch,
 		Detail:   plan.detail,
 		Incoming: ex.Direction == ir.DirectionIncoming,

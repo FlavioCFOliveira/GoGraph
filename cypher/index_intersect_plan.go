@@ -129,7 +129,6 @@ func tryIndexIntersectionSeek(
 	nodeVar string,
 	params map[string]expr.Value,
 	prefixSeek bool,
-	pending *pendingIndexDelta,
 ) (exec.Operator, bool) {
 	// Cheapest possible gate, and it must come FIRST: only a top-level AND can hold
 	// two conjuncts, so anything else is declined before a single allocation.
@@ -197,7 +196,7 @@ func tryIndexIntersectionSeek(
 			}
 			continue
 		}
-		part, recognised := recogniseIndexedConjunct(e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pending, pagedOf(g))
+		part, recognised := recogniseIndexedConjunct(e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pagedOf(g))
 		if !recognised || len(parts) == len(partBuf) {
 			continue
 		}
@@ -274,12 +273,11 @@ func recogniseIndexedConjunct(
 	budget uint64,
 	params map[string]expr.Value,
 	prefixSeek bool,
-	pending *pendingIndexDelta,
 	ps exec.PagedSource,
 ) (indexRangeConjunct, bool) {
 	// String / prefix conjunct over a bound string btree.
 	if pred, ok := extractSingleStringCmp(e, nodeVar, params, prefixSeek); ok {
-		if sub, found := findBoundStringBTree(idxMgr, label, pred.propKey, pending); found {
+		if sub, found := findBoundStringBTree(idxMgr, label, pred.propKey); found {
 			lo, hi := boundsOf(pred.lo, pred.hi)
 			var count uint64
 			var exact bool
@@ -305,7 +303,7 @@ func recogniseIndexedConjunct(
 	}
 	// Numeric conjunct over the unified float64 companion.
 	if pred, ok := extractSingleNumericCmp(e, nodeVar, params); ok {
-		if sub, found := findBoundNumericRange(idxMgr, label, pred.propKey, pending); found {
+		if sub, found := findBoundNumericRange(idxMgr, label, pred.propKey); found {
 			var count uint64
 			var exact bool
 			if ps != nil {

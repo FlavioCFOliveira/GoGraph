@@ -224,10 +224,16 @@ type labelBitmapContextResolver interface {
 // index nested-loop join's coverage proof, and the statistics staleness
 // denominator (rmp #2771).
 //
-// It reads the O(1) exact count first. When that declines it counts the
-// corrected bitmap, through the cancellable resolution when the resolver offers
-// one, and returns ctx's error if the statement is cancelled meanwhile.
+// It returns ctx's error when the statement is already cancelled, whichever
+// route would answer (rmp #3532, FINDING 5789): an O(1) count must not let a
+// cancelled statement go on planning. It then reads the O(1) exact count first.
+// When that declines it counts the corrected bitmap, through the cancellable
+// resolution when the resolver offers one, and returns ctx's error if the
+// statement is cancelled meanwhile.
 func labelExactRows(ctx context.Context, src labelResolverIface, label string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if lc, ok := src.(labelCounter); ok {
 		if n, ok := lc.ResolveLabelCount(label); ok {
 			return n, nil

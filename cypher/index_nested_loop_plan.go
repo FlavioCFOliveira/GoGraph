@@ -149,7 +149,7 @@ func tryBuildIndexNestedLoopJoin(
 	// entry is stale — so an unflushed delta on that coordinate makes the join lose
 	// rows. Declining returns the shape to the hash join, whose build side reads
 	// the writer view.
-	numIdx, ok := findBoundNumericBTree(idxMgr, innerLabel, propKey, bopts.pendingIdx)
+	numIdx, ok := findBoundNumericBTree(idxMgr, innerLabel, propKey)
 	if !ok {
 		return nil, false, nil
 	}
@@ -299,12 +299,6 @@ func tryBuildIndexNestedLoopJoin(
 	// non-numeric key then needs no scan to establish that it matches nothing.
 	inlj := exec.NewIndexNestedLoopJoin(outerOp, innerOp, pointIdx, outerKeyFn, innerKeyFn).
 		WithProvenNumericCoverage(coverageProven)
-	// Every seek is asked, after it, whether the index described the reader's
-	// snapshot; a row whose seek cannot be vouched for takes the operator's own
-	// fallback, which drives the inner arm at that snapshot (rmp #2937).
-	if bopts.idxSnap.guarded() {
-		inlj.AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
-	}
 	var op exec.Operator = inlj
 
 	// Re-apply every residual conjunct as a Filter on the combined row, preserving
@@ -394,7 +388,7 @@ func coverageDescribesSnapshot(snap seekSnapshot) bool {
 	if snap.paged != nil {
 		return false
 	}
-	return !snap.guarded() || snap.proof.DescribesSnapshot(snap.startTS)
+	return true
 }
 
 // indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row

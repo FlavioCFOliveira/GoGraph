@@ -12,9 +12,11 @@ package cypher
 // definition (paged.Graph.SchemaGeneration); every statement compares it with
 // the generation its engine's catalogue reflects — one atomic load each —
 // and, when they differ, reconciles the catalogue with the committed schema
-// before planning: ONLINE definitions it lacks are registered, entries whose
-// definition is no longer ONLINE are removed, and the plan cache is cleared
-// when anything changed.
+// before planning: ONLINE definitions it lacks are registered and entries
+// whose definition is no longer ONLINE are removed. A constraint change clears
+// the plan cache; an index change does not, because the cached decisions that
+// depend on the index catalogue are filed under its catalogue epoch and
+// re-derived once it advances (Engine.registerPagedIndexCatalogue).
 //
 // The reconciliation takes the engine's schema-statement serialiser without
 // waiting: while one of this engine's own schema statements runs (an online
@@ -110,7 +112,7 @@ func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[strin
 	// is registered afresh.
 	for _, name := range e.indexDefReg.names() {
 		if _, ok := indexes[name]; !ok {
-			e.unregisterPagedIndexCatalogue(name)
+			e.unregisterPagedIndexCatalogue(name, false)
 		}
 	}
 	for _, ci := range e.constraintReg.Constraints() {
@@ -131,7 +133,7 @@ func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[strin
 		} else if _, _, _, found := e.constraintReg.NameInUse(def.Name); found {
 			continue
 		}
-		if err := e.registerPagedDef(ctx, pg, def); err != nil {
+		if err := e.registerPagedDef(ctx, pg, def, false); err != nil {
 			errs = append(errs, err)
 		}
 	}

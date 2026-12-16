@@ -29,10 +29,8 @@ package cypher
 //     property change on k, whatever the label; a label change on L, whatever
 //     the property). It is evaluated at run time, per call, over the buffer as it
 //     stands, because the rows of the statement itself write into it as they
-//     flow — a plan-time decision cannot see them, which is why
-//     [pendingIndexDelta.addPlanWrites] has to refuse every seek of a statement
-//     that contains a MERGE. The scan is incremental, so a statement pays for
-//     each buffered change once, not once per row.
+//     flow — a plan-time decision cannot see them. The scan is incremental, so
+//     a statement pays for each buffered change once, not once per row.
 //
 //  2. No commit the transaction cannot see has reached the index. A concurrent
 //     writer delivers its changes BEFORE it publishes its commit instant, so an

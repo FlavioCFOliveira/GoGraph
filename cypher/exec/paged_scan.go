@@ -43,6 +43,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -211,6 +212,23 @@ func (op *PagedNodeScan) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	}
 	op.rows += n
 	return n, nil
+}
+
+// PlanName implements [PlanNamer]: the scan is named after the operator whose
+// work it does, AllNodesScan or NodeByLabelScan, as Neo4j names it, so a plan
+// reads the same whichever engine produced it.
+func (op *PagedNodeScan) PlanName() string {
+	if op.labels == nil {
+		return "AllNodesScan"
+	}
+	return "NodeByLabelScan"
+}
+
+// PlanDetail reports the label a label scan iterates, or the labels of the
+// conjunction form in the order they are ANDed, as [NodeByLabelScan.PlanDetail]
+// does; an all-nodes scan has none.
+func (op *PagedNodeScan) PlanDetail() string {
+	return strings.Join(op.labels, "∩")
 }
 
 // nodeIDColumnProducer marks PagedNodeScan as a [NodeIDColumnProducer]: column

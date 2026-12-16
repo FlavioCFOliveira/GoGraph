@@ -1555,6 +1555,13 @@ exact heap accounting.
 - **Atomicity.** A write that fails with either error is rolled back completely.
 - **`MaxStatementMemory`** is enforced whenever tracking is on, including when
   `MemoryBudget` is zero.
+- **Store with a finite memory budget.** When the graph's store has a finite
+  memory budget (`MemoryBudgetBytes` > 0 in `lpg.Config` or `store.Options`),
+  `MemoryBudget` is ignored: statements are admitted against the memory the
+  page cache leaves to query memory and the store's RAM metadata together,
+  tracking cannot be switched off, and a zero `MaxStatementMemory` selects half
+  of that remainder. With `MemoryBudgetBytes` 0 (the default) the store only
+  tracks, and the options above apply to a pool that holds query memory only.
 - **What the budget does not cover.** It counts the estimated bytes held by the
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.

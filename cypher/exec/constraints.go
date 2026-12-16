@@ -180,8 +180,8 @@ type ConstraintTxn struct {
 	spill  map[ckeyval]struct{}
 	// reserved holds the reservations this transaction has TAKEN, and not
 	// rolled back, under a constraint registered after it began — the only
-	// reservations [ConstraintRegistry.ValidateStraddler] reads, since only
-	// such a constraint is validated at commit (rmp #2936). It stays nil for
+	// reservations a commit-time validation of such a constraint would read
+	// (rmp #2936). It stays nil for
 	// every transaction that straddles no constraint, and tracking is off
 	// altogether unless [ConstraintTxn.TrackReservationsSince] enabled it: an
 	// autocommit statement cannot straddle a constraint, and this type is
@@ -311,58 +311,6 @@ func (t *ConstraintTxn) unmarkReserved(key ckey, val string) {
 	if m.spill != nil {
 		delete(m.spill, kv)
 	}
-}
-
-// forEachInsertedIn calls fn for every value this transaction inserted under
-// key in the value-set of generation gen. With anyMark it calls fn for every
-// value it holds a mark of there, inserted or not — the defect the inserted bit
-// closes, kept reachable only for the enumeration's mutation check.
-func (t *ConstraintTxn) forEachInsertedIn(key ckey, gen uint64, anyMark bool, fn func(val string)) {
-	if t == nil || t.reserved == nil {
-		return
-	}
-	m := t.reserved
-	var vals []string
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv.key == key && reservedGenMatches(m.inline[i].gen, gen, anyMark) {
-			vals = append(vals, m.inline[i].kv.val)
-		}
-	}
-	for kv, g := range m.spill {
-		if kv.key == key && reservedGenMatches(g, gen, anyMark) {
-			vals = append(vals, kv.val)
-		}
-	}
-	for _, v := range vals {
-		fn(v)
-	}
-}
-
-// insertedIn reports whether this transaction inserted val under key in the
-// value-set of generation gen; anyMark is as for [ConstraintTxn.forEachInsertedIn].
-// A reservation taken in an earlier incarnation of the constraint does not count.
-func (t *ConstraintTxn) insertedIn(key ckey, val string, gen uint64, anyMark bool) bool {
-	if t == nil || t.reserved == nil {
-		return false
-	}
-	m := t.reserved
-	kv := ckeyval{key: key, val: val}
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv == kv {
-			return reservedGenMatches(m.inline[i].gen, gen, anyMark)
-		}
-	}
-	if m.spill == nil {
-		return false
-	}
-	g, ok := m.spill[kv]
-	return ok && reservedGenMatches(g, gen, anyMark)
-}
-
-// reservedGenMatches reports whether a mark's tagged generation tagged names
-// the value-set of generation gen and, unless anyMark, records an insertion.
-func reservedGenMatches(tagged, gen uint64, anyMark bool) bool {
-	return tagged&^reservationInserted == gen && (anyMark || tagged&reservationInserted != 0)
 }
 
 // markReleased records that this transaction has released val under key.
@@ -549,9 +497,9 @@ type ConstraintRegistry struct {
 	// it). A constraint can therefore register after one of its writes read zero
 	// here. That write is caught at the transaction's COMMIT instead: the
 	// transaction read the catalogue generation at BeginTx before any gate (rmp
-	// #3127), the registration advances it, and [ConstraintRegistry.ValidateStraddler]
-	// then validates the transaction's final state against the new constraint
-	// (rmp #2936). The counter is atomic because the DDL writing it and the write
+	// #3127), the registration advances it, and the commit-time checks of the paged
+	// write path (cypher, pagedCommitChecks) then validate the transaction's final
+	// state against the new constraint (rmp #2936). The counter is atomic because the DDL writing it and the write
 	// reading it are different goroutines.
 	uniqueActive atomic.Int64
 	// notNullActive is the same counter for NOT NULL constraints.
@@ -570,19 +518,12 @@ type ConstraintRegistry struct {
 	// or NOT NULL constraint registered, and uniqueSince / notNullSince record the
 	// generation each live constraint was registered at. An explicit transaction
 	// reads gen when it begins and again when it commits; a difference means a
-	// constraint registered while it was open, which
-	// [ConstraintRegistry.ValidateStraddler] then enforces over the transaction's
-	// final state (rmp #2936). Both maps are guarded by mu.
+	// constraint registered while it was open, which the commit-time checks of
+	// the paged write path (cypher, pagedCommitChecks) then enforce over the
+	// transaction's final state (rmp #2936). Both maps are guarded by mu.
 	gen          atomic.Uint64
 	uniqueSince  map[ckey]uint64
 	notNullSince map[ckey]uint64
-
-	// straddleAnyMarkForTest, set only by
-	// [ConstraintRegistry.SetStraddleAnyMarkForTest] before the registry is
-	// shared, makes [ConstraintRegistry.ValidateStraddler] treat every
-	// reservation mark as an insertion — the R5-1 defect — so the straddler
-	// enumeration can prove it detects that defect. Read under mu.
-	straddleAnyMarkForTest bool
 
 	// scope is the immutable set of labels and property keys at least one live
 	// UNIQUE or NOT NULL constraint names, rebuilt under mu by every registration

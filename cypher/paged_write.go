@@ -67,6 +67,7 @@ import (
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // errPagedDryBatch ends the build-only batch of a CALL { … } IN TRANSACTIONS
@@ -175,6 +176,19 @@ func (a *pagedMutatorAdapter) statementErr(r *Result) error {
 		return err
 	}
 	return a.tx.ReadFailure()
+}
+
+// pagedCheckTxnOps refuses the commit of a transaction that wrote more ops
+// than the store's per-transaction cap maxOps (0: none), with an error
+// wrapping [txn.ErrTransactionTooLarge], as the store refuses an over-cap
+// buffer at its own commit (rmp #3532, FINDING 5769). The caller rolls the
+// transaction back.
+func pagedCheckTxnOps(st *pagedTxState, maxOps int) error {
+	if maxOps > 0 && st.ops > maxOps {
+		cmetrics.IncCounter("store.txn.appendOnly.txnTooLarge", 1)
+		return fmt.Errorf("%w: %d ops > cap %d", txn.ErrTransactionTooLarge, st.ops, maxOps)
+	}
+	return nil
 }
 
 // pagedCommitChecks validates the final state of what transaction tx wrote,
@@ -317,6 +331,9 @@ func (e *Engine) runPagedAttempts(
 				at.pipeErr = derr
 				return derr
 			}
+		}
+		if cerr := pagedCheckTxnOps(a.st, e.maxTxnOps); cerr != nil {
+			return cerr
 		}
 		if cerr := pagedCommitChecks(ctx, pg, tx, a.st); cerr != nil {
 			return cerr
@@ -483,7 +500,11 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 			convertQueryPanic(r, &err, "cypher.ExplicitTx.finish", "cypher.ExplicitTx.finish.panics")
 		}
 	}()
-	if cerr := pagedCommitChecks(ctx, p.pg, p.tx, &p.st); cerr != nil {
+	cerr := pagedCheckTxnOps(&p.st, tx.eng.maxTxnOps)
+	if cerr == nil {
+		cerr = pagedCommitChecks(ctx, p.pg, p.tx, &p.st)
+	}
+	if cerr != nil {
 		ended = true
 		if rerr := p.tx.Rollback(ctx); rerr != nil {
 			return errors.Join(cerr, rerr)

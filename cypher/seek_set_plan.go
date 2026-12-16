@@ -89,9 +89,9 @@ import (
 // ok is false whenever the rewrite does not apply, which the caller treats as
 // "build the child scan instead". An over-budget key set is one such case, not an
 // error: the scan is the correct and cheaper answer.
-// bopts supplies the rmp #2814 conditions the key-set seek shares with the
-// single-key seek it sits behind: the DisableIndexSeek kill switch and the
-// transaction's pending-index-delta. A nil bopts declines, exactly as in
+// bopts supplies the rmp #2814 condition the key-set seek shares with the
+// single-key seek it sits behind: the DisableIndexSeek kill switch. A nil
+// bopts declines, exactly as in
 // [tryBuildIndexSeekFromSelection] and for the same reason.
 func tryBuildIndexSeekSetFromSelection(
 	sel *ir.Selection,
@@ -182,19 +182,13 @@ func tryBuildIndexSeekSetFromSelection(
 		// The labels the subsumed leaf carried must still qualify every candidate
 		// (rmp #2423); a set seek that cannot verify them declines, exactly as the
 		// single-key seek does.
-		//
-		// On a snapshot-bound build the guard checks the labels, and also proves
-		// after the probes that the index described the reader's snapshot,
-		// answering from that snapshot when it cannot (rmp #2937).
 		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
-		if !guard.snapshotBound() {
-			admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
-			if !canVerify {
-				return nil, false
-			}
-			guard.admit = admit
+		admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
+		if !canVerify {
+			return nil, false
 		}
-		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard, bopts.pendingIdx); ok {
+		guard.admit = admit
+		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard); ok {
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true
 		}
@@ -269,15 +263,7 @@ func buildSeekSetOperator(
 	nodeVar string,
 	schema map[string]int,
 	guard *hashSeekGuard,
-	pending *pendingIndexDelta,
 ) (exec.Operator, bool) {
-	// The transaction has already moved this coordinate in the graph without the
-	// index being told (rmp #2814). The key-set seek keeps only the label residual,
-	// exactly as the single-key seek does, so a stale posting list is a stale
-	// answer; decline and let the scan+filter read the writer view.
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
 	for _, name := range idxMgr.ListIndexes() {
 		sub, err := idxMgr.GetIndex(name)
 		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
@@ -312,11 +298,7 @@ func buildSeekSetOperator(
 			return nil, false
 		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
-		if guard.snapshotBound() {
-			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
-		} else {
-			op.Admitting(guard.admit)
-		}
+		op.Admitting(guard.admit)
 		schema[nodeVar] = schemaWidth(schema)
 		return op, true
 	}
@@ -492,7 +474,7 @@ func seekClaimsHint(
 	g *lpg.ReadView[string, float64],
 ) bool {
 	// See the EXPLAIN-rendering note in [explainWithIndexesNode] for why this
-	// renderer passes indexSeekEnabled: true and a nil pending delta (rmp #2814).
+	// renderer passes indexSeekEnabled: true (rmp #2814).
 	renderOpts := &buildOpts{indexSeekEnabled: true}
 	if op, fired, err := tryBuildIndexSeekFromSelection(sel, params, make(map[string]int), idxMgr, labelSrcFromView(g), renderOpts); err == nil && fired && op != nil {
 		return true
