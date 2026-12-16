@@ -260,13 +260,16 @@ func TestCSRPairCache_NodeOnlyCreateStaysSafe(t *testing.T) {
 
 // TestCSRPairCache_DirectGraphMutationInvalidates is the F1 blocker's regression
 // guard. An embedder may hold the *lpg.Graph it handed to cypher.NewEngine and
-// mutate it directly; nothing in NewEngine's contract forbids it. The epoch bump
-// used to live only in the engine's write adapters and store/txn, so a direct
-// AddEdge left the cache stale and made a COMMITTED edge invisible to every
-// subsequent query on that Engine.
+// mutate it directly; nothing in NewEngine's contract forbids it. A committed
+// direct mutation must be visible to every subsequent query on that Engine. The
+// deleted engine's pair cache once made a direct AddEdge invisible (warm returned
+// 1 where the truth was 2); the paged engine caches no topology, and this test
+// keeps the result assertion for every direct edge mutator.
 //
-// The bump now lives in lpg.Graph's own mutators, so no caller can forget. This
-// test fails on the pre-fix tree: warm returns 1 where the truth is 2.
+// A caller-chosen relationship handle is refused on the paged store, which
+// assigns relationship ids (graph/lpg AddEdgeHIfAbsent), so the handle-keyed
+// mutators are driven through their handle-0 forms. Every mutator's error fails
+// the test: a discarded error would read as a stale result.
 func TestCSRPairCache_DirectGraphMutationInvalidates(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
@@ -276,38 +279,45 @@ func TestCSRPairCache_DirectGraphMutationInvalidates(t *testing.T) {
 	eng := cypher.NewEngine(g)
 	const q = `MATCH ()-[r]->() RETURN count(r) AS c`
 
-	if got := countScalar(t, eng, q); got != 1 { // warms the cache
+	if got := countScalar(t, eng, q); got != 1 { // a query before any mutation
 		t.Fatalf("initial count = %d, want 1", got)
 	}
 
-	// Every direct edge mutator must advance the epoch on its own.
+	// Every direct edge mutator's committed change must be visible on its own.
 	for _, tc := range []struct {
 		name string
 		mut  func()
 		want int64
 	}{
-		{"AddEdge", func() { _ = g.AddEdge("a", "c", 1) }, 2},
-		{"AddEdgeLabeled", func() { _ = g.AddEdgeLabeled("a", "d", 1, "T") }, 3},
-		{"AddEdgeH", func() { _, _ = g.AddEdgeH("a", "e", 1) }, 4},
-		{"RemoveEdge", func() { must(t).E(g.RemoveEdge("a", "c")) }, 3},
-		// The three the first draft of this test missed. They are precisely the
-		// mutators NOT driven by Cypher — bulk labelled builds, store/txn WAL
-		// replay, by-handle DELETE replay — so a regression in them would also be
-		// invisible to every Cypher-level suite.
-		{"AddEdgeLabeledWithProperty", func() {
-			_ = g.AddEdgeLabeledWithProperty("a", "f", 1, "T", "k", lpg.Int64Value(1))
+		{"AddEdge", func() { must(t).E(g.AddEdge("a", "c", 1)) }, 2},
+		{"AddEdgeLabeled", func() { must(t).E(g.AddEdgeLabeled("a", "d", 1, "T")) }, 3},
+		{"AddEdgeH", func() {
+			if _, err := g.AddEdgeH("a", "e", 1); err != nil {
+				t.Fatal(err)
+			}
 		}, 4},
-		{"AddEdgeHIfAbsent/absent", func() { _, _ = g.AddEdgeHIfAbsent("a", "g", 1, 9001) }, 5},
-		{"RemoveEdgeByHandle", func() { must(t).B(g.RemoveEdgeByHandle("a", "g", 9001)) }, 4},
-		// handle 0 takes AddEdgeHIfAbsent's OTHER branch — the pre-Stage-2 WAL
-		// replay fallback, which delegates to the plain AddEdge. Each branch bumps
-		// separately, so covering only a non-zero handle would leave one unguarded.
-		{"AddEdgeHIfAbsent/handle0", func() { _, _ = g.AddEdgeHIfAbsent("a", "h", 1, 0) }, 5},
+		{"RemoveEdge", func() { must(t).E(g.RemoveEdge("a", "c")) }, 3},
+		// The mutators NOT driven by Cypher — bulk labelled builds, by-handle
+		// DELETE — so a regression in them would be invisible to every
+		// Cypher-level suite.
+		{"AddEdgeLabeledWithProperty", func() {
+			must(t).E(g.AddEdgeLabeledWithProperty("a", "f", 1, "T", "k", lpg.Int64Value(1)))
+		}, 4},
+		{"AddEdgeHIfAbsent/handle0", func() {
+			if !must(t).B(g.AddEdgeHIfAbsent("a", "g", 1, 0)) {
+				t.Fatal("AddEdgeHIfAbsent(handle 0) reported no insert")
+			}
+		}, 5},
+		{"RemoveEdgeByHandle/handle0", func() {
+			if !must(t).B(g.RemoveEdgeByHandle("a", "g", 0)) {
+				t.Fatal("RemoveEdgeByHandle(handle 0) reported no removal")
+			}
+		}, 4},
 		{"RemoveAllEdgesFrom", func() { must(t).E(g.RemoveAllEdgesFrom("a")) }, 0},
 	} {
 		tc.mut()
 		if got := countScalar(t, eng, q); got != tc.want {
-			t.Errorf("after %s: warm-cache engine returned %d, want %d — a committed "+
+			t.Errorf("after %s: the engine returned %d, want %d — a committed "+
 				"topology change is invisible to queries", tc.name, got, tc.want)
 		}
 	}
