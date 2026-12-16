@@ -34,7 +34,9 @@ func encodeAllRecords(t *testing.T, res *cypher.Result, boltMajor uint8) []byte 
 	width := len(res.Columns())
 	dst := make([]packstream.Value, width)
 	for res.Next() {
-		fillRowRawScalar(dst, res, boltMajor)
+		if err := fillRowRawScalar(dst, res, boltMajor); err != nil {
+			t.Fatalf("fillRowRawScalar: %v", err)
+		}
 		if err := encodeRecordFast(enc, dst); err != nil {
 			t.Fatalf("encodeRecordFast: %v", err)
 		}

@@ -56,7 +56,7 @@ func TestCommitOps_CancelledCommitIsNeverAGhost(t *testing.T) {
 	var wg sync.WaitGroup
 	for w := range writers {
 		wg.Go(func() {
-			rng := rand.New(rand.NewPCG(uint64(w), 3488))
+			rng := rand.New(rand.NewPCG(uint64(w), 3488)) //nolint:gosec // G404: a seeded, reproducible cancellation schedule paired with the seeded SyncLatency, not a secret
 			for r := range rounds {
 				key := fmt.Sprintf("w%02d-r%d", w, r)
 				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(rng.Int64N(int64(maxWait))))
