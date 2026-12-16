@@ -11,10 +11,11 @@ package cypher_test
 // index disagreed with the graph for good. Both bound index kinds shared the
 // rule, so both are driven.
 //
-// The oracle is the index's CONTENT, read through its own Lookup, against a scan
-// of the graph: a planned range seek keeps the full predicate as a residual
-// filter, which hides a stale entry, and is not planned at all on a graph this
-// small.
+// The oracle is an equality seek forced onto the index with USING INDEX, against
+// a scan of the graph. On the paged engine index entries are unversioned
+// candidates the kernel rechecks against the reader's snapshot (D9a,
+// cypher/exec/paged_index.go), so a seek reports a missing entry, never a stale
+// one; both kinds are read the same way.
 
 import (
 	"context"
@@ -105,11 +106,14 @@ func requireIndexMatchesGraph(t *testing.T, eng *cypher.Engine, g *lpg.Graph[str
 		t.Fatalf("setup: %v :L nodes hold %s = %q, want %d", rows[0][0], k.prop, v, want)
 	}
 	// The paged store's index is not reachable from outside the engine: read
-	// it through the equality seek the planner serves from it.
+	// it through an equality seek. USING INDEX forces it: unhinted, a btree
+	// equality is a range seek, which the planner declines below a label
+	// population of rangeSeekMinLabelPopulation (64, rmp #2367), and this
+	// fixture's :L holds one or two nodes.
 	if !portIHasIndex(eng, k.index) {
 		t.Fatalf("index %s is not in the catalogue %v", k.index, eng.ListIndexes())
 	}
-	sq := "MATCH (m:L) WHERE m." + k.prop + " = $v RETURN count(m)"
+	sq := "MATCH (m:L) USING INDEX m:L(" + k.prop + ") WHERE m." + k.prop + " = $v RETURN count(m)"
 	if plan, err := eng.Explain(sq, map[string]expr.Value{"v": expr.StringValue(v)}); err != nil || !strings.Contains(plan, "Index") {
 		t.Fatalf("the %s equality is not served by an index (err %v):\n%s", k.name, err, plan)
 	}
