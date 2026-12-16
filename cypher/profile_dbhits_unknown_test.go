@@ -115,8 +115,8 @@ func TestProfileDbHits_PureTransformerReportsAKnownZero(t *testing.T) {
 	}
 	// Non-vacuity: the same plan must contain a cell in each of the other two
 	// states, or "0" here would prove only that the renderer prints zeros.
-	if got := dbHitsCellOf(t, plan, "Expand"); got == "0" || got == exec.DbHitsUnknown {
-		t.Errorf("the Expand in the control plan rendered dbhits=%s; it reads one "+
+	if got := dbHitsCellOf(t, plan, "PagedExpand"); got == "0" || got == exec.DbHitsUnknown {
+		t.Errorf("the PagedExpand in the control plan rendered dbhits=%s; it reads one "+
 			"relationship slot per emitted row, so a derived figure is expected and "+
 			"this gate needs it to prove the zero above is discriminating:\n%s", got, plan)
 	}

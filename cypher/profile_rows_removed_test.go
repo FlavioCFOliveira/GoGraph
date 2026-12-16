@@ -288,26 +288,27 @@ func TestProfileRowsRemoved_ColumnarFilterReportsTheSameFigure(t *testing.T) {
 // reporting family, and closes the loop on the audit's refutation 2 from the
 // READER's side.
 //
-// rmp #2761 made `Expand` report the adjacency slots it WALKED, so a type-filtered
-// hop and an unfiltered one over the same 100-slot run both report dbhits=100. That
-// fixed the storage figure but left the reader to infer the rejections by
-// subtraction. Here the operator says it directly, and the gate ties the three
-// figures together: rows + removed == dbhits, on both arms.
+// The gate ties the three figures together: rows + removed == dbhits, on both
+// arms, because every slot PagedExpand reads is either emitted or discarded.
 //
-// The unfiltered arm is the control. It walks the same slots and rejects NONE, so
-// it reports a MEASURED `removed=0` — the case PostgreSQL would suppress and this
-// codebase prints, because "walked 100 and rejected none" and "walked 100 and
-// rejected 99" is exactly the comparison the figure exists to make.
+// The paged adjacency is grouped by relationship type (store/kernel
+// RelTraversalCursor), so the type-filtered hop reads the :KNOWS group alone: it
+// reads 1 slot, emits it, and rejects nothing — removed=0, dbhits=1. On the
+// deleted CSR engine the same hop walked all 8 slots and rejected 7 on the type
+// (rmp #2764); the paged storage no longer reads those slots, so there is nothing
+// to report as removed and nothing to charge (rmp #3564). The rejection branch
+// PagedExpand does have is gated by the cyphermorphism arm of
+// TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted.
+//
+// The unfiltered arm is the control. It reads every slot and rejects NONE, so it
+// reports a MEASURED `removed=0`.
 func TestProfileRowsRemoved_TypeFilteredExpandSaysWhatItSkipped(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
-	// scans slot by slot (exec typedMinRun). That full scan is the path whose
-	// rejection accounting this gate pins; a longer run is served by the type
-	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
-	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	// Seven :LIKES and one :KNOWS: eight slots in two type groups. An untyped
+	// hop reads both groups; a :KNOWS hop reads its one-slot group alone.
 	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
@@ -333,13 +334,13 @@ func TestProfileRowsRemoved_TypeFilteredExpandSaysWhatItSkipped(t *testing.T) {
 		wantRemoved int64
 	}{
 		{"unfiltered `-->`", all, slots, 0},
-		{"type-filtered `-[:KNOWS]->`", filtered, 1, others},
+		{"type-filtered `-[:KNOWS]->`", filtered, 1, 0},
 	} {
-		rows, hits, hitsKnown, ok := profiledCells(arm.plan, "Expand")
+		rows, hits, hitsKnown, ok := profiledCells(arm.plan, "PagedExpand")
 		if !ok {
-			t.Fatalf("%s: no Expand in the plan:\n%s", arm.name, arm.plan)
+			t.Fatalf("%s: no PagedExpand in the plan:\n%s", arm.name, arm.plan)
 		}
-		removed, known, _ := profiledRemoved(arm.plan, "Expand")
+		removed, known, _ := profiledRemoved(arm.plan, "PagedExpand")
 		if !known {
 			t.Fatalf("%s: Expand rendered NO removed cell; it implements "+
 				"rowsRemovedCounter so the figure must be printed:\n%s", arm.name, arm.plan)
@@ -352,6 +353,10 @@ func TestProfileRowsRemoved_TypeFilteredExpandSaysWhatItSkipped(t *testing.T) {
 			t.Errorf("%s: Expand reported removed=%d, want %d. The Root has %d "+
 				"out-edges, of which %d are :KNOWS:\n%s",
 				arm.name, removed, arm.wantRemoved, slots, 1, arm.plan)
+		}
+		if wantHits := arm.wantRows + arm.wantRemoved; hits != wantHits {
+			t.Errorf("%s: Expand reported dbhits=%d, want %d — the slots of the type "+
+				"groups the hop reads:\n%s", arm.name, hits, wantHits, arm.plan)
 		}
 		if !hitsKnown {
 			t.Fatalf("%s: Expand's db-hits rendered unknown, so the identity below "+
@@ -466,6 +471,14 @@ func TestProfileTableRowsRemoved_ColumnAppearsOnlyWhenSomethingRemoves(t *testin
 // The three arms are chosen so that each isolates ONE branch, and each is checked
 // against the same rows + removed == dbhits identity the forward gate uses, so the
 // count is tied to the independently-counted slot walk rather than asserted alone.
+//
+// On the paged engine (rmp #3564) two of the three branches no longer exist, and
+// their arms assert that nothing is read to be rejected: the adjacency is grouped
+// by relationship type, so a typed reverse hop reads only its type group; and a
+// self-loop is stored once, in the LOOP segment, so an undirected hop reads it once
+// and has no duplicate to discard (store/kernel RelTraversalCursor). The
+// cyphermorphism arm still rejects, on the one reject branch PagedExpand shares
+// between both directions.
 func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
@@ -473,18 +486,16 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 	t.Cleanup(func() { _ = eng.Close() })
 
 	// A Hub with 7 :LIKES in-edges and one :KNOWS in-edge — the mirror of the
-	// forward fixture, so a DirIn hop exercises reverseEdgePassesFilter. Eight
-	// slots keep the hop on the full scan (exec typedMinRun); a longer run is
-	// served by the type index (rmp #3332) and rejects nothing on type.
+	// forward fixture. A :KNOWS reverse hop reads the one-slot :KNOWS group.
 	runHonestyWrite(t, eng, "CREATE (:Hub {k:0})")
 	for i := 0; i < 7; i++ {
 		runHonestyWrite(t, eng, fmt.Sprintf("MATCH (h:Hub) CREATE (:Src {i:%d})-[:LIKES]->(h)", i))
 	}
 	runHonestyWrite(t, eng, "MATCH (h:Hub) CREATE (:Src {i:999})-[:KNOWS]->(h)")
 
-	// A node carrying a self-loop plus one ordinary out-edge. An undirected hop
-	// walks the self-loop once forward and once in reverse, and the reverse copy is
-	// deduplicated (openCypher 9: an undirected pattern matches each edge once).
+	// A node carrying a self-loop plus one ordinary out-edge. An undirected pattern
+	// matches each edge once (openCypher 9); the paged adjacency holds the self-loop
+	// once, in its LOOP segment, so the hop reads it once.
 	runHonestyWrite(t, eng, "CREATE (:Solo {k:1})")
 	runHonestyWrite(t, eng, "MATCH (s:Solo) CREATE (s)-[:SELF]->(s)")
 	runHonestyWrite(t, eng, "MATCH (s:Solo) CREATE (s)-[:OTHER]->(:Leaf2 {k:2})")
@@ -505,22 +516,21 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 		{
 			name:   "reverse type filter",
 			query:  "MATCH (h:Hub)<-[:KNOWS]-(x) RETURN x",
-			branch: "Expand.reverseEdgePassesFilter",
-			// 8 in-edges walked in reverse, 1 admitted.
-			wantRows: 1, wantRemoved: 7, wantHits: 8,
+			branch: "the typed reverse traversal of PagedExpand",
+			// Only the one-slot :KNOWS group is read; the 7 :LIKES slots are not.
+			wantRows: 1, wantRemoved: 0, wantHits: 1,
 		},
 		{
 			name:   "undirected self-loop deduplication",
 			query:  "MATCH (s:Solo)--(x) RETURN x",
-			branch: "the DirBoth self-loop guard in advanceRevEdge",
-			// 2 forward slots (the self-loop and :OTHER) both emitted, plus 1 reverse
-			// slot (the self-loop again) rejected as already emitted.
-			wantRows: 2, wantRemoved: 1, wantHits: 3,
+			branch: "the undirected traversal of PagedExpand",
+			// 2 slots read (the self-loop once, and :OTHER), both emitted.
+			wantRows: 2, wantRemoved: 0, wantHits: 2,
 		},
 		{
 			name:   "reverse cyphermorphism",
 			query:  "MATCH (a:M1)-[r1:E]->(b)--(c) RETURN c",
-			branch: "Expand.passesRelMorphism on the reverse cursor",
+			branch: "PagedExpand.passesRelMorphism on an undirected hop",
 			// The outer hop walks b's single reverse slot, which is r1 — already
 			// bound by the first hop, so openCypher 9 §3.2.2 rejects it.
 			wantRows: 0, wantRemoved: 1, wantHits: 1,
@@ -530,13 +540,13 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Profile: %v", arm.name, err)
 		}
-		// The outermost Expand is the one under test; profiledCells reads the FIRST
-		// line naming the operator, which in a nested plan is the outer hop.
-		rows, hits, hitsKnown, ok := profiledCells(plan, "Expand")
+		// The outermost PagedExpand is the one under test; profiledCells reads the
+		// FIRST line naming the operator, which in a nested plan is the outer hop.
+		rows, hits, hitsKnown, ok := profiledCells(plan, "PagedExpand")
 		if !ok {
-			t.Fatalf("%s: no Expand in the plan:\n%s", arm.name, plan)
+			t.Fatalf("%s: no PagedExpand in the plan:\n%s", arm.name, plan)
 		}
-		removed, known, _ := profiledRemoved(plan, "Expand")
+		removed, known, _ := profiledRemoved(plan, "PagedExpand")
 		if !known {
 			t.Fatalf("%s: Expand rendered NO removed cell:\n%s", arm.name, plan)
 		}
@@ -566,88 +576,83 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 // exec-level gate in cypher/exec/expand_columnar_rows_removed_test.go cannot show:
 // that the PLANNER actually reaches the columnar expand with rejections to report.
 //
-// The exec gate constructs a columnarExpand directly and controls its config, which
-// makes it precise but says nothing about reachability — a planner that stopped
-// building columnarExpand would leave it green while no real query exercised the
-// path. This drives four real queries and asserts on the rendered `columnarExpand`
-// line, so a lost columnar chain fails here (loudly, via the t.Fatalf below) rather
-// than silently retiring the figure.
+// This drives real queries and asserts on the rendered `columnarPagedExpand` line,
+// so a lost columnar chain fails here (loudly, via the t.Fatalf below) rather than
+// silently retiring the figure. Both directions are covered.
 //
-// Both directions are covered, because the columnar path charges its forward and
-// reverse rejections at two separate sites: a per-site deletion sweep showed that
-// deleting EITHER one left every gate package green before this test and its exec
-// counterpart existed (rmp #2764, sites S5 and S6).
+// On the paged engine (rmp #3564) the type-filtered arms reject nothing: the
+// adjacency is grouped by relationship type, so a :KNOWS hop reads its one-slot
+// group alone (dbhits=1, removed=0) instead of walking all 8 slots and rejecting 7
+// as the deleted CSR did. The rejection site [PagedExpand.fillChunk] does have —
+// the far-endpoint gate — is reached by the far-label arms: a lone bare label on
+// the hop's destination is pushed into the traversal (rmp #3333), which reads all
+// 8 slots and discards the 7 whose far node lacks :Hit.
 //
-// The trailing `WHERE p.v >= 0 RETURN p.v` is what engages the columnar chain; it
-// is a predicate every node satisfies, so it removes nothing of its own and the
-// ColumnarFilter above reports removed=0 in all four arms.
+// The trailing `WHERE p.v >= 0 RETURN p.v` engages the columnar chain in the type
+// arms; it is a predicate every node satisfies, so it removes nothing of its own.
 func TestProfileRowsRemoved_ColumnarExpandReportsThroughAPlannedQuery(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
-	// scans slot by slot (exec typedMinRun). That full scan is the path whose
-	// rejection accounting this gate pins; a longer run is served by the type
-	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
-	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	// Seven :LIKES and one :KNOWS: eight slots in two type groups. An untyped
+	// hop reads both groups; a :KNOWS hop reads its one-slot group alone. The
+	// :KNOWS far node alone carries :Hit, the far-label arms' destination label.
 	const others = 7
 	const slots = others + 1
 
-	// A Root with 7 :LIKES and one :KNOWS OUT-edge, for the forward arm.
+	// A Root with 7 :LIKES and one :KNOWS OUT-edge, for the forward arms.
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
 	for i := 0; i < others; i++ {
 		runHonestyWrite(t, eng, fmt.Sprintf("MATCH (r:Root) CREATE (r)-[:LIKES]->(:Leaf {v:%d})", i))
 	}
-	runHonestyWrite(t, eng, "MATCH (r:Root) CREATE (r)-[:KNOWS]->(:Leaf {v:999})")
-	// A Hub with 99 :LIKES and one :KNOWS IN-edge, for the reverse arm.
+	runHonestyWrite(t, eng, "MATCH (r:Root) CREATE (r)-[:KNOWS]->(:Leaf:Hit {v:999})")
+	// A Hub with 7 :LIKES and one :KNOWS IN-edge, for the reverse arms.
 	runHonestyWrite(t, eng, "CREATE (:Hub {k:0})")
 	for i := 0; i < others; i++ {
 		runHonestyWrite(t, eng, fmt.Sprintf("MATCH (h:Hub) CREATE (:Src {v:%d})-[:LIKES]->(h)", i))
 	}
-	runHonestyWrite(t, eng, "MATCH (h:Hub) CREATE (:Src {v:999})-[:KNOWS]->(h)")
+	runHonestyWrite(t, eng, "MATCH (h:Hub) CREATE (:Src:Hit {v:999})-[:KNOWS]->(h)")
 
 	ctx := context.Background()
 	for _, arm := range []struct {
 		name        string
 		query       string
-		site        string
 		wantRows    int64
 		wantRemoved int64
+		wantHits    int64
 	}{
-		{"forward control", "MATCH (r:Root)-->(p) WHERE p.v >= 0 RETURN p.v",
-			"fillOneChunkRow forward (S5)", slots, 0},
-		{"forward subject", "MATCH (r:Root)-[:KNOWS]->(p) WHERE p.v >= 0 RETURN p.v",
-			"fillOneChunkRow forward (S5)", 1, others},
-		{"reverse control", "MATCH (h:Hub)<--(p) WHERE p.v >= 0 RETURN p.v",
-			"fillOneChunkRow reverse (S6)", slots, 0},
-		{"reverse subject", "MATCH (h:Hub)<-[:KNOWS]-(p) WHERE p.v >= 0 RETURN p.v",
-			"fillOneChunkRow reverse (S6)", 1, others},
+		{"forward control", "MATCH (r:Root)-->(p) WHERE p.v >= 0 RETURN p.v", slots, 0, slots},
+		{"forward type", "MATCH (r:Root)-[:KNOWS]->(p) WHERE p.v >= 0 RETURN p.v", 1, 0, 1},
+		{"forward far label", "MATCH (r:Root)-->(p:Hit) RETURN p.v", 1, others, slots},
+		{"reverse control", "MATCH (h:Hub)<--(p) WHERE p.v >= 0 RETURN p.v", slots, 0, slots},
+		{"reverse type", "MATCH (h:Hub)<-[:KNOWS]-(p) WHERE p.v >= 0 RETURN p.v", 1, 0, 1},
+		{"reverse far label", "MATCH (h:Hub)<--(p:Hit) RETURN p.v", 1, others, slots},
 	} {
 		plan, err := eng.Profile(ctx, arm.query, nil)
 		if err != nil {
 			t.Fatalf("%s: Profile: %v", arm.name, err)
 		}
-		rows, hits, hitsKnown, ok := profiledCells(plan, "columnarExpand")
+		rows, hits, hitsKnown, ok := profiledCells(plan, "columnarPagedExpand")
 		if !ok {
-			t.Fatalf("%s: no columnarExpand in the plan — the columnar chain did not "+
+			t.Fatalf("%s: no columnarPagedExpand in the plan — the columnar chain did not "+
 				"engage, so this gate has no subject and the columnar charge sites are "+
 				"unreachable by any query:\n%s", arm.name, plan)
 		}
-		removed, known, _ := profiledRemoved(plan, "columnarExpand")
+		removed, known, _ := profiledRemoved(plan, "columnarPagedExpand")
 		if !known {
-			t.Fatalf("%s: columnarExpand rendered NO removed cell. It embeds *Expand "+
-				"and implements rowsRemovedCounter, so the figure exists:\n%s", arm.name, plan)
+			t.Fatalf("%s: columnarPagedExpand rendered NO removed cell. It embeds "+
+				"*PagedExpand and implements rowsRemovedCounter, so the figure exists:\n%s",
+				arm.name, plan)
 		}
-		if rows != arm.wantRows || !hitsKnown || hits != slots {
-			t.Fatalf("%s: columnarExpand reported rows=%d dbhits=%d (known=%v), want %d "+
-				"and %d — the fixture no longer produces the walk this arm describes:\n%s",
-				arm.name, rows, hits, hitsKnown, arm.wantRows, slots, plan)
+		if rows != arm.wantRows || !hitsKnown || hits != arm.wantHits {
+			t.Fatalf("%s: columnarPagedExpand reported rows=%d dbhits=%d (known=%v), want "+
+				"%d and %d — the fixture no longer produces the walk this arm describes:\n%s",
+				arm.name, rows, hits, hitsKnown, arm.wantRows, arm.wantHits, plan)
 		}
 		if removed != arm.wantRemoved {
-			t.Errorf("%s: columnarExpand reported removed=%d, want %d. The %d-slot run "+
-				"admits one :KNOWS edge, and this arm is the only planned query that "+
-				"reaches %s:\n%s", arm.name, removed, arm.wantRemoved, slots, arm.site, plan)
+			t.Errorf("%s: columnarPagedExpand reported removed=%d, want %d:\n%s",
+				arm.name, removed, arm.wantRemoved, plan)
 		}
 		if got := rows + removed; got != hits {
 			t.Errorf("%s: rows=%d + removed=%d = %d against dbhits=%d. Every slot the "+

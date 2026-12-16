@@ -481,6 +481,12 @@ var profileCorpusExcluded = map[string]string{
 	"ShortestPath":      "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"VarLengthExpand":   "in-memory engine only (D645); unreached by the corpus on the paged engine",
 	"columnarExpand":    "in-memory engine only (D645); the paged planner's column-major expand is columnarPagedExpand",
+
+	// Covered under another name: PagedNodeScan implements exec.PlanNamer and
+	// renders as AllNodesScan or NodeByLabelScan, the Neo4j operator names, so its
+	// struct name never appears in a plan. Every corpus line carrying those two
+	// names is a PagedNodeScan on the paged engine (rmp #3564).
+	"PagedNodeScan": "renders under its PlanName (AllNodesScan / NodeByLabelScan), which the corpus covers",
 }
 
 // TestProfile_DerivedCorpusCoversEveryRenderableOperator is property 4: the

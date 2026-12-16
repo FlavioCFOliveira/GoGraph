@@ -234,13 +234,13 @@ func TestProfileDbHits_VarLengthExpandCountsTraversalsNotRows(t *testing.T) {
 		t.Fatalf("Profile(narrow): %v", err)
 	}
 
-	wideRows, wideHits, wideKnown, ok := profiledCells(wide, "VarLengthExpand")
+	wideRows, wideHits, wideKnown, ok := profiledCells(wide, "PagedVarLengthExpand")
 	if !ok {
-		t.Fatalf("no VarLengthExpand in the wide plan, so this gate covers nothing:\n%s", wide)
+		t.Fatalf("no PagedVarLengthExpand in the wide plan, so this gate covers nothing:\n%s", wide)
 	}
-	narrowRows, narrowHits, narrowKnown, ok := profiledCells(narrow, "VarLengthExpand")
+	narrowRows, narrowHits, narrowKnown, ok := profiledCells(narrow, "PagedVarLengthExpand")
 	if !ok {
-		t.Fatalf("no VarLengthExpand in the narrow plan, so this gate covers nothing:\n%s", narrow)
+		t.Fatalf("no PagedVarLengthExpand in the narrow plan, so this gate covers nothing:\n%s", narrow)
 	}
 
 	// Non-vacuity: the two arms must really differ in what they EMIT, or the
@@ -285,36 +285,29 @@ func TestProfileDbHits_VarLengthExpandCountsTraversalsNotRows(t *testing.T) {
 }
 
 // TestProfileDbHits_TypeFilteredExpandCountsSlotsWalked is gate 2: a single-hop
-// Expand must report the adjacency slots it WALKED, not the ones it emitted.
+// PagedExpand must report the adjacency slots it READ, not the ones it emitted.
 //
-// It used to be TestProfileDbHits_TypeFilteredExpandUnderReports, and it pinned
-// the wrong number on purpose: Expand carried exec.StorageRecordScan, so its
-// db-hits were derived from its rows, and a type filter admitting one edge in a
-// hundred reported one db-hit for a hundred-slot walk. rmp #2761 gave the operator
-// a counter and the assertion is inverted with it — the two arms below walk the
-// SAME 100-slot CSR run and must now report the SAME 100 db-hits while emitting
-// 100 rows and 1 row respectively.
+// The paged adjacency is grouped by relationship type (store/kernel
+// RelTraversalCursor). The untyped arm reads every group of the Root, 8 slots;
+// the typed arm reads the :KNOWS group alone, 1 slot, and never the 7 :LIKES
+// slots. The two arms must therefore differ by exactly the 7 slots of the groups
+// the typed hop skips. On the deleted CSR engine both arms walked the same run and
+// reported 8 (rmp #2761); the definition — one db-hit per slot read — is
+// unchanged, only the storage stopped performing the extra reads (rmp #3564).
 //
-// The control is what makes the subject falsifiable: `-->` and `-[:KNOWS]->` are
-// provably the same walk on this graph, so a figure that still moves between them
-// is tracking rows. The rows are asserted too, in both arms — a "fix" that made
-// the filtered arm emit 100 rows would satisfy the db-hits equality and be a
-// correctness regression.
+// The rows are asserted too, in both arms, so a figure that merely tracked rows
+// cannot pass on the untyped arm's 8 without also matching the typed arm's 1.
 //
-// Neo4j 5.26.16 defines the figure the same way:
-// RecordRelationshipTraversalCursor.next() calls tracer.onRelationship() INSIDE
-// the do/while whose condition is the type-and-direction selection test, so a
-// record read and rejected is still charged (rmp #2761).
+// Neo4j 5.26.16 defines the figure the same way: RecordRelationshipTraversalCursor
+// calls tracer.onRelationship() per record it reads, and a typed traversal over a
+// node with relationship groups reads only the requested group.
 func TestProfileDbHits_TypeFilteredExpandCountsSlotsWalked(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
-	// scans slot by slot (exec typedMinRun). That full scan is the path whose
-	// rejection accounting this gate pins; a longer run is served by the type
-	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
-	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	// Seven :LIKES and one :KNOWS: eight slots in two type groups. An untyped
+	// hop reads both groups; a :KNOWS hop reads its one-slot group alone.
 	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
@@ -333,13 +326,13 @@ func TestProfileDbHits_TypeFilteredExpandCountsSlotsWalked(t *testing.T) {
 		t.Fatalf("Profile(filtered): %v", err)
 	}
 
-	allRows, allHits, allKnown, ok := profiledCells(all, "Expand")
+	allRows, allHits, allKnown, ok := profiledCells(all, "PagedExpand")
 	if !ok {
-		t.Fatalf("no Expand in the unfiltered plan:\n%s", all)
+		t.Fatalf("no PagedExpand in the unfiltered plan:\n%s", all)
 	}
-	filteredRows, filteredHits, filteredKnown, ok := profiledCells(filtered, "Expand")
+	filteredRows, filteredHits, filteredKnown, ok := profiledCells(filtered, "PagedExpand")
 	if !ok {
-		t.Fatalf("no Expand in the filtered plan:\n%s", filtered)
+		t.Fatalf("no PagedExpand in the filtered plan:\n%s", filtered)
 	}
 
 	// Expand implements exec.storageAccessCounter since rmp #2761, so both cells are
@@ -358,49 +351,47 @@ func TestProfileDbHits_TypeFilteredExpandCountsSlotsWalked(t *testing.T) {
 	}
 	if allHits != slots {
 		t.Errorf("the unfiltered expand reported dbhits=%d, want %d — one per slot of "+
-			"the Root's adjacency run:\n%s", allHits, slots, all)
+			"the Root's adjacency, every type group read:\n%s", allHits, slots, all)
 	}
-	if filteredHits != slots {
-		t.Errorf("the type-filtered expand reported dbhits=%d, want %d. It walks the "+
-			"SAME %d-slot adjacency run as the unfiltered arm and rejects 99 slots on "+
-			"the relationship type; a slot read and then rejected is still a read "+
-			"(rmp #2761). A figure of 1 here is the pre-#2761 derived count, which "+
-			"tracked emitted rows:\n%s", filteredHits, slots, slots, filtered)
+	// The paged adjacency is grouped by relationship type (store/kernel
+	// RelTraversalCursor), so the typed hop reads the :KNOWS group alone and
+	// never reads the 7 :LIKES slots. Charging them would report reads that did
+	// not happen; Neo4j charges a typed traversal over a grouped node the same
+	// way, per record of the requested group (rmp #3564).
+	if filteredHits != 1 {
+		t.Errorf("the type-filtered expand reported dbhits=%d, want 1 — the one slot "+
+			"of the :KNOWS group it read. The %d :LIKES slots live in another type "+
+			"group the cursor never opens:\n%s", filteredHits, others, filtered)
 	}
-	if filteredHits != allHits {
-		t.Errorf("the two arms reported dbhits=%d and dbhits=%d for the same %d-slot "+
-			"CSR walk. They differ only in a predicate applied to slots both of them "+
-			"read, so a db-hits figure that moves between them is not counting storage "+
-			"reads:\nunfiltered:\n%s\nfiltered:\n%s",
-			allHits, filteredHits, slots, all, filtered)
+	if got := allHits - filteredHits; got != others {
+		t.Errorf("the two arms differ by %d db-hits, want %d — exactly the slots of the "+
+			"type groups the typed hop does not read:\nunfiltered:\n%s\nfiltered:\n%s",
+			got, others, all, filtered)
 	}
 }
 
 // TestProfileDbHits_ColumnarExpandCountsSlotsWalked is gate 2's columnar arm.
 //
 // The columnar presentation of a traversal is a DIFFERENT operator in the plan —
-// `columnarExpand`, an exec.columnarExpand embedding the same *exec.Expand — and it
-// is driven through FillChunk, not Next, so it advances the same cursors from a
-// different state machine ([Expand.advanceInputChunk] rather than
-// [Expand.advanceInput]). A correction applied to the row path alone would leave
-// the identical query reporting two different figures according to whether the
-// planner chose the chunked chain, which is the very failure mode rmp #2720
-// recorded for the parallel threshold.
+// `columnarPagedExpand`, an exec.columnarPagedExpand embedding the same
+// *exec.PagedExpand — and it is driven through FillChunk, not Next, so it advances
+// the same cursor from a different state machine
+// ([PagedExpand.advanceInputChunk] rather than [PagedExpand.Next]). A correction
+// applied to the row path alone would leave the identical query reporting two
+// different figures according to whether the planner chose the chunked chain,
+// which is the very failure mode rmp #2720 recorded for the parallel threshold.
 //
 // The chain is engaged by a post-traversal property filter over the far node
-// (rmp #2106): scan → columnar Expand → ColumnarFilter → ColumnarProject. The
+// (rmp #2106): scan → columnarPagedExpand → ColumnarFilter → ColumnarProject. The
 // operator name in the rendered plan is what proves it engaged; a fallback to row
-// mode would print "Expand" and this test would not find its subject.
+// mode would print "PagedExpand" and this test would not find its subject.
 func TestProfileDbHits_ColumnarExpandCountsSlotsWalked(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
-	// scans slot by slot (exec typedMinRun). That full scan is the path whose
-	// rejection accounting this gate pins; a longer run is served by the type
-	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
-	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	// Seven :LIKES and one :KNOWS: eight slots in two type groups. An untyped
+	// hop reads both groups; a :KNOWS hop reads its one-slot group alone.
 	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
@@ -419,14 +410,14 @@ func TestProfileDbHits_ColumnarExpandCountsSlotsWalked(t *testing.T) {
 		t.Fatalf("Profile(filtered): %v", err)
 	}
 
-	allRows, allHits, allKnown, ok := profiledCells(all, "columnarExpand")
+	allRows, allHits, allKnown, ok := profiledCells(all, "columnarPagedExpand")
 	if !ok {
-		t.Fatalf("no columnarExpand in the unfiltered plan — the columnar chain did not "+
+		t.Fatalf("no columnarPagedExpand in the unfiltered plan — the columnar chain did not "+
 			"engage, so this test has no subject:\n%s", all)
 	}
-	filteredRows, filteredHits, filteredKnown, ok := profiledCells(filtered, "columnarExpand")
+	filteredRows, filteredHits, filteredKnown, ok := profiledCells(filtered, "columnarPagedExpand")
 	if !ok {
-		t.Fatalf("no columnarExpand in the filtered plan — the columnar chain did not "+
+		t.Fatalf("no columnarPagedExpand in the filtered plan — the columnar chain did not "+
 			"engage, so this test has no subject:\n%s", filtered)
 	}
 	if !allKnown || !filteredKnown {
@@ -439,10 +430,11 @@ func TestProfileDbHits_ColumnarExpandCountsSlotsWalked(t *testing.T) {
 			"has the shape this gate needs:\nunfiltered:\n%s\nfiltered:\n%s",
 			allRows, filteredRows, slots, all, filtered)
 	}
-	if allHits != slots || filteredHits != slots {
-		t.Errorf("the columnar arms reported dbhits=%d and dbhits=%d, want %d each. The "+
-			"FillChunk path walks the SAME adjacency run as the Next path and must report "+
-			"the same slot count (rmp #2761):\nunfiltered:\n%s\nfiltered:\n%s",
+	if allHits != slots || filteredHits != 1 {
+		t.Errorf("the columnar arms reported dbhits=%d and dbhits=%d, want %d and 1. The "+
+			"FillChunk path reads the same type groups as the Next path — every group "+
+			"untyped, the :KNOWS group alone typed — and must report the same slot "+
+			"counts (rmp #2761, #3564):\nunfiltered:\n%s\nfiltered:\n%s",
 			allHits, filteredHits, slots, all, filtered)
 	}
 }
@@ -626,7 +618,8 @@ func TestProfileDbHits_ParallelLeavesCountTheirWorkersNodeWalk(t *testing.T) {
 		const q = "MATCH (n) RETURN count(*)"
 
 		// Since rmp #3192 the O(1) count pushdown is tried before the parallel count
-		// reduce, so this query plans an AllNodesCountScan on BOTH sides of the
+		// reduce, so this query plans the count-store leaf (PagedNodeCount on the
+		// paged engine) on BOTH sides of the
 		// threshold and no engine-planned query reaches ParallelCountScan. Its
 		// per-morsel db-hits accounting is gated at the operator level by
 		// cypher/exec's parallel_storage_accesses_test.go. What this arm holds is
@@ -635,9 +628,9 @@ func TestProfileDbHits_ParallelLeavesCountTheirWorkersNodeWalk(t *testing.T) {
 		// threshold the graph is on, and never a walk of every node.
 		for _, threshold := range []int{serialThreshold, parallelThreshold} {
 			plan := profile(t, threshold, q)
-			rows, hits, known, found := profiledCells(plan, "AllNodesCountScan")
+			rows, hits, known, found := profiledCells(plan, "PagedNodeCount")
 			if !found {
-				t.Fatalf("threshold %d: %q no longer plans an AllNodesCountScan:\n%s",
+				t.Fatalf("threshold %d: %q no longer plans a PagedNodeCount:\n%s",
 					threshold, q, plan)
 			}
 			if strings.Contains(plan, "ParallelCountScan") {
@@ -645,7 +638,7 @@ func TestProfileDbHits_ParallelLeavesCountTheirWorkersNodeWalk(t *testing.T) {
 					"node, ahead of the O(1) count store (rmp #3192):\n%s", threshold, q, plan)
 			}
 			if !known || hits != 1 || rows != 1 {
-				t.Errorf("threshold %d: AllNodesCountScan reported rows=%d dbhits=%d (known=%v), "+
+				t.Errorf("threshold %d: PagedNodeCount reported rows=%d dbhits=%d (known=%v), "+
 					"want one row and one count-store read:\n%s", threshold, rows, hits, known, plan)
 			}
 		}
@@ -795,8 +788,8 @@ func TestProfileDbHits_ShortestPathCountsItsBFSFrontier(t *testing.T) {
 	const q = `MATCH (a:A), (b:B) MATCH p = shortestPath((a)-[*]->(b)) RETURN count(p) AS c`
 
 	small, large := 100, 200
-	rowsS, hitsS := profiledShortest(t, shortestBroomGraph(t, 1, small, 0, false), "ShortestPath", q)
-	rowsL, hitsL := profiledShortest(t, shortestBroomGraph(t, 1, large, 0, false), "ShortestPath", q)
+	rowsS, hitsS := profiledShortest(t, shortestBroomGraph(t, 1, small, 0, false), "PagedShortestPath", q)
+	rowsL, hitsL := profiledShortest(t, shortestBroomGraph(t, 1, large, 0, false), "PagedShortestPath", q)
 
 	if rowsS != 1 || rowsL != 1 {
 		t.Fatalf("the operator emitted %d and %d rows; the gate needs exactly one in "+
@@ -817,43 +810,45 @@ func TestProfileDbHits_ShortestPathCountsItsBFSFrontier(t *testing.T) {
 	}
 }
 
-// TestProfileDbHits_ShortestPathChargesSlotsTheTypeFilterRejected is gate 5, and
+// TestProfileDbHits_ShortestPathTypedSearchChargesOnlyItsTypeGroup is gate 5, and
 // it is the one that pins the DEFINITION rather than a total.
 //
 // Both arms run over the identical graph, in which A has `fan` :E out-edges and
-// `decoys` :O out-edges. The untyped pattern admits every slot of that run; the
-// typed one rejects the :O half — but rejects it AFTER reading the slot, because
-// there is no other way to learn the type. So both must report the same figure:
-// fan + decoys + 1.
+// `decoys` :O out-edges. The definition is one db-hit per relationship entry the
+// search READ. The untyped search reads every type group of A: fan + decoys + 1.
+// The paged adjacency is grouped by relationship type, so the typed search reads
+// the :E group alone and never the :O slots: fan + 1.
 //
-// A figure counting the arcs the filter ADMITTED would report fan + 1 for the
-// typed arm — the same under-report by the filter's selectivity that rmp #2761
-// found in Expand and corrected there. Neo4j 5.26.16 charges the read regardless
-// of the selection's outcome (RecordRelationshipTraversalCursor.next() calls
-// tracer.onRelationship() inside the do/while whose condition is the type test),
-// so this is not a scale difference from the incumbent but the same definition.
-func TestProfileDbHits_ShortestPathChargesSlotsTheTypeFilterRejected(t *testing.T) {
+// It was TestProfileDbHits_ShortestPathChargesSlotsTheTypeFilterRejected, written
+// for the deleted CSR, which held one run per node and had to read an :O slot to
+// learn its type; that read was charged, and so the typed arm reported
+// fan + decoys + 1. The definition is unchanged; the storage no longer performs
+// those reads (rmp #3564). Neo4j 5.26 charges the same way: tracer.onRelationship()
+// fires per record its traversal cursor reads, and a typed traversal of a node
+// with relationship groups reads only the requested group.
+func TestProfileDbHits_ShortestPathTypedSearchChargesOnlyItsTypeGroup(t *testing.T) {
 	t.Parallel()
 
 	const fan, decoys = 100, 100
 	eng := shortestBroomGraph(t, 1, fan, decoys, false)
 
-	untypedRows, untypedHits := profiledShortest(t, eng, "ShortestPath",
+	untypedRows, untypedHits := profiledShortest(t, eng, "PagedShortestPath",
 		`MATCH (a:A), (b:B) MATCH p = shortestPath((a)-[*]->(b)) RETURN count(p) AS c`)
-	typedRows, typedHits := profiledShortest(t, eng, "ShortestPath",
+	typedRows, typedHits := profiledShortest(t, eng, "PagedShortestPath",
 		`MATCH (a:A), (b:B) MATCH p = shortestPath((a)-[:E*]->(b)) RETURN count(p) AS c`)
 
 	if untypedRows != 1 || typedRows != 1 {
 		t.Fatalf("rows were %d and %d, want 1 in both arms", untypedRows, typedRows)
 	}
-	want := int64(fan + decoys + 1)
-	if untypedHits != want || typedHits != want {
-		t.Errorf("untyped=%d typed=%d, want %d for both.\n"+
-			"Both searches walk the SAME %d-slot run out of A (%d :E plus %d :O) and the "+
-			"same one slot into B. The type filter rejects the :O slots only after "+
-			"reading them, so they are storage accesses. A figure counting ADMITTED "+
-			"arcs would report %d for the typed arm.",
-			untypedHits, typedHits, want, fan+decoys, fan, decoys, fan+1)
+	if want := int64(fan + decoys + 1); untypedHits != want {
+		t.Errorf("untyped=%d, want %d: A's whole run of %d :E plus %d :O slots, and the "+
+			"one slot into B", untypedHits, want, fan, decoys)
+	}
+	if want := int64(fan + 1); typedHits != want {
+		t.Errorf("typed=%d, want %d: the paged adjacency is grouped by relationship "+
+			"type, so the :E search reads A's %d-slot :E group and B's one slot and "+
+			"never opens the %d-slot :O group. Charging the :O slots would report "+
+			"reads that did not happen (rmp #3564).", typedHits, want, fan, decoys)
 	}
 }
 
@@ -879,9 +874,9 @@ func TestProfileDbHits_AllShortestPathsCountsItsBFS(t *testing.T) {
 	const q = `MATCH (a:A), (b:B) MATCH p = allShortestPaths((a)-[*]->(b)) RETURN count(p) AS c`
 
 	oneRows, oneHits := profiledShortest(t,
-		shortestBroomGraph(t, 1, fan, 0, false), "AllShortestPaths", q)
+		shortestBroomGraph(t, 1, fan, 0, false), "PagedAllShortestPaths", q)
 	allRows, allHits := profiledShortest(t,
-		shortestBroomGraph(t, 1, fan, 0, true), "AllShortestPaths", q)
+		shortestBroomGraph(t, 1, fan, 0, true), "PagedAllShortestPaths", q)
 
 	if oneRows != 1 {
 		t.Errorf("one-mid arm emitted %d rows, want 1", oneRows)
@@ -923,8 +918,8 @@ func TestProfileDbHits_ShortestPathReportsItsWholeLifetimeUnderApply(t *testing.
 
 	const fan = 10
 	for _, op := range []struct{ name, fn string }{
-		{"ShortestPath", "shortestPath"},
-		{"AllShortestPaths", "allShortestPaths"},
+		{"PagedShortestPath", "shortestPath"},
+		{"PagedAllShortestPaths", "allShortestPaths"},
 	} {
 		t.Run(op.name, func(t *testing.T) {
 			t.Parallel()
