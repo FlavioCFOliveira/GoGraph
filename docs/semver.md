@@ -19,7 +19,7 @@ The public API is every exported identifier in every package
   `search/extern`, `search/flow` packages.
 - The `store` package itself (`store.DB`) and the `store/wal`,
   `store/snapshot`, `store/txn`, `store/checkpoint`, `store/recovery`,
-  `store/csrfile`, `store/bulk`, `store/bulkimport` packages.
+  `store/csrfile`, `store/bulk` packages.
 - The `cypher` package and its subpackages `cypher/ast`, `cypher/exec`,
   `cypher/explain`, `cypher/expr`, `cypher/funcs`, `cypher/ir`,
   `cypher/parser`, `cypher/procs`, `cypher/sema`.

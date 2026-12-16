@@ -227,9 +227,8 @@ package sim
 // `D(X,*,OUT)` and `T(X,*,*)` only when the relabelled node's out-degree exceeds
 // `EngineOptions.MaxLabelRecountEdges`, whose default is 4096, and that option
 // does not reach the durable store at all: `OpenSimStore` builds its engine with
-// `EngineOptions{Store, RecoveredConstraints, RecoveredIndexes,
-// RecoveredIndexPayloads}` and nothing else, while [Config.EngineOpts] is applied
-// only on the plain in-memory path. So `DirtyDOut` and `DirtyTA` are EMPTY for
+// `cypher.NewEngineWithStore` and nothing else, while [Config.EngineOpts] is
+// applied only on the plain in-memory path. So `DirtyDOut` and `DirtyTA` are EMPTY for
 // every observation this scenario takes — which is why `parity:DOut` is always
 // compared live, and why the over-budget branch is left to `cypher`'s own
 // in-package `TestCountStore_BudgetTripDirtiesOut`. Threading the budget through

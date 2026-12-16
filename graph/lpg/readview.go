@@ -270,12 +270,11 @@ func (v *ReadView[N, W]) EdgeLabelsByHandleID(srcID, dstID graph.NodeID, handle 
 
 }
 
-// HasEdgeHandleLabelRecordByID reports whether a handle-keyed type record
-// existed for the slot at this view's instant, which is the precedence question
-// that decides whether a slot is handle-typed or column-typed.
+// HasEdgeHandleLabelRecordByID is [Graph.HasEdgeHandleLabelRecordByID] at this
+// view's instant.
 //
-// On a graph with a storage backend ([BackendData]) it reads the store and is
-// lossy: a storage failure yields the empty result (backend_data.go, D564).
+// It is lossy: a storage failure reads as false (see the package
+// documentation).
 func (v *ReadView[N, W]) HasEdgeHandleLabelRecordByID(srcID, dstID graph.NodeID, handle uint64) bool {
 
 	rel, _, found := v.g.bRel(v.snap, v.paged, srcID, dstID, handle, false)
@@ -398,12 +397,11 @@ func (v *ReadView[N, W]) AnyEdgeHandlePropertyEverWritten() bool {
 
 }
 
-// InNeighbours returns the keys of the distinct nodes holding an edge into n at
-// this view's instant, excluding n itself, in [graph.Mapper.Walk] order. Keys
-// the Mapper can no longer resolve are skipped. See [Graph.InNeighbourIDsAsOf].
+// InNeighbours returns the keys of the distinct nodes other than n that have a
+// relationship into n at this view's instant, in traversal order; nil when n is
+// absent or has none.
 //
-// On a graph with a storage backend it reads the store, in traversal order,
-// and is lossy: a storage failure yields the empty result (D564).
+// It is lossy: a storage failure reads as nil (see the package documentation).
 func (v *ReadView[N, W]) InNeighbours(n N) []N {
 
 	var out []N
@@ -417,9 +415,11 @@ func (v *ReadView[N, W]) InNeighbours(n N) []N {
 
 }
 
-// HasInNeighbour reports whether any node held an edge into n at this view's
-// instant, n itself excluded. See [Graph.HasInNeighbourAsOf]. On a graph with
-// a storage backend it reads the store and is lossy (D564).
+// HasInNeighbour reports whether a node other than n has a relationship into n
+// at this view's instant.
+//
+// It is lossy: a storage failure reads as false (see the package
+// documentation).
 func (v *ReadView[N, W]) HasInNeighbour(n N) bool {
 
 	has := false
@@ -571,8 +571,10 @@ func (v *ReadView[N, W]) OutDegreeMatchingBoundedByID(
 
 }
 
-// Exists is [ReadView.IsTombstoned] the way round the question is usually
-// asked.
+// Exists reports whether node id existed at this view's instant.
+//
+// It is lossy: a storage failure reads as false (see the package
+// documentation).
 func (v *ReadView[N, W]) Exists(id graph.NodeID) bool {
 
 	return v.bExists(id)
@@ -618,16 +620,12 @@ func (v *ReadView[N, W]) LiveNodeCountExact() (uint64, bool) {
 
 }
 
-// IsTombstoned reports whether id was ABSENT at this view's instant.
+// IsTombstoned reports whether node id was absent at this view's instant: the
+// negation of [ReadView.Exists]. A node created after the view's instant reads
+// as absent, and one deleted after it reads as present.
 //
-// It is the negation of [Graph.NodeExistsAsOf], kept under the old name because
-// every call site asks it that way round. It is versioned as of P4c
-// (rmp #2290): a node created after this view started reads as absent, and one
-// deleted after it reads as present — the tombstone bitmap alone can express
-// neither.
-//
-// On a graph with a storage backend it reads the store; a failed read reports
-// the node as tombstoned (lossy, D564).
+// It is lossy: a failed read reports the node as absent (see the package
+// documentation).
 func (v *ReadView[N, W]) IsTombstoned(id graph.NodeID) bool {
 	return !v.Exists(id)
 }

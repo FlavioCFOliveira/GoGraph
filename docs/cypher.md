@@ -1327,10 +1327,16 @@ The returned `*ExplicitTx` exposes:
 |---|---|---|
 | `Exec` | `Exec(query string, params map[string]expr.Value) (*Result, error)` | Run one statement; its writes accumulate in the transaction. |
 | `ExecAny` | `ExecAny(query string, params map[string]any) (*Result, error)` | As `Exec`, converting native Go params via `BindParams`. |
-| `Commit` | `Commit() error` | Make every accumulated write durable and visible, publishing the transaction's commit record at a single instant. |
+| `Commit` | `Commit() error` | Make every accumulated write durable and visible, publishing the transaction's commit record at a single instant. On a poisoned transaction (a prior `Exec` failed) it rolls the transaction back and returns `cypher.ErrTxPoisoned`. |
 | `Rollback` | `Rollback() error` | Unwind every accumulated write, leaving no trace of the transaction. |
 
 The caller MUST finish the handle with exactly one `Commit` or `Rollback`.
+A statement whose `Exec` fails (an `*cypher.ErrStatementPipeline`, for example
+a write refused by a concurrent writer) poisons the transaction: it can no
+longer commit. `Commit` on a poisoned transaction rolls it back and releases it,
+then returns `cypher.ErrTxPoisoned`, so none of its writes survive and nothing
+stays open even if the caller only checks the error; a `Rollback` after it is a
+no-op that returns nil.
 Leaving it open holds no lock — a concurrent writer neither blocks nor is blocked
 — but it does pin the reclamation horizon, and on a WAL-backed engine it keeps
 the store's writer registration, which holds a quiesce off. Each `Exec` applies
@@ -1419,13 +1425,10 @@ It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
   and matches Memgraph's default. Until rmp #2307 each `Exec` took its own
   per-statement snapshot — read-committed across statements — which made an
   explicit read transaction weaker than a single autocommit statement.
-- **It pins the reclamation horizon while it is open.** No version the
-  transaction could still reach is freed until it finishes, so a long-lived read
-  transaction holds version memory. `lpg.MVCCStats.ActiveSnapshots` and
-  `OldestSnapshotAge()` report it — renamed in sprint 334, because the horizon
-  holds a writer's snapshot as well as a reader's and the old names
-  (`ActiveReaders`, `OldestReaderAge()`) under-reported what was pinning it.
-  Finish the handle promptly; over Bolt, the idle and total transaction timeouts
+- **It holds back purge while it is open.** Undo history the transaction could
+  still reach is not purged until it finishes, so a long-lived read transaction
+  holds undo space; the gauge `undo.space.live_bytes` reports the live undo
+  space. Finish the handle promptly; over Bolt, the idle and total transaction timeouts
   bound an abandoned one.
 - **Read-your-own-writes across transactions needs a `Session`.** The commit
   frontier is contiguous, so a commit is acknowledged at an instant that may not

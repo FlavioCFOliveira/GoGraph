@@ -1882,10 +1882,11 @@ func (s *Session) handleCommit() ([]any, error) {
 	// Commit the transaction if one is active.
 	if s.tx != nil {
 		if err := s.tx.Commit(); err != nil {
-			// A failed Commit already released the engine writer serialisation and
-			// finished the engine transaction (cypher.ExplicitTx.Commit defers
-			// release even on error). enterFailed clears the now-finished s.tx; its
-			// abortTx→Rollback is a clean ErrTxFinished no-op, never a double
+			// A failed Commit has already ended the engine transaction: a
+			// commit failure rolls it back, and so does a Commit of a poisoned
+			// transaction (cypher.ExplicitTx.Commit, task 3557). enterFailed
+			// clears the finished s.tx; its abortTx→Rollback is a no-op
+			// (ErrTxFinished, or nil after a poisoned Commit), never a double
 			// rollback (#1312).
 			s.enterFailed()
 			s.log.Error("bolt: commit failed", slog.String("session", s.id), slog.String("err", err.Error()))

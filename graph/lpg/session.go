@@ -187,8 +187,8 @@ func (s *Session[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 	return s.ApplyVersionedCtx(context.Background(), fn)
 }
 
-// ApplyVersionedCtx is [Session.ApplyVersioned] with both the frontier wait and the
-// barrier acquisition bounded by ctx.
+// ApplyVersionedCtx is [Session.ApplyVersioned] with the frontier wait, the
+// opening and the commit of the transaction bounded by ctx.
 //
 // Safe for concurrent use; each goroutine should use its own session.
 func (s *Session[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) error) error {
@@ -196,12 +196,9 @@ func (s *Session[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) 
 		return err
 	}
 	ts, err := s.g.applyVersionedInstant(ctx, fn)
-	// Observed BEFORE the error is returned, and unconditionally. A transaction whose
-	// closure returned an error still PUBLISHES at the lpg layer — that is the
-	// rolled-back-statement path, where the undo log has physically restored the
-	// stored value and the chain nets out (see [Graph.endWrite]). Its instant is a
-	// real published instant, so a session that skipped it would be free to start its
-	// next operation below a commit it made.
+	// Observed before the error is returned. ts is zero when the transaction
+	// committed nothing (fn failed, it was abandoned, or the commit failed),
+	// and observe never moves the floor backwards.
 	s.observe(ts)
 	return err
 }

@@ -3,11 +3,9 @@ package cypher
 // paged_introspect.go — db.labels(), db.relationshipTypes() and
 // db.propertyKeys() over a store-backed graph (task 3458).
 //
-// The in-memory engine answers them from lpg.Graph.NodeLabelsInUse,
-// RelationshipTypesInUse and PropertyKeysInUse: the names IN USE by a live
-// entity, not every token ever created. On a store-backed graph the lpg
-// skeleton holds nothing, so the same semantics are computed from the paged
-// store at one snapshot of the newest committed state:
+// They report the names IN USE by a live entity, not every token ever
+// created, computed from the paged store at one snapshot of the newest
+// committed state:
 //
 //   - a label is in use when the count store reports a positive exact node
 //     count for it, else when its token-index scan yields one node;

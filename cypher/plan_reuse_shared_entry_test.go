@@ -707,7 +707,7 @@ var (
 // of contamination, it is what makes the ASYNCHRONOUS VACUUM lag.
 //
 // The 12 were real work, and they are attributed: with MVCC history live,
-// [lpg.Graph.LabelCountExact] declines, and [exec.LabelCountScan] answered the
+// the deleted lpg.Graph.LabelCountExact declines, and [exec.LabelCountScan] answered the
 // decline by resolving the label BITMAP and reading its cardinality — twelve
 // objects of roaring clone, measured in isolation at exactly 12.00 on
 // [lpgLabelResolver.ResolveLabelBitmap] alone. The clone was VACUOUS whenever the
@@ -719,7 +719,7 @@ var (
 // A node born unlabelled raises the global flag and no per-label one, which is
 // how a graph that nothing writes to reaches this state by itself.
 //
-// Fixed in [lpg.Graph.LabelCountAsOf]. The second arm below enters that state ON
+// Fixed in the deleted lpg.Graph.LabelCountAsOf. The second arm below enters that state ON
 // PURPOSE, so the gate now measures the loaded condition on a quiet host instead
 // of waiting for the full parallel run to produce it by accident.
 func TestReadPathAllocationCeiling(t *testing.T) {

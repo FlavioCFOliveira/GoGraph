@@ -119,10 +119,9 @@ func NewCreateIndexOp(
 //
 // # Why the pair must not be split across two barriers
 //
-// The barrier the Cypher engine passes is [lpg.Graph.ApplyAtomically], which
-// holds the graph's visibility gate EXCLUSIVELY, while a write transaction's
-// index-change fan-out ([IndexBuffer.Commit] → index.Manager.ApplyBatch) runs
-// under a SHARED hold of that same gate. One barrier therefore excludes the
+// barrier must exclude a write transaction's index-change fan-out
+// ([IndexBuffer.Commit] → index.Manager.ApplyBatch) for its whole duration; only
+// the package's tests call this constructor. One barrier therefore excludes the
 // fan-out from the whole registration: a concurrent batch lands entirely before
 // both registrations or entirely after them, and both indexes converge.
 //

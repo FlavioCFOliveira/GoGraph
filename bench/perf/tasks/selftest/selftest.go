@@ -196,7 +196,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
+			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulk"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "200", Doc: "Person count"},
 				{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"},

@@ -135,7 +135,7 @@ const statsReorderQuery = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) " +
 // has no collector at all.
 //
 // withLiveHistory decides whether MVCC version records are LIVE when the query is
-// planned. That is not decoration: [lpg.Graph.LabelCountExact] declines the moment
+// planned. That is not decoration: the deleted lpg.Graph.LabelCountExact declines the moment
 // any node-life or label-delta record is unreclaimed, and the rendering surfaces
 // and the execution build resolve their label counts through DIFFERENT resolvers —
 // [cypher.Engine.ExplainLogical] and [cypher.Engine.ExplainTable] read present-time,
@@ -363,7 +363,7 @@ func TestExplainFidelity_UnboundParameterDivergesFromTheRun(t *testing.T) {
 //
 // That difference was invisible until a plan decision started depending on a
 // PROPERTY STATISTIC (rmp #2766), because the statistics' denominator is a live
-// label count and [lpg.Graph.LabelCountExact] declines the moment MVCC history is
+// label count and the deleted lpg.Graph.LabelCountExact declines the moment MVCC history is
 // live — for the pinned resolver, and not for the present-time one. The estimate
 // was therefore demoted on one side and not the other, and EXPLAIN named a drive
 // order the engine did not take.

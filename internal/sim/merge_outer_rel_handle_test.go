@@ -19,10 +19,10 @@ package sim
 // That precondition is a property of the graph, not of the statement, so no
 // actor draw can be relied on to produce it: the equivalent end-to-end matrix in
 // cypher/merge_outer_target_test.go reproduced it on about 1% of its runs. Here
-// the collision is CONSTRUCTED — [lpg.Graph.SeedEdgeHandle] raises the per-graph
+// the collision is CONSTRUCTED — the deleted lpg.Graph.SeedEdgeHandle raises the per-graph
 // handle counter so the next relationship the engine creates is stamped with the
 // id of a Person created beforehand — and then VERIFIED against
-// [lpg.Graph.FirstEdgeHandle] before the statement runs, so the arm cannot decay
+// the deleted lpg.Graph.FirstEdgeHandle before the statement runs, so the arm cannot decay
 // into passing for the wrong reason.
 //
 // The graph is configured exactly as the simulator's default engine is

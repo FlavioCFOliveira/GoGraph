@@ -1,5 +1,12 @@
 # Statement lifecycle: result-lifetime snapshots and batched transactions
 
+> **Current state (sprint 382, 2026-12-16).** Two mechanisms named below were
+> deleted with the in-memory engine in `821f116a`: the retention budget setter
+> `SetMVCCRetentionBudget` (the paged engine bounds retained undo with its own
+> retention budget, `paged.Options.UndoRetentionBytes`, and revokes readers
+> opened with `lpg.Graph.BeginReadRevocable`), and `txn.Tx.CommitWALOnly` (a
+> statement now commits through its storage transaction).
+
 **rmp #3224 (spike) and #3201 · sprint 376 · 2026-12-03 · status: APPROVED (D1–D10 as recommended); steps 1 and 2 implemented, see Part D**
 
 Audited at HEAD `e18f4ecb`. Every `file:line` below was read at that commit.

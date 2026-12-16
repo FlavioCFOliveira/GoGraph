@@ -1,12 +1,12 @@
-# GoGraph storage format v1 (draft for approval)
+# GoGraph storage format v1
 
-rmp task 3394 (catalogue need N11), sprint 382, target R1. Status: **DRAFT — awaiting user approval**. Date 2026-12-11.
+Byte layout and format-bound protocols of the paged storage engine, the only storage engine of GoGraph. Format version 1.1 (§2.1). Checked field by field against the encoders at commit `f704d660` (rmp task 3492): `store/pagefile`, `store/pagecache`, `store/record`, `store/btree`, `store/undo`, `store/wal`, `store/index`, `graph/index/count`, `graph/index/stats`, `graph/mvcc`.
 
-This document is normative for every Phase 1 encoder and decoder of the paged engine: page cache arena (3395), page header codec (3398), data files (3408), page allocator (3409), WAL payload v5 (3410), FPI (3412), commit-status table (3413), undo pages (3414), B+tree (3415), records (3416–3424), indexes (3437–3442), checkpoint (3446) and recovery (3447). Decisions are recorded on task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
+Every encoder and decoder of the paged engine implements this document. Decisions were recorded on rmp task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
-**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422), DECISION 544 (user, 2026-12-11; task 3424) and DECISION 545 (user, 2026-12-12; task 3443), decision D558 (user, 2026-12-12; tasks 3436, 3428), decision D570 (user, 2026-12-12; task 3426) and decision D629 (user, 2026-12-15; task 3524) amend this format; each amended item cites `[D542]`, `[D543]`, `[D544]`, `[D545]`, `[D558]`, `[D570]` or `[D629]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+**Amendments.** Sprint 382 DECISION 542 (tasks 3423, 3436), DECISION 543 (tasks 3417, 3418, 3422), DECISION 544 (task 3424), DECISION 545 (task 3443), D558 (tasks 3436, 3428), D570 (task 3426), D614 (task 3523), D629 (task 3524), D646 and D652 amend the format or its protocols; each amended item cites its decision and task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
 
-Out of scope: Go code; final documentation (task "Finalise storage format v1"); the WAL control file and frame header, which are reused unchanged from `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
+Not covered here: the WAL control file and frame header, which are those of `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
 ---
 
@@ -33,7 +33,7 @@ Every decoder of every structure in this document:
 4. bounds every loop by a constant derived from `PageSize` (or by a named cap of §2); no recursion;
 5. never uses a page number read from a page (page-table lookup, lazy table allocation, I/O) before validation and a check against the file's page count;
 6. calls no callback or interface method on unvalidated data;
-7. outcome: frame version changed → retry; version unchanged and a check failed → typed corruption error, fail-stop. After `OptimisticRetryLimit` retries the reader falls back as 3390 C4 states (§15.1).
+7. outcome: frame version changed → retry; version unchanged and a check failed → typed corruption error, fail-stop. `pagecache.Pager.ReadPage` makes 4 optimistic attempts (`optimisticRetries`) and then copies under the shared latch (3390 C4).
 
 ### 1.5 Pointer-free pages (3392 R5) [c4332]
 No page of any kind, in any mode (the in-memory mode of D3a included), holds a Go pointer. Every reference stored in a page is a page number, a `PagePtr`, an id or an offset.
@@ -56,77 +56,77 @@ No record, entry, run, undo record or chain-page payload crosses a page boundary
 
 ### 2.1 Fixed constants
 
-Every constant is a named constant shared by writer and reader (3392 R7). "Source" = the task (and comment) that fixed it.
+Every constant is a named constant shared by writer and reader (3392 R7). "Code" = the Go identifier that holds it; "Source" = the task (and comment) that fixed it.
 
-| Constant | Value | Source |
-|---|---|---|
-| `PageSize` | **16 384 B (16 KiB)**, compile-time | 3387 DECISION 4267 (D15b); [c4275] |
-| `PageHeaderBytes` | 32 | 3394 [c4276] |
-| `FormatMajor` / `FormatMinor` | 1 / 1: stores are created as 1.1 (packed chains, §10.5); Open accepts minors 0 and 1 [D629, 3524] | 3394 |
-| `PageFormatVersion` (header byte) | 1 | 3394 |
-| `WALFrameVersion` | 5 | 3394 [c4280]; 3410 |
-| `ControlVersionPaged` | 3 | 3394 [c4279] |
-| `RecordHeaderBytes` | 24 | 3386 DECISION 4231, amended [c4282] |
-| `NodeSlotBytes` | 128 | 3386 FINDING 4219; 3394 [c4284] |
-| `NodeInlineBodyBytes` | 96 (= 128 − 24 − 8) | 3394 [c4284] |
-| `RelSlotBytes` | 64 | 3386 DECISION 4231 evidence; 3394 [c4287] |
-| `InlineEntryBytes` | 16 (nbr, relID); 24 with weight copy | 3386 DECISIONs 4232/4233 |
-| `DenseEntryBytes` | 48; 56 with weight copy | 3386 DECISION 4231/4233; 3391 DECISION 4246 |
-| `GroupHeaderBytes` | 8 | 3391 DECISION 4246 |
-| `InlineAdjBudgetBytes` | 4 096, fixed (does not scale with `PageSize`) | 3386 DECISION 4232; 3394 [c4337] |
-| `MaxWeightBytes` (fixed encoding) | 16 | gap analysis §13.6 |
-| `MaxCopiedWeightBytes` (D18 option) | 8 | 3386 DECISION 4233 |
-| `DynUnitBytes` | 64 | 3386 FINDING 4219 (model); 3394 [c4288] |
-| `DynRunHeaderBytes` | 16 | 3394 [c4288] |
-| `BigValueBytes` | 1 024 (UNMEASURED) | 3394 [c4289] |
-| `PropBlockMaxBytes` | 2 048 (UNMEASURED) | 3394 [c4289] |
-| `LabelInlineMaxBytes` | 1 024 (256 labels) | 3394 [c4284] |
-| `DenseTypeListMaxBytes` | 1 024 (256 types) | 3394 [c4284] |
-| `SchemaTextInlineMaxBytes` | 512 | 3394 [c4293] |
-| `BTreeHeaderBytes` | 64 (common 32 + node 32) | 3394 [c4290] |
-| `MaxTreeHeight` | 16 | 3394 [c4290] |
-| `MaxTrees` | 4 096 (tree ids 1–4 095; 0 invalid) | 3394 [c4291] |
-| `IndexPrefixBytes` | 256 | 3394 [c4295] (D21) |
-| `IndexHashBytes` / hash | 16 / SHA-256 truncated to 16 B | 3394 [c4295] (D21) |
-| `TokenRangeIDs` | 64 ids per bitset | Neo4j `TokenScanKey` insight, gap analysis §3.3; 3394 [c4286] |
-| `TxStreamBits` | 12 | 3390 C9; 3394 [c4283] |
-| `MaxUndoStreams` | 4 096 | 3390 C9; 3394 [c4283] |
-| `DefaultUndoStreams` | 1 024 | 3390 C9 ("≥ 1024") |
-| `TxSeqBits` | 49 | 3394 [c4283] |
-| `CommitRingSlots` (RAM, per stream) | 256 (16 B per slot) | 3390 FINDING 4222 example; C9 |
-| `UndoDirEntryBytes` | 32 | undo design §2.5; 3394 [c4302] |
-| `UndoPageHeaderBytes` | 64 (common 32 + 32) | 3394 [c4302] |
-| `UndoRecordFixedBytes` | header 8 + trailer 8 | 3394 [c4302] |
-| `DefaultUndoSpaceLimit` | 8 GiB (UNMEASURED) | undo design §7; 3394 [c4302] |
-| `DefaultMaxTxUndoBytes` | `UndoSpaceLimit / 4` (UNMEASURED) | undo design §7 proposal |
-| `IdExtentPages` | 1 record page per stream extent | 3390 C16; 3394 [c4300] |
-| `FileGrowthBytes` | 8 MiB | 3394 [c4301] |
-| `DynOpenFraction` | a dynamic page is OPEN while ≥ 1/4 of its units are free | 3394 [c4301] |
-| `ScanRingBytes` / `BulkWriteRingBytes` / `PurgeRingBytes` | 256 KiB / 16 MiB / 2 MiB | PostgreSQL `freelist.c:557-606` (REL_18_7), phase1b §4; 3394 |
-| `UsageMax` (CLOCK) | 4 | Neo4j `PageList.MAX_USAGE_COUNT` insight (phase1-neo4j §2.2); 3394 [c4304] |
-| `NoCache` (Darwin data files) | ON | 3384 DECISION 4206 |
-| `DirectIO` (Linux data files) | OFF, opt-in; alignment from `statx(STATX_DIOALIGN)` | 3384 DECISION 4206 |
-| Race build | `//go:build race` → frames = `make([]uint64, PageCacheBytes/8)` | 3392 R9 |
-| D18 outcome | weight copy = store-creation option, fixed ≤ 8 B | 3386 DECISION 4233 |
-| D19 outcome | accept node-level conflicts; no per-slot stamps | 3388 DECISION 4252; [c4305] |
-| `FrozenTS` | 0 (commit ts minted from 1, `graph/mvcc/commitlog.go:233`) | 3385 DECISION 4201 |
+| Constant | Value | Code | Source |
+|---|---|---|---|
+| `PageSize` | **16 384 B (16 KiB)**, compile-time | `pagefile.PageSize` | 3387 DECISION 4267 (D15b); [c4275] |
+| `PageHeaderBytes` | 32 | `pagefile.PageHeaderBytes` | 3394 [c4276] |
+| `FormatMajor` / `FormatMinor` | 1 / 1: stores are created as 1.1 (packed chains, §10.5); Open accepts minors 0 and 1 [D629, 3524] | `pagefile.FormatMajor`, `FormatMinor`, `FormatMinorWholeChains`, `FormatMinorPackedChains` | 3394 |
+| `PageFormatVersion` (header byte) | 1 | `pagefile.PageFormatVersion` | 3394 |
+| `WALFrameVersion` | 5 | `wal.PagedVersion` | 3394 [c4280]; 3410 |
+| `ControlVersionPaged` | 3 | `wal.ControlVersionPaged` | 3394 [c4279] |
+| `RecordHeaderBytes` | 24 | `record.RecordHeaderBytes` | 3386 DECISION 4231, amended [c4282] |
+| `NodeSlotBytes` | 128 | `pagefile.NodeSlotBytes` | 3386 FINDING 4219; 3394 [c4284] |
+| `NodeInlineBodyBytes` | 96 (= 128 − 24 − 8) | `record.NodeInlineBodyBytes` | 3394 [c4284] |
+| `RelSlotBytes` | 64 | `pagefile.RelSlotBytes` | 3386 DECISION 4231 evidence; 3394 [c4287] |
+| `InlineEntryBytes` | 16 (nbr, relID); 24 with weight copy | `record.InlineEntryBytes`, `InlineEntryBytesWeighted` | 3386 DECISIONs 4232/4233 |
+| `DenseEntryBytes` | 48; 56 with weight copy | `record.DenseEntryBytes`, `DenseEntryBytesWeighted` | 3386 DECISION 4231/4233; 3391 DECISION 4246 |
+| `GroupHeaderBytes` | 8 | `record.GroupHeaderBytes` | 3391 DECISION 4246 |
+| `InlineAdjBudgetBytes` | 4 096, fixed (does not scale with `PageSize`) | `pagefile.InlineAdjBudgetBytes` | 3386 DECISION 4232; 3394 [c4337] |
+| `MaxWeightWidth` (fixed encoding) | 16 | `pagefile.MaxWeightWidth` | gap analysis §13.6 |
+| `MaxCopiedWeightWidth` (D18 option) | 8 | `pagefile.MaxCopiedWeightWidth` | 3386 DECISION 4233 |
+| `DynUnitBytes` | 64 | `pagefile.DynUnitBytes` | 3386 FINDING 4219 (model); 3394 [c4288] |
+| `DynRunHeaderBytes` | 16 | `record.DynRunHeaderBytes` | 3394 [c4288] |
+| `BigValueBytes` | 1 024 (UNMEASURED) | `pagefile.BigValueBytes` | 3394 [c4289] |
+| `PropBlockMaxBytes` | 2 048 (UNMEASURED) | `pagefile.PropBlockMaxBytes` | 3394 [c4289] |
+| `LabelInlineMaxBytes` | 1 024 (256 labels) | `record.LabelInlineMaxBytes` | 3394 [c4284] |
+| dense type list | 1 024 B (256 types) | `record.MaxDenseTypes` (= 256) | 3394 [c4284] |
+| `SchemaTextInlineMaxBytes` | 512 | `record.SchemaTextInlineMaxBytes` | 3394 [c4293] |
+| `BTreeHeaderBytes` | 64 (common 32 + node 32) | `btree.HeaderBytes` | 3394 [c4290] |
+| `MaxTreeHeight` | 16 | `btree.MaxTreeHeight` | 3394 [c4290] |
+| `MaxTrees` | 4 096 (tree ids 1–4 095; 0 invalid) | `pagefile.MaxTrees` | 3394 [c4291] |
+| `IndexPrefixBytes` | 256 | `pagefile.IndexPrefixBytes`, `index.PrefixBytes` | 3394 [c4295] (D21) |
+| `IndexHashBytes` / hash | 16 / SHA-256 truncated to 16 B | `pagefile.IndexHashBytes`, `index.HashBytes` | 3394 [c4295] (D21) |
+| `TokenRangeIDs` | 64 ids per bitset | `index.TokenRangeIDs` | Neo4j `TokenScanKey` insight, gap analysis §3.3; 3394 [c4286] |
+| `TxStreamBits` | 12 | `pagefile.TxStreamBits`, `mvcc.TxStreamBits` | 3390 C9; 3394 [c4283] |
+| `MaxUndoStreams` | 4 096 | `pagefile.MaxUndoStreams`, `mvcc.MaxUndoStreams` | 3390 C9; 3394 [c4283] |
+| `DefaultUndoStreams` | 1 024 for a bare commit-status table; the paged engine opens 256 streams unless `paged.Options.Streams` is set | `mvcc.DefaultUndoStreams`; `paged.DefaultStreams` | 3390 C9 ("≥ 1024"); task 3449 |
+| `TxSeqBits` | 49 | `mvcc.TxSeqBits` | 3394 [c4283] |
+| `CommitRingSlots` (RAM, per stream) | 256 (16 B per slot) | `mvcc.CommitRingSlots` | 3390 FINDING 4222 example; C9 |
+| `UndoDirEntryBytes` | 32 | `undo.DirEntryBytes` | undo design §2.5; 3394 [c4302] |
+| `UndoPageHeaderBytes` | 64 (common 32 + 32) | `undo.PageHeaderBytes` | 3394 [c4302] |
+| `UndoRecordFixedBytes` | header 8 + trailer 8 | `undo.FrameBytes` (= 16) | 3394 [c4302] |
+| `DefaultUndoSpaceLimit` | 8 GiB (UNMEASURED) | `undo.DefaultUndoSpaceLimit` | undo design §7; 3394 [c4302] |
+| `DefaultMaxTxUndoBytes` | `UndoSpaceLimit / 4` (UNMEASURED) | `undo.DefaultMaxTxUndoBytes` | undo design §7 |
+| `IdExtentPages` | 1 record page per stream extent | `pagefile.IDKind.ExtentIDs` (127 node ids, 255 relationship ids) | 3390 C16; 3394 [c4300] |
+| `FileGrowthBytes` | 8 MiB | `pagefile.FileGrowthBytes` | 3394 [c4301] |
+| `DynOpenFraction` | a dynamic page is OPEN while ≥ 64 of its 255 units are free | `record.DynOpenMinFreeUnits` (= 64) | 3394 [c4301] |
+| `ScanRingBytes` / `BulkWriteRingBytes` / `PurgeRingBytes` | 256 KiB / 16 MiB / 2 MiB | `pagecache.ScanRingBytes`, `BulkWriteRingBytes`, `PurgeRingBytes` | PostgreSQL `freelist.c:557-606` (REL_18_7), phase1b §4; 3394 |
+| `UsageMax` (CLOCK) | 4 | `pagecache.UsageMax` | Neo4j `PageList.MAX_USAGE_COUNT` insight (phase1-neo4j §2.2); 3394 [c4304] |
+| `NoCache` (Darwin data files) | ON | `pagefile.DefaultIOMode` = `NoCache` on Darwin | 3384 DECISION 4206 |
+| `DirectIO` (Linux data files) | OFF, opt-in; alignment from `statx(STATX_DIOALIGN)` | `pagefile.DefaultIOMode` = `Buffered` on Linux | 3384 DECISION 4206 |
+| Race build | `//go:build race` → frames = `make([]uint64, PageCacheBytes/8)` | `store/pagecache/arena_race.go` | 3392 R9 |
+| D18 outcome | weight copy = store-creation option, fixed ≤ 8 B | `pagefile.WeightEncoding.Copy` | 3386 DECISION 4233 |
+| D19 outcome | accept node-level conflicts; no per-slot stamps | — | 3388 DECISION 4252; [c4305] |
+| `FrozenTS` | 0 (commit timestamps are minted from 1) | `mvcc.FrozenTS` | 3385 DECISION 4201 |
 
 ### 2.2 Derived constants at `PageSize` = 16 384 [c4275]
 
 | Constant | Formula | Value |
 |---|---|---|
-| `MaxRecordImageBytes` | `PageSize − 256` | 16 128 |
+| `MaxRecordImageBytes` (`pagefile.MaxRecordImageBytes`) | `PageSize − 256` | 16 128 |
 | node slots per page | `floor((PageSize − 32) / 128)` | 127 |
 | relationship slots per page | `floor((PageSize − 32) / 64)` | 255 |
 | `T(t)` weightless / weight copy | `floor((4096 − 8) / entryBytes)` | 255 / 170 [c4337] |
 | dynamic units per page `U` | `floor((PageSize − 32 − B)/64)`, `B = 8·ceil(U/64)` | 255 (bitmap 32 B) |
 | largest dynamic run payload | `min(MaxRecordImageBytes, U·64 − 16)` | 16 128 |
-| `MaxRelWeightBytes` (codec weight) [D542, 3423] | `MaxRecordImageBytes − 2 − PropBlockMaxBytes` | 14 078 |
-| overflow-chain payload per page | `PageSize − 48` | 16 336 |
-| undo payload per page | `PageSize − 64` | 16 320 |
-| `MaxUndoRecordBytes` | `MaxRecordImageBytes + 72` | 16 200 |
-| `BTreeMaxEntryBytes` (SLOTTED) | `floor(((PageSize − 64)/4 − 2)/8)·8` | 4 072 |
-| `MaxIndexValueBytes` | `BTreeMaxEntryBytes − 16` | 4 056 |
+| `MaxRelWeightBytes` (codec weight; `record.MaxRelWeightBytes`) [D542, 3423] | `MaxRecordImageBytes − 2 − PropBlockMaxBytes` | 14 078 |
+| overflow-chain payload per page (`record.ChainPayloadBytes`) | `PageSize − 48` | 16 336 |
+| undo payload per page (`undo.PayloadBytes`) | `PageSize − 64` | 16 320 |
+| `MaxUndoRecordBytes` (`undo.MaxRecordBytes`) | `MaxRecordImageBytes + 72` | 16 200 |
+| `BTreeMaxEntryBytes` (SLOTTED; `btree.MaxEntryBytes`) | `floor(((PageSize − 64)/4 − 2)/8)·8` | 4 072 |
+| `MaxIndexValueBytes` (largest SLOTTED key; `btree.MaxKeyBytes`) | `BTreeMaxEntryBytes − 16` | 4 056 |
 | FIXED leaf capacity, dense 48 / 56 B | `floor((PageSize − 64)/W)` | 340 / 291 |
 | FIXED internal fan-out, dense (24 + 8 B) | idem, W = 32 | 510 |
 | root layer leaf / internal (8 + 8 B) | W = 16 | 1 020 / 1 020 |
@@ -136,8 +136,8 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Sourc
 | space-map group `G` | `(PageSize − 32)·4` pages | 65 408 pages (1 022 MiB) |
 | root-directory pages (index.bin) | `ceil(4096·16 / (PageSize − 32))` | 5 (pages 3–7) |
 | undo-directory pages (undo.bin) | `ceil(4096·32 / (PageSize − 32))` | 9 (pages 3–11) |
-| `MaxWriteRecordBytes` (WAL credit, §14) | `3·PageSize + 256` | 49 408 |
-| `MaxSMORecordBytes` | `(3·MaxTreeHeight + 1)·(PageSize + 24) + 1 024` | 805 016 |
+| `MaxWriteRecordBytes` (WAL credit, §14; `wal.MaxWriteRecordBytes`) | `3·PageSize + 256` | 49 408 |
+| `MaxSMORecordBytes` (`wal.MaxSMORecordBytes`) | `(3·MaxTreeHeight + 1)·(PageSize + 24) + 1 024` | 805 016 |
 | scan / bulk-write / purge ring | bytes / `PageSize` | 16 / 1 024 / 128 frames |
 | growth chunk | `FileGrowthBytes / PageSize` | 512 pages |
 | frames per Darwin arm64 VM page (16 KiB) | `16384 / PageSize` | 1: every frame is individually releasable by `MAP_FIXED` (3384 DECISION 4206) |
@@ -158,24 +158,29 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Sourc
 | `<store>/pages/index.bin` | every other B+tree: tokens, schema, user keys, token index, property/relationship indexes, counts, statistics, free ids (file kind 5) |
 | `<store>/pages/undo.bin` | undo streams (file kind 6) |
 
-Files are opened with `O_NOFOLLOW` (existing `nofollow_unix.go` pattern), mode 0600, directory 0700. `NoCache` (`F_NOCACHE`) is set on every data-file descriptor on Darwin; `DirectIO` is off by default on Linux (3384 DECISION 4206). The WAL keeps its own policy (not decided here).
+Files are opened with `O_NOFOLLOW` (`store/pagefile/nofollow_unix.go`), mode 0600, directory 0700. `NoCache` (`F_NOCACHE`) is set on every data-file descriptor on Darwin; `DirectIO` is off by default on Linux (3384 DECISION 4206). The WAL files follow `store/wal`'s own I/O policy.
 
 ### 3.2 Creation commit point [c4279]
-1. Create `<store>/pages.tmp/`; create the six files with `O_EXCL|O_NOFOLLOW`; write page 0 (§5.1) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`.
-2. `rename(pages.tmp, pages)`; `fsync(<store>)`.
-3. Create `wal.control` version 3 with the same store id (existing temp → fsync → rename → directory fsync). **The durable rename of the control file is the commit point.**
+A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input.
+1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 3, `wal.d/`, `wal.lock`); the control file mints the store id.
+2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
+3. Build and checkpoint the store through the staging WAL.
+4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`.
+
+An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary directory: the WAL is created first, then the data files (`pagefile.Create`); nothing is fsynced, and the directory is deleted at Close.
 
 ### 3.3 Open gate [c4279]
+`store.OpenCtx` classifies the directory before it writes anything (`store/paged_open.go`, D632):
 
 | State found | Meaning | Action |
 |---|---|---|
-| control v3 + `pages/` | paged store | open (§15.7) |
-| control absent + `pages/` (or `pages.tmp/`) | uncommitted creation | remove and recreate when creating; otherwise not-exist error |
-| control v3 + no `pages/` | lost data files | corruption, fail-stop |
-| control v1/v2 | legacy store (snapshot + WAL ≤ v4) | typed error naming the migration tool (`internal/migrate`, D26) |
-| `pages/` and `pages.tmp/` both present | creation committed; leftover | remove `pages.tmp/` |
+| control v3 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` is removed (`pagefile.OpenAll`) |
+| control absent + `pages/`, `pages.tmp/` or `.bulk-build/` | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
+| control v3 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
+| control v1/v2, or a WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
+| none of the above | no store | an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |
 
-In a v3 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file. In-memory mode (D3a) uses the same layout in a temporary directory with no fsync, deleted at Close.
+In a v3 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
 
 ---
 
@@ -484,7 +489,7 @@ System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per 
 
 ### 10.4 Value encoding VE1 [c4289]
 
-| Kind (u8) | `lpg.PropertyKind` | Value bytes |
+| Kind (u8) | `value.PropertyKind` | Value bytes |
 |---|---|---|
 | 1 | String | `uvarint len` + UTF-8 bytes |
 | 2 | Int64 | `varint` (zigzag) |
@@ -492,9 +497,9 @@ System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per 
 | 4 | Bool | 1 B (0/1) |
 | 5 | Time | `varint` UTC Unix nanoseconds |
 | 6 | Bytes | `uvarint len` + bytes |
-| 7 | List | `uvarint count` + per element: kind u8, `uvarint len`, payload (scalar encodings of this table without their kind byte; nested lists refused, as `store/txn/txn.go:3698-3835`) |
-| 8 | Temporal | `uvarint len` + `lpg.Temporal.AppendBinary` (`graph/lpg/temporal.go:144-173`: kind u8, then per kind LE fields) |
-| 9 | Point | `uvarint len` + `lpg.Point.AppendBinary` (`graph/lpg/point.go:98-109`: SRID u64, x, y[, z] f64 LE) |
+| 7 | List | `uvarint count` + per element: kind u8, `uvarint len`, payload (scalar encodings of this table without their kind byte; nested lists refused, `store/record/value.go` `appendList`) |
+| 8 | Temporal | `uvarint len` + `value.Temporal.AppendBinary` (`graph/lpg/value/temporal.go`: kind u8, then per kind LE fields) |
+| 9 | Point | `uvarint len` + `value.Point.AppendBinary` (`graph/lpg/value/point.go`: SRID u64, x, y[, z] f64 LE) |
 
 Kind `| 0x80` = out of line: `chainRef u64` + `totalBytes u64` follow; the chain holds the VE1 value bytes without the kind byte.
 
@@ -661,7 +666,7 @@ Entry key (non-oversize): `enc(value) ‖ entityID u64 BE`; value empty. `enc` i
 
 Int64 and Float64 are separate classes; seeks that cross numeric kinds run one range per class and every hit is rechecked against the record at the reader's snapshot (D9a). Which kinds an index accepts and the seek ranges are task 3438's.
 
-**Oversize form (D21):** when `len(enc(values)) > MaxIndexValueBytes` (4 056 B): key = `enc[0:256] ‖ SHA-256(enc)[0:16] ‖ entityID u64 BE`, `entryFlags.OVERSIZE = 1`. Equality seeks for an oversized value match `prefix ‖ hash` and recheck; range seeks include every entry whose 256 B prefix lies within the truncated bounds and recheck; no write is refused for key size. The same form, with recheck through TOKENS/KEY_BY_ID, serves TOKEN_NAMES and ID_BY_KEY, each behind its own first byte (§12.2, §12.4).
+**Oversize form (D21):** when `len(enc(values)) > 4 048 B` (`index.MaxInlineValueBytes` = `MaxIndexValueBytes` − 8, because the key also carries the 8-byte entity id; task 3438 FINDING 4668): key = `enc[0:256] ‖ SHA-256(enc)[0:16] ‖ entityID u64 BE`, `entryFlags.OVERSIZE = 1`. Equality seeks for an oversized value match `prefix ‖ hash` and recheck; range seeks include every entry whose 256 B prefix lies within the truncated bounds and recheck; no write is refused for key size. The same form, with recheck through TOKENS/KEY_BY_ID, serves TOKEN_NAMES and ID_BY_KEY, each behind its own first byte (§12.2, §12.4).
 
 ### 12.7 Count store (D24) [c4296] [c4297]
 Key (3 words):
@@ -793,7 +798,7 @@ Back-link cut [D542, 3436]: `prevHeader.undoPtr` (record offset 40) is the one f
 Token creation writes no undo (D22).
 
 ### 13.4 Bounds
-`MaxUndoRecordBytes` = 16 200 ≤ undo payload 16 320, so every record fits one page. `UndoSpaceLimit` (default 8 GiB), `MaxTxUndoBytes` (default limit/4) and the enforcement ladder are those of undo design §7 (DECISION 4207); both defaults are UNMEASURED.
+`MaxUndoRecordBytes` = 16 200 ≤ undo payload 16 320, so every record fits one page. `UndoSpaceLimit` (default 8 GiB), `MaxTxUndoBytes` (default limit/4) and the enforcement ladder are those of undo design §7 (DECISION 4207); both defaults are UNMEASURED. The limit bounds live undo space (`undo.Store.LiveUndoBytes`): the held undo pages minus the one page each idle stream keeps, which holds no history and which purge never frees [D652]. `undo.Store.HeldUndoBytes` counts that page too.
 
 ---
 
@@ -829,6 +834,8 @@ Block reference (24 B each, `blockCount` of them):
 | 20 | 4 | — | reserved 0 |
 
 Then, per block in order: image (`PageSize − holeBytes` bytes, when `IMAGE`), ops (`opsBytes`, when `OPS`); then main data. Payload length must equal the sum exactly.
+
+Block rules (`wal.checkBlockRef`): `fileKind` 1–6; `pageNo` 1 to 2^48 − 1 (page 0, the immutable file header, is never in a record); an `IMAGE` block carries neither `OPS` nor `WILL_INIT`; a hole is present only on an image block and is empty (0, 0) or has `holeOffset` ≥ 32, both fields multiples of 8 and its end ≤ `PageSize`; `OPS` is set exactly when `opsBytes` > 0; `WILL_INIT` requires `OPS`. Record rules: WRITE, TX_BEGIN, COMMIT, CLR, END, UNDO_PAGE_INIT and PURGE carry a non-zero txid; SMO and CHECKPOINT carry txid 0; SYS carries either; CHECKPOINT references no block.
 
 ### 14.3 Full-page images (D13a) [c4281]
 A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation time (re-checked under the reservation, 3390 C6). The image is the page **after** the change, with `[lower, upper)` elided; redo restores it (hole zero-filled), sets the page LSN, and ignores ops (`OPS` = 0 on image blocks). `WILL_INIT` blocks start with an `INIT` op and are redone without reading the page.
@@ -949,7 +956,7 @@ Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregi
 
 ---
 
-## 16. Page-cache metadata and platform constants (frozen) [c4304]
+## 16. Page-cache metadata and platform constants [c4304]
 
 | Item | Layout |
 |---|---|
@@ -1018,20 +1025,18 @@ No required change was rejected.
 
 ---
 
-## 19. Open, pending and UNVERIFIED items
+## 19. Unmeasured and unverified items
 
-* **User approval of this draft** (task AC; to be recorded as a DECISION).
-* **D19 flag** (3388): `bench/contention/dst-mvcc-sessions` +3.308 pp. Applied as accepted (DECISION 4252). A user override toward per-slot stamps would change §8.5 entries and §8.6 before approval.
-* **UNMEASURED constants**, to be confirmed by benchmark/acceptance tasks 3484/3486 and N100: `BigValueBytes`, `PropBlockMaxBytes`, `DefaultUndoSpaceLimit`, `DefaultMaxTxUndoBytes`, `IdExtentPages`, per-allocation space-map latch (3390 C16 modification), `InlineAdjBudgetBytes` 4 096 vs 8 192 (3386 honest limit), user-key purge batch (1 024 chain pages, 16 SPACE_MAP pages per record, §12.4) [D544, 3424].
-* **UNVERIFIED** (D33): Linux `O_DIRECT` alignment and cost; Linux `MADV_DONTNEED` release.
-* **UNVERIFIED cost**: SHA-256 of oversized keys (> 4 KiB values only) not measured in GoGraph.
-* The FPI-horizon argument (FINDING 4271) is analysis backed by PostgreSQL's design (`xlog.c:7058,7072,7213`; `bufmgr.c:3367,3422`), not by a GoGraph crash test; the crash battery (3480) must include a torn write after a checkpoint.
+* **UNMEASURED constants** (no GoGraph measurement recorded): `BigValueBytes`, `PropBlockMaxBytes`, `DefaultUndoSpaceLimit`, `DefaultMaxTxUndoBytes`, `IdExtentPages`, per-allocation space-map latch (3390 C16 modification), `InlineAdjBudgetBytes` 4 096 vs 8 192 (3386 honest limit), user-key purge batch (1 024 chain pages, 16 SPACE_MAP pages per record, §12.4) [D544, 3424].
+* **UNVERIFIED** (D33): Linux `O_DIRECT` alignment and cost; Linux `MADV_DONTNEED` release. The Linux `DirectIO` path is compiled and vetted, never executed (`store/pagefile/iomode_linux.go`).
+* **UNVERIFIED cost**: SHA-256 of oversized keys (> 4 048 B encodings only) not measured in GoGraph.
+* The FPI-horizon argument (FINDING 4271) rests on PostgreSQL's design (`xlog.c:7058,7072,7213`; `bufmgr.c:3367,3422`). The paged crash battery (`internal/crashinject/paged_test.go`, build tag `gograph_crashinject`, task 3480) includes a torn page write-back that only a full-page image can restore.
 
 ---
 
 ## 20. Sources
 
-* GoGraph `feature/382-…` at `1808251b`: `store/wal/format.go`, `store/wal/FORMAT.md`, `store/wal/writer.go:880-899, 1320-1360`, `graph/mvcc/mvcc.go:25-45, 700-785`, `graph/lpg/property.go:14-34`, `graph/lpg/temporal.go:31-43, 144-173`, `graph/lpg/point.go:28-31, 70-109`, `store/txn/txn.go:395-416, 3600-3835`, `graph/index/count/count.go:1-170`, `graph/index/stats/{collector,hll,mcv,histogram}.go`, `cypher/api.go:1410-1530`.
+* GoGraph encoders checked at `f704d660`: `store/pagefile/{format,fileheader,meta,spacemap,datafiles,ids,iomode_*}.go`, `store/pagecache/{state,ring,pager,arena_*}.go`, `store/record/{header,node,rel,dynpage,chain,value,propblock,adjacency,dense,tokens,schema,userkeys,userkeypurge,statsgen}.go`, `store/btree/{format,dir,tree,retire}.go`, `store/undo/{format,space}.go`, `store/wal/{record_v5,main_v5,ops_v5,control,format,insert_v5}.go`, `store/index/keys.go`, `graph/index/count/durable_key.go`, `graph/index/stats/bundle.go`, `graph/mvcc/{mvcc,commitstatus}.go`, `graph/lpg/value/{temporal,point}.go`, `store/paged_open.go`, `store/bulk/{build,build_env}.go`, `graph/lpg/paged/graph.go`.
 * Research: `docs/research/sprint-382/phase2-gap-analysis.md` §2.3, §3.3, §5.2–5.5, §8, §13.1, §13.6, §13.7, §14, §15, §18; `phase1-neo4j.md` §2–§4 (Neo4j 5.26.35 / 2026.11.0, GPLv3, insight only); `phase1b-prior-art.md` §4, §6.3; undo design `/Volumes/DataAUX/research/sprint-382/spikes/N2/undo-design.md`.
 * PostgreSQL REL_18_7: `src/backend/storage/page/bufpage.c:105-141`; `src/backend/access/transam/xloginsert.c:465-468, 604-610`; `src/backend/access/transam/xlog.c:840-859, 7058, 7072, 7213`; `src/backend/storage/buffer/bufmgr.c:3367, 3422`; `src/backend/storage/buffer/freelist.c:557-606`.
 * bbolt v1.5.1 (MIT): `db.go:1141-1156`, `internal/common/meta.go:51` (rejected alternative).

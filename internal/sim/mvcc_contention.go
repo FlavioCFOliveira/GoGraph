@@ -62,7 +62,7 @@ type MVCCContentionConfig struct {
 	// is still open and the adjudication has not yet run.
 	//
 	// It exists for the MVCC-substrate telemetry oracle (rmp #2470), which must
-	// read [lpg.MVCCStats] at a point where in-flight commits returning to zero
+	// read the store's MVCC telemetry at a point where in-flight commits returning to zero
 	// is a fair question. It is deliberately NOT allowed to influence the run:
 	// it is called after the last transaction and its observations go to the
 	// caller, never into [MVCCContentionResult], because substrate telemetry is

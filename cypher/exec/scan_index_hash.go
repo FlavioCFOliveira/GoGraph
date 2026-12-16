@@ -69,9 +69,8 @@ type NodeByIndexSeek struct {
 	// pattern (n:Person) whose labels(n) was the EMPTY LIST — one row contradicting
 	// itself.
 	//
-	// The label scan has never had this problem: it resolves through
-	// LabelBitmapAsOf, which filters the over-reporting bitmap against the reader's
-	// snapshot. This predicate is how the seek path gets the same guarantee, and the
+	// The label scan has never had this problem: it resolves the label at the
+	// reader's snapshot. This predicate is how the seek path gets the same guarantee, and the
 	// planner DECLINES the rewrite altogether when it cannot supply one — an
 	// unverifiable rewrite must not become a silent wrong answer.
 	admit func(nodeID uint64) bool

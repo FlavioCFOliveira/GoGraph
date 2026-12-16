@@ -14,8 +14,9 @@ import (
 // calls, the build-tagged parentDirFsync, wal.OpenLog, and
 // the streamed snapshot loader reached through internal/snaprestore. A backend
 // may return a snapshot loaded by either snapshot.LoadSnapshotFull or that
-// streamed loader: recovery applies both through snaprestore.RestoreProperties
-// and snaprestore.RestoreEdgeHandles, which produce the same graph from each. The deterministic-simulation harness (internal/sim)
+// streamed loader: the previous engine's recovery applied both through
+// snaprestore.RestoreProperties and snaprestore.RestoreEdgeHandles (both
+// deleted), which produced the same graph from each. The deterministic-simulation harness (internal/sim)
 // supplies an in-memory backend so it can recover a snapshot + WAL image
 // entirely from its in-memory disk and crash across the snapshot-promote
 // boundary.
@@ -28,7 +29,7 @@ import (
 //
 // The interface is intentionally unexported, mirroring
 // [github.com/FlavioCFOliveira/GoGraph/store/wal.OpenWith]; production callers
-// use [Open] / [OpenCtx], which supply [osBackend].
+// use the deleted recovery.Open / the deleted recovery.OpenCtx, which supply [osBackend].
 type recoveryFS interface {
 	// Stat returns file info for path; used to probe for snapshot manifests
 	// and the WAL.

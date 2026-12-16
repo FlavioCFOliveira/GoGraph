@@ -71,9 +71,9 @@ func (e *Engine) acquireDeferred() bool {
 //     a finalizer at an unpredictable time and counted in cypher.result.leaked.
 //   - Err may report an error after rows were returned: the statement's errors
 //     surface as they are met, a row or byte cap ends the iteration after the
-//     rows below it, and a snapshot revoked by the retention budget
-//     ([lpg.Graph.SetMVCCRetentionBudget]) ends it with an error matching
-//     [lpg.ErrSnapshotTooOld]. Every row returned before the error is exact.
+//     rows below it, and a snapshot revoked by the engine's undo retention
+//     budget ([lpg.Graph.BeginReadRevocable]) ends it with an error matching
+//     mvcc.ErrSnapshotTooOld. Every row returned before the error is exact.
 //   - RowAt accepts only the current row's index.
 //   - ctx governs the whole iteration, not only the call: cancelling it ends the
 //     iteration with ctx's error.

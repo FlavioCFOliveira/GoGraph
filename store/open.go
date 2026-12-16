@@ -23,9 +23,7 @@ const walFileName = "wal"
 // errors.Is.
 var ErrUncleanRecovery = errors.New("store: recovery did not complete cleanly; refusing to append to the WAL")
 
-// ErrReadOnlyStore is returned by every commit that would write through a
-// read-only [txn.Store] ([txn.NewReadOnlyStore]). It is the same value as
-// [txn.ErrReadOnlyStore], so errors.Is matches either.
+// ErrReadOnlyStore is [txn.ErrReadOnlyStore], so errors.Is matches either.
 var ErrReadOnlyStore = txn.ErrReadOnlyStore
 
 // Options configures [Open] and [OpenCtx]. It is a plain configuration value:

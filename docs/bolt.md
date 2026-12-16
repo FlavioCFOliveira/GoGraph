@@ -238,11 +238,9 @@ pinned at `BEGIN` for its whole lifetime. That is what gives it **snapshot
 isolation across all of its statements** — a commit landing between two `RUN`s is
 invisible to the second — and it is also why the two bounds above matter more
 than they did: while the handle is open, no version it can still reach may be
-reclaimed. Both reaps roll the transaction back, which returns the snapshot;
-`lpg.MVCCStats.ActiveSnapshots` and `OldestSnapshotAge()` are where a leak would
-show. (Those two were `ActiveReaders` and `OldestReaderAge()` until sprint 334
-renamed them: the horizon holds a writer's snapshot as well as a reader's, so the
-old names under-reported what was pinning it.)
+purged. Both reaps roll the transaction back, which releases the snapshot; a
+leaked snapshot shows as growth of the gauge `undo.space.live_bytes`, because
+it holds back the purge of the undo history it can still reach.
 
 ### Read-your-own-writes IS guaranteed per connection
 

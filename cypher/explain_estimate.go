@@ -29,7 +29,7 @@ package cypher
 // snapshot is not required for a rendering (see the comment in [Engine.Explain]).
 // Each provider read is individually lock-free and tear-free (the count store's
 // atomics, the statistics Collector's atomic-pointer snapshot, the label index
-// cardinality, and [lpg.Graph.LiveOrder]). The Run path still consults these same
+// cardinality, and the count store's node counter). The Run path still consults these same
 // providers under its View, exactly as their design mandates.
 
 import (
@@ -101,7 +101,7 @@ func estRows(rows float64) int64 {
 
 // scanEstimate returns the estimate for a leaf scan operator, together with the
 // suffix the tree renderer appends for it:
-// AllNodesScan renders the exact total live-node count ([lpg.Graph.LiveOrder]),
+// AllNodesScan renders the exact total live-node count ([liveNodeTotal]),
 // and NodeByLabelScan the exact live count for its label (labelCardinalityEstimate).
 // Both are estExact. A nil resolver or graph yields no annotation.
 func scanEstimate(plan ir.LogicalPlan, labelSrc *lpgLabelResolver, g *lpg.ReadView[string, float64]) (est estimate, annot string, ok bool) {

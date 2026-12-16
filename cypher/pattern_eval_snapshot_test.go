@@ -4,7 +4,7 @@ package cypher
 // pattern comprehensions (rmp #2294, MVCC P4e).
 //
 // The pattern evaluator holds a [lpg.ReadView] bound to its query's snapshot,
-// and then read topology through [lpg.ReadView.AdjList] — which is documented as
+// and then read topology through the deleted lpg.ReadView.AdjList — which is documented as
 // returning the adjacency UNBOUND from the view's instant. So every
 // `WHERE (a)-[:T]->(b)` existential predicate and every pattern comprehension
 // answered from the PRESENT while the rest of the same query answered from the

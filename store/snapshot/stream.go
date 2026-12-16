@@ -246,7 +246,7 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 // [ReadEdgeHandles] checks it, but nothing is applied (the published-snapshot
 // verification, [verifyPublishedWith]).
 //
-// Errors are those of [ApplyEdgeHandlesToGraph], plus [ErrCorrupted] for a
+// Errors are those of the deleted ApplyEdgeHandlesToGraph, plus [ErrCorrupted] for a
 // malformed or mismatching file. After any error the graph behind sink must be
 // discarded, as for [restoreProperties].
 func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) error {

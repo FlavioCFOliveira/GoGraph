@@ -332,8 +332,7 @@ func (m *Manager) Undefined() error {
 }
 
 // SetFrontierSource tells the manager how to read the visible commit frontier
-// of the graph it serves. The graph installs it when the manager is attached
-// ([github.com/FlavioCFOliveira/GoGraph/graph/lpg.Graph.SetIndexManager]).
+// of the graph it serves; the owner of the manager installs it.
 //
 // It is what lets registering an index raise the commit watermark of
 // [Manager.DescribesSnapshot]: an index registered now is built from, and caught
@@ -711,7 +710,7 @@ func (m *Manager) Concerns(changes []Change) bool {
 // graph's present instead would read other transactions' uncommitted writes, and
 // an index entry derived from one of those outlives that transaction when it
 // rolls back (rmp #2931). The caller is responsible for making st describe
-// exactly the committed state — lpg.CommitApplier is how the engine does that.
+// exactly the committed state.
 //
 // The delivery stays OPEN when this returns: the caller must publish the commit
 // timestamp and then close the delivery with exactly one [Manager.FinishApplied]

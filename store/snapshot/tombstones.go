@@ -58,12 +58,12 @@ var ErrTombstonesCorrupted = errors.New("snapshot: tombstones.bin corrupted")
 
 // TombstonesReadback is the structural parse of a tombstones.bin file: the
 // sorted set of removed NodeIDs. The caller materialises it back into a
-// live [lpg.Graph] via [ApplyTombstonesToGraph].
+// live [lpg.Graph] via the deleted ApplyTombstonesToGraph.
 type TombstonesReadback struct {
 	IDs []graph.NodeID
 }
 
-// WriteTombstonesFrom is [WriteTombstones] over an ALREADY-COMPUTED dead set.
+// WriteTombstonesFrom is the deleted WriteTombstones over an ALREADY-COMPUTED dead set.
 //
 // It exists because a concurrent capture must derive every number in its manifest from
 // ONE walk of the mapper (rmp #2310). Recomputing the set here would be a second walk
@@ -118,7 +118,7 @@ func writeTombstonesFromN(w io.Writer, ids []graph.NodeID) (size int64, crc uint
 }
 
 // ReadTombstones parses a tombstones.bin payload produced by
-// [WriteTombstones]. It performs strict structural validation: a missing
+// the deleted WriteTombstones. It performs strict structural validation: a missing
 // or wrong magic, a future format-version word, an implausible count, or a
 // truncated record all surface as [ErrTombstonesCorrupted].
 //

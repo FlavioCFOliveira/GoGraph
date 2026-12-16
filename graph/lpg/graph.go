@@ -15,9 +15,14 @@
 // exactly the transactions committed before it. The error-returning readers
 // (the Ctx forms) report storage failures; the error-less readers are lossy: a
 // storage failure yields the empty result (D564). A direct mutator runs as one
-// implicit storage transaction; a batch bracket ([Graph.ApplyVersioned] and
-// its relatives) runs as one transaction that commits when its function
-// returns nil and leaves nothing otherwise.
+// implicit storage transaction ([BackendData.WriteImplicit]) that commits when
+// the write succeeds and leaves nothing otherwise; a write-write conflict a
+// fresh snapshot can cure is retried by the engine, while a conflict with an
+// explicit transaction still in flight is returned as an error wrapping
+// *mvcc.Conflict, and retries past the engine's wait budget return an error
+// wrapping mvcc.ErrWaitBudgetExceeded. A batch bracket ([Graph.ApplyVersioned] and its relatives)
+// runs as one transaction that commits when its function returns nil and
+// leaves nothing otherwise.
 //
 // # Lifetime
 //

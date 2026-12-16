@@ -110,9 +110,7 @@ func RegisterSlotCell(fn SlotCellFunc) {
 // towards dstID that carries the stable handle, as view — an *lpg.ReadView, or
 // an *lpg.Graph for the stored state, of any instantiation — sees it. ok is
 // false when no such slot exists: handle 0, a handle of another pair, or an
-// entry without a label column. The cell is what lpg.ReadView's
-// ForEachSlotRelTypeByID takes to name the types of a relationship without a
-// by-handle type record. It allocates nothing.
+// entry without a label column. It allocates nothing.
 //
 // A missing registration is a programming error and panics.
 //

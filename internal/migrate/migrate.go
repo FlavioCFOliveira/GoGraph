@@ -30,8 +30,9 @@ import (
 //
 //  1. Gate ([CrashpointGate]): resume an interrupted publication, take the
 //     source's lock, remove stale staging, open the snapshot, scan the WAL
-//     tail ([ScanTail]), check the free space, and normalise through the
-//     previous engine's recovery when the tail needs it (normalize.go).
+//     tail ([ScanTail]), refuse with [ErrTailNeedsOldRecovery] a tail only
+//     the previous engine's recovery can replay (D641), and check the free
+//     space.
 //  2. Stream ([CrashpointStream]): every snapshot component into the
 //     external sorts.
 //  3. Sort ([CrashpointSort]): the slots joined with their label cells.
@@ -120,8 +121,8 @@ var (
 // Config configures [Migrate].
 //
 // Dir is the old store's directory (its snapshot under Dir/snapshot, its WAL
-// at Dir/wal). ScratchDir holds the external sorts and, when the store must be
-// normalised, a copy of it; "" selects Dir + [ScratchSuffix]. MemoryBytes is
+// at Dir/wal). ScratchDir holds the external sorts' runs; "" selects
+// Dir + [ScratchSuffix]. MemoryBytes is
 // the memory budget, split between the migration's sorts, the bulk build and
 // the staged store's page cache; 0 selects [DefaultMemoryBytes]. Codec
 // (required) and WeightCodec are the codecs the old store was written with
@@ -171,7 +172,8 @@ type Report struct {
 //
 // Errors: [ErrInvalidConfig], [ErrNotFound], [ErrAlreadyMigrated],
 // [ErrBackupExists], [ErrInconsistentLayout], [ErrStoreLocked],
-// [ErrInsufficientSpace], [ErrTailNotClean], [ErrTailChanged], [ErrBudget],
+// [ErrInsufficientSpace], [ErrTailNotClean], [ErrTailNeedsOldRecovery],
+// [ErrTailChanged], [ErrLegacyMirrorConflict], [ErrBudget],
 // [ErrSourceInvalid], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
 // failing its checksum), the bulk build's errors (a constraint the data
 // violates among them), the paged store's, and ctx's.
@@ -401,13 +403,12 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 	}
 	if why != "" {
 		// D641: the tails only the previous engine's recovery could replay are
-		// no longer normalised here. The store must be opened and closed
-		// cleanly once by the last release that ships both engines, which
-		// checkpoints the tail under the snapshot; it then migrates.
+		// refused. The operator folds the tail into the snapshot with a
+		// checkpoint taken by GoGraph v0.19.0, then migrates.
 		if !errors.Is(err, ErrTailNeedsOldRecovery) {
 			err = fmt.Errorf("%w: %s", ErrTailNeedsOldRecovery, why)
 		}
-		return nil, fmt.Errorf("%w; open and close the store cleanly with the last release that ships both engines, then migrate", err)
+		return nil, fmt.Errorf("%w; open the store with GoGraph v0.19.0, take one checkpoint (Checkpointer.RunCheckpoint, or close with store.WithFinalCheckpoint on a DB that owns a checkpointer), then migrate; see docs/migration-v1.md", err)
 	}
 	if err := checkSpace(dir, work, m); err != nil {
 		return nil, err
@@ -467,8 +468,7 @@ func seedSchema[N comparable, W any](src snapstream.Source, tcfg *TailConfig[N, 
 
 // checkSpace checks, before anything is written, that the scratch and the
 // staging filesystems can hold the migration: scratch ≈ 3× the snapshot's
-// edge and node components (the sort runs), plus a copy of the store and a
-// fresh snapshot when it is normalised; staging ≈ 2× the snapshot plus the WAL
+// components (the sort runs); staging ≈ 2× the snapshot plus the WAL
 // (the paged store and the replayed tail). The figures are estimates; a
 // platform that cannot measure free space skips the check.
 func checkSpace(dir, work string, m *snapshot.Manifest) error {

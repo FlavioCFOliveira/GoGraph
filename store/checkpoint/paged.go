@@ -23,9 +23,9 @@ import (
 // N63; docs/storage-format-v1.md §14.6, §15.2, §15.3; spike 3390 C7, C13;
 // FINDING 4271 on task 3394; sprint decisions D4a, D13a, D24, D27).
 //
-// The snapshot [Checkpointer] captures the whole graph under commit
-// serialisation, so its time, I/O and RAM grow with the graph and commits stall
-// during the capture. The paged engine keeps its data in page files, so a
+// The previous engine's snapshot checkpointer (deleted) captured the whole graph
+// under commit serialisation, so its time, I/O and RAM grew with the graph and
+// commits stalled during the capture. The paged engine keeps its data in page files, so a
 // checkpoint only has to bound recovery: flush the pages dirtied before a redo
 // point, record that point, and let the WAL below it go. [Paged] does that
 // without ever taking a commit lock — commits run during every step; only the

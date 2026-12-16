@@ -12,11 +12,12 @@ package exec
 // # Why the direct read equals the serial count
 //
 // The serial pipeline for `MATCH (n) RETURN count(*)` is EagerAggregation(count)
-// over AllNodesScan, whose WalkNodeIDs skips tombstones and therefore emits exactly
-// one row per LIVE node — LiveOrder() of them. count(*) counts rows; count(n)
-// counts non-null bindings, and every row of a bare scan binds a non-null node, so
-// both equal that same live count. AllNodesCountScan reads LiveOrder() directly, so
-// its single output row is bit-identical to what the serial aggregation computes.
+// over AllNodesScan, which emits exactly one row per node that exists at the
+// snapshot. count(*) counts rows; count(n) counts non-null bindings, and every row
+// of a bare scan binds a non-null node, so both equal that same live count.
+// AllNodesCountScan reads that count directly from the walker
+// ([liveNodeCounter]), so its single output row is bit-identical to what the
+// serial aggregation computes.
 //
 // The planner tries it before the morsel-parallel [ParallelCountScan] at every
 // graph size (rmp #3192), so the O(1) read answers whenever the counter is exact.

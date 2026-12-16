@@ -1,9 +1,8 @@
-// Package index is the paged engine's token index and property indexes
-// (sprint 382 tasks 3437 and 3438, catalogue needs N54 and N55;
-// docs/storage-format-v1.md §12.5, §12.6, §13.3, §15.5, §15.6; decisions D9a,
-// D10a, D21), stored as B+trees of index.bin through store/btree. It is built
-// beside the current engine's in-memory indexes (graph/index/label,
-// graph/index/hash, graph/index/btree), which it does not change (D16a).
+// Package index is the paged engine's token index, property indexes,
+// relationship indexes, bit-sliced-index serving and constraints (sprint 382
+// tasks 3437–3441, catalogue needs N54–N58; docs/storage-format-v1.md §12.3,
+// §12.5, §12.6, §13.3, §15.5, §15.6; decisions D9a, D10a, D21), stored as B+trees
+// of index.bin through store/btree.
 //
 // # Responsibility
 //
@@ -12,12 +11,27 @@
 //   - the token index ([TokenIndex]): LABEL_INDEX and RELTYPE_INDEX (trees 6
 //     and 7), key (token<<32 | stripe 0, id>>6), value a 64-bit bitset of
 //     candidate ids; label and relationship-type scans ([TokenIndex.Scan]);
+//     the relationship-type tree is also the relationship LOOKUP index
+//     ([Indexes.RelTypes], [RelCursor.Lookup]);
 //   - the property indexes ([PropIndex]): one SLOTTED BYTES user tree per
 //     index, key enc(value) ‖ entity id, with enc the order-preserving
 //     encoding of §12.6 ([AppendKey], [AppendEntryKey]) and the oversize
 //     prefix-and-hash form of D21; one tree kind serves the hash and range
 //     index kinds (D10a): equality seeks ([PropIndex.SeekEqual]) and range
 //     seeks ([PropIndex.SeekRange]) under openCypher equality and ordering;
+//     the same type serves relationship property indexes (entity [EntityRel],
+//     read through [RelCursor]) and an index still being built, which writers
+//     maintain and readers skip ([Indexes.RegisterPopulating],
+//     [Indexes.MarkOnline], [PropIndex.UsableAt]);
+//   - the serving of BSI indexes by range scans of an ordered property index
+//     (no bit plane is stored): [PropIndex.CountRange], [PropIndex.HasNonInt]
+//     and the exact integer aggregation [PropIndex.IntAggregate] with its
+//     overflow-safe [IntSums];
+//   - the constraint catalogue and its enforcement ([Constraints]): UNIQUE
+//     inserts ([Constraints.InsertUnique]), NOT NULL and property-type checks
+//     ([Constraints.CheckSet], [Constraints.CheckEntity]) and the typed
+//     violation ([ConstraintError]), plus the folded equality key the bulk
+//     builder sorts on ([AppendFoldedKey]);
 //   - the D9a recheck of every candidate against the version the reader's
 //     snapshot sees (store/record.Visibility);
 //   - the index writes of a transaction with their IDXBIT and IDXINS undo
@@ -29,13 +43,14 @@
 //
 // index does not own the B+tree pages or their structure modifications
 // (store/btree), the record layouts and version chains (store/record,
-// store/undo), the WAL (store/wal), the schema records that define indexes or
-// the allocation and creation of their trees (store/record.SchemaStore and the
-// schema layer, which register each index with [Indexes.Register]), the
-// decision of which index entries a write needs (index maintenance, task
-// 3444), the rollback walk that emits CLR records (task 3427), relationship
-// LOOKUP and statistics built on the scans, BSI (task 3440), constraints
-// (task 3441), or the Cypher operators (task 3455).
+// store/undo), the WAL (store/wal), the schema records that define indexes and
+// constraints (store/record.SchemaStore), the creation, population and drop of
+// their trees, or the schema layer that registers each index with
+// [Indexes.Register] and each constraint with [Constraints.Add], the decision
+// of which index entries a write needs (index maintenance in graph/lpg/paged),
+// the rollback walk that emits CLR records (store/undo), the validation of
+// data that exists when a constraint is created, the planner statistics
+// (store/record.StatsStore, graph/index/stats), or the Cypher operators (cypher).
 //
 // # Candidates (D9a)
 //
@@ -68,8 +83,8 @@
 //
 // # Concurrency
 //
-// [Indexes], [TokenIndex] and [PropIndex] are safe for concurrent use by any
-// number of goroutines. Scans and seeks take no lock: the B+tree cursors read
+// [Indexes], [TokenIndex], [PropIndex] and [Constraints] are safe for concurrent
+// use by any number of goroutines. Scans and seeks take no lock: the B+tree cursors read
 // optimistically, and rechecks resolve versions without latching (store/record
 // visibility). Writes latch one leaf (the undo tail after it, §15.1) under the
 // entity's stripe. The registry of property indexes is an immutable snapshot

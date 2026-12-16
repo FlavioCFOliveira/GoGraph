@@ -1,5 +1,7 @@
 # Design: WAL v2 — one on-disk format revision for #3021, #3020, #2195 and #3014
 
+> **Partly historical (rmp task 3495, 2026-12-16).** Still in force for the paged engine's WAL: the 36-byte frame header (§1.1; `wal.HeaderSizeV2`), the segment directory `wal.d/` and the control file (§2.1–§2.3); a paged store writes frame version 5 and control version 3 ([`storage-format-v1.md`](storage-format-v1.md) §3, §14). Historical: the payload kinds and annex (§1.2, §1.3), the snapshot and checkpoint (§0 "Snapshot and checkpoint", §2.4), mapper holes and snapshot image (§3), recovery (§4) and id reservations (§5) describe the snapshot + WAL engine that sprint 382 removed (D642); frame versions 2–4 are read by the legacy-store migration (`internal/migrate/legacylog`) and handled by the test helper `internal/waltest`. The paged checkpoint and recovery are format §15.3 and §15.7.
+
 Status: **approved; steps 1, 2, 3 and 4 implemented**.
 
 This document records a design, not the current behaviour of the code. Each implementation
@@ -62,7 +64,7 @@ control record via `AppendRun`.
   (`store/wal/sync_latency.go:102-107`); `OpenWithSyncLatency` wraps `dirFsync`
   (`sync_latency.go:86-98`); the marker directory fsync goes through it (`writer.go:1486`).
 
-### Snapshot and checkpoint
+### Snapshot and checkpoint (historical)
 
 - The manifest has no WAL position (`store/snapshot/manifest.go:379-516`).
 - Recovery replays the whole surviving WAL idempotently on the snapshot
@@ -141,7 +143,7 @@ Per transaction, Δ = 22 × (ops + 1) for L36. A 4-op Cypher create costs ≈ +1
 WAL bytes per transaction (example 37 ladder, TCK WAL output, 1M-node bulk create, `benchstat`)
 and confirms the header.
 
-### 1.2 Payload kinds
+### 1.2 Payload kinds (historical)
 
 Transaction ops stay `OpRecordV3` `0xFD`, unchanged (`txn.go:413-429`, `2585-2643`).
 
@@ -171,7 +173,7 @@ nCreated × { uvarint ref ; [codec key bytes if ref == 0] ; uvarint nodeID }
 A reservation frame is 36 + 11 = 47 B per K ids per shard: ≈ 0.7 B/node at K = 64,
 ≈ 0.05 B at K = 1024.
 
-### 1.3 Annex replay
+### 1.3 Annex replay (historical)
 
 1. On the commit marker, call `Mapper.PlaceUnborn(key, id)` for every annex entry. This binds
    the key to that slot in the unborn state: interned, tombstoned, in `unborn`
@@ -252,7 +254,7 @@ above target:
 - **Rejected alternative:** leaving the old segment's fsync to the next leader. It is
   indistinguishable from external truncation of an acknowledged segment.
 
-### 2.4 Checkpoint
+### 2.4 Checkpoint (historical)
 
 - **Phase 1**, under the commit lock: unchanged, except that `W = DurableOffset()` is a logical
   position (`checkpoint.go:800-969`). Then `hwm = store.LoggedIDLimits()` is read after W (§5).
@@ -288,7 +290,7 @@ OR = current position.
 
 ---
 
-## 3. Mapper and snapshot holes
+## 3. Mapper and snapshot holes (historical)
 
 ### 3.1 Mapper (`graph/mapper.go`)
 
@@ -342,7 +344,7 @@ OR = current position.
 
 ---
 
-## 4. Recovery v2
+## 4. Recovery v2 (historical)
 
 1. Promote `snapshot.bak` as today (`recovery.go:1333-1373`).
 2. Read `dir/wal.control`:
@@ -401,7 +403,7 @@ Every new sentinel joins `tailErrIsCorruption` and `tailErrIsOpenFatal`
 
 ---
 
-## 5. Id reservations
+## 5. Id reservations (historical)
 
 ### 5.1 Mechanism
 

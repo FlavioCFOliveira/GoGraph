@@ -22,8 +22,7 @@ package cypher
 //     and histogram depths estimate the population. When every page is read
 //     the counts are exact and nothing is scaled;
 //   - g0 is the snapshot's start timestamp: the paged engine has no CSR
-//     topology generation (graph.TopoGeneration retires with the cursor-based
-//     expand), and no consumer reads g0 beyond display.
+//     topology generation, and no consumer reads g0 beyond display.
 //
 // It spawns no goroutine and honours ctx between pages.
 

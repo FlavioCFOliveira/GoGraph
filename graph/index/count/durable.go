@@ -217,8 +217,7 @@ type CountsStats struct {
 //     count(s) = disk base + Σ RAM deltas with commit ts <= s, plus the
 //     reader's own deltas. It declines only when the log was trimmed above s
 //     (a snapshot older than the counter's exact floor), and the caller then
-//     takes the exact path (scan with visibility), as callers of
-//     LabelCountExact do today (D24, §15.9).
+//     takes the exact path (scan with visibility) (D24, §15.9).
 //   - The checkpoint calls [Counts.Fold] after its barrier (§15.3 step 3):
 //     every counter with unfolded deltas gets its entry rewritten in one SYS
 //     COUNT_FOLD record, lastChangeTS being the largest commit ts folded into

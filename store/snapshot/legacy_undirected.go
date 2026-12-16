@@ -24,7 +24,7 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // engine appended both together), and a self-loop's single arc has its own.
 // Handles are numbered from 1 in CSR order. It does nothing when rb carries a
 // handle column or its offsets are not mutually consistent, which
-// [ApplyCSRToGraph] then reports.
+// the deleted ApplyCSRToGraph then reports.
 //
 // The pairing is a reconstruction, not a record. A WAL tail written above such
 // a snapshot by a handle-bearing build names the handles that build minted when

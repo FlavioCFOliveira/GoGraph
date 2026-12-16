@@ -98,10 +98,8 @@ type statsSource interface {
 // # Why the flag exists (rmp #2771)
 //
 // The design's §0 asserts that "the denominator N is exact", and it is not. The
-// exact live count comes from [lpgLabelResolver.ResolveLabelCount], which delegates
-// to [lpg.Graph.LabelCountExact] — exact-or-nothing, declining the moment any MVCC
-// history is live, because a count has no object to be re-checked against (rmp
-// #2290). The estimator took that as `n, _ :=`, so a DECLINE arrived as the number
+// exact live count comes from [lpgLabelResolver.ResolveLabelCount], which reads
+// the count store's label counter — exact for the snapshot or declining (D24). The estimator took that as `n, _ :=`, so a DECLINE arrived as the number
 // ZERO and its `n <= 0` guard demoted the whole estimate to estFallback.
 //
 // A decline and an empty label are different facts and must not share a

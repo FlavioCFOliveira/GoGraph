@@ -835,28 +835,6 @@ type EngineOptions struct {
 	// "Paged engine" above). It is kept so existing callers compile.
 	Store *txn.Store[string, float64]
 
-	// RecoveredConstraints, when non-empty, are the durable schema constraints
-	// recovered from disk (the [store/recovery.Result.Constraints] of the open
-	// that produced Store/Graph). The constructor re-registers each one in the
-	// engine's constraint registry and re-seeds every UNIQUE value-set by
-	// scanning the recovered graph, so a constraint declared before a crash is
-	// enforced again after recovery — without this, the registry is rebuilt
-	// empty on every open and duplicates are silently accepted (audit gap H1).
-	// A caller recovering a WAL-backed store from disk MUST pass these (or use
-	// [NewEngineWithStoreAndConstraints]); a store-less in-memory engine leaves
-	// the field nil.
-	RecoveredConstraints []ConstraintDef
-	// RecoveredIndexes, when non-empty, are the durable index definitions
-	// recovered from the WAL (the [store/recovery.Result.Indexes] of the open
-	// that produced Store/Graph). The constructor re-registers and re-backfills
-	// each one in the index.Manager so a user-created index survives a crash and
-	// a restart — without this, every CREATE INDEX is silently absent after
-	// recovery and the planner would serve 0-row results for indexed queries
-	// (audit gap: CREATE INDEX not durable). A caller recovering a WAL-backed
-	// store from disk MUST pass these (or use [NewEngineWithStoreAndSchema]);
-	// a store-less in-memory engine leaves the field nil.
-	RecoveredIndexes []IndexDef
-
 	// PlanCacheCapacity bounds the number of cached plans. Zero
 	// selects [DefaultPlanCacheCapacity]; positive values override
 	// it. A negative value is treated as misconfiguration and is
@@ -1026,10 +1004,13 @@ type EngineOptions struct {
 	MaxStatementMemory int64
 
 	// MemoryAdmissionWait is the longest a statement waits to be admitted
-	// against [MemoryBudget] before it fails with [ErrMemoryPoolExhausted]; the
-	// statement's context can end the wait sooner. Zero selects five seconds; a
-	// negative value fails at once instead of waiting. It has no effect unless
-	// MemoryBudget is positive.
+	// against the statement memory pool before it fails with
+	// [ErrMemoryPoolExhausted]; the statement's context can end the wait
+	// sooner. Zero selects five seconds; a negative value fails at once instead
+	// of waiting. It applies when the graph's store has a finite memory budget
+	// (the pool is the budget's shared remainder, whatever [MemoryBudget]
+	// holds) and, otherwise, when MemoryBudget is positive. It has no effect
+	// when neither bounds the pool.
 	MemoryAdmissionWait time.Duration
 
 	// ParallelScanThreshold is the minimum live node count above which the
@@ -1341,31 +1322,8 @@ const MaxLabelRecountEdgesUnlimited = -1
 // and unaffected.
 const DefaultParallelScanThreshold = 50_000
 
-// IndexDef is a durable index definition handed to the engine on open so it
-// can re-register an index recovered from disk. It mirrors
-// [store/recovery.IndexRecord] without coupling callers to the recovery
-// package's wire types; [IndexDefsFromRecovery] converts a recovery result.
-type IndexDef struct {
-	// Name is the user-defined index name.
-	Name string
-	// Label is the indexed node label.
-	Label string
-	// Property is the indexed property key.
-	Property string
-	// Hash is true for a hash index, false for a btree index. It is the whole
-	// kind when Kind is zero, which is how every IndexDef written before Kind
-	// existed selects a node hash (true) or node btree (false) index.
-	Hash bool
-	// Kind names the index kind (rmp #2166). The zero value defers to Hash. For
-	// a relationship kind, Label holds the relationship type, and Property is
-	// empty for [IndexKindRelationshipLookup].
-	Kind IndexKind
-}
-
-// IndexKind names the kind of an [IndexDef] (rmp #2166). The zero value means
-// "not set": the kind is then a node hash or node btree index according to
-// [IndexDef.Hash], which keeps every literal written before this type existed
-// meaning what it meant.
+// IndexKind names the kind of an index (rmp #2166); its values are the
+// subKind numbers the paged store records for an index (storage format §12.3).
 type IndexKind uint8
 
 const (
@@ -1386,11 +1344,8 @@ const (
 	IndexKindBSI
 )
 
-// ConstraintDef is a durable constraint definition handed to the engine on
-// open so it can re-register a constraint recovered from disk. It mirrors
-// [store/recovery.ConstraintRecord] without coupling callers to the recovery
-// package's wire types; [ConstraintDefsFromRecovery] converts a recovery
-// result into this form.
+// ConstraintDef describes one schema constraint registered on an engine, as
+// [Engine.Constraints] reports it.
 type ConstraintDef struct {
 	// Label is the constrained node label.
 	Label string
@@ -1465,20 +1420,15 @@ type Engine struct {
 	constraintReg *exec.ConstraintRegistry
 	// indexDefReg is the engine's live registry of USER secondary-index
 	// definitions (label/property/kind/name), the index analogue of
-	// constraintReg. It is the single durable source IndexSpecsForSnapshot reads
-	// to thread index definitions into a checkpoint (checkpoint.WithIndexSpecs),
-	// so an index survives a checkpoint that truncates the WAL prefix which first
-	// declared it (#1755). The internal numeric companion (numericBTreeName /
+	// constraintReg. The internal numeric companion (numericBTreeName /
 	// "_btree_num") and the UNIQUE constraint backing indexes
 	// (exec.UniqueIndexName) are NEVER recorded here — they are re-derived on
 	// recovery from the user index def / constraint def respectively, and the
 	// index.Manager (which holds them) exposes no label/property anyway.
 	//
-	// It is internally synchronised (its own mutex) so IndexSpecsForSnapshot can
-	// read it concurrently with the checkpointer while a write query mutates it
-	// under the engine's DDL exclusion. Every mutation
-	// (recordIndexDef / forgetIndexDef) is followed by syncIndexCount under that
-	// same write lock so the graph's lock-free HasIndexes gate stays in step.
+	// It is internally synchronised (its own mutex) so it can be read
+	// concurrently while a write query mutates it under the engine's DDL
+	// exclusion.
 	indexDefReg *indexDefRegistry
 	// idxMgr is the planner's index catalogue: one descriptor per index or
 	// constraint-backing index this engine knows, never populated with entries
@@ -1575,8 +1525,7 @@ type Engine struct {
 	// # Why DDL still needs it, and why it now covers both wirings
 	//
 	// A schema change is not one atomic step: it scans, validates, then registers,
-	// and the registration alone runs under the exclusive schema barrier
-	// ([lpg.Graph.ApplyAtomically]). Two concurrent DDLs could therefore both scan,
+	// and the registration alone runs as one storage transaction. Two concurrent DDLs could therefore both scan,
 	// both validate against a state neither will still see, and both register. The
 	// barrier cannot prevent that — it is held only for the last phase — so the whole
 	// sequence needs one lock, and this is it.
@@ -1943,9 +1892,9 @@ func NewEngineWithRegistry(g *lpg.Graph[string, float64], reg expr.FunctionRegis
 // the auto-registered names are synthesised deterministically. For the ORIGINAL
 // names, and to also re-register secondary INDEX definitions (which the
 // store-direct set cannot reconstruct and which otherwise repopulate only from
-// live-WAL index events), open with [NewEngineWithStoreAndConstraints] or
-// [NewEngineWithStoreAndSchema], passing the recovery result's schema. The engine
-// logs a warning at construction when it auto-registers.
+// live-WAL index events), no other constructor exists: the paged store keeps
+// its schema in the store. The engine logs a warning at construction when it
+// auto-registers.
 func NewEngineWithStore(store *txn.Store[string, float64]) *Engine {
 	return NewEngineWithOptions(store.Graph(), EngineOptions{Store: store})
 }
@@ -2164,11 +2113,7 @@ func pageCacheBytes(g *lpg.Graph[string, float64]) int64 {
 
 // Constraints returns a structured snapshot of every schema constraint
 // currently registered on the engine, in deterministic order (UNIQUE before
-// NOT NULL, then by label, property, name). It is the source a checkpointer
-// passes to [store/snapshot.WriteSnapshotFullWithConstraints] (via
-// [ConstraintSpecsForSnapshot]) so the constraint set survives a checkpoint
-// that truncates the WAL prefix which first declared a constraint (audit gap
-// H1, the checkpoint-survival half).
+// NOT NULL, then by label, property, name).
 //
 // Constraints is safe for concurrent use.
 func (e *Engine) Constraints() []ConstraintDef {
@@ -2618,10 +2563,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// for exclusion that is not there and would misjudge what makes the build sound.
 	// The guarantee is unchanged; its mechanism is the instant, not the lock.)
 	//
-	// Nothing here may call g.ApplyAtomically: it takes the graph's schema barrier
-	// (visGate, an mvcc.Gate) exclusively, and the barrier's re-entrancy guard panics
-	// on a nested acquisition in a debug or race build. A read itself takes no
-	// barrier: lpg.Graph.View, its former read side, was removed by rmp #2344.
+	// A read takes no barrier: it resolves at the snapshot it pinned.
 	var (
 		r        *Result
 		buildErr error
@@ -2757,9 +2699,10 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 //
 // The caller must already have pinned a snapshot ([lpg.Graph.BeginRead] plus
 // [lpg.Graph.ReadAt]): every read the operator tree binds resolves at its start
-// timestamp. The cost gates do NOT all read at that instant: label counts resolve
-// at the snapshot, but the node total (LiveOrderStored) and the count-store cells
-// are read from the present, each cell by one atomic load. A skewed gate input
+// timestamp. The cost gates do NOT all read at that instant: label counts and the
+// node total ([liveNodeTotal], the count store's node counter) resolve at the
+// snapshot, but the count-store degree cells are read from the present, each
+// cell by one atomic load. A skewed gate input
 // can only choose between plans with identical results. (This used to say "must
 // already hold the graph's read barrier"; rmp #2344 removed lpg.Graph.View and a
 // read takes no barrier at all.)
@@ -2923,8 +2866,8 @@ func (e *Engine) buildReadPhysicalNotes(
 	// gate. The inputs do NOT come from one instant, and no barrier makes them:
 	// every label count resolves at this query's snapshot through labelSrc (exact,
 	// or an upper bound when the label's history backlog is large), while the node
-	// total for AllNodesScan components is LiveOrderStored, the present stored
-	// count. A skewed input can only pick the other of two plans whose results are
+	// total for AllNodesScan components is [liveNodeTotal], the count store's node
+	// counter at the snapshot, or -1 when it declines. A skewed input can only pick the other of two plans whose results are
 	// identical, so it costs performance, never correctness.
 	//
 	// params is passed because a FILTERED component's row estimate depends on the
@@ -6260,12 +6203,6 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 // is a failed statement: its eager mutations were rolled back atomically inside
 // the barrier and nothing was made durable (#1338).
 //
-// When the query was a write that failed and the subsequent in-memory undo
-// replay ALSO failed (an inverse panicked, [ErrUndoFailed]), Err returns the
-// pipeline error wrapped together with ErrUndoFailed so the caller learns both
-// that the statement failed and that the rollback could not fully restore the
-// graph; either is matchable with [errors.Is].
-//
 // When the in-barrier WAL fsync failed (#1281), Err returns that error. RunInTx
 // already surfaces it directly and does not hand such a Result back, so this is
 // a defensive backstop for any caller that nonetheless holds the Result: it
@@ -6294,8 +6231,8 @@ func (r *Result) IsClosed() bool { return r.closed.Load() }
 //
 // For a write [Result] created by [Engine.RunInTx], the buffered index changes
 // and the WAL transaction were already committed (durably, fsync first) or
-// rolled back inside the write query's [lpg.Graph.ApplyAtomically] window
-// (commitUnderBarrier, #1281). Close therefore only releases the underlying
+// rolled back by the write query's storage transaction before RunInTx
+// returned. Close therefore only releases the underlying
 // ResultSet for such a result — the durability and visibility decision is made
 // and finalised before RunInTx returns, never deferred to Close. The
 // commit/rollback branches below survive only as a fallback for a Result that
@@ -6419,7 +6356,7 @@ func finalizeResult(r *Result) {
 // the Filter/Projection builders' `walker.(*lpgNodeWalker)` graph lookups resolve
 // the live graph exactly as on the serial path. A morsel walker is only ever
 // passed to [buildOperator] (the subtree rebuild); it is never the recognizer's
-// live walker, so [useParallelScan]'s LiveOrder read never sees a morsel.
+// live walker, so [useParallelScan]'s node-count read never sees a morsel.
 type lpgNodeWalker struct {
 	// g is the graph BOUND TO THIS QUERY'S READ SNAPSHOT (rmp #2289). Its type
 	// is what makes the snapshot impossible to forget: every read the physical
@@ -6442,12 +6379,11 @@ type lpgNodeWalker struct {
 	stream bool
 }
 
-// StreamsNodeIDs reports whether [lpgNodeWalker.NextNodeIDs] may be used instead
-// of WalkNodeIDs: a whole-graph walker on the read path at a pinned snapshot.
+// StreamsNodeIDs reports whether a streaming node-id cursor may be used instead
+// of WalkNodeIDs. It always reports false: the walker has no such cursor.
 func (w *lpgNodeWalker) StreamsNodeIDs() bool {
 	// A paged whole-graph scan is built as exec.PagedNodeScan, never as an
-	// AllNodesScan over this walker (task 3451); the Mapper cursor of
-	// NextNodeIDs does not exist there.
+	// AllNodesScan over this walker (task 3451).
 	return false
 }
 
@@ -6486,9 +6422,8 @@ func (w *lpgNodeWalker) LiveOrderHint() int {
 // whole-graph WalkNodeIDs would yield, for the O(1) count pushdown (#2113 /
 // #2066). ok is false for a morsel-restricted walker (whose figure is the morsel
 // length, not a whole-graph count), so the count pushdown declines to the serial
-// scan there. It reads [lpg.Graph.LiveOrder], which the build already observes
-// under the visibility-barrier RLock, so it is stable for the query's lifetime and
-// bit-identical to the number of rows a bare AllNodesScan emits.
+// scan there. It reads the count store's node counter at the walker's snapshot
+// (pagedNodeCount), which is exact for that snapshot or declines (ok false).
 func (w *lpgNodeWalker) LiveNodeCount() (int64, bool) {
 	if w.morsel != nil {
 		return 0, false
@@ -6748,27 +6683,11 @@ func (s *lpgLabelResolver) HasLabelByID(id uint64, name string) bool {
 	return ok
 }
 
-// ResolveLabelsCardinality reports the size of the labels' intersection,
-// backing the planner's gate (#2133): exact when no MVCC history is live or the
-// history backlog is at most [planExactBacklog] (then through the statement's
-// cancellable correction), otherwise an O(1) UPPER BOUND.
-//
-// It was the EXACT size until rmp #3010, and exactness cost a full correction of
-// the conjunction bitmap whenever history was live — an O(suspects) walk in
-// planning that the statement could not cancel. The gate only CHOOSES between two
-// result-identical plans, and because the bound adds the same churn term to the
-// conjunction as to each label's own bound ([labelCardinalityEstimate]), the gate
-// decides under churn as it would on the raw index. See
-// [lpg.Graph.LabelsCountBound].
-//
-// It delegates to label.Index.IntersectCardinality, which runs roaring's
-// allocation-free AndCardinality against the LIVE bitmaps under one read-lock.
-// Going through ResolveLabelsBitmap instead would clone both labels purely to count
-// them, and measurement showed that costing +85.8% B/op on a query the gate then
-// DECLINED — the gate has to be cheaper than the decision it informs.
-//
-// ok is false when fewer than two labels are supplied or a name is unknown to the
-// registry, in which case the caller must not treat the count as authoritative.
+// ResolveLabelsCardinality would report the size of the labels' intersection
+// for the planner's gate (#2133). On the paged engine the count store holds no
+// conjunction count and the paged intersection scans the first label and
+// rechecks the others, so it always declines (0, false) and the planner keeps
+// the min-label plan.
 func (s *lpgLabelResolver) ResolveLabelsCardinality(names []string) (uint64, bool) {
 	if len(names) < 2 {
 		return 0, false
@@ -6836,9 +6755,7 @@ func (s *lpgLabelResolver) ResolveLabelCount(name string) (int64, bool) {
 // costs three atomic loads when it answers; this one exists for the decline,
 // which used to send the operator to [lpgLabelResolver.ResolveLabelBitmap] and
 // so made a bare labelled count CLONE the whole label bitmap purely to read its
-// cardinality. See [lpg.Graph.LabelCountAsOf] for why the clone was vacuous
-// whenever the churn that caused the decline concerned some other label, and for
-// the measurement.
+// cardinality.
 //
 // An unknown label yields (0, true), matching the empty bitmap
 // [lpgLabelResolver.ResolveLabelBitmap] would return. The bool is never false; it
@@ -6888,7 +6805,8 @@ func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
 // bounded for three atomic loads (rmp #2392). An unknown label yields (0, true),
 // matching [lpgLabelResolver.ResolveLabelBitmap]'s empty bitmap.
 //
-// See [lpg.Graph.LabelCountBound] for why the bound is sound.
+// On the paged engine the count store's label counter is exact for the
+// snapshot; when it declines, the bound is math.MaxInt64 and ok is false.
 func (s *lpgLabelResolver) ResolveLabelCountBound(name string) (int64, bool) {
 	ps := pagedOf(s.g)
 	// Paged engine (task 3458): the durable counter is exact; when it
@@ -6929,11 +6847,8 @@ var parallelCountScanBuildCount atomic.Uint64
 // BuildPlanWithMutator, test stubs) leaves bopts nil or parallelScanEnabled
 // false and therefore keeps the serial path.
 //
-// The live count is read via [lpg.Graph.LiveOrder], which the build already
-// observes through the query's pinned snapshot; it is stable for the query's
-// lifetime. (This used to say "under the visibility-barrier RLock"; rmp #2344
-// removed lpg.Graph.View and the stability now comes from the snapshot's start
-// timestamp rather than from holding a lock.)
+// The live count is the walker's [lpgNodeWalker.LiveNodeCount], read at the
+// query's pinned snapshot; it is stable for the query's lifetime.
 func useParallelScan(walker nodeWalkerIface, bopts *buildOpts) bool {
 	if bopts == nil || !bopts.parallelScanEnabled {
 		return false
@@ -11103,8 +11018,8 @@ func buildOperatorRec(
 		// Full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
 		// count(<scan-var>) over a bare full-node scan reads the maintained live-node
 		// count in O(1) via an AllNodesCountScan instead of an O(N) scan. Bit-identical
-		// because WalkNodeIDs skips tombstones, so a bare scan emits exactly
-		// LiveOrder() rows.
+		// because a bare scan emits one row per node that exists at the snapshot,
+		// which is the count store's node counter when it answers.
 		//
 		// Tried BEFORE the parallel count reduce (rmp #3192). Both recognisers admit the
 		// same shape, and the reduce walks every node with N workers where this reads
@@ -12376,9 +12291,9 @@ func (b *buildOpts) forWorker() *buildOpts {
 //   - FRESHNESS (#2317) is unaffected because resolution still happens at
 //     EXECUTION time — this changes what the closure finds in the cache, never
 //     when the closure runs — and because the cache key IS the freshness token: a
-//     write bumps [lpg.Graph.TopoGeneration], the epoch component changes, and the
-//     pair and its position-keyed type column miss and rebuild TOGETHER, which is
-//     what keeps #2293 sound.
+//     change of the topology changes the key's epoch component, and the pair and
+//     its position-keyed type column miss and rebuild TOGETHER, which is what
+//     keeps #2293 sound.
 //   - A WRITE TRANSACTION still shares nothing (#2446). Both entry points refuse
 //     independently of this allowlist: [csrPairCachedAt] and
 //     [csrPairAndColumnCachedFor] each test [viewCarriesOwnWrites] before
@@ -12944,8 +12859,8 @@ func (s *morselChunkSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids
 // it is NOT gated on the parallel threshold, and it is tried BEFORE that reduce
 // (rmp #3192): it serves the bare shape at every graph size, and the reduce is
 // reached only when this declines for the walker. It is bit-identical to the serial
-// scan because WalkNodeIDs skips tombstones, so a bare AllNodesScan emits exactly
-// LiveOrder() rows.
+// scan because a bare AllNodesScan emits one row per node that exists at the
+// snapshot, which is the count store's node counter when it answers.
 //
 // Since rmp #2654 [tryBuildLabelCountScan] is un-gated for the same reason, so the
 // two counterparts are symmetric again: neither constant-time pushdown consults a
@@ -12986,7 +12901,7 @@ func tryBuildAllNodesCountScan(
 	}
 	// count(*) (empty argument) or count(<scan-var>): both equal the live-node
 	// count. count(n.prop) / count(<other-var>) / count(expr) carry their own null
-	// semantics and cannot be read as LiveOrder(), so they decline.
+	// semantics and cannot be read as the node count, so they decline.
 	if agg.Argument != "" && agg.Argument != scan.NodeVar {
 		return nil, false
 	}
@@ -13059,12 +12974,11 @@ var labelCountScanBuildCount atomic.Uint64
 // things were wrong with that coupling (rmp #2654):
 //
 //  1. It contributed nothing to correctness. Exactness is enforced one layer down
-//     and unconditionally. [lpgLabelResolver.ResolveLabelCount] delegates to
-//     [lpg.Graph.LabelCountExact], which is exact-or-nothing: it declines the
-//     moment any label or existence history is live. [exec.LabelCountScan] then
-//     falls back to the cardinality of [lpgLabelResolver.ResolveLabelBitmap] —
-//     LabelBitmapAsOf under this query's pinned snapshot, the SAME snapshot-aware
-//     source [exec.NodeByLabelScan] reads. Neither answer depends on how many
+//     and unconditionally. [lpgLabelResolver.ResolveLabelCount] reads the count
+//     store's label counter, which is exact for the snapshot or declines.
+//     [exec.LabelCountScan] then falls back to the cardinality of
+//     [lpgLabelResolver.ResolveLabelBitmap] under this query's pinned snapshot,
+//     the SAME snapshot-aware source [exec.NodeByLabelScan] reads. Neither answer depends on how many
 //     nodes the graph holds or on whether morsel parallelism is enabled, so
 //     neither could be made more correct by a gate on either.
 //  2. There is nothing here to parallelise. [exec.LabelCountScan] spawns no

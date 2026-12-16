@@ -12,7 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-// ErrUnboundNodeKey is returned by [Open] (and is [Result.TailErr]) when an op of
+// ErrUnboundNodeKey is returned by the deleted recovery.Open (and is [Result.TailErr]) when an op of
 // a transaction whose commit marker carries an id annex names, in a slot that
 // creates nodes, a key that is neither bound by an earlier transaction nor placed
 // by the annex. The producer annexes every node it creates, so the record is
@@ -20,7 +20,7 @@ import (
 // process ever assigned. Fail-stop (WAL v2 step 3).
 var ErrUnboundNodeKey = errors.New("recovery: op names a node key the commit annex does not bind")
 
-// ErrCommitAnnexCorrupt is returned by [Open] (and is [Result.TailErr]) when a
+// ErrCommitAnnexCorrupt is returned by the deleted recovery.Open (and is [Result.TailErr]) when a
 // commit marker's id annex cannot be decoded: a truncated entry, a reference to
 // an op the transaction does not have or to a key slot that cannot hold a node,
 // or a key the codec refuses. Fail-stop (WAL v2 step 3).

@@ -887,9 +887,7 @@ func (m *Mapper[N]) MaxNodeID() NodeID {
 // deterministic FNV-1a hash. The hash is stable across processes for any
 // key whose VALUE is address-independent, so a snapshot written by one
 // process and reopened by another agrees on the same NodeID for the same
-// natural key — the prerequisite for cross-process snapshot+recovery
-// without label drift in [snapshot.ApplyLabelsToGraph] /
-// [snapshot.ApplyPropertiesToGraph].
+// natural key.
 //
 // # The address-independence precondition
 //

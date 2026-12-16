@@ -181,9 +181,11 @@ var ErrSerializationConflict = mvcc.ErrSerializationConflict
 
 // ErrTxPoisoned is returned by [ExplicitTx.Commit] when a prior
 // [ExplicitTx.Exec] call returned an [ErrStatementPipeline] error. A poisoned
-// transaction cannot be committed — its partial writes must be unwound by
-// calling [ExplicitTx.Rollback] instead. Matchable with [errors.Is].
-var ErrTxPoisoned = errors.New("cypher: transaction poisoned by a prior failed Exec statement — call Rollback")
+// transaction cannot be committed: Commit rolls it back and releases it
+// instead, so none of its writes survive and the handle is finished (task
+// 3557). A later [ExplicitTx.Rollback] is a no-op returning nil. Matchable
+// with [errors.Is].
+var ErrTxPoisoned = errors.New("cypher: transaction poisoned by a prior failed Exec statement; it was rolled back")
 
 // ErrWriteInReadOnlyTx is returned by [ExplicitTx.Exec] when a writing clause
 // (CREATE/MERGE/SET/REMOVE/DELETE/DETACH) or a DDL statement (CREATE/DROP INDEX
@@ -254,10 +256,13 @@ type ExplicitTx struct {
 	finished bool
 
 	// failed is set when an Exec call returns an [ErrStatementPipeline] error.
-	// A poisoned transaction cannot be committed (Commit returns [ErrTxPoisoned]);
-	// the caller must call Rollback to unwind the partial writes accumulated in
-	// the undo log.
+	// A poisoned transaction cannot be committed: Commit rolls it back and
+	// returns [ErrTxPoisoned] (task 3557).
 	failed bool
+
+	// poisonRolledBack is set when Commit rolled a poisoned transaction back:
+	// the Rollback a caller may still issue is then a no-op returning nil.
+	poisonRolledBack bool
 
 	// readOnly is true when the handle was opened by [Engine.BeginReadTx]. A
 	// read-only transaction acquires NONE of the writer serialisation, the
@@ -588,8 +593,11 @@ func (tx *ExplicitTx) ExecAny(query string, params map[string]any) (*Result, err
 // back and is returned. After Commit the handle is finished.
 //
 // Commit returns [ErrTxFinished] if the transaction was already committed or
-// rolled back, and [ErrTxPoisoned] if a prior [ExplicitTx.Exec] call returned
-// an [ErrStatementPipeline] error (call [ExplicitTx.Rollback] instead).
+// rolled back. If a prior [ExplicitTx.Exec] call returned an
+// [ErrStatementPipeline] error the transaction is poisoned: Commit rolls it
+// back and releases it, then returns [ErrTxPoisoned] (joined with the
+// rollback's error, if any), so a caller that only checks the error leaks
+// nothing; a later [ExplicitTx.Rollback] is a no-op returning nil (task 3557).
 func (tx *ExplicitTx) Commit() (err error) {
 	defer cmetrics.Time("cypher.ExplicitTx.Commit").Stop()
 	if tx.finished {
@@ -605,6 +613,11 @@ func (tx *ExplicitTx) Commit() (err error) {
 		return nil
 	}
 	if tx.failed {
+		rerr := tx.Rollback()
+		tx.poisonRolledBack = true
+		if rerr != nil {
+			return errors.Join(ErrTxPoisoned, rerr)
+		}
 		return ErrTxPoisoned
 	}
 	// The paged engine commits its storage transaction (task 3450).
@@ -614,22 +627,18 @@ func (tx *ExplicitTx) Commit() (err error) {
 	return errNotPagedEngine
 }
 
-// Rollback unwinds the whole transaction: it replays the accumulated in-memory
-// undo log in reverse inside the visibility barrier (restoring the graph to its
-// pre-transaction state), rolls back the secondary-index buffer, rolls back the
-// WAL transaction (WAL-backed only, so a fresh recovery observes none of the
-// writes), and releases the writer serialisation. After Rollback the handle is
-// finished.
-//
-// Rollback is best-effort and total: it always releases the writer serialisation
-// and finishes the handle, even if an inverse operation fails. It returns
-// [ErrUndoFailed] (wrapped) when the in-memory undo replay itself failed — the
-// graph may then be inconsistent until reopen, which a WAL-backed engine
-// reconciles to the durable state and a store-less engine cannot. It returns
-// [ErrTxFinished] if the transaction was already committed or rolled back.
+// Rollback ends the transaction: a read-only handle releases its snapshot; a
+// write handle rolls back its storage transaction, leaving nothing of it, and
+// returns the rollback's error wrapped. After Rollback the handle is finished.
+// It returns [ErrTxFinished] if the transaction was already committed or rolled
+// back, except after a Commit that rolled a poisoned transaction back
+// ([ErrTxPoisoned]): that Rollback is a no-op returning nil (task 3557).
 func (tx *ExplicitTx) Rollback() (err error) {
 	defer cmetrics.Time("cypher.ExplicitTx.Rollback").Stop()
 	if tx.finished {
+		if tx.poisonRolledBack {
+			return nil
+		}
 		return ErrTxFinished
 	}
 	// Read-only transaction: teardown only (see Commit). Nothing to unwind —

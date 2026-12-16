@@ -157,7 +157,7 @@ func writeCaptureCore[W any](
 	csrPath := filepath.Join(tmp, CSRFile)
 	csrSize, csrCRC, err := writeAndSync(fsys, csrPath, func(w io.Writer) (int64, uint32, error) {
 		w = withPoll(w, cp)
-		// The capture's own weight codec, adopted at CaptureGraphWithWeightCodec
+		// The capture's own weight codec, adopted at the deleted CaptureGraphWithWeightCodec
 		// time. When it is nil and the weights cannot be expressed by the
 		// fixed-width layout, this returns ErrWeightNotPersistable and the whole
 		// publish fails here — before any manifest is written, before the atomic
@@ -903,7 +903,7 @@ func loadSnapshotFullWith(fsys fileSystem, dir string, stream bool) (LoadedSnaps
 		streamed:    streamed,
 	}
 	// A version-6 properties.bin describes the handle-less slots only (rmp
-	// #3138); ApplyPropertiesToGraph restores its edge records onto them alone.
+	// #3138); the deleted ApplyPropertiesToGraph restored its edge records onto them alone.
 	if m.Version >= ManifestVersionSlotProps {
 		ls.Properties.slotRule = &slotPropsRule{mintedAbove: maxCSRHandle(&ls.CSR)}
 	}

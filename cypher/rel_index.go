@@ -11,9 +11,6 @@ package cypher
 //     the route a query reads a bound relationship through (lazyRelResolver's
 //     ByHandle route), so the index can never disagree with the scan it
 //     replaces;
-//   - the commit-time state ([commitNodeState.RelationshipInstances]), which
-//     resolves a pair as the committing transaction's commit produces it
-//     (rmp #2931), never from other transactions' uncommitted writes;
 //   - the DDL ([Engine.runCreateRelIndex]), the backfill and the recovery
 //     rebuild ([Engine.registerRecoveredRelIndex]).
 //

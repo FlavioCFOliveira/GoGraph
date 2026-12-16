@@ -1167,12 +1167,10 @@ type mergeHandleFixture struct {
 //  2. if the decoy drew node id 0 — the reserved no-handle sentinel, with which
 //     nothing can collide — create a second candidate and use that one instead
 //     (rmp #2524);
-//  3. raise the per-graph handle counter to the decoy's id
-//     ([lpg.Graph.SeedEdgeHandle]);
-//  4. create the relationship, so the ENGINE's own write path stamps the
-//     colliding handle rather than the harness back-dating one;
-//  5. read the handle back with [lpg.Graph.FirstEdgeHandle] and require it to
-//     equal the decoy's id.
+//  3. create the relationship, so the ENGINE's own write path assigns its id
+//     rather than the harness back-dating one;
+//  4. read the relationship id back through the engine ([mergeHandleOf]) and
+//     require it to equal the decoy's id.
 //
 // Step 2 exists because a node's id is not the scenario's to choose: it encodes
 // the mapper shard its synthetic key hashes to, and that key counts up from a
@@ -1182,11 +1180,10 @@ type mergeHandleFixture struct {
 // than reported — and one alternative always suffices, because a first candidate
 // that drew id 0 is precisely what occupies that slot from then on.
 //
-// Step 5 is what stops the arm decaying into a green run that proves nothing. The
-// counter is monotone — seeding at or below it is a no-op — so step 3 can silently
-// fail on a graph that has already minted handles; every violation this returns
-// says so rather than letting the family run over a graph where the defect it
-// exists to catch could not manifest.
+// Step 4 is what stops the arm decaying into a green run that proves nothing: the
+// store assigns relationship ids, so the collision is not guaranteed, and every
+// violation this returns says so rather than letting the family run over a
+// graph where the defect it exists to catch could not manifest.
 //
 // The statements run through the engine but NOT through the op dispatch: they
 // are setup, not workload, so the oracle is advanced once by

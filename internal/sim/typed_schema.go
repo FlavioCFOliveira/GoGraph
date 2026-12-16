@@ -66,10 +66,9 @@ package sim
 //
 // Every rejected write is followed by a no-mutation battery, and the
 // interesting clause is the last one: the hook runs BEFORE the property key is
-// interned, so a rejected write must not leave its key in the graph's
-// [lpg.PropertyKeyRegistry]. MEASURED: after a rejected write under an
-// unregistered key, Graph.PropertyKeys().Lookup of that key still reports
-// absent, and the fused path additionally interned NO endpoint node and added
+// interned, so a rejected write must not leave its key in the store's token
+// table. MEASURED: after a rejected write under an unregistered key, that key
+// is still absent, and the fused path additionally interned NO endpoint node and added
 // NO edge. Those are asserted rather than assumed, because "the write returned
 // an error" and "the write changed nothing" are different claims and only the
 // second is the contract.
@@ -109,9 +108,9 @@ package sim
 // Two durable paths order the validator differently, and the difference is not
 // cosmetic:
 //
-//   - The Cypher engine validates BEFORE the WAL. `walMutatorAdapter.SetNodeProperty`
-//     (cypher/api.go) calls the validated [lpg.WriteView] write and only then
-//     buffers the WAL op, so a rejected value never reaches the log. MEASURED
+//   - The Cypher engine validates BEFORE the WAL: the paged store runs the
+//     schema validator before it writes a property, so a rejected value never
+//     reaches the log. MEASURED
 //     across a crash, on both channels: the accepted value came back and the
 //     refused one was absent — asserted as a DIFFERENCE, because "absent" alone
 //     is satisfied by a recovery that replayed nothing.

@@ -211,7 +211,7 @@ Measured on Apple M4 (go1.26.5) via `cypher/exec/expand_reverse_cost_bench_test.
 ./cypher/exec/`). Three findings decide the policy:
 
 1. **The reverse-CSR BUILD cost is NOT the hazard — it cancels.** `csrPairFromGraph`
-   (api.go) builds BOTH the forward and the reverse CSR unconditionally on every
+   (api.go; removed in `79b84c35`, sprint 382; historical) built BOTH the forward and the reverse CSR unconditionally on every
    `Expand`, for a `DirOut` plan exactly as for a `DirIn` plan
    (`fwd = BuildFromAdjListLive(...); rev = fwd.BuildReverse()`). `BuildReverse` is
    `O(V+E)` (`BenchmarkBuildReverse_vs_E`: 58 µs / 0.50 ms / 4.6 ms at E =

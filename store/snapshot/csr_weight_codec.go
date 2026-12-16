@@ -60,7 +60,7 @@ package snapshot
 //	[payload]   offsets[nEdges] bytes
 //
 // offsets[k]..offsets[k+1] is the encoded payload of edge k, so weights are
-// randomly addressable by slot. That matters: [ApplyCSRToGraph] SKIPS edge
+// randomly addressable by slot. That matters: the deleted ApplyCSRToGraph SKIPS edge
 // slots whose endpoints the mapper cannot resolve, so it does not visit every k
 // in order and a purely sequential, self-delimiting concatenation would
 // desynchronise against it.
@@ -79,7 +79,7 @@ package snapshot
 // An OLD reader meeting a NEW file fails LOUDLY, and does so deterministically
 // rather than by luck. [weightSizeCodec] is 0xFF; [csrWeightSize] only ever
 // returned 0, 1, 2, 4 or 8, so no legitimate historical file carries it. An old
-// binary reaches ApplyCSRToGraph's width guard, finds 0xFF != csrWeightSize[W]()
+// binary reaches the deleted ApplyCSRToGraph's width guard, finds 0xFF != csrWeightSize[W]()
 // for every possible W, and returns ErrCorrupted. A second, independent guard
 // catches it earlier on most files: an old readCSRLimited computes the dense
 // extent as nEdges*255 and rejects it against the manifest-recorded file size.
@@ -141,11 +141,8 @@ func validCSRWeightSize(w uint8) bool {
 // weightless snapshot instead — what this code did before rmp #2526 — let the
 // checkpoint go on to discard that prefix and made the loss permanent.
 //
-// The remedy is to supply the store's weight codec to the checkpointer:
-//
-//	checkpoint.New(cfg, g, wlog, &mu,
-//		checkpoint.WithMapperCodec[N, W](st.Codec()),
-//		checkpoint.WithWeightCodec[N, W](st.WeightCodec()))
+// The remedy was to supply the store's weight codec to the previous engine's
+// checkpointer (checkpoint.WithWeightCodec, deleted with that engine).
 var ErrWeightNotPersistable = errors.New(
 	"snapshot: edge weights cannot be persisted: weight type is not a fixed-width primitive and no WeightCodec was supplied")
 

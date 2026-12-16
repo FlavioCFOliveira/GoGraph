@@ -26,8 +26,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// Result reports what Open found. It is populated once by [Open] /
-// [OpenCtx] and then treated as read-only, so it is safe for concurrent
+// Result reports what Open found. It is populated once by the deleted recovery.Open /
+// the deleted recovery.OpenCtx and then treated as read-only, so it is safe for concurrent
 // reads without external locking; its embedded [Result.Graph] follows the
 // separate [lpg.Graph] concurrency contract.
 type Result[N comparable, W any] struct {
@@ -38,7 +38,7 @@ type Result[N comparable, W any] struct {
 	//   - A benign torn tail ([wal.ErrTornFrame]) — the normal
 	//     crash-after-the-last-fsync case, or a CRC-valid but unparseable
 	//     trailing frame from an interrupted write. The committed prefix is
-	//     fully recovered and [Open]/[OpenCtx] return a nil function error;
+	//     fully recovered and the deleted recovery.Open/the deleted recovery.OpenCtx return a nil function error;
 	//     [Result.IsClean] reports true.
 	//   - Genuine corruption inside an already-durable frame
 	//     ([wal.ErrCRCMismatch], [wal.ErrBadMagic],
@@ -57,7 +57,7 @@ type Result[N comparable, W any] struct {
 	// [ErrCommittedTxnCorruptOp] is the one outcome that falls between them: an
 	// undecodable op inside an ALREADY-COMMITTED transaction. It is reported
 	// not-clean ([Result.IsClean] false) and counted and logged at the detection
-	// site, but [Open]/[OpenCtx] still return a nil error and the committed
+	// site, but the deleted recovery.Open/the deleted recovery.OpenCtx still return a nil error and the committed
 	// prefix is usable — the discarded suffix is irrecoverable, so refusing the
 	// open would buy no repair. See [tailErrIsCorruption] for the recorded
 	// reasoning, and branch on [Result.IsClean] rather than on the error alone.
@@ -158,7 +158,7 @@ type Result[N comparable, W any] struct {
 	// a separate durable counter would be a second source of truth that can
 	// disagree with the log after a torn tail.
 	//
-	// Do not wire it by hand. [Result.NewStore] applies it for you; reporting it
+	// Do not wire it by hand. the deleted Result.NewStore applies it for you; reporting it
 	// and trusting every embedder to feed it back to [txn.Options.ResumeTxnSeq]
 	// is what rmp #2522 found had failed at every call site in the module. The
 	// field stays exported because a scenario may want to ADJUDICATE the floor
@@ -188,9 +188,9 @@ type Result[N comparable, W any] struct {
 	MaxCommitTS uint64
 	// MaxTxnOps is the per-transaction replay bound this recovery actually ran
 	// under, expressed in the caller-facing option convention so it can be
-	// handed straight back to [Result.NewStoreCapped]: a positive op count, or
+	// handed straight back to the deleted Result.NewStoreCapped: a positive op count, or
 	// [txn.MaxTxnOpsUnlimited] when the bound was disabled. It is never 0 on a
-	// Result returned by [Open] / [OpenCtx] / [OpenFS] / [OpenCtxFS]; 0 means
+	// Result returned by the deleted recovery.Open / the deleted recovery.OpenCtx / the deleted recovery.OpenFS / the deleted OpenCtxFS; 0 means
 	// "no information" and is what a hand-built Result carries.
 	//
 	// It exists to make the producer-above-replay mismatch INEXPRESSIBLE on the
@@ -202,12 +202,12 @@ type Result[N comparable, W any] struct {
 	// directory with [ErrTransactionTooLarge] — stranding every transaction
 	// committed before it behind a fail-stop and discarding every one committed
 	// after it. Carrying the replay bound through the handoff lets
-	// [Result.NewStoreCapped] clamp the producer down to it, converting an
+	// the deleted Result.NewStoreCapped clamp the producer down to it, converting an
 	// unopenable store into an ordinary [txn.ErrTransactionTooLarge] refusal at
 	// commit time.
 	//
 	// Callers that construct the two sides independently — building a
-	// [txn.Store] with [txn.NewStoreWithOptionsCapped] rather than through this
+	// [txn.Store] with the deleted txn.NewStoreWithOptionsCapped rather than through this
 	// handoff — are outside the clamp and own the invariant themselves.
 	MaxTxnOps int
 	// WALEnd is the end of the valid log: for a segmented log the logical
@@ -255,7 +255,7 @@ type Result[N comparable, W any] struct {
 //
 // # IsClean is the STRONGER signal; the function error is not equivalent
 //
-// IsClean is false for every case in which [Open] / [OpenCtx] return a non-nil
+// IsClean is false for every case in which the deleted recovery.Open / the deleted recovery.OpenCtx return a non-nil
 // error, and for one case in which they return NIL: an undecodable op inside an
 // already-committed transaction ([ErrCommittedTxnCorruptOp]). That directory
 // opens — the committed prefix is intact and the discarded suffix is
@@ -352,12 +352,12 @@ func tailErrIsCorruption(err error) bool {
 	}
 }
 
-// Options carries the codecs used by [Open] and [OpenCtx] plus the
+// Options carries the codecs used by the deleted recovery.Open and the deleted recovery.OpenCtx plus the
 // per-transaction op cap. Codec (endpoint identifiers) is required and must
 // not be nil; WeightCodec (edge weights for [txn.OpAddEdgeWeighted] and
 // weighted [txn.OpAddEdgeH] records) mirrors the producer store — nil for a
-// codec-only store ([txn.NewStoreWithCodec]), non-nil for a weight-codec
-// store ([txn.NewStoreWithOptions]); MaxTxnOps is optional and defaults to a
+// codec-only store (the deleted txn.NewStoreWithCodec), non-nil for a weight-codec
+// store (the deleted txn.NewStoreWithOptions); MaxTxnOps is optional and defaults to a
 // finite bound.
 //
 // Keeping the recovery-argument type local to the recovery package spares
@@ -369,16 +369,16 @@ func tailErrIsCorruption(err error) bool {
 // set on the [txn.Store] at construction, not via [txn.Options]).
 //
 // Options is a plain configuration value: populate it once and pass it to
-// [Open] / [OpenCtx]. It is safe for concurrent read use once constructed;
+// the deleted recovery.Open / the deleted recovery.OpenCtx. It is safe for concurrent read use once constructed;
 // do not mutate it while a recovery call that received it is in flight.
 type Options[N comparable, W any] struct {
 	// Codec serialises endpoint identifiers. Must not be nil.
 	Codec txn.Codec[N]
 	// WeightCodec serialises edge weights. It must mirror the producer
 	// store's configuration: nil for a codec-only store
-	// ([txn.NewStoreWithCodec], whose frames carry no weight bytes and
+	// (the deleted txn.NewStoreWithCodec, whose frames carry no weight bytes and
 	// replay with the zero value of W), non-nil for a weight-codec store
-	// ([txn.NewStoreWithOptions]).
+	// (the deleted txn.NewStoreWithOptions).
 	WeightCodec txn.WeightCodec[W]
 	// MaxTxnOps bounds the number of ops recovery buffers for a single v3
 	// transaction before its [txn.OpCommit] marker. A transaction whose
@@ -397,7 +397,7 @@ type Options[N comparable, W any] struct {
 	// an unopenable store
 	//
 	// This bound and the producer bound
-	// ([txn.NewStoreWithOptionsCapped] / [txn.NewStoreWithCodecCapped]) are
+	// (the deleted txn.NewStoreWithOptionsCapped / the deleted txn.NewStoreWithCodecCapped) are
 	// independently configurable. By default both resolve to
 	// [txn.DefaultMaxTxnOps], so out of the box there is no exposure. Set this
 	// one BELOW the producer's, however, and the consequence is out of all
@@ -411,7 +411,7 @@ type Options[N comparable, W any] struct {
 	//
 	// On the reopen path the library enforces this rather than trusting the
 	// caller: [Result.MaxTxnOps] reports the bound the replay ran under and
-	// [Result.NewStoreCapped] clamps the producer down to it. Callers that build
+	// the deleted Result.NewStoreCapped clamps the producer down to it. Callers that build
 	// the producer store independently of that handoff own the invariant
 	// themselves.
 	MaxTxnOps int
@@ -498,7 +498,7 @@ func (o Op) CommitTS() (uint64, bool) {
 // at the offending frame.
 var ErrUnsupportedRecordVersion = errors.New("recovery: unsupported WAL record version")
 
-// ErrTransactionTooLarge is returned by [Open] / [OpenCtx] when a v3
+// ErrTransactionTooLarge is returned by the deleted recovery.Open / the deleted recovery.OpenCtx when a v3
 // transaction buffers more than the recovery op cap (see [Options.MaxTxnOps]
 // and [txn.DefaultMaxTxnOps]) before its [txn.OpCommit] marker is read.
 //
@@ -536,7 +536,7 @@ var ErrTransactionTooLarge = errors.New("recovery: v3 transaction exceeds the pe
 // # This sentinel is classified not-clean but is NOT fail-stop
 //
 // [Result.IsClean] reports false for it — the loss is real and the WAL must not
-// be appended to — but [Open] / [OpenCtx] still return a NIL error and the
+// be appended to — but the deleted recovery.Open / the deleted recovery.OpenCtx still return a NIL error and the
 // committed prefix in [Result.Graph] is usable. It is the one member of the
 // not-clean set that behaves this way; the departure is recorded and reasoned at
 // [tailErrIsCorruption], and a caller that must distinguish "opened, but lost a
@@ -549,7 +549,7 @@ var ErrTransactionTooLarge = errors.New("recovery: v3 transaction exceeds the pe
 // acknowledged transactions were gone (rmp #2794).
 var ErrCommittedTxnCorruptOp = errors.New("recovery: corrupt op inside a committed v3 transaction")
 
-// ErrMissingSnapshot is returned by [Open], [OpenCtx] and [OpenFS] (and is
+// ErrMissingSnapshot is returned by the deleted recovery.Open, the deleted recovery.OpenCtx and the deleted recovery.OpenFS (and is
 // [Result.TailErr]) when the directory's WAL is a suffix whose prefix a
 // checkpoint truncated, and no snapshot covers that prefix (rmp #2990).
 //
@@ -1005,7 +1005,7 @@ func resolveRecoveryMaxTxnOps(maxTxnOps int) int {
 }
 
 // ReplayResult reports what a single WAL-replay pass consumed and recovered. It
-// is the [ReplayWAL] analogue of the WAL-tail fields on [Result]: WALOps counts
+// is the deleted ReplayWAL analogue of the WAL-tail fields on [Result]: WALOps counts
 // the ops applied to the graph, TailErr records why replay stopped (nil at a
 // clean EOF, a benign torn tail, or a genuine-corruption sentinel — classified
 // by [tailErrIsCorruption] / the [Result.IsClean] contract), and WALTailOffset
@@ -1046,7 +1046,7 @@ type ReplayResult struct {
 // [ErrCommittedTxnCorruptOp] included). The pointer receiver avoids copying the
 // result struct on the call; it does not mutate it.
 //
-// [ReplayWAL] never returns a corruption stop reason as its function error — the
+// the deleted ReplayWAL never returns a corruption stop reason as its function error — the
 // only non-nil error it reports is a ctx cancellation — so on this core IsClean
 // is the ONLY signal that replay did not complete. That is what makes it the
 // path rmp #2794 was filed against: the corrupt-op-inside-a-committed-transaction

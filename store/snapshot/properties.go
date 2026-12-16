@@ -79,7 +79,7 @@ import (
 // property at all.
 const PropertiesFile = "properties.bin"
 
-// MetricPropertiesSkippedEmptyRegistry counts how many times [WriteProperties]
+// MetricPropertiesSkippedEmptyRegistry counts how many times the deleted WriteProperties
 // proved, from an empty property-key registry, that no node and no edge carries
 // a property and therefore skipped the O(V + E) collection walk (rmp #2271).
 //
@@ -145,7 +145,7 @@ type EdgePropertyEntry struct {
 
 // PropertiesReadback is the structural parse of a properties.bin
 // file. The caller materialises it back into a live [lpg.Graph] via
-// [ApplyPropertiesToGraph] once the underlying mapper is populated.
+// the deleted ApplyPropertiesToGraph once the underlying mapper is populated.
 type PropertiesReadback struct {
 	Keys           []string
 	NodeProperties []NodePropertyEntry
@@ -328,7 +328,7 @@ func encodeListPropertyValue(v value.PropertyValue) ([]byte, error) {
 }
 
 // ReadProperties parses a properties.bin payload produced by
-// [WriteProperties]. It performs strict structural validation: a
+// the deleted WriteProperties. It performs strict structural validation: a
 // missing or wrong magic, a future format-version byte, a truncated
 // record, an unknown kind tag, or a key-table index that points
 // beyond the embedded string table all surface as
@@ -844,7 +844,7 @@ func feedPropertiesReadback(rb *PropertiesReadback, sink snaprestore.PropertySin
 }
 
 // feedNodeProperty decodes one node property record and hands it to sink, the
-// graph-side applier shared by [ApplyPropertiesToGraph] and the streamed
+// graph-side applier shared by the deleted ApplyPropertiesToGraph and the streamed
 // restore ([restoreProperties]), so both make the same calls on the graph. A
 // record whose key index or value does not resolve is skipped and counted; the
 // error is the graph's refusal of the write.
@@ -881,7 +881,7 @@ func feedEdgeProperty(ep *EdgePropertyEntry, keys []string, legacyTags bool, sin
 }
 
 // maxCSRHandle returns the largest stable handle rb carries, 0 when it carries
-// none. Restoring rb, [ApplyCSRToGraph] mints every handle it assigns to a
+// none. Restoring rb, the deleted ApplyCSRToGraph mints every handle it assigns to a
 // handle-less slot above this value; a version-6 per-pair edge record restores
 // onto exactly those slots (rmp #3138). It is a pure function, safe for
 // concurrent use.

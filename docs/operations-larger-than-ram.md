@@ -159,11 +159,7 @@ the installed metrics backend ([backend integration](metrics.md#backend-integrat
 | `store.wal.paged.directFrames` | counter | Frames larger than half the WAL buffer. |
 | `lpg.mvcc.conflict_rate` | gauge | Write-write conflicts. |
 
-Not yet listed in [metrics.md](metrics.md): the `store.pagecache.*` counters
-and gauges (source `store/pagecache/stats.go`), `memtrack.budget.*`
-(`internal/memtrack/budget.go`), `paged.admission.*`
-(`graph/lpg/paged/admission.go`), and the `undo.*` series other than the
-panic counters (`store/undo/purge.go`, `store/undo/retention.go`).
+Every series above is listed in [metrics.md](metrics.md) with its source file.
 
 ## Sizing procedure
 

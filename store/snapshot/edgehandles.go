@@ -51,7 +51,7 @@ package snapshot
 // first of them lives in the slot's label cell in memory rather than in a
 // per-handle map; the file still carries every one of them, in every version.
 // Loading any version therefore restores the first type into the cell and the
-// rest into the map ([snaprestore.EdgeHandleApplier]), which is the migration
+// rest into the map (the deleted snaprestore.EdgeHandleApplier), which is the migration
 // of an older store: the next checkpoint writes version 5.
 //
 // The value bytes per kind are identical to properties.bin (see
@@ -167,13 +167,13 @@ type EdgeHandleRecord struct {
 
 // EdgeHandlesReadback is the structural parse of an edgehandles.bin file. The
 // caller materialises it back into a live [lpg.Graph] via
-// [ApplyEdgeHandlesToGraph] once the underlying mapper is populated.
+// the deleted ApplyEdgeHandlesToGraph once the underlying mapper is populated.
 type EdgeHandlesReadback struct {
 	Records []EdgeHandleRecord
 }
 
 // ReadEdgeHandles parses an edgehandles.bin file produced by
-// [WriteEdgeHandles], of format version 5, 4, 3, 2 or 1. It performs strict structural
+// the deleted WriteEdgeHandles, of format version 5, 4, 3, 2 or 1. It performs strict structural
 // validation: a missing or wrong magic, an unsupported version, an implausible
 // declared payload length or count, a label/key index past its table, an
 // unknown property kind, a truncated record, a row group or column that breaks
@@ -517,7 +517,7 @@ func flushEdgeHandleSink(sink snaprestore.EdgeHandleSink) error {
 }
 
 // feedEdgeHandleRow hands one decoded record to sink, the graph-side applier
-// shared by [ApplyEdgeHandlesToGraph] and the streamed restore
+// shared by the deleted ApplyEdgeHandlesToGraph and the streamed restore
 // ([restoreEdgeHandles]). The applier restores the record's labels and
 // properties through lpg's per-source slot restore, which replaces the cells
 // of the relationship's own adjacency slot in one entry rebuild with no MVCC

@@ -141,8 +141,7 @@ func lpgNeighboursOp(g *lpg.Graph[string, float64], ids []string, worker, iter i
 	// whole node space instead of re-reading one cache-hot node.
 	id := ids[(worker*7919+iter)%lpgNeighboursNodes]
 	// The degree is read through the graph's fallible view (the paged engine's
-	// traversal cursor at one snapshot); lpg.Graph.OutDegree reads the
-	// in-memory engine's adjacency, which a paged graph does not populate.
+	// traversal cursor at one snapshot).
 	ctx := context.Background()
 	view, err := g.View(ctx)
 	if err != nil {

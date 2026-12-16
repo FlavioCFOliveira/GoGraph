@@ -5,7 +5,7 @@ package cypher
 // The property-statistics reorder (rmp #2766) has to reach the same verdict
 // whether or not MVCC history happens to be live on the graph it is planning
 // over. It did not: [lpgLabelResolver.ResolveLabelCount] delegates to
-// [lpg.Graph.LabelCountExact], which is EXACT-OR-NOTHING and declines the moment
+// the deleted lpg.Graph.LabelCountExact, which is EXACT-OR-NOTHING and declines the moment
 // any node-life or label-delta record is unreclaimed; the range estimator read it
 // as `n, _ :=`, so the decline arrived as the number zero and the `n <= 0` guard
 // demoted the whole estimate to estFallback. The trustworthiness veto then kept

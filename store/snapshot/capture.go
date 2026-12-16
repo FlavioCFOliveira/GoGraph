@@ -79,14 +79,14 @@ type capturedIndex struct {
 // Now by VERSIONING: the caller opens an MVCC snapshot and passes it as `at`, every
 // component resolves through it, and writers commit throughout. Exclusion is still
 // available for callers that want the present (`at == nil`) and is what the offline
-// one-shot writer uses. See [CaptureGraph] for the obligations each mode carries.
+// one-shot writer uses. See the deleted CaptureGraph for the obligations each mode carries.
 //
 // Concurrency: a Capture is an immutable value once returned; it shares no
 // state with the graph it was taken from and is safe to publish from another
 // goroutine.
 //
 // Cost: a Capture holds the whole serialised snapshot in memory until it is
-// published. That is the price of an atomic image; see [CaptureGraph].
+// published. That is the price of an atomic image; see the deleted CaptureGraph.
 type Capture[W any] struct {
 	csr *csr.CSR[W]
 	// wenc, when non-nil, is the weight codec [WriteCapture] serialises the

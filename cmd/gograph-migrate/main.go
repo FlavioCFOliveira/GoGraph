@@ -97,7 +97,7 @@ func parseFlags(args []string, logw io.Writer) (config, error) {
 	fs.StringVar(&cfg.store, "store", "",
 		"store directory of the previous engine to migrate in place (required); the source is kept as <store>.v2-backup")
 	fs.StringVar(&cfg.scratch, "scratch", "",
-		"directory for the external-sort runs and, when the store must be recovered by the previous engine, a copy of it "+
+		"directory for the external-sort runs "+
 			"(default <store>.migrate-scratch; about 3x the snapshot size)")
 	fs.Int64Var(&cfg.memoryMiB, "memory-mib", migrate.DefaultMemoryBytes>>20,
 		fmt.Sprintf("memory budget in MiB for the sorts, the bulk build and the page cache (minimum %d)", migrate.MinMemoryBytes>>20))

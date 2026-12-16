@@ -1,5 +1,7 @@
 # Columnar edge-property storage tier — design note (Phase 1)
 
+> **Historical (rmp task 3495, 2026-12-16).** This design concerns the columnar edge-property tier of the in-memory engine, as storage, which sprint 382 removed (D642). It does not describe the current code. Relationship properties are stored in the relationship record and its dynamic run: [`storage-format-v1.md`](storage-format-v1.md) §9.
+
 Status: **design accepted** (rmp `gograph` sprint 222, task #1636). Implementation
 tasks: #1637–#1645.
 

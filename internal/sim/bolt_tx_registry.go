@@ -754,8 +754,8 @@ type BoltTxRegistryEvidence struct {
 	ReapCommits uint64
 	ReapClock   uint64
 
-	// SnapshotsBaseline, SnapshotsPeak and SnapshotsFinal are
-	// [lpg.MVCCStats.ActiveSnapshots] before the first BEGIN, at its highest
+	// SnapshotsBaseline, SnapshotsPeak and SnapshotsFinal are the store's count
+	// of registered snapshots (SimStore.ActiveSnapshots) before the first BEGIN, at its highest
 	// reading, and once every transaction has been reaped. The final reading is
 	// race-free: Session.abortTx rolls the engine transaction back — releasing the
 	// horizon slot — BEFORE txClosed unregisters it (bolt/server/session.go:830),

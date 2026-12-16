@@ -25,7 +25,7 @@ var ErrPublishedLegacyShape = errors.New("snapshot: published snapshot declares 
 //     whole file, but never decoded whole into memory (rmp #3139).
 //   - THE DECODE: [VerifyMapperDecodable] over the mapper readback the parse
 //     produced, decoding every codec-encoded key through codec as
-//     [ApplyMapperToGraphWithCodec] does next (rmp #2780).
+//     the deleted ApplyMapperToGraphWithCodec does next (rmp #2780).
 //
 // It also refuses, with [ErrPublishedLegacyShape], an image whose manifest
 // declares a legacy graph shape.

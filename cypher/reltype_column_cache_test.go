@@ -131,9 +131,9 @@ func TestRelTypeColumn_InvalidatesOnRemoval(t *testing.T) {
 // adapters entirely — [store/txn.Tx.AddEdge]/[store/txn.Tx.Commit], the same
 // pattern examples/24_social_network_cli and examples/25_software_house_api
 // already use for seeding) could shift an existing edge's forward-CSR
-// position without ever bumping [lpg.Graph.TopoGeneration], since only the
+// position without ever bumping the deleted lpg.Graph.TopoGeneration, since only the
 // Cypher-facing mutator adapters bumped it. Fixed by also bumping it from
-// inside store/txn's own applyOp (via the new [lpg.Graph.BumpTopoGeneration]).
+// inside store/txn's own applyOp (via the deleted lpg.Graph.BumpTopoGeneration).
 // This test proves the fix: a direct store.Begin/Tx.AddEdge/Tx.Commit
 // sequence between two otherwise-identical Cypher queries must not leave the
 // second query serving a stale, now-mismatched position mapping.

@@ -40,8 +40,8 @@ import (
 // manifest recorded for them (both detected by [snapshot.LoadIndexes], which
 // meters them under `store.snapshot.indexes.corrupted`).
 //
-// It is a PER-PAYLOAD reason code, never the function error of [Open] /
-// [OpenCtx] — exactly like [Result.TailErr]. An index is DERIVED data: a pure
+// It is a PER-PAYLOAD reason code, never the function error of the deleted recovery.Open /
+// the deleted recovery.OpenCtx — exactly like [Result.TailErr]. An index is DERIVED data: a pure
 // function of an already-recovered, independently integrity-checked graph, so
 // rebuilding it restores byte-identical content and loses nothing. Fail-stopping
 // a recovery over it would refuse service for a condition with a complete,
@@ -73,7 +73,7 @@ var ErrIndexPayloadUnreadable = errors.New("recovery: snapshot index payload unr
 //   - The manifest carried no `indexes_commit_ts`. Without the instant the
 //     payloads describe there is no way to tell whether the WAL replayed on top
 //     of them invalidates them, so they must not be used. Every snapshot written
-//     by a present-time writer ([snapshot.WriteSnapshotFull] and friends), and
+//     by a present-time writer (the deleted snapshot.WriteSnapshotFull and friends), and
 //     every snapshot that existed before that field, is in this state — which is
 //     the format's back-compat guarantee: absent watermark means never hydrate.
 //   - The manifest's `index_builder_epoch` is not
@@ -99,7 +99,7 @@ var ErrIndexPayloadUnreadable = errors.New("recovery: snapshot index payload unr
 // alone knows which (label, property) each index name covers, applies it.
 //
 // Like [ErrIndexPayloadUnreadable] this is a per-payload reason code and never
-// the function error of [Open] / [OpenCtx].
+// the function error of the deleted recovery.Open / the deleted recovery.OpenCtx.
 var ErrIndexPayloadStale = errors.New("recovery: snapshot index payload stale")
 
 // ErrIndexPayloadNotFound reports that the snapshot declared no payload at all
@@ -128,7 +128,7 @@ var ErrIndexPayloadNotFound = errors.New("recovery: no snapshot index payload")
 // registering engine — which knows which concrete index implementation each name
 // belongs to — can feed them to index.Serializer.Deserialize.
 //
-// IndexPayload is an immutable value populated once by [Open] / [OpenCtx] and
+// IndexPayload is an immutable value populated once by the deleted recovery.Open / the deleted recovery.OpenCtx and
 // read-only thereafter, so it is safe for concurrent reads without external
 // locking. Bytes is NOT copied on read: treat the slice as read-only, since
 // every caller shares it.

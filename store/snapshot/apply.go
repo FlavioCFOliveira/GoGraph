@@ -7,7 +7,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-// ErrMapperApply is returned by [ApplyMapperToGraph] when the supplied
+// ErrMapperApply is returned by the deleted ApplyMapperToGraph when the supplied
 // readback violates an invariant the writer is responsible for
 // upholding (an intra index at or above the shard's high-water mark,
 // hash/shard mismatch, duplicate key, or a non-empty target mapper). It wraps the underlying [graph.ErrMapper…]
@@ -24,7 +24,7 @@ var ErrMapperApply = errors.New("snapshot: cannot apply mapper")
 //
 // Two callers share it and MUST NOT be allowed to drift:
 //
-//   - [ApplyMapperToGraphWithCodec], the call recovery makes when it restores a
+//   - the deleted ApplyMapperToGraphWithCodec, the call recovery makes when it restores a
 //     version-2 mapper;
 //   - [VerifyMapperDecodable], the call the checkpointer makes before it
 //     discards the WAL prefix behind a published snapshot (rmp #2780).
@@ -52,7 +52,7 @@ func decodeMapperKey[N comparable](p MapperRawPair, codec keyDecoder[N]) (N, err
 
 // VerifyMapperDecodable decodes every codec-encoded key in rb through codec and
 // discards the decoded values, returning nil only when the readback would
-// survive the decode step of [ApplyMapperToGraphWithCodec] — the call recovery
+// survive the decode step of the deleted ApplyMapperToGraphWithCodec — the call recovery
 // makes on this same readback. It performs NO filesystem I/O: rb is already in
 // memory, so the whole cost is CPU over bytes the caller has already read.
 //
@@ -67,7 +67,7 @@ func decodeMapperKey[N comparable](p MapperRawPair, codec keyDecoder[N]) (N, err
 // framing and land in [MapperReadback.Pairs], or no mapper.bin at all) is a
 // no-op and returns nil: there is nothing to decode. A nil codec with a
 // non-empty [MapperReadback.RawPairs] is refused, exactly as
-// [ApplyMapperToGraphWithCodec] refuses it — the keys cannot be verified and
+// the deleted ApplyMapperToGraphWithCodec refuses it — the keys cannot be verified and
 // must not be assumed good.
 //
 // # What this does NOT establish

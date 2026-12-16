@@ -319,3 +319,46 @@ func drainTxAny(eng *cypher.Engine, query string) (int, error) {
 	}
 	return rows, res.Err()
 }
+
+// Example_labelledPropertyGraph builds a labelled property graph with
+// labels, a property and a typed relationship, then queries it with Cypher.
+// README.md "Labelled Property Graph + Query Example" shows this code.
+func Example_labelledPropertyGraph() {
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
+
+	for _, err := range []error{
+		g.SetNodeLabel("alice", "Person"),
+		g.SetNodeLabel("alice", "Admin"),
+		g.SetNodeProperty("alice", "age", lpg.Int64Value(30)),
+		g.SetNodeLabel("bob", "Person"),
+		g.AddEdgeLabeled("alice", "bob", 1, "KNOWS"),
+	} {
+		if err != nil {
+			fmt.Println("error:", err)
+			return
+		}
+	}
+
+	eng := cypher.NewEngine(g)
+	res, err := eng.Run(context.Background(),
+		"MATCH (a:Admin {age: 30})-[:KNOWS]->(b:Person) RETURN a.age AS age, count(b) AS friends", nil)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer res.Close()
+	for res.Next() {
+		rec := res.Record()
+		fmt.Println("age:", rec["age"], "friends:", rec["friends"])
+	}
+	if err := res.Err(); err != nil {
+		fmt.Println("error:", err)
+	}
+	// Output:
+	// age: 30 friends: 1
+}

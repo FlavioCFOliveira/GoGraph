@@ -6,7 +6,7 @@ package cypher_test
 // named lpg.Graph.View readers; rmp #2344 removed that method, and a reader now
 // reads at an MVCC snapshot.)
 //
-// Before the fix the WAL fsync ([txn.Tx.CommitWALOnly]) ran later, in
+// Before the fix the WAL fsync (the deleted txn.Tx.CommitWALOnly) ran later, in
 // [cypher.Result.Close], AFTER the visibility barrier (visMu) was released. A
 // concurrent reader could observe (and act on) a CREATE'd row, yet a crash
 // before Close lost it though it had been observed — a Durability violation and

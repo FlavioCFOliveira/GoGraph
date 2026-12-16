@@ -481,7 +481,7 @@ func TestWriteBoundRelationship_IDAgreesWithMatch(t *testing.T) {
 // scope of the "do existing stores need migrating?" question: with no new
 // orphans created, any orphan already in a store is unreachable — no adjacency
 // slot carries the packed value, so no read can route to it, and the snapshot
-// writer enumerates live slot handles ([lpg.Graph.WalkEdgeHandlesAsOf]) rather
+// writer enumerates live slot handles (the deleted lpg.Graph.WalkEdgeHandlesAsOf) rather
 // than the by-handle store, so the next snapshot does not carry it forward.
 func TestWriteBoundRelationship_SetLeavesNoOrphanByHandleEntry(t *testing.T) {
 	t.Parallel()
@@ -651,7 +651,7 @@ func TestMergeCreateMultiplicityRowsSurviveDedup(t *testing.T) {
 //     value is reconstructed from the OpSetEdgeProperty{,ByHandle} frames.
 //   - snap=true — a full snapshot is written and the WAL truncated, so the
 //     value is reconstructed from edgehandles.bin, whose writer enumerates LIVE
-//     adjacency slot handles ([lpg.Graph.WalkEdgeHandlesAsOf]). A write mirrored
+//     adjacency slot handles (the deleted lpg.Graph.WalkEdgeHandlesAsOf). A write mirrored
 //     under a handle no slot carries is therefore not merely unreadable, it is
 //     not even persisted — which is why this arm is the stricter of the two.
 func TestWriteBoundRelationship_SetSurvivesReopen(t *testing.T) {

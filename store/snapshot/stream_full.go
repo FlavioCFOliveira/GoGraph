@@ -6,14 +6,14 @@ import (
 )
 
 // This file holds the STREAMED form of the one-shot, present-time full writer
-// (rmp #3303): every WriteSnapshotFull* entry point and store/bulkimport's
-// publish. Those callers read the present under their own exclusion, so nothing
+// (rmp #3303), written for the WriteSnapshotFull* entry points and
+// store/bulkimport's publish, both deleted with the previous engine. Those callers read the present under their own exclusion, so nothing
 // requires the whole image to be held in memory before the first byte is
 // written; serialising each component straight into its staging file removes
 // that image (438.8 MiB on the 2012-2014 Portal BASE graph, #3301) and lets a
 // cancelled context stop the write inside a component walk.
 //
-// The checkpointer's capture at an MVCC instant (CaptureGraph with a non-nil
+// The checkpointer's capture at an MVCC instant (the deleted CaptureGraph with a non-nil
 // snapshot, then WriteCapture) is NOT streamed: it publishes lock-free after the
 // capture, which is only sound because the image is fixed in memory first.
 //

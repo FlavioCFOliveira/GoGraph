@@ -16,7 +16,7 @@ import (
 // [Manifest.Files] slice.
 const LabelsFile = "labels.bin"
 
-// MetricLabelsSkippedEmptyRegistry counts how many times [WriteLabels] proved,
+// MetricLabelsSkippedEmptyRegistry counts how many times the deleted WriteLabels proved,
 // from an empty label registry, that no node and no edge carries a label and
 // therefore skipped the O(V + E) collection walk (rmp #2271).
 //
@@ -56,8 +56,8 @@ const labelsFormatVersion uint32 = 2
 // that opened before the upgrade would fail to open after it, and committed data
 // would become unreachable for no gain — the missing per-slot information is not
 // recoverable from the file either way. v1 is therefore read exactly as v1 always
-// meant: each record names the PAIR, and [ApplyLabelsToGraph] replays it through
-// [lpg.Graph.SetEdgeLabel], which types every free column-typed slot of that
+// meant: each record names the PAIR, and the deleted ApplyLabelsToGraph replays it through
+// the deleted lpg.Graph.SetEdgeLabel, which types every free column-typed slot of that
 // pair. That reproduces the pre-upgrade load behaviour byte for byte, so
 // upgrading changes nothing about an existing snapshot — including the fact that
 // a v1 file recorded a multigraph pair lossily. The loss is FROZEN, not repaired:
@@ -117,7 +117,7 @@ const EdgeLabelSlotOverflow uint32 = ^uint32(0)
 //   - a canonical slot ordinal — the slot's position among the pair's slots after
 //     a STABLE sort by stable-edge handle ascending, the order BOTH recovery
 //     paths converge on. The record carries that slot's INLINE adjacency label
-//     column entry. [lpg.Graph.ForEachPairSlotRelTypeByID] produces it on the
+//     column entry. the deleted lpg.Graph.ForEachPairSlotRelTypeByID produces it on the
 //     write side and [lpg.Graph.SetEdgeRelTypeAtSlotByID] resolves it on the
 //     apply side; or
 //   - [EdgeLabelSlotOverflow], meaning the type is in the pair's overflow list —
@@ -129,8 +129,8 @@ const EdgeLabelSlotOverflow uint32 = ^uint32(0)
 // A slot's inline entry is recorded whether or not a by-handle type record also
 // covers it. The by-handle store has its own durable component
 // (edgehandles.bin) and stays authoritative for what such a slot IS, but the
-// column is what [lpg.Graph.EdgeLabels] and
-// [lpg.Graph.RelationshipTypesInUse] read, so omitting it here would leave every
+// column is what the deleted lpg.Graph.EdgeLabels and
+// the deleted lpg.Graph.RelationshipTypesInUse read, so omitting it here would leave every
 // Cypher-created relationship's type absent from those answers after a restart.
 type EdgeLabelEntry struct {
 	Src       uint64
@@ -141,20 +141,20 @@ type EdgeLabelEntry struct {
 
 // LabelsReadback is the structural parse of a labels.bin file. The
 // caller materialises it back into a live [lpg.Graph] via
-// [ApplyLabelsToGraph] once the underlying mapper is populated.
+// the deleted ApplyLabelsToGraph once the underlying mapper is populated.
 type LabelsReadback struct {
 	Strings    []string
 	NodeLabels []NodeLabelEntry
 	EdgeLabels []EdgeLabelEntry
 	// Version is the on-disk labels.bin format version this readback was parsed
-	// from. It selects how [ApplyLabelsToGraph] replays EdgeLabels: at or above
+	// from. It selects how the deleted ApplyLabelsToGraph replays EdgeLabels: at or above
 	// [labelsFormatVersionPerSlot] each record names one SLOT, below it each
 	// record names the PAIR. A hand-constructed readback leaves it zero and is
 	// therefore replayed with the conservative per-pair semantics.
 	Version uint32
 }
 
-// ReadLabels parses a labels.bin payload produced by [WriteLabels]. It
+// ReadLabels parses a labels.bin payload produced by the deleted WriteLabels. It
 // performs strict structural validation: a missing or wrong magic, a
 // future format-version byte, a truncated record, or an out-of-range
 // string-table index all surface as [ErrLabelsCorrupted].
@@ -310,7 +310,7 @@ func ReadLabels(r io.Reader) (LabelsReadback, error) {
 		// Slot is deliberately NOT range-checked here: the file cannot know how
 		// many slots the pair will have once the adjacency is replayed, and the
 		// number legitimately differs when the snapshot is applied onto a graph a
-		// WAL tail has since changed. ApplyLabelsToGraph resolves it against the
+		// WAL tail has since changed. The deleted ApplyLabelsToGraph resolved it against the
 		// live adjacency and skips (with a metric) what it cannot place, so a
 		// hostile ordinal costs one failed lookup and never an out-of-range index.
 		edges = append(edges, rec)

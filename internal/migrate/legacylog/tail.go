@@ -53,7 +53,7 @@ type TailSource struct {
 // OpenTail opens the write-ahead log at walPath for a tail scan against the
 // snapshot whose manifest is m, read from snapDir (m nil: the store has no
 // snapshot and the whole log is its history). It refuses, with the sentinels
-// [Open] uses, a log that the snapshot does not reach ([ErrForeignSnapshot],
+// the deleted recovery.Open uses, a log that the snapshot does not reach ([ErrForeignSnapshot],
 // [ErrSnapshotTooOld], [ErrMissingSnapshot]) and a damaged segment set. The
 // source is never written: no prefix marker or control file is created.
 func OpenTail(walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error) {

@@ -25,7 +25,7 @@ import (
 
 // ManifestVersion is the highest on-disk schema version this build
 // understands, and the version stamped on every manifest it writes:
-// by [WriteSnapshotFull] with mapper.bin (CSR + labels + properties +
+// by the deleted WriteSnapshotFull with mapper.bin (CSR + labels + properties +
 // mapper + nodeids.bin, fully self-sufficient on load) or without it
 // (WAL replay reconstructs the natural-key mapper), and by the legacy
 // [WriteSnapshotCSR] code path (CSR-only snapshots). Which components a
@@ -64,7 +64,7 @@ const ManifestVersion = 6
 const ManifestVersionSlotProps = 6
 
 // CurrentIndexBuilderEpoch identifies the secondary-index BUILDER this build
-// ships, and is what [WriteSnapshotFull] stamps into
+// ships, and is what the deleted WriteSnapshotFull stamps into
 // [Manifest.IndexBuilderEpoch] on every full snapshot it writes. A reader
 // hydrates an `indexes/<name>.bin` payload only when the manifest names THIS
 // epoch; see [Manifest.IndexBuilderEpoch] for why, and
@@ -467,7 +467,7 @@ type Manifest struct {
 	// Corruption can no longer zero this field silently: it lies inside the
 	// region the trailer checksums, so a flip in the `commit_ts` KEY — which
 	// leaves valid JSON whose renamed key encoding/json would drop, decoding the
-	// timestamp as 0 and skipping RestoreMVCCClock — now fails the manifest
+	// timestamp as 0 and skipping the deleted RestoreMVCCClock — now fails the manifest
 	// checksum and fail-stops recovery. See the integrity section above.
 	CommitTS uint64 `json:"commit_ts,omitempty"`
 
@@ -482,7 +482,7 @@ type Manifest struct {
 	// has one: it opens an MVCC snapshot, pairs it with the WAL watermark, and
 	// captures at that instant, so everything committed afterwards is in the WAL
 	// suffix a recovery replays. The present-time writers
-	// ([WriteSnapshotFull] and friends) call the capture with a nil instant —
+	// (the deleted WriteSnapshotFull and friends) call the capture with a nil instant —
 	// "read the present under the caller's own exclusion" — and have no such
 	// pairing, so they write NO watermark and every payload they publish is
 	// unhydratable by construction.

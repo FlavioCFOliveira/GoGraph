@@ -61,7 +61,7 @@ import (
 )
 
 // newLabelConflictGraph builds an in-memory engine over a graph the caller keeps a
-// handle on — needed only by the tests that read [lpg.Graph.MVCCStats] — and runs
+// handle on — needed only by the tests that read the deleted lpg.Graph.MVCCStats — and runs
 // the setup statements, each in its own transaction.
 func newLabelConflictGraph(t *testing.T, setup ...string) (*lpg.Graph[string, float64], *cypher.Engine, context.Context) {
 	t.Helper()

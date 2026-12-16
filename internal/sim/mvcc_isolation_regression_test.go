@@ -536,7 +536,7 @@ func TestMVCCRegression_SplitLifePairKeepsNodeVisibleToOldReaders(t *testing.T) 
 //
 // The journalling shape IS the same: every one of these adapters gates its
 // inverse on a PRESENT-STATE probe rather than on the write having applied
-// ([lpgMutatorAdapter.RemoveNodeLabel] on hadLabel, DelNodeProperty on had,
+// (the deleted lpgMutatorAdapter.RemoveNodeLabel on hadLabel, DelNodeProperty on had,
 // RemoveNode on wasLive). What differs is the REPRESENTATION the inverse writes
 // into. The node property, node label and node life stores all keep a per-object
 // version chain, so an inverse replayed by a doomed transaction stays

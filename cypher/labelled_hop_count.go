@@ -35,9 +35,8 @@ package cypher
 // through the same registry and bitmap). The count and a plan that scanned the
 // label therefore cannot disagree about which nodes carry it.
 //
-// Liveness is NOT tested here. It belongs to
-// [lpg.Graph.OutDegreeMatchingBoundedByID], which applies the same tombstone gate
-// as every other degree walker, so this path cannot drift from them.
+// Liveness is NOT tested here: it belongs to the degree walker this path
+// feeds.
 
 import (
 	"sync/atomic"

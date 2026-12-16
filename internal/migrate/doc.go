@@ -10,9 +10,11 @@
 // node and relationship streams, the identity map from old NodeIDs to the
 // paged ids, the legacy undirected fold and its mirror-handle rebuild, the
 // split of multi-typed relationships into one relationship per type, the WAL
-// tail step ([ScanTail], [ReplayTail]), the crash-safe publication, and the
-// normalisation, through the previous engine's recovery, of the tails only it
-// can replay. It owns no record layout: snapshot
+// tail step ([ScanTail], [ReplayTail]), and the crash-safe publication. It
+// does not embed the previous engine's recovery (D641): a tail only that
+// recovery can replay is refused with [ErrTailNeedsOldRecovery], and the
+// operator folds it into the snapshot with GoGraph v0.19.0 before migrating.
+// It owns no record layout: snapshot
 // components are decoded by store/snapshot (through internal/snapstream),
 // frames and op bodies by store/recovery ([legacylog.ScanTail]); the paged
 // store is written by store/bulk and graph/lpg/paged, and every replayed
@@ -32,9 +34,7 @@
 // overflow and cell types (schema-sized), per direction when folding, and one
 // handle's two arcs. The tail step holds one old transaction at a time plus
 // one map entry per relationship the tail creates and per snapshot
-// relationship it references, bounded by the tail. A store whose tail must be
-// normalised is recovered whole in RAM by the previous engine, as it was when
-// in service.
+// relationship it references, bounded by the tail.
 //
 // # Concurrency
 //

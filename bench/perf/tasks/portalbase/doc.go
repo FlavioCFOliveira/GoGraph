@@ -25,7 +25,7 @@
 //     to the model without writing a graph: the parse cost alone.
 //   - PortalBaseIngest(path, batch) (element = node or relationship): parse
 //     plus graph build into a new store under data.dir, either through
-//     store/bulkimport (path bulk, the default and the faster measured path)
+//     store/bulk.Build (path bulk, the default and the faster measured path)
 //     or through batched durable transactions (path txn). A failed ingestion
 //     removes its store, so no partial graph is ever visible.
 //   - PortalBaseOpen (element): opens the store and the Cypher engine; the

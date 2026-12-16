@@ -20,7 +20,7 @@ import (
 // external sorts, then the slots are joined with their label-column records.
 //
 // The sorts, and what the previous engine's restore made of each record
-// (store/snapshot ApplyLabelsToGraph and legacy_undirected.go,
+// (store/snapshot ApplyLabelsToGraph, deleted, and legacy_undirected.go,
 // internal/snaprestore appliers, graph/lpg edge_slot_reltype*.go and
 // SetEdgeLabel, cypher/reltype_instance.go):
 //

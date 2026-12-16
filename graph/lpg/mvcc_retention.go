@@ -25,24 +25,17 @@ func (g *Graph[N, W]) CheckSnapshot(s *Snapshot) error {
 	return nil
 }
 
-// BeginReadRevocable is [Graph.BeginRead] for a reader that accepts revocation:
-// when the retained versions exceed the retention budget
-// ([Graph.SetMVCCRetentionBudget]) and this reader is the oldest, the vacuum
-// revokes it, and versions it needed may then be freed.
+// BeginReadRevocable is [Graph.BeginRead] for a reader that accepts revocation
+// ([Graph.MarkRevocable]): when the engine's undo retention budget is exceeded,
+// the engine may revoke it, and the history it needed may then be purged.
 //
-// # The caller MUST validate after reading
+// Reads through a revoked snapshot are not exact. Call [Graph.CheckSnapshot]
+// after the reads whose results are used: a nil result proves every read made
+// before the call was exact, and an error matching mvcc.ErrSnapshotTooOld means
+// the results must be discarded. A reader that cannot validate uses
+// [Graph.BeginRead], whose snapshot is not revocable.
 //
-// Reads through a revoked snapshot are not exact: an accessor may return state
-// committed after the snapshot's instant. Call [Graph.CheckSnapshot] AFTER the
-// reads whose results are used; a nil result proves every read made before the
-// call was exact, and [ErrSnapshotTooOld] means the results must be discarded.
-// A reader that cannot validate must use [Graph.BeginRead], which is never
-// revoked.
-//
-// The result is released with [Graph.EndRead]. It returns nil when versioning is
-// disarmed, exactly as BeginRead does.
-//
-// Safe for concurrent use.
+// The result is released with [Graph.EndRead]. Safe for concurrent use.
 func (g *Graph[N, W]) BeginReadRevocable() *Snapshot {
 	s := g.BeginRead()
 	g.MarkRevocable(s)

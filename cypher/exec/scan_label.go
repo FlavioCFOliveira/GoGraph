@@ -42,7 +42,6 @@ import (
 )
 
 // labelResolver resolves a string label name to a bitmap of matching NodeIDs.
-// lpg.Graph satisfies this via Registry().Lookup + NodeIndex().Intersect.
 type labelResolver interface {
 	// ResolveLabelBitmap returns a roaring64.Bitmap of NodeIDs that carry the
 	// named label, or an empty bitmap when the label is unknown.

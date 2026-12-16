@@ -970,14 +970,9 @@ func (h *mvccHarness) drawStatement(s *mvccSessionState) (string, map[string]any
 }
 
 // knowsPairTaken reports whether a KNOWS edge for the ordered pair (a, b)
-// already occupies the engine's PRESENT adjacency, which is exactly the
-// predicate the engine's parallel-edge guard evaluates before it writes:
-// `AdjList().HasEdge(src, dst)` on the live graph, version-blind, with no
-// regard for the writing transaction's snapshot (cypher/api.go,
-// walMutatorAdapter.AddEdgeH). A CREATE for a pair the adjacency already holds
-// is refused with cypher.ErrParallelEdgeInSimpleGraph, and the harness has no
-// concession path for it — only mvcc.ErrSerializationConflict is conceded, so
-// anything else aborts the whole run. The generator must not draw one.
+// already occupies the engine's PRESENT adjacency. The harness concedes only
+// mvcc.ErrSerializationConflict, so any other refusal of a CREATE for such a
+// pair aborts the whole run, and the generator must not draw one.
 //
 // The present adjacency is the union of two sets, and BOTH must be excluded:
 //

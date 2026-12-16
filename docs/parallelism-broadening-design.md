@@ -1,5 +1,12 @@
 # Broadening Automatic Intra-Query Parallelism — Design (P6)
 
+> **Current state (sprint 382, 2026-12-16).** `LiveOrder()`, the in-memory
+> engine's live-node counter named below, was deleted with that engine in
+> `821f116a`. On the paged engine `exec.AllNodesCountScan` reads the node count
+> from its walker (`liveNodeCounter`), which the Cypher engine answers from the
+> count store's node counter at the query's snapshot, and falls back to a walk
+> when the counter declines.
+
 Status: design spike (#2111 / #2112 / #2113). No production code is changed by
 this document. Specialist inputs: concurrency-architect (admissibility
 boundary, deterministic combines, worker/governor contract, proof

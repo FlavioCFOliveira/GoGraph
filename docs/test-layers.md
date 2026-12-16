@@ -97,7 +97,8 @@ reason. The reason is the same for all of them and it is measured, not asserted:
 **the race detector**, whose per-package amplification is what puts them over.
 Under coverage instrumentation only `internal/sim` exceeds 60 s at all. The
 eleven unmarked rows are the 2026-08-25 in-suite run; the marked row is a later,
-standalone addition explained under the table.
+standalone addition explained under the table. Rows that name `examples/` are
+dated measurements: that tree was removed from the module in `678ffd0e`.
 
 | Package | `-race` | no `-race` | Amplification |
 |---|---|---|---|
@@ -488,6 +489,9 @@ The four together measured **92.8 s → 3.8 s** wall and **105 s → 3 s** CPU
 
 #### `examples/` and `bench/` short-layer cuts (rmp #2618, #2992)
 
+Historical record: `examples/` no longer exists (removed in `678ffd0e`); the
+`examples/` rows below are the measurements of 2026-11-26.
+
 Measured on 2026-11-26 (M4, 10 cores, RAM drive, shared host): each package's
 `go test -race -c` binary run standalone, `GOGRAPH_PARALLEL_SUITE=1`, medians of 3
 alternating before/after runs. Every reduced size or window was checked with a
@@ -508,6 +512,10 @@ it did before. The moved tests run under
 The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
 
 #### Second pass, and the examples leave the per-push gate (rmp #2618, #3172)
+
+Historical record: the 38 packages named here were removed with `examples/`
+(`678ffd0e`). The Makefile still carries the `test-examples` target and the
+`./examples/...` filter of `test-short`; see the target table.
 
 **Packages that left the per-push gate.** All 38 packages under `./examples/`.
 `test-short` (and therefore `make ci`) now tests every package except
@@ -716,36 +724,20 @@ existing scripts and developer aliases continue to work.
 
 ### Diagnostic tags — not layers
 
-Two further tags select *assertion* builds rather than test layers. They
-do not admit or exclude tests by workload cost; they compile extra
-run-time checks into the library itself, and the tests that pin those
-checks are tagged to match.
+One further tag selects an *assertion* build rather than a test layer. It
+does not admit or exclude tests by workload cost; it compiles extra run-time
+checks into the library itself, and the tests that pin those checks are
+tagged to match.
 
 | Tag | Effect |
 |---|---|
 | `-tags=gograph_debug` | compiles the development-only assertions into the library |
-| `-race` | implies the barrier re-entrancy guard, in addition to the Go race detector |
 
-Two assertions are currently gated this way:
+One assertion is gated this way: the **integer-distance overflow assertion**
+in `search/` (`overflow_assert_enabled.go` / `_disabled.go`), which panics
+when a Bellman-Ford or Johnson relaxation wraps around.
 
-- The **integer-distance overflow assertion** in `search/`
-  (`overflow_assert_enabled.go` / `_disabled.go`), which panics when a
-  Bellman-Ford or Johnson relaxation wraps around. Gated on
-  `gograph_debug` alone.
-- The **barrier re-entrancy guard** in `graph/lpg/`
-  (`reentrancy_enabled.go` / `reentrancy_disabled.go`), which turns a
-  same-goroutine nested `Graph.View` / `Graph.ApplyAtomically` — an
-  engine-wide deadlock — into an immediate panic. Gated on
-  `race || gograph_debug`, so the local gate (`go test -race ./...`,
-  run by `make ci`) enforces it on every change. It is excluded from
-  released binaries because identifying the calling goroutine needs a
-  `runtime.Stack` call that measured **97–99 % of every `Graph.View`**
-  (2088 ns against 4.0 ns for the RWMutex pair it guards, plus a 64 B
-  allocation per call) and serialised readers on the Go runtime's
-  process-global `debuglock`.
-
-Reach for `-tags=gograph_debug` when diagnosing a suspected engine
-freeze or a wrapped path distance in a build where `-race` is too slow.
+Reach for `-tags=gograph_debug` when diagnosing a wrapped path distance.
 
 The two mechanisms are independent: build tags gate compilation, env
 vars gate runtime behaviour of helpers. A test guarded by
@@ -762,8 +754,8 @@ discipline is enforced by tooling, not folklore.
 
 | Target | Layer | Equivalent command |
 |---|---|---|
-| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package but ./examples/...> \| bash scripts/pkg_time_budget.sh` |
-| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci` |
+| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package; the Makefile's ./examples/... filter now excludes nothing> \| bash scripts/pkg_time_budget.sh` |
+| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci`; `examples/` was removed, so the target has no packages to run (`go list ./examples/...` fails with `lstat ./examples/: no such file or directory`) |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
@@ -904,7 +896,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 7 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
 | 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
+| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** (until `examples/` was removed it excluded `./examples/...`, which ran in `make test-examples`, rmp #2618) |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -1199,64 +1191,32 @@ The delete-scaling gates are split accordingly:
 | `TestDeleteWallTimeDoesNotDegradeAcrossCycles`, `TestDetachDeleteWallTimeDoesNotDegradeAcrossCycles` | soak | last/first **wall** ratio ≤ 2.5×, on a quiet machine |
 | `TestSingleStatementDeleteOfNinetyThousandNodes` | soak | an absolute 10 s budget for a 90 000-node single-statement delete |
 
-## Golden images: what is byte-stable, and what is not (rmp #2521)
+## Golden images: what is byte-stable, and what is not
 
 Read this before writing a test that pins a durable byte image or byte count.
-Determinism in this module is **logical**: the same input yields the same graph,
-the same op history and the same recovered state. For the WAL it is **not
-byte-level**, and a test that asserts an exact WAL size or digest is asserting
-something the engine does not promise.
+Determinism in this module is **logical**: the same input yields the same graph
+and the same recovered state. A paged store is **not** byte-reproducible:
 
-**The WAL field.** Every node a Cypher `CREATE` or `MERGE` creates gets a hidden
-external key `"__cx_" + hex(n)`, where `n` is drawn from the process-global
-counter `globalNodeCounter` (`cypher/exec/create_node.go:445-446`; the same
-counter at `cypher/exec/merge.go:653` and `cypher/exec/merge_pattern.go:1101`).
-The key is written into every WAL op frame that names the node, by
-`stringCodec.Encode` (`store/txn/codec.go:45-55`) as a uint32 length followed by
-the key bytes. The counter is shared by every engine in the process and is never
-reset, so the key's hex width — and therefore the frame's length field, its
-bytes and the whole image's size — depends on how many nodes the PROCESS minted
-before. Measured on the `edge-properties` scenario run four times in one test
-process: the WAL before its forced checkpoint was 2390, 2421, 2447 and 2487
-bytes, with identical op histories; the first differing frame carried
-`__cx_6b` in one run and `__cx_d7` in the next.
-
-**It is not the wall clock.** rmp #2521 was filed as "the WAL varies with
-process wall-clock time" (10 790 bytes at 4 ms into a process against 10 850
-from ~600 ms), and an earlier version of `docs/dst.md` attributed it to
-varint-encoded per-frame timestamps. Both are refuted: no WAL frame carries a
-timestamp — the commit marker's MVCC commit instant is a logical counter written
-as a fixed-width uint64 (`store/txn/txn.go:2488-2492`) — and a fresh process
-that sleeps 700 ms before writing the same 50 Cypher `CREATE`s produces a WAL
-byte-identical to one that does not sleep. Process age only correlated with the
-number of nodes earlier tests in the same process had minted.
-
-**Why it stays.** The counter is process-global so that generated keys are
-unique across every engine in the process, and it is seeded once past the
-largest `__cx_` suffix already interned, so a reopened store never re-mints a
-live key (see the `globalNodeCounter` documentation). Making it per-store would
-change key generation, which is an engine change, not a test convenience.
-
-**The snapshot side.** The same keys are persisted in `mapper.bin`, so a
-snapshot of a Cypher-built graph inherits the exposure: measured on the same
-four runs, `mapper.bin` changed size (2051 against 2066 bytes) and every other
-component (`csr.bin`, `labels.bin`, `properties.bin`, `edgehandles.bin`) kept
-its size but changed bytes. Separately, `manifest.json` carries `created_at`,
-which IS the wall clock (`time.Now().UTC()` at `store/snapshot/full.go:757` and
-`store/snapshot/writer.go:634`), and the component CRCs it records.
+- **Store id.** `wal.control` creation draws a random non-zero 64-bit store id
+  (`store/wal/control.go`, `newStoreID`). It is written into every WAL frame
+  header and every data-file header (storage format §5.1), so the WAL and the
+  file headers of two stores built from the same input differ.
+- **Creation time.** Every data-file header carries `createdUnixNano`, the wall
+  clock at creation (`pagefile.Create`).
+- **Synthetic node keys.** A node a Cypher `CREATE` or `MERGE` makes gets a
+  hidden key `__cx_<hex>` or `__cx_merge_<hex>` from a per-graph sequence that
+  each undo stream takes in blocks of 1 024 values; a reopen skips the unused
+  rest of every block (storage format §5.2). Which value a node gets therefore
+  depends on the stream that wrote it and on earlier reopens.
 
 **What a test may assert instead.**
 
-- Relative WAL facts derived from the frames actually on disk: monotonic
-  counters, the durable offset landing on a frame boundary, a non-empty WAL
-  before a checkpoint and an empty one after (as `internal/sim`'s watermark and
-  snapshot-boundary oracles do).
-- Byte-identity of snapshot data components, excluding `manifest.json`, for a
-  graph whose node keys the caller supplied. `store/bulkimport` publishes are
-  byte-reproducible on that basis (rmp #2519), and so are the `graph/io`
-  encoders (rmp #2534).
-- Within ONE fresh process, an image produced before any other node was minted
-  — fragile, and not recommended.
+- The logical content: the graph read back, the recovered state, counts.
+- Relative WAL facts: record types and order, the durable position landing on a
+  record boundary.
+- Byte identity of a csrfile export: `csrfile.ExportFromStore` writes the file
+  that `csrfile.WriteToFile` writes for the `storecsr.Build` projection of the
+  same snapshot and filter.
 
 ## Sample invocations
 
@@ -1285,7 +1245,7 @@ by developer discipline before pushing or tagging:
 | Layer | When to run | Command |
 |---|---|---|
 | **short** | before every push (also folded into `make ci`) | `make test-short` |
-| **short, examples** | deliberately: when an example or the module surface it exercises changes, and before a release | `make test-examples` |
+| **short, examples** | none: `examples/` was removed from the module, and `make test-examples` has no packages to run | `make test-examples` |
 | **soak** | periodically and before a major release | dedicated soak harness / `SOAK_FULL=1 make soak` |
 | **nightly** | periodically | `make test-nightly` |
 

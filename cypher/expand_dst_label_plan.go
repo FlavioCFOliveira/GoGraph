@@ -57,8 +57,8 @@ package cypher
 // resolver and its memo ([lpgLabelResolver.statementLabelBitmap]), and probes it
 // with a lock-free Contains.
 //
-// [lpg.Graph.LabelBitmapAsOfContext] answers "carried the label AND was live at
-// S", where HasNodeLabelByID tests only the label bag. The two agree on every
+// The statement's label bitmap answers "carried the label AND was live at S",
+// where HasNodeLabelByID tests only the label bag. The two agree on every
 // destination the gate can see, because a pure snapshot read expands over the
 // pair built AS OF S, which holds no arc incident to a node not live at S
 // (rmp #1790, #2293). TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted

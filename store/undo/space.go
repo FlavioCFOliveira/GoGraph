@@ -20,9 +20,7 @@ import (
 // subtracts the pages it frees and, at open, adds the pages that survived the
 // restart ([Purger.Start] walks every stream's directory entry before any
 // writer runs). Held bytes ([Store.HeldUndoBytes]) are held pages × PageSize —
-// the space undo.bin cannot give back — not an estimate from record counts
-// (the current engine's graph/lpg/mvcc_retention.go weights record counts by
-// measured Go sizes).
+// the space undo.bin cannot give back — not an estimate from record counts.
 //
 // Live bytes ([Store.LiveUndoBytes]), which admission and the retention budget
 // bound, are the held bytes minus one page per idle stream (D652). A stream

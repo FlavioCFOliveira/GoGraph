@@ -31,8 +31,14 @@ var (
 	// implements: a legacy undirected or simple-graph store, a history written
 	// before rmp #3138, or a snapshot that records no WAL redo position (the
 	// log may overlap the image, which only an idempotent replay onto the old
-	// graph tolerates). Opening the store once with the previous release
-	// checkpoints the tail under the snapshot; the store can then be migrated.
+	// graph tolerates). [Migrate] also returns it for a tail that creates or
+	// drops a constraint. This package no longer embeds the previous engine's
+	// recovery (D641). The remedy is to fold the tail into the snapshot with
+	// GoGraph v0.19.0, the last tagged release with the previous engine: open
+	// the store, run one checkpoint with that release's
+	// Checkpointer.RunCheckpoint (or close a store.DB that owns a checkpointer
+	// and was given store.WithFinalCheckpoint; a plain close does not
+	// checkpoint), then migrate. See docs/migration-v1.md.
 	ErrTailNeedsOldRecovery = errors.New("migrate: the old WAL tail needs the previous engine's recovery")
 	// ErrTailChanged reports a replay that did not read the tail the gate
 	// scan read (another transaction count or end position): the source

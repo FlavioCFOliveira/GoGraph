@@ -69,7 +69,7 @@ type DB struct {
 type Option func(*DB)
 
 // WithQuiesce supplies a callback that [DB.Close] uses to drain in-flight
-// writers before closing the WAL: the teardown runs the WAL close inside fn, so an in-flight [txn.Tx.Commit]/[txn.Tx.CommitWALOnly] finishes
+// writers before closing the WAL: the teardown runs the WAL close inside fn, so an in-flight [txn.Tx.Commit] finishes
 // (or a pending one starts and finishes) before the writer is flushed and
 // closed, and no commit can interleave between the flush and the close. Pass
 // [txn.Store.RunUnderCommitLock] — the store's single-writer commit lock is
@@ -99,10 +99,7 @@ func WithQuiesce(fn func(func() error) error) Option {
 // not be nil.
 //
 //	wlog, _ := wal.Open(walPath)
-//	st := txn.NewStoreWithOptions[string, float64](g, wlog, txn.Options[string, float64]{
-//		Codec:       txn.NewStringCodec(),
-//		WeightCodec: txn.NewFloat64WeightCodec(),
-//	})
+//	// st is the *txn.Store that commits through wlog.
 //	db := store.New(wlog, store.WithQuiesce(st.RunUnderCommitLock))
 //	defer db.Close()
 func New(w *wal.Writer, opts ...Option) *DB {

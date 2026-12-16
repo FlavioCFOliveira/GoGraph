@@ -260,11 +260,20 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 							_ = res.Close()
 						}
 						time.Sleep(time.Duration(rng.IntN(200)) * time.Microsecond)
-						if rng.IntN(2) == 0 {
+						switch {
+						case rng.IntN(2) == 0:
 							_ = tx.Rollback()
 							rolledBack.Add(1)
-						} else if tx.Commit() == nil {
+						case tx.Commit() == nil:
 							committed.Add(1)
+						default:
+							// A statement refused by a peer's write (first writer
+							// wins) poisons the transaction: Commit rolls it back
+							// and returns ErrTxPoisoned (task 3557). The Rollback
+							// is then a no-op; it keeps the worker correct for any
+							// other Commit failure.
+							_ = tx.Rollback()
+							rolledBack.Add(1)
 						}
 						continue
 					}
@@ -315,7 +324,7 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 
 // TestIndexCommitState_ConcurrentCreateChurnNeverDiverges is the churn test over
 // nodes created while the workload runs. A commit's applier takes no shard lock
-// for a node the transaction created ([lpg.CommitNodes.Private]), so this drives
+// for a node the transaction created (the deleted lpg.CommitNodes.Private), so this drives
 // exactly those commits — batched creates, some inside explicit transactions that
 // roll back — against writers that re-value, relabel and delete the freshly
 // created nodes of every writer, and asserts at every quiescent point that every

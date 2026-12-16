@@ -1,5 +1,7 @@
 # Design: withdrawing an aborted transaction
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records a design of the in-memory engine (`graph/lpg` version stores, `mvcc_abort_*.go`), which sprint 382 removed (D642). It does not describe the current code. An aborted transaction of the paged engine is rolled back through its undo records and purged as [`storage-format-v1.md`](storage-format-v1.md) §15.5 and §15.6 specify.
+
 **Task rmp #2318** · sprint 334 · 2026-08-04
 
 Status: **implemented.** `graph/lpg/mvcc_abort_reclaim.go`,

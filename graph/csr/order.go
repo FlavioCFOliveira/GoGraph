@@ -19,10 +19,10 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // audit reported, whose linear-scan column was ~6.5x too fast and in fact faster
 // than a Go scan can physically run. A per-source "is ordered" bit would buy a
 // branch at every probe site, a correctness obligation that every site consult
-// it, and a promotion rule that is incompatible with recovery determinism
-// (store/snapshot.ApplyCSRToGraph replays in bulk csr.bin order, a different
-// degree trajectory from the original interleaved writes, so a history-dependent
-// representation lets a snapshot drift). Ordering every run removes all three:
+// it, and a promotion rule that was incompatible with the previous engine's
+// recovery determinism (its snapshot restore replayed edges in bulk csr.bin
+// order, a different degree trajectory from the original interleaved writes).
+// Ordering every run removes all three:
 // "runs are ordered" is a flat invariant of every CSR this package builds.
 //
 // # Why the key is (destination, handle) and why the sort must be STABLE

@@ -75,13 +75,11 @@
 //
 // Persist and recover:
 //
-//   - [wal.Open] opens a write-ahead log for appending frames.
-//   - [snapshot.WriteSnapshotFull] writes a full CSR-plus-labels snapshot
-//     to a directory.
-//   - [recovery.Open] reconstructs a graph from a snapshot and its WAL.
-//   - [store.Open] reopens a store directory for writing in one call:
-//     recovery, the clean gate, the WAL open, and the transactional store
-//     built from the recovery result.
+//   - [store.Open] opens the paged store in a directory, creating it when the
+//     directory is absent or empty; crash recovery
+//     (store/recovery.RecoverPaged) runs before it returns. A store in the
+//     previous engine's snapshot + WAL format is refused with
+//     store.ErrLegacyFormat; cmd/gograph-migrate converts it.
 //
 // Serve the Bolt protocol:
 //

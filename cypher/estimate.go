@@ -44,9 +44,9 @@ const (
 	// truth.
 	estExact estSource = iota
 	// estBound is an UPPER BOUND that never under-counts: a label's live-node
-	// count read in O(1) as the raw index cardinality plus the MVCC churn the
-	// reclaimer has not yet caught up with ([lpg.Graph.LabelCountBound]). It is
-	// produced only when the exact O(1) count declines because history is live,
+	// count read in O(1). On the paged engine no such bound exists:
+	// [lpgLabelResolver.ResolveLabelCountBound] declines when the exact count
+	// declines. It is produced only when the exact O(1) count declines because history is live,
 	// and only for decisions that CHOOSE between result-identical plans (rmp
 	// #3010) — never for one whose correctness rests on the number.
 	//

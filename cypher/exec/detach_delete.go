@@ -191,9 +191,7 @@ func (op *DetachDelete) Next(out *Row) (bool, error) {
 	// sweep is O(degree) under the visibility barrier, so poll ctx.Err()
 	// every 4096 edges (canonical stride) to keep a high-degree DETACH
 	// DELETE interruptible. Returning an error here propagates out of
-	// Next; the surrounding write path (ApplyAtomically barrier +
-	// recoverWriteQueryPanic) rolls the transaction back and clears its writer
-	// registration.
+	// Next; the surrounding write path rolls the storage transaction back.
 
 	// Remove all outgoing edges in O(degree) via the bulk path.
 	if err := op.ctx.Err(); err != nil {

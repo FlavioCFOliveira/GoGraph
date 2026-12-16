@@ -11,7 +11,7 @@ package cypher_test
 //
 //  1. It took no write-write claim on n's adjacency, so it stepped over a
 //     concurrent transaction's in-flight append and WIPED the whole slot —
-//     [lpg.AdjList.RemoveAllEdgesFrom] publishes a nil entry, so the peer's
+//     the deleted lpg.AdjList.RemoveAllEdgesFrom publishes a nil entry, so the peer's
 //     uncommitted arc went with it. The peer's own rollback then had nothing
 //     left to withdraw.
 //  2. It journalled one undo inverse per out-edge BEFORE the removal and

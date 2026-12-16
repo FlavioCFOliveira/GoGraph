@@ -1291,12 +1291,10 @@ func (r *boltDrainRunner) commitPrefix(ctx context.Context) error {
 // one acknowledged name lives only in the WAL suffix that the teardown's WAL close
 // is responsible for.
 //
-// It matters because [boltDrainRunner.probeLoopAlive] triggers a REAL checkpoint:
-// [checkpoint.Checkpointer.Trigger] blocks until the checkpoint completes
-// (store/checkpoint/checkpoint.go:494-501, TriggerCtx's contract), publishing a
-// snapshot and truncating the WAL prefix. Without this commit every prefix name
-// would come back from that snapshot and the durability clause would say nothing
-// about the WAL at all.
+// It matters because [boltDrainRunner.probeLoopAlive] triggers a REAL
+// checkpoint, which flushes the data pages and lets the WAL prefix go. Without
+// this commit every prefix name would come back from the data files and the
+// durability clause would say nothing about the WAL at all.
 func (r *boltDrainRunner) commitWALSuffix(ctx context.Context) error {
 	c, err := r.dialReady(ctx)
 	if err != nil {

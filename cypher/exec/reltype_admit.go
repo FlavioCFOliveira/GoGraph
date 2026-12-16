@@ -22,8 +22,8 @@ package exec
 //
 // # The code space is the LabelID space
 //
-// A code is [lpg.EncodeSlotLabel]'s encoding of a relationship type's LabelID:
-// lid+1, with 0 reserved for "this slot carries no relationship type". Reusing
+// A code is a relationship type's LabelID encoded as lid+1, with 0 reserved for
+// "this slot carries no relationship type". Reusing
 // that encoding rather than inventing a private dictionary means the column speaks
 // the same language as the adjacency label column it is derived from, and it makes
 // the admission mask a bitmap over LabelID space — see [RelTypeMask].

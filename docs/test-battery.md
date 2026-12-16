@@ -542,7 +542,7 @@ func TestMyFamily_Rapid(t *testing.T) {
     rapid.Check(t, func(rt *rapid.T) {
         n := rapid.IntRange(1, 100).Draw(rt, "n")
         g := MyFamilyShape(n, 3)
-        if g.AdjList().Order() != uint64(n) { rt.Errorf(…) }
+        if got, err := g.Order(context.Background()); err != nil || got != uint64(n) { rt.Errorf(…) }
     })
 }
 ```

@@ -11,7 +11,7 @@ package sim
 //
 // ST1 (assert group-commit fsync coalescing) folds into ST2:
 // [durableCommitCrashScenario] drives [wal.Writer.SyncGroup] on EVERY durable
-// commit (adapter RunWrite -> RunInTx -> CommitWALOnly -> SyncGroup), and
+// commit (adapter RunWrite -> RunInTx -> storage commit -> SyncGroup), and
 // additionally exercises it under a concurrent mid-flight fsync fault and crash
 // recovery. What the DST adds over the store-layer tests in
 // store/wal/syncgroup_test.go and store/txn/group_commit_durability_test.go is

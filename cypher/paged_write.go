@@ -17,8 +17,9 @@ package cypher
 // An explicit transaction ([ExplicitTx]) holds one [paged.Tx] from BeginTx to
 // Commit or Rollback; every statement starts a new write sequence
 // ([paged.Tx.NextStatement]) so it sees the statements before it. A failed
-// statement poisons the transaction ([ErrTxPoisoned]): only Rollback, a
-// storage-level abort, is then allowed, so no statement savepoint is needed.
+// statement poisons the transaction ([ErrTxPoisoned]): it can only end in a
+// storage-level abort — Rollback, or Commit, which rolls it back (task 3557) —
+// so no statement savepoint is needed.
 //
 // No path here uses the closure undo log (cypher/undo.go), the UNIQUE
 // reservation journal (cypher/exec/constraint_journal.go) or the index buffer:

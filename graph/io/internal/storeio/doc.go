@@ -25,8 +25,7 @@
 // storeio owns no wire format: escaping, element shapes and record encodings
 // stay in the format packages. It reads the store only through store/kernel
 // cursors, the user-key map and the token store, and writes it only through
-// paged.Tx and bulk.Build. It never calls AdjList, Mapper, NodeIndex or
-// LoadEntry.
+// paged.Tx and bulk.Build. It never uses graph/adjlist or graph.Mapper.
 //
 // # Resources
 //
