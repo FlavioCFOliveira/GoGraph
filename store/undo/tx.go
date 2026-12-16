@@ -97,10 +97,21 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 		tx = new(Tx)
 	}
 	tx.s, tx.st, tx.txid, tx.stream = s, st, txid, uint16(si) //nolint:gosec // G115: si < len(streams) <= MaxStreams.
+	begun := false
+	defer func() {
+		if !begun {
+			// A panic while the TXHDR is appended (the store's metrics
+			// backend is called on that path): give the stream back, as on
+			// an error; the panic propagates (sprint 382 D653).
+			tx.Release()
+		}
+	}()
 	if err := tx.begin(ctx); err != nil {
+		begun = true // released below; the deferred release must not run twice
 		tx.Release()
 		return nil, err
 	}
+	begun = true
 	return tx, nil
 }
 
@@ -270,6 +281,13 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
 		return tx.linkPage(ctx, al)
 	})
+	if err == nil {
+		// Counted once the allocation is committed and the stream's state
+		// updated, outside the allocator's callback: a panic raised by the
+		// metrics backend leaves the allocator, the stream and the linked
+		// page consistent (sprint 382 D653).
+		metrics.IncCounter("undo.pages.allocated", 1)
+	}
 	return err
 }
 
@@ -1098,7 +1116,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = al.Page, seq, PageHeaderBytes, false
 	s.pagesInit.Add(1)
 	s.livePages.Add(1)
-	metrics.IncCounter("undo.pages.allocated", 1)
 	return nil
 }
 

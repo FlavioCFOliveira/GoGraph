@@ -181,6 +181,12 @@ func (t *WaitTable) YieldToHandoffs() {
 	}
 }
 
+// Handoffs returns the number of hand-off tokens owed now: waiters woken
+// with a hand-off whose next attempt has not yet run. A token never retired
+// makes every later bounded attempt yield for [BargeDeferLimit]; the count
+// is exported for observability and tests. Safe for concurrent use.
+func (t *WaitTable) Handoffs() int64 { return t.handoffs.Load() }
+
 // HandoffDone retires the hand-off token a woken waiter owes once its next
 // attempt has run (its claims are taken, or it was refused), on every path.
 func (t *WaitTable) HandoffDone() { t.handoffs.Add(-1) }

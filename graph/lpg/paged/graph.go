@@ -45,6 +45,20 @@ var (
 	ErrReadFailed = errors.New("paged: a read of the transaction failed; it cannot commit")
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
+	// ErrTxTooLarge reports a commit refused because the transaction's
+	// COMMIT record does not fit the WAL buffer (sprint 382 D654). The record
+	// carries one 32-byte count delta per distinct counter the transaction
+	// changed — node counts per label, relationship counts per type and per
+	// (label, type, label) triple, degree sums, and the degree of every dense
+	// node it connected — and its WAL space is taken before the commit
+	// latches its TXHDR, from at most half of [Options.WALBufferBytes]. With
+	// one record credit ([wal.MaxWriteRecordBytes] plus a frame header)
+	// reserved besides, the limit is about (WALBufferBytes/2 − 49 468)/32
+	// count deltas: 260 598 with the 16 MiB default. The transaction is
+	// rolled back and the store stays usable; a larger WALBufferBytes, up to
+	// [wal.MaxBufferBytes], raises the limit, as does splitting the work into
+	// smaller transactions. The error also wraps [wal.ErrCreditsTooLarge].
+	ErrTxTooLarge = errors.New("paged: transaction too large to commit: its COMMIT record exceeds half of the WAL buffer")
 )
 
 // DefaultRelType is the relationship type of the edges graph.GraphV2's
@@ -631,10 +645,7 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 	for attempt := 0; ; attempt++ {
 		// The attempt consumes the inherited queue (WaitTable.Enter or
 		// HandOff); a woken waiter owes its hand-off token once it has run.
-		ts, err := g.attempt(ctx, fn, inherited)
-		if woken {
-			g.c.Waits.HandoffDone()
-		}
+		ts, err := g.attemptOwing(ctx, fn, inherited, woken)
 		if err == nil || ts != 0 {
 			// Committed: a schema-apply error after the publish is returned
 			// with the timestamp, never re-run. The commit is returned only
@@ -673,6 +684,18 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 			}
 		}
 	}
+}
+
+// attemptOwing is [Graph.attempt] for a waiter woken with a hand-off token
+// (woken): the token is retired once the attempt has run, from a defer, so
+// an attempt that panics — the commit path calls the store's metrics
+// backend (sprint 382 D653) — does not leave it owed, which would make every
+// later Update yield to a hand-off that never comes.
+func (g *Graph[N, W]) attemptOwing(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue, woken bool) (uint64, error) {
+	if woken {
+		defer g.c.Waits.HandoffDone()
+	}
+	return g.attempt(ctx, fn, inherited)
 }
 
 // attempt runs fn once in a fresh bounded transaction and commits it, or

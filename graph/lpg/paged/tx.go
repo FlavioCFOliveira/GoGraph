@@ -241,6 +241,17 @@ func (t *Tx[N, W]) checkUsable(ctx context.Context) error {
 	return t.g.usable()
 }
 
+// abortEmpty ends txid, whose undo begin failed so that nothing was stamped,
+// as an empty abort: the commit-status entry becomes ABORTED, which gives its
+// stream back, and the transaction leaves the wait table.
+func (t *Tx[N, W]) abortEmpty(txid uint64) error {
+	g := t.g
+	aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
+	g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
+	t.leaveWaits(txid)
+	return aerr
+}
+
 // ensureWriter makes the transaction a writer at its first write: it mints
 // the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table
 // when bounded (before the first stamp reaches a page), binds the claim state
@@ -270,12 +281,20 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 		g.c.Waits.Enter(txid, t.inherited)
 		t.inherited, t.entered = mvcc.WaitQueue{}, true
 	}
+	begun := false
+	defer func() {
+		if !begun {
+			// The undo begin panicked (the store's metrics backend is called
+			// on its path, sprint 382 D653): settled as its error below. The
+			// panic propagates; an abort error is the store's own failure,
+			// reported by its next use.
+			_ = t.abortEmpty(txid)
+		}
+	}()
 	utx, err := g.c.Undo.Begin(ctx, txid)
+	begun = true
 	if err != nil {
-		// Nothing was stamped: give the stream back as an empty abort.
-		aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
-		g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
-		t.leaveWaits(txid)
+		aerr := t.abortEmpty(txid)
 		return g.stopIfFatal(errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr))
 	}
 	t.txid.Store(txid)
@@ -345,7 +364,9 @@ func (t *Tx[N, W]) leaveWaits(txid uint64) {
 // frontier — and release the stream. A transaction that wrote nothing only
 // releases its snapshot. A durability failure fail-stops the store: the
 // commit is neither published nor rolled back, and every later operation is
-// refused with an error wrapping pagefile.ErrStoreUnavailable.
+// refused with an error wrapping pagefile.ErrStoreUnavailable. A transaction
+// whose COMMIT record does not fit half of the WAL buffer is refused with
+// [ErrTxTooLarge] and rolled back; the store stays usable (D654).
 //
 // The transaction ends whatever Commit returns. [Tx.CommitTS] is Commit
 // reporting the commit timestamp.
@@ -442,6 +463,10 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if err != nil {
 		stage = commitPublished // settled here; a later panic has nothing to settle
 		g.c.Clock.AbandonCommit(t.info, ts)
+		if errors.Is(err, wal.ErrCreditsTooLarge) {
+			// Refused before the TXHDR was touched: nothing was logged (D654).
+			err = fmt.Errorf("%w: %w", ErrTxTooLarge, err)
+		}
 		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
 	}
 	stage = commitSyncing

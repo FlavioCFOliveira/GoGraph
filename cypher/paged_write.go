@@ -307,6 +307,14 @@ func (e *Engine) runPagedAttempts(
 			return at, err
 		}
 	}
+	observed := false
+	if sess != nil {
+		defer func() {
+			if !observed { // UpdateTS panicked; its commit may have published (D653)
+				sess.Observe(pg.Components().Clock.Allocated())
+			}
+		}()
+	}
 	ts, err := pg.UpdateTS(ctx, func(tx *paged.Tx[string, float64]) (ferr error) {
 		at.discard()
 		defer func() {
@@ -349,6 +357,7 @@ func (e *Engine) runPagedAttempts(
 		// A published commit is recorded even when an error follows it.
 		sess.Observe(ts)
 	}
+	observed = true
 	return at, err
 }
 
@@ -500,6 +509,11 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 		if r := recover(); r != nil {
 			if !ended {
 				_ = p.tx.Rollback(ctx) // converting the panic; the transaction must not stay open
+			} else if tx.sess != nil {
+				// The storage commit panicked and returned no timestamp; it
+				// may have published (D653). Every commit allocated so far
+				// covers it, so the session keeps read-your-own-writes.
+				tx.sess.Observe(p.pg.Components().Clock.Allocated())
 			}
 			convertQueryPanic(r, &err, "cypher.ExplicitTx.finish", "cypher.ExplicitTx.finish.panics")
 		}
