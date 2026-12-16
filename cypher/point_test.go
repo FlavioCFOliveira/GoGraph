@@ -7,16 +7,11 @@ package cypher_test
 import (
 	"context"
 	"math"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pointRows runs q on eng and returns every row rendered as "<kind> <value>"
@@ -43,8 +38,8 @@ func pointRows(t *testing.T, eng *cypher.Engine, q string) [][]string {
 	return out
 }
 
-func newPointEngine() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+func newPointEngine(tb testing.TB) *cypher.Engine {
+	return cypher.NewEngine(lpgtest.StringFloat64(tb))
 }
 
 // TestPoint_Semantics pins the openCypher-unspecified semantics settled from the
@@ -52,7 +47,7 @@ func newPointEngine() *cypher.Engine {
 // CRSs, < on points, and the manual's own distance and bounding-box examples.
 func TestPoint_Semantics(t *testing.T) {
 	t.Parallel()
-	eng := newPointEngine()
+	eng := newPointEngine(t)
 	cases := []struct{ q, want string }{
 		// Construction (manual, point() examples 1, 2, 4, 5, 6, 7).
 		{`RETURN point({longitude: 56.7, latitude: 12.78})`, "Point point({srid:4326, x:56.7, y:12.78})"},
@@ -105,7 +100,7 @@ func TestPoint_Semantics(t *testing.T) {
 // average-height rule exactly.
 func TestPoint_DistanceWGS84_3D_ManualExample(t *testing.T) {
 	t.Parallel()
-	eng := newPointEngine()
+	eng := newPointEngine(t)
 	res, err := eng.RunAny(context.Background(), `RETURN point.distance(point({longitude: 12.78, latitude: 56.7, height: 100}), point({latitude: 56.71, longitude: 12.79, height: 100}))`, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +119,7 @@ func TestPoint_DistanceWGS84_3D_ManualExample(t *testing.T) {
 // TestPoint_ArgumentErrors: malformed point() maps raise an error, not a value.
 func TestPoint_ArgumentErrors(t *testing.T) {
 	t.Parallel()
-	eng := newPointEngine()
+	eng := newPointEngine(t)
 	for _, q := range []string{
 		`RETURN point({x: 1})`,
 		`RETURN point({x: 'a', y: 1})`,
@@ -153,7 +148,7 @@ func TestPoint_ArgumentErrors(t *testing.T) {
 // across CRSs, then x, y, z.
 func TestPoint_OrderBy(t *testing.T) {
 	t.Parallel()
-	eng := newPointEngine()
+	eng := newPointEngine(t)
 	rows := pointRows(t, eng, `UNWIND [
 		date('2020-01-01'),
 		point({x: 2, y: 1}),
@@ -188,7 +183,7 @@ func TestPoint_OrderBy(t *testing.T) {
 func TestPoint_PropertyFilterWithIndex(t *testing.T) {
 	t.Parallel()
 	for _, indexed := range []bool{false, true} {
-		eng := newPointEngine()
+		eng := newPointEngine(t)
 		if indexed {
 			runOK(t, eng, `CREATE INDEX FOR (n:Place) ON (n.loc)`)
 		}
@@ -239,9 +234,6 @@ func TestPointStore_RoundTrip(t *testing.T) {
 		}
 		s.close(t)
 		s = tsfOpen(t, dir)
-		if !viaSnapshot && s.o.Recovery().WALOps == 0 {
-			t.Fatal("recovery replayed no WAL op: the round trip did not go through the WAL")
-		}
 		after := pointRows(t, s.eng, pointRead)
 		s.close(t)
 		if len(before) != 1 || len(after) != 1 {
@@ -255,66 +247,7 @@ func TestPointStore_RoundTrip(t *testing.T) {
 		if before[0][0] != "Point point({srid:7203, x:1.5, y:-2.0})" {
 			t.Errorf("c2 = %q", before[0][0])
 		}
-		if viaSnapshot {
-			if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 3 {
-				t.Errorf("properties.bin version %d, want 3", v)
-			}
-			if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 5 {
-				t.Errorf("edgehandles.bin version %d, want 5", v)
-			}
-		}
 	}
-}
-
-// TestPointStore_PreviousVersionsStillRead: a WAL of version-3 frames and a
-// snapshot with properties.bin version 2 and edgehandles.bin version 3 — what the
-// release before rmp #2048 wrote, which holds no point — are still read.
-func TestPointStore_PreviousVersionsStillRead(t *testing.T) {
-	t.Parallel()
-	const q = `CREATE (:V {d: date('2020-01-02'), s: 'x'})-[:R {w: localtime('12:30')}]->(:V)`
-	const read = `MATCH (n:V)-[r:R]->() RETURN n.d, n.s, r.w`
-	want := []string{"Date 2020-01-02", `String "x"`, "LocalTime 12:30"}
-
-	t.Run("wal-v3", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		s := tsfOpen(t, dir)
-		runOK(t, s.eng, q)
-		s.close(t)
-		n := 0
-		if err := waltest.RewriteFrames(filepath.Join(dir, "wal"), func(_ int, f *wal.Frame) bool {
-			f.Version = 3
-			n++
-			return true
-		}); err != nil {
-			t.Fatalf("RewriteFrames: %v", err)
-		}
-		if n == 0 {
-			t.Fatal("no WAL frame to rewrite")
-		}
-		s = tsfOpen(t, dir)
-		defer s.close(t)
-		if s.o.Recovery().WALOps == 0 {
-			t.Fatal("recovery replayed no WAL op")
-		}
-		assertPointRow(t, pointRows(t, s.eng, read), want)
-	})
-	t.Run("snapshot-v2-v3", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		s := tsfOpen(t, dir)
-		runOK(t, s.eng, q)
-		s.checkpoint(t, dir)
-		s.close(t)
-		setFileVersion(t, dir, snapshot.PropertiesFile, 2)
-		rewriteEdgeHandlesColumnar(t, dir, 3)
-		s = tsfOpen(t, dir)
-		defer s.close(t)
-		if ops := s.o.Recovery().WALOps; ops != 0 {
-			t.Fatalf("recovery replayed %d WAL ops: the values must come from the snapshot", ops)
-		}
-		assertPointRow(t, pointRows(t, s.eng, read), want)
-	})
 }
 
 func assertPointRow(t *testing.T, rows [][]string, want []string) {

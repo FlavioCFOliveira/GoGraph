@@ -97,7 +97,7 @@ type segListing struct {
 // listSegments enumerates and validates the segments of walPath against the
 // control file c: headers, store id, names and consecutive numbering, and the
 // position of each segment's first frame.
-func listSegments(fsys LogFS, walPath string, c Control) (segListing, error) {
+func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segListing, error) {
 	var out segListing
 	names, err := fsys.ReadDir(SegmentDir(walPath))
 	if errors.Is(err, os.ErrNotExist) {
@@ -115,7 +115,7 @@ func listSegments(fsys LogFS, walPath string, c Control) (segListing, error) {
 	slices.Sort(nos)
 	for _, no := range nos {
 		path := SegmentPath(walPath, no)
-		e, hdrOK, err := probeSegment(fsys, path, no, c.StoreID)
+		e, hdrOK, err := probeSegment(fsys, path, no, c.StoreID, fam)
 		if err != nil {
 			return out, err
 		}
@@ -155,6 +155,17 @@ func listSegments(fsys LogFS, walPath string, c Control) (segListing, error) {
 	case start >= 0:
 	case framed:
 		return out, fmt.Errorf("%w: no retained segment holds position %d", ErrSegmentGap, or)
+	case fam == familyPaged && c.Flags&ControlPrefixTruncated != 0:
+		// A paged log whose control file names a checkpoint keeps that
+		// checkpoint's CHECKPOINT record, at or after its redo position, in
+		// a retained segment: a store creation checkpoints before its commit
+		// point, and a checkpoint reclaims only the segments below the one
+		// holding its redo position. No frame at all means the segments
+		// holding them, and every acknowledged commit after them, are gone;
+		// opening an empty log over them would lose those commits silently
+		// (storage format §3.3: lost data is corruption).
+		return out, fmt.Errorf("%w: no retained segment holds a frame, but the control file names checkpoint redo position %d",
+			ErrSegmentGap, c.CheckpointRedoPos)
 	default:
 		start = 0
 	}
@@ -165,9 +176,10 @@ func listSegments(fsys LogFS, walPath string, c Control) (segListing, error) {
 	return out, nil
 }
 
-// probeSegment reads one segment's header and first frame. hdrOK is false for
-// an unfinished spare (a short or invalid header with no byte after it).
-func probeSegment(fsys LogFS, path string, no, storeID uint64) (e segEntry, hdrOK bool, err error) {
+// probeSegment reads one segment's header and first frame, decoding the frame
+// in family fam. hdrOK is false for an unfinished spare (a short or invalid
+// header with no byte after it).
+func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) (e segEntry, hdrOK bool, err error) {
 	rc, err := fsys.Open(path)
 	if err != nil {
 		return e, false, fmt.Errorf("wal: open segment %q: %w", path, err)
@@ -199,7 +211,7 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64) (e segEntry, hdrO
 	if _, perr := br.Peek(1); perr != nil {
 		return e, true, nil
 	}
-	f, derr := Decode(br)
+	f, derr := decodeFrame(br, fam)
 	switch {
 	case derr == nil:
 		if f.Version < PositionedVersion {
@@ -224,6 +236,11 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64) (e segEntry, hdrO
 // one holding the oldest retained position, and the legacy single-file log.
 // It validates every frame's CRC, store id, position and prev-link.
 //
+// A Log opened by [OpenLog] or [OpenLogFS] reads the current engine's frames
+// (versions up to [CurrentVersion]); one opened with [LogOptions.FrameVersion]
+// set to [PagedVersion] reads only v5 frames and stops at any other version
+// with [ErrUnsupportedVersion].
+//
 // A Log is not safe for concurrent use; open one per goroutine.
 type Log struct {
 	fsys    LogFS
@@ -231,6 +248,7 @@ type Log struct {
 	ctl     Control
 	hasCtl  bool
 	list    segListing
+	fam     frameFamily
 
 	tailErr      error
 	end          int64
@@ -255,7 +273,51 @@ func OpenLog(walPath string) (*Log, error) { return OpenLogFS(osLogFS{}, walPath
 // file nor segments returns a Log whose [Log.Control] reports false: a store
 // written only in the legacy single-file format.
 func OpenLogFS(fsys LogFS, walPath string) (*Log, error) {
-	l := &Log{fsys: fsys, walPath: walPath, lastFramePos: -1}
+	return openLogFS(fsys, walPath, familyCurrent)
+}
+
+// LogOptions configures [OpenLogWithOptions] and [OpenLogFSWithOptions]. It is
+// a plain configuration value, safe for concurrent reads.
+type LogOptions struct {
+	// FrameVersion selects the frame versions the Log accepts: 0 or
+	// [CurrentVersion] reads the current engine's log (versions up to
+	// [CurrentVersion]), exactly as [OpenLogFS]; [PagedVersion] reads only v5
+	// frames. Any other value is refused with [ErrUnsupportedVersion].
+	FrameVersion uint16
+}
+
+// frameVersionFamily validates a configured frame version (0 meaning
+// [CurrentVersion]) and returns its family.
+func frameVersionFamily(v uint16) (frameFamily, error) {
+	switch v {
+	case 0, CurrentVersion:
+		return familyCurrent, nil
+	case PagedVersion:
+		return familyPaged, nil
+	default:
+		return familyCurrent, fmt.Errorf("%w: frame version %d is not selectable (want %d or %d)", ErrUnsupportedVersion, v, CurrentVersion, PagedVersion)
+	}
+}
+
+// OpenLogWithOptions is [OpenLogFSWithOptions] on the operating-system
+// filesystem.
+func OpenLogWithOptions(walPath string, opts LogOptions) (*Log, error) {
+	return OpenLogFSWithOptions(osLogFS{}, walPath, opts)
+}
+
+// OpenLogFSWithOptions is [OpenLogFS] with the frame version selected by opts:
+// the paged engine opens its log with [PagedVersion].
+func OpenLogFSWithOptions(fsys LogFS, walPath string, opts LogOptions) (*Log, error) {
+	fam, err := frameVersionFamily(opts.FrameVersion)
+	if err != nil {
+		return nil, err
+	}
+	return openLogFS(fsys, walPath, fam)
+}
+
+// openLogFS is the body of [OpenLogFS] and [OpenLogFSWithOptions].
+func openLogFS(fsys LogFS, walPath string, fam frameFamily) (*Log, error) {
+	l := &Log{fsys: fsys, walPath: walPath, lastFramePos: -1, fam: fam}
 	c, ok, err := readControl(fsys, walPath)
 	if err != nil {
 		return nil, err
@@ -272,8 +334,11 @@ func OpenLogFS(fsys LogFS, walPath string) (*Log, error) {
 		}
 		return l, nil
 	}
+	if err := checkControlEngine(c.Version, fam); err != nil {
+		return nil, err
+	}
 	l.ctl, l.hasCtl = c, true
-	l.list, err = listSegments(fsys, walPath, c)
+	l.list, err = listSegments(fsys, walPath, c, fam)
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +450,7 @@ func (l *Log) streamSegment(s segEntry, isLast bool, or int64, expected *int64, 
 			l.tailErr = perr
 			return false
 		}
-		f, derr := Decode(br)
+		f, derr := decodeFrame(br, l.fam)
 		if derr != nil {
 			if errors.Is(derr, ErrTornFrame) && !isLast {
 				derr = fmt.Errorf("%w: segment %d", ErrTornSegment, s.no)

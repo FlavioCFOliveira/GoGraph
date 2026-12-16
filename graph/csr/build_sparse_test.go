@@ -2,7 +2,7 @@ package csr_test
 
 // build_sparse_test.go — regression gate for rmp #3151: the CSR builders must
 // produce exactly the same snapshot over a SPARSE node-id space (few live nodes,
-// a highest id far above them, holes that were never born, tombstoned nodes with
+// a highest id far above them, holes that were never born, dead nodes with
 // ghost arcs) as an independent oracle that visits every id the way the
 // pre-#3151 builders did. The #3151 builders skip ids without adjacency before
 // the liveness predicate and fill the reverse offsets in place, so this file
@@ -17,7 +17,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // sparseKey names the i-th node of the sparse fixtures.
@@ -33,19 +32,22 @@ func raiseAllShards(m *graph.Mapper[string], next uint64) {
 	}
 }
 
-// buildSparseGraph returns a graph shaped like the internal/sim crash-restart
-// graphs: live nodes (minus the tombstoned ones) spread over three
-// id bands separated by hole gaps, so MaxNodeID is 131*256 = 33,536 while
-// fewer than live ids are populated. Edges are deterministic, include
-// parallel arcs and self-loops, and some touch nodes tombstoned afterwards
-// (RemoveNode keeps their arcs, so the builders must filter them).
-func buildSparseGraph(tb testing.TB, live int) *lpg.Graph[string, float64] {
+// buildSparseGraph returns an adjacency list shaped like the internal/sim
+// crash-restart graphs: live nodes spread over three id bands separated by
+// hole gaps, so MaxNodeID is 131*256 = 33,536 while few ids are populated,
+// and a liveness filter that reports dead the nodes a tombstone-only removal
+// would have left with their arcs (every ninth from 2). Edges are
+// deterministic and include parallel arcs and self-loops, and some touch the
+// dead nodes, so the builders must filter them. It is stated on the adjacency
+// list directly: the in-memory engine whose tombstones produced this shape is
+// gone (task 3532).
+func buildSparseGraph(tb testing.TB, live int) (*adjlist.AdjList[string, float64], func(graph.NodeID) bool) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	m := g.AdjList().Mapper()
+	a := adjlist.New[string, float64](adjlist.Config{})
+	m := a.Mapper()
 	addBand := func(from, to int) {
 		for i := from; i < to; i++ {
-			if err := g.AddNode(sparseKey(i)); err != nil {
+			if err := a.AddNode(sparseKey(i)); err != nil {
 				tb.Fatalf("AddNode %s: %v", sparseKey(i), err)
 			}
 		}
@@ -59,23 +61,26 @@ func buildSparseGraph(tb testing.TB, live int) *lpg.Graph[string, float64] {
 	for i := 0; i < live; i++ {
 		for _, d := range []int{1, 7, 31} {
 			j := (i*13 + d) % live
-			if err := g.AddEdge(sparseKey(i), sparseKey(j), float64(i*100+j)); err != nil {
+			if err := a.AddEdge(sparseKey(i), sparseKey(j), float64(i*100+j)); err != nil {
 				tb.Fatalf("AddEdge %d->%d: %v", i, j, err)
 			}
 		}
 	}
 	// A parallel arc and a self-loop, so runs with equal destinations exist.
 	for _, e := range [][2]int{{3, 4}, {3, 4}, {5, 5}} {
-		if err := g.AddEdge(sparseKey(e[0]), sparseKey(e[1]), 0.5); err != nil {
+		if err := a.AddEdge(sparseKey(e[0]), sparseKey(e[1]), 0.5); err != nil {
 			tb.Fatalf("AddEdge %v: %v", e, err)
 		}
 	}
+	dead := map[graph.NodeID]bool{}
 	for i := 2; i < live; i += 9 {
-		if err := g.RemoveNode(sparseKey(i)); err != nil {
-			tb.Fatalf("RemoveNode %s: %v", sparseKey(i), err)
+		id, ok := m.Lookup(sparseKey(i))
+		if !ok {
+			tb.Fatalf("%s is not interned", sparseKey(i))
 		}
+		dead[id] = true
 	}
-	return g
+	return a, func(id graph.NodeID) bool { return !dead[id] }
 }
 
 // entryFunc resolves one node's adjacency entry at the instant under test.
@@ -208,84 +213,22 @@ func assertArrays(tb testing.TB, what string, c *csr.CSR[float64],
 	}
 }
 
-// TestBuild_SparseIDSpace_MatchesOracle_3151 checks every builder over a sparse
-// id space, at the present instant and at an MVCC snapshot taken before a
-// second wave of writes (new arcs, a node born after the snapshot, and further
-// tombstones), so the AsOf build must still describe the snapshot's instant.
+// TestBuild_SparseIDSpace_MatchesOracle_3151 checks the live and raw builders
+// over a sparse id space against the oracle. The snapshot (AsOf) case read the
+// versioned adjacency entries the deleted in-memory engine kept; it retired
+// with that engine (task 3532).
 func TestBuild_SparseIDSpace_MatchesOracle_3151(t *testing.T) {
 	t.Parallel()
 	const live = 80
-	g := buildSparseGraph(t, live)
-	adj := g.AdjList()
+	adj, liveFn := buildSparseGraph(t, live)
 	if got, want := uint64(adj.MaxNodeID()), uint64(131*256); got != want {
 		t.Fatalf("MaxNodeID = %d, want %d: the fixture is not sparse as intended", got, want)
 	}
-
-	snap := g.BeginRead()
-	if snap == nil {
-		t.Fatal("BeginRead returned nil: MVCC is disarmed, so the AsOf case proves nothing")
-	}
-	defer g.EndRead(snap)
-	snapLive := g.ReadAt(snap).LiveNodeFilter()
-	if snapLive == nil {
-		t.Fatal("snapshot live filter is nil: the fixture holds tombstones, so the filtered path is not exercised")
-	}
-	// Expected AsOf arrays are computed BEFORE the second wave, from the
-	// present, which equals the snapshot's instant at this point.
 	presentEntry := func(id graph.NodeID) ([]graph.NodeID, []float64, []uint64) { return adj.LoadEntryH(id) }
-	wantV, wantE, wantW, wantH := oracleCSR(adj, presentEntry, g.LiveNodeFilter())
-
-	// Second wave, after the snapshot: a node born in a fresh band, arcs to and
-	// from it, an arc between old nodes, and more tombstones.
-	raiseAllShards(adj.Mapper(), 140)
-	if err := g.AddNode("late"); err != nil {
-		t.Fatalf("AddNode late: %v", err)
-	}
-	for _, e := range [][2]string{{"late", sparseKey(0)}, {sparseKey(1), "late"}, {sparseKey(0), sparseKey(1)}} {
-		if err := g.AddEdge(e[0], e[1], 9); err != nil {
-			t.Fatalf("AddEdge %v: %v", e, err)
-		}
-	}
-	for _, k := range []string{sparseKey(0), sparseKey(live - 1)} {
-		if err := g.RemoveNode(k); err != nil {
-			t.Fatalf("RemoveNode %s: %v", k, err)
-		}
-	}
-
-	t.Run("AsOf", func(t *testing.T) {
-		got := csr.BuildFromAdjListAsOf(adj, snapLive, snap.StartTS(), snap.TxID())
-		// The snapshot keeps the pre-wave id span: its offsets cover the
-		// CURRENT MaxNodeID (the builder sizes by it), so extend the expected
-		// offsets with the final total for the ids born after the snapshot.
-		ext := make([]uint64, uint64(adj.MaxNodeID())+1)
-		copy(ext, wantV)
-		for i := len(wantV); i < len(ext); i++ {
-			ext[i] = wantV[len(wantV)-1]
-		}
-		assertArrays(t, "AsOf", got, ext, wantE, wantW, wantH)
-		// The second wave must have moved the present away from the snapshot,
-		// or the AsOf case would not distinguish the two instants.
-		if now := csr.BuildFromAdjListLive(adj, g.LiveNodeFilter()); slices.Equal(now.EdgesSlice(), got.EdgesSlice()) {
-			t.Fatal("present and snapshot builds are equal: the second wave did not change the visible topology")
-		}
-		// And against the oracle reading the snapshot directly.
-		asOfEntry := func(id graph.NodeID) ([]graph.NodeID, []float64, []uint64) {
-			ev := adj.EntryViewAsOf(id, snap.StartTS(), snap.TxID())
-			return ev.Neighbours, ev.Weights, ev.Handles
-		}
-		v2, e2, w2, h2 := oracleCSR(adj, asOfEntry, snapLive)
-		assertArrays(t, "AsOf vs snapshot oracle", got, v2, e2, w2, h2)
-		rv, re, rw, rh := oracleReverse(got)
-		assertArrays(t, "AsOf reverse", got.BuildReverse(), rv, re, rw, rh)
-	})
 
 	t.Run("Live", func(t *testing.T) {
-		live := g.LiveNodeFilter()
-		if live == nil {
-			t.Fatal("present live filter is nil: the fixture holds tombstones")
-		}
-		got := csr.BuildFromAdjListLive(adj, live)
-		v, e, w, h := oracleCSR(adj, presentEntry, live)
+		got := csr.BuildFromAdjListLive(adj, liveFn)
+		v, e, w, h := oracleCSR(adj, presentEntry, liveFn)
 		assertArrays(t, "Live", got, v, e, w, h)
 		rv, re, rw, rh := oracleReverse(got)
 		assertArrays(t, "Live reverse", got.BuildReverse(), rv, re, rw, rh)
@@ -300,32 +243,16 @@ func TestBuild_SparseIDSpace_MatchesOracle_3151(t *testing.T) {
 	})
 }
 
-// BenchmarkBuild_SparseIDSpace_3151 measures the builds the cypher read path
-// pays per uncached CSR pair (forward AsOf build plus BuildReverse) on the
-// internal/sim crash-restart shape: 80 interned nodes, MaxNodeID 33,536. Run it
-// with GOGRAPH_FSYNC_LATENCY=off; it performs no I/O.
+// BenchmarkBuild_SparseIDSpace_3151 measures the live, raw and reverse builds
+// on the internal/sim crash-restart shape: 80 interned nodes, MaxNodeID
+// 33,536. Run it with GOGRAPH_FSYNC_LATENCY=off; it performs no I/O.
 func BenchmarkBuild_SparseIDSpace_3151(b *testing.B) {
-	g := buildSparseGraph(b, 80)
-	adj := g.AdjList()
-	snap := g.BeginRead()
-	if snap == nil {
-		b.Fatal("BeginRead returned nil: MVCC is disarmed")
-	}
-	defer g.EndRead(snap)
-	snapLive := g.ReadAt(snap).LiveNodeFilter()
-	presentLive := g.LiveNodeFilter()
+	adj, liveFn := buildSparseGraph(b, 80)
 
-	b.Run("AsOfPair", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			fwd := csr.BuildFromAdjListAsOf(adj, snapLive, snap.StartTS(), snap.TxID())
-			_ = fwd.BuildReverse()
-		}
-	})
 	b.Run("Live", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = csr.BuildFromAdjListLive(adj, presentLive)
+			_ = csr.BuildFromAdjListLive(adj, liveFn)
 		}
 	})
 	b.Run("Raw", func(b *testing.B) {

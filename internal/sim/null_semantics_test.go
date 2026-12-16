@@ -5,8 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildNullSemanticsFixture creates a hand-analysable NULL-semantics graph in
@@ -16,7 +15,7 @@ import (
 // and a4→a1 (aged-to-aged, invisible to the OPTIONAL MATCH probe).
 func buildNullSemanticsFixture(t *testing.T) (*EngineAdapter, *GraphOracle) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	a := NewEngineAdapter(cypher.NewEngine(g))
 	o := NewGraphOracle()
 	ctx := context.Background()

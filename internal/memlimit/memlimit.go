@@ -95,6 +95,29 @@ func Available() (int64, bool) {
 	return cached, found
 }
 
+// Remaining returns the bound [Available] reports minus reserved bytes held
+// outside the Go heap, and whether a bound was found at all.
+//
+// A store with a page cache passes its fixed arena size (sprint 382 D17a): the
+// arena is an anonymous mapping, so neither the Go runtime nor GOMEMLIMIT sees it,
+// yet it occupies the same process memory the ceilings derived from [Available]
+// assume to be free. Subtracting it can only LOWER a derived ceiling, never raise
+// one, which keeps the direction rule of rmp #2421. A non-positive reserved
+// leaves the bound unchanged; a reservation at or above the bound yields 0 with
+// ok true, so the caller sees "no memory left" rather than "no bound known".
+//
+// Safe for concurrent use.
+func Remaining(reserved int64) (int64, bool) {
+	avail, ok := Available()
+	if !ok {
+		return 0, false
+	}
+	if reserved <= 0 {
+		return avail, true
+	}
+	return max(avail-reserved, 0), true
+}
+
 // resolve performs the one-time lookup. Split out so the tests can exercise the
 // parsing without the sync.Once.
 func resolve() (int64, bool) {

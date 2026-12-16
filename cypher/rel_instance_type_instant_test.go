@@ -16,8 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete drives both directions of
@@ -64,7 +63,7 @@ func TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete(t *testing.T) {
 		},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			defer func() {
 				if err := eng.Close(); err != nil {

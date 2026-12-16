@@ -14,8 +14,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildTieGraph builds a graph holding tieFirst, then 118 fillers from filler(i),
@@ -23,7 +23,7 @@ import (
 // by the caller.
 func buildTieGraph(t *testing.T, tieFirst, tieLast lpg.PropertyValue, filler func(i int) lpg.PropertyValue) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	addAggNode(t, g, "tie_first", tieFirst, 0)
 	for i := 1; i <= 118; i++ {
 		addAggNode(t, g, fmt.Sprintf("fill%d", i), filler(i), int64(i%3))

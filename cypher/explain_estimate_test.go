@@ -23,8 +23,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // planLineContaining returns the first line of a rendered plan that contains sub,
@@ -163,7 +163,7 @@ func TestExplainEstimate_RangeStatsWithError(t *testing.T) {
 // store is maintained. The assertion is robust to the anchor-swap peephole:
 // D(Person,KNOWS,Out) == D(Person,KNOWS,In) == 3 for this symmetric fixture.
 func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ctx := context.Background()
 	if _, err := e.RunInTx(ctx, `CREATE (a:Person {n:'a'}), (b:Person {n:'b'}),
@@ -189,7 +189,7 @@ func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
 // fires and the leaf is rendered.
 func TestExplainEstimate_RangeSeekLeafExact(t *testing.T) {
 	const n = 1100
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("i%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -295,7 +295,7 @@ func TestExplainEstimate_LazyCollectorNilUntilRefresh(t *testing.T) {
 		t.Fatalf("fresh engine collector = %p, want nil (lazy: unallocated until first RefreshStatistics)", c)
 	}
 	// The write-path resolver reports absence, and lookupStats tolerates it.
-	if got := statsTestSource(e).Statistics(); got != nil {
+	if got := statsTestSource(t, e).Statistics(); got != nil {
 		t.Errorf("resolver Statistics() over a stats-free engine = %p, want nil", got)
 	}
 

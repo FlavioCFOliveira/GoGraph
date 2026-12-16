@@ -17,7 +17,7 @@ import "testing"
 // Graph: a->b->c plus a direct a->c (length-1) edge. Unconstrained shortest
 // a->c is the direct edge (length 1); the length-2 path a->b->c also exists.
 func TestShortestPath_WherePathPredicate_ExhaustiveFallback(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`, `CREATE (c:N {k:2})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`,
@@ -61,7 +61,7 @@ func TestShortestPath_WherePathPredicate_ExhaustiveFallback(t *testing.T) {
 // a->d: unconstrained shortest is the direct length-1 edge; WHERE length(p) > 1
 // must return BOTH length-2 paths a->b->d and a->c->d.
 func TestAllShortestPaths_WherePathPredicate_ExhaustiveFallback(t *testing.T) {
-	eng := scNewEng(true)
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`, `CREATE (c:N {k:2})`, `CREATE (d:N {k:3})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`,

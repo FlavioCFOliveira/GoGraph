@@ -36,12 +36,10 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // writeGateBackstop bounds the wait for a write that does not honour its context,
@@ -115,22 +113,24 @@ func TestAutocommitWrite_HonoursDeadlineBehindHeldSchemaGate(t *testing.T) {
 				var (
 					e   *Engine
 					dir string
-					w   *wal.Writer
+					o   *store.Opened[string, float64]
 				)
-				g := lpg.New[string, float64](adjlist.Config{})
-				if wiring == "memory" {
-					e = NewEngine(g)
-				} else {
-					dir = t.TempDir()
+				open := func() {
+					t.Helper()
 					var err error
-					w, err = wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
+					o, err = store.OpenPaged(dir, store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{})
 					if err != nil {
-						t.Fatalf("wal.Open: %v", err)
+						t.Fatalf("store.OpenPaged: %v", err)
 					}
-					t.Cleanup(func() { _ = w.Close() })
-					e = NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-						Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-					}))
+					cur := o
+					t.Cleanup(func() { _ = cur.CloseCtx(context.Background()) })
+					e = NewEngineWithOpened(o)
+				}
+				if wiring == "memory" {
+					e = NewEngine(lpgtest.StringFloat64(t))
+				} else {
+					dir = filepath.Join(t.TempDir(), "db")
+					open()
 				}
 				t.Cleanup(func() { _ = e.Close() })
 				const q = "CREATE (:W {k:1})"
@@ -170,17 +170,14 @@ func TestAutocommitWrite_HonoursDeadlineBehindHeldSchemaGate(t *testing.T) {
 				if n := writeGateCount(t, e); n != 0 {
 					t.Fatalf("%s: the refused write applied %d :W nodes, want 0", entry.name, n)
 				}
-				if w != nil {
-					if err := w.Sync(); err != nil {
-						t.Fatalf("wal.Sync: %v", err)
+				if o != nil {
+					// Close and recover the store: the refused write must not
+					// have reached the WAL.
+					if err := o.CloseCtx(context.Background()); err != nil {
+						t.Fatalf("store Close: %v", err)
 					}
-					res, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-						Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-					})
-					if err != nil {
-						t.Fatalf("recovery.Open: %v", err)
-					}
-					if n := writeGateCount(t, NewEngine(res.Graph)); n != 0 {
+					open()
+					if n := writeGateCount(t, e); n != 0 {
 						t.Fatalf("%s: the refused write reached the WAL: %d :W nodes recovered, want 0",
 							entry.name, n)
 					}

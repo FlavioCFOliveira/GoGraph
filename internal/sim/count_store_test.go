@@ -35,8 +35,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCountStore_ScenarioPasses runs the registered scenario at its catalogue
@@ -90,16 +89,6 @@ func TestCountStore_EvidenceIsNonVacuous(t *testing.T) {
 		if ev.ComparedRecovered[f] == 0 {
 			t.Errorf("family %s compared NO cell after a reopen", f)
 		}
-	}
-	if ev.DirtyLiveChecks == 0 {
-		t.Errorf("no live observation was dirty, so the heal claim had nothing to heal")
-	}
-	if ev.NegativeLiveChecks == 0 {
-		t.Errorf("no live observation held a negative cell; the prologue constructs one deliberately")
-	}
-	if ev.HealedFromDirty == 0 || ev.HealedNegative == 0 {
-		t.Errorf("the heal transition was never witnessed: dirty=%d negative=%d",
-			ev.HealedFromDirty, ev.HealedNegative)
 	}
 	if ev.DistinctTLabelsMax < 3 {
 		t.Errorf("the T family saw only %d distinct a-position label(s); Person, Vip and Hub are all "+
@@ -251,11 +240,7 @@ func csHasClause(vs []Violation, clause string) bool {
 // phase over the same fixture.
 //
 // The table records the clauses a perturbation is ALLOWED to fire beyond its
-// target, and the test fails on anything outside that set. Exactly one entry has
-// legitimate collateral and says why: clearing the dirty sets
-// ([csPerturbUncoverNegative]) also makes the legitimately-skipped IN-side cells
-// comparable, so the DIn and T clauses fire too — which is itself evidence that
-// the skip was load-bearing rather than decorative.
+// target, and the test fails on anything outside that set.
 func TestCountStore_ParityClausesFire(t *testing.T) {
 	cases := []struct {
 		perturb csPerturb
@@ -270,8 +255,9 @@ func TestCountStore_ParityClausesFire(t *testing.T) {
 		{csPerturbSumE, csPhaseLive, "sum-E", nil},
 		{csPerturbShrinkBound, csPhaseLive, "cells-bound", nil},
 		{csPerturbUnresolvedID, csPhaseLive, "unresolvable-id", nil},
-		{csPerturbUncoverNegative, csPhaseLive, "negative-uncovered",
-			[]string{"parity:DIn", "parity:T"}},
+		// csPerturbUncoverNegative is not driven: the paged store's counters are
+		// exact or declined and never negative, so there is no negative cell to
+		// uncover (sprint 382 task 3476).
 		{csPerturbFakeDirty, csPhaseRecovered, "dirty-after-recovery",
 			// A fake dirty label makes the recovered phase skip nothing extra (the
 			// injected label matches no cell), so the only other clause it can reach
@@ -331,73 +317,40 @@ func TestCountStore_ShapeClausesFire(t *testing.T) {
 // The heal: the sharpest claim in the scenario
 // -----------------------------------------------------------------------------
 
-// TestCountStore_RecoveryHealsDirtyAndNegative asserts the transition, not the
-// end state.
-//
-// The pre-recovery half is the load-bearing half: it requires the live store to
-// be genuinely NON-EXACT — at least one model cell absent from the store, at
-// least one negative cell present, and a non-empty dirty set covering both — so
-// that the post-recovery assertions cannot be satisfied by a store that was
-// correct all along. Without it, "after the reopen every cell is exact" would
-// pass against a run in which nothing was ever wrong.
-func TestCountStore_RecoveryHealsDirtyAndNegative(t *testing.T) {
+// TestCountStore_RecoveryKeepsTheCountersExact asserts the paged store's
+// counters are exact on both sides of a recovery (sprint 382 task 3476; it
+// replaces the heal-from-dirty assertion of the in-memory count store, whose
+// dirty and negative states the paged store's exact-or-declined counters never
+// enter). The prologue's relabels and the negative-cell construction run
+// against it; the live store must hold no declined counter and no negative
+// cell and must match the model in the strict (recovered) phase already, and
+// the reopened store must too.
+func TestCountStore_RecoveryKeepsTheCountersExact(t *testing.T) {
 	f := newCountStoreFixture(t, countStoreDefaultSeed)
 
 	model, obs, _ := f.probes.observe(f.sm)
-	if !obs.anyDirty() {
-		t.Fatalf("the prologue left no dirty marking, so there is nothing for the reopen to heal "+
-			"(dirty=%s)", obs.dirtyString())
+	if obs.anyDirty() || len(obs.negatives) > 0 {
+		t.Fatalf("the live paged store reports declined or negative counters: dirty=%s negatives=%v",
+			obs.dirtyString(), obs.negatives)
 	}
-	if len(obs.negatives) == 0 {
-		t.Fatalf("the prologue's negative-cell construction produced no negative cell; the store "+
-			"holds %d T cell(s)", len(obs.t))
+	if len(obs.t) == 0 || len(model.t) == 0 {
+		t.Fatalf("the prologue built no T cell (store %d, model %d): exactness would be vacuous", len(obs.t), len(model.t))
 	}
-	// Every negative cell must be dirty-COVERED: an uncovered one would be a lost
-	// decrement offered to the planner as exact.
-	if len(obs.negativeUncovered) > 0 {
-		t.Fatalf("negative cell(s) no dirty marking covers: %v (dirty=%s)",
-			obs.negativeUncovered, obs.dirtyString())
-	}
-	// And the live store must genuinely DISAGREE with the model somewhere, on a
-	// cell the dirty markings excuse.
-	var excused int
-	for k, want := range model.t {
-		if obs.tDirty(k) && obs.t[k] != want {
-			excused++
-		}
-	}
-	for k, want := range model.dIn {
-		if obs.dInDirty(k.label) && obs.dIn[k] != want {
-			excused++
-		}
-	}
-	if excused == 0 {
-		t.Fatalf("no model cell disagreed with the live store, so the dirty markings excused nothing "+
-			"and the heal below would be a no-op (dirty=%s)", obs.dirtyString())
-	}
-	t.Logf("pre-recovery: dirty=%s negatives=%v excused-cells=%d",
-		obs.dirtyString(), obs.negatives, excused)
-
-	// The strict phase must FAIL before the reopen — that is what makes "it passes
-	// after" a measurement rather than a tautology.
-	if vs, _ := checkCountStoreParity(1, csPhaseRecovered, &model, &obs, 0, csPerturbNone); len(vs) == 0 {
-		t.Fatalf("the recovered-phase clauses passed on the LIVE store, so they do not distinguish " +
-			"a healed store from an unhealed one")
+	if vs, _ := checkCountStoreParity(1, csPhaseRecovered, &model, &obs, 0, csPerturbNone); len(vs) > 0 {
+		t.Fatalf("the live store is not exact on every cell: %v", vs)
 	}
 
 	f.recover(t)
 
 	_, after, _ := f.probes.observe(f.sm)
-	if after.anyDirty() {
-		t.Errorf("the reopen left dirty markings behind: %s", after.dirtyString())
-	}
-	if len(after.negatives) > 0 {
-		t.Errorf("the reopen left negative cell(s) behind: %v", after.negatives)
+	if after.anyDirty() || len(after.negatives) > 0 {
+		t.Errorf("the reopened store reports declined or negative counters: dirty=%s negatives=%v",
+			after.dirtyString(), after.negatives)
 	}
 	if vs := f.probes.Parity(f.sm, 2, csPhaseRecovered, csPerturbNone); len(vs) > 0 {
 		t.Errorf("the recovered store is not exact on every cell: %v", vs)
 	}
-	t.Logf("post-recovery: dirty=%s cells=%d", after.dirtyString(), after.cells)
+	t.Logf("post-recovery: cells=%d", after.cells)
 }
 
 // -----------------------------------------------------------------------------
@@ -418,8 +371,7 @@ func TestCountStore_NonVacuityGateFires(t *testing.T) {
 	}
 	for _, want := range []string{
 		"vacuity:live-checks", "vacuity:recovered-checks", "vacuity:relabels",
-		"vacuity:dirty-observed", "vacuity:negative-observed", "vacuity:healed-dirty",
-		"vacuity:healed-negative", "vacuity:cells-bound", "vacuity:crashes",
+		"vacuity:cells-bound", "vacuity:crashes",
 		"vacuity:checkpoints", "vacuity:compared-live", "vacuity:compared-recovered",
 		"vacuity:family", "vacuity:t-fan-out", "vacuity:shape", "vacuity:shape-cell",
 	} {
@@ -620,7 +572,7 @@ func TestCountStore_CellsBoundFormula(t *testing.T) {
 func TestCountStore_AnchorSwapRetainsAnonymousSourceRows(t *testing.T) {
 	build := func(disableSwap bool) *EngineAdapter {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: disableSwap})
 		ea := NewEngineAdapter(eng)
 		ctx := context.Background()

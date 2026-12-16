@@ -33,14 +33,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestExpandReInit_ExistsReverseDoesNotLeakPriorSource is the regression gate.
 func TestExpandReInit_ExistsReverseDoesNotLeakPriorSource(t *testing.T) {
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b", "c", "d"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode(%q): %v", k, err)
@@ -55,11 +55,8 @@ func TestExpandReInit_ExistsReverseDoesNotLeakPriorSource(t *testing.T) {
 	// TWO arcs, both INTO b. b's reverse run therefore has two slots, so an EXISTS
 	// that stops at the first leaves exactly one behind. a, c and d have none.
 	for _, e := range [][2]string{{"a", "b"}, {"c", "b"}} {
-		if err := g.AddEdge(e[0], e[1], 1); err != nil {
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, "K"); err != nil {
 			t.Fatalf("AddEdge(%v): %v", e, err)
-		}
-		if err := g.SetEdgeLabel(e[0], e[1], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	eng := cypher.NewEngine(g)

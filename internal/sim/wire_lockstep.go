@@ -50,7 +50,7 @@ func (t WireTranscript) Equal(other WireTranscript) bool {
 // It is the engine behind the cmd/sim `--mode wire` reproducibility demo and the
 // determinism proof for the lock-step path.
 func RunLockStepWire(seed uint64, nOps int) (WireTranscript, error) {
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		return WireTranscript{}, err
 	}

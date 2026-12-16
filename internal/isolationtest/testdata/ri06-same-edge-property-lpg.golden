@@ -12,7 +12,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
@@ -41,7 +40,6 @@ step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 2)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
@@ -69,7 +67,6 @@ step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
@@ -98,7 +95,6 @@ step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 2)
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
@@ -128,7 +124,6 @@ step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
@@ -157,7 +152,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-

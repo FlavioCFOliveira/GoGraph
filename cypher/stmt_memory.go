@@ -178,3 +178,55 @@ func isBufferingAggregate(fn string) bool {
 	}
 	return false
 }
+
+// sharedBudgetSource is implemented by a graph whose storage owns the process's
+// one memory budget (sprint 382 decision D17a): a store with a page cache, whose
+// arena is reserved at open and whose remainder is shared by query memory and
+// the store's RAM metadata. The engine discovers it on the graph it is built
+// over, so an engine over a store with a finite budget needs no option to bind
+// its statements to the budget. The interface is unexported and adds nothing to the public API.
+type sharedBudgetSource interface {
+	// SharedMemoryBudget returns the graph's budget, or nil when it has none.
+	SharedMemoryBudget() *memtrack.Budget
+}
+
+// newStmtMemoryPool resolves the statement memory pool of an engine over g and
+// the per-statement cap applied to it.
+//
+// When g carries a shared budget with a finite total, statements draw from
+// that budget's pool, so query memory and RAM metadata are bounded together by
+// what the page cache leaves (rmp #3457): opts.MemoryBudget is ignored,
+// tracking is always on, and a zero or negative opts.MaxStatementMemory
+// selects half of the shared remainder (defaultSharedStmtShare), never no
+// bound. Every breaker keeps charging through its byteBudget, and a refusal
+// still wraps memtrack.ErrPoolExhausted or memtrack.ErrStatementExceeded.
+//
+// Otherwise — no shared budget, or one that only tracks (total 0, which
+// bounds nothing) — opts.MemoryBudget keeps its meaning (sprint 382 D650): a
+// negative value switches tracking off (nil pool, no cap), and any other value
+// bounds a pool owned by the engine. The engine's pool then holds query memory
+// only: the store's metadata accounts stay in the store's tracking budget.
+func newStmtMemoryPool(g any, opts *EngineOptions) (*memtrack.Pool, int64) {
+	stmtCap := max(opts.MaxStatementMemory, 0)
+	if src, ok := g.(sharedBudgetSource); ok {
+		if b := src.SharedMemoryBudget(); b != nil && b.Total() > 0 {
+			if stmtCap == 0 {
+				stmtCap = max(b.Shared()/defaultSharedStmtShare, 1)
+			}
+			return b.Pool(), stmtCap
+		}
+	}
+	if opts.MemoryBudget < 0 {
+		return nil, 0
+	}
+	return memtrack.NewPool(opts.MemoryBudget), stmtCap
+}
+
+// defaultSharedStmtShare is the divisor of a finite shared remainder that gives
+// the default per-statement cap under a shared budget: one statement may hold at
+// most half of it. Spike 3389 (FINDING 4258) measured statement grant peaks with
+// a p99 of 117 MB and a heavy tail, so a fixed per-operator share would refuse
+// real queries; the remainder is divided by demand instead, under this one
+// statement cap, which leaves the other half for concurrent statements and for
+// the metadata accounts, whose reservations never wait.
+const defaultSharedStmtShare = 2

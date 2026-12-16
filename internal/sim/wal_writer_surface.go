@@ -59,6 +59,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -184,6 +185,14 @@ type walWatermarkMonitor struct {
 	ev       WALWatermarkEvidence
 	expBytes uint64
 	expFrms  uint64
+	// positional selects the measurement of a paged store's WAL (the engine
+	// arm): its writer continues the log positions of the store's creation, so
+	// the accepted end is the writer's insert position ([wal.Writer.InsertPos])
+	// rather than its lifetime byte count, and the frame boundary is the end
+	// position of the durable log read through the paged log reader
+	// ([wal.OpenLogFSWithOptions] with [wal.PagedVersion]), whose frames carry
+	// v5 records.
+	positional bool
 }
 
 // newWALWatermarkMonitor attaches a monitor to w, whose durable image lives at
@@ -207,6 +216,9 @@ func (m *walWatermarkMonitor) account(payload []byte) {
 // [wal.Writer.AppendRun] returned for the commit just acknowledged, or -1 when
 // the caller cannot know it.
 func (m *walWatermarkMonitor) observe(wantDurable int64) error {
+	if m.positional {
+		return m.observePositional()
+	}
 	img, err := simWALFrameImage(m.disk, m.path, m.disk.ReadFile)
 	if err != nil {
 		return fmt.Errorf("sim: wal-watermark %q: read durable image: %w", m.ev.Label, err)
@@ -234,6 +246,54 @@ func (m *walWatermarkMonitor) observe(wantDurable int64) error {
 	m.ev.Commits++
 	return nil
 }
+
+// observePositional takes one post-commit sample of a paged store's WAL: the
+// durable log (only fsynced bytes, [SimDisk.DurableImage]) is read frame by
+// frame through the segmented-log reader, its end position is the frame
+// boundary, and the writer's insert position is the accepted end. The engine
+// appends frames of its own after a commit (undo purge, END records) without
+// syncing them; the durable log is what an acknowledged commit is measured
+// against.
+func (m *walWatermarkMonitor) observePositional() error {
+	durable := m.w.DurableOffset()
+	log, err := wal.OpenLogFSWithOptions(simDurableLogFS{disk: m.disk}, m.path, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	if err != nil {
+		return fmt.Errorf("sim: wal-watermark %q: open durable log: %w", m.ev.Label, err)
+	}
+	for range log.Frames() {
+		// Read to the end: only the reader's end position and tail error matter.
+	}
+	end, tailErr := log.TailOffset(), log.TailError()
+	_ = log.Close() // read-only: a close error loses nothing
+	st := m.w.Stats()
+	m.ev.Samples = append(m.ev.Samples, walWatermarkSample{
+		durable:     durable,
+		appended:    uint64(m.w.InsertPos()),
+		frames:      st.Frames,
+		syncs:       st.Syncs,
+		imageLen:    end,
+		boundary:    end,
+		boundaryOK:  tailErr == nil,
+		poisoned:    m.w.Poisoned(),
+		wantDurable: -1,
+	})
+	m.ev.Commits++
+	return nil
+}
+
+// simDurableLogFS is the read-only WAL log seam over the DURABLE image of a
+// SimDisk: every file reads back only the bytes a successful fsync covered.
+type simDurableLogFS struct{ disk *SimDisk }
+
+func (s simDurableLogFS) Open(path string) (io.ReadCloser, error) {
+	b, err := s.disk.DurableImage(path)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
+func (s simDurableLogFS) ReadDir(dir string) ([]string, error) { return simReadDirNames(s.disk, dir) }
 
 // walWatermarkMinCommits is the floor on observed commits below which no
 // statement about monotonicity means anything: a single sample cannot show a
@@ -416,15 +476,12 @@ const walWatermarkEngineCommits = 8
 // engine's, not the harness's, which is the whole point of the arm.
 const tmplCreateWALBeacon = "CREATE (n:WALBeacon {name:$name})"
 
-// RunWALWatermarkEngine drives the watermark oracle against the REAL stack: a
-// WAL-backed [SimStore] whose frames the engine composes, observed after every
-// acknowledged commit.
-//
-// It is the arm that proves the oracle is size-agnostic. The engine's generated
-// node keys come from a process-global counter, so the durable image is not
-// byte-stable across runs (rmp #2521); the relative clauses — monotonicity, the
-// accepted-bytes ceiling, and the frame-boundary relation — hold regardless,
-// and are exactly what a watermark defect would break.
+// RunWALWatermarkEngine drives the watermark oracle against the REAL stack: the
+// paged [SimStore], whose WAL v5 records the engine composes, observed after
+// every acknowledged commit (positional measurement, see
+// [walWatermarkMonitor.observePositional]). Only the relative clauses apply —
+// monotonicity, the accepted-position ceiling, and the frame-boundary relation —
+// which are exactly what a watermark defect would break.
 func RunWALWatermarkEngine(ctx context.Context, seed uint64) (WALWatermarkEvidence, error) {
 	disk := NewSimDisk(NewSeed(seed^durableDiskSeedMix), 0) // faultRate 0: this arm injects nothing
 	cfg := durableStoreConfig()
@@ -434,7 +491,8 @@ func RunWALWatermarkEngine(ctx context.Context, seed uint64) (WALWatermarkEviden
 	}
 	defer func() { _ = st.Close() }()
 
-	m := newWALWatermarkMonitor(disk, st.WAL(), walPathFor(cfg.dir), "engine", false)
+	m := newWALWatermarkMonitor(disk, st.WAL(), st.WALPath(), "engine", false)
+	m.positional = true
 	adapter := NewEngineAdapter(st.Engine())
 	for i := range walWatermarkEngineCommits {
 		if err := ctx.Err(); err != nil {
@@ -1747,4 +1805,18 @@ func checkWALRealFSGuards(r *WALGuardResult) []Violation {
 			"the victim file outside the WAL directory was MODIFIED through a symlink: the refusal is reported but does not hold")
 	}
 	return v
+}
+
+// walFrameLayout iterates the frames of a WAL byte image and returns, for each
+// frame, its start byte offset and payload length, plus the tail error (nil at
+// a clean EOF). It never mutates the input.
+func walFrameLayout(image []byte) (offsets []int64, plens []int, tailErr error) {
+	r := wal.NewReader(bytes.NewReader(image), nil)
+	var off int64
+	for f := range r.Frames() {
+		offsets = append(offsets, off)
+		plens = append(plens, len(f.Payload))
+		off += int64(wal.FrameSize(f))
+	}
+	return offsets, plens, r.TailError()
 }

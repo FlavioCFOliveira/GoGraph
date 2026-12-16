@@ -139,6 +139,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 )
 
 // MERGE-surface templates (rmp #2461). Like every workload template they are
@@ -1166,12 +1167,10 @@ type mergeHandleFixture struct {
 //  2. if the decoy drew node id 0 — the reserved no-handle sentinel, with which
 //     nothing can collide — create a second candidate and use that one instead
 //     (rmp #2524);
-//  3. raise the per-graph handle counter to the decoy's id
-//     ([lpg.Graph.SeedEdgeHandle]);
-//  4. create the relationship, so the ENGINE's own write path stamps the
-//     colliding handle rather than the harness back-dating one;
-//  5. read the handle back with [lpg.Graph.FirstEdgeHandle] and require it to
-//     equal the decoy's id.
+//  3. create the relationship, so the ENGINE's own write path assigns its id
+//     rather than the harness back-dating one;
+//  4. read the relationship id back through the engine ([mergeHandleOf]) and
+//     require it to equal the decoy's id.
 //
 // Step 2 exists because a node's id is not the scenario's to choose: it encodes
 // the mapper shard its synthetic key hashes to, and that key counts up from a
@@ -1181,11 +1180,10 @@ type mergeHandleFixture struct {
 // than reported — and one alternative always suffices, because a first candidate
 // that drew id 0 is precisely what occupies that slot from then on.
 //
-// Step 5 is what stops the arm decaying into a green run that proves nothing. The
-// counter is monotone — seeding at or below it is a no-op — so step 3 can silently
-// fail on a graph that has already minted handles; every violation this returns
-// says so rather than letting the family run over a graph where the defect it
-// exists to catch could not manifest.
+// Step 4 is what stops the arm decaying into a green run that proves nothing: the
+// store assigns relationship ids, so the collision is not guaranteed, and every
+// violation this returns says so rather than letting the family run over a
+// graph where the defect it exists to catch could not manifest.
 //
 // The statements run through the engine but NOT through the op dispatch: they
 // are setup, not workload, so the oracle is advanced once by
@@ -1201,7 +1199,17 @@ func seedMergeHandleCollision(ctx context.Context, sm *Simulator) (*mergeHandleF
 		return nil, fail("no live graph behind the engine: the handle/id collision cannot be constructed, " +
 			"so the node-only outer-relationship family would run over a graph that cannot expose rmp #2515")
 	}
-	for _, name := range []string{mergeHandleSrcName, mergeHandleDstName, mergeHandleDecoyName} {
+	// On a paged store the decoy is created FIRST: relationship ids come from
+	// their own allocator, which starts where the node allocator starts, so the
+	// first relationship of the fresh store draws the id the first node drew
+	// (MEASURED: node ids 1, 2, 3 and relationship id 1). The collision is then
+	// constructed by the engine's own allocation.
+	order := []string{mergeHandleSrcName, mergeHandleDstName, mergeHandleDecoyName}
+	pagedStore := simIsPaged(g)
+	if pagedStore {
+		order = []string{mergeHandleDecoyName, mergeHandleSrcName, mergeHandleDstName}
+	}
+	for _, name := range order {
 		op := Op{Kind: OpCreate, Cypher: tmplMergeHandleCreatePerson, Params: map[string]any{"name": name}}
 		if committed, _ := sm.executeCounted(ctx, op); !committed {
 			return nil, fail("fixture CREATE of Person{name:%q} did not commit", name)
@@ -1214,7 +1222,7 @@ func seedMergeHandleCollision(ctx context.Context, sm *Simulator) (*mergeHandleF
 	// re-read after creating one more node.
 	resolve := func() (srcKey, dstKey string, decoyIDs map[string]graph.NodeID) {
 		decoyIDs = make(map[string]graph.NodeID, 2)
-		g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
+		_ = simWalkLiveNodes(g, func(id graph.NodeID, key string) bool { // a failed walk leaves the keys empty: the caller reports it
 			switch name := personNameByID(g, id); name {
 			case mergeHandleSrcName:
 				srcKey = key
@@ -1265,14 +1273,13 @@ func seedMergeHandleCollision(ctx context.Context, sm *Simulator) (*mergeHandleF
 		}
 	}
 
-	g.SeedEdgeHandle(uint64(decoyID))
 	edge := Op{Kind: OpCreate, Cypher: tmplMergeHandleCreateEdge,
 		Params: map[string]any{"x": mergeHandleSrcName, "y": mergeHandleDstName}}
 	if committed, _ := sm.executeCounted(ctx, edge); !committed {
 		return nil, fail("fixture CREATE of the %s relationship did not commit", relPaired)
 	}
 
-	handle, ok := g.FirstEdgeHandle(srcKey, dstKey)
+	handle, ok := mergeHandleOf(g, sm.engine, srcKey, dstKey)
 	if !ok {
 		return nil, fail("the fixture %s relationship carries no stable handle", relPaired)
 	}
@@ -1308,6 +1315,34 @@ func (o *GraphOracle) seedMergeHandleFixture(withAlt bool) {
 	}
 }
 
+// simIsPaged reports whether g is the skeleton of a paged store.
+func simIsPaged(g *lpg.Graph[string, float64]) bool {
+	_, ok := g.Backend().(*paged.Graph[string, float64])
+	return ok
+}
+
+// mergeHandleOf returns the identity of the fixture's PAIRED relationship
+// between the nodes keyed srcKey and dstKey: its relationship id on the paged
+// engine, which is what a misdirected write could confuse with a node id, read
+// through the engine (id(r)). It returns false for a graph not backed by the
+// paged engine.
+func mergeHandleOf(g *lpg.Graph[string, float64], engine *EngineAdapter, srcKey, dstKey string) (uint64, bool) {
+	if !simIsPaged(g) {
+		return 0, false
+	}
+	q := fmt.Sprintf("MATCH (x:Person {name:'%s'})-[k:%s]->(y:Person {name:'%s'}) RETURN id(k)",
+		mergeHandleSrcName, relPaired, mergeHandleDstName)
+	got, err := engine.projectRowValues(context.Background(), q, 1)
+	if err != nil || got == nil || got[0] == nil {
+		return 0, false
+	}
+	id, ok := got[0].(expr.IntegerValue)
+	if !ok || id < 0 {
+		return 0, false
+	}
+	return uint64(id), true
+}
+
 // mergeHandleMapperDump renders every (node id, interned key, name) triple the
 // graph holds, in mapper Walk order. It exists for the one failure the fixture
 // cannot correct — both decoy candidates drawing node id 0 — where the mapper's
@@ -1316,7 +1351,7 @@ func (o *GraphOracle) seedMergeHandleFixture(withAlt bool) {
 func mergeHandleMapperDump(g *lpg.Graph[string, float64]) string {
 	var b strings.Builder
 	b.WriteString("mapper:")
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
+	_ = simWalkLiveNodes(g, func(id graph.NodeID, key string) bool { // a diagnostic: a failed walk renders fewer nodes
 		fmt.Fprintf(&b, " [id=%d key=%q name=%q]", id, key, personNameByID(g, id))
 		return true
 	})
@@ -1378,7 +1413,7 @@ func CheckMergeHandleCollision(tick int64, f *mergeHandleFixture, g *lpg.Graph[s
 	}
 
 	// Precondition, from the engine's own durable identity rather than from memory.
-	switch handle, ok := g.FirstEdgeHandle(f.srcKey, f.dstKey); {
+	switch handle, ok := mergeHandleOf(g, engine, f.srcKey, f.dstKey); {
 	case !ok:
 		add(ViolationGraphIntegrity, "merge handle-collision premise",
 			"the fixture %s(%q->%q) carries no stable handle any more", relPaired, mergeHandleSrcName, mergeHandleDstName)

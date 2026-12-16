@@ -34,7 +34,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 	if err := drainExec(t, seed); err != nil {
 		t.Fatalf("seed drain: %v", err)
 	}
-	baseline := liveNodeCount(g)
+	baseline := liveNodeCount(t, g)
 	if baseline != 1 {
 		t.Fatalf("baseline node count = %d, want 1", baseline)
 	}
@@ -63,7 +63,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 			if res != nil {
 				t.Fatalf("Exec(%q) returned non-nil Result on rejection", q)
 			}
-			if got := liveNodeCount(g); got != baseline {
+			if got := liveNodeCount(t, g); got != baseline {
 				t.Fatalf("after rejected %q node count = %d, want %d (no state change)", q, got, baseline)
 			}
 			if err := tx.Rollback(); err != nil {

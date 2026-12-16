@@ -20,8 +20,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // boundGateNodes is deliberately far smaller than the sibling file's gateNodes:
@@ -30,10 +30,6 @@ import (
 // only on its relationship to the threshold.
 const boundGateNodes = 256
 
-// slotPinTS is the start timestamp the pinning reader registers. 0 is the oldest
-// possible instant, so it holds reclamation back for everything the seed writes.
-const slotPinTS = 0
-
 // seedGateGraphWithLiveHistory returns a graph carrying LIVE label history at
 // QUERY time, which is the whole difficulty: simply not calling waitQuiescent is
 // not enough, because the vacuum reclaims within milliseconds and the seed of a
@@ -41,12 +37,11 @@ const slotPinTS = 0
 // exactly that and passed against the pre-#2392 build — it asserted history was
 // live straight after seeding, by which time the query had not run yet.
 //
-// So it PINS the reader horizon: registering a reader at the lowest possible start
-// timestamp holds reclamation back for as long as the slot is occupied, which is
-// what a long-running reader does in production. The pin is released by a cleanup.
-//
-// It fails rather than skips when no history is live, because a test that silently
-// stopped exercising the non-quiescent path would pass for the wrong reason.
+// So it PINS the reader horizon: a read snapshot begun before the seed holds
+// reclamation back for as long as it is open, which is what a long-running reader
+// does in production. The pin is released by a cleanup. (The in-memory engine's
+// label-delta counter, which once asserted the history was live, was deleted with
+// that engine, D642.)
 //
 // # Why the population is deliberately small
 //
@@ -67,11 +62,11 @@ const slotPinTS = 0
 // keeps the residue small, which is what the later tests actually care about.
 func seedGateGraphWithLiveHistory(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	// Pin BEFORE writing, so nothing the seed produces can be reclaimed.
-	slot := g.Horizon().Enter(slotPinTS)
-	t.Cleanup(func() { g.Horizon().Leave(slot) })
+	held := g.BeginRead()
+	t.Cleanup(func() { g.EndRead(held) })
 
 	for i := range n {
 		k := "n" + strconv.Itoa(i)
@@ -84,13 +79,6 @@ func seedGateGraphWithLiveHistory(t *testing.T, n int) *lpg.Graph[string, float6
 		if err := g.SetNodeProperty(k, "v", lpg.Int64Value(int64(i))); err != nil {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
-	}
-	if g.LabelDeltaCount() == 0 {
-		t.Fatalf("no LABEL history is live after seeding under a pinned horizon, so this test no longer "+
-			"exercises the non-quiescent screen it exists for: labelDeltas=%d propDeltas=%d. "+
-			"labelBitmapNeedsFilter consults the label and node-life counters, so property history alone "+
-			"would not make the exact count unavailable",
-			g.LabelDeltaCount(), g.PropDeltaCount())
 	}
 	return g
 }
@@ -115,10 +103,9 @@ func TestParallelScanGate_DeclinesCheaplyWhileHistoryIsLive(t *testing.T) {
 		t.Fatalf("query returned %d rows, want %d — the plan is not the one under test", len(rows), boundGateNodes)
 	}
 	if after == before {
-		t.Errorf("the cheap screen did not decline while label history was live (labelDeltas=%d): "+
-			"it is still demanding an exact count, so every query in a mixed read/write workload "+
-			"materialises the label bitmap only to decline on it",
-			g.LabelDeltaCount())
+		t.Errorf("the cheap screen did not decline while label history was live: " +
+			"it is still demanding an exact count, so every query in a mixed read/write workload " +
+			"materialises the label bitmap only to decline on it")
 	}
 }
 
@@ -160,7 +147,7 @@ func TestLabelCountBound_IsAnUpperBound(t *testing.T) {
 	// The row count a real scan yields is the authoritative filtered cardinality.
 	rows := collectV(t, eng, gateQuery)
 
-	res := &lpgLabelResolver{g: g.ReadAt(nil), eng: eng}
+	res := &lpgLabelResolver{g: portBView(t, g), eng: eng}
 	bound, _ := res.ResolveLabelCountBound("P")
 	if bound < int64(len(rows)) {
 		t.Errorf("LabelCountBound reported %d for label P while a scan of it yields %d rows: the bound is "+
@@ -185,13 +172,10 @@ func TestLabelCountBound_IsAnUpperBound(t *testing.T) {
 // enough to turn `make ci` red twice; a graph with no history needs no vacuum to
 // have run, so the assertion is deterministic under any load.
 func TestLabelCountBound_IsExactWithNoHistory(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngineWithOptions(g, EngineOptions{})
 
-	if g.LabelDeltaCount() != 0 {
-		t.Fatalf("a graph that was never written already carries %d label deltas", g.LabelDeltaCount())
-	}
-	res := &lpgLabelResolver{g: g.ReadAt(nil), eng: eng}
+	res := &lpgLabelResolver{g: portBView(t, g), eng: eng}
 	if n, exact := res.ResolveLabelCountBound("P"); !exact || n != 0 {
 		t.Errorf("with no history the bound for an unwritten label is (%d, %v), want the exact (0, true): "+
 			"the loose path is being taken even when nothing can differ", n, exact)

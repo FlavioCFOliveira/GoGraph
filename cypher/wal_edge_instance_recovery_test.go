@@ -2,20 +2,16 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // edgeStateDump renders every relationship's handle-keyed type and properties,
@@ -23,18 +19,25 @@ import (
 // graphs can be compared edge by edge.
 func edgeStateDump(t *testing.T, g *lpg.Graph[string, float64]) string {
 	t.Helper()
-	m := g.AdjList().Mapper()
+	p := lpgtest.Project(t, g)
 	var rows []string
-	g.WalkEdgeHandles(func(e lpg.EdgeHandleTriple) bool {
-		s, _ := m.Resolve(e.Src)
-		d, _ := m.Resolve(e.Dst)
-		labels := g.EdgeLabelsByHandle(s, d, e.Handle)
-		sort.Strings(labels)
-		rows = append(rows, fmt.Sprintf("handle %s->%s#%d labels=%v props=%s",
-			s, d, e.Handle, labels, propString(g.EdgePropertiesByHandle(s, d, e.Handle))))
-		pair := g.EdgeLabels(s, d)
-		sort.Strings(pair)
-		rows = append(rows, fmt.Sprintf("pair %s->%s labels=%v props=%s", s, d, pair, propString(g.EdgeProperties(s, d))))
+	portIWalk(t, g, func(_ graph.NodeID, s string) bool {
+		seen := map[string]bool{}
+		for d := range p.Neighbours(s) {
+			if seen[d] {
+				continue
+			}
+			seen[d] = true
+			for _, h := range portIHandles(t, g, s, d) {
+				labels := g.EdgeLabelsByHandle(s, d, h)
+				sort.Strings(labels)
+				rows = append(rows, fmt.Sprintf("handle %s->%s#%d labels=%v props=%s",
+					s, d, h, labels, propString(g.EdgePropertiesByHandle(s, d, h))))
+				pair := g.EdgeLabels(s, d)
+				sort.Strings(pair)
+				rows = append(rows, fmt.Sprintf("pair %s->%s labels=%v props=%s", s, d, pair, propString(g.EdgeProperties(s, d))))
+			}
+		}
 		return true
 	})
 	sort.Strings(rows)
@@ -63,17 +66,17 @@ func propString(m map[string]lpg.PropertyValue) string {
 	return out
 }
 
-// TestDurableEdgeInstanceWrites_SurviveRecoveryAndLeaveNoOrdinalEntry pins rmp
+// TestDurableEdgeInstanceWrites_SurviveRecovery pins rmp
 // #2968. The durable engine's SetEdgeLabelAt, SetEdgePropertyAt and
 // RemoveEdgeInstance used to write the per-CREATE-ordinal edge side store, which
 // has no WAL frame: the effect lived in memory only, and a deleted
 // relationship's ordinal entry outlived it. The store is retired on the durable
 // path; every relationship's type and properties live in the handle store, which
-// is WAL-described. Checked: no ordinal entry exists in memory, in particular
-// none after DELETE r, and after recovery every relationship's labels and
+// is WAL-described. Checked: after recovery every relationship's labels and
 // properties — by handle, per pair, and as a query sees them — equal the
-// acknowledged state, on parallel and on single-relationship pairs.
-func TestDurableEdgeInstanceWrites_SurviveRecoveryAndLeaveNoOrdinalEntry(t *testing.T) {
+// acknowledged state, on parallel and on single-relationship pairs. (The
+// ordinal side store does not exist on the paged engine, rmp #3532.)
+func TestDurableEdgeInstanceWrites_SurviveRecovery(t *testing.T) {
 	shapes := []struct {
 		name string
 		qs   []string
@@ -98,37 +101,10 @@ func TestDurableEdgeInstanceWrites_SurviveRecoveryAndLeaveNoOrdinalEntry(t *test
 	}
 	for _, sh := range shapes {
 		t.Run(sh.name, func(t *testing.T) {
-			dir := t.TempDir()
-			w, err := wal.Open(filepath.Join(dir, "wal"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("wal.Close: %v", err)
-				}
-			})
-			g := lpg.New[string, float64](adjlist.Config{})
-			opts := txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-			eng := cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, opts))
+			st := portINewStore(t, store.Options[string, float64]{})
+			g, eng := st.Graph(), st.eng
 			for _, q := range sh.qs {
 				noopRunAuto(t, eng, q)
-			}
-			// No ordinal entry on the durable path, in particular none left by the
-			// deleted relationship.
-			var keys []string
-			g.AdjList().Mapper().Walk(func(_ graph.NodeID, k string) bool { keys = append(keys, k); return true })
-			for _, s := range keys {
-				for _, d := range keys {
-					for i := int64(0); i <= g.EdgeCreateCount(s, d)+1; i++ {
-						if l := g.EdgeLabelsAt(s, d, i); len(l) > 0 {
-							t.Errorf("ordinal type entry %s->%s #%d = %v on the durable path", s, d, i, l)
-						}
-						if p := g.EdgePropertiesAt(s, d, i); len(p) > 0 {
-							t.Errorf("ordinal property entry %s->%s #%d = %v on the durable path", s, d, i, p)
-						}
-					}
-				}
 			}
 			mem := edgeStateDump(t, g)
 			// The control: the acknowledged state carries every operation's effect,
@@ -138,14 +114,8 @@ func TestDurableEdgeInstanceWrites_SurviveRecoveryAndLeaveNoOrdinalEntry(t *test
 					t.Fatalf("the acknowledged state lacks %q:\n%s", want, mem)
 				}
 			}
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			res, err := recovery.Open[string, float64](dir, recovery.OptionsFromTxn(opts))
-			if err != nil {
-				t.Fatalf("recovery: %v", err)
-			}
-			if rec := edgeStateDump(t, res.Graph); rec != mem {
+			st.Reopen()
+			if rec := edgeStateDump(t, st.Graph()); rec != mem {
 				t.Errorf("recovered relationships differ from the acknowledged state\n--- memory\n%s\n--- recovered\n%s", mem, rec)
 			}
 		})

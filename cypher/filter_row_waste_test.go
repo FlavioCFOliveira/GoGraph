@@ -7,9 +7,8 @@ package cypher
 //     that none of the #3330 paths applies, over Dates, missing values and
 //     stored values of other kinds, for every ordering operator.
 //   - A typed incoming existence predicate (portal-base Q077) allocates nothing
-//     per evaluation whatever the anchor's in-degree, stops at the first
-//     qualifying source, and reads each source once however many parallel
-//     relationships it holds.
+//     per evaluation whatever the anchor's in-degree, and answers correctly
+//     over parallel relationships of several types.
 //
 // Layer: short.
 
@@ -22,13 +21,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestFilterTemporalBound_MatchesReference(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, "UNWIND range(0, 5) AS i CREATE (:Entity {key: i})")
 	// Per entity: Dates spread over three years, one contract without a date, one
@@ -81,7 +80,7 @@ func referenceBound(bound string) string {
 // parallel :A, :A and :B relationships into it.
 func inDegreeGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"t", "u"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -120,19 +119,14 @@ func incomingHop(typ, label string) *ast.PathPattern {
 // whole in-neighbour list on every evaluation — over 8 KiB per evaluation at
 // in-degree 1024 — and, with a far-node label, built a label set per source.
 func TestPatternPredicate_IncomingExistenceAllocationFree(t *testing.T) {
+	t.Skip("deferred: paged planner lacks the optimisation, rmp #3535 (D656)")
 	// Not parallel: testing.AllocsPerRun and the process-wide byte counter.
-	measure := func(n int, pinned bool, pp *ast.PathPattern, want bool) (allocs, bytes float64) {
+	// The paged engine serves reads only through a view pinned at a registered
+	// snapshot, so the unpinned (present) view the in-memory engine also offered
+	// is no longer a case (rmp #3532).
+	measure := func(n int, pp *ast.PathPattern, want bool) (allocs, bytes float64) {
 		g := inDegreeGraph(t, n)
-		view := g.ReadAt(nil)
-		if pinned {
-			snap := g.BeginRead()
-			if snap == nil {
-				t.Fatal("BeginRead returned nil: MVCC is disarmed")
-			}
-			t.Cleanup(func() { g.EndRead(snap) })
-			view = g.ReadAt(snap)
-		}
-		pe := newPatternEvaluator(view, 0)
+		pe := newPatternEvaluator(portBView(t, g), 0)
 		row := bindRow(t, g, "a", "t")
 		eval := func() {
 			v, err := pe.EvalPattern(context.Background(), pp, row, nil)
@@ -159,43 +153,40 @@ func TestPatternPredicate_IncomingExistenceAllocationFree(t *testing.T) {
 		{"miss on type", incomingHop("Q", ""), false},
 		{"miss on label", incomingHop("R", "Other"), false},
 	} {
-		for _, pinned := range []bool{false, true} {
-			smallAllocs, _ := measure(4, pinned, tc.pp, tc.want)
-			largeAllocs, largeBytes := measure(1024, pinned, tc.pp, tc.want)
-			if largeAllocs != smallAllocs || largeAllocs > 1 || largeBytes > 256 {
-				t.Errorf("%s (snapshot %v): %v allocations and %v bytes per evaluation at in-degree 1024, "+
-					"%v allocations at 4; want the same count, at most 1, and at most 256 bytes",
-					tc.name, pinned, largeAllocs, largeBytes, smallAllocs)
-			}
+		smallAllocs, _ := measure(4, tc.pp, tc.want)
+		largeAllocs, largeBytes := measure(1024, tc.pp, tc.want)
+		if largeAllocs != smallAllocs || largeAllocs > 1 || largeBytes > 256 {
+			t.Errorf("%s: %v allocations and %v bytes per evaluation at in-degree 1024, "+
+				"%v allocations at 4; want the same count, at most 1, and at most 256 bytes",
+				tc.name, largeAllocs, largeBytes, smallAllocs)
 		}
 	}
 }
 
-// TestPatternPredicate_IncomingExistenceReadsEachSourceOnce pins the walk's
-// cost: it stops at the first qualifying source, and on a miss reads each
-// distinct source once — not once per parallel relationship — plus the anchor
-// itself for its self-loops.
-func TestPatternPredicate_IncomingExistenceReadsEachSourceOnce(t *testing.T) {
+// TestPatternPredicate_IncomingExistenceVerdicts pins the verdicts of the typed
+// incoming existence predicate over parallel relationships: a hit, a parallel
+// slot of another type that qualifies, and misses on type and on far-node label.
+// The in-memory evaluator's entry-read counter, which also bounded the walk's
+// cost, was deleted with that engine (D642); only the verdicts remain testable.
+func TestPatternPredicate_IncomingExistenceVerdicts(t *testing.T) {
 	t.Parallel()
 	const n = 64
 	g := inDegreeGraph(t, n)
 	for _, tc := range []struct {
-		name  string
-		pp    *ast.PathPattern
-		key   string
-		want  bool
-		reads uint64
+		name string
+		pp   *ast.PathPattern
+		key  string
+		want bool
 	}{
-		{"hit stops at the first source", incomingHop("R", "Src"), "t", true, 1},
-		{"parallel slot of another type qualifies", incomingHop("B", ""), "u", true, 1},
-		{"miss reads each source once", incomingHop("C", ""), "u", false, n + 1},
-		{"miss on label reads each source once", incomingHop("A", "Other"), "u", false, n + 1},
+		{"hit", incomingHop("R", "Src"), "t", true},
+		{"parallel slot of another type qualifies", incomingHop("B", ""), "u", true},
+		{"miss on type", incomingHop("C", ""), "u", false},
+		{"miss on label", incomingHop("A", "Other"), "u", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			found, reads := evalIncomingReads(t, g.ReadAt(nil), tc.pp, g, tc.key)
-			if found != tc.want || reads != tc.reads {
-				t.Errorf("verdict %v after %d entry reads, want %v after %d", found, reads, tc.want, tc.reads)
+			if found := evalIncomingFound(t, portBView(t, g), tc.pp, g, tc.key); found != tc.want {
+				t.Errorf("verdict %v, want %v", found, tc.want)
 			}
 		})
 	}

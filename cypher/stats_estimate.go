@@ -38,8 +38,6 @@ import (
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	labelidx "github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -100,10 +98,8 @@ type statsSource interface {
 // # Why the flag exists (rmp #2771)
 //
 // The design's §0 asserts that "the denominator N is exact", and it is not. The
-// exact live count comes from [lpgLabelResolver.ResolveLabelCount], which delegates
-// to [lpg.Graph.LabelCountExact] — exact-or-nothing, declining the moment any MVCC
-// history is live, because a count has no object to be re-checked against (rmp
-// #2290). The estimator took that as `n, _ :=`, so a DECLINE arrived as the number
+// exact live count comes from [lpgLabelResolver.ResolveLabelCount], which reads
+// the count store's label counter — exact for the snapshot or declining (D24). The estimator took that as `n, _ :=`, so a DECLINE arrived as the number
 // ZERO and its `n <= 0` guard demoted the whole estimate to estFallback.
 //
 // A decline and an empty label are different facts and must not share a
@@ -121,6 +117,19 @@ type labelPopulation struct {
 	n float64
 	// known reports whether n was obtained at all.
 	known bool
+	// durable reports that the statistic being judged belongs to a paged
+	// store (task 3458): its Δ restarts at the persisted value on open and the
+	// paged write path does not bump it, so the population drift counts growth
+	// as well as shrinkage ([stats.Stats.PopulationDrift]).
+	durable bool
+}
+
+// durableStats reports whether src reads the statistics of a paged store,
+// whose staleness check uses [stats.Stats.PopulationDrift] (task 3458, NOTE
+// 4838 of task 3443).
+func durableStats(src statsSource) bool {
+	d, ok := src.(interface{ pagedStatistics() bool })
+	return ok && d.pagedStatistics()
 }
 
 // resolveLabelPopulation resolves N for label, and is the ONLY place the exact
@@ -369,8 +378,13 @@ func statsSnapshotFresh(st *stats.Stats[expr.Value], pop labelPopulation) bool {
 		if pop.n < n {
 			n = pop.n
 		}
-		if shrink := n0 - pop.n; shrink > 0 {
-			drift += shrink
+		switch {
+		case pop.durable:
+			// A paged store's bundle: Δ misses every write since the refresh
+			// that built it, so growth counts as well as shrinkage.
+			drift += float64(st.PopulationDrift(int64(pop.n)))
+		case n0-pop.n > 0:
+			drift += n0 - pop.n
 		}
 	}
 	if n <= 0 {
@@ -457,11 +471,18 @@ func statsEqualityEstimateInner(src statsSource, label, prop string, literal exp
 			// when it was done by removing the LABEL rather than the property.
 			return estimate{rows: float64(cnt), source: estFallback}, statsFallbackEmptyLabel
 		}
+		pop.durable = durableStats(src)
 		if !statsSnapshotFresh(st, pop) {
 			// A demoted count keeps its number, exactly as [statsRangeEstimateInner]
 			// keeps its computed rows: estFallback is what stops the figure being
 			// RENDERED and what makes [planStaysDefault] hold the default plan.
 			return estimate{rows: float64(cnt), source: estFallback}, statsFallbackStale
+		}
+		if st.Sampled() {
+			// A bundle built from a page sample (the paged engine's refresh, sprint
+			// 382 task 3443 FINDING 4781) holds an MCV count scaled from the sample:
+			// an estimate with no certified error bound, never an exact count.
+			return estimate{rows: float64(cnt), source: estHeuristic}, statsFallbackNone
 		}
 		return estimate{rows: float64(cnt), source: estExact}, statsFallbackNone
 	}
@@ -650,28 +671,4 @@ func lookupStats(src statsSource, label, prop string) (*stats.Stats[expr.Value],
 		return nil, false
 	}
 	return c.Lookup(lid, pid)
-}
-
-// recordStatsNodePropertyWrite is the write-path staleness hook: it bumps Δ (and,
-// when a value was replaced or removed, the delete counter) for every tracked
-// (label, property) the written node carries. It is called only when the engine
-// holds statistics (Collector.Tracking), and is O(tracked-labels-for-prop) atomic
-// bitmap checks with no allocation — the single write-path cost the design permits
-// (design §2). Attribution over a possibly-replayed write only ever over-counts Δ,
-// which closes the firing region sooner (the safe, conservative direction).
-func recordStatsNodePropertyWrite(c *statsCollector, nodeIdx *labelidx.Index, id graph.NodeID, propID uint32, hadPrev bool) {
-	if c == nil || nodeIdx == nil {
-		return
-	}
-	for _, lid := range c.TrackedLabelsForProp(propID) {
-		if !nodeIdx.Has(lid, id) {
-			continue
-		}
-		c.RecordWrite(lid, propID)
-		if hadPrev {
-			// A replaced or removed value: HLL cannot lower a register, so this is
-			// the direction that makes NDV over-estimate.
-			c.RecordDelete(lid, propID)
-		}
-	}
 }

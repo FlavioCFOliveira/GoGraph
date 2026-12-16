@@ -1,7 +1,10 @@
 package cypher
 
-// scan_all_stream_3081_test.go — rmp #3081: on the read path at a pinned
-// snapshot AllNodesScan streams its ids instead of materialising them in Init.
+// scan_all_stream_3081_test.go — rmp #3081: a whole-graph scan at a pinned
+// snapshot streams its ids instead of materialising them in Init. On the paged
+// engine that scan is exec.PagedNodeScan, a kernel.NodeCursor walk built in
+// place of an AllNodesScan over the walker (task 3451), so the walker's own
+// streaming switch (lpgNodeWalker.StreamsNodeIDs) is off by design (task 3546).
 // These tests pin that the streamed scan emits EXACTLY the snapshot's node set,
 // in the materialising scan's order, while nodes are inserted and deleted
 // concurrently mid-drain. Layer: short.
@@ -15,11 +18,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-func drainScanIDs(t *testing.T, op *exec.AllNodesScan, limit int) []graph.NodeID {
+func drainScanIDs(t *testing.T, op exec.Operator, limit int) []graph.NodeID {
 	t.Helper()
 	var out []graph.NodeID
 	var row exec.Row
@@ -38,7 +40,7 @@ func drainScanIDs(t *testing.T, op *exec.AllNodesScan, limit int) []graph.NodeID
 
 func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const base = 3000
 	for i := 0; i < base; i++ {
 		if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
@@ -63,14 +65,13 @@ func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.
 		t.Fatalf("reference scan = %d ids, want %d", len(want), base)
 	}
 
-	w := &lpgNodeWalker{g: rv, stream: true}
-	if !w.StreamsNodeIDs() {
-		t.Fatal("a read walker at a pinned snapshot does not stream")
+	// The streamed scan: the paged cursor scan at the same snapshot, which
+	// holds no id set — it emits each id as its cursor reaches it.
+	ps := pagedOf(rv)
+	if ps == nil {
+		t.Fatal("the read view has no paged seam: the paged scan is unreachable")
 	}
-	if (&lpgNodeWalker{g: rv}).StreamsNodeIDs() || (&lpgNodeWalker{g: g.ReadAt(nil), stream: true}).StreamsNodeIDs() {
-		t.Fatal("a non-read or snapshot-less walker streams")
-	}
-	op := exec.NewAllNodesScan(w)
+	op := exec.NewPagedAllNodesScan(ps)
 	if err := op.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.
 	// The writes did land: a fresh snapshot sees a different node set.
 	snap2 := g.BeginRead()
 	defer g.EndRead(snap2)
-	fresh := exec.NewAllNodesScan(&lpgNodeWalker{g: g.ReadAt(snap2), stream: true})
+	fresh := exec.NewPagedAllNodesScan(pagedOf(g.ReadAt(snap2)))
 	if err := fresh.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestAllNodesScan_StreamsExactSnapshotUnderConcurrentWrites_3081(t *testing.
 // transaction's snapshot, while concurrent writers churn nodes.
 func TestAllNodesScan_EngineReadTxStableUnderWrites_3081(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for i := 0; i < 1500; i++ {

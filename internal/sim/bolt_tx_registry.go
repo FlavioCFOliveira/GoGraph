@@ -488,7 +488,7 @@ const (
 	// engine AND from the recovered one: the reap is a rollback, not a commit.
 	txAbandonLabel = "TxAbandonedGhost"
 	// txAbandonHonestLabel is carried by the autocommit writes the arm makes around
-	// the reap. They are the non-vacuity witnesses: they prove the WAL counter and
+	// the reap. They are the non-vacuity witnesses: they prove the commit counter and
 	// the engine are live instruments, so "the reap appended no frame" and "no
 	// ghost survived recovery" are statements about the server rather than about a
 	// harness that wrote nothing at all.
@@ -632,10 +632,10 @@ type BoltTxWriteWindow struct {
 	Name string
 	// Node is the name property the window wrote, unique per window.
 	Node string
-	// FramesBefore/FramesAfter and BytesBefore/BytesAfter bracket the window with
-	// [wal.Stats].
-	FramesBefore, FramesAfter uint64
-	BytesBefore, BytesAfter   uint64
+	// CommitsBefore/CommitsAfter and ClockBefore/ClockAfter bracket the window with
+	// [simCommitCounters].
+	CommitsBefore, CommitsAfter uint64
+	ClockBefore, ClockAfter     uint64
 	// OpenTx is how many abandoned transactions the registry listed when the
 	// window ran. It is what proves the window sat where its name says.
 	OpenTx int
@@ -647,12 +647,12 @@ type BoltTxWriteWindow struct {
 	Committed bool
 }
 
-// framesAppended reports how many WAL frames the window appended. The receiver is
+// commitsPublished reports how many commits the store published during the window. The receiver is
 // a pointer because the value is 88 bytes.
-func (w *BoltTxWriteWindow) framesAppended() uint64 { return w.FramesAfter - w.FramesBefore }
+func (w *BoltTxWriteWindow) commitsPublished() uint64 { return w.CommitsAfter - w.CommitsBefore }
 
-// bytesAppended reports how many WAL bytes the window appended.
-func (w *BoltTxWriteWindow) bytesAppended() uint64 { return w.BytesAfter - w.BytesBefore }
+// clockAdvance reports how far the MVCC clock advanced during the window.
+func (w *BoltTxWriteWindow) clockAdvance() uint64 { return w.ClockAfter - w.ClockBefore }
 
 // BoltTxRegistryEvidence is everything one run of a transaction-registry arm
 // observed, and NO verdict. The checkers are pure functions of it, which is what
@@ -661,12 +661,10 @@ func (w *BoltTxWriteWindow) bytesAppended() uint64 { return w.BytesAfter - w.Byt
 // Every field is either seed-pure or documented here as not being so. Two are
 // not: Nows, whose value counts how many times the HARNESS polled the registry
 // (every txRegistry.list call reads the clock, bolt/server/txregistry.go:174) and
-// is therefore a function of scheduling; and the byte deltas of the honest
-// windows, whose frame payload embeds a node's hidden key "__cx_"+hex(n) taken
-// from a process-global counter in cypher/exec, so the frame's SIZE depends on
-// how many nodes the rest of the process created first. Neither is rendered as a
-// number by [BoltTxRegistryEvidence.String], which is what keeps a report
-// byte-identical across runs of one seed.
+// is therefore a function of scheduling. It is not rendered as a number by
+// [BoltTxRegistryEvidence.String], which is what keeps a report byte-identical
+// across runs of one seed; the honest windows' clock deltas are rendered as
+// presence too.
 type BoltTxRegistryEvidence struct {
 	// Arm names the arm; Seed is the seed it was built from.
 	Arm  string
@@ -744,20 +742,20 @@ type BoltTxRegistryEvidence struct {
 	// Windows are the four honest autocommit writes, in the order they ran.
 	Windows []BoltTxWriteWindow
 
-	// ReapFrames and ReapBytes are the SUM of the per-advance WAL brackets. Each
+	// ReapCommits and ReapClock are the SUM of the per-advance commit brackets. Each
 	// bracket opens before an advance and closes when that advance has settled,
 	// and the honest windows run BETWEEN advances, outside every bracket — which
-	// is why this sum can be zero in a run that appended plenty of frames.
+	// is why this sum can be zero in a run that published plenty of commits.
 	//
-	// The bracket is a LIVE instrument, measured rather than assumed: moving the
-	// during-reap window inside an advance bracket made this read 4 frames and 195
-	// bytes and fired the reap-wal clause, so a clean zero here is a statement
-	// about the reap and not about a bracket that cannot see anything.
-	ReapFrames uint64
-	ReapBytes  uint64
+	// The bracket is a LIVE instrument: an honest window inside an advance
+	// bracket would publish a commit and fire the reap-wal clause, so a clean
+	// zero here is a statement about the reap and not about a bracket that
+	// cannot see anything.
+	ReapCommits uint64
+	ReapClock   uint64
 
-	// SnapshotsBaseline, SnapshotsPeak and SnapshotsFinal are
-	// [lpg.MVCCStats.ActiveSnapshots] before the first BEGIN, at its highest
+	// SnapshotsBaseline, SnapshotsPeak and SnapshotsFinal are the store's count
+	// of registered snapshots (SimStore.ActiveSnapshots) before the first BEGIN, at its highest
 	// reading, and once every transaction has been reaped. The final reading is
 	// race-free: Session.abortTx rolls the engine transaction back — releasing the
 	// horizon slot — BEFORE txClosed unregisters it (bolt/server/session.go:830),
@@ -971,15 +969,15 @@ func (r *boltTxAbandonRunner) closeConns() {
 	}
 }
 
-// walCounters reads the live WAL transaction frame/byte counters
-// ([simTxnWALCounters]).
-func (r *boltTxAbandonRunner) walCounters() (frames, bytes uint64) {
-	return simTxnWALCounters(r.st.WAL())
+// commitCounters reads the store's published-commit count and MVCC clock
+// ([simCommitCounters]).
+func (r *boltTxAbandonRunner) commitCounters() (commits, readTS uint64) {
+	return simCommitCounters(r.st)
 }
 
 // snapshots reads the engine's registered-snapshot occupancy.
 func (r *boltTxAbandonRunner) snapshots() int {
-	return r.st.Graph().MVCCStats().ActiveSnapshots
+	return r.st.ActiveSnapshots()
 }
 
 // noteSnapshotPeak folds one reading into the running maximum.
@@ -1025,7 +1023,7 @@ func (r *boltTxAbandonRunner) drive(ctx context.Context) error {
 	}
 
 	// Window 1, before anything is open: the baseline proof that this connection
-	// can write and that the WAL counter moves when it does.
+	// can write and that the commit counter moves when it does.
 	if werr := r.honestWindow(txWindowBefore, 0); werr != nil {
 		return werr
 	}
@@ -1216,7 +1214,7 @@ func (r *boltTxAbandonRunner) runInTx(c *WireClient, query string) error {
 }
 
 // honestWindow drives one autocommit write on the honest connection, bracketed
-// by the WAL counters, and records where in the run it happened.
+// by the commit counters, and records where in the run it happened.
 //
 // It is AUTOCOMMIT on purpose. An explicit transaction here would register a
 // sixth entry in the registry and arm a sixth timer, and the arming count is the
@@ -1234,9 +1232,9 @@ func (r *boltTxAbandonRunner) honestWindow(name string, ordinal int) error {
 		OpenTx:  open,
 		Ordinal: ordinal,
 	}
-	w.FramesBefore, w.BytesBefore = r.walCounters()
+	w.CommitsBefore, w.ClockBefore = r.commitCounters()
 	err := r.runAutocommit(fmt.Sprintf("CREATE (:%s {name: %q})", txAbandonHonestLabel, w.Node))
-	w.FramesAfter, w.BytesAfter = r.walCounters()
+	w.CommitsAfter, w.ClockAfter = r.commitCounters()
 	if err != nil {
 		// A refused honest write is EVIDENCE (the checker fails the run for it), not
 		// a harness failure — but a transport error is, so the two are separated:
@@ -1323,12 +1321,12 @@ func (r *boltTxAbandonRunner) buildModel() {
 
 // measure runs the advance sequence one step at a time, recording at which
 // ordinal each transaction left the registry and bracketing every advance with
-// the WAL counters.
+// the commit counters.
 func (r *boltTxAbandonRunner) measure() error {
 	r.departed = make([]int, len(r.ev.Plan))
 	during := r.duringOrdinal()
 	for n := 1; n <= r.ev.Advances; n++ {
-		framesBefore, bytesBefore := r.walCounters()
+		commitsBefore, clockBefore := r.commitCounters()
 
 		// The uncounted witness: registered for exactly one step, so [clock.Fake]'s
 		// deadline-equality delivery hands it the very advance below. It leaves the
@@ -1353,9 +1351,9 @@ func (r *boltTxAbandonRunner) measure() error {
 		r.noteRegistryPeak(len(txs))
 		r.recordDepartures(txs, n)
 
-		framesAfter, bytesAfter := r.walCounters()
-		r.ev.ReapFrames += framesAfter - framesBefore
-		r.ev.ReapBytes += bytesAfter - bytesBefore
+		commitsAfter, clockAfter := r.commitCounters()
+		r.ev.ReapCommits += commitsAfter - commitsBefore
+		r.ev.ReapClock += clockAfter - clockBefore
 		r.noteSnapshotPeak()
 
 		if n == during {
@@ -1682,7 +1680,7 @@ func checkBoltTxReapAttribution(e *BoltTxRegistryEvidence) []Violation {
 }
 
 // checkBoltTxResidue adjudicates what a reclamation leaves behind: no ghost in
-// the engine or in the log, no WAL frame charged to the reap, no horizon slot
+// the engine or in the log, no commit charged to the reap, no horizon slot
 // still pinned, and every honest write durable.
 func checkBoltTxResidue(e *BoltTxRegistryEvidence) []Violation {
 	var v []Violation
@@ -1700,11 +1698,11 @@ func checkBoltTxResidue(e *BoltTxRegistryEvidence) []Violation {
 				e.GhostsRecovered, txAbandonLabel),
 		})
 	}
-	if e.ReapFrames != 0 || e.ReapBytes != 0 {
+	if e.ReapCommits != 0 || e.ReapClock != 0 {
 		v = append(v, Violation{
 			Kind: ViolationACIDDurability, Op: txOp(e.Arm, "reap-wal"),
-			Message: fmt.Sprintf("the advances that reaped %d transaction(s) appended %d WAL frame(s) and %d byte(s); "+
-				"a rollback must append neither", len(e.Plan), e.ReapFrames, e.ReapBytes),
+			Message: fmt.Sprintf("the advances that reaped %d transaction(s) published %d commit(s) and advanced the MVCC clock by %d; "+
+				"a rollback must do neither", len(e.Plan), e.ReapCommits, e.ReapClock),
 		})
 	}
 	if e.SnapshotsFinal > e.SnapshotsBaseline {
@@ -1749,11 +1747,11 @@ func checkBoltTxWindow(arm string, w *BoltTxWriteWindow) []Violation {
 		})
 		return v
 	}
-	if w.framesAppended() == 0 {
+	if w.commitsPublished() == 0 {
 		v = append(v, Violation{
 			Kind: ViolationACIDDurability, Op: txOp(arm, "honest:"+w.Name),
-			Message: fmt.Sprintf("the honest write in window %q was acknowledged but appended NO WAL frame "+
-				"(frames stuck at %d)", w.Name, w.FramesBefore),
+			Message: fmt.Sprintf("the honest write in window %q was acknowledged but published NO commit "+
+				"(commits stuck at %d)", w.Name, w.CommitsBefore),
 		})
 	}
 	return v
@@ -1844,7 +1842,7 @@ func checkBoltTxOrdinalShape(e *BoltTxRegistryEvidence, shortfall func(clause, m
 }
 
 // checkBoltTxWindowShape adjudicates that the honest writes straddled the reap
-// and that the WAL counter they are measured with is a live instrument.
+// and that the commit counter they are measured with is a live instrument.
 func checkBoltTxWindowShape(e *BoltTxRegistryEvidence, shortfall func(clause, msg string)) []Violation {
 	byName := make(map[string]*BoltTxWriteWindow, len(e.Windows))
 	for i := range e.Windows {
@@ -1852,7 +1850,7 @@ func checkBoltTxWindowShape(e *BoltTxRegistryEvidence, shortfall func(clause, ms
 	}
 	var appended uint64
 	for i := range e.Windows {
-		appended += e.Windows[i].framesAppended()
+		appended += e.Windows[i].commitsPublished()
 	}
 	for _, name := range txAbandonWindows {
 		if byName[name] == nil {
@@ -1861,7 +1859,7 @@ func checkBoltTxWindowShape(e *BoltTxRegistryEvidence, shortfall func(clause, ms
 		}
 	}
 	if appended == 0 {
-		shortfall("nonvacuity-wal", "no honest window appended a WAL frame: the frame counter is not a live instrument "+
+		shortfall("nonvacuity-wal", "no honest window published a commit: the commit counter is not a live instrument "+
 			"here, so \"the reap appended none\" proves nothing")
 	}
 	// Where each window sat, measured rather than assumed. A window that claims to
@@ -1895,9 +1893,8 @@ func checkBoltTxWindowShape(e *BoltTxRegistryEvidence, shortfall func(clause, ms
 // is the reproducible half — and no quantity that is a function of the process
 // rather than of the seed. Two such quantities exist and are rendered as
 // presence rather than as numbers: the Now count, which counts how often the
-// HARNESS polled the registry, and each honest window's byte delta, whose frame
-// payload embeds a node key drawn from a process-global counter. Everything else
-// is seed-pure, so two runs of one seed render byte-identically.
+// HARNESS polled the registry, and each honest window's clock delta. Everything
+// else is seed-pure, so two runs of one seed render byte-identically.
 func (e *BoltTxRegistryEvidence) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "bolt-tx-registry evidence (arm=%s seed=%d):", e.Arm, e.Seed)
@@ -1924,11 +1921,11 @@ func (e *BoltTxRegistryEvidence) String() string {
 	b.WriteString("\n  honest windows:")
 	for i := range e.Windows {
 		w := &e.Windows[i]
-		fmt.Fprintf(&b, "\n    %-12s ordinal=%-3d openTx=%d committed=%t frames+%d bytes-moved=%t",
-			w.Name, w.Ordinal, w.OpenTx, w.Committed, w.framesAppended(), w.bytesAppended() > 0)
+		fmt.Fprintf(&b, "\n    %-12s ordinal=%-3d openTx=%d committed=%t commits+%d clock-moved=%t",
+			w.Name, w.Ordinal, w.OpenTx, w.Committed, w.commitsPublished(), w.clockAdvance() > 0)
 	}
 	fmt.Fprintf(&b, "\n  reap attribution: codes=%v messages-as-pinned=%t", e.ReapCodes, txAllMessagesPinned(e))
-	fmt.Fprintf(&b, "\n  reap bracket: frames+%d bytes+%d", e.ReapFrames, e.ReapBytes)
+	fmt.Fprintf(&b, "\n  reap bracket: commits+%d clock+%d", e.ReapCommits, e.ReapClock)
 	fmt.Fprintf(&b, "\n  mvcc snapshots: baseline=%d peak=%d final=%d",
 		e.SnapshotsBaseline, e.SnapshotsPeak, e.SnapshotsFinal)
 	fmt.Fprintf(&b, "\n  census: ghosts=%d honest=%d | after recovery: ghosts=%d honest=%d",
@@ -2002,7 +1999,7 @@ func boltTxRegistryScenario() Scenario {
 		Name: ScenarioBoltTxRegistry,
 		Description: "Bolt transaction registry on a fake clock: exact listing fields, idle reap at the predicted " +
 			"advance ordinal, and operator termination — a live id ends, a stale one is refused, and a rollback " +
-			"leaves no ghost and no WAL frame",
+			"leaves no ghost and no published commit",
 		Mode:        ModeDeterministic,
 		DefaultSeed: boltTxRegistryDefaultSeed,
 		run:         runBoltTxRegistryScenario,

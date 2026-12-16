@@ -13,15 +13,16 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // streamGraph returns a graph of n :N nodes k0..k(n-1) with v = their index,
 // a :M node linked from k0, and an engine over it.
 func streamGraph(t *testing.T, n int, opts *EngineOptions) (*Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	r, err := seed.RunInTx(context.Background(),
 		"UNWIND range(0, $n - 1) AS i CREATE (:N {v: i, k: 'k' + toString(i)})", map[string]expr.Value{"n": expr.IntegerValue(n)})
@@ -100,10 +101,10 @@ func TestStreamed_RowsMatchRun(t *testing.T) {
 // quota unit.
 func TestStreamed_ReleasedOnEveryPath(t *testing.T) {
 	eng, g := streamGraph(t, 20, &EngineOptions{})
-	base := g.MVCCStats().ActiveSnapshots
+	base := portCActiveReaders(g)
 	check := func(name string) {
 		t.Helper()
-		if got := g.MVCCStats().ActiveSnapshots; got != base {
+		if got := portCActiveReaders(g); got != base {
 			t.Fatalf("%s: %d active snapshots, want %d", name, got, base)
 		}
 		if got := eng.deferred.Load(); got != 0 {
@@ -116,7 +117,7 @@ func TestStreamed_ReleasedOnEveryPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if g.MVCCStats().ActiveSnapshots != base+1 || eng.deferred.Load() != 1 {
+		if portCActiveReaders(g) != base+1 || eng.deferred.Load() != 1 {
 			t.Fatal("an open stream holds no snapshot or no quota unit")
 		}
 		return r
@@ -174,7 +175,7 @@ func TestStreamed_QuotaFallsBackToMaterialise(t *testing.T) {
 	if rows, err := streamDrain(c); err != nil || len(rows) != 10 {
 		t.Fatalf("the materialised fallback returned %d rows (err %v), want 10", len(rows), err)
 	}
-	if got := g.MVCCStats().ActiveSnapshots; got != 2 {
+	if got := portCActiveReaders(g); got != 2 {
 		t.Fatalf("%d active snapshots with two open streams, want 2", got)
 	}
 	_ = a.Close()
@@ -207,11 +208,11 @@ func TestStreamed_RevocationEndsTheStreamWithExactRows(t *testing.T) {
 	if !r.Next() {
 		t.Fatal(r.Err())
 	}
-	g.SetMVCCRetentionBudget(1)
-	defer g.SetMVCCRetentionBudget(0)
-	for i := int64(0); g.MVCCStats().SnapshotsRevoked == 0; i++ {
+	portCSetRetention(g, 1)
+	defer portCSetRetention(g, 0)
+	for i := int64(0); portCRevoked(g) == 0; i++ {
 		if i > 2_000_000 {
-			t.Fatalf("no snapshot revoked: %+v", g.MVCCStats())
+			t.Fatalf("no snapshot revoked: %+v", portCRetentionStats(g))
 		}
 		k := fmt.Sprintf("k%d", i%200)
 		if _, err := eng.RunInTx(context.Background(), "MATCH (n:N {k: $k}) SET n.v = -1", map[string]expr.Value{"k": expr.StringValue(k)}); err != nil {
@@ -225,7 +226,7 @@ func TestStreamed_RevocationEndsTheStreamWithExactRows(t *testing.T) {
 		}
 		rows++
 	}
-	if !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+	if !errors.Is(r.Err(), mvcc.ErrSnapshotTooOld) {
 		t.Fatalf("err = %v after %d rows, want ErrSnapshotTooOld", r.Err(), rows)
 	}
 	if eng.deferred.Load() != 0 {
@@ -243,8 +244,8 @@ func TestStreamed_IdleStreamDoesNotDefeatRetention(t *testing.T) {
 	}
 	defer func() { _ = r.Close() }()
 	const budget = 64 << 10
-	g.SetMVCCRetentionBudget(budget)
-	defer g.SetMVCCRetentionBudget(0)
+	portCSetRetention(g, budget)
+	defer portCSetRetention(g, 0)
 	revoked := false
 	for i := int64(0); i < 20_000; i++ {
 		if err := g.SetNodeProperty("a", "w", lpg.Int64Value(i)); err != nil {
@@ -253,25 +254,25 @@ func TestStreamed_IdleStreamDoesNotDefeatRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if g.MVCCStats().SnapshotsRevoked > 0 {
+		if portCRevoked(g) > 0 {
 			revoked = true
 			break
 		}
 	}
 	if !revoked {
-		t.Fatalf("the idle stream was never revoked; retained %d bytes against a budget of %d", g.RetainedVersionBytes(), budget)
+		t.Fatalf("the idle stream was never revoked; retained %d bytes against a budget of %d", portCLiveUndo(g), budget)
 	}
 	// With the stream revoked the watermark passes it: retention falls back
 	// under the budget within a bounded number of further writes.
-	for i := 0; g.RetainedVersionBytes() > budget; i++ {
+	for i := 0; portCLiveUndo(g) > budget; i++ {
 		if i > 20_000 {
-			t.Fatalf("retained %d bytes after the stream was revoked, budget %d", g.RetainedVersionBytes(), budget)
+			t.Fatalf("retained %d bytes after the stream was revoked, budget %d", portCLiveUndo(g), budget)
 		}
 		if _, err := eng.RunInTx(context.Background(), "MATCH (n:N) SET n.w = 0", nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if r.Next() || !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+	if r.Next() || !errors.Is(r.Err(), mvcc.ErrSnapshotTooOld) {
 		t.Fatalf("the revoked idle stream: err = %v, want ErrSnapshotTooOld", r.Err())
 	}
 }
@@ -344,7 +345,7 @@ func TestStreamed_WritesStayMaterialised(t *testing.T) {
 // released by the finalizer, which must not block.
 func TestStreamed_FinalizerReleasesADroppedStream(t *testing.T) {
 	eng, g := streamGraph(t, 20, &EngineOptions{})
-	base := g.MVCCStats().ActiveSnapshots
+	base := portCActiveReaders(g)
 	func() {
 		r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v", nil)
 		if err != nil {
@@ -352,9 +353,9 @@ func TestStreamed_FinalizerReleasesADroppedStream(t *testing.T) {
 		}
 		r.Next()
 	}()
-	for i := 0; eng.deferred.Load() != 0 || g.MVCCStats().ActiveSnapshots != base; i++ {
+	for i := 0; eng.deferred.Load() != 0 || portCActiveReaders(g) != base; i++ {
 		if i > 200 {
-			t.Fatalf("a dropped stream was not released: %d quota units, %d snapshots", eng.deferred.Load(), g.MVCCStats().ActiveSnapshots)
+			t.Fatalf("a dropped stream was not released: %d quota units, %d snapshots", eng.deferred.Load(), portCActiveReaders(g))
 		}
 		runtime.GC()
 		runtime.Gosched()
@@ -441,8 +442,8 @@ func TestStreamed_DirectEntitiesRevocationAndCap(t *testing.T) {
 	if !r.Next() {
 		t.Fatal(r.Err())
 	}
-	g.SetMVCCRetentionBudget(1)
-	for i := int64(0); g.MVCCStats().SnapshotsRevoked == 0; i++ {
+	portCSetRetention(g, 1)
+	for i := int64(0); portCRevoked(g) == 0; i++ {
 		if i > 2_000_000 {
 			t.Fatal("no revocation")
 		}
@@ -450,13 +451,13 @@ func TestStreamed_DirectEntitiesRevocationAndCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	g.SetMVCCRetentionBudget(0)
+	portCSetRetention(g, 0)
 	e, _ := r.EntityAt(0)
 	e.Labels()
-	if err := r.CheckRow(); !errors.Is(err, lpg.ErrSnapshotTooOld) {
+	if err := r.CheckRow(); !errors.Is(err, mvcc.ErrSnapshotTooOld) {
 		t.Fatalf("CheckRow after revocation = %v, want ErrSnapshotTooOld", err)
 	}
-	if r.Next() || !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+	if r.Next() || !errors.Is(r.Err(), mvcc.ErrSnapshotTooOld) {
 		t.Fatalf("the revoked direct stream went on (err %v)", r.Err())
 	}
 	_ = r.Close()

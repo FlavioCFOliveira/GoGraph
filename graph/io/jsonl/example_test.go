@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -44,9 +45,13 @@ func ExampleWrite() {
 // WriteWithProps emits a property record per typed property and
 // ReadWithProps restores it, so a string property recovers its value.
 func ExampleWriteWithProps() {
-	cfg := adjlist.Config{}
+	cfg := lpg.Config{}
 
-	src := lpg.New[string, int64](cfg)
+	src, err := lpg.New[string, int64](cfg, codec.String(), codec.Int64Weight())
+	if err != nil {
+		panic(err)
+	}
+	defer src.Close()
 	_ = src.AddEdge("alice", "bob", 1)
 	_ = src.SetNodeProperty("alice", "city", lpg.StringValue("Lisbon"))
 
@@ -59,6 +64,7 @@ func ExampleWriteWithProps() {
 	if err != nil {
 		panic(err)
 	}
+	defer dst.Close()
 
 	got, ok := dst.GetNodeProperty("alice", "city")
 	city, _ := got.String()

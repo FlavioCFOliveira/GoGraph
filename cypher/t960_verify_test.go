@@ -6,15 +6,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestT960CreateWithVarExpr verifies that plan-construction succeeds and
 // the property is materialised correctly when a CREATE property map contains
 // a bound variable reference (e.g. UNWIND [42] AS x CREATE (n {num: x})).
 func TestT960CreateWithVarExpr(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -42,7 +41,7 @@ func TestT960CreateWithVarExpr(t *testing.T) {
 // TestT960CreateWithPropAccess verifies that CREATE with a property-access
 // expression (e.g. CREATE (b {num: a.id})) does not fail at plan-construction.
 func TestT960CreateWithPropAccess(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -72,7 +71,7 @@ func TestT960CreateWithPropAccess(t *testing.T) {
 // TestT960CreateRelWithVarExpr verifies that CREATE relationship with a
 // non-literal property map does not fail at plan-construction.
 func TestT960CreateRelWithVarExpr(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -91,7 +90,7 @@ func TestT960CreateRelWithVarExpr(t *testing.T) {
 // TestT960MergeWithVarExpr verifies that MERGE with a non-literal property
 // map does not fail at plan-construction.
 func TestT960MergeWithVarExpr(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -110,7 +109,7 @@ func TestT960MergeWithVarExpr(t *testing.T) {
 // TestT960ParamInCreate verifies that query parameters in CREATE property maps
 // are substituted correctly.
 func TestT960ParamInCreate(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -11,26 +11,37 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 )
 
-// DefaultBlockTimeout is how long a step may take before the harness reports it
-// as blocked and moves on.
+// DefaultHangTimeout is the hang guard: how long the harness waits for the
+// steps in flight to finish or park before it fails the run with [ErrHang].
 //
-// It is deliberately enormous relative to the work: a step in these specs is a
-// single-node Cypher statement over a graph of a handful of nodes, which is
-// microseconds even on the durable wiring. Two seconds therefore separates
-// "genuinely waiting on something" from "slow", with four orders of magnitude of
-// margin, so a loaded machine cannot turn a completed step into a `<waiting…>`
-// line and flip a golden file.
-//
-// PostgreSQL's equivalent is 360 s, because its steps are real SQL against a
-// real server. The number differs; the reasoning — pick a bound no healthy step
-// can reach — is the same.
-const DefaultBlockTimeout = 2 * time.Second
+// It is NOT how a blocked step is told from a slow one. A step is blocked when
+// the engine reports its session parked in a wait queue (internal/waitstate),
+// the way PostgreSQL's isolationtester asks
+// pg_isolation_test_session_is_blocked; a step that is merely slow — a loaded
+// host, the race detector — is awaited however long it takes, up to this guard.
+// A fixed 2 s bound used to decide "blocked" and flipped goldens under load
+// (task 3488, decision D607). PostgreSQL's guard (max_step_wait) is 360 s.
+const DefaultHangTimeout = 60 * time.Second
 
-// DefaultPermutationTimeout bounds a whole permutation, so a scenario that
-// deadlocks fails the test instead of hanging the package.
-const DefaultPermutationTimeout = 30 * time.Second
+// DefaultPermutationTimeout bounds a whole permutation; it outlasts several
+// [DefaultHangTimeout] waits, so the per-wait guard is what normally fires.
+const DefaultPermutationTimeout = 5 * time.Minute
+
+// pollInterval is how often the harness re-reads the wait state of a session
+// whose step neither finished nor parked yet. PostgreSQL polls every 10 ms.
+const pollInterval = time.Millisecond
+
+// ErrHang reports that a step in flight neither finished nor parked in an
+// engine wait queue within the hang guard: it hangs outside any wait queue
+// the engine reports, or it waits in one that is not instrumented.
+var ErrHang = errors.New("isolationtest: step neither finished nor parked in an engine wait queue")
+
+// sessionStopTimeout bounds how long a permutation's teardown waits for a
+// session goroutine to return once the permutation's context is cancelled.
+const sessionStopTimeout = 10 * time.Second
 
 // Engine is what a spec runs against: one freshly built engine plus whatever
 // must be closed after. The harness builds a NEW one for every permutation, so
@@ -80,8 +91,8 @@ type Observer func(Observation) error
 type Runner struct {
 	// NewEngine builds the per-permutation engine. Required.
 	NewEngine EngineFactory
-	// BlockTimeout overrides [DefaultBlockTimeout] when non-zero.
-	BlockTimeout time.Duration
+	// HangTimeout overrides [DefaultHangTimeout] when non-zero.
+	HangTimeout time.Duration
 	// PermutationTimeout overrides [DefaultPermutationTimeout] when non-zero.
 	PermutationTimeout time.Duration
 	// Only, when non-empty, restricts the run to the single permutation with
@@ -116,14 +127,18 @@ var ErrNoPermutation = errors.New("isolationtest: no such permutation")
 //
 // # Why the transcript is deterministic
 //
-// Within one permutation the runner LAUNCHES a step and then AWAITS it before
-// launching the next. Only a step that is still running after BlockTimeout is
-// left in flight, and it is reported as `<waiting …>` at that point; its
-// completion is reported later, at the first point the transcript reaches where
-// it has been observed to finish. So the order of the transcript's lines is
-// fixed by the permutation, not by the scheduler, and the only way two runs can
-// differ is if a step's own RESULT differs — which is exactly the thing the
-// golden file is there to catch.
+// Within one permutation the runner LAUNCHES a step and then waits until every
+// step in flight has either finished or is parked in an engine wait queue (the
+// engine reports it through internal/waitstate, evaluated on the holder's
+// state). A launched step that finished is reported at once; one that parked
+// is reported as `<waiting …>`. A parked step that a later step releases runs
+// to completion before the next step starts, and its completion is reported
+// after that next step (or at the end of the permutation), in session
+// declaration order. So the order of the transcript's lines is fixed by the
+// permutation and by what the engine reports parked, not by the scheduler or
+// by how fast the host is, and the only way two runs can differ is if a step's
+// own RESULT differs — which is exactly the thing the golden file is there to
+// catch.
 //
 // This is why the harness needs none of PostgreSQL's stabilisation markers: it
 // buys determinism by serialising the observation, where isolationtester buys
@@ -213,15 +228,24 @@ type sessionRunner struct {
 	ctx  context.Context //nolint:containedctx // the permutation's context, owned by the runner that built this
 	in   chan Step
 	out  chan stepResult
-	// pending is the step this session was last handed and has not been observed
-	// to finish. Non-nil exactly while the session is deemed blocked.
+	// done is closed when loop returns, so the teardown can touch tx without
+	// racing the session's goroutine.
+	done chan struct{}
+	// pending is the step this session was last handed and whose outcome has not
+	// been reported yet.
 	pending *Step
+	// ready is pending's result once it has been received from out and not yet
+	// reported.
+	ready *stepResult
+	// ws is the session's wait state; ctx carries it to the engine's wait points.
+	ws waitstate.Session
 }
 
 // loop is the session's goroutine. One step in, one result out, forever, so the
 // session's own step order is preserved by construction rather than by
 // agreement.
 func (sr *sessionRunner) loop() {
+	defer close(sr.done)
 	for st := range sr.in {
 		got, err := sr.exec(&st)
 		got.step, got.err = st, err
@@ -343,14 +367,54 @@ func (r *Runner) runPermutation(ctx context.Context, s *Spec, p Permutation, w *
 	}
 
 	runners := make([]*sessionRunner, len(s.Sessions))
+	// Tear the sessions down before the engine closes. Done on the way out
+	// rather than at the end of the happy path so an early return — including a
+	// permutation that timed out or was reported invalid — still terminates
+	// them: an abandoned goroutine here would be a leak goleak reports, in the
+	// harness whose whole job is to be trustworthy. The order matters: cancel
+	// the permutation's context first, so a step still blocked (for example a
+	// store-backed CREATE INDEX waiting for another session's open transaction)
+	// returns; close every input channel and wait for each goroutine to exit;
+	// then roll back every transaction a session left open. An engine whose
+	// Close waits for its open transactions to end (the store-backed engine)
+	// would otherwise wait forever on a transaction nobody will end.
+	defer func() {
+		cancel()
+		for _, sr := range runners {
+			if sr != nil {
+				close(sr.in)
+			}
+		}
+		for _, sr := range runners {
+			if sr == nil {
+				continue
+			}
+			select {
+			case <-sr.done:
+			case <-time.After(sessionStopTimeout):
+				// A step that ignores its context keeps the goroutine (and tx)
+				// to itself; touching tx now would race it. Leave both to the
+				// engine's Close, as before this teardown existed.
+				w.printf("ERROR session %s did not stop within %s\n", sr.name, sessionStopTimeout)
+				continue
+			}
+			if sr.tx != nil {
+				if err := sr.tx.Rollback(); err != nil {
+					w.printf("ERROR rolling back session %s's open transaction: %v\n", sr.name, err)
+				}
+				sr.tx = nil
+			}
+		}
+	}()
 	for i, sess := range s.Sessions {
 		sr := &sessionRunner{
 			name: sess.Name,
 			sess: env.Eng.NewSession(),
-			ctx:  ctx,
 			in:   make(chan Step),
 			out:  make(chan stepResult, 1),
+			done: make(chan struct{}),
 		}
+		sr.ctx = waitstate.NewContext(ctx, &sr.ws)
 		runners[i] = sr
 		go sr.loop()
 		for _, st := range sess.Setup {
@@ -359,87 +423,77 @@ func (r *Runner) runPermutation(ctx context.Context, s *Spec, p Permutation, w *
 			}
 		}
 	}
-	// Close every session's input channel so its goroutine exits. Done on the
-	// way out rather than at the end of the happy path so an early return —
-	// including a permutation that timed out — still terminates them: an
-	// abandoned goroutine here would be a leak goleak reports, in the harness
-	// whose whole job is to be trustworthy.
-	defer func() {
-		for _, sr := range runners {
-			close(sr.in)
-		}
-	}()
 
-	blockTimeout := r.BlockTimeout
-	if blockTimeout <= 0 {
-		blockTimeout = DefaultBlockTimeout
+	hang := r.HangTimeout
+	if hang <= 0 {
+		hang = DefaultHangTimeout
 	}
 
 	_, byName := s.stepIndex()
+	released := make([]bool, len(runners))
 	for i, name := range p.Steps {
 		sr := runners[p.Owner[i]]
 		st := byName[name]
+
+		// Every step in flight finishes or parks before this one starts, so the
+		// state this step runs against is fixed by the permutation.
+		if err := r.settle(ctx, runners, hang); err != nil {
+			return err
+		}
 
 		// (A) A session that is still blocked cannot be handed its next step.
 		// PostgreSQL calls such an interleaving invalid and cancels it after a
 		// timeout; reporting it immediately is strictly better, because it is
 		// deterministic, fast, and names the step that is stuck.
 		if sr.pending != nil {
-			if err := r.drain(sr, p, w, blockTimeout); err != nil {
-				return err
-			}
-			if sr.pending != nil {
+			if sr.ready == nil {
 				w.printf("step %s: INVALID PERMUTATION — session %s is still blocked on %s\n",
 					name, sr.name, sr.pending.Name)
 				return nil
 			}
+			r.report(sr, p, w, "<... completed>")
+		}
+
+		// Steps an earlier step released, finished by now: reported after this
+		// step, in session declaration order. Steps this step releases are
+		// reported after the next one, or at the end.
+		for j, other := range runners {
+			released[j] = other.pending != nil && other.ready != nil
 		}
 
 		sr.in <- st
 		sr.pending = &st
-		select {
-		case got := <-sr.out:
-			sr.pending = nil
-			writeStep(w, &got, "")
-			r.observe(p, &got)
-		case <-time.After(blockTimeout):
+		if err := r.settle(ctx, runners, hang); err != nil {
+			return err
+		}
+		if sr.ready != nil {
+			r.report(sr, p, w, "")
+		} else {
 			w.printf("step %s: %s <waiting ...>\n", st.Name, st.display())
-		case <-ctx.Done():
-			return fmt.Errorf("permutation timed out at step %q: %w", st.Name, ctx.Err())
 		}
 
-		// Report any OTHER session's blocked step that this step released. Done
-		// after every step, in session declaration order, so the transcript
-		// records the release at a fixed point rather than wherever the
-		// scheduler happened to get to.
-		for _, other := range runners {
-			if other == sr || other.pending == nil {
-				continue
-			}
-			select {
-			case got := <-other.out:
-				other.pending = nil
-				writeStep(w, &got, "<... completed>")
-				r.observe(p, &got)
-			default:
+		for j, other := range runners {
+			if other != sr && released[j] {
+				r.report(other, p, w, "<... completed>")
 			}
 		}
 	}
 
 	// Every step launched; collect whatever is still in flight before teardown,
 	// so a transcript never ends with an unaccounted step.
+	if err := r.settle(ctx, runners, hang); err != nil {
+		return err
+	}
 	for _, sr := range runners {
 		if sr.pending == nil {
 			continue
 		}
-		if err := r.drain(sr, p, w, blockTimeout); err != nil {
-			return err
-		}
-		if sr.pending != nil {
+		if sr.ready == nil {
 			w.printf("step %s: NEVER COMPLETED (session %s still blocked at end of permutation)\n",
 				sr.pending.Name, sr.name)
 			return nil
 		}
+		r.report(sr, p, w, "<... completed>")
 	}
 
 	for i, sess := range s.Sessions {
@@ -484,17 +538,62 @@ func (r *Runner) observe(p Permutation, got *stepResult) {
 	}
 }
 
-// drain waits up to timeout for a session's in-flight step and reports it.
-func (r *Runner) drain(sr *sessionRunner, perm Permutation, w *transcript, timeout time.Duration) error {
-	select {
-	case got := <-sr.out:
-		sr.pending = nil
-		writeStep(w, &got, "<... completed>")
-		r.observe(perm, &got)
-		return nil
-	case <-time.After(timeout):
-		return nil
+// settle waits until every session with a step in flight has either finished
+// it (its result is then held in ready) or is parked in an engine wait queue
+// whose holder still holds it ([waitstate.Session.Blocked]). It polls the wait
+// state every pollInterval while it waits on the first running session's
+// result, so a step that finishes is seen at once. It returns [ErrHang] when
+// some step neither finishes nor parks within hang, and the permutation
+// context's error when that ends first.
+func (r *Runner) settle(ctx context.Context, runners []*sessionRunner, hang time.Duration) error {
+	var tick *time.Ticker
+	var deadline time.Time
+	for {
+		var running *sessionRunner
+		for _, sr := range runners {
+			if sr == nil || sr.pending == nil || sr.ready != nil {
+				continue
+			}
+			select {
+			case got := <-sr.out:
+				sr.ready = &got
+				continue
+			default:
+			}
+			if running == nil && !sr.ws.Blocked() {
+				running = sr
+			}
+		}
+		if running == nil {
+			if tick != nil {
+				tick.Stop()
+			}
+			return nil
+		}
+		if tick == nil {
+			tick = time.NewTicker(pollInterval)
+			deadline = time.Now().Add(hang)
+		} else if time.Now().After(deadline) {
+			tick.Stop()
+			return fmt.Errorf("%w: session %s, step %s, within %s", ErrHang, running.name, running.pending.Name, hang)
+		}
+		select {
+		case got := <-running.out:
+			running.ready = &got
+		case <-tick.C:
+		case <-ctx.Done():
+			tick.Stop()
+			return fmt.Errorf("permutation timed out at step %q: %w", running.pending.Name, ctx.Err())
+		}
 	}
+}
+
+// report renders sr's finished step and hands it to the Observer.
+func (r *Runner) report(sr *sessionRunner, perm Permutation, w *transcript, suffix string) {
+	got := sr.ready
+	sr.ready, sr.pending = nil, nil
+	writeStep(w, got, suffix)
+	r.observe(perm, got)
 }
 
 // writeStep renders one completed step. suffix distinguishes a step reported at

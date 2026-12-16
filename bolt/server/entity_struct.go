@@ -184,11 +184,18 @@ func pathToStruct(x expr.PathValue, boltMajor uint8) packstream.Struct {
 // [nodeToStruct] or [relationshipToStruct] builds from the boxed value, field for
 // field, without building the boxed value and its property map first. The caller
 // validates the row with [cypher.Result.CheckRow] before sending it.
-func entityToStruct(e cypher.Entity, boltMajor uint8) packstream.Struct {
+//
+// The error is a storage read failure of the paged engine met while reading
+// the entity's properties ([cypher.Entity.Properties]): the property map is
+// then incomplete, so the structure must not be sent and the caller ends the
+// stream with a FAILURE classified by [FailureCode] (rmp #3471).
+func entityToStruct(e cypher.Entity, boltMajor uint8) (packstream.Struct, error) {
 	props := make(map[string]packstream.Value)
-	e.Properties(func(k string, v lpg.PropertyValue) {
+	if err := e.Properties(func(k string, v lpg.PropertyValue) {
 		props[k] = propertyToPackstream(v, boltMajor)
-	})
+	}); err != nil {
+		return packstream.Struct{}, err
+	}
 	if e.IsRelationship() {
 		fields := []packstream.Value{
 			//nolint:gosec // G115: as in relationshipToStruct, a handle cannot reach 1<<63
@@ -203,7 +210,7 @@ func entityToStruct(e cypher.Entity, boltMajor uint8) packstream.Struct {
 		if boltMajor >= 5 {
 			fields = append(fields, boltElementID(e.ID()), boltElementID(e.StartID()), boltElementID(e.EndID()))
 		}
-		return packstream.Struct{Tag: tagRelationship, Fields: fields}
+		return packstream.Struct{Tag: tagRelationship, Fields: fields}, nil
 	}
 	names := e.Labels()
 	labels := make([]packstream.Value, len(names))
@@ -219,7 +226,7 @@ func entityToStruct(e cypher.Entity, boltMajor uint8) packstream.Struct {
 	if boltMajor >= 5 {
 		fields = append(fields, boltElementID(e.ID()))
 	}
-	return packstream.Struct{Tag: tagNode, Fields: fields}
+	return packstream.Struct{Tag: tagNode, Fields: fields}, nil
 }
 
 // propertyToPackstream is exprValueToPackstream(cypher.PropertyToValue(v)),

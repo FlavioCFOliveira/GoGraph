@@ -67,8 +67,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,7 +89,7 @@ const profileCorpusNodes = 420
 // making any single query large.
 func profileCorpusGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < profileCorpusNodes; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -116,11 +119,8 @@ func profileCorpusGraph(t *testing.T) *lpg.Graph[string, float64] {
 		src := fmt.Sprintf("n%d", i)
 		for d := 1; d <= 3; d++ {
 			dst := fmt.Sprintf("n%d", (i+d*7)%profileCorpusNodes)
-			if err := g.AddEdge(src, dst, float64(d)); err != nil {
-				t.Fatalf("AddEdge %s->%s: %v", src, dst, err)
-			}
-			if err := g.SetEdgeLabel(src, dst, "K"); err != nil {
-				t.Fatal(err)
+			if err := g.AddEdgeLabeled(src, dst, float64(d), "K"); err != nil {
+				t.Fatalf("AddEdgeLabeled %s->%s: %v", src, dst, err)
 			}
 		}
 	}
@@ -153,13 +153,66 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 			t.Fatalf("%s close: %v", ddl, cerr)
 		}
 	}
+	pagedEng, pagedGraph := profilePagedArm(t)
 	return []profileCorpusArm{
 		{"plain", NewEngine(g)},
 		{"indexed+parallel", indexed},
 		{"schema-indexes", profileSchemaIndexArm(t)},
 		{"cyclic-intersect", NewEngineWithOptions(g, EngineOptions{EnableCyclicIntersect: true})},
 		{"parallel", NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 10})},
+		{"paged", pagedEng},
+		// The fused cyclic expand over paged cursors (D575).
+		{"paged-cyclic-intersect", NewEngineWithOptions(pagedGraph, EngineOptions{EnableCyclicIntersect: true})},
 	}
+}
+
+// profilePagedArm is an engine over a paged store (sprint 382) holding the
+// corpus graph — the same nodes, labels, properties and K relationships as
+// [profileCorpusGraph], written through Cypher — and the indexed arm's
+// indexes, so the corpus reaches the paged engine's operators (AllNodesScan, NodeByLabelScan,
+// PagedExpand, ...) and the parity gates hold on that engine too (rmp #3483).
+// It also returns the store-backed graph, for engines with other options over
+// the same store. The store closes at cleanup.
+func profilePagedArm(t *testing.T) (*Engine, *lpg.Graph[string, float64]) {
+	t.Helper()
+	o, err := store.OpenPaged(t.TempDir()+"/db",
+		store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{NoSync: true})
+	if err != nil {
+		t.Fatalf("open paged store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := o.CloseCtx(context.Background()); err != nil {
+			t.Errorf("close paged store: %v", err)
+		}
+	})
+	eng := NewEngineWithOpened(o)
+	n := profileCorpusNodes
+	for _, q := range []string{
+		fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:P {i: i, age: i %% 40, name: 'nm' + toString(i), "+
+			"score: toFloat(i) / 3.0, big: 100000 + i, bt: i})", n-1),
+		"MATCH (p:P) WHERE p.i % 3 = 0 SET p:Q",
+		fmt.Sprintf("MATCH (a:P) UNWIND [1, 2, 3] AS d MATCH (b:P {i: (a.i + d * 7) %% %d}) "+
+			"CREATE (a)-[:K]->(b)", n),
+		"MATCH (p:P) REMOVE p.i",
+		"CREATE INDEX FOR (p:P) ON (p.name)",
+		"CREATE INDEX FOR (p:P) ON (p.age)",
+		"CREATE INDEX FOR (p:P) ON (p.score)",
+		"CREATE INDEX idx_bt FOR (p:P) ON (p.bt) OPTIONS {indexType: 'btree'}",
+	} {
+		res, err := eng.RunInTxAny(context.Background(), q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for res.Next() {
+		}
+		if rerr := res.Err(); rerr != nil {
+			t.Fatalf("%s: %v", q, rerr)
+		}
+		if cerr := res.Close(); cerr != nil {
+			t.Fatalf("%s close: %v", q, cerr)
+		}
+	}
+	return eng, o.Graph()
 }
 
 // profileSchemaIndexArm is an engine over its own graph, written through Cypher
@@ -169,7 +222,7 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 // a relationship index over them always declines.
 func profileSchemaIndexArm(t *testing.T) *Engine {
 	t.Helper()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	for _, q := range []string{
 		"UNWIND range(0, 199) AS i CREATE (:P {name: 'nm' + toString(i), age: i % 40, bt: i, big: 100000 + i})-[:K {w: i % 50}]->(:P {age: i % 7})",
 		"CREATE INDEX FOR ()-[r:K]-() ON (r.w) OPTIONS {indexType: 'btree'}",
@@ -414,6 +467,26 @@ var profileCorpusExcluded = map[string]string{
 	// Reachable in principle, unreached in practice — recorded rather than hidden.
 	"OptionalExpand": "no OPTIONAL MATCH form reached it: every shape tried lowers to OptionalApply over a plain Expand (rmp #2665 report). Candidate dead operator; if it becomes reachable this gate fails and the corpus must cover it",
 	"singleRow":      "the one-row source exec.OptionalExpand builds internally; unreachable for the same reason",
+
+	// Row-store operators of the deleted in-memory engine (rmp #3532, D645): every
+	// engine reads through the paged engine, whose planner lowers these shapes to
+	// the Paged* operators the corpus covers. Measured: no corpus query on any
+	// arm plans them. Candidate dead operators; if one becomes reachable this gate
+	// fails and the corpus must cover it.
+	"AllNodesCountScan": "in-memory engine only (D645); the paged planner answers the shape with its own count operator",
+	"AllShortestPaths":  "in-memory engine only (D645); unreached by the corpus on the paged engine",
+	"Expand":            "in-memory engine only (D645); the paged planner expands with PagedExpand",
+	"ExpandIntersect":   "in-memory engine only (D645); unreached by the corpus on the paged engine",
+	"LabelCountScan":    "in-memory engine only (D645); the paged planner answers the shape with its own count operator",
+	"ShortestPath":      "in-memory engine only (D645); unreached by the corpus on the paged engine",
+	"VarLengthExpand":   "in-memory engine only (D645); unreached by the corpus on the paged engine",
+	"columnarExpand":    "in-memory engine only (D645); the paged planner's column-major expand is columnarPagedExpand",
+
+	// Covered under another name: PagedNodeScan implements exec.PlanNamer and
+	// renders as AllNodesScan or NodeByLabelScan, the Neo4j operator names, so its
+	// struct name never appears in a plan. Every corpus line carrying those two
+	// names is a PagedNodeScan on the paged engine (rmp #3564).
+	"PagedNodeScan": "renders under its PlanName (AllNodesScan / NodeByLabelScan), which the corpus covers",
 }
 
 // TestProfile_DerivedCorpusCoversEveryRenderableOperator is property 4: the
@@ -495,7 +568,7 @@ func TestProfile_DerivedCorpusCoversEveryRenderableOperator(t *testing.T) {
 // one place rather than only implied by a corpus sweep.
 //
 // It fails on the unfixed sources in both halves: the plan renders
-// Filter/Expand instead of ColumnarFilter/columnarExpand, and the root reports
+// Filter/Expand instead of ColumnarFilter/columnarPagedExpand, and the root reports
 // rows=0 for a query that returns 2400 rows.
 func TestProfile_ExpandUnderColumnarProjectionSurvivesProfiling(t *testing.T) {
 	t.Parallel()
@@ -510,7 +583,7 @@ func TestProfile_ExpandUnderColumnarProjectionSurvivesProfiling(t *testing.T) {
 		t.Fatalf("the fixture produces no rows for %q, so this test cannot fail", q)
 	}
 	explained := explainOK(t, eng, q)
-	if !strings.Contains(explained, "columnarExpand") || !strings.Contains(explained, "ColumnarFilter") {
+	if !strings.Contains(explained, "columnarPagedExpand") || !strings.Contains(explained, "ColumnarFilter") {
 		t.Fatalf("the fixture no longer plans this shape column-major, so the case no longer "+
 			"covers what it was written for:\n%s", explained)
 	}
@@ -519,7 +592,7 @@ func TestProfile_ExpandUnderColumnarProjectionSurvivesProfiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Profile: %v", err)
 	}
-	if !strings.Contains(profiled, "columnarExpand") || !strings.Contains(profiled, "ColumnarFilter") {
+	if !strings.Contains(profiled, "columnarPagedExpand") || !strings.Contains(profiled, "ColumnarFilter") {
 		t.Errorf("installing the Profiler collapsed the columnar chain to row mode:\n"+
 			"--- Explain ---\n%s\n--- Profile ---\n%s", explained, profiled)
 	}
@@ -614,7 +687,7 @@ func TestColumnarChain_PostBuildDeclineRestoresBuilderState(t *testing.T) {
 			declined := NewEngine(g)
 			declined.forceColumnarChainDeclineForTest = true
 			gotPlan := explainOK(t, declined, q)
-			if strings.Contains(gotPlan, "columnarExpand") || strings.Contains(gotPlan, "ColumnarFilter") {
+			if strings.Contains(gotPlan, "columnarPagedExpand") || strings.Contains(gotPlan, "ColumnarFilter") {
 				t.Fatalf("the decline seam did not take effect; the plan is still the columnar "+
 					"chain:\n%s", gotPlan)
 			}

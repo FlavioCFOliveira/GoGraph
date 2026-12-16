@@ -14,22 +14,17 @@ package cypher_test
 // duplicate either commits before the validation scan (CREATE CONSTRAINT is
 // rejected) or is itself rejected by the enforced constraint.
 //
-// (b) Non-durable divergence: when the WAL append of the constraint op fails,
-// the constraint used to stay registered (and enforced) in memory while
-// nothing reached disk — enforcement silently vanished on the next reopen.
-// The fix deregisters the constraint (registry entry, value-set, and backing
-// index) before surfacing the error, so the in-memory registry never diverges
-// from the durable state: registered ⇔ durable.
+// (b) Non-durable divergence (a failed WAL append of the constraint op): the
+// old engine's in-memory unwind test was deleted with that engine (rmp #3532);
+// on the paged store the constraint is created inside one durable transaction.
 //
-// Layer: the two ConcurrentDuplicate stress tests are soak-gated (#1460); the
-// WAL-append-failure test stays short. goleak-clean (engines/graphs/WAL are
-// local and closed).
+// Layer: the two ConcurrentDuplicate stress tests are soak-gated (#1460).
+// goleak-clean (engines and stores are local and closed).
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -37,15 +32,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // csCountProp returns the number of :T nodes whose prop equals "dup".
@@ -148,7 +137,7 @@ func runCreateConstraintTOCTOU(t *testing.T, eng *cypher.Engine, iters, bulkSeed
 func TestCreateConstraint_ConcurrentDuplicate_InMemory(t *testing.T) {
 	testlayers.RequireSoak(t) // concurrency stress → soak layer (short-layer per-package budget, #1460)
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	iters, seed := 80, 4_000
 	if testing.Short() {
@@ -163,85 +152,10 @@ func TestCreateConstraint_ConcurrentDuplicate_InMemory(t *testing.T) {
 func TestCreateConstraint_ConcurrentDuplicate_WALBacked(t *testing.T) {
 	testlayers.RequireSoak(t) // concurrency stress → soak layer (short-layer per-package budget, #1460)
 	t.Parallel()
-	dir := t.TempDir()
-	w, err := wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			t.Errorf("wal.Close: %v", cerr)
-		}
-	}()
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, cdStoreOpts())
-	eng := cypher.NewEngineWithStore(store)
+	_, eng := portIOpenTemp(t, synclatency.ForTest(t))
 	iters, seed := 25, 4_000
 	if testing.Short() {
 		iters, seed = 5, 200
 	}
 	runCreateConstraintTOCTOU(t, eng, iters, seed)
-}
-
-// TestCreateConstraint_WALAppendFailureUnwindsRegistration is the #1341 (b)
-// gate: when the WAL append of the constraint op fails, the in-memory
-// registration must be unwound — the constraint is not enforced in the
-// current session, its backing index is gone, and after recovery.Open the
-// constraint is absent. Before the fix the constraint stayed registered (and
-// enforced) in memory while nothing was durable, so enforcement silently
-// vanished on the next reopen (registered ⇎ durable).
-func TestCreateConstraint_WALAppendFailureUnwindsRegistration(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-
-	ff, err := testfs.New(filepath.Join(dir, "wal"), testfs.Faults{ReturnEIOOnSync: true})
-	if err != nil {
-		t.Fatalf("testfs.New: %v", err)
-	}
-	w, err := wal.OpenWith(ff)
-	if err != nil {
-		t.Fatalf("wal.OpenWith: %v", err)
-	}
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, cdStoreOpts())
-	eng := cypher.NewEngineWithStore(store)
-
-	createErr := cdRunOne(t, eng, `CREATE CONSTRAINT u_email ON (n:User) ASSERT n.email IS UNIQUE`)
-	if createErr == nil {
-		t.Fatal("CREATE CONSTRAINT reported success although the WAL append failed; the registration is not durable")
-	}
-	if errors.Is(createErr, exec.ErrConstraintViolation) {
-		t.Fatalf("CREATE CONSTRAINT failed with a constraint violation (%v); want the WAL append error", createErr)
-	}
-
-	// (1) In-memory unwind: no constraint registered, backing index dropped.
-	if specs := eng.ConstraintSpecsForSnapshot(); len(specs) != 0 {
-		t.Fatalf("constraint registry still holds %d spec(s) after the WAL append failed: %+v; in-memory state diverges from durable state", len(specs), specs)
-	}
-	if _, gerr := g.IndexManager().GetIndex(exec.UniqueIndexName("User", "email")); !errors.Is(gerr, index.ErrIndexNotFound) {
-		t.Fatalf("backing index still registered after the WAL append failed (GetIndex err: %v)", gerr)
-	}
-
-	// (2) Enforcement-level: a duplicate pair must NOT trip the phantom
-	// constraint. The eager write-path check runs before the (poisoned) WAL
-	// commit, so a still-registered constraint would surface as
-	// exec.ErrConstraintViolation here; the expected failure is the WAL one.
-	dupErr := cdRunOne(t, eng, `CREATE (:User {email: 'x'}), (:User {email: 'x'})`)
-	if errors.Is(dupErr, exec.ErrConstraintViolation) {
-		t.Fatalf("phantom constraint is still enforced in the current session: %v", dupErr)
-	}
-
-	// (3) Durable state: nothing constraint-shaped reaches recovery.
-	if cerr := w.Close(); cerr != nil {
-		// The poisoned writer may surface the sticky sync error on Close;
-		// that is the documented fail-stop contract, not a test failure.
-		t.Logf("wal.Close on poisoned writer: %v", cerr)
-	}
-	res, rerr := recovery.Open[string, float64](dir, cdRecOpts())
-	if rerr != nil {
-		t.Fatalf("recovery.Open: %v", rerr)
-	}
-	if len(res.Constraints) != 0 {
-		t.Fatalf("recovery surfaced %d constraint(s) after a failed CREATE CONSTRAINT: %+v", len(res.Constraints), res.Constraints)
-	}
 }

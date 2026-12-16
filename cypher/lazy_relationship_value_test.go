@@ -43,8 +43,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ var lazyRelTempProps = map[string]string{
 // is the route relLazyRoute reaches through its latch-is-false arm.
 func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode(%q): %v", k, err)
@@ -83,11 +83,8 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "R"); err != nil {
-		t.Fatal(err)
+	if err := g.AddEdgeLabeled("a", "b", 1, "R"); err != nil {
+		t.Fatalf("AddEdgeLabeled: %v", err)
 	}
 	set := func(k string, v lpg.PropertyValue) {
 		t.Helper()
@@ -124,7 +121,7 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 // value-key relationship materialisations take.
 func buildLazyRelByHandleGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}), (b:P {nm:'b'}) CREATE (a)-[:R {
@@ -159,20 +156,32 @@ type lazyRelCoords struct {
 // materialiser and the production resolver against the same instance.
 func lazyRelEdgeCoords(t *testing.T, g *lpg.Graph[string, float64]) lazyRelCoords {
 	t.Helper()
-	view := g.ReadAt(nil)
+	view := portBView(t, g)
 	var out lazyRelCoords
+	ctx := context.Background()
+	gv, err := g.View(ctx)
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	defer gv.Close()
+	ids := make(map[string]graph.NodeID)
+	for id, key := range gv.Nodes(ctx) {
+		ids[key] = id
+	}
 	found := 0
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		for dst := range g.AdjList().Neighbours(key) {
-			did, ok := g.AdjList().Mapper().Lookup(dst)
+	for key, id := range ids {
+		for dst := range gv.Neighbours(ctx, key) {
+			did, ok := ids[dst]
 			if !ok {
 				continue
 			}
 			found++
 			out = lazyRelCoords{view: view, srcKey: key, dstKey: dst, srcID: uint64(id), dstID: uint64(did)}
 		}
-		return true
-	})
+	}
+	if err := gv.Err(); err != nil {
+		t.Fatalf("View read: %v", err)
+	}
 	if found != 1 {
 		t.Fatalf("the fixture holds %d edges, this helper assumes exactly 1", found)
 	}
@@ -263,107 +272,6 @@ func buildRelValueWithUse(t *testing.T, c lazyRelCoords, use *nodeScalarUse) exp
 		t.Fatal("buildRelationshipValueFromRow refused the synthesised row")
 	}
 	return v
-}
-
-// TestLazyRelationshipIsProducedForScalarUse is the reachability oracle for
-// every other test in this file. It closes the loop between the ANALYSIS a real
-// query execution produced and the MATERIALISER that consumes it: the use is
-// taken from the engine's own memo, and the value is built by the engine's own
-// function.
-//
-// Both storage routes are covered, because relLazyRoute admits them through
-// different arms and only one of them is reachable from either fixture.
-func TestLazyRelationshipIsProducedForScalarUse(t *testing.T) {
-	for _, route := range []struct {
-		name  string
-		build func(*testing.T) *lpg.Graph[string, float64]
-	}{
-		{"per_pair", buildLazyRelPerPairGraph},
-		{"by_handle", buildLazyRelByHandleGraph},
-	} {
-		t.Run(route.name, func(t *testing.T) {
-			g := route.build(t)
-			c := lazyRelEdgeCoords(t, g)
-			if route.name == "by_handle" && !c.hasByHandle {
-				t.Fatalf("the by-handle fixture produced no by-handle entry, so this route is untested")
-			}
-			// Since rmp #3137 a slot carrying a handle reads its own cells, so the
-			// per-pair fixture's relationship is materialised by handle as well; the
-			// per-pair arm itself is exercised with a handle-less coordinate in
-			// TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap.
-
-			for _, q := range lazyRelReachQueries {
-				t.Run("lazy/"+q, func(t *testing.T) {
-					uses := relUsesFromMemo(t, g, q, "r")
-					if len(uses) == 0 {
-						t.Fatalf("no memoised analysis binds r, so this shape proves nothing")
-					}
-					for _, use := range uses {
-						got := buildRelValueWithUse(t, c, use)
-						if _, isLazy := got.(*expr.LazyRelationshipValue); !isLazy {
-							t.Fatalf("expected a lazy relationship for a scalar-only use, got %T (use=%+v)", got, use)
-						}
-					}
-				})
-			}
-			for _, q := range lazyRelEagerQueries {
-				t.Run("eager/"+q, func(t *testing.T) {
-					uses := relUsesFromMemo(t, g, q, "r")
-					if len(uses) == 0 {
-						// No analysis reached the materialiser at all, so it runs
-						// with a nil use — itself the eager path. Assert that
-						// explicitly rather than passing on an empty loop.
-						uses = []*nodeScalarUse{nil}
-					}
-					for _, use := range uses {
-						got := buildRelValueWithUse(t, c, use)
-						if _, isLazy := got.(*expr.LazyRelationshipValue); isLazy {
-							t.Fatalf("a whole-relationship / field-extractor use produced a LAZY value; "+
-								"it could escape into a result row (use=%+v)", use)
-						}
-						if _, isEager := got.(expr.RelationshipValue); !isEager {
-							t.Fatalf("expected an eager RelationshipValue, got %T", got)
-						}
-					}
-				})
-			}
-		})
-	}
-}
-
-// TestLazyRelationshipGateIsPerExpressionNotPerQuery documents — and pins — the
-// granularity of the gate. `RETURN type(r) AS t, r.p_str AS s` analyses TWO
-// independent expressions, each with its own RowContext, so the extractor item
-// takes the eager path while the property item takes the lazy one. A future
-// change that made the gate per QUERY would either lose the win on the second
-// item or hand a lazy value to fnType; this test fails on both.
-func TestLazyRelationshipGateIsPerExpressionNotPerQuery(t *testing.T) {
-	g := buildLazyRelPerPairGraph(t)
-	c := lazyRelEdgeCoords(t, g)
-	const q = `MATCH (a:P)-[r:R]->(b:P) RETURN type(r) AS t, r.p_str AS s`
-
-	uses := relUsesFromMemo(t, g, q, "r")
-	if len(uses) < 2 {
-		t.Fatalf("expected one analysis per projection item, got %d", len(uses))
-	}
-	lazy, eager := 0, 0
-	for _, use := range uses {
-		switch buildRelValueWithUse(t, c, use).(type) {
-		case *expr.LazyRelationshipValue:
-			lazy++
-		case expr.RelationshipValue:
-			eager++
-		}
-	}
-	if lazy == 0 || eager == 0 {
-		t.Fatalf("expected both paths across the two items, got lazy=%d eager=%d", lazy, eager)
-	}
-	// And the query itself must still answer correctly.
-	got := drainRows(t, NewEngine(g), q)
-	want := []string{`t="R"|s="hello"`}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("query returned %v, want %v", got, want)
-	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -497,81 +405,6 @@ func TestLazyRelationshipNeverReachesAResultRow(t *testing.T) {
 // 3. Byte-identity
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap is acceptance
-// criterion 3. For every property the fixture carries — every storage kind
-// including all six tagged temporal encodings, and the two kinds that map to
-// Cypher null — it compares what the lazy resolver returns against the entry the
-// EAGER buildEdgeProps map holds under the same key, on both storage routes.
-//
-// The oracle is buildEdgeProps's own output rather than a hand-written
-// expectation, so a change to the eager conversion cannot silently make the two
-// agree on something wrong.
-func TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap(t *testing.T) {
-	for _, route := range []struct {
-		name  string
-		build func(*testing.T) *lpg.Graph[string, float64]
-	}{
-		{"per_pair", buildLazyRelPerPairGraph},
-		{"by_handle", buildLazyRelByHandleGraph},
-	} {
-		t.Run(route.name, func(t *testing.T) {
-			g := route.build(t)
-			c := lazyRelEdgeCoords(t, g)
-			if route.name == "per_pair" {
-				// The per-pair arm serves a slot WITHOUT a handle (rmp #3137): read
-				// the per-pair fixture through a handle-less coordinate.
-				c.handle, c.hasByHandle = 0, false
-			}
-
-			eager := buildEdgeProps(c.view, c.srcKey, c.dstKey, c.handle, c.hasByHandle, nil)
-			if len(eager) == 0 {
-				t.Fatal("the eager map is empty, so there is nothing to compare")
-			}
-			relSrc, ok := relLazyRoute(c.view, c.srcKey, c.dstKey, c.handle, c.hasByHandle,
-				&nodeScalarUse{keys: map[string]struct{}{"p_str": {}}})
-			if !ok {
-				t.Fatal("relLazyRoute rejected this fixture, so the lazy resolver is untested here")
-			}
-			if relSrc.ByHandle != (route.name == "by_handle") {
-				t.Fatalf("route mismatch: relLazyRoute chose ByHandle=%v for the %s fixture",
-					relSrc.ByHandle, route.name)
-			}
-			res := lazyRelResolver{g: c.view}
-
-			// Distinct KINDS, not a count. A count of 6 is also satisfied by
-			// five kinds plus a duplicate, which would let one tagged encoding
-			// silently drop out of the comparison while the gate still read 6.
-			seenTemporalKinds := map[reflect.Type]struct{}{}
-			for key, want := range eager {
-				got := expr.Null
-				if v, found := res.RelProperty(relSrc, key); found {
-					got = v
-				}
-				if !reflect.DeepEqual(got, want) {
-					t.Errorf("r.%s: lazy resolver returned %#v (%T), the eager map holds %#v (%T)",
-						key, got, got, want, want)
-				}
-				switch want.(type) {
-				case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
-					expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
-					seenTemporalKinds[reflect.TypeOf(want)] = struct{}{}
-				}
-			}
-			if len(seenTemporalKinds) != len(lazyRelTempProps) {
-				t.Errorf("the fixture decoded %d DISTINCT temporal kinds (%v), expected all %d tagged "+
-					"encodings; the temporal half of the comparison is incomplete",
-					len(seenTemporalKinds), seenTemporalKinds, len(lazyRelTempProps))
-			}
-
-			// An absent key must read null through the lazy path exactly as it
-			// does through the map, and must NOT fall back to the other store.
-			if v, found := res.RelProperty(relSrc, "no_such_key"); found {
-				t.Errorf("an absent key resolved to %#v instead of reading as missing", v)
-			}
-		})
-	}
-}
-
 // TestLazyRelationshipEndToEndMatchesTheEagerProjection compares two queries
 // that differ ONLY in which materialisation path they take: `r.k` is the
 // value-key scalar use the gate admits, while `properties(r).k` marks r as a
@@ -620,7 +453,7 @@ func TestLazyRelationshipEndToEndMatchesTheEagerProjection(t *testing.T) {
 // from the by-handle store to the per-pair coalesced union, the later sibling's
 // value would leak into the earlier one's answer.
 func TestLazyRelationshipRouteIsExclusive(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}), (b:P {nm:'b'}) CREATE (a)-[:R {w:10}]->(b)`)
@@ -637,7 +470,7 @@ func TestLazyRelationshipRouteIsExclusive(t *testing.T) {
 	// that fell back on a by-handle miss would report the sibling's 10 instead of
 	// null. Without this arm the exclusivity claim is untested for absence, which
 	// is exactly where a fallback hides.
-	g2 := lpg.New[string, float64](adjlist.Config{})
+	g2 := lpgtest.StringFloat64(t)
 	e2 := NewEngine(g2)
 	runWrite(t, e2, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e2, `MATCH (a:P {nm:'a'}), (b:P {nm:'b'}) CREATE (a)-[:R {w:10}]->(b)`)
@@ -725,7 +558,7 @@ func TestLazyRelationshipEachBindingIsItsOwnInstance(t *testing.T) {
 func TestForWorkerClearsTheRelResolver(t *testing.T) {
 	t.Parallel()
 
-	res := lazyRelResolver{}
+	res := portBRelResolver{}
 	bopts := &buildOpts{relResolver: res}
 
 	worker := bopts.forWorker()

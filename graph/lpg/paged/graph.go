@@ -1,0 +1,843 @@
+package paged
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Errors of the store-backed graph.
+var (
+	// ErrInvalidConfig reports a [Config] the store refuses: a missing user-key
+	// codec, or a weight codec that disagrees with the store's weight
+	// encoding.
+	ErrInvalidConfig = errors.New("paged: invalid graph configuration")
+	// ErrNodeNotFound reports a node id that does not exist at the
+	// transaction's snapshot.
+	ErrNodeNotFound = errors.New("paged: node not found")
+	// ErrRelNotFound reports a relationship id that does not exist at the
+	// transaction's snapshot.
+	ErrRelNotFound = errors.New("paged: relationship not found")
+	// ErrNodeHasRelationships reports a node delete refused because the node
+	// still has relationships (DETACH is [Tx.DetachDeleteNode]).
+	ErrNodeHasRelationships = errors.New("paged: node still has relationships")
+	// ErrTxDone reports a use of a transaction after Commit or Rollback.
+	ErrTxDone = errors.New("paged: transaction already ended")
+	// ErrReadFailed reports a commit refused because a read of the
+	// transaction failed (PagedReadFailed): the transaction fails closed.
+	ErrReadFailed = errors.New("paged: a read of the transaction failed; it cannot commit")
+	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
+	ErrNotKeyed = errors.New("paged: node has no user key")
+	// ErrTxTooLarge reports a commit refused because the transaction's
+	// COMMIT record does not fit the WAL buffer (sprint 382 D654). The record
+	// carries one 32-byte count delta per distinct counter the transaction
+	// changed — node counts per label, relationship counts per type and per
+	// (label, type, label) triple, degree sums, and the degree of every dense
+	// node it connected — and its WAL space is taken before the commit
+	// latches its TXHDR, from at most half of [Options.WALBufferBytes]. With
+	// one record credit ([wal.MaxWriteRecordBytes] plus a frame header)
+	// reserved besides, the limit is about (WALBufferBytes/2 − 49 468)/32
+	// count deltas: 260 598 with the 16 MiB default. The transaction is
+	// rolled back and the store stays usable; a larger WALBufferBytes, up to
+	// [wal.MaxBufferBytes], raises the limit, as does splitting the work into
+	// smaller transactions. The error also wraps [wal.ErrCreditsTooLarge].
+	ErrTxTooLarge = errors.New("paged: transaction too large to commit: its COMMIT record exceeds half of the WAL buffer")
+)
+
+// DefaultRelType is the relationship type of the edges graph.GraphV2's
+// AddEdge creates, which carry no type: the empty name, as in the in-memory
+// engine.
+const DefaultRelType = ""
+
+// Config configures the store-backed graph of node key type N and weight
+// type W. It is a plain value; [New] does not retain it.
+type Config[N comparable, W any] struct {
+	// Codec encodes the user keys of type N (the user-key store, D23);
+	// required.
+	Codec codec.Codec[N]
+	// WeightCodec encodes edge weights of type W; nil for a weightless store.
+	// It must match the store's weight encoding (fixed at creation).
+	WeightCodec codec.WeightCodec[W]
+	// Weightless declares a weightless graph; it must agree with a nil
+	// WeightCodec.
+	Weightless bool
+}
+
+// Graph is the store-backed graph of the paged engine: the storage backend of
+// an lpg.Graph (lpg.NewWithBackend). It implements graph.GraphV2 over
+// store/kernel, the snapshot lifecycle of that lpg.Graph, and the write
+// transactions ([Graph.Begin], [Graph.Update]).
+//
+// Graph is safe for concurrent use by any number of goroutines. The write
+// transactions alive at once are bounded by the write admission (admission.go,
+// task 3522): writers past the limit wait in arrival order, bounded by their
+// context. It must not be copied.
+type Graph[N comparable, W any] struct {
+	c    *Components
+	keys *record.UserKeys[N]
+	// validator is the installed schema validator (validate.go), nil when none.
+	validator atomic.Pointer[validatorHolder]
+	wcodec    codec.WeightCodec[W]
+	weight    pagefile.WeightEncoding
+
+	// counters counts write outcomes; each doomed transaction counts its
+	// conflict once (Claimant.Doomed). It is the components' Writes, which
+	// their metrics publisher exports (D575).
+	counters *mvcc.WriteCounters
+	// failed is the fail-stop cause once a commit's durability failed; every
+	// later write refuses with it.
+	failed atomic.Pointer[error]
+
+	// building lists the property indexes whose build has begun and that
+	// are not yet registered (indexbuild.go): an immutable slice replaced
+	// under buildMu, read by writers with one atomic load (nil when no build
+	// runs). It holds at most one entry per [Graph.PopulateIndex] in
+	// progress.
+	building atomic.Pointer[[]index.PropDef]
+	buildMu  sync.Mutex
+
+	// schemaGen counts the committed transactions that changed a schema
+	// definition ([Graph.SchemaGeneration]).
+	schemaGen atomic.Uint64
+	// resumeStop cancels the resumer of crash-interrupted schema work
+	// (resume.go) and resumeDone is closed when it has returned; both nil
+	// when nothing was POPULATING at open.
+	resumeStop context.CancelFunc
+	resumeDone chan struct{}
+	// statsAcct is the store's one planner-statistics memory account
+	// ([Graph.PlannerStatsAccount]), created once.
+	statsAcctOnce sync.Once
+	statsAcct     *memtrack.Account
+	statsAcctErr  error
+
+	// synthBlocks holds one synthetic-key value block per undo stream
+	// (synthblocks.go, D599), indexed by stream.
+	synthBlocks []synthBlock
+
+	// admit bounds the bounded transactions alive at once to the number of
+	// undo streams (admission.go, task 3522); work holds the budget-charged
+	// pools of their record working buffers (workbufs.go).
+	admit *admission
+	work  workBuffers
+
+	txPool    sync.Pool // *Tx[N, W]
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// lpg.Graph's backend contract, and the session frontier capability.
+var (
+	_ Backend[string, float64] = (*Graph[string, float64])(nil)
+	_ BackendFrontier          = (*Graph[string, float64])(nil)
+	_ BackendRevocation        = (*Graph[string, float64])(nil)
+	_ BackendValidation        = (*Graph[string, float64])(nil)
+)
+
+// New builds the store-backed graph over the started components c. The
+// graph owns c from then on: [Graph.Close] closes it.
+func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], error) {
+	if c == nil || cfg.Codec == nil {
+		return nil, fmt.Errorf("%w: components and user-key codec are required", ErrInvalidConfig)
+	}
+	weight := c.Files.Weight()
+	switch {
+	case cfg.WeightCodec == nil && weight.Kind != pagefile.WeightNone:
+		return nil, fmt.Errorf("%w: the store has weights but no weight codec was given", ErrInvalidConfig)
+	case cfg.WeightCodec != nil && weight.Kind == pagefile.WeightNone:
+		return nil, fmt.Errorf("%w: the store is weightless but a weight codec was given", ErrInvalidConfig)
+	case cfg.Weightless != (cfg.WeightCodec == nil):
+		return nil, fmt.Errorf("%w: Weightless must equal a nil weight codec", ErrInvalidConfig)
+	}
+	keys, err := record.NewUserKeys[N](c.UserKeys, cfg.Codec)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if c.Writes == nil {
+		// Components assembled without metrics still count write outcomes.
+		c.Writes = new(mvcc.WriteCounters)
+	}
+	var workAcct *memtrack.Account
+	if c.Budget != nil {
+		if workAcct, err = c.account(txBuffersAccount); err != nil {
+			return nil, err
+		}
+	}
+	g := &Graph[N, W]{
+		c:        c,
+		keys:     keys,
+		wcodec:   cfg.WeightCodec,
+		weight:   weight,
+		counters: c.Writes,
+		// One block per undo stream: a writer transaction always holds one.
+		synthBlocks: make([]synthBlock, c.Status.Streams()),
+		work:        newWorkBuffers(workAcct),
+	}
+	g.admit = c.admit
+	if g.admit == nil {
+		// Components assembled outside Assemble carry no gate.
+		g.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
+	}
+	g.txPool.New = func() any { return newTx(g) }
+	g.startResume()
+	return g, nil
+}
+
+// OpenInMemory returns the in-memory mode of the paged engine (D3a): a fresh
+// store in a private temporary directory, run with no fsync (opts.NoSync is
+// forced; a nil opts selects every default; opts.WeightCopy selects the
+// weight encoding, and invalid options are refused before any file is
+// created), started, and deleted when the graph is closed. Nothing in it
+// survives a crash or Close.
+func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], opts *Options) (*Graph[N, W], error) {
+	var enc record.WeightEncoder[W]
+	if cfg.WeightCodec != nil {
+		enc = cfg.WeightCodec
+	}
+	mode := record.WeightCopyDefault
+	if opts != nil {
+		if err := opts.Validate(); err != nil {
+			return nil, err
+		}
+		mode = opts.WeightCopy
+	}
+	weight, err := record.DetectWeightEncoding[W](enc, mode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	dir, err := os.MkdirTemp("", "gograph-mem-*")
+	if err != nil {
+		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
+	}
+	c, err := createAndAssemble(ctx, dir, weight, opts)
+	if err != nil {
+		return nil, errors.Join(err, removeTempDir(dir))
+	}
+	c.tempDir = dir
+	if err := c.Start(ctx); err != nil {
+		return nil, errors.Join(err, c.Close(context.WithoutCancel(ctx)))
+	}
+	g, err := New[N, W](c, cfg)
+	if err != nil {
+		return nil, errors.Join(err, c.Close(context.WithoutCancel(ctx)))
+	}
+	return g, nil
+}
+
+// createAndAssemble creates a fresh no-sync store in dir and assembles it.
+// The WAL is opened first so that its control file mints the store id the
+// data files carry; then the six files are created and the store assembled.
+func createAndAssemble(ctx context.Context, dir string, weight pagefile.WeightEncoding, opts *Options) (*Components, error) {
+	w, err := wal.OpenFSWithOptions(noSyncWALFS{}, filepath.Join(dir, WALFileName), wal.Options{FrameVersion: wal.PagedVersion})
+	if err != nil {
+		return nil, fmt.Errorf("paged: create WAL: %w", err)
+	}
+	storeID := w.StoreID()
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("paged: close WAL after creation: %w", err)
+	}
+	fsys := noSyncDataFS{inner: pagefile.NewOSFS(nil)}
+	if err := pagefile.Create(dir, pagefile.CreateOptions{FS: fsys, StoreID: storeID, Weight: weight}); err != nil {
+		return nil, fmt.Errorf("paged: create data files: %w", err)
+	}
+	var o Options
+	if opts != nil {
+		o = *opts
+	}
+	o.NoSync, o.FS, o.Weight = true, fsys, &weight
+	return Assemble(ctx, dir, &o)
+}
+
+// Components returns the store's components.
+func (g *Graph[N, W]) Components() *Components { return g.c }
+
+// Kernel returns the store's storage cursor API.
+func (g *Graph[N, W]) Kernel() *kernel.Kernel { return g.c.Kernel }
+
+// Tokens returns the store's token store.
+func (g *Graph[N, W]) Tokens() *record.TokenStore { return g.c.Tokens }
+
+// Constraints returns the store's constraint registry, for the write paths
+// that enforce constraints (tasks 3435, 3450).
+func (g *Graph[N, W]) Constraints() *index.Constraints { return g.c.Constraints }
+
+// SynthKeys returns the store's durable synthetic-key high-water (D585).
+func (g *Graph[N, W]) SynthKeys() *record.SynthKeyCounter { return g.c.SynthKeys }
+
+// UserKeys returns the store's user-key map of N.
+func (g *Graph[N, W]) UserKeys() *record.UserKeys[N] { return g.keys }
+
+// WriteCounts returns the store's write-transaction counters.
+func (g *Graph[N, W]) WriteCounts() mvcc.WriteCounts { return g.counters.Load() }
+
+// SharedMemoryBudget implements Backend: the store's one budget (D17a).
+func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget }
+
+// Close closes the store (format §15.8) and the store; it is
+// [lpg.Graph.CloseCtx]'s backend half and is idempotent. It first waits for
+// every reader and write transaction to end, bounded by ctx: a ctx without a
+// deadline waits for an explicit transaction the caller never ends. When ctx
+// ends first, Close still releases the store and returns an error wrapping
+// [ErrTransactionsRemain] and ctx's error (with any later step's error); the
+// transactions left open fail on their next use, and a repeated Close returns
+// the same error.
+func (g *Graph[N, W]) Close(ctx context.Context) error {
+	g.closeOnce.Do(func() {
+		g.stopResume()
+		g.closeErr = g.c.Close(ctx)
+	})
+	return g.closeErr
+}
+
+// usable reports the error a new transaction or read is refused with: the
+// fail-stop cause, or [ErrClosed] once Close began.
+func (g *Graph[N, W]) usable() error {
+	if p := g.failed.Load(); p != nil {
+		return *p
+	}
+	if g.c.Closing() {
+		return ErrClosed
+	}
+	return nil
+}
+
+// failStop records err as the store's fail-stop cause (the first one wins)
+// and returns the error writes are refused with from now on.
+func (g *Graph[N, W]) failStop(err error) error {
+	stopped := fmt.Errorf("%w: %w", pagefile.ErrStoreUnavailable, err)
+	g.failed.CompareAndSwap(nil, &stopped)
+	return *g.failed.Load()
+}
+
+// readState is the backend state of an lpg snapshot opened by
+// [Graph.BeginRead]: its horizon slot, released once, and the snapshot's one
+// read view, which every [Graph.PagedView] of the snapshot returns (task
+// 3458), so the snapshot's read failures and its revocation are shared by
+// every statement reading through it.
+type readState[N comparable, W any] struct {
+	slot     int
+	released atomic.Bool
+	view     *ReadView[N, W]
+}
+
+// pin registers a reader in the horizon, then reads the visible frontier
+// (register first: see mvcc.Horizon.EnterHolding), and returns its slot and
+// snapshot. The snapshot is bound to the slot (mvcc.Snapshot.WithSlot), so a
+// read that fails after the reader was revoked returns mvcc.ErrSnapshotTooOld
+// instead of failing the undo store (task 3560).
+func (g *Graph[N, W]) pin() (int, mvcc.Snapshot) {
+	slot := g.c.Horizon.EnterHolding()
+	ts := g.c.Clock.ReadTS()
+	g.c.Horizon.Publish(slot, ts)
+	return slot, mvcc.Snapshot{StartTS: ts}.WithSlot(slot)
+}
+
+// unpin releases a horizon slot and lets purge advance.
+func (g *Graph[N, W]) unpin(slot int) {
+	g.c.Horizon.Leave(slot)
+	g.c.Purger.Notify()
+}
+
+// BeginRead implements Backend: a snapshot of the newest committed state,
+// registered in the horizon until [Graph.EndRead], with its one shared read
+// view.
+func (g *Graph[N, W]) BeginRead() *Snapshot {
+	slot, s := g.pin()
+	st := &readState[N, W]{slot: slot}
+	st.view = &ReadView[N, W]{g: g, snap: s, slot: slot}
+	return NewSnapshot(s.StartTS, 0, st)
+}
+
+// EndRead implements Backend. A snapshot not opened by BeginRead is
+// ignored; a second EndRead of one snapshot releases nothing. The snapshot's
+// view refuses every read from then on (graph.ErrViewClosed), so a late read
+// can never consult a horizon slot another reader has taken since.
+func (g *Graph[N, W]) EndRead(s *Snapshot) {
+	st, ok := s.BackendState().(*readState[N, W])
+	if !ok || !st.released.CompareAndSwap(false, true) {
+		return
+	}
+	st.view.closed.Store(true)
+	g.unpin(st.slot)
+}
+
+// MarkRevocable implements BackendRevocation: it opts the reader of s, a
+// snapshot opened by [Graph.BeginRead], in to revocation (see
+// [ReadView.MarkRevocable]). Any other snapshot is ignored. It must be called
+// by the snapshot's owner before the snapshot is shared.
+func (g *Graph[N, W]) MarkRevocable(s *Snapshot) {
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		st.view.MarkRevocable()
+	}
+}
+
+// CheckSnapshot implements BackendRevocation: mvcc.ErrSnapshotTooOld when
+// the revocable reader of s has been revoked (recorded as the read failure of
+// s's view as well), nil otherwise and for a snapshot not opened by
+// [Graph.BeginRead]. One atomic load.
+func (g *Graph[N, W]) CheckSnapshot(s *Snapshot) error {
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		return st.view.checkRevoked()
+	}
+	return nil
+}
+
+// PagedView implements Backend: the read view of s. For a snapshot opened
+// by [Graph.BeginRead] it is the snapshot's one shared view (its lifetime is
+// s's). For another non-nil snapshot (one built by NewSnapshot
+// elsewhere) it is a fresh view at s's instant that owns no horizon slot and
+// detects no revocation: its reader must hold the instant registered by
+// other means. For a nil s it returns nil: a view of "the newest state" would
+// read unregistered in the horizon, which purge may overtake, so the callers
+// that hold only the graph keep their old-engine path until they carry a
+// snapshot (NOTE on task 3434 for task 3450).
+func (g *Graph[N, W]) PagedView(s *Snapshot) any {
+	if s == nil {
+		return nil
+	}
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		return st.view
+	}
+	return &ReadView[N, W]{g: g, snap: mvcc.Snapshot{StartTS: s.StartTS()}, slot: -1}
+}
+
+// View implements graph.GraphV2: a view pinned at the newest committed state,
+// released by its Close.
+func (g *Graph[N, W]) View(ctx context.Context) (graph.View[N, W], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := g.usable(); err != nil {
+		return nil, err
+	}
+	slot, s := g.pin()
+	return &ReadView[N, W]{g: g, snap: s, slot: slot, owns: true}, nil
+}
+
+// withRead runs fn on a view pinned for its duration.
+func (g *Graph[N, W]) withRead(ctx context.Context, fn func(v *ReadView[N, W]) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := g.usable(); err != nil {
+		return err
+	}
+	slot, s := g.pin()
+	defer g.unpin(slot)
+	return fn(&ReadView[N, W]{g: g, snap: s, slot: -1})
+}
+
+// Order implements graph.GraphV2: the number of nodes at the newest committed
+// state.
+func (g *Graph[N, W]) Order(ctx context.Context) (n uint64, err error) {
+	err = g.withRead(ctx, func(v *ReadView[N, W]) error {
+		n, err = v.Order(ctx)
+		return err
+	})
+	return n, err
+}
+
+// Size implements graph.GraphV2: the number of relationships at the newest
+// committed state.
+func (g *Graph[N, W]) Size(ctx context.Context) (n uint64, err error) {
+	err = g.withRead(ctx, func(v *ReadView[N, W]) error {
+		n, err = v.Size(ctx)
+		return err
+	})
+	return n, err
+}
+
+// HasEdge implements graph.GraphV2: whether a relationship from src to dst
+// exists at the newest committed state.
+func (g *Graph[N, W]) HasEdge(ctx context.Context, src, dst N) (ok bool, err error) {
+	err = g.withRead(ctx, func(v *ReadView[N, W]) error {
+		ok, err = v.HasEdge(ctx, src, dst)
+		return err
+	})
+	return ok, err
+}
+
+// AddNode implements graph.GraphV2: it creates the node keyed n when no node
+// has that key, as one implicit single write ([Graph.implicitWrite]).
+func (g *Graph[N, W]) AddNode(n N) error {
+	ctx := context.Background()
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
+		_, _, err := tx.MergeNode(ctx, n)
+		return err
+	})
+}
+
+// AddEdge implements graph.GraphV2: it creates both endpoints when missing
+// and a relationship of [DefaultRelType] from src to dst with weight w, as
+// one implicit single write ([Graph.implicitWrite]). Parallel relationships
+// are allowed.
+func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
+	ctx := context.Background()
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
+		s, _, err := tx.MergeNode(ctx, src)
+		if err != nil {
+			return err
+		}
+		d, _, err := tx.MergeNode(ctx, dst)
+		if err != nil {
+			return err
+		}
+		_, err = tx.CreateRel(ctx, s, d, DefaultRelType, w, nil)
+		return err
+	})
+}
+
+// RemoveEdge implements graph.GraphV2: it deletes one relationship from src
+// to dst — the first in traversal order — when one exists, as one implicit
+// single write ([Graph.implicitWrite]); it is a no-op otherwise.
+func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
+	ctx := context.Background()
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
+		s, ok, err := tx.NodeID(ctx, src)
+		if err != nil || !ok {
+			return err
+		}
+		d, ok, err := tx.NodeID(ctx, dst)
+		if err != nil || !ok {
+			return err
+		}
+		rel, found, err := tx.firstRel(ctx, s, d)
+		if err != nil || !found {
+			return err
+		}
+		return tx.DeleteRel(ctx, rel)
+	})
+}
+
+// implicitWrite runs fn as [Graph.Update] does and runs it again on a fresh
+// snapshot, paced by [mvcc.WaitTable.Backoff], when Update returns a
+// serialization conflict the record layer reports without an
+// [mvcc.Conflict], which Update cannot wait out: the dense adjacency store's
+// when a node's adjacency kept changing form through all its retry attempts.
+// Update itself re-runs at once a version committed after the attempt's
+// snapshot, keeping the writer's place, and waits out an in-flight writer
+// (tasks 3550, 3553), so an [mvcc.Conflict] it returns is final: a refusal by
+// an explicit transaction still in flight, returned at once. It stops when fn
+// commits or fails otherwise, when ctx ends, or once [mvcc.DefaultWaitBudget]
+// has passed since the first attempt, returning the last refusal wrapped in
+// [mvcc.ErrWaitBudgetExceeded] (the store is saturated on the objects fn
+// writes; a caller asserting on outcomes must expect it under contention).
+// The graph.GraphV2 writes use it: like the old engine's direct writes, a
+// single write the caller cannot re-run itself does not surface a conflict a
+// fresh snapshot cures (sprint decision 557, task 3477 NOTE 5115). Explicit
+// transactions ([Graph.Begin]) are unchanged.
+func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
+	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
+	for attempt := 0; ; attempt++ {
+		err := g.Update(ctx, fn)
+		if err == nil || !errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, mvcc.ErrWaitBudgetExceeded) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
+		}
+		if c := (*mvcc.Conflict)(nil); errors.As(err, &c) {
+			return err // final: Update already re-ran or waited out what it could
+		}
+		if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
+			return errors.Join(err, berr)
+		}
+	}
+}
+
+// Begin starts an explicit write transaction: its snapshot is taken now and
+// it writes until [Tx.Commit] or [Tx.Rollback], which the caller must call
+// exactly once. A writer it blocks is refused at once rather than parked
+// (mvcc.CommitStatus.MayWait): an explicit transaction may run caller code
+// across round-trips.
+//
+// Begin itself never waits for write admission; the transaction's first write
+// takes a slot (admission.go, D618), waiting in arrival order while the
+// admission limit of write transactions is alive, bounded by that write's
+// context, and keeps it until Commit or Rollback. A read-only transaction
+// takes none. A caller holding several written transactions at once may wait
+// there until one of them, or another writer, ends, or its context ends.
+func (g *Graph[N, W]) Begin(ctx context.Context) (*Tx[N, W], error) {
+	return g.begin(ctx, 0, mvcc.WaitQueue{})
+}
+
+// budgetShared returns the shared part of b, 0 for none.
+func budgetShared(b *memtrack.Budget) int64 {
+	if b == nil {
+		return 0
+	}
+	return b.Shared()
+}
+
+// begin takes a pooled transaction and starts it with txid flags and the
+// wait queue it inherited. A bounded transaction is admitted first
+// ([admission]): it waits, in arrival order and bounded by ctx, while the
+// admission limit of write transactions is alive, so that excess writers hold
+// no transaction and no statement memory while they wait. An explicit
+// transaction is admitted at its first write instead ([Tx.ensureWriter],
+// D618): it may stay read-only and may be held across round-trips.
+func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.WaitQueue) (*Tx[N, W], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := g.usable(); err != nil {
+		return nil, err
+	}
+	bounded := flags&mvcc.BoundedTxBit != 0
+	if bounded {
+		if err := g.admit.acquire(ctx); err != nil {
+			return nil, err
+		}
+	}
+	t, ok := g.txPool.Get().(*Tx[N, W])
+	if !ok {
+		t = newTx(g)
+	}
+	t.admitted = bounded
+	t.start(flags, inherited)
+	return t, nil
+}
+
+// Update runs fn in a bounded write transaction and commits it, re-running
+// fn when the transaction was refused by a writer it may wait out (the write
+// loop of task 3426): end the attempt; when mvcc.CommitStatus.MayWait allows
+// it, wait for the blocker (mvcc.WaitTable.Wait) — or pace with Backoff for a
+// version being withdrawn — and run again; when the refusal is a version
+// committed after the attempt's snapshot, run again at once, keeping the
+// writer's place ([Graph.UpdateTS], tasks 3550, 3553); all within
+// mvcc.DefaultWaitBudget, after which the refusal is returned wrapped in
+// mvcc.ErrWaitBudgetExceeded. Any
+// other error of fn or of the commit is returned after the rollback. fn must
+// not keep tx after it returns and must be safe to run more than once.
+//
+// A commit is returned only once it is visible to new snapshots — once every
+// commit below its timestamp has been published too ([Graph.AwaitVisible]) —
+// so the caller's next operation sees it without waiting itself (sprint
+// decision D577).
+//
+// Each attempt is admitted before its transaction is taken (admission.go,
+// D613/D617): while the admission limit of write transactions is alive it
+// waits, in arrival order, until a slot frees or ctx ends; saturation is
+// never an error. When ctx ends during that wait the commit stands: the error
+// wraps ctx's error and [Graph.UpdateTS] still reports the timestamp.
+func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
+	_, err := g.UpdateTS(ctx, fn)
+	return err
+}
+
+// UpdateTS is [Graph.Update] returning the commit timestamp of the attempt
+// that committed ([Tx.CommitTS]): 0 when that attempt wrote nothing or when
+// an error is returned before any commit was published.
+//
+// A writer keeps its place until it commits or gives up (tasks 3550, 3553):
+//
+//   - refused by a version committed after its snapshot, it runs again at
+//     once — it never retries blind after a backoff — holding a hand-off
+//     token ([mvcc.WaitTable.HoldHandoff]) so that fresh writers defer to its
+//     attempt for the adaptive limit ([mvcc.WaitTable.DeferLimit]);
+//   - woken by a hand-off ([mvcc.WaitTable.HandOff]), it keeps that token and
+//     the queue it inherited across such re-runs;
+//   - refused by a writer still in flight, it retires its token and waits at
+//     the head of that writer's queue ([mvcc.WaitTable.WaitAhead]).
+//
+// Every attempt run while holding a token is timed into the adaptive limit
+// ([mvcc.WaitTable.ObserveHandoff]). Once mvcc.DefaultWaitBudget has passed,
+// a refusal is returned wrapped in [mvcc.ErrWaitBudgetExceeded].
+func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error) (uint64, error) {
+	g.c.Waits.YieldToHandoffs()
+	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
+	var (
+		queue mvcc.WaitQueue // the writers queued behind this one, owned by it
+		owed  bool           // it holds a hand-off token (mvcc.WaitTable.HandoffDone)
+		ahead bool           // it keeps its place: woken, or refused (tasks 3550, 3553)
+	)
+	// On every return, panic included (a commit path calls the store's
+	// metrics backend, D653): the queue is handed on and the token retired,
+	// so no waiter is stranded and no later writer yields to a hand-off that
+	// never comes.
+	defer func() {
+		g.c.Waits.HandOff(queue)
+		if owed {
+			g.c.Waits.HandoffDone()
+		}
+	}()
+	for attempt := 0; ; attempt++ {
+		// The attempt consumes the queue: it enters its bounded transaction
+		// with it, which hands it on when it ends; an attempt of a writer
+		// that keeps its place returns what it held into queue instead.
+		in := queue
+		queue = mvcc.WaitQueue{}
+		var keep *mvcc.WaitQueue
+		if ahead {
+			keep = &queue
+		}
+		start := time.Now()
+		ts, err := g.attempt(ctx, fn, in, keep)
+		if owed {
+			// The attempt fresh writers deferred to: its duration sets how
+			// long they defer next time (task 3553).
+			g.c.Waits.ObserveHandoff(time.Since(start))
+		}
+		if err == nil || ts != 0 {
+			// Committed: a schema-apply error after the publish is returned
+			// with the timestamp, never re-run. The commit is returned only
+			// once a new snapshot sees it (D577).
+			if ts != 0 {
+				if werr := g.c.Clock.AwaitVisible(ctx, ts); werr != nil && err == nil {
+					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w", ts, werr)
+				}
+			}
+			return ts, err
+		}
+		var c *mvcc.Conflict
+		if !errors.As(err, &c) {
+			return 0, err
+		}
+		if !time.Now().Before(deadline) {
+			return 0, fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
+		}
+		if !g.c.Status.MayWait(c.HeadTS) {
+			if g.ended(c.HeadTS) {
+				// A version committed after this attempt's snapshot: the
+				// writer runs again at once and keeps its place — its queue,
+				// and a hand-off token fresh writers defer to (tasks 3550,
+				// 3553).
+				ahead = true
+				if !owed {
+					g.c.Waits.HoldHandoff()
+					owed = true
+				}
+				continue
+			}
+			return 0, err // an explicit transaction still in flight
+		}
+		// Parked, the writer runs nothing: later writers need not defer to
+		// it until a hand-off wakes it again.
+		if owed {
+			g.c.Waits.HandoffDone()
+			owed = false
+		}
+		var (
+			inherited   mvcc.WaitQueue
+			retry, woke bool
+			werr        error
+		)
+		if ahead {
+			inherited, retry, woke, werr = g.c.Waits.WaitAhead(ctx, g.c.Status, c.HeadTS, deadline)
+		} else {
+			inherited, retry, woke, werr = g.c.Waits.Wait(ctx, g.c.Status, c.HeadTS, deadline)
+		}
+		queue = queue.Concat(inherited)
+		if woke {
+			owed, ahead = true, true
+		}
+		if werr != nil {
+			return 0, werr
+		}
+		if !retry {
+			if !time.Now().Before(deadline) {
+				return 0, fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
+			}
+			return 0, err // an explicit transaction still in flight
+		}
+		if c.HeadTS == mvcc.AbortedTS {
+			if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
+				return 0, berr
+			}
+		}
+	}
+}
+
+// ended reports whether the writer of stamp head has ended — a commit
+// timestamp, or a transaction committed or aborted — so a refusal by its
+// version is cured by a fresh snapshot rather than by a wait.
+func (g *Graph[N, W]) ended(head uint64) bool {
+	if head < mvcc.TxIDBase {
+		return true
+	}
+	st, _ := g.c.Status.Resolve(head)
+	return st == mvcc.StatusCommitted || st == mvcc.StatusAborted
+}
+
+// attempt runs fn once in a fresh bounded transaction and commits it, or
+// rolls it back on fn's error. It returns the commit timestamp
+// ([Tx.CommitTS]). The transaction consumes inherited: it hands it on when
+// it ends, or, with keep non-nil (a writer keeping its place, task 3550),
+// moves into *keep the queue it holds when it does not commit.
+func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue, keep *mvcc.WaitQueue) (uint64, error) {
+	tx, err := g.begin(ctx, mvcc.ImplicitTxBit|mvcc.BoundedTxBit, inherited)
+	if err != nil {
+		if keep != nil {
+			*keep = keep.Concat(inherited)
+		} else {
+			g.c.Waits.HandOff(inherited)
+		}
+		return 0, err
+	}
+	tx.keepQ = keep
+	if err := fn(tx); err != nil {
+		return 0, g.stopIfFatal(errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))))
+	}
+	return tx.CommitTS(ctx)
+}
+
+// AwaitVisible blocks until every commit at or below ts is visible — until a
+// snapshot taken next observes it — or until ctx finishes, and returns ctx's
+// error then. A ts of 0, or one the frontier has passed, returns at once
+// after one atomic load. It implements BackendFrontier: an lpg.Session
+// over this graph waits here for its own commits (read-your-own-writes)
+// before its next operation takes a snapshot.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
+	return g.c.Clock.AwaitVisible(ctx, ts)
+}
+
+// relCountKeys returns the counters a relationship of type t from a node
+// with labels src to a node with labels dst contributes to (§12.7): E(t),
+// E(any), D(a, t|any, OUT) for a in src, D(b, t|any, IN) for b in dst, and
+// T(a, t|any, b). withEdges selects the E counters, which a label change
+// leaves unchanged.
+func relCountKeys(src []uint32, t uint32, dst []uint32, withEdges bool) iter.Seq[count.Key] {
+	return func(yield func(count.Key) bool) {
+		types := [2]uint32{t, count.AnyType}
+		for _, rt := range types {
+			if withEdges && !yield(count.EdgesKey(rt)) {
+				return
+			}
+			for _, a := range src {
+				if !yield(count.DegreeSumKey(a, rt, count.DirOut)) {
+					return
+				}
+			}
+			for _, b := range dst {
+				if !yield(count.DegreeSumKey(b, rt, count.DirIn)) {
+					return
+				}
+			}
+			for _, a := range src {
+				for _, b := range dst {
+					if !yield(count.TripleKey(a, rt, b)) {
+						return
+					}
+				}
+			}
+		}
+	}
+}

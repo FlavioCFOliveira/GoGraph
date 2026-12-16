@@ -4,8 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pickEdgeTypeBySet is the selection rule as it stood before rmp #3106 (a set
@@ -73,7 +73,7 @@ func TestPickEdgeTypeMatchesTheSetRule(t *testing.T) {
 // Before #3356 both surfaced the pair-union pick, one type for two
 // relationships.
 func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"h", "t"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatal(err)
@@ -86,7 +86,7 @@ func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := NewEngine(g)
-	stored := g.ReadAt(nil).EdgeLabels("h", "t")
+	stored := g.EdgeLabels("h", "t")
 	if len(stored) != 2 {
 		t.Fatalf("fixture stored %v, want two types on the pair", stored)
 	}

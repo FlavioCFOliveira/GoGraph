@@ -143,9 +143,9 @@ func TestVLEPrune_PlansThePruningTraversal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Profile: %v", err)
 		}
-		n, err := strconv.Atoi(dbHitsCellOf(t, plan, "VarLengthExpand"))
+		n, err := strconv.Atoi(dbHitsCellOf(t, plan, "PagedVarLengthExpand"))
 		if err != nil {
-			t.Fatalf("VarLengthExpand dbhits: %v\n%s", err, plan)
+			t.Fatalf("PagedVarLengthExpand dbhits: %v\n%s", err, plan)
 		}
 		return n
 	}

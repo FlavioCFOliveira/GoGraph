@@ -2,12 +2,12 @@ package sim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -20,13 +20,12 @@ const defaultCheckEvery = 1
 
 // defaultCheckpointEvery is the default tick cadence between in-loop checkpoints
 // when [CheckpointConfig.Every] is not set. It is short enough that a default
-// crash-storm budget sees several checkpoint+crash cycles exercising the full
-// snapshot+WAL recovery path.
+// crash-storm budget sees several checkpoint+crash cycles exercising the
+// checkpoint + redo recovery path.
 const defaultCheckpointEvery = 40
 
-// defaultCheckpointDir is the SimDisk directory the snapshot and WAL live under
-// when [CheckpointConfig.Dir] is not set. The WAL is placed at <dir>/wal and the
-// snapshot at <dir>/snapshot so recovery uses the full snapshot+WAL path.
+// defaultCheckpointDir is the SimDisk directory the paged store lives in when
+// [CheckpointConfig.Dir] is not set.
 const defaultCheckpointDir = "db"
 
 // checkerSeedMix and diskSeedMix derive independent sub-seeds for the checker
@@ -59,11 +58,11 @@ type Config struct {
 	OnCrash func(tick int64, replayedWALOps int)
 	// Checkpoint configures deterministic, in-loop checkpointing of the
 	// SimDisk-backed store. The zero value disables it (Enabled == false), so a
-	// run that does not opt in is byte-identical to before. When enabled, the
-	// durable store is opened in FULL-STACK mode (WAL + snapshot under a checkpoint
-	// directory) and the loop publishes a real snapshot + truncates the WAL prefix
-	// every [CheckpointConfig.Every] ticks, so a subsequent crash recovers through
-	// the full snapshot+WAL path. It requires the durable store, so it implies the
+	// run that does not opt in never checkpoints. When enabled, the loop runs a
+	// real checkpoint of the paged store every [CheckpointConfig.Every] ticks
+	// (dirty pages flushed, the redo position moved forward), so a subsequent
+	// crash recovers through checkpoint + redo. It requires the durable store, so
+	// it implies the
 	// SimDisk-backed stack even when [Config.Crash] is disabled. See
 	// [CheckpointConfig].
 	Checkpoint CheckpointConfig
@@ -100,18 +99,17 @@ type Config struct {
 
 // CheckpointConfig parameterises deterministic in-loop checkpointing. The zero
 // value disables it (Enabled == false), the safe default: a run that does not
-// opt in never checkpoints and keeps the legacy WAL-only durable layout.
+// opt in never checkpoints, so every recovery redoes the whole WAL.
 type CheckpointConfig struct {
-	// Dir is the SimDisk directory the snapshot and WAL live under. A non-empty
-	// dir places the WAL at dir/wal and the snapshot at dir/snapshot. When empty
-	// it falls back to [defaultCheckpointDir].
+	// Dir is the SimDisk directory the paged store lives in. When empty it
+	// falls back to [defaultCheckpointDir].
 	Dir string
 	// Every is the tick cadence between checkpoints. A non-positive value falls
 	// back to [defaultCheckpointEvery]. The first checkpoint fires at the first
 	// tick that is a positive multiple of Every.
 	Every int
-	// Enabled turns in-loop checkpointing on. When true the durable store is
-	// opened in full-stack mode and the loop checkpoints on the cadence below.
+	// Enabled turns in-loop checkpointing on: the loop checkpoints the durable
+	// store on the cadence below.
 	Enabled bool
 }
 
@@ -144,9 +142,11 @@ type DiskConfig struct {
 //
 // # Concurrency contract
 //
-// Simulator is NOT safe for concurrent use and spawns no goroutines. Its
-// determinism guarantee depends on a single, totally-ordered stream of draws
-// from one [Seed]; [Simulator.Run] must be called from one goroutine.
+// Simulator is NOT safe for concurrent use and spawns no goroutines of its
+// own; in durable mode the paged store it owns runs the engine's background
+// goroutines until [Simulator.Close] (or a crash) stops them. Its determinism
+// guarantee depends on a single, totally-ordered stream of draws from one
+// [Seed]; [Simulator.Run] must be called from one goroutine.
 type Simulator struct {
 	// crash is the deterministic crash scheduler. It is always non-nil but is
 	// inert (never fires, never draws) when Config.Crash.Enabled is false.
@@ -170,6 +170,10 @@ type Simulator struct {
 	cfg      Config
 	// crashCount and replayedOps accumulate run statistics for reports and tests.
 	crashCount int
+	// checkpointedCrashes counts the crash recoveries whose store had completed
+	// at least one in-loop checkpoint: recoveries that started at a checkpoint
+	// the run took rather than at the store's creation.
+	checkpointedCrashes int
 	// nodeIDsCompared counts the nodes the NodeID stability oracle compared
 	// across every recovery of the run (nodeid_stability.go); its non-vacuity
 	// witness.
@@ -193,23 +197,20 @@ type Simulator struct {
 	// only the search scenario opts in; runDeterministic sets it from the
 	// scenario. Zero (the default) disables periodic search checks.
 	searchEvery int
-	// checkpointEvery, when > 0, drives a real snapshot+WAL-truncate checkpoint of
-	// the SimDisk-backed store every checkpointEvery ticks (see
-	// [Simulator.maybeCheckpoint]). It is set from [Config.Checkpoint] in [New] and
-	// is 0 (disabled) for any run that does not opt in. When enabled the store is
-	// opened in full-stack mode so a subsequent crash recovers via the full
-	// snapshot+WAL path.
+	// checkpointEvery, when > 0, drives a real checkpoint of the SimDisk-backed
+	// store every checkpointEvery ticks (see [Simulator.maybeCheckpoint]). It is
+	// set from [Config.Checkpoint] in [New] and is 0 (disabled) for any run that
+	// does not opt in.
 	checkpointEvery int
 	// checkpointCount accumulates the number of successful in-loop checkpoints for
 	// reports and tests.
 	checkpointCount int
 	// boundary holds the measurements of the most recent FORCED crossing of the
-	// snapshot boundary ([Simulator.crossSnapshotBoundary], rmp #2468) — the WAL
-	// image before and after the checkpoint and the ops the following recovery
-	// replayed. Its zero value (crossed == false) means the run never crossed,
-	// which [checkSnapshotSourcedRecovery] reports as a violation rather than
+	// checkpoint boundary ([Simulator.crossCheckpointBoundary]). Its zero value
+	// (crossed == false) means the run never crossed, which
+	// [checkCheckpointSourcedRecovery] reports as a violation rather than
 	// treating as "nothing to check".
-	boundary snapshotBoundary
+	boundary checkpointBoundary
 }
 
 // New builds a Simulator with a fresh in-memory engine, oracle, checker, clock,
@@ -262,9 +263,8 @@ func New(cfg Config) (*Simulator, error) {
 		// crashes.
 		storeCfg := simulatorStoreConfig()
 		if cfg.Checkpoint.Enabled {
-			// Full-stack layout: WAL + snapshot under a checkpoint directory so a
-			// real Checkpointer can publish a snapshot and truncate the WAL prefix,
-			// and a crash recovers through the full snapshot+WAL path.
+			// The store lives in the checkpoint directory, and the loop
+			// checkpoints it on the configured cadence.
 			dir := cfg.Checkpoint.Dir
 			if dir == "" {
 				dir = defaultCheckpointDir
@@ -291,7 +291,10 @@ func New(cfg Config) (*Simulator, error) {
 		// layer, byte-identical to the pre-crash simulator. EngineOpts is the zero
 		// value for every scenario except mem-pressure (which clamps the logical
 		// budgets); a zero EngineOptions is byte-identical to cypher.NewEngine.
-		g := lpg.New[string, float64](adjlist.Config{})
+		g, err := newSimGraph()
+		if err != nil {
+			return nil, err
+		}
 		s.memGraph = g
 		s.engine = NewEngineAdapter(cypher.NewEngineWithOptions(g, cfg.EngineOpts))
 	}
@@ -309,7 +312,7 @@ func New(cfg Config) (*Simulator, error) {
 // handle-collision fixture (rmp #2515) is built on, which no query surfaces.
 func (s *Simulator) graph() *lpg.Graph[string, float64] {
 	if s.store != nil {
-		return s.store.Graph()
+		return s.store.Store().Graph()
 	}
 	return s.memGraph
 }
@@ -333,11 +336,12 @@ func (s *Simulator) Run(ctx context.Context) (*SimReport, error) {
 		tick := s.clock.Tick()
 
 		// Checkpoint for this tick BEFORE the crash decision, so a checkpoint that
-		// lands just before a crash is the realistic ordering the full snapshot+WAL
-		// recovery path must survive: the snapshot folds (and the WAL prefix loses)
-		// the committed prefix, then the crash drops the engine and recovery must
-		// rebuild from snapshot + the WAL suffix. A checkpoint failure is a hard
-		// durability fault the run must surface.
+		// lands just before a crash is the realistic ordering the checkpoint +
+		// redo recovery path must survive: the checkpoint flushes the committed
+		// pages and moves the redo position, then the crash drops the engine and
+		// recovery must rebuild from the data files + the WAL after the
+		// checkpoint. A checkpoint failure is a hard durability fault the run
+		// must surface.
 		if err := s.maybeCheckpoint(tick); err != nil {
 			return nil, err
 		}
@@ -596,16 +600,11 @@ func (s *Simulator) maybeCrash(_ context.Context, tick int64) (*SimReport, error
 	// crash loses any create/rename whose parent directory was never fsync'd.
 	// SimDisk.Crash() models exactly that. The dedicated crash tests already
 	// call it; invoking it here exercises the dirent-revocation model in the
-	// INTEGRATED crash-storm / full-stack loop, so a future async-checkpoint or
-	// mid-publish window cannot silently promote a snapshot a real crash would
-	// have lost. Harmless under the current synchronous-checkpoint ordering.
-	idsBefore := liveNodeIDs(s.store.Graph())
-	s.disk.Crash()
-	// Reopen with the SAME store configuration the crashed store used — crucially
-	// the same durable layout. In full-stack mode (cfg.dir set) this reopens the
-	// WAL at dir/wal and recovers via the full snapshot+WAL path; reopening with
-	// the default WAL-only config here would point recovery at the wrong (empty)
-	// root-level WAL key and drop every committed op.
+	// INTEGRATED crash-storm loop.
+	idsBefore := liveNodeIDs(s.store.Paged())
+	s.store.CrashHost()
+	// Reopen with the SAME store configuration the crashed store used: the same
+	// directory, recovered by the engine's own recovery.
 	store, err := OpenSimStore(s.disk, s.store.Config())
 	if err != nil {
 		// A genuine recovery failure (e.g. corruption fail-stop) is a hard fault
@@ -615,6 +614,9 @@ func (s *Simulator) maybeCrash(_ context.Context, tick int64) (*SimReport, error
 	s.store = store
 	s.engine = NewEngineAdapter(store.Engine())
 	s.crashCount++
+	if s.checkpointCount > 0 {
+		s.checkpointedCrashes++
+	}
 	s.replayedOps += store.WALOps()
 
 	if s.cfg.OnCrash != nil {
@@ -627,7 +629,7 @@ func (s *Simulator) maybeCrash(_ context.Context, tick int64) (*SimReport, error
 	if violations := s.checker.CheckDurability(tick, s.oracle, s.engine); len(violations) > 0 {
 		return s.report(tick, Op{Kind: OpMatch, Cypher: "<crash recovery>"}, violations), nil
 	}
-	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Graph())
+	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Paged())
 	s.nodeIDsCompared += n
 	if len(idViolations) > 0 {
 		return s.report(tick, Op{Kind: OpMatch, Cypher: "<crash recovery: NodeID stability>"}, idViolations), nil
@@ -646,18 +648,16 @@ func (s *Simulator) maybeCrash(_ context.Context, tick int64) (*SimReport, error
 	return nil, nil
 }
 
-// maybeCheckpoint runs a real snapshot+WAL-truncate checkpoint of the
-// SimDisk-backed store when in-loop checkpointing is enabled and the tick is on
-// the configured cadence. It is a cheap no-op when checkpointing is disabled
-// (checkpointEvery == 0) or there is no durable store. A checkpoint publishes a
-// self-sufficient snapshot to <dir>/snapshot and prefix-truncates the WAL, so
-// the NEXT crash recovery exercises the full [recovery.OpenFS] snapshot+WAL path
-// rather than WAL-only replay.
+// maybeCheckpoint runs a real checkpoint of the SimDisk-backed store when
+// in-loop checkpointing is enabled and the tick is on the configured cadence.
+// It is a cheap no-op when checkpointing is disabled (checkpointEvery == 0) or
+// there is no durable store. A checkpoint flushes every dirty page and moves
+// the redo position forward, so the NEXT crash recovery starts at it.
 //
 // A checkpoint error is returned to the caller as a hard fault: a checkpoint
-// that cannot publish its snapshot or truncate the WAL is a durability failure
-// the run must surface, never swallow. This is intentionally STRICTER than the
-// production background checkpointer ([checkpoint.Checkpointer.Start]/Trigger),
+// that cannot flush its pages is a durability failure the run must surface,
+// never swallow. This is intentionally STRICTER than the paged engine's
+// background checkpointer,
 // whose periodic fires record the error in Stats and retry on the next cadence
 // (a transient ENOSPC merely defers WAL reclamation without compromising
 // durability); the simulator must not mask a durability-machinery break, so it
@@ -700,7 +700,7 @@ func (s *Simulator) forceCrash(tick int64, opLabel string) (*SimReport, error) {
 		return nil, nil
 	}
 	storeCfg := s.store.Config()
-	idsBefore := liveNodeIDs(s.store.Graph())
+	idsBefore := liveNodeIDs(s.store.Paged())
 	s.store.Crash()
 	store, err := OpenSimStore(s.disk, storeCfg)
 	if err != nil {
@@ -713,7 +713,7 @@ func (s *Simulator) forceCrash(tick int64, opLabel string) (*SimReport, error) {
 	if v := s.checker.CheckDurability(tick, s.oracle, s.engine); len(v) > 0 {
 		return s.report(tick, Op{Kind: OpMatch, Cypher: opLabel}, v), nil
 	}
-	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Graph())
+	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Paged())
 	s.nodeIDsCompared += n
 	if len(idViolations) > 0 {
 		return s.report(tick, Op{Kind: OpMatch, Cypher: opLabel}, idViolations), nil
@@ -729,8 +729,8 @@ func (s *Simulator) forceCrash(tick int64, opLabel string) (*SimReport, error) {
 // calls [Simulator.maybeCheckpoint] — which only [Simulator.Run] does
 // automatically, so every custom run loop must wire the call itself (rmp
 // #2457/#2464). Without this gate a scenario could carry a checkpoint
-// configuration, never publish a snapshot, and still pass: the snapshot
-// recovery path it claims to exercise would simply never run. The gate is
+// configuration, never checkpoint, and still pass: the checkpoint recovery
+// path it claims to exercise would simply never run. The gate is
 // deliberately UNCONDITIONAL on the configuration — it fires just as loudly
 // when the configuration was removed as when the call was — so it cannot be
 // silenced by the very change it is there to catch.
@@ -740,7 +740,7 @@ func (s *Simulator) checkCheckpointsFired(tick int64) []Violation {
 	}
 	return []Violation{{
 		Kind: ViolationACIDDurability, Tick: tick, Op: "checkpoint non-vacuity",
-		Message: "the run published NO checkpoint: the snapshot recovery path was never exercised" +
+		Message: "the run published NO checkpoint: the checkpoint recovery path was never exercised" +
 			" (either Config.Checkpoint is disabled or the run loop never calls maybeCheckpoint)",
 	}}
 }
@@ -856,6 +856,10 @@ func (s *Simulator) Oracle() *GraphOracle { return s.oracle }
 // when crashes are disabled).
 func (s *Simulator) CrashCount() int { return s.crashCount }
 
+// CheckpointedCrashCount returns how many crash recoveries followed at least
+// one in-loop checkpoint of the run.
+func (s *Simulator) CheckpointedCrashCount() int { return s.checkpointedCrashes }
+
 // NodeIDsCompared returns how many surviving nodes the NodeID stability oracle
 // compared across the run's recoveries (WAL v2 step 3).
 func (s *Simulator) NodeIDsCompared() int { return s.nodeIDsCompared }
@@ -884,15 +888,20 @@ func (s *Simulator) RejectedWrites() int { return s.rejectedWrites }
 // non-vacuity guard that a logical-resource budget fired.
 func (s *Simulator) RejectedReads() int { return s.rejectedReads }
 
-// Close releases the simulator's durable resources. In crash mode it gracefully
-// closes the live SimDisk-backed store (flushing and releasing the WAL writer)
-// so no handle or goroutine leaks past the run; in the default in-memory mode it
-// is a no-op. It is safe to call more than once.
+// Close releases the simulator's resources. In crash mode it gracefully
+// closes the live SimDisk-backed store (flushing and releasing the WAL writer);
+// in the default in-memory mode it closes the in-memory graph (the paged
+// engine's in-memory mode), so no handle or goroutine leaks past the run. It is
+// safe to call more than once.
 func (s *Simulator) Close() error {
-	if s.store == nil {
-		return nil
+	var err error
+	if s.store != nil {
+		err = s.store.Close()
+		s.store = nil
 	}
-	err := s.store.Close()
-	s.store = nil
+	if s.memGraph != nil {
+		err = errors.Join(err, s.memGraph.Close())
+		s.memGraph = nil
+	}
 	return err
 }

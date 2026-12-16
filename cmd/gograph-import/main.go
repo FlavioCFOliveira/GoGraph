@@ -8,27 +8,30 @@
 //
 // # Why a command and not a Cypher clause
 //
-// The import needs exclusive ownership of the store directory: it publishes a
-// whole snapshot, which under a live server would race the checkpointer and
-// invalidate open readers' view. It is also not a transaction (see the durability
-// contract below), so dressing it as a Cypher statement inside a session would
-// promise semantics it does not have. Neo4j draws the same line — neo4j-admin
-// database import is a separate offline tool from LOAD CSV.
+// The import needs exclusive ownership of the store directory: it creates the
+// whole store, so it cannot run under a live server. It is also not a
+// transaction (see the durability contract below), so dressing it as a Cypher
+// statement inside a session would promise semantics it does not have. Neo4j
+// draws the same line — neo4j-admin database import is a separate offline tool
+// from LOAD CSV.
 //
 // # Usage
 //
 //	gograph-import -store DIR -nodes nodes.csv -edges edges.csv [flags]
 //
 // The store directory must not exist, or must exist and be empty. Importing into
-// a directory that already holds data is refused, not merged.
+// a directory that already holds data is refused, not merged. Missing parent
+// directories are created.
 //
 // # CSV format
 //
 // The nodes file has a header row. One column is the node key; every other column
 // becomes a property, except columns named in -node-labels, whose values become
-// labels. The edges file likewise has a header row with a source column, a target
-// column, an optional type column and an optional weight column; every other
-// column becomes an edge property.
+// labels. A key may repeat: its rows merge into one node (labels add up, a later
+// property value replaces an earlier one). The edges file likewise has a header
+// row with a source column, a target column, an optional type column and an
+// optional weight column; every other column becomes an edge property. Both
+// endpoints of an edge must be keys of the nodes file.
 //
 //	nodes.csv:  id,name,age
 //	            n1,Alice,30
@@ -41,37 +44,58 @@
 // -string-props to disable inference and store every property as a string, which
 // is the safe choice when a column holds identifiers that merely look numeric.
 //
+// # Store format
+//
+// The command writes a paged store (store/bulk.Build) with string node keys
+// (txn.NewStringCodec) and int64 weights (txn.NewInt64WeightCodec); open it
+// with those codecs. Node ids are assigned from pagefile.FirstID in ascending
+// key order; relationship ids follow the edges file's row order.
+//
+// # Resources
+//
+// The CSV files are streamed, never loaded whole. Edge endpoints are resolved
+// to node ids by external sorts and merge-joins over scratch files, so the
+// memory of the import is bounded independently of the graph's size: at most
+// two 64 MiB sort buffers plus the bulk builder's own budget
+// (bulk.DefaultBuildMemoryBytes). The scratch files live in a private (0700)
+// directory created beside the store directory and are removed when the
+// command ends.
+//
 // # Durability contract
 //
-// The whole import is atomic and nothing else about it is. The snapshot is
-// assembled under <store>/snapshot.tmp and renamed into place, and a rename within
-// a directory is atomic, so the store either has no snapshot or a complete one —
-// no reader can ever observe a partial import. A crash before the rename leaves
-// the store exactly as it was; the partial assembly is invisible to recovery and
-// removed by it.
+// The whole import is atomic and nothing else about it is. The store is
+// committed by the durable rename of its WAL control file, the last step of
+// the build; until then the directory holds data files without a control file,
+// which every open refuses as an uncommitted creation. A failed import removes
+// everything it wrote, and so does one interrupted by SIGINT (Ctrl-C) or
+// SIGTERM, which cancels it; a crash or SIGKILL leaves a directory to delete
+// before importing again. No reader can ever observe a partial import.
 //
-// What this is NOT: a transaction. There is no transaction id, no write-ahead log
-// record, no isolation level and no rollback once published — undoing an import
-// means deleting the directory. There is no per-record durability acknowledgement
-// and no resumption point, so a crash partway through means re-running the whole
-// import. And it is concurrent with nothing: no reader, writer or checkpointer may
-// touch the directory while it runs.
+// What this is NOT: a transaction. There is no transaction id, no isolation level
+// and no rollback once committed — undoing an import means deleting the
+// directory. There is no resumption point, so a crash partway through means
+// re-running the whole import. And it is concurrent with nothing: no reader,
+// writer or checkpointer may touch the directory while it runs.
 package main
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
+	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 func main() {
@@ -97,37 +121,124 @@ type config struct {
 
 // run is main's testable body: it writes progress to out and returns an error
 // rather than exiting, so the whole command can be exercised in a test.
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (err error) {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		return err
 	}
-
-	nodes, err := readNodes(&cfg)
-	if err != nil {
+	// SIGINT (Ctrl-C) and SIGTERM cancel the import: the sorts and the build
+	// stop at their next ctx check, bulk.Build removes the half-built target
+	// and the deferred cleanup below removes the scratch directory, instead
+	// of the default signal action killing the process with both left behind.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Refuse a bad target before doing any work, as the build would only
+	// after the CSV files were sorted.
+	if err := requireEmptyTarget(cfg.store); err != nil {
 		return err
 	}
-	edges, err := readEdges(&cfg)
-	if err != nil {
+	if err := mkdirParents(cfg.store); err != nil {
 		return err
 	}
+	scratch, err := os.MkdirTemp(filepath.Dir(filepath.Clean(cfg.store)), ".gograph-import-*")
+	if err != nil {
+		return fmt.Errorf("scratch directory: %w", err)
+	}
+	p := newPipeline(&cfg, scratch)
+	defer func() {
+		err = errors.Join(err, p.close())
+		if rerr := os.RemoveAll(scratch); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove scratch directory: %w", rerr))
+		}
+	}()
 
 	start := time.Now()
-	res, err := bulkimport.ImportInto[int64](context.Background(), cfg.store, bulkimport.Options{
-		ExpectNodes: len(nodes),
-	}, nodes, edges)
+	nodes, err := p.sortNodes(ctx)
+	if err != nil {
+		return err
+	}
+	edges, err := p.sortEdges(ctx)
+	if err != nil {
+		return err
+	}
+	weight, err := record.DetectWeightEncoding[int64](p.weightEnc, record.WeightCopyDefault)
+	if err != nil {
+		return err
+	}
+	in := &bulk.Input{Nodes: p.nodeSeq(ctx, nodes)}
+	if edges != nil {
+		in.Rels = p.relSeq(ctx, edges)
+	}
+	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight})
 	if err != nil {
 		return err
 	}
 	elapsed := time.Since(start)
 
 	if _, werr := fmt.Fprintf(out, "imported %d nodes and %d edges in %v (%.2f M edges/s)\n",
-		res.Stats.Nodes, res.Stats.Edges, elapsed.Round(time.Millisecond),
-		float64(res.Stats.Edges)/elapsed.Seconds()/1e6); werr != nil {
+		stats.Nodes, stats.Rels, elapsed.Round(time.Millisecond),
+		float64(stats.Rels)/elapsed.Seconds()/1e6); werr != nil {
 		return werr
 	}
-	_, werr := fmt.Fprintf(out, "published %s\n", res.SnapshotDir)
+	_, werr := fmt.Fprintf(out, "published %s\n", cfg.store)
 	return werr
+}
+
+// requireEmptyTarget refuses a store directory that exists and is not an
+// empty directory, with an error wrapping bulk.ErrTargetNotEmpty.
+func requireEmptyTarget(dir string) error {
+	fi, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("inspect target directory %q: %w", dir, err)
+	case !fi.IsDir():
+		return fmt.Errorf("%w: %q is not a directory", bulk.ErrTargetNotEmpty, dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("inspect target directory %q: %w", dir, err)
+	}
+	if len(entries) != 0 {
+		return fmt.Errorf("%w: %q holds %d entries; import into a fresh directory",
+			bulk.ErrTargetNotEmpty, dir, len(entries))
+	}
+	return nil
+}
+
+// mkdirParents creates the missing ancestors of dir (bulk.Build creates dir
+// itself and requires its parent) and makes every directory entry it created
+// durable: deepest first, each created directory's parent is fsynced.
+func mkdirParents(dir string) error {
+	parent := filepath.Dir(filepath.Clean(dir))
+	var created []string
+	for d := parent; ; d = filepath.Dir(d) {
+		_, err := os.Lstat(d)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect %q: %w", d, err)
+		}
+		created = append(created, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if len(created) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		return fmt.Errorf("create %q: %w", parent, err)
+	}
+	osfs := pagefile.NewOSFS(nil)
+	for _, d := range created {
+		if err := osfs.SyncDir(filepath.Dir(d)); err != nil {
+			return fmt.Errorf("sync parent of %q: %w", d, err)
+		}
+	}
+	return nil
 }
 
 func parseFlags(args []string) (config, error) {
@@ -161,25 +272,6 @@ func parseFlags(args []string) (config, error) {
 	return cfg, nil
 }
 
-// readCSV opens path and returns its header and rows.
-func readCSV(path string) (header []string, rows [][]string, err error) {
-	f, err := os.Open(path) //nolint:gosec // path is an operator-supplied CLI argument
-	if err != nil {
-		return nil, nil, fmt.Errorf("open %q: %w", path, err)
-	}
-	defer f.Close() //nolint:errcheck // read-only file; close error is not actionable
-	r := csv.NewReader(f)
-	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
-	recs, err := r.ReadAll()
-	if err != nil {
-		return nil, nil, fmt.Errorf("read %q: %w", path, err)
-	}
-	if len(recs) == 0 {
-		return nil, nil, fmt.Errorf("%q is empty; a header row is required", path)
-	}
-	return recs[0], recs[1:], nil
-}
-
 // columnIndex returns the position of name in header, or -1.
 func columnIndex(header []string, name string) int {
 	for i, h := range header {
@@ -188,97 +280,6 @@ func columnIndex(header []string, name string) int {
 		}
 	}
 	return -1
-}
-
-func readNodes(cfg *config) ([]bulkimport.Node, error) {
-	header, rows, err := readCSV(cfg.nodesPath)
-	if err != nil {
-		return nil, err
-	}
-	keyIdx := columnIndex(header, cfg.keyCol)
-	if keyIdx < 0 {
-		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %v)",
-			cfg.nodesPath, cfg.keyCol, header)
-	}
-	labelIdx := map[int]bool{}
-	for _, name := range cfg.labelCols {
-		i := columnIndex(header, name)
-		if i < 0 {
-			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %v)",
-				cfg.nodesPath, name, header)
-		}
-		labelIdx[i] = true
-	}
-
-	out := make([]bulkimport.Node, 0, len(rows))
-	for lineNo, row := range rows {
-		if keyIdx >= len(row) || strings.TrimSpace(row[keyIdx]) == "" {
-			return nil, fmt.Errorf("nodes file %q line %d: empty key", cfg.nodesPath, lineNo+2)
-		}
-		n := bulkimport.Node{Key: row[keyIdx]}
-		for i, cell := range row {
-			if i == keyIdx || cell == "" {
-				continue
-			}
-			switch {
-			case labelIdx[i]:
-				n.Labels = append(n.Labels, cell)
-			default:
-				if n.Properties == nil {
-					n.Properties = make(map[string]lpg.PropertyValue, len(row)-1)
-				}
-				n.Properties[header[i]] = propertyValue(cell, cfg.stringProps)
-			}
-		}
-		out = append(out, n)
-	}
-	return out, nil
-}
-
-func readEdges(cfg *config) ([]bulkimport.Edge[int64], error) {
-	if cfg.edgesPath == "" {
-		return nil, nil
-	}
-	header, rows, err := readCSV(cfg.edgesPath)
-	if err != nil {
-		return nil, err
-	}
-	srcIdx, dstIdx := columnIndex(header, cfg.srcCol), columnIndex(header, cfg.dstCol)
-	if srcIdx < 0 || dstIdx < 0 {
-		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %v)",
-			cfg.edgesPath, cfg.srcCol, cfg.dstCol, header)
-	}
-	typeIdx, weightIdx := columnIndex(header, cfg.typeCol), columnIndex(header, cfg.weightCol)
-
-	out := make([]bulkimport.Edge[int64], 0, len(rows))
-	for lineNo, row := range rows {
-		if srcIdx >= len(row) || dstIdx >= len(row) {
-			return nil, fmt.Errorf("edges file %q line %d: missing endpoint", cfg.edgesPath, lineNo+2)
-		}
-		e := bulkimport.Edge[int64]{Src: row[srcIdx], Dst: row[dstIdx]}
-		if typeIdx >= 0 && typeIdx < len(row) {
-			e.Type = row[typeIdx]
-		}
-		if weightIdx >= 0 && weightIdx < len(row) && row[weightIdx] != "" {
-			w, perr := strconv.ParseInt(strings.TrimSpace(row[weightIdx]), 10, 64)
-			if perr != nil {
-				return nil, fmt.Errorf("edges file %q line %d: weight %q is not an integer: %w",
-					cfg.edgesPath, lineNo+2, row[weightIdx], perr)
-			}
-			e.Weight = w
-		}
-		for i, cell := range row {
-			if i == srcIdx || i == dstIdx || i == typeIdx || i == weightIdx || cell == "" {
-				continue
-			}
-			if e.Properties == nil {
-				e.Properties = make(map[string]lpg.PropertyValue, len(row)-2)
-			}
-			e.Properties[header[i]] = propertyValue(cell, cfg.stringProps)
-		}
-		out = append(out, e)
-	}
-	return out, nil
 }
 
 // propertyValue types a CSV cell.

@@ -15,7 +15,7 @@ import (
 
 func TestUnaliasedColumnIsSourceText_3213(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (a:P {name: 'Andres', v: 2})<-[:FATHER]-(:P {name: 'Kid', v: 1})")
 	cases := []struct {
 		q    string

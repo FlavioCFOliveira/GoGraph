@@ -26,21 +26,18 @@ package cypher_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 func newMergePatternEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -339,46 +336,18 @@ func TestMergePattern_NonLiteralRelationshipProperty(t *testing.T) {
 // fresh-node minting.
 func TestMergePattern_WALDurability(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
+	st := portINewStore(t, store.Options[string, float64]{})
 	ctx := context.Background()
 
-	w1, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open1 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w1.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
-	deleteWALEngineRun(t, g1, w1, `MERGE (a:WD1 {k: 'a'})-[:R]->(b:WD2 {k: 'b'})`)
+	deleteWALEngineRun(t, st, `MERGE (a:WD1 {k: 'a'})-[:R]->(b:WD2 {k: 'b'})`)
 
-	res2, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open2 recovery.Open: %v", err)
-	}
-	w2, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open2 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w2.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
 	// Re-run the identical MERGE against the replayed graph. If the fresh
 	// nodes did not survive replay this would create a duplicate pair; if
 	// the global node counter were not correctly reseeded post-replay, the
 	// duplicate would collide with the replayed keys instead of matching.
-	deleteWALEngineRun(t, res2.Graph, w2, `MERGE (a:WD1 {k: 'a'})-[:R]->(b:WD2 {k: 'b'})`)
+	deleteWALEngineRun(t, st, `MERGE (a:WD1 {k: 'a'})-[:R]->(b:WD2 {k: 'b'})`)
 
-	res3, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open3 recovery.Open: %v", err)
-	}
-	eng3 := cypher.NewEngine(res3.Graph)
+	eng3 := st.eng
 
 	assertCount(ctx, t, eng3, `MATCH (n:WD1 {k: 'a'}) RETURN count(n) AS n`, 1)
 	assertCount(ctx, t, eng3, `MATCH (n:WD2 {k: 'b'}) RETURN count(n) AS n`, 1)

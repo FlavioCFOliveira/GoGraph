@@ -16,15 +16,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // benchAnchorGraph is [buildAnchorGraph] for a benchmark: the statements run
 // through a seed engine, so the count store is maintained as in production.
 func benchAnchorGraph(b *testing.B, stmts ...string) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	seed := NewEngine(g)
 	for _, q := range stmts {
 		res, err := seed.RunInTx(context.Background(), q, nil)

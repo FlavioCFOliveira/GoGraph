@@ -461,14 +461,20 @@ func (e *subqueryEvaluator) compileSubAST(innerAST ast.Query, row expr.RowContex
 	// Collect the outer-scope variables in deterministic order. Stable order
 	// matters: column i in the seed Row must map to the same variable on every
 	// drive call.
-	return e.compileSubASTVars(innerAST, outerVarsFromRow(row), combine)
+	outerVars := outerVarsFromRow(row)
+	return e.compileSubASTVars(innerAST, outerVars, outerScalars(row, outerVars), combine)
 }
 
 // compileSubASTVars is [subqueryEvaluator.compileSubAST] for a caller that has
 // already enumerated the correlation variables, in sorted order: the
 // projection-position Apply lift (rmp #3197), which seeds the pipeline from an
 // outer row rather than from a [expr.RowContext].
-func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, combine bool) (*compiledSubquery, error) {
+//
+// scalar[i] reports that outerVars[i] is a scalar column of the outer scope.
+// The inner build registers it as a scalar column of its own, so an integer
+// seeded for it is read as the number it is, never upgraded to the node whose
+// id it happens to equal (rmp #3532, FINDING 5773).
+func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, scalar []bool, combine bool) (*compiledSubquery, error) {
 	// Build the inner plan with an Argument leaf carrying the correlation
 	// vars. The Argument's Tag is shared with the seed exec.Argument we
 	// register under argByTag below so the physical builder routes the seed
@@ -481,9 +487,9 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 	var cs *compiledSubquery
 	switch innerPlan.(type) {
 	case *ir.Union, *ir.UnionAll:
-		cs, err = e.compileUnion(innerPlan, outerVars, tag, combine)
+		cs, err = e.compileUnion(innerPlan, outerVars, scalar, tag, combine)
 	default:
-		cs, err = e.compileBranch(innerPlan, outerVars, tag)
+		cs, err = e.compileBranch(innerPlan, outerVars, scalar, tag)
 	}
 	if err != nil {
 		return nil, err
@@ -539,7 +545,7 @@ func seedValue(v expr.Value, keep bool) expr.Value {
 // body — is built as its child and then projected onto exactly its declared
 // columns, so every branch emits rows of the same shape in the same column
 // order, which is what a de-duplicating UNION compares.
-func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []string, tag uint32) (*compiledSubquery, error) {
+func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []string, scalar []bool, tag uint32) (*compiledSubquery, error) {
 	var cols []string
 	if pr, ok := innerPlan.(*ir.ProduceResults); ok {
 		cols = pr.Columns
@@ -564,6 +570,14 @@ func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []
 	// evaluator. See [buildOpts.forSubquery] for what the child carries and, more
 	// importantly, for what it must not.
 	opts := e.outer.forSubquery()
+	for i, v := range outerVars {
+		if scalar[i] {
+			if opts.scalarCols == nil {
+				opts.scalarCols = make(map[string]struct{}, len(outerVars)-i)
+			}
+			opts.scalarCols[v] = struct{}{}
+		}
+	}
 	op, err := buildOperator(innerPlan, e.walker, e.labels, e.reg, e.params, schema, nil, nil, argByTag, opts)
 	if err != nil {
 		return nil, fmt.Errorf("build inner operator: %w", err)
@@ -596,7 +610,7 @@ func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []
 // buildPlanEngine), so a COUNT over a UNION counts DISTINCT rows by the same
 // row equality and under the same distinct-row cap as a top-level UNION. In
 // every other case the branches are left to be driven one by one.
-func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string, tag uint32, combine bool) (*compiledSubquery, error) {
+func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string, scalar []bool, tag uint32, combine bool) (*compiledSubquery, error) {
 	var (
 		branchPlans []ir.LogicalPlan
 		distinct    bool
@@ -623,7 +637,7 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 
 	out := &compiledSubquery{outerVars: outerVars, branches: make([]*compiledSubquery, 0, len(branchPlans))}
 	for _, bp := range branchPlans {
-		b, err := e.compileBranch(bp, outerVars, tag)
+		b, err := e.compileBranch(bp, outerVars, scalar, tag)
 		if err != nil {
 			return nil, err
 		}
@@ -745,6 +759,25 @@ func outerVarsFromRow(row expr.RowContext) []string {
 	// this order via the index assigned in compileSubAST.
 	sortStrings(out)
 	return out
+}
+
+// outerScalars reports, for each of outerVars, whether row binds it to a scalar
+// column (rmp #3532, FINDING 5773). A slot of a plan layout answers from the
+// plan's own classification ([expr.RowContext.SlotScalar]): there an integer may
+// be a node bound by its raw id, so the value cannot tell. Any other binding
+// carries a typed value, a node being a node value, so an integer there is a
+// number.
+func outerScalars(row expr.RowContext, outerVars []string) []bool {
+	scalar := make([]bool, len(outerVars))
+	for i, v := range outerVars {
+		if s, known := row.SlotScalar(v); known {
+			scalar[i] = s
+			continue
+		}
+		val, _ := row.Get(v)
+		_, scalar[i] = val.(expr.IntegerValue)
+	}
+	return scalar
 }
 
 // downgradeForRow converts a node or relationship value, eager or lazy, back to

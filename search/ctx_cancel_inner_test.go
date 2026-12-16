@@ -31,7 +31,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -70,12 +70,13 @@ func (c *cancelAfterNCalls) Err() error {
 func TestBFSDirectionOptCtx_Cancel_DuringTraversal(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(10_000, 4, 42).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
-	srcID, ok := a.Mapper().Lookup(0)
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not found in mapper")
 	}
@@ -104,12 +105,13 @@ func TestBFSDirectionOptCtx_Cancel_DuringTraversal(t *testing.T) {
 func TestBFSDirectionOptCtx_Cancel_InBottomUpScan(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(50_000, 4, 42).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
-	srcID, ok := a.Mapper().Lookup(0)
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not found in mapper")
 	}
@@ -127,12 +129,13 @@ func TestBFSDirectionOptCtx_Cancel_InBottomUpScan(t *testing.T) {
 func TestBFSDirectionOptCtx_Cancel_PreCancelled(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(4_000, 4, 7).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
-	srcID, ok := a.Mapper().Lookup(0)
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not found in mapper")
 	}
@@ -152,12 +155,13 @@ func TestBFSDirectionOptCtx_Cancel_PreCancelled(t *testing.T) {
 func TestBFSDirectionOptCtx_LiveContext_FullTraversal(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(10_000, 4, 42).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
-	srcID, ok := a.Mapper().Lookup(0)
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
+	srcID, ok := a.Lookup(0)
 	if !ok {
 		t.Fatalf("key 0 not found in mapper")
 	}
@@ -202,10 +206,11 @@ func TestBFSDirectionOptCtx_LiveContext_FullTraversal(t *testing.T) {
 func TestDiameterCtx_Cancel_DuringInnerBFS(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.Complete(1_000, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	ctx := &cancelAfterNCalls{Context: context.Background(), n: 3}
 	_, _, _, cerr := DiameterCtx(ctx, c)
@@ -220,10 +225,11 @@ func TestDiameterCtx_Cancel_DuringInnerBFS(t *testing.T) {
 func TestDiameterCtx_LiveContext_Unchanged(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.Cycle(2_000, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	lo, hi, exact, cerr := DiameterCtx(context.Background(), c)
 	if cerr != nil {
@@ -246,10 +252,11 @@ func TestDiameterCtx_LiveContext_Unchanged(t *testing.T) {
 func TestTarjanSCCCtx_Cancel_DuringInnerLoop(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.Cycle(20_000, true).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 
 	ctx := &cancelAfterFirstCheck{Context: context.Background()}
 	_, cerr := TarjanSCCCtx(ctx, c)
@@ -265,10 +272,11 @@ func TestTarjanSCCCtx_LiveContext_Unchanged(t *testing.T) {
 	t.Parallel()
 	const n = 20_000
 	g, err := shapegen.Cycle(n, true).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 
 	sccs, cerr := TarjanSCCCtx(context.Background(), c)
 	if cerr != nil {
@@ -307,10 +315,11 @@ func firstLen(sccs [][]graph.NodeID) int {
 func TestCountTrianglesCtx_Cancel_InHubPairLoop(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.Complete(300, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	ctx := &cancelAfterFirstCheck{Context: context.Background()}
 	total, perNode, cerr := CountTrianglesCtx(ctx, c)
@@ -329,10 +338,11 @@ func TestCountTrianglesCtx_LiveContext_Unchanged(t *testing.T) {
 	t.Parallel()
 	const m = 300
 	g, err := shapegen.Complete(m, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	total, _, cerr := CountTrianglesCtx(context.Background(), c)
 	if cerr != nil {

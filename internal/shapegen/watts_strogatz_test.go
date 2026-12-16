@@ -1,13 +1,14 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -50,6 +51,7 @@ func TestRandom_WattsStrogatz_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[4,10000]/20, k:[2,50]/4, beta:[0,100]/10", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -62,10 +64,10 @@ func TestRandom_WattsStrogatz_Invariants(t *testing.T) {
 			// edges. uniqueUndirectedPairs is defined in
 			// erdos_renyi_test.go and shared across the random
 			// family.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != wantSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), wantSize)
 			}
@@ -111,14 +113,16 @@ func TestRandom_WattsStrogatz_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := WattsStrogatz(20, 4, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := WattsStrogatz(20, 4, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -132,6 +136,7 @@ func TestRandom_WattsStrogatz_Determinism(t *testing.T) {
 func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(6, 2, 0, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -143,7 +148,7 @@ func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 		{4, 5}: {},
 		{0, 5}: {},
 	}
-	got := uniqueUndirectedPairs(g)
+	got := uniqueUndirectedPairs(t, g)
 	if len(got) != len(want) {
 		t.Fatalf("|got| = %d, want %d", len(got), len(want))
 	}
@@ -163,10 +168,11 @@ func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 func TestRandom_WattsStrogatz_Golden_N6_K2_Beta0(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(6, 2, 0, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "watts-strogatz-n6-k2-b0-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "watts-strogatz-n6-k2-b0-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_WattsStrogatz_Golden_N8_K4_Beta50 pins
@@ -174,40 +180,21 @@ func TestRandom_WattsStrogatz_Golden_N6_K2_Beta0(t *testing.T) {
 func TestRandom_WattsStrogatz_Golden_N8_K4_Beta50(t *testing.T) {
 	t.Parallel()
 	g, err := WattsStrogatz(8, 4, 50, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "watts-strogatz-n8-k4-b50-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "watts-strogatz-n8-k4-b50-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_WattsStrogatz_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestRandom_WattsStrogatz_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_WattsStrogatz_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_WattsStrogatz_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := WattsStrogatz(10, 4, 50, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_WattsStrogatz_ShardFullPropagates exercises the AddEdge
-// error path of buildWattsStrogatz. The public constructor caps n at
-// 10_000, but with MaxShardCapacity=1 a 300-node graph is well past
-// the 256-shard threshold; at least one AddEdge from a source with
-// intraIdx >= 1 must surface adjlist.ErrShardFull. The harness
-// invokes the production helper directly, mirroring the
-// Barabási-Albert / Erdős-Rényi shard-full tests.
-func TestRandom_WattsStrogatz_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildWattsStrogatz(g, 300, 4, 0, 1); err == nil {
-		t.Fatal("buildWattsStrogatz(g, 300, 4, 0, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildWattsStrogatz(g, 300, 4, 0, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildWattsStrogatz(g, 300, 4, 0, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -259,20 +246,21 @@ func TestRandom_WattsStrogatz_Properties_RapidSweep(t *testing.T) {
 		beta := rapid.IntRange(0, 100).Draw(r, "beta")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := WattsStrogatz(n, k, beta, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d k=%d beta=%d: Build: %v", n, k, beta, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
 		wantSize := uint64(n * k / 2)
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("Size = %d, want %d", got, wantSize)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+		if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 			t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 		}
 	})
@@ -294,20 +282,21 @@ func TestRandom_WattsStrogatz_Soak(t *testing.T) {
 		beta = 20
 	)
 	g, err := WattsStrogatz(n, k, beta, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
 	wantSize := uint64(n * k / 2)
-	if got := g.AdjList().Size(); got != wantSize {
+	if got := mustSize(t, g); got != wantSize {
 		t.Fatalf("Size = %d, want %d", got, wantSize)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
-	if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+	if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 		t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 	}
 }
@@ -389,7 +378,9 @@ func TestRandom_WattsStrogatz_UniformAtBeta100ChiSquared(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		for p := range uniqueUndirectedPairs(g) {
+		pairs := uniqueUndirectedPairs(t, g)
+		lpgtest.Close(t, g)
+		for p := range pairs {
 			bins[p]++
 		}
 	}
@@ -451,7 +442,8 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at beta=%d: %v", beta, err)
 		}
-		coeffs[i] = globalClusteringCoefficient(g)
+		coeffs[i] = globalClusteringCoefficient(t, g)
+		lpgtest.Close(t, g)
 		t.Logf("beta=%d: global clustering coefficient = %.4f", beta, coeffs[i])
 	}
 	for i := 1; i < len(coeffs); i++ {
@@ -478,13 +470,12 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 // C(deg, 2); they are excluded from the average. The helper returns
 // 0 when no node has degree >= 2 (a degenerate case the catalogue
 // does not produce at the soak target).
-func globalClusteringCoefficient(g *lpg.Graph[int, int64]) float64 {
-	adj := g.AdjList()
-	maxID := int(adj.MaxNodeID())
+func globalClusteringCoefficient(t fataler, g *lpg.Graph[int, int64]) float64 {
+	maxID := len(nodeKeys(t, g, 0))
 	neigh := make([]map[int]struct{}, maxID)
 	for u := 0; u < maxID; u++ {
 		set := make(map[int]struct{})
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			set[v] = struct{}{}
 		}
 		neigh[u] = set

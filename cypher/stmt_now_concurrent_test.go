@@ -13,8 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestEngine_ConcurrentRun_IndependentStatementNow spawns 10 goroutines, each
@@ -28,7 +27,7 @@ import (
 func TestEngine_ConcurrentRun_IndependentStatementNow(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const goroutines = 10
@@ -121,7 +120,7 @@ func TestEngine_ConcurrentRun_IndependentStatementNow(t *testing.T) {
 func TestEngine_ConcurrentRun_ZeroArgDatetime(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const goroutines = 10

@@ -17,8 +17,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestPlannerHashIndex_EqualityUsesIndexSeek verifies that an equality
@@ -27,7 +26,7 @@ import (
 func TestPlannerHashIndex_EqualityUsesIndexSeek(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true /* withIndex */)
+	_, eng := newPersonGraph(t, 100, true /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {
@@ -44,7 +43,7 @@ func TestPlannerHashIndex_EqualityUsesIndexSeek(t *testing.T) {
 func TestPlannerHashIndex_NoIndexKeepsLabelScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, false /* withIndex */)
+	_, eng := newPersonGraph(t, 100, false /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {
@@ -64,7 +63,7 @@ func TestPlannerHashIndex_NoIndexKeepsLabelScan(t *testing.T) {
 func TestPlannerHashIndex_EqualityReturnsCorrectRows(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true /* withIndex */)
+	_, eng := newPersonGraph(t, 100, true /* withIndex */)
 
 	res, err := eng.Run(context.Background(),
 		`MATCH (n:Person {name: "Alice"}) RETURN n.name`, nil)
@@ -92,7 +91,7 @@ func TestPlannerHashIndex_EqualityReturnsCorrectRows(t *testing.T) {
 func TestPlannerHashIndex_SameEngineMultipleQueries(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(50, true /* withIndex */)
+	_, eng := newPersonGraph(t, 50, true /* withIndex */)
 
 	for _, name := range []string{"Alice", "Person0", "Person49"} {
 		q := `MATCH (n:Person {name: "` + name + `"}) RETURN n`
@@ -112,7 +111,7 @@ func TestPlannerHashIndex_SameEngineMultipleQueries(t *testing.T) {
 func TestPlannerHashIndex_DDLCreatedIndex(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

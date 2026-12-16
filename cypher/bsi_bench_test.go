@@ -24,8 +24,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const bsiBenchNodes = 1 << 20
@@ -70,7 +70,7 @@ func bsiBenchValues() map[string][]any {
 
 // bsiBenchGraph builds one graph of the fixture through the raw lpg API.
 func bsiBenchGraph(b *testing.B, vals map[string][]any) *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < bsiBenchNodes; i++ {
 		key := fmt.Sprintf("n%d", i)
 		bsiMust(b, g.AddNode(key))
@@ -229,7 +229,7 @@ func BenchmarkBSIRead(b *testing.B) {
 func BenchmarkBSIWrite(b *testing.B) {
 	const nodes = 1 << 16
 	for _, arm := range []string{"none", "btree", "bsi"} {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(b)
 		eng := cypher.NewEngine(g)
 		bsiMust(b, bsiBenchDDL(b, eng, fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:W {k: i, p: i})", nodes-1)))
 		bsiMust(b, bsiBenchDDL(b, eng, "CREATE INDEX FOR (n:W) ON (n.k)"))

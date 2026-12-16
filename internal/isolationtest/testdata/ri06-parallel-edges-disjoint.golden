@@ -12,14 +12,16 @@ w
 (1 row)
 step s1c: COMMIT
 step s2w: MATCH (:N {name:'a'})-[r:R {id:2}]->(:N {name:'b'}) SET r.w = 2 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+2
+(1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
 1 |1
-2 |0
+2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -46,15 +48,17 @@ w
 1
 (1 row)
 step s2w: MATCH (:N {name:'a'})-[r:R {id:2}]->(:N {name:'b'}) SET r.w = 2 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+2
+(1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
 1 |1
-2 |0
+2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -81,15 +85,17 @@ w
 1
 (1 row)
 step s2w: MATCH (:N {name:'a'})-[r:R {id:2}]->(:N {name:'b'}) SET r.w = 2 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+2
+(1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
 1 |1
-2 |0
+2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -116,14 +122,16 @@ w
 2
 (1 row)
 step s1w: MATCH (:N {name:'a'})-[r:R {id:1}]->(:N {name:'b'}) SET r.w = 1 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+1
+(1 row)
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s2c: COMMIT
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
-1 |0
+1 |1
 2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
@@ -151,14 +159,16 @@ w
 2
 (1 row)
 step s1w: MATCH (:N {name:'a'})-[r:R {id:1}]->(:N {name:'b'}) SET r.w = 1 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+1
+(1 row)
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
-1 |0
+1 |1
 2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
@@ -187,13 +197,15 @@ w
 (1 row)
 step s2c: COMMIT
 step s1w: MATCH (:N {name:'a'})-[r:R {id:1}]->(:N {name:'b'}) SET r.w = 1 RETURN r.w AS w
-ERROR: serialization conflict
+w
+-
+1
+(1 row)
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
 id|w
 --+-
-1 |0
+1 |1
 2 |2
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name

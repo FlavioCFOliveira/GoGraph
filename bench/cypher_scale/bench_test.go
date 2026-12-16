@@ -16,13 +16,16 @@ package cypher_scale_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -67,8 +70,18 @@ func benchGraph(tb testing.TB) *lpg.Graph[string, float64] {
 // this same code. n must be at least 2*mentorsEdgeCount, and k*stride mod n must
 // be distinct and non-zero for k in 1..knowsOutDegree, so every node's :KNOWS
 // destinations are distinct and none is the node itself.
-func seedGraph(n int) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+func seedGraph(n int) (g *lpg.Graph[string, float64], err error) {
+	opened, err := fixture.NewSeedStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -92,10 +105,11 @@ func seedGraph(n int) (*lpg.Graph[string, float64], error) {
 		src := fmt.Sprintf("n%d", i)
 		for k := 1; k <= knowsOutDegree; k++ {
 			dst := fmt.Sprintf("n%d", (i+k*stride)%n)
-			if err := g.AddEdge(src, dst, 0); err != nil {
-				return nil, fmt.Errorf("seed AddEdge: %w", err)
+			// The type is set at creation: a stored relationship's type is
+			// immutable on the paged engine (D565).
+			if err := g.AddEdgeLabeled(src, dst, 0, "KNOWS"); err != nil {
+				return nil, fmt.Errorf("seed AddEdgeLabeled: %w", err)
 			}
-			_ = g.SetEdgeLabel(src, dst, "KNOWS")
 		}
 	}
 	// A handful of :MENTORS edges among the first mentorsEdgeCount*2 nodes —
@@ -105,10 +119,9 @@ func seedGraph(n int) (*lpg.Graph[string, float64], error) {
 	for i := 0; i < mentorsEdgeCount; i++ {
 		src := fmt.Sprintf("n%d", 2*i)
 		dst := fmt.Sprintf("n%d", 2*i+1)
-		if err := g.AddEdge(src, dst, 0); err != nil {
-			return nil, fmt.Errorf("seed AddEdge (mentors): %w", err)
+		if err := g.AddEdgeLabeled(src, dst, 0, "MENTORS"); err != nil {
+			return nil, fmt.Errorf("seed AddEdgeLabeled (mentors): %w", err)
 		}
-		_ = g.SetEdgeLabel(src, dst, "MENTORS")
 	}
 	return g, nil
 }
@@ -259,6 +272,7 @@ func TestCypherScale_QueriesRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seedGraph(%d): %v", smallSeedSize, err)
 	}
+	fixture.CloseAtCleanup(t, g)
 	checkSeedQueries(t, cypher.NewEngine(g), smallSeedSize)
 }
 
@@ -359,4 +373,18 @@ func checkSeedQueries(t *testing.T, engine *cypher.Engine, n int) {
 			t.Errorf("expand_1hop_selective rows = %d, want %d", rows, mentorsEdgeCount)
 		}
 	})
+}
+
+// TestMain runs the package and then closes the shared benchmark graph, the
+// paged engine's in-memory store: its goroutines stop and its directory is
+// deleted.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if benchGraphVal != nil {
+		if err := benchGraphVal.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, "close benchmark graph:", err)
+			code = 1
+		}
+	}
+	os.Exit(code)
 }

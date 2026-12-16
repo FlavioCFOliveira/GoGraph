@@ -370,6 +370,14 @@ func TestBoltShutdownDrain_Determinism(t *testing.T) {
 		if arm == ArmBoltDrainExpiryDrainTimeout {
 			continue // see the godoc above: its expiry branch is a race, not a seed function
 		}
+		if arm == ArmBoltDrainUnordered {
+			// The control closes the store under live clients, which then
+			// tear their connections down concurrently with that close; on the
+			// paged store the close is long enough for how many have closed
+			// when its body runs to vary between runs of one seed (MEASURED
+			// closed=3 vs 4 of 8). Its sensitivity tests cover it.
+			continue
+		}
 		cfg, _ := boltDrainArmConfig(arm, boltDrainTestSeeds[0])
 		var first string
 		for run := range 2 {
@@ -565,7 +573,7 @@ func healthyBoltDrainEvidence() *BoltDrainEvidence {
 		RecoveredNames:           []string{"inflight-0", "pre-0", "suffix-0"},
 		RecoveredWALOps:          8,
 		WALBytes:                 499,
-		SnapshotPublished:        true,
+		CheckpointFound:          true,
 		ReopenClean:              true,
 	}
 }
@@ -843,11 +851,8 @@ func TestBoltShutdownDrain_NonVacuityFalsifiability(t *testing.T) {
 		{"nothing was acknowledged after the checkpoint", "nonvacuity-wal-suffix", func(e *BoltDrainEvidence) {
 			e.AckedAfterCheckpoint = 0
 		}},
-		{"recovery replayed no WAL op", "nonvacuity-wal-replay", func(e *BoltDrainEvidence) {
-			e.RecoveredWALOps = 0
-		}},
-		{"no snapshot was published", "nonvacuity-snapshot", func(e *BoltDrainEvidence) {
-			e.SnapshotPublished = false
+		{"recovery did not start at a checkpoint", "nonvacuity-checkpoint", func(e *BoltDrainEvidence) {
+			e.CheckpointFound = false
 		}},
 		{"the checkpoint loop was never running", "nonvacuity-loop", func(e *BoltDrainEvidence) {
 			e.LoopAliveBeforeTeardown = false

@@ -13,17 +13,10 @@ package cypher
 // exposition with dots mapped to underscores (see examples/31_metrics_observability).
 
 import (
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 const (
-	// countMetricDeltaApplied counts the individual E/D/T cell increments applied
-	// on a write transaction's commit fan-out (a counter). It is incremented by
-	// the number of deltas the commit actually applies to a live store, so it is
-	// zero for a write that buffered no count delta.
-	countMetricDeltaApplied = "cypher.countstore.delta.applied"
 
 	// countMetricLookup counts each estExact-provider consultation of the store
 	// (a counter): every rel/degree/triple cardinality estimate that reaches a
@@ -35,16 +28,6 @@ const (
 	// veto that keeps the planner on its default plan rather than acting on a
 	// non-exact degree/triple statistic.
 	countMetricLookupVeto = "cypher.countstore.lookup.veto"
-
-	// countMetricRelabelDirtied counts node relabels that marked count cells
-	// non-exact (a counter): one increment per relabel that reaches the X-scoped
-	// dirty marking (design §3.3.1).
-	countMetricRelabelDirtied = "cypher.countstore.relabel.dirtied"
-
-	// countMetricRecompute observes the O(V+E) reopen recompute (a latency
-	// histogram): its sample count is the number of recomputes and its sum their
-	// total duration (task #2084, design §6).
-	countMetricRecompute = "cypher.countstore.recompute"
 )
 
 // CountStoreCells reports the number of distinct live relationship count-store
@@ -54,16 +37,28 @@ const (
 // express as a gauge (task #2087); it returns 0 for an engine without a count
 // store. Safe for concurrent use — it reads the store under its own shard read
 // locks.
+//
+// On a store-backed engine (the paged engine) the count store is the store's
+// durable one (D575): it reports the counters that store holds in RAM — node
+// and relationship counters alike, each a cell until a fold persists it and
+// evicts it ([count.CountsStats].Cells) — which is that store's footprint
+// indicator. The in-memory count store the engine also allocates is not
+// maintained there and is not read.
 func (e *Engine) CountStoreCells() int {
-	if e.countStore == nil {
-		return 0
+	if pg := pagedGraphOf(e.g); pg != nil {
+		if c := pg.Components().Counts; c != nil {
+			return int(c.Stats().Cells)
+		}
 	}
-	return e.countStore.Cells()
+	return 0
 }
 
 // CountSnapshot returns a point-in-time copy of the relationship count store's
 // live cells and dirty markings, for observability and differential testing. It
-// returns the zero Snapshot when the engine holds no count store.
+// returns the zero Snapshot when the engine holds no count store, which is
+// every engine: the paged engine (D645) keeps its counts in the store's
+// durable count store ([Engine.CountStoreCells]), and the engine maintains no
+// in-memory one (rmp #3532, FINDING 5785).
 //
 // The returned maps are freshly allocated and owned by the caller. Their keys are
 // the graph's interned label and relationship-type ids
@@ -87,21 +82,5 @@ func (e *Engine) CountStoreCells() int {
 // shard and dirty read locks, so it may be called alongside writers, which are
 // NOT serialised against each other.
 func (e *Engine) CountSnapshot() count.Snapshot {
-	if e.countStore == nil {
-		return count.Snapshot{}
-	}
-	return e.countStore.Snapshot()
-}
-
-// recordCountCommit emits the delta.applied counter for one commit fan-out. It is
-// a no-op when no store is active or the buffer applied no delta, so a write that
-// touched no count cell — and the store-less engine — pay nothing. It must be
-// called BEFORE [exec.CountBuffer.Commit], which resets the buffer.
-func recordCountCommit(cs *count.Store, cbuf *exec.CountBuffer) {
-	if cs == nil || cbuf == nil {
-		return
-	}
-	if nd := cbuf.NumDeltas(); nd > 0 {
-		cmetrics.IncCounter(countMetricDeltaApplied, uint64(nd))
-	}
+	return count.Snapshot{}
 }

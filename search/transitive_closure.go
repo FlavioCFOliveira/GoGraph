@@ -5,7 +5,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // TC is a transitive-closure reachability oracle. The matrix is dense
@@ -167,4 +170,42 @@ func TransitiveClosureCtx[W any](ctx context.Context, c *csr.CSR[W]) (*TC, error
 		}
 	}
 	return &TC{live: live, maxID: maxID, words: words, compact: compact, bits: bits}, nil
+}
+
+// TransitiveClosureStore is [TransitiveClosureCtx] over the outgoing
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a). The closure is queried with store node ids.
+//
+// Working state reserved before the run: the live mask (n bytes), the
+// compact index (8n bytes) and the reachability bit matrix
+// (live · ⌈live/64⌉ words), which the returned [TC] keeps.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [TransitiveClosureCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func TransitiveClosureStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account) (*TC, error) {
+	var out *TC
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, _ := storeproj.Dims(c)
+			ws.Array(n, sizeBool+sizeInt)
+			ws.Matrix(live, (live+63)/64, sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = TransitiveClosureCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

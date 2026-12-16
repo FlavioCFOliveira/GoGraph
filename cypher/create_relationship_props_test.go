@@ -12,15 +12,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreate_RelationshipWithProperties creates a KNOWS relationship with a
 // {since: 2020} property and verifies the property is stored on the edge.
 func TestCreate_RelationshipWithProperties(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -39,8 +38,8 @@ func TestCreate_RelationshipWithProperties(t *testing.T) {
 
 	// Walk all (src, dst) pairs and look for since=2020 on the edge.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, srcKey string) bool {
-		g.AdjList().Mapper().Walk(func(_ graph.NodeID, dstKey string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, srcKey string) bool {
+		portIWalk(t, g, func(_ graph.NodeID, dstKey string) bool {
 			props := g.EdgeProperties(srcKey, dstKey)
 			if sv, ok := props["since"]; ok {
 				if v, ok2 := sv.Int64(); ok2 && v == 2020 {
@@ -61,7 +60,7 @@ func TestCreate_RelationshipWithProperties(t *testing.T) {
 // relationship, then confirms both endpoint-label indexes are non-empty.
 func TestCreate_RelationshipThenVerifyEndpoints(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -70,13 +69,7 @@ func TestCreate_RelationshipThenVerifyEndpoints(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (a:Source), (b:Sink) CREATE (a)-[:FLOWS]->(b)`)
 
 	for _, label := range []string{"Source", "Sink"} {
-		lid, ok := g.Registry().Lookup(label)
-		if !ok {
-			t.Errorf("label %q disappeared after CREATE relationship", label)
-			continue
-		}
-		bm := g.NodeIndex().Intersect(uint32(lid))
-		if bm.IsEmpty() {
+		if len(portILabelled(t, g, label)) == 0 {
 			t.Errorf("no node with label %q after CREATE relationship", label)
 		}
 	}
@@ -88,7 +81,7 @@ func TestCreate_RelationshipThenVerifyEndpoints(t *testing.T) {
 // edge after CREATE and the engine reports the correct count via MATCH.
 func TestCreate_RelationshipType(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -101,8 +94,8 @@ func TestCreate_RelationshipType(t *testing.T) {
 
 	// Verify via edge labels in the graph.
 	chaseCount := 0
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, srcKey string) bool {
-		g.AdjList().Mapper().Walk(func(_ graph.NodeID, dstKey string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, srcKey string) bool {
+		portIWalk(t, g, func(_ graph.NodeID, dstKey string) bool {
 			for _, l := range g.EdgeLabels(srcKey, dstKey) {
 				if l == "CHASES" {
 					chaseCount++

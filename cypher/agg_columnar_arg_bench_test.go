@@ -29,8 +29,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // aggBenchN is the audit's input size: 100 000 rows, large enough that the
@@ -47,7 +47,7 @@ const aggBenchGroups = 7
 // buildScalarPropertyFiller can serve unboxed.
 func seedAggArgGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < aggBenchN; i++ {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

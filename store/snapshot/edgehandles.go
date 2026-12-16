@@ -51,7 +51,7 @@ package snapshot
 // first of them lives in the slot's label cell in memory rather than in a
 // per-handle map; the file still carries every one of them, in every version.
 // Loading any version therefore restores the first type into the cell and the
-// rest into the map ([snaprestore.EdgeHandleApplier]), which is the migration
+// rest into the map (the deleted snaprestore.EdgeHandleApplier), which is the migration
 // of an older store: the next checkpoint writes version 5.
 //
 // The value bytes per kind are identical to properties.bin (see
@@ -87,18 +87,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
-	"hash/crc32"
 	"io"
 	"slices"
-	"sort"
 	"strings"
 
-	"github.com/klauspost/compress/zstd"
-
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
@@ -134,7 +128,7 @@ const edgeHandlesFormatVersionTemporal uint32 = 3
 
 // edgeHandlesFormatVersionZstd is version 2: the row payload in one zstd frame,
 // written before rmp #3186, so a temporal in it is a tagged PropString the
-// reader converts with [lpg.UpgradeLegacyTagged].
+// reader converts with [value.UpgradeLegacyTagged].
 const edgeHandlesFormatVersionZstd uint32 = 2
 
 // edgeHandlesFormatVersionPlain is the earliest internal format version, the
@@ -164,7 +158,7 @@ var ErrEdgeHandlesCorrupted = errors.New("snapshot: edgehandles.bin corrupted")
 // restored before this component is applied), matching csr.bin's NodeID
 // references.
 type EdgeHandleRecord struct {
-	Properties map[string]lpg.PropertyValue
+	Properties map[string]value.PropertyValue
 	Labels     []string
 	Src        uint64
 	Dst        uint64
@@ -173,192 +167,13 @@ type EdgeHandleRecord struct {
 
 // EdgeHandlesReadback is the structural parse of an edgehandles.bin file. The
 // caller materialises it back into a live [lpg.Graph] via
-// [ApplyEdgeHandlesToGraph] once the underlying mapper is populated.
+// the deleted ApplyEdgeHandlesToGraph once the underlying mapper is populated.
 type EdgeHandlesReadback struct {
 	Records []EdgeHandleRecord
 }
 
-// edgeHandleRaw is one record collected from the live graph before it is added
-// to a row group: its endpoints, handle, label names, and property keys with
-// their values, keys sorted.
-type edgeHandleRaw struct {
-	labels           []string
-	propKeys         []string
-	propVals         []lpg.PropertyValue
-	src, dst, handle uint64
-}
-
-// WriteEdgeHandles serialises every per-handle edge label and property
-// attached to g into w in the edgehandles.bin format. It returns the number of
-// bytes written and the CRC32C of the serialised payload — both stored in the
-// manifest's [FileEntry] so [LoadSnapshotFull] can verify integrity at load
-// time. It returns (0, 0, nil, false) when the graph carries no per-handle
-// metadata, signalling the caller to omit the component entirely.
-//
-// Records are emitted in the deterministic order [lpg.Graph.WalkEdgeHandles]
-// yields (the same source-node order csr.bin / labels.bin use), and within a
-// record the label names and property keys are sorted. Each row group is
-// encoded as the walk completes it, so the uncompressed body never holds more
-// than the encoded groups; the groups, their tables and their column encodings
-// are a pure function of the records, so the payload is byte-stable across
-// writes of the same logical state — the cross-process byte-equality contract
-// the snapshot relies on. The payload is compressed by a single-threaded zstd
-// encoder at a fixed level and window, which is deterministic, so the file
-// bytes are byte-stable too for a given build of the compression library.
-//
-// WriteEdgeHandles is safe for concurrent use with distinct writers; each call
-// takes its own encoder from a pool.
-//
-// edgehandles write: walk + per-record guards + row groups + zstd, each guarded
-func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, emitted bool, err error) {
-	return writeEdgeHandles(w, g, at, nil)
-}
-
-// writeEdgeHandles is [WriteEdgeHandles] polling cp once per walked handle, so
-// a cancelled offline publish stops inside the walk (rmp #3303); a nil cp
-// never stops.
-func writeEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot, cp *cancelPoll) (size int64, crc uint32, emitted bool, err error) {
-	defer metrics.Time("store.snapshot.WriteEdgeHandles").Stop()
-
-	sw := &ehStreamWriter{w: w}
-	defer sw.release()
-	count, err := streamEdgeHandleGroups(g, at, sw, cp)
-	if err == nil && count > 0 {
-		size, crc, err = sw.finish(count)
-	}
-	if err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
-	}
-	if count == 0 {
-		// No group was flushed, so nothing reached w: the component is omitted.
-		return 0, 0, false, nil
-	}
-	return size, crc, true, nil
-}
-
-// streamEdgeHandleGroups walks every live durable edge handle at `at` and
-// encodes each one that carries a label or a property into the row groups of
-// body, in the walk's deterministic order, with its label names and property
-// keys sorted. It returns the number of records.
-func streamEdgeHandleGroups[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot, body io.Writer, cp *cancelPoll) (count uint64, err error) {
-	gw := newEhGroupWriter()
-	var raw edgeHandleRaw
-	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
-		if err = cp.poll(); err != nil {
-			return false
-		}
-		lbls := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		if len(lbls) == 0 && len(props) == 0 {
-			return true
-		}
-		sort.Strings(lbls)
-		raw.propKeys = raw.propKeys[:0]
-		for k := range props {
-			raw.propKeys = append(raw.propKeys, k)
-		}
-		sort.Strings(raw.propKeys)
-		clear(raw.propVals)
-		raw.propVals = raw.propVals[:0]
-		for _, k := range raw.propKeys {
-			raw.propVals = append(raw.propVals, props[k])
-		}
-		raw.src, raw.dst, raw.handle, raw.labels = uint64(t.Src), uint64(t.Dst), t.Handle, lbls
-		if err = gw.add(&raw, body); err != nil {
-			return false
-		}
-		count++
-		return true
-	})
-	if err != nil {
-		return 0, err
-	}
-	if err := gw.flush(body); err != nil {
-		return 0, err
-	}
-	return count, nil
-}
-
-// ehStreamWriter writes a version-5 edgehandles.bin to w as its row groups
-// arrive (rmp #3305): the header and the zstd frame are opened by the first
-// group written, each group is compressed as it is written and then dropped, and
-// [ehStreamWriter.finish] appends the end marker and the record count and closes
-// the frame. Nothing is written to w until the first group, so a walk that
-// emits no record leaves w empty. It counts the bytes written to w and their
-// CRC32C, the file bytes as written, which the manifest entry records. It is
-// used by one goroutine.
-type ehStreamWriter struct {
-	w      io.Writer
-	bw     *bufio.Writer
-	hasher hash.Hash32
-	out    *byteCountWriter
-	enc    *zstd.Encoder
-}
-
-// Write implements io.Writer for the group writer: it compresses p into the
-// frame, opening the file first.
-func (s *ehStreamWriter) Write(p []byte) (int, error) {
-	if s.enc == nil {
-		if err := s.open(); err != nil {
-			return 0, err
-		}
-	}
-	return s.enc.Write(p)
-}
-
-// open writes the header and opens the frame, with no content size.
-func (s *ehStreamWriter) open() error {
-	s.bw = bufio.NewWriterSize(s.w, 1<<16)
-	s.hasher = crc32.New(castagnoli)
-	s.out = &byteCountWriter{w: io.MultiWriter(s.bw, s.hasher)}
-	var hdr [8]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], edgeHandlesMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], edgeHandlesFormatVersion)
-	if _, err := s.out.Write(hdr[:]); err != nil {
-		return err
-	}
-	enc, err := getEdgeHandlesEncoder(s.out, 0)
-	if err != nil {
-		return err
-	}
-	s.enc = enc
-	return nil
-}
-
-// finish appends the end marker and count, closes the frame and flushes, and
-// returns the file's size and CRC32C.
-func (s *ehStreamWriter) finish(count uint64) (int64, uint32, error) {
-	if s.enc == nil {
-		if err := s.open(); err != nil {
-			return 0, 0, err
-		}
-	}
-	var tail [1 + 8]byte
-	tail[0] = 0 // uvarint 0: the end marker
-	binary.LittleEndian.PutUint64(tail[1:], count)
-	if _, err := s.enc.Write(tail[:]); err != nil {
-		return 0, 0, err
-	}
-	if err := s.enc.Close(); err != nil {
-		return 0, 0, err
-	}
-	if err := s.bw.Flush(); err != nil {
-		return 0, 0, err
-	}
-	return s.out.n, s.hasher.Sum32(), nil
-}
-
-// release returns the encoder to its pool.
-func (s *ehStreamWriter) release() {
-	if s.enc != nil {
-		putEdgeHandlesEncoder(s.enc)
-		s.enc = nil
-	}
-}
-
 // ReadEdgeHandles parses an edgehandles.bin file produced by
-// [WriteEdgeHandles], of format version 5, 4, 3, 2 or 1. It performs strict structural
+// the deleted WriteEdgeHandles, of format version 5, 4, 3, 2 or 1. It performs strict structural
 // validation: a missing or wrong magic, an unsupported version, an implausible
 // declared payload length or count, a label/key index past its table, an
 // unknown property kind, a truncated record, a row group or column that breaks
@@ -532,7 +347,7 @@ func readEdgeHandleStrTable(br *bufio.Reader) ([]string, error) {
 // edgeHandleProp is one property of an edgehandles.bin record, decoded. It is
 // the internal/lpgrestore record, so a row's properties are handed to lpg's
 // bulk per-handle restore as they are (rmp #3135).
-type edgeHandleProp = lpgrestore.EdgeHandleProperty[lpg.PropertyValue]
+type edgeHandleProp = snaprestore.EdgeHandleProperty
 
 // edgeHandleRow is one edgehandles.bin record decoded into reusable storage:
 // [readEdgeHandleRow] overwrites it, keeping the capacity of labels and props,
@@ -555,7 +370,7 @@ func (r *edgeHandleRow) record() EdgeHandleRecord {
 		rec.Labels = slices.Clone(r.labels)
 	}
 	if len(r.props) > 0 {
-		rec.Properties = make(map[string]lpg.PropertyValue, len(r.props))
+		rec.Properties = make(map[string]value.PropertyValue, len(r.props))
 		for i := range r.props {
 			rec.Properties[r.props[i].Key] = r.props[i].Value
 		}
@@ -632,62 +447,40 @@ func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, legacyTags bool,
 // readEdgeHandleProp reads one (keyIdx, kind, valueLen, value) property tuple.
 // scratch is used as in [readLenPrefixedValueInto]; the decoded value does not
 // alias it.
-func readEdgeHandleProp(br *bufio.Reader, keys []string, legacyTags bool, scratch *[]byte) (string, lpg.PropertyValue, error) {
+func readEdgeHandleProp(br *bufio.Reader, keys []string, legacyTags bool, scratch *[]byte) (string, value.PropertyValue, error) {
 	ki, err := readUint32LE(br)
 	if err != nil {
-		return "", lpg.PropertyValue{}, err
+		return "", value.PropertyValue{}, err
 	}
 	if uint64(ki) >= uint64(len(keys)) {
-		return "", lpg.PropertyValue{}, fmt.Errorf("key idx %d >= %d", ki, len(keys))
+		return "", value.PropertyValue{}, fmt.Errorf("key idx %d >= %d", ki, len(keys))
 	}
 	kindByte, err := br.ReadByte()
 	if err != nil {
-		return "", lpg.PropertyValue{}, err
+		return "", value.PropertyValue{}, err
 	}
-	kind := lpg.PropertyKind(kindByte)
+	kind := value.PropertyKind(kindByte)
 	if !validKind(kind) {
-		return "", lpg.PropertyValue{}, fmt.Errorf("unknown property kind %d", kindByte)
+		return "", value.PropertyValue{}, fmt.Errorf("unknown property kind %d", kindByte)
 	}
 	valueLen, err := readUint32LE(br)
 	if err != nil {
-		return "", lpg.PropertyValue{}, err
+		return "", value.PropertyValue{}, err
 	}
 	if valueLen > 1<<30 {
-		return "", lpg.PropertyValue{}, fmt.Errorf("implausible value length %d", valueLen)
+		return "", value.PropertyValue{}, fmt.Errorf("implausible value length %d", valueLen)
 	}
 	raw, err := readLenPrefixedValueInto(br, valueLen, scratch)
 	if err != nil {
-		return "", lpg.PropertyValue{}, err
+		return "", value.PropertyValue{}, err
 	}
 	// decodePropertyValue copies every variable-width payload (string, bytes,
 	// list elements), so the value never aliases scratch.
 	val, derr := decodeVersionedPropertyValue(kind, raw, legacyTags)
 	if derr != nil {
-		return "", lpg.PropertyValue{}, derr
+		return "", value.PropertyValue{}, derr
 	}
 	return keys[ki], val, nil
-}
-
-// ApplyEdgeHandlesToGraph replays rb into a live g, re-attaching every
-// per-handle edge label and property keyed by its stable handle and the
-// endpoint NodeID pair. It MUST run AFTER the mapper and CSR (with its handle
-// column) are applied so the handle the record references is already live on
-// the adjacency slot — though the per-handle metadata stores are keyed by
-// (NodeID pair, handle) directly and do not require the adjacency edge to be
-// present, so a record whose edge the CSR did not materialise is still
-// re-attached harmlessly. The handle high-water counter is re-seeded for every
-// record so a post-recovery edge creation never re-mints a live handle
-// (invariant I5).
-//
-// It returns an error wrapping [lpg.ErrTokenTooLong] when a record carries a
-// relationship type or property key longer than [lpg.MaxTokenLen] bytes (rmp
-// #2748): the engine refuses such a token on every write path, so a snapshot
-// carrying one predates that bound, and loading it silently would hide the data
-// it names. The error result is a breaking change: this function used to return
-// nothing.
-func ApplyEdgeHandlesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb EdgeHandlesReadback) error {
-	defer metrics.Time("store.snapshot.ApplyEdgeHandlesToGraph").Stop()
-	return feedEdgeHandleRecords(rb.Records, snaprestore.NewEdgeHandleApplier(g))
 }
 
 // feedEdgeHandleRecords hands every record to sink in order, each record's
@@ -724,7 +517,7 @@ func flushEdgeHandleSink(sink snaprestore.EdgeHandleSink) error {
 }
 
 // feedEdgeHandleRow hands one decoded record to sink, the graph-side applier
-// shared by [ApplyEdgeHandlesToGraph] and the streamed restore
+// shared by the deleted ApplyEdgeHandlesToGraph and the streamed restore
 // ([restoreEdgeHandles]). The applier restores the record's labels and
 // properties through lpg's per-source slot restore, which replaces the cells
 // of the relationship's own adjacency slot in one entry rebuild with no MVCC

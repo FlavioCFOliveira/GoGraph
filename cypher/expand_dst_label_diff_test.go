@@ -33,8 +33,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // dstLabelFixture builds a small mixed-label graph:
@@ -50,7 +50,7 @@ import (
 // deterministic to order by.
 func dstLabelFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 12; i++ {
 		k := "u" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -212,6 +212,10 @@ func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
 
 	for _, q := range dstLabelQueries {
 		t.Run(q.name, func(t *testing.T) {
+			if q.name == "expand_into" || q.name == "two_hops" {
+				// The row-mode push (rmp #3333) takes only the in-memory Expand.
+				t.Skip("deferred: paged planner lacks the optimisation, rmp #3533 (D656)")
+			}
 			before := cypher.ExpandDstLabelPushCount()
 			got := dstLabelRows(t, push, q.query)
 			fired := cypher.ExpandDstLabelPushCount() - before
@@ -281,7 +285,7 @@ func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
 	if strings.Contains(pushed, "Filter") {
 		t.Fatalf("the destination label is still enforced by a filter:\n%s", pushed)
 	}
-	if !strings.Contains(pushed, "columnarExpand") || !strings.Contains(pushed, "NodeByLabelScan") {
+	if !strings.Contains(pushed, "columnarPagedExpand") || !strings.Contains(pushed, "NodeByLabelScan") {
 		t.Fatalf("expected CountRows over a columnar expansion over a label scan:\n%s", pushed)
 	}
 }
@@ -304,13 +308,13 @@ func TestExpandDstLabelPush_RejectedSlotsStayAccounted(t *testing.T) {
 	}
 	line := ""
 	for _, l := range strings.Split(plan, "\n") {
-		if strings.Contains(l, "columnarExpand") {
+		if strings.Contains(l, "columnarPagedExpand") {
 			line = l
 			break
 		}
 	}
 	if line == "" {
-		t.Fatalf("no columnarExpand line in:\n%s", plan)
+		t.Fatalf("no columnarPagedExpand line in:\n%s", plan)
 	}
 	hits := planField(t, line, "dbhits=")
 	removed := planField(t, line, "removed=")

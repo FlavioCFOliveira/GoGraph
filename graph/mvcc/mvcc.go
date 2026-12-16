@@ -432,6 +432,25 @@ func (c *Clock) PublishCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts
 // leaving the obligation undocumented for whoever next writes such a path.
 func (c *Clock) AbandonCommitTS(ts uint64) { c.finishCommitTS(ts, nil) }
 
+// Tick advances the visible frontier past one empty timestamp: it allocates
+// the next commit timestamp and finishes it at once, with no commit behind it.
+// It returns that timestamp; the frontier passes it once every earlier
+// allocation has finished.
+//
+// The paged engine ticks after a rollback ends (task 3488). The rollback's
+// commit-status entry is reclaimable only once every registered reader began
+// after the rollback ended — its snapshot above the frontier read at the end
+// (3390 C10, [AbortedEntryReclaimable]) — and a rollback alone never moves the
+// frontier: without the tick, under a stream of rollbacks and no commit, every
+// later reader starts at that same frontier and the entry is never reclaimed.
+//
+// Safe for concurrent use.
+func (c *Clock) Tick() uint64 {
+	ts := c.NextCommitTS()
+	c.AbandonCommitTS(ts)
+	return ts
+}
+
 // AbandonCommit is [Clock.AbandonCommitTS] for an owner that holds the record it
 // registered for ts, for the reason [Clock.PublishCommit] gives.
 func (c *Clock) AbandonCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts, info) }
@@ -706,6 +725,30 @@ func (c *Clock) ReadTS() uint64 { return c.visible.Load() }
 // NextTxID allocates a transaction id, drawn from above [TxIDBase] so it can
 // never be mistaken for a commit timestamp.
 func (c *Clock) NextTxID() uint64 { return TxIDBase + c.txSeq.Add(1) }
+
+// RatchetTxIDTo raises the clock's transaction-id sequence so that every id
+// [Clock.NextTxID] (and its implicit and bounded forms) mints afterwards has a
+// sequence above floor, and returns the resulting sequence. floor is a
+// sequence — a transaction id without [TxIDBase] and the flag bits — and is
+// the highest one recovery knows was used (rmp #3430). It never lowers the
+// sequence.
+//
+// Transaction ids reach disk as record stamps in the paged engine, so a
+// sequence that restarted at zero in a new process would alias an old stamp.
+// The paged engine's own txids are per undo stream and are restored by
+// [CommitStatus.RestoreFloor]; this restores the clock's single sequence for
+// the callers that still draw from it.
+//
+// Safe for concurrent use; recovery calls it during open, before the clock
+// mints an id.
+func (c *Clock) RatchetTxIDTo(floor uint64) uint64 {
+	for {
+		cur := c.txSeq.Load()
+		if cur >= floor || c.txSeq.CompareAndSwap(cur, floor) {
+			return c.txSeq.Load()
+		}
+	}
+}
 
 // ImplicitTxBit marks the id of an IMPLICIT transaction: the single-operation
 // transaction a direct write (one made outside every transaction) runs as

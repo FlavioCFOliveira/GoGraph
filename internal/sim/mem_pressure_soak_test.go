@@ -46,7 +46,7 @@ func TestMemPressure_Soak(t *testing.T) {
 	for _, seed := range seeds {
 		seed := seed
 		t.Run(seedName(seed), func(t *testing.T) {
-			srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+			srv, err := NewSimServer(nil, clock.Real())
 			if err != nil {
 				t.Fatalf("NewSimServer: %v", err)
 			}

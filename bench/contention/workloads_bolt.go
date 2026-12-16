@@ -166,7 +166,7 @@ func boltTxReadWorkload(name string, quota int) Workload {
 		// answered with SUCCESS and the one record must hold 1.
 		Setup: func(_ string) (Fixture, error) {
 			srv, err := sim.NewSimServerTxRegistry(
-				sim.SimEngineForServer(),
+				nil,
 				clock.Real(), // listener clock
 				clock.Real(), // server clock
 				0,            // maxTxIdle: take the default

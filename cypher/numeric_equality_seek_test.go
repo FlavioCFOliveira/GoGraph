@@ -34,8 +34,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedNumericSeekGraph builds the fixture. The label population must clear
@@ -49,7 +48,7 @@ import (
 //   - 2^53, 2^53+1 and 2^53+2, which all collide in float64 space
 func seedNumericSeekGraph(t *testing.T, withIndex bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	run := func(q string) {

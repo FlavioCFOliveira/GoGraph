@@ -12,10 +12,10 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,11 +26,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // init registers boltboom() on the default function registry (the registry the
@@ -43,22 +41,24 @@ func init() {
 	})
 }
 
-// newWALEngine builds a WAL-backed Cypher engine over a fresh directed graph in
-// a temp dir. The WAL writer is closed on test cleanup.
+// newWALEngine builds a Cypher engine over a fresh WAL-backed paged store in a
+// temp dir. The engine and the store are closed on test cleanup.
 func newWALEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
+	o, err := store.OpenCtx(context.Background(), t.TempDir(), store.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
 	})
-	return cypher.NewEngineWithStore(store)
+	if err != nil {
+		t.Fatalf("store.OpenCtx: %v", err)
+	}
+	eng := cypher.NewEngineWithOpened(o)
+	t.Cleanup(func() {
+		if err := errors.Join(eng.Close(), o.Close()); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	return eng
 }
 
 // startTestServerWithEngine starts a Server backed by eng on a random port,

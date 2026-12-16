@@ -33,9 +33,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // snapshotDiffFixture is the write script both arms replay. It is deliberately
@@ -65,8 +63,7 @@ var snapshotDiffFixture = []string{
 // snapshotDiffEngine builds one arm.
 func snapshotDiffEngine(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	if _, err := eng.RunInTx(ctx, "CREATE INDEX FOR (n:Person) ON (n.age)", nil); err != nil {

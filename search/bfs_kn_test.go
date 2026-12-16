@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -21,18 +21,19 @@ func TestBFS_CompleteGraph_AllAtDepthOne(t *testing.T) {
 		t.Run("n="+itoa(n), func(t *testing.T) {
 			t.Parallel()
 			g, err := shapegen.Complete(n, false).Build(defaultCfg())
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a)
-			srcID, ok := a.Mapper().Lookup(0)
+			a := lpgtest.Project(t, g)
+			c := a.CSR
+			srcID, ok := a.Lookup(0)
 			if !ok {
 				t.Fatalf("key 0 not found in mapper")
 			}
 			dist := make(map[int]int, n)
 			BFS(c, srcID, func(node graph.NodeID, d int) bool {
-				v, vok := a.Mapper().Resolve(node)
+				v, vok := a.Resolve(node)
 				if !vok {
 					t.Errorf("resolve failed for NodeID %d", node)
 					return false

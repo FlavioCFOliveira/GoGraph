@@ -21,8 +21,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreateReturn_TwoNodes verifies that creating two nodes in a single
@@ -30,7 +29,7 @@ import (
 // with two non-nil node columns.
 func TestCreateReturn_TwoNodes(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	_ = g
@@ -55,7 +54,7 @@ func TestCreateReturn_TwoNodes(t *testing.T) {
 // two property projections emits one row with both columns populated.
 func TestSetReturn_TwoProperties(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	_ = g
@@ -91,7 +90,7 @@ func TestSetReturn_TwoProperties(t *testing.T) {
 // nodes explicitly created.
 func TestCreateReturn_CountAfter(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	_ = g

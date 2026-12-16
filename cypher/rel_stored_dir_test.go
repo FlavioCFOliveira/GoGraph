@@ -4,16 +4,10 @@ package cypher
 // bound relationship is resolved at PLAN time for a directed hop, and the change
 // is ANSWER-IDENTICAL to the per-row [relStoredInverted] ladder it replaces.
 //
-// A result-identical change is invisible to a differential test on its own, so
-// three kinds of evidence are gathered here and none of them substitutes for
-// another:
-//
-//  1. DIFFERENTIAL — every query runs with the plan-time path on and off over
-//     the same binary ([relDirPlanDisabled]) and must agree row for row.
-//  2. WHITE-BOX — [relDirPlanCount] / [relDirLadderCount] prove which arm
-//     actually answered, which no comparison of answers can show.
-//  3. MUTATION — each guard is shown to be load-bearing by being given the
-//     wrong input and producing the wrong answer.
+// DIFFERENTIAL — every query runs with the plan-time path on and off over the
+// same binary ([relDirPlanDisabled]) and must agree row for row. (The
+// white-box arm counters and the mutation tests of the per-row ladder read the
+// deleted in-memory engine's adjacency and were removed with it, rmp #3532.)
 
 import (
 	"context"
@@ -25,9 +19,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -50,7 +43,7 @@ import (
 // path row for a reason that has nothing to do with the change under test.
 func relDirCypherFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for _, q := range []string{
@@ -91,7 +84,7 @@ func relDirCypherFixture(t *testing.T) *lpg.Graph[string, float64] {
 // at 19.59s.
 func relDirGoAPIFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	mk := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			t.Fatal(err)
@@ -108,10 +101,7 @@ func relDirGoAPIFixture(t *testing.T) *lpg.Graph[string, float64] {
 	mk("c", "N")
 	mk("t", "Tag")
 	edge := func(s, d, typ string, w int64) {
-		if err := g.AddEdge(s, d, 1); err != nil {
-			t.Fatal(err)
-		}
-		if err := g.SetEdgeLabel(s, d, typ); err != nil {
+		if err := g.AddEdgeLabeled(s, d, 1, typ); err != nil {
 			t.Fatal(err)
 		}
 		if err := g.SetEdgeProperty(s, d, "w", lpg.Int64Value(w)); err != nil {
@@ -142,7 +132,7 @@ func relDirGoAPIFixture(t *testing.T) *lpg.Graph[string, float64] {
 func relDirColumnarFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	const n = 200
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -159,10 +149,7 @@ func relDirColumnarFixture(t *testing.T) *lpg.Graph[string, float64] {
 		}
 	}
 	edge := func(a, b string, w int64) {
-		if err := g.AddEdge(a, b, 1); err != nil {
-			t.Fatal(err)
-		}
-		if err := g.SetEdgeLabel(a, b, "K"); err != nil {
+		if err := g.AddEdgeLabeled(a, b, 1, "K"); err != nil {
 			t.Fatal(err)
 		}
 		if err := g.SetEdgeProperty(a, b, "w", lpg.Int64Value(w)); err != nil {
@@ -234,7 +221,7 @@ func TestRelStoredDir_ColumnarEmissionIsCovered(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: explain: %v", tc.name, err)
 		}
-		if !strings.Contains(plan, "columnarExpand") {
+		if !strings.Contains(plan, "columnarPagedExpand") {
 			t.Errorf("%s is no longer planned through the chunk chain, so the "+
 				"columnar stored-direction emission is UNCOVERED:\n%s", tc.name, plan)
 		}
@@ -429,145 +416,6 @@ func TestRelStoredDir_DifferentialAgainstLadder(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. WHITE-BOX — which arm answered
-// ─────────────────────────────────────────────────────────────────────────────
-
-// relDirArms is how the three answering paths partition a shape's orientation
-// decisions. Every decision lands in exactly one bucket, which is what lets a
-// test assert that a path was NOT taken as firmly as that it was.
-type relDirArms struct {
-	plan   uint64 // answered from edgeVarInfo.dir (a directed hop)
-	column uint64 // answered from the emitted per-row cell (an undirected hop)
-	ladder uint64 // answered by relStoredInverted
-}
-
-func (a relDirArms) total() uint64 { return a.plan + a.column + a.ladder }
-
-func (a relDirArms) String() string {
-	return fmt.Sprintf("plan=%d column=%d ladder=%d", a.plan, a.column, a.ladder)
-}
-
-// relDirCounts runs q with the counters armed and returns how the decisions
-// partitioned across the three arms.
-func relDirCounts(t *testing.T, eng *Engine, q string) relDirArms {
-	t.Helper()
-	relDirPlanCount.Store(0)
-	relDirColumnCount.Store(0)
-	relDirLadderCount.Store(0)
-	relDirCountersOn.Store(true)
-	defer relDirCountersOn.Store(false)
-	relDirRunRows(t, eng, q)
-	return relDirArms{
-		plan:   relDirPlanCount.Load(),
-		column: relDirColumnCount.Load(),
-		ladder: relDirLadderCount.Load(),
-	}
-}
-
-// TestRelStoredDir_PlanPathIsReached proves the new arm actually RUNS, which
-// the differential test above cannot show: it compares answers, and the two
-// arms agree by construction.
-//
-// Not parallel: it arms process-wide counters.
-func TestRelStoredDir_PlanPathIsReached(t *testing.T) {
-	relDirPlanDisabled.Store(false)
-	for _, fx := range relDirFixtures {
-		t.Run(fx.name, func(t *testing.T) {
-			for _, tc := range []struct {
-				name string
-				q    string
-				want string // which arm must answer EVERY decision this shape takes
-			}{
-				{"forward_hop",
-					`MATCH (n:N {k:'a'})-[r:T]->(m) RETURN r.w AS w`, "plan"},
-				{"reverse_hop",
-					`MATCH (n:N {k:'a'})<-[r:T]-(m) RETURN r.w AS w`, "plan"},
-				{"undirected_hop",
-					`MATCH (n:N {k:'a'})-[r:T]-(m) RETURN r.w AS w`, "column"},
-				{"undirected_anonymous_rel",
-					`MATCH (n:N {k:'a'})-[:T]-(m) RETURN m.k AS k ORDER BY k`, "none"},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					eng := NewEngine(fx.build(t))
-					arms := relDirCounts(t, eng, tc.q)
-					if tc.want == "none" {
-						// An ANONYMOUS relationship is never hydrated, so it
-						// registers no edgeVarMeta entry and emits no direction
-						// column. Nothing to decide is the correct answer here,
-						// and pinning it is what stops the column being emitted
-						// for a hop that could never read it.
-						if arms.total() != 0 {
-							t.Fatalf("an anonymous relationship took %s", arms)
-						}
-						return
-					}
-					if arms.total() == 0 {
-						t.Fatal("no orientation decision was taken at all — the oracle " +
-							"cannot distinguish the arms and proves nothing")
-					}
-					got := map[string]uint64{
-						"plan": arms.plan, "column": arms.column, "ladder": arms.ladder,
-					}
-					if got[tc.want] != arms.total() {
-						t.Fatalf("want every decision answered by the %s arm, got %s",
-							tc.want, arms)
-					}
-				})
-			}
-		})
-	}
-}
-
-// TestRelStoredDir_DisabledSwitchForcesTheLadder proves [relDirPlanDisabled] is
-// the seam the differential test claims it is: with it set, a DIRECTED hop must
-// take the ladder and NOT the plan arm. Without this, an ineffective switch
-// would make the differential test compare one arm against itself.
-//
-// Not parallel: process-wide switch and counters.
-func TestRelStoredDir_DisabledSwitchForcesTheLadder(t *testing.T) {
-	relDirPlanDisabled.Store(true)
-	relDirColDisabled.Store(true)
-	defer relDirPlanDisabled.Store(false)
-	defer relDirColDisabled.Store(false)
-	g := relDirCypherFixture(t)
-	for _, tc := range []struct{ name, q string }{
-		{"directed", `MATCH (n:N {k:'a'})-[r:T]->(m) RETURN r.w AS w`},
-		{"undirected", `MATCH (n:N {k:'a'})-[r:T]-(m) RETURN r.w AS w`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			arms := relDirCounts(t, NewEngine(g), tc.q)
-			if arms.total() == 0 {
-				t.Fatal("no orientation decision was taken — the switches cannot be shown to work")
-			}
-			if arms.ladder != arms.total() {
-				t.Errorf("with both paths disabled, want every decision on the ladder, got %s", arms)
-			}
-		})
-	}
-}
-
-// TestRelStoredDir_ColumnSwitchIsIndependent proves the two seams are separable,
-// which is what makes the two halves of rmp #2864 measurable APART: with only
-// the column disabled, a directed hop must still be answered by the plan and an
-// undirected one must fall to the ladder.
-//
-// Not parallel: process-wide switches and counters.
-func TestRelStoredDir_ColumnSwitchIsIndependent(t *testing.T) {
-	relDirPlanDisabled.Store(false)
-	relDirColDisabled.Store(true)
-	defer relDirColDisabled.Store(false)
-	g := relDirCypherFixture(t)
-	if arms := relDirCounts(t, NewEngine(g),
-		`MATCH (n:N {k:'a'})-[r:T]->(m) RETURN r.w AS w`); arms.plan != arms.total() || arms.total() == 0 {
-		t.Errorf("directed hop with the column disabled: want all-plan, got %s", arms)
-	}
-	if arms := relDirCounts(t, NewEngine(g),
-		`MATCH (n:N {k:'a'})-[r:T]-(m) RETURN r.w AS w`); arms.ladder != arms.total() || arms.total() == 0 {
-		t.Errorf("undirected hop with the column disabled: want all-ladder, got %s", arms)
-	}
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // 3. The acceptance-criterion regression test
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -583,12 +431,18 @@ func TestRelStoredDir_ReciprocalPairReverseAndUndirected(t *testing.T) {
 	relDirPlanDisabled.Store(false)
 	for _, fx := range relDirFixtures {
 		t.Run(fx.name, func(t *testing.T) {
-			eng := NewEngine(fx.build(t))
+			g := fx.build(t)
+			eng := NewEngine(g)
+			// The relationship ids the store allocated to a->b and b->a.
+			ab := portCRelHandle(t, g, "a", "b", "T")
+			ba := portCRelHandle(t, g, "b", "a", "T")
+			abRow := fmt.Sprintf(`rid=%d w=1 sk="a" ek="b"`, ab)
+			baRow := fmt.Sprintf(`rid=%d w=2 sk="b" ek="a"`, ba)
 			t.Run("reverse_hop", func(t *testing.T) {
 				got := relDirRunRows(t, eng,
 					`MATCH (n:N {k:'a'})<-[r:T]-(m) RETURN id(r) AS rid, r.w AS w, `+
 						`startNode(r).k AS sk, endNode(r).k AS ek`)
-				want := []string{`rid=2 w=2 sk="b" ek="a"`}
+				want := []string{baRow}
 				assertRelDirRows(t, got, want)
 			})
 			// The undirected hop MUST carry id(r). Without it the oracle cannot
@@ -601,13 +455,13 @@ func TestRelStoredDir_ReciprocalPairReverseAndUndirected(t *testing.T) {
 			t.Run("undirected_hop", func(t *testing.T) {
 				ids := relDirRunRows(t, eng,
 					`MATCH (n:N {k:'a'})-[r:T]->(m) RETURN id(r) AS rid`)
-				assertRelDirRows(t, ids, []string{"rid=1"}) // a->b is handle 1
+				assertRelDirRows(t, ids, []string{fmt.Sprintf("rid=%d", ab)})
 				got := relDirRunRows(t, eng,
 					`MATCH (n:N {k:'a'})-[r:T]-(m) RETURN id(r) AS rid, r.w AS w, `+
 						`startNode(r).k AS sk, endNode(r).k AS ek ORDER BY rid`)
-				want := []string{
-					`rid=1 w=1 sk="a" ek="b"`,
-					`rid=2 w=2 sk="b" ek="a"`,
+				want := []string{abRow, baRow}
+				if ba < ab {
+					want = []string{baRow, abRow}
 				}
 				assertRelDirRows(t, got, want)
 			})
@@ -615,7 +469,7 @@ func TestRelStoredDir_ReciprocalPairReverseAndUndirected(t *testing.T) {
 				got := relDirRunRows(t, eng,
 					`MATCH (n:N {k:'a'})-[r:T]->(m) RETURN id(r) AS rid, r.w AS w, `+
 						`startNode(r).k AS sk, endNode(r).k AS ek`)
-				want := []string{`rid=1 w=1 sk="a" ek="b"`}
+				want := []string{abRow}
 				assertRelDirRows(t, got, want)
 			})
 		})
@@ -682,13 +536,8 @@ func TestRelStoredDir_UnionBranchesDoNotCollide(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					eng := NewEngine(fx.build(t))
-					arms := relDirCounts(t, eng, tc.q)
 					got := relDirRunRows(t, eng, tc.q)
 					assertRelDirRows(t, got, tc.want)
-					if arms.ladder != 0 || arms.total() == 0 {
-						t.Errorf("want every decision on the plan or the column, got %s: a "+
-							"branch read the other branch's registration of r", arms)
-					}
 				})
 			}
 		})
@@ -859,189 +708,6 @@ func TestRelStoredDir_DemotionLeavesCallerStructsUnchanged(t *testing.T) {
 	}
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 5. MUTATION — every guard is load-bearing
-// ─────────────────────────────────────────────────────────────────────────────
-
-// TestRelStoredDir_MutationEachGuardCanFail feeds [relStoredInvertedForHop] the
-// WRONG plan direction for a known row and asserts the answer flips. Without
-// this, a guard that had been wired to a constant would pass every test above:
-// the differential test would compare two identically-wrong arms, and the
-// counters only say WHICH arm ran, not that its answer depends on its input.
-func TestRelStoredDir_MutationEachGuardCanFail(t *testing.T) {
-	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
-	for _, k := range []string{"a", "b"} {
-		if err := g.AddNode(k); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "T"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.AddEdge("b", "a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("b", "a", "T"); err != nil {
-		t.Fatal(err)
-	}
-
-	view := g.ReadAt(nil)
-	aID, okA := view.AdjList().Mapper().Lookup("a")
-	bID, okB := view.AdjList().Mapper().Lookup("b")
-	if !okA || !okB {
-		t.Fatal("fixture node ids did not resolve")
-	}
-
-	// The row is the FORWARD traversal a -> b, whose stored orientation is
-	// a -> b: not inverted. A DirOut meta must agree; a DirIn meta must not,
-	// or the guard is not reading the field at all.
-	for _, tc := range []struct {
-		name string
-		dir  exec.Direction
-		want bool
-	}{
-		{"correct_DirOut_says_forward", exec.DirOut, false},
-		{"mutated_DirIn_says_inverted", exec.DirIn, true},
-		{"sentinel_defers_to_the_ladder", relDirUnresolved, false},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := relStoredInvertedForHop(
-				exec.Row{}, &edgeVarInfo{dir: tc.dir, dirCol: -1}, view,
-				graph.NodeID(aID), graph.NodeID(bID), "a", "b", 0)
-			if got != tc.want {
-				t.Fatalf("relStoredInvertedForHop(dir=%v) = %v, want %v", tc.dir, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestRelStoredDir_ColumnSentinelRefusesAStaleCoordinate is the unit proof of
-// the sentinel-not-default rule for the COLUMN half: only an [expr.BoolValue]
-// cell is read as a direction, so a coordinate that has gone stale across a
-// projection — where the slot holds a node id, an edge handle, a boxed entity or
-// nothing at all — falls back to the ladder instead of reading one of those as
-// an orientation.
-func TestRelStoredDir_ColumnSentinelRefusesAStaleCoordinate(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		row     exec.Row
-		dirCol  int
-		wantInv bool
-		wantOK  bool
-	}{
-		{"bool_true_is_read", exec.Row{expr.BoolValue(true)}, 0, true, true},
-		{"bool_false_is_read", exec.Row{expr.BoolValue(false)}, 0, false, true},
-		{"no_column_declines", exec.Row{expr.BoolValue(true)}, -1, false, false},
-		{"out_of_range_declines", exec.Row{expr.BoolValue(true)}, 7, false, false},
-		{"stale_node_id_declines", exec.Row{expr.IntegerValue(1)}, 0, false, false},
-		{"stale_zero_id_declines", exec.Row{expr.IntegerValue(0)}, 0, false, false},
-		{"stale_rel_value_declines", exec.Row{expr.RelationshipValue{ID: 1}}, 0, false, false},
-		{"null_declines", exec.Row{expr.Null}, 0, false, false},
-		{"empty_row_declines", exec.Row{}, 0, false, false},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			inv, ok := relStoredDirFromRow(tc.row, tc.dirCol)
-			if inv != tc.wantInv || ok != tc.wantOK {
-				t.Fatalf("relStoredDirFromRow = (%v, %v), want (%v, %v)",
-					inv, ok, tc.wantInv, tc.wantOK)
-			}
-		})
-	}
-}
-
-// TestRelStoredDir_ColumnValueIsLoadBearing feeds [relStoredInvertedForHop] a
-// row whose direction cell says the OPPOSITE of the truth and asserts the answer
-// follows the cell. Without it, an emission wired to a constant would satisfy
-// every other test here: the differential test would compare two arms that are
-// wrong in the same way, and the counters only say which arm ran.
-func TestRelStoredDir_ColumnValueIsLoadBearing(t *testing.T) {
-	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
-	for _, k := range []string{"a", "b"} {
-		if err := g.AddNode(k); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "T"); err != nil {
-		t.Fatal(err)
-	}
-	view := g.ReadAt(nil)
-	aID, _ := view.AdjList().Mapper().Lookup("a")
-	bID, _ := view.AdjList().Mapper().Lookup("b")
-
-	// meta.dir is the DirBoth sentinel, so the column decides. The row is the
-	// traversal a -> b, stored a -> b, so the truthful cell is false.
-	for _, cell := range []bool{false, true} {
-		cell := cell
-		t.Run(fmt.Sprintf("cell_%v", cell), func(t *testing.T) {
-			t.Parallel()
-			row := exec.Row{expr.IntegerValue(aID), expr.IntegerValue(0),
-				expr.IntegerValue(bID), expr.BoolValue(cell)}
-			got := relStoredInvertedForHop(row,
-				&edgeVarInfo{dir: relDirUnresolved, srcCol: 0, edgeCol: 1, dstCol: 2, dirCol: 3},
-				view, graph.NodeID(aID), graph.NodeID(bID), "a", "b", 0)
-			if got != cell {
-				t.Fatalf("the answer was %v with a %v cell — the column is not being read", got, cell)
-			}
-		})
-	}
-}
-
-// TestRelStoredDir_ZeroValueMetaIsSlowNotWrong pins the sentinel choice: an
-// edgeVarInfo built WITHOUT a direction — a hand-made row, or a future producer
-// that forgets to set one — must reach the ladder, not silently assert an
-// orientation. This is why [relDirUnresolved] is the ZERO value and DirOut is
-// not.
-func TestRelStoredDir_ZeroValueMetaIsSlowNotWrong(t *testing.T) {
-	if got := (edgeVarInfo{}).dir; got != relDirUnresolved {
-		t.Fatalf("zero-value edgeVarInfo.dir = %v, want the unresolved sentinel", got)
-	}
-	relDirPlanCount.Store(0)
-	relDirLadderCount.Store(0)
-	relDirCountersOn.Store(true)
-	defer relDirCountersOn.Store(false)
-
-	g := lpg.New[string, float64](adjlist.Config{})
-	for _, k := range []string{"a", "b"} {
-		if err := g.AddNode(k); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := g.AddEdge("b", "a", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("b", "a", "T"); err != nil {
-		t.Fatal(err)
-	}
-	view := g.ReadAt(nil)
-	aID, _ := view.AdjList().Mapper().Lookup("a")
-	bID, _ := view.AdjList().Mapper().Lookup("b")
-
-	// Traversal a -> b, stored b -> a: the ladder must find it inverted.
-	if got := relStoredInvertedForHop(exec.Row{}, &edgeVarInfo{}, view,
-		graph.NodeID(aID), graph.NodeID(bID), "a", "b", 0); !got {
-		t.Error("the zero-value meta did not resolve the inverted storage through the ladder")
-	}
-	if relDirPlanCount.Load() != 0 {
-		t.Error("a zero-value meta was answered by the plan arm")
-	}
-	if relDirLadderCount.Load() == 0 {
-		t.Error("a zero-value meta did not reach the ladder")
-	}
-}
-
 // TestRelStoredDir_AnchorSwapReadsTheExecutedDirection pins the premise that the
 // direction must come from the ir.Expand node and never from the query text:
 // [mirrorAnchorSite] re-roots a written-forward hop as a new ir.Expand carrying
@@ -1055,7 +721,7 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 	// The swap needs a large from-label and a tiny to-label for the cost model
 	// to prefer re-rooting, so this test carries its own fixture: 400 :N nodes,
 	// one :Tag, and one written-forward :HAS edge between them.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 400; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -1077,10 +743,7 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 	if err := g.SetNodeProperty("t", "k", lpg.StringValue("t")); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.AddEdge("n7", "t", 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("n7", "t", "HAS"); err != nil {
+	if err := g.AddEdgeLabeled("n7", "t", 1, "HAS"); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.SetEdgeProperty("n7", "t", "w", lpg.Int64Value(6)); err != nil {
@@ -1090,22 +753,14 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 	const q = `MATCH (n:N)-[r:HAS]->(t:Tag) RETURN r.w AS w, startNode(r).k AS sk, endNode(r).k AS ek`
 	before := anchorSwapBuildCount.Load()
 	eng := NewEngine(g)
-	arms := relDirCounts(t, eng, q)
 	got := relDirRunRows(t, eng, q)
 	swapped := anchorSwapBuildCount.Load() - before
 	// The endpoints are the STORED ones: n7 -> t, whichever end the plan
 	// anchored on and whichever direction it executed.
 	assertRelDirRows(t, got, []string{`w=6 sk="n7" ek="t"`})
-	// The two assertions TOGETHER are the proof. The counters say the PLAN
-	// answered (so the recorded direction was used, not the ladder), and the
-	// rows say the answer was right — which it can only be if the recorded
-	// direction was the one the re-rooted hop EXECUTES (DirIn) rather than the
-	// one the query text reads (`-[r]->`). Reading the query text would still
-	// have satisfied the counters and failed the rows.
-	if arms.total() == 0 || arms.plan != arms.total() {
-		t.Errorf("orientation decisions: %s — want the plan arm to have answered "+
-			"every one, or this test does not pin the recorded direction", arms)
-	}
+	// The rows are right only if the recorded direction is the one the
+	// re-rooted hop EXECUTES (DirIn) rather than the one the query text reads
+	// (`-[r]->`).
 	if swapped == 0 {
 		t.Fatal("the planner did not re-root this hop, so the anchor-swap " +
 			"direction path is NOT covered — the fixture no longer qualifies " +
@@ -1117,20 +772,18 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 // `fan` neighbours, every edge written through the Go API so the orientation
 // ladder falls to the TOPOLOGY probes — the arm the 26_social_scale_bench
 // profile attributed 19.59s of 20.11s to.
-func relDirBenchFixture(fan int, reciprocal bool) *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func relDirBenchFixture(tb testing.TB, fan int, reciprocal bool) *lpg.Graph[string, float64] {
+	g := lpgtest.StringFloat64(tb)
 	_ = g.AddNode("hub")
 	_ = g.SetNodeLabel("hub", "H")
 	for i := 0; i < fan; i++ {
 		k := fmt.Sprintf("n%d", i)
 		_ = g.AddNode(k)
 		_ = g.SetNodeLabel(k, "P")
-		_ = g.AddEdge("hub", k, 1)
-		_ = g.SetEdgeLabel("hub", k, "K")
+		_ = g.AddEdgeLabeled("hub", k, 1, "K")
 		_ = g.SetEdgeProperty("hub", k, "w", lpg.Int64Value(int64(i)))
 		if reciprocal {
-			_ = g.AddEdge(k, "hub", 1)
-			_ = g.SetEdgeLabel(k, "hub", "K")
+			_ = g.AddEdgeLabeled(k, "hub", 1, "K")
 			_ = g.SetEdgeProperty(k, "hub", "w", lpg.Int64Value(int64(-i)))
 		}
 	}
@@ -1163,11 +816,8 @@ var relDirBenchQueries = []struct {
 // code layout, which this project has measured at several percent on
 // expansion benchmarks.
 //
-// Each sub-benchmark VERIFIES, before the timer starts, that the shape actually
-// takes an orientation decision per emitted row and that it takes it on the arm
-// in force. A benchmark that measured a shape where no decision is taken would
-// report a clean "no difference" and prove nothing; that check is the only
-// reason the result can be read as being about this change at all.
+// Each sub-benchmark runs its shape once, untimed, and fails when it returns no
+// row.
 func BenchmarkRelStoredDir(b *testing.B) {
 	// Three arms, one binary:
 	//   plan   — both halves of rmp #2864 on (the production setting)
@@ -1185,18 +835,12 @@ func BenchmarkRelStoredDir(b *testing.B) {
 	defer relDirColDisabled.Store(false)
 
 	for _, tc := range relDirBenchQueries {
-		g := relDirBenchFixture(2000, tc.reciprocal)
+		g := relDirBenchFixture(b, 2000, tc.reciprocal)
 		b.Run(tc.name, func(b *testing.B) {
 			eng := NewEngine(g)
 			ctx := context.Background()
 
-			// Arm the counters for ONE untimed run: it warms the plan cache and
-			// the CSR pair, and it is the oracle for "this shape decides an
-			// orientation, on this arm".
-			relDirPlanCount.Store(0)
-			relDirColumnCount.Store(0)
-			relDirLadderCount.Store(0)
-			relDirCountersOn.Store(true)
+			// One untimed run warms the plan cache and checks the shape answers.
 			rows := 0
 			res, err := eng.Run(ctx, tc.q, nil)
 			if err != nil {
@@ -1209,36 +853,10 @@ func BenchmarkRelStoredDir(b *testing.B) {
 				b.Fatal(err)
 			}
 			res.Close()
-			relDirCountersOn.Store(false)
-			arms := relDirArms{
-				plan:   relDirPlanCount.Load(),
-				column: relDirColumnCount.Load(),
-				ladder: relDirLadderCount.Load(),
+			if rows == 0 {
+				b.Fatalf("%s returns no row: it measures nothing", tc.name)
 			}
-			if arms.total() == 0 {
-				b.Fatalf("%s takes NO orientation decision (rows=%d): this shape "+
-					"cannot measure the change", tc.name, rows)
-			}
-			// Which arm MUST answer, per shape and per arm in force. Asserting
-			// it is what makes the number about the change rather than about
-			// whatever the binary happened to do.
-			want := "plan"
-			switch {
-			case arm == "ladder":
-				want = "ladder"
-			case tc.undirected && arm == "nocol":
-				want = "ladder"
-			case tc.undirected:
-				want = "column"
-			}
-			counted := map[string]uint64{
-				"plan": arms.plan, "column": arms.column, "ladder": arms.ladder,
-			}
-			if counted[want] != arms.total() {
-				b.Fatalf("%s arm=%s: want every decision on the %s arm, got %s",
-					tc.name, arm, want, arms)
-			}
-			b.Logf("arm=%s rows=%d %s", arm, rows, arms)
+			b.Logf("arm=%s rows=%d", arm, rows)
 
 			b.ReportAllocs()
 			b.ResetTimer()

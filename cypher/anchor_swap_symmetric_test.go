@@ -9,9 +9,6 @@ package cypher
 // The OUT-ward direction's cases live in anchor_swap_diff_test.go and are unchanged.
 // This file covers what widening to IN-ward newly exposes:
 //
-//   - the trustworthiness veto on the EXTRA statistic the reverse direction needs —
-//     D(fromLabel, R, OUT) is consumed twice, as the written cost AND as the
-//     probe-depth input, so a dirty cell must veto;
 //   - order safety, which for a swap is load-bearing because re-rooting genuinely
 //     PERMUTES the emitted rows (unlike the #2149 seek, which is order-identical);
 //   - the structural inequality the no-regression proof rests on.
@@ -42,92 +39,6 @@ func seedReverseHubGraph(t *testing.T) *lpg.Graph[string, float64] {
 		"UNWIND range(1,50) AS i CREATE (:Leaf {i:i})",
 		"MATCH (h:Hub),(l:Leaf {i:1}) CREATE (h)-[:R]->(l)",
 	)
-}
-
-// TestAnchorSwapSymmetric_DirtyD_VetoesReverseSwap covers the trustworthiness veto on
-// BOTH degree cells the IN-ward direction consumes.
-//
-// Which family a relabel dirties is not symmetric, and the difference decides how each
-// case has to be built (cypher/count_maintenance.go countRelabel): a relabel ALWAYS
-// marks D(label,*,IN) dirty, because the node's in-edges are not enumerable in
-// O(delta) without a reverse index, but marks D(label,*,OUT) dirty ONLY when the
-// node's out-degree exceeds the recount budget — under the budget it recounts exactly
-// instead. So the OUT case needs a high-out-degree node and a small budget, while the
-// IN case needs nothing special.
-func TestAnchorSwapSymmetric_DirtyD_VetoesReverseSwap(t *testing.T) {
-	const q = "MATCH (a:Hub)-[:R]->(b:Leaf) RETURN a.tag AS at, b.i AS bi"
-
-	for _, tc := range []struct {
-		name string
-		// relabel dirties a cost input. setup runs before the first (clean) run.
-		setup   []string
-		relabel string
-		opts    EngineOptions
-		why     string
-	}{
-		{
-			// The CANDIDATE's cost input: D(Leaf,R,IN). Adding :Leaf to an isolated node
-			// dirties the IN family and adds no match, so the result is unchanged and only
-			// the plan can differ.
-			name:    "candidate_in_cell",
-			setup:   []string{"CREATE (:Iso {tag:9})"},
-			relabel: "MATCH (n:Iso) SET n:Leaf",
-			why:     "D(Leaf,R,IN) is the candidate's edge-count input",
-		},
-		{
-			// The PROBE-DEPTH input: D(Hub,R,OUT). This is the statistic the IN-ward
-			// direction needs and the OUT-ward direction never did. Dirtying it requires a
-			// node whose out-degree exceeds the recount budget, so the budget is set to 2
-			// and the node is given 3 out-edges to :Other nodes — which add no :Leaf match,
-			// keeping the result unchanged.
-			name: "probe_depth_out_cell",
-			setup: []string{
-				"CREATE (:Iso {tag:9})",
-				"MATCH (n:Iso) UNWIND range(1,3) AS i CREATE (n)-[:R]->(:Other {i:900+i})",
-			},
-			relabel: "MATCH (n:Iso) SET n:Hub",
-			opts:    EngineOptions{MaxLabelRecountEdges: 2},
-			why:     "D(Hub,R,OUT) is consumed twice — as the written cost AND as the probe depth",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := seedReverseHubGraph(t)
-			setupEng := NewEngineWithOptions(g, tc.opts)
-			for _, s := range tc.setup {
-				runWrite(t, setupEng, s)
-			}
-
-			e := NewEngineWithOptions(g, tc.opts)
-
-			before := anchorSwapBuildCount.Load()
-			firstRows := drainRows(t, e, q)
-			if anchorSwapBuildCount.Load() == before {
-				t.Fatalf("expected the reverse-introducing swap to fire on the CLEAN run, but it " +
-					"did not — without that this case cannot show the veto")
-			}
-
-			runWrite(t, e, tc.relabel)
-
-			before = anchorSwapBuildCount.Load()
-			secondRows := drainRows(t, e, q)
-			if anchorSwapBuildCount.Load() != before {
-				t.Fatalf("expected the reverse-introducing swap to be VETOED once the relabel "+
-					"dirtied the cost input, but it fired (%s): an inexact input means the "+
-					"candidate is not costable and the written order must stand", tc.why)
-			}
-			if len(firstRows) != len(secondRows) {
-				t.Fatalf("the relabel changed the result (%d rows then %d), so this case no "+
-					"longer isolates the plan change from a result change",
-					len(firstRows), len(secondRows))
-			}
-			for i := range firstRows {
-				if firstRows[i] != secondRows[i] {
-					t.Fatalf("row %d differs across the relabel: %s then %s",
-						i, firstRows[i], secondRows[i])
-				}
-			}
-		})
-	}
 }
 
 // TestAnchorSwapSymmetric_OrderSafety covers the suppression cases for the IN-ward

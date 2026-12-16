@@ -323,7 +323,23 @@ func (op *subqueryApply) compile(slots []expr.Value) error {
 	if op.exists {
 		kind = "EXISTS"
 	}
-	cs, err := resolveSubqueryEvaluator(op.subEval).compileSubASTVars(op.body, names, !op.exists)
+	// The binding program classifies every slot: a scalar column passes through
+	// populateRowCtx unchanged, and the inner build must keep it a scalar too
+	// (rmp #3532, FINDING 5773). Every other plain variable here is a node bound
+	// by its raw id (nodeRefOnly), which no value test could tell from a number.
+	vars := op.bp.resolved()
+	slotOf := make([]int, len(names))
+	scalar := make([]bool, len(names))
+	for i, name := range names {
+		for j := range walk {
+			if walk[j].name == name {
+				slotOf[i] = j
+				scalar[i] = j < len(vars) && vars[j].kind&bindScalarPassThrough != 0
+				break
+			}
+		}
+	}
+	cs, err := resolveSubqueryEvaluator(op.subEval).compileSubASTVars(op.body, names, scalar, !op.exists)
 	if err != nil {
 		return fmt.Errorf("compile %s subquery: %w", kind, err)
 	}
@@ -331,15 +347,7 @@ func (op *subqueryApply) compile(slots []expr.Value) error {
 		// Unreachable: a UNION body is never lifted.
 		return fmt.Errorf("compile %s subquery: lifted body is not a single pipeline", kind)
 	}
-	op.slotOf = make([]int, len(names))
-	for i, name := range names {
-		for j := range walk {
-			if walk[j].name == name {
-				op.slotOf[i] = j
-				break
-			}
-		}
-	}
+	op.slotOf = slotOf
 	op.cs = cs
 	return nil
 }

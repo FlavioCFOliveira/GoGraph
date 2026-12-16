@@ -6,19 +6,21 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // buildPathCSR builds a directed path P_n via shapegen and returns the CSR.
-func buildPathCSR(tb testing.TB, n int) (*csr.CSR[int64], *adjlist.AdjList[int, int64]) {
+func buildPathCSR(tb testing.TB, n int) (*csr.CSR[int64], *lpgtest.Projection[int, int64]) {
 	tb.Helper()
 	g, err := shapegen.Path(n).Build(adjlist.Config{})
+	lpgtest.Own(tb, g)
 	if err != nil {
 		tb.Fatalf("shapegen.Path(%d): %v", n, err)
 	}
-	a := g.AdjList()
-	return csr.BuildFromAdjList(a), a
+	a := lpgtest.Project(tb, g)
+	return a.CSR, a
 }
 
 // TestDFS_Pn_Short verifies that iterative DFS on directed P_n:
@@ -34,7 +36,7 @@ func TestDFS_Pn_Short(t *testing.T) {
 
 			c, a := buildPathCSR(t, n)
 
-			src, ok := a.Mapper().Lookup(0)
+			src, ok := a.Lookup(0)
 			if !ok {
 				t.Fatal("node 0 not found in mapper")
 			}
@@ -42,7 +44,7 @@ func TestDFS_Pn_Short(t *testing.T) {
 			visited := 0
 			depthOK := true
 			DFS(c, src, func(node graph.NodeID, depth int) bool {
-				key, _ := a.Mapper().Resolve(node)
+				key, _ := a.Resolve(node)
 				if depth != key {
 					depthOK = false
 				}
@@ -69,7 +71,7 @@ func TestDFS_Pn_Soak(t *testing.T) {
 	const n = 1_000_000
 	c, a := buildPathCSR(t, n)
 
-	src, ok := a.Mapper().Lookup(0)
+	src, ok := a.Lookup(0)
 	if !ok {
 		t.Fatal("node 0 not found in mapper")
 	}

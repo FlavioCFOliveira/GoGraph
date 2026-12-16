@@ -1003,7 +1003,7 @@ func TestWireClientBeginExtras_NilExtrasNeedsNoNormalisation(t *testing.T) {
 	// The LIVE half: the argument above is made against the encoder alone, so drive all
 	// three spellings over the genuine wire and require each to open exactly one WRITE
 	// transaction in the server's registry.
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -1059,7 +1059,7 @@ func TestWireClientBeginExtras_NilExtrasNeedsNoNormalisation(t *testing.T) {
 func TestBoltBeginExtras_RouteNamesTheSimListenerNotADefault(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

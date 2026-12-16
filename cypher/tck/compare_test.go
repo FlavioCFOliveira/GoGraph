@@ -133,12 +133,15 @@ func (w *world) whenExecutingQuery(ctx context.Context, query *godog.DocString) 
 			w.result = nil
 		}
 	}()
+	if w.openErr != nil {
+		return w.openErr
+	}
 	// Cancel any previously issued query context so stale goroutines stop.
 	if w.queryCancel != nil {
 		w.queryCancel()
 		w.queryCancel = nil
 	}
-	w.snapshotCounts()
+	w.counters = nil
 	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	w.queryCancel = cancel // stored so result iteration can be aborted
 
@@ -201,6 +204,7 @@ func (w *world) whenExecutingQuery(ctx context.Context, query *godog.DocString) 
 			return nil
 		}
 		w.result = o.res
+		w.counters = o.res.Counters()
 		return nil
 
 	case <-time.After(queryTimeout + queryWedgeGrace):
@@ -564,32 +568,34 @@ func (w *world) sideEffectsTable(_ context.Context, table *godog.Table) error {
 		if _, err := fmt.Sscanf(strings.TrimSpace(row.Cells[1].Value), "%d", &delta); err != nil {
 			continue
 		}
-		// openCypher tracks ADDITIONS and REMOVALS as separate counters,
-		// not net change. Use the per-direction counters maintained by
-		// the LPG so a CREATE+DELETE pair shows up as +1/-1 (and not as
-		// net 0).
-		nodesAdded, nodesRemoved, edgesAdded, edgesRemoved := w.g.SideEffectCounters()
+		// openCypher tracks ADDITIONS and REMOVALS as separate counters, not
+		// net change, and so do the test query's own write effects: a
+		// CREATE+DELETE pair shows up as +1/-1 (and not as net 0).
+		var c exec.QueryCounters
+		if w.counters != nil {
+			c = *w.counters
+		}
 		switch key {
 		case "+nodes":
-			added := int64(nodesAdded - w.nodesAddedBefore)
+			added := c.NodesCreated
 			if added < delta {
 				return fmt.Errorf("side effect +nodes %d: actual additions %d (expected at least %d)",
 					delta, added, delta)
 			}
 		case "+relationships":
-			added := int64(edgesAdded - w.edgesAddedBefore)
+			added := c.RelationshipsCreated
 			if added < delta {
 				return fmt.Errorf("side effect +relationships %d: actual additions %d (expected at least %d)",
 					delta, added, delta)
 			}
 		case "-nodes":
-			removed := int64(nodesRemoved - w.nodesRemovedBefore)
+			removed := c.NodesDeleted
 			if removed < delta {
 				return fmt.Errorf("side effect -nodes %d: actual removals %d (expected at least %d)",
 					delta, removed, delta)
 			}
 		case "-relationships":
-			removed := int64(edgesRemoved - w.edgesRemovedBefore)
+			removed := c.RelationshipsDeleted
 			if removed < delta {
 				return fmt.Errorf("side effect -relationships %d: actual removals %d (expected at least %d)",
 					delta, removed, delta)

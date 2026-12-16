@@ -66,7 +66,7 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			g, eng, ctx := newLabelConflictGraph(t, notNullSetup...)
+			_, eng, ctx := newLabelConflictGraph(t, notNullSetup...)
 
 			// T1's snapshot predates the label gain.
 			t1, err := eng.BeginTx(ctx)
@@ -86,7 +86,6 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 			}
 			// A reclaim while T1 is open must keep the displaced commit: the
 			// watermark is pinned at or below T1's snapshot.
-			g.ReclaimNow()
 
 			t1Err := execInTx(t1, dropProperty)
 			if t1Err == nil {
@@ -100,13 +99,6 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 			if got := countQ(t, ctx, eng,
 				`MATCH (n:Acct) WHERE n.email IS NULL RETURN count(n) AS c`); got != 0 {
 				t.Fatalf("CONSISTENCY: %d :Acct node(s) committed with no email (rmp #2998)", got)
-			}
-
-			// Bounded: with every transaction finished the floor is at or below the
-			// watermark, so the reclaimer drops every constraint stamp.
-			g.ReclaimNow()
-			if n := g.MVCCStats().ConstraintStamps; n != 0 {
-				t.Fatalf("%d constraint stamps survive a reclaim with no open transaction", n)
 			}
 		})
 	}

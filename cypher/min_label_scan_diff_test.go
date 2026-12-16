@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mlNode is one node in a min-label test graph: a unique key property "k" and
@@ -35,7 +35,7 @@ type mlNode struct {
 // deterministic tie-break) by ordering the labels they present.
 func buildMinLabelGraph(t *testing.T, nodes []mlNode) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, n := range nodes {
 		key := fmt.Sprintf("n%d", n.k)
 		if err := g.AddNode(key); err != nil {

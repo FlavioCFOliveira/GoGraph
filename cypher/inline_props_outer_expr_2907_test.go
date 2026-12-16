@@ -37,8 +37,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ipDrivers bind the outer variables every value expression reads: p a list, m
@@ -96,7 +95,7 @@ var ipParams = map[string]expr.Value{"pk": expr.StringValue("a")}
 
 func ipEngine(t *testing.T, indexed bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:O {p: ['a', 'b'], u: 'A', i0: 0, n: 1})`,

@@ -45,8 +45,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // existsWriteBaseSID is the first sid handed to the fixture's :P nodes. The
@@ -60,7 +59,7 @@ const existsWriteBaseSID = 100000
 // fixture itself can never be the source of a missing property or a stray edge.
 func newExistsWriteFixture(t *testing.T, n int) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	for i := range n {
 		q := fmt.Sprintf(`CREATE (:P {sid:%d})`, existsWriteBaseSID+i)

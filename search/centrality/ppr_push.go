@@ -2,10 +2,14 @@ package centrality
 
 import (
 	"context"
+	"fmt"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 
 // PPRPushOptions controls [PersonalisedPushPageRank].
@@ -231,3 +235,266 @@ func compactWorklist(queue []int, qh int) ([]int, int) {
 // install it to assert that the worklist capacity tracks the live
 // frontier rather than the total push count.
 var pprWorklistObserver func(qlen, qcap int)
+
+// pprNode is the push state of one node touched by
+// [PersonalisedPushPageRankSource].
+type pprNode struct {
+	rank, res float64
+	deg       uint64
+	degKnown  bool
+	inQ       bool
+}
+
+// pprChunk is the reservation granularity of [pprBudget].
+const pprChunk = 64 << 10
+
+// pprBudget charges the push state to a memtrack account before it grows, in
+// [pprChunk] steps falling back to the exact deficit, and returns everything
+// on release. It mirrors the state accounting of the search package's source
+// entry points (D11a). Owned by one call.
+type pprBudget struct {
+	acct       *memtrack.Account
+	held, used int64
+}
+
+func (b *pprBudget) charge(n int64) error {
+	need := b.used + n - b.held
+	if need > 0 {
+		step := max(need, pprChunk)
+		if err := b.acct.Reserve(step); err != nil {
+			if step == need {
+				return fmt.Errorf("centrality: push state: %w", err)
+			}
+			if err := b.acct.Reserve(need); err != nil {
+				return fmt.Errorf("centrality: push state: %w", err)
+			}
+			step = need
+		}
+		b.held += step
+	}
+	b.used += n
+	return nil
+}
+
+func (b *pprBudget) release() {
+	if b.held > 0 {
+		b.acct.Release(b.held)
+	}
+	b.held, b.used = 0, 0
+}
+
+// PersonalisedPushPageRankSource is [PersonalisedPushPageRankCtx] over a
+// search.AdjacencySource: the Andersen-Chung-Lang local push seeded at src over
+// s's out-arcs, with the same options, defaults, dangling-node teleport and
+// MaxSteps contract. It returns the rank of every node that received rank, in
+// a map sized by the push's reach rather than by the id space (an absent node
+// has rank 0); nil when src is absent from s.
+//
+// Out-degrees are read from s once per node the push touches and cached. The
+// per-node state, the worklist and the neighbour buffer are charged to budget
+// before they grow; a refusal returns an error wrapping
+// memtrack.ErrPoolExhausted. Everything charged is released on return; the
+// returned map is charged before it is built and is then the caller's. A nil budget
+// returns search.ErrNoBudget. ctx is checked every 4096 pops and bounds the
+// reads.
+//
+// Concurrency: PersonalisedPushPageRankSource owns s for its duration.
+func PersonalisedPushPageRankSource[W any](ctx context.Context, s search.AdjacencySource[W], src graph.NodeID,
+	opts PPRPushOptions, budget *memtrack.Account) (map[graph.NodeID]float64, error) {
+	defer metrics.Time("search.centrality.PersonalisedPushPageRankSource").Stop()
+	if budget == nil {
+		return nil, search.ErrNoBudget
+	}
+	if hasInvalidFloat(opts.Damping, opts.Epsilon) ||
+		(opts.Damping != 0 && (opts.Damping <= 0 || opts.Damping >= 1)) || opts.Epsilon < 0 {
+		metrics.IncCounter("search.centrality.PersonalisedPushPageRankSource.errors", 1)
+		return nil, ErrInvalidInput
+	}
+	if opts.Damping == 0 {
+		opts.Damping = 0.85
+	}
+	if opts.Epsilon == 0 {
+		opts.Epsilon = 1e-6
+	}
+	if opts.MaxSteps <= 0 {
+		opts.MaxSteps = 10_000_000
+	}
+	b := pprBudget{acct: budget}
+	defer b.release()
+	rank, err := pprSourceCore(ctx, s, src, opts, &b)
+	if err != nil {
+		metrics.IncCounter("search.centrality.PersonalisedPushPageRankSource.errors", 1)
+	}
+	return rank, err
+}
+
+// pprSourceCore is the body of [PersonalisedPushPageRankSource]. On
+// [ErrMaxStepsExceeded] it returns the partial rank with the error, as the
+// CSR variant does.
+func pprSourceCore[W any](ctx context.Context, s search.AdjacencySource[W], src graph.NodeID,
+	opts PPRPushOptions, b *pprBudget) (map[graph.NodeID]float64, error) {
+	ok, err := s.Has(ctx, src)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var pn pprNode
+	unitM := 2 * int64(unsafe.Sizeof(graph.NodeID(0))+unsafe.Sizeof(pn)+1)
+	unitN := 2 * int64(unsafe.Sizeof(graph.NodeID(0)))
+	var peakQ, peakBuf int
+	admit := func(n int, peak *int, unit int64) error {
+		if n <= *peak {
+			return nil
+		}
+		if err := b.charge(int64(n-*peak) * unit); err != nil {
+			return err
+		}
+		*peak = n
+		return nil
+	}
+
+	state := make(map[graph.NodeID]*pprNode)
+	// node returns the state of id, creating (and charging) it on first touch.
+	node := func(id graph.NodeID) (*pprNode, error) {
+		if st, ok := state[id]; ok {
+			return st, nil
+		}
+		if err := b.charge(unitM); err != nil {
+			return nil, err
+		}
+		st := &pprNode{}
+		state[id] = st
+		return st, nil
+	}
+	// degree returns id's out-degree, counting its arcs on first use. It must
+	// not run while another iteration of s is open.
+	degree := func(st *pprNode, id graph.NodeID) (uint64, error) {
+		if st.degKnown {
+			return st.deg, nil
+		}
+		var n uint64
+		for range s.Out(ctx, id) {
+			n++
+		}
+		if err := s.Err(); err != nil {
+			return 0, err
+		}
+		st.deg, st.degKnown = n, true
+		return n, nil
+	}
+	var queue []graph.NodeID
+	qh := 0
+	enqueueIfHot := func(id graph.NodeID) error {
+		st, err := node(id)
+		if err != nil || st.inQ {
+			return err
+		}
+		deg, err := degree(st, id)
+		if err != nil {
+			return err
+		}
+		hot := st.res >= opts.Epsilon
+		if deg > 0 {
+			hot = st.res/float64(deg) >= opts.Epsilon
+		}
+		if !hot {
+			return nil
+		}
+		if err := admit(len(queue)+1, &peakQ, unitN); err != nil {
+			return err
+		}
+		queue = append(queue, id)
+		st.inQ = true
+		return nil
+	}
+
+	srcSt, err := node(src)
+	if err != nil {
+		return nil, err
+	}
+	srcSt.res = 1
+	if err := admit(1, &peakQ, unitN); err != nil {
+		return nil, err
+	}
+	queue = append(queue, src)
+	srcSt.inQ = true
+
+	var buf []graph.NodeID
+	steps := 0
+	for qh < len(queue) && steps < opts.MaxSteps {
+		if steps&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		// Reclaim the consumed prefix once it dominates (compactWorklist).
+		if qh > len(queue)/2 && len(queue) >= pprCompactFloor {
+			n := copy(queue, queue[qh:])
+			queue, qh = queue[:n], 0
+		}
+		v := queue[qh]
+		qh++
+		st := state[v]
+		st.inQ = false
+		rv := st.res
+		deg, err := degree(st, v)
+		if err != nil {
+			return nil, err
+		}
+		if deg == 0 {
+			st.rank += (1 - opts.Damping) * rv
+			st.res = 0
+			srcSt.res += opts.Damping * rv
+			if err := enqueueIfHot(src); err != nil {
+				return nil, err
+			}
+			steps++
+			continue
+		}
+		if rv/float64(deg) < opts.Epsilon {
+			continue
+		}
+		st.rank += (1 - opts.Damping) * rv
+		share := opts.Damping * rv / float64(deg)
+		st.res = 0
+		// Collect the arcs first: enqueueIfHot reads neighbour degrees
+		// through s, which holds one iteration at a time.
+		buf = buf[:0]
+		var gerr error
+		for a := range s.Out(ctx, v) {
+			if gerr = admit(len(buf)+1, &peakBuf, unitN); gerr != nil {
+				break
+			}
+			buf = append(buf, a.To)
+		}
+		if gerr == nil {
+			gerr = s.Err()
+		}
+		if gerr != nil {
+			return nil, gerr
+		}
+		for _, w := range buf {
+			wst, err := node(w)
+			if err != nil {
+				return nil, err
+			}
+			wst.res += share
+			if err := enqueueIfHot(w); err != nil {
+				return nil, err
+			}
+		}
+		steps++
+	}
+	if err := b.charge(int64(len(state)) * 2 * int64(unsafe.Sizeof(graph.NodeID(0))+unsafe.Sizeof(float64(0))+1)); err != nil {
+		return nil, err
+	}
+	rank := make(map[graph.NodeID]float64, len(state))
+	for id, st := range state {
+		if st.rank != 0 {
+			rank[id] = st.rank
+		}
+	}
+	if steps >= opts.MaxSteps && qh < len(queue) {
+		return rank, ErrMaxStepsExceeded
+	}
+	return rank, nil
+}

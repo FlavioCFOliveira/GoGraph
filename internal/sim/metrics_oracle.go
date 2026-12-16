@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -335,7 +333,10 @@ func RunWithMetricsOracle(ctx context.Context, seed uint64, ops int, wlFactory f
 // for lastCheck.
 func driveMetricsWorkload(ctx context.Context, seed uint64, ops int, wlFactory func(*Seed) *Workload, oracle *MetricsOracle) (MetricsRunStats, error) {
 	s := NewSeed(seed)
-	g := newMetricsEngine()
+	g, err := newMetricsEngine()
+	if err != nil {
+		return MetricsRunStats{}, err
+	}
 	// Closed on every exit path; the successful path closes EARLIER, before the
 	// after-snapshot, for the reason stated there.
 	defer func() { _ = g.Close() }()
@@ -396,9 +397,12 @@ func writeTrackingErr(ctx context.Context, eng *EngineAdapter, op Op) (committed
 
 // newMetricsEngine builds the fresh in-memory engine the metrics oracle drives:
 // a directed simple graph, matching the simulator's non-crash engine shape.
-func newMetricsEngine() *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
-	return cypher.NewEngine(g)
+func newMetricsEngine() (*cypher.Engine, error) {
+	g, err := newSimGraph()
+	if err != nil {
+		return nil, err
+	}
+	return cypher.NewEngine(g), nil
 }
 
 // lastCheck certifies the oracle's bracketed before/after against the run stats.
@@ -438,4 +442,54 @@ func RunSwarmWithMetricsOracle(ctx context.Context, sw *Swarm, goroutineSlack in
 	}
 	after := oracle.Snapshot()
 	return res, oracle.CheckGoroutineBaseline(before, after, goroutineSlack), nil
+}
+
+// executeOnEngine runs op against the engine via the read or write path and
+// reports whether a write committed cleanly, mirroring [Simulator.execute]. It
+// is the shared write/read primitive the upgrade and metrics harnesses drive.
+func executeOnEngine(ctx context.Context, eng *EngineAdapter, op Op) bool {
+	var (
+		res Result
+		err error
+	)
+	if op.Kind.IsWrite() {
+		res, err = eng.RunWrite(ctx, op.Cypher, op.Params)
+	} else {
+		res, err = eng.Run(ctx, op.Cypher, op.Params)
+	}
+	if err != nil {
+		return false
+	}
+	for res.Next() {
+	}
+	drainErr := res.Err()
+	_ = res.Close()
+	return drainErr == nil
+}
+
+// applyOpToOracle advances the oracle for op exactly as [Simulator.applyToOracle]
+// does, shared by the upgrade and metrics harnesses.
+func applyOpToOracle(oracle *GraphOracle, op Op, committed bool) {
+	switch op.Kind {
+	case OpCreate:
+		if committed {
+			oracle.ApplyCreate(op.Cypher, op.Params)
+		}
+	case OpMerge:
+		if committed {
+			oracle.ApplyMerge(op.Cypher, op.Params)
+		}
+	case OpDelete:
+		if committed {
+			oracle.ApplyDelete(op.Cypher, op.Params)
+		}
+	case OpUpdate:
+		if committed {
+			oracle.ApplyMatch(op.Cypher, op.Params)
+		}
+	case OpMatch:
+		oracle.ApplyMatch(op.Cypher, op.Params)
+	case OpMalformed:
+		oracle.ApplyMalformed(op.Cypher, op.Params)
+	}
 }

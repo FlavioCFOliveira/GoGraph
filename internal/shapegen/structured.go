@@ -53,7 +53,7 @@ import (
 // Knobs, Build) carry the exact same semantics.
 type structuredBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -66,7 +66,18 @@ func (s structuredBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s structuredBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [structuredBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s structuredBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s structuredBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // Hypercube returns a Shape that builds the d-dimensional hypercube
@@ -101,8 +112,11 @@ func Hypercube(d int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.hypercube",
 		knobs: []Knob{{Name: "d", Min: 0, Max: 24, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildHypercube(g, d)
 		},
 	}
@@ -111,7 +125,7 @@ func Hypercube(d int) Shape[int, int64] {
 // buildHypercube interns nodes 0..2^d-1 in g and inserts the
 // d * 2^(d-1) edges of Q_d in ascending (u, v) order. The first
 // AddEdge error short-circuits the loop.
-func buildHypercube(g *lpg.Graph[int, int64], d int) error {
+func buildHypercube(g *recorder[int, int64], d int) error {
 	n := 1 << d
 	err := addNodesRange(g, n)
 	for u := 0; u < n && err == nil; u++ {
@@ -173,8 +187,11 @@ func Grid(m, n int, eightNeighbour bool) Shape[int, int64] {
 			{Name: "m", Min: 0, Max: 1000, Default: 3},
 			{Name: "n", Min: 0, Max: 1000, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildGrid(g, m, n, eightNeighbour)
 		},
 	}
@@ -184,7 +201,7 @@ func Grid(m, n int, eightNeighbour bool) Shape[int, int64] {
 // then inserts the orthogonal (and, when requested, diagonal) edges
 // in ascending source order. The first AddEdge error short-circuits
 // every loop.
-func buildGrid(g *lpg.Graph[int, int64], m, n int, eightNeighbour bool) error {
+func buildGrid(g *recorder[int, int64], m, n int, eightNeighbour bool) error {
 	err := addNodesRange(g, m*n)
 	for r := 0; r < m && err == nil; r++ {
 		for c := 0; c < n && err == nil; c++ {
@@ -247,8 +264,11 @@ func Torus(m, n int) Shape[int, int64] {
 			{Name: "m", Min: 1, Max: 1000, Default: 3},
 			{Name: "n", Min: 1, Max: 1000, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTorus(g, m, n)
 		},
 	}
@@ -259,7 +279,7 @@ func Torus(m, n int) Shape[int, int64] {
 // Self-edges (when m == 1 or n == 1) are filtered out so the result
 // remains a simple graph. The first AddEdge error short-circuits
 // every loop.
-func buildTorus(g *lpg.Graph[int, int64], m, n int) error {
+func buildTorus(g *recorder[int, int64], m, n int) error {
 	err := addNodesRange(g, m*n)
 	// When a dimension is 2 the wrap neighbour coincides with the non-wrap
 	// one, so the same undirected edge is reached twice; it is emitted once.
@@ -321,8 +341,11 @@ func Rook(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.rook",
 		knobs: []Knob{{Name: "n", Min: 1, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildRook(g, n)
 		},
 	}
@@ -331,7 +354,7 @@ func Rook(n int) Shape[int, int64] {
 // buildRook interns the n^2 nodes of R_n in row-major order and
 // inserts the row and column edges in ascending source order. The
 // first AddEdge error short-circuits every loop.
-func buildRook(g *lpg.Graph[int, int64], n int) error {
+func buildRook(g *recorder[int, int64], n int) error {
 	err := addNodesRange(g, n*n)
 	for r := 0; r < n && err == nil; r++ {
 		for c := 0; c < n && err == nil; c++ {
@@ -378,8 +401,11 @@ func Mobius(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.mobius",
 		knobs: []Knob{{Name: "n", Min: 2, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildMobius(g, n)
 		},
 	}
@@ -388,7 +414,7 @@ func Mobius(n int) Shape[int, int64] {
 // buildMobius interns the 2n nodes of M_n and inserts its 3n edges:
 // the 2n cycle edges first, then the n antipodal rungs. The first
 // AddEdge error short-circuits every loop.
-func buildMobius(g *lpg.Graph[int, int64], n int) error {
+func buildMobius(g *recorder[int, int64], n int) error {
 	total := 2 * n
 	err := addNodesRange(g, total)
 	for i := 0; i < total && err == nil; i++ {
@@ -432,8 +458,11 @@ func Ladder(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.ladder",
 		knobs: []Knob{{Name: "n", Min: 1, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLadder(g, n)
 		},
 	}
@@ -442,7 +471,7 @@ func Ladder(n int) Shape[int, int64] {
 // buildLadder interns the 2n nodes of L_n and inserts its 3n-2
 // edges in the order documented at Ladder. The first AddEdge error
 // short-circuits every loop.
-func buildLadder(g *lpg.Graph[int, int64], n int) error {
+func buildLadder(g *recorder[int, int64], n int) error {
 	err := addNodesRange(g, 2*n)
 	for i := 0; i < n-1 && err == nil; i++ {
 		err = g.AddEdge(canonicalNode(i), canonicalNode(i+1), unweightedSentinel)
@@ -485,8 +514,11 @@ func Prism(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.prism",
 		knobs: []Knob{{Name: "n", Min: 3, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildPrism(g, n)
 		},
 	}
@@ -495,7 +527,7 @@ func Prism(n int) Shape[int, int64] {
 // buildPrism interns the 2n nodes of Y_n and inserts its 3n edges
 // in the order documented at Prism. The first AddEdge error
 // short-circuits every loop.
-func buildPrism(g *lpg.Graph[int, int64], n int) error {
+func buildPrism(g *recorder[int, int64], n int) error {
 	err := addNodesRange(g, 2*n)
 	for i := 0; i < n && err == nil; i++ {
 		err = g.AddEdge(canonicalNode(i), canonicalNode((i+1)%n), unweightedSentinel)
@@ -568,8 +600,11 @@ func Theta(a, b, c int) Shape[int, int64] {
 			{Name: "b", Min: 1, Max: 1000, Default: 3},
 			{Name: "c", Min: 1, Max: 1000, Default: 4},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTheta(g, a, b, c)
 		},
 	}
@@ -578,7 +613,7 @@ func Theta(a, b, c int) Shape[int, int64] {
 // buildTheta interns the a+b+c-1 nodes of θ_{a,b,c} and inserts
 // its a+b+c edges in the order documented at Theta. The first
 // AddEdge error short-circuits every loop.
-func buildTheta(g *lpg.Graph[int, int64], a, b, c int) error {
+func buildTheta(g *recorder[int, int64], a, b, c int) error {
 	order := a + b + c - 1
 	err := addNodesRange(g, order)
 	// Path A: a edges. Internal vertices live at ids 2..a.
@@ -603,7 +638,7 @@ func buildTheta(g *lpg.Graph[int, int64], a, b, c int) error {
 // ascending order, with edges (s, internalStart),
 // (internalStart, internalStart+1), ..., (internalStart+pathLen-2,
 // t). The first AddEdge error short-circuits the loop.
-func addThetaPath(g *lpg.Graph[int, int64], s, t, internalStart, pathLen int) error {
+func addThetaPath(g *recorder[int, int64], s, t, internalStart, pathLen int) error {
 	if pathLen == 1 {
 		return g.AddEdge(canonicalNode(s), canonicalNode(t), unweightedSentinel)
 	}

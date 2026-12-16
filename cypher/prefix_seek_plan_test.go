@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // prefixSeekPop is above rangeSeekMinLabelPopulation so the gate's population
@@ -32,7 +32,7 @@ const prefixSeekPop = 2000
 // self-maintaining, backfilled btree.
 func buildPrefixSeekEngine(t *testing.T, disablePrefix bool) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < prefixSeekPop; i++ {
 		key := fmt.Sprintf("p%04d", i)
 		if err := g.AddNode(key); err != nil {

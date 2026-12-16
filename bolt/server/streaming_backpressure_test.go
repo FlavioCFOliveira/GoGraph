@@ -202,6 +202,10 @@ func (pipeAddr) String() string  { return "pipe" }
 // collection, so transient per-row garbage from streaming does not pollute
 // the measurement.
 func liveHeapBytes() int64 {
+	// Two cycles: the first moves sync.Pool contents to the victim cache, the
+	// second frees them, so pooled buffers an earlier test dropped are not in
+	// the baseline and cannot be released during the measurement window.
+	runtime.GC()
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)

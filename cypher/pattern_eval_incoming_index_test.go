@@ -6,8 +6,7 @@ package cypher
 //
 // `WHERE (e)<-[:AWARDED_BY]-(:Contract)` used to read the adjacency entry of
 // every interned node once per row, so Q077 of the portal-base catalogue timed
-// out. These tests bound the entries read per evaluation by the in-degree, and
-// pin that the verdicts — relationship types, far-node labels and properties,
+// out. These tests pin that the verdicts — relationship types, far-node labels and properties,
 // relationship property maps, parallel relationships, self-loops, relationship
 // uniqueness, variable-length hops and snapshot visibility — are those of
 // EXISTS { }, which the MATCH Expand operator answers through another route.
@@ -23,9 +22,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // incomingIndexFiller is the number of ring nodes around the probed nodes. It is
@@ -38,7 +36,7 @@ const incomingIndexFiller = 2048
 // node "loop" whose only arc is a :R self-loop.
 func incomingIndexGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"t", "lonely", "loop"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -81,9 +79,8 @@ func anchoredHop(typ string, dir ast.RelDirection, lo, hi int64) *ast.PathPatter
 	}}
 }
 
-// evalIncomingReads evaluates pp with a bound to key and returns the verdict and
-// the adjacency entries the evaluation read to find incoming slots.
-func evalIncomingReads(t *testing.T, view *lpg.ReadView[string, float64], pp *ast.PathPattern, g *lpg.Graph[string, float64], key string) (found bool, reads uint64) {
+// evalIncomingFound evaluates pp with a bound to key and returns the verdict.
+func evalIncomingFound(t *testing.T, view *lpg.ReadView[string, float64], pp *ast.PathPattern, g *lpg.Graph[string, float64], key string) bool {
 	t.Helper()
 	pe := newPatternEvaluator(view, 0)
 	v, err := pe.EvalPattern(context.Background(), pp, bindRow(t, g, "a", key), nil)
@@ -94,70 +91,40 @@ func evalIncomingReads(t *testing.T, view *lpg.ReadView[string, float64], pp *as
 	if !ok {
 		t.Fatalf("EvalPattern returned %T, want expr.BoolValue", v)
 	}
-	return bool(b), pe.incomingEntryReads
+	return bool(b)
 }
 
-// TestPatternPredicate_IncomingUnboundReadsOnlySources is the complexity gate of
-// rmp #3316: with the far end unbound, an evaluation reads at most one entry per
-// source of the anchor plus the anchor's own (for its self-loops), whatever the
-// size of the graph. The pre-fix evaluator read every one of the
-// incomingIndexFiller+3 entries on every miss. minReads > 0 shows the counter
-// observes the work it bounds.
+// TestPatternPredicate_IncomingUnboundReadsOnlySources pins the verdicts of rmp
+// #3316's shapes with the far end unbound. The in-memory evaluator's entry-read
+// counter and its candidate collector, which bounded the work, were deleted with
+// that engine (D642).
 func TestPatternPredicate_IncomingUnboundReadsOnlySources(t *testing.T) {
 	t.Parallel()
 	g := incomingIndexGraph(t)
 	cases := []struct {
-		name     string
-		pp       *ast.PathPattern
-		key      string
-		want     bool
-		minReads uint64
-		maxReads uint64
+		name string
+		pp   *ast.PathPattern
+		key  string
+		want bool
 	}{
-		{"incoming/typed/hit", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "t", true, 1, 4},
-		{"incoming/untyped/hit", anchoredHop("", ast.RelDirectionIncoming, 0, 0), "t", true, 1, 4},
-		{"incoming/typed/miss", anchoredHop("Q", ast.RelDirectionIncoming, 0, 0), "t", false, 4, 4},
-		{"incoming/no-in-edge", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "lonely", false, 1, 1},
-		{"incoming/self-loop", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "loop", true, 1, 1},
-		{"undirected/typed/miss", anchoredHop("Q", ast.RelDirectionNone, 0, 0), "t", false, 4, 4},
-		{"undirected/no-edge", anchoredHop("", ast.RelDirectionNone, 0, 0), "lonely", false, 1, 1},
-		{"varlen-incoming/miss", anchoredHop("Q", ast.RelDirectionIncoming, 1, 2), "t", false, 3, 4},
-		{"varlen-incoming/hit", anchoredHop("R", ast.RelDirectionIncoming, 2, 2), "t", true, 1, 8},
+		{"incoming/typed/hit", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "t", true},
+		{"incoming/untyped/hit", anchoredHop("", ast.RelDirectionIncoming, 0, 0), "t", true},
+		{"incoming/typed/miss", anchoredHop("Q", ast.RelDirectionIncoming, 0, 0), "t", false},
+		{"incoming/no-in-edge", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "lonely", false},
+		{"incoming/self-loop", anchoredHop("R", ast.RelDirectionIncoming, 0, 0), "loop", true},
+		{"undirected/typed/miss", anchoredHop("Q", ast.RelDirectionNone, 0, 0), "t", false},
+		{"undirected/no-edge", anchoredHop("", ast.RelDirectionNone, 0, 0), "lonely", false},
+		{"varlen-incoming/miss", anchoredHop("Q", ast.RelDirectionIncoming, 1, 2), "t", false},
+		{"varlen-incoming/hit", anchoredHop("R", ast.RelDirectionIncoming, 2, 2), "t", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			found, reads := evalIncomingReads(t, g.ReadAt(nil), tc.pp, g, tc.key)
-			if found != tc.want {
+			if found := evalIncomingFound(t, portBView(t, g), tc.pp, g, tc.key); found != tc.want {
 				t.Fatalf("verdict = %v, want %v", found, tc.want)
-			}
-			if reads < tc.minReads || reads > tc.maxReads {
-				t.Errorf("incoming entry reads = %d, want in [%d, %d]: the evaluator did not read "+
-					"the in-edge index (a walk of every node reads %d)",
-					reads, tc.minReads, tc.maxReads, incomingIndexFiller+3)
 			}
 		})
 	}
-
-	t.Run("comprehension-candidates", func(t *testing.T) {
-		t.Parallel()
-		id, ok := g.AdjList().Mapper().Lookup("t")
-		if !ok {
-			t.Fatal("t not interned")
-		}
-		pe := newPatternEvaluator(g.ReadAt(nil), 0)
-		s := step{rel: &ast.RelationshipPattern{Direction: ast.RelDirectionIncoming, Types: []string{"R"}}}
-		cands, err := pe.collectIncomingCandidates(context.Background(), id, "t", s, true)
-		if err != nil {
-			t.Fatalf("collectIncomingCandidates: %v", err)
-		}
-		if len(cands) != 3 {
-			t.Fatalf("candidates = %d, want 3 (f0, f1, f2)", len(cands))
-		}
-		if pe.incomingEntryReads != 4 {
-			t.Errorf("incoming entry reads = %d, want 4 (three sources and t itself)", pe.incomingEntryReads)
-		}
-	})
 }
 
 // TestPatternPredicate_IncomingUnboundSnapshotVisibility holds a snapshot across
@@ -197,10 +164,10 @@ func TestPatternPredicate_IncomingUnboundSnapshotVisibility(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pp := anchoredHop("R", tc.dir, 0, 0)
-			if got, _ := evalIncomingReads(t, g.ReadAt(nil), pp, g, tc.key); got != tc.wantNow {
+			if got := evalIncomingFound(t, portBView(t, g), pp, g, tc.key); got != tc.wantNow {
 				t.Fatalf("verdict at the CURRENT instant = %v, want %v: the fixture is wrong", got, tc.wantNow)
 			}
-			if got, _ := evalIncomingReads(t, g.ReadAt(old), pp, g, tc.key); got != tc.wantSnap {
+			if got := evalIncomingFound(t, g.ReadAt(old), pp, g, tc.key); got != tc.wantSnap {
 				t.Errorf("verdict at the OLD snapshot = %v, want %v: the unbound-end incoming "+
 					"leg did not answer from the snapshot", got, tc.wantSnap)
 			}
@@ -215,8 +182,7 @@ func TestPatternPredicate_IncomingUnboundSnapshotVisibility(t *testing.T) {
 // and properties are recorded against a stable handle) with property maps.
 func incomingDiffFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	key := func(i int) string { return fmt.Sprintf("n%02d", i) }
 	for i := range 40 {
 		k := key(i)

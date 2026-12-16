@@ -1,0 +1,414 @@
+package recovery
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// ARIES-lite recovery of the paged engine (sprint 382 task 3447; storage
+// format docs/storage-format-v1.md §14, §15.7; decisions D4a, D13a, D1a).
+//
+// The paged engine's data files are the state: recovery does not rebuild a
+// graph in RAM, it repairs the data files from the WAL tail that follows the
+// last checkpoint and hands the transactions that did not finish to the
+// background rollback pool. It lives beside the current engine's snapshot +
+// replay path ([Open] and the rest of this package), which it neither calls
+// nor changes (D16a).
+//
+// [RecoverPaged] runs the Open protocol of §15.7 steps 1 and 3–7a:
+//
+//  1. P0, the redo start, is the control file's checkpoint redo position.
+//  2. One forward pass over the log from P0 redoes every v5 record — commit
+//     marker or not, CLRs included (repeating history; the v4 discard rule
+//     does not apply) — and analyses it at the same time:
+//     - an IMAGE block installs its full-page image through
+//     [pagecache.Pager.NewPage] (no read, no checksum check); a WILL_INIT
+//     block rebuilds its page the same way; any other block faults the page
+//     and applies its ops iff the page LSN is below the record's LSN. Each
+//     op stream is validated whole ([wal.ValidateOps]) before its first op
+//     touches the page, and applied to a private copy that replaces the frame
+//     only once every op succeeded and the header validates;
+//     - the CHECKPOINT record whose redo LSN is P0 supplies the active
+//     transaction table, the per-stream txid high-waters and the max commit
+//     timestamp; TX_BEGIN, WRITE (and every transactional record appending an
+//     undo record), CLR, COMMIT and END update the table for records at or
+//     above their shard's capture position;
+//     - COMMIT records raise the commit-timestamp floor and keep their count
+//     deltas for step 4.
+//
+//     After the pass, the extent of each page allocator in
+//     [PagedConfig.Allocators] is raised over the highest page redo named in
+//     its file (pagefile.Allocator.Cover; FINDING 4952 on task 3448).
+//  3. The clock floor and the per-stream txid sequences are restored
+//     ([mvcc.CommitStatus.RestoreFloor]).
+//  4. Count replay: the count store is opened ([PagedConfig.OpenCounts]) only
+//     now, after redo brought the COUNTS tree and the root-directory page that
+//     locates it to their pre-crash state; every kept COMMIT delta then goes
+//     through [count.Counts.Replay] (which admits it iff its commit ts is
+//     above the counter's lastChangeTS).
+//  5. Every loser — an entry of the reconstructed table — is recorded ABORTING
+//     in the active-transaction table, registered ABORTING in the
+//     commit-status table ([mvcc.CommitStatus.RegisterLoser]) and queued to
+//     the rollback pool ([undo.RollbackPool.RecoverLoser]). No loser is undone
+//     before RecoverPaged returns (DECISION 4303 on task 3394).
+//  6. Interrupted tree releases are completed
+//     ([btree.Directory.ResumeReleases]), the caller's [PagedConfig.BeforeReclaim]
+//     step runs (the statistics cleanup), and the RETIRED pages of the space
+//     maps are queued for freeing ([record.PageReclaimer.Recover]).
+//
+// Pages are read only through the Pager (bounded cache, bounded I/O): open
+// reads the pages the WAL tail touches, the COUNTS entries of replayed deltas,
+// the root-directory pages and one space-map page per group of dense.bin and
+// index.bin, which keeps D29 (< 1 % of the store's pages) independent of the
+// store's size and of the losers' size.
+
+// ErrPagedCorrupt reports a paged store that recovery cannot repair: a WAL
+// record, op stream or main data that does not decode or apply, a page that
+// fails validation after redo, a checkpoint record missing at the redo
+// position, or an active-transaction history that contradicts itself. It
+// wraps [pagefile.ErrCorrupt], so errors.Is(err, pagefile.ErrCorrupt) holds
+// for every corruption RecoverPaged reports. The store must not open
+// (fail-stop, storage format §17).
+var ErrPagedCorrupt = fmt.Errorf("recovery: paged store corrupt: %w", pagefile.ErrCorrupt)
+
+// ErrPagedConfig reports a [PagedConfig] that lacks a required component.
+var ErrPagedConfig = errors.New("recovery: invalid paged recovery configuration")
+
+// PagedConfig carries the components [RecoverPaged] repairs and restores. The
+// caller (the store open, task 3448) builds them over the opened data files
+// and the paged WAL before the call, and starts the background services —
+// rollback pool, purge, page reclaimer, checkpointer — only after it returns.
+//
+// Every field except LogFS and Acct is required. The Pager's WAL gate must be
+// the paged [wal.Writer] opened on the same log (or any gate under which every
+// position up to the log's end is durable), because frames dirtied by redo
+// may be written back by eviction while recovery runs.
+//
+// A PagedConfig is a plain value; RecoverPaged does not retain it.
+type PagedConfig struct {
+	// WALPath is the paged write-ahead log's base path.
+	WALPath string
+	// LogFS, when non-nil, is the filesystem the log is read through;
+	// nil reads the operating-system filesystem.
+	LogFS wal.LogFS
+	// Pager, Frames and Arena are the page cache: redo faults, latches and
+	// rewrites pages through them.
+	Pager  *pagecache.Pager
+	Frames *pagecache.FrameTable
+	Arena  *pagecache.Arena
+	// Status is the commit-status table; Clock the MVCC clock it floors.
+	Status *mvcc.CommitStatus
+	Clock  *mvcc.Clock
+	// ATT is the live active-transaction table (*checkpoint.ATT); losers are
+	// recorded in it as ABORTING.
+	ATT undo.ActiveTxTable
+	// Rollback is the background rollback pool losers are queued to; it is
+	// started by the caller after RecoverPaged returns.
+	Rollback *undo.RollbackPool
+	// OpenCounts returns the count store the kept COMMIT deltas are replayed
+	// into. RecoverPaged calls it once, at the count-replay step, after redo:
+	// the store reaches the COUNTS tree through the root-directory page, which
+	// a torn write may have left unreadable until redo installs its full-page
+	// image. An error fails RecoverPaged.
+	OpenCounts func(ctx context.Context) (*count.Counts, error)
+	// Directory is index.bin's root directory; Reclaimer the page reclaimer
+	// of dense.bin and index.bin.
+	Directory *btree.Directory
+	Reclaimer *record.PageReclaimer
+	// BeforeReclaim, when non-nil, runs after the interrupted tree releases
+	// are completed and before the RETIRED pages are queued (§15.7 step 7a):
+	// the store open passes the statistics cleanup
+	// (record.StatsStore.Recover), whose retirements must precede
+	// [record.PageReclaimer.Recover] so that no page is queued twice. An
+	// error fails RecoverPaged.
+	BeforeReclaim func(ctx context.Context) error
+	// Allocators, when set, are the page allocators of the data files with a
+	// space map (nil entries are skipped). Right after redo, each one's
+	// extent is raised to cover the highest page redo named in its file
+	// (pagefile.Allocator.Cover): the allocators read the file sizes before
+	// redo, and a page redo rebuilt past the durable end of a file must be
+	// inside the extent before loser rollback, the tree releases and the
+	// reclaimer free pages or check page numbers against it. The store open
+	// passes every allocator it built.
+	Allocators []*pagefile.Allocator
+	// Acct, when non-nil, is charged for the recovery-time tables (stream
+	// tracking, undo-page positions, kept count deltas) and released when
+	// RecoverPaged returns.
+	Acct *memtrack.Account
+}
+
+// validate reports the first missing required component.
+func (c *PagedConfig) validate() error {
+	switch {
+	case c == nil:
+		return fmt.Errorf("%w: nil configuration", ErrPagedConfig)
+	case c.WALPath == "":
+		return fmt.Errorf("%w: empty WAL path", ErrPagedConfig)
+	case c.Pager == nil || c.Frames == nil || c.Arena == nil:
+		return fmt.Errorf("%w: page cache (Pager, Frames, Arena) required", ErrPagedConfig)
+	case c.Arena.PageSize() != pagefile.PageSize || c.Arena.NumFrames() != c.Frames.NumFrames():
+		return fmt.Errorf("%w: arena does not match the page size or the frame table", ErrPagedConfig)
+	case c.Status == nil || c.Clock == nil:
+		return fmt.Errorf("%w: commit-status table and clock required", ErrPagedConfig)
+	case c.ATT == nil || c.Rollback == nil:
+		return fmt.Errorf("%w: active-transaction table and rollback pool required", ErrPagedConfig)
+	case c.OpenCounts == nil:
+		return fmt.Errorf("%w: count store opener required", ErrPagedConfig)
+	case c.Directory == nil || c.Reclaimer == nil:
+		return fmt.Errorf("%w: root directory and page reclaimer required", ErrPagedConfig)
+	}
+	return nil
+}
+
+// PagedStats counts the work of one [RecoverPaged] run. It is a plain value,
+// safe for concurrent reads.
+type PagedStats struct {
+	// Records is the number of v5 records scanned from the redo position.
+	Records uint64
+	// Images and Inits are the blocks installed from a full-page image and
+	// rebuilt from a WILL_INIT op stream.
+	Images uint64
+	Inits  uint64
+	// Applied and Skipped are the op blocks applied and the op blocks skipped
+	// by the page-LSN guard.
+	Applied uint64
+	Skipped uint64
+	// Commits is the number of COMMIT records scanned; CountReplays the number
+	// of them whose deltas were replayed.
+	Commits      uint64
+	CountReplays uint64
+	// ReclaimQueued is the number of RETIRED pages queued for freeing.
+	ReclaimQueued int
+}
+
+// PagedOutcome is the state [RecoverPaged] restored.
+//
+// A PagedOutcome is read-only once returned: it is safe for concurrent reads.
+type PagedOutcome struct {
+	// TailErr is why the log scan stopped before a clean end: nil, a benign
+	// torn final frame ([wal.ErrTornFrame]), or a CRC-failed, unreadable
+	// final frame ([wal.ErrCRCMismatch] and peers) — see [PagedOutcome.IsClean].
+	TailErr error
+	// Losers are the transactions recovery queued for rollback, as recorded
+	// ABORTING in the active-transaction table.
+	Losers []wal.ATTEntry
+	// StreamHighWater holds, per undo stream, the highest txid sequence known
+	// to recovery: the checkpoint's high-water raised by every txid of the
+	// scanned log. The commit-status table resumes above it.
+	StreamHighWater []uint64
+	// RedoLSN is P0, the position the scan started at.
+	RedoLSN uint64
+	// End is the position just past the last valid frame.
+	End uint64
+	// MaxCommitTS is the clock floor: the checkpoint's max commit timestamp
+	// raised by every COMMIT of the scanned log.
+	MaxCommitTS uint64
+	// Stats counts the work done.
+	Stats PagedStats
+	// CheckpointFound reports whether a CHECKPOINT record with redo LSN P0 was
+	// found; false only for a store never checkpointed (P0 = 0).
+	CheckpointFound bool
+}
+
+// IsClean reports whether the log ended cleanly: no tail error, or a benign
+// torn final frame (an interrupted append never acknowledged, which the paged
+// writer discards on open). It is false when the scan stopped at a frame that
+// failed its checksum or could not be decoded: frames after it, if any, are
+// lost, and the store open applies its read-only policy (AllowUnclean).
+func (o *PagedOutcome) IsClean() bool {
+	return o.TailErr == nil || errors.Is(o.TailErr, wal.ErrTornFrame)
+}
+
+// RecoverPaged repairs a paged store from its WAL and restores the state its
+// open needs (storage format §15.7; see the file comment for the steps). It
+// runs once, on one goroutine, before the store serves any reader or writer,
+// and before the caller starts the rollback pool, purge, the page reclaimer
+// and the checkpointer.
+//
+// It returns the outcome, possibly not clean ([PagedOutcome.IsClean]), and a
+// nil error when recovery completed. It returns an error wrapping
+// [ErrPagedCorrupt] (and [pagefile.ErrCorrupt]) for a corrupt record, page or
+// history, the Pager's fail-stop error ([pagecache.ErrFailed]) for a page that
+// fails verification, [ErrPagedConfig] for an incomplete configuration,
+// [pagefile.ErrFormat] when the log has no control file, and ctx's error or an
+// I/O error otherwise. On any error the store must not open: frames redo
+// dirtied must not be written back (the caller closes the cache without a
+// checkpoint).
+func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	var (
+		log *wal.Log
+		err error
+	)
+	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
+	if cfg.LogFS != nil {
+		log, err = wal.OpenLogFSWithOptions(cfg.LogFS, cfg.WALPath, opts)
+	} else {
+		log, err = wal.OpenLogWithOptions(cfg.WALPath, opts)
+	}
+	if err != nil {
+		if isContainerCorruption(err) {
+			return nil, fmt.Errorf("%w: open WAL: %w", ErrPagedCorrupt, err)
+		}
+		return nil, fmt.Errorf("recovery: open paged WAL %q: %w", cfg.WALPath, err)
+	}
+	defer func() { _ = log.Close() }() // releases nothing today (wal.Log.Close)
+	ctl, ok := log.Control()
+	if !ok {
+		return nil, fmt.Errorf("%w: paged WAL %q has no control file", pagefile.ErrFormat, cfg.WALPath)
+	}
+
+	sc, err := newPagedScan(cfg, ctl.CheckpointRedoPos)
+	if err != nil {
+		return nil, err
+	}
+	defer sc.release()
+	out := &PagedOutcome{RedoLSN: sc.p0}
+	if err := sc.run(ctx, log); err != nil {
+		return nil, err
+	}
+	if err := coverRedone(cfg.Allocators, sc.rd); err != nil {
+		return nil, err
+	}
+	out.End = sc.end
+	out.TailErr = sc.tailErr
+	out.CheckpointFound = sc.ckptFound
+	out.MaxCommitTS = sc.maxCommitTS
+	out.StreamHighWater = sc.highWaters()
+
+	// Step 5 of §15.7: clock floor and per-stream txid sequences.
+	if err := cfg.Status.RestoreFloor(cfg.Clock, out.MaxCommitTS, out.StreamHighWater); err != nil {
+		return nil, fmt.Errorf("%w: restore floors: %w", ErrPagedCorrupt, err)
+	}
+	// Step 6: count replay, after redo. The count store is opened only now:
+	// its tree is reached through pages redo may just have repaired.
+	counts, err := cfg.OpenCounts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recovery: open count store: %w", err)
+	}
+	if err := sc.replayCounts(ctx, counts); err != nil {
+		return nil, err
+	}
+	// Step 7: losers.
+	losers, err := sc.losers()
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range losers {
+		if err := registerLoser(cfg, e); err != nil {
+			return nil, err
+		}
+	}
+	out.Losers = losers
+	// Step 7a: interrupted releases, then the retired pages.
+	if err := cfg.Directory.ResumeReleases(ctx); err != nil {
+		return nil, fmt.Errorf("recovery: resume tree releases: %w", err)
+	}
+	if cfg.BeforeReclaim != nil {
+		if err := cfg.BeforeReclaim(ctx); err != nil {
+			return nil, fmt.Errorf("recovery: before queueing retired pages: %w", err)
+		}
+	}
+	n, err := cfg.Reclaimer.Recover(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recovery: queue retired pages: %w", err)
+	}
+	sc.stats.ReclaimQueued = n
+	out.Stats = sc.stats
+
+	metrics.IncCounter("store.recovery.paged.records", sc.stats.Records)
+	metrics.IncCounter("store.recovery.paged.images", sc.stats.Images)
+	metrics.IncCounter("store.recovery.paged.applied", sc.stats.Applied)
+	metrics.IncCounter("store.recovery.paged.skipped", sc.stats.Skipped)
+	metrics.IncCounter("store.recovery.paged.losers", uint64(len(losers)))
+	if !out.IsClean() {
+		metrics.IncCounter("store.recovery.paged.unclean", 1)
+	}
+	return out, nil
+}
+
+// coverRedone raises the extent of every allocator in allocs to cover the
+// highest page redo named in its file.
+func coverRedone(allocs []*pagefile.Allocator, rd *redoer) error {
+	for _, a := range allocs {
+		if a == nil {
+			continue
+		}
+		k := a.Kind()
+		if !k.Valid() || rd.named[k] == 0 {
+			continue
+		}
+		if err := a.Cover(rd.named[k] - 1); err != nil {
+			return fmt.Errorf("recovery: extend %s over the pages redo rebuilt: %w", k, err)
+		}
+	}
+	return nil
+}
+
+// registerLoser records loser e ABORTING in the active-transaction table and in
+// the commit-status table, then queues its rollback (§15.7 step 7). The order
+// is the one undo.RollbackPool.RecoverLoser requires.
+func registerLoser(cfg *PagedConfig, e wal.ATTEntry) error {
+	e.State = wal.ATTAborting
+	e.Shard = 0
+	cfg.ATT.LockTx(e.TxID)
+	err := cfg.ATT.SetLocked(e)
+	cfg.ATT.UnlockTx(e.TxID)
+	if err != nil {
+		return fmt.Errorf("%w: record loser %#x ABORTING: %w", ErrPagedCorrupt, e.TxID, err)
+	}
+	if err := cfg.Status.RegisterLoser(e.TxID); err != nil {
+		return fmt.Errorf("%w: register loser %#x: %w", ErrPagedCorrupt, e.TxID, err)
+	}
+	if err := cfg.Rollback.RecoverLoser(e); err != nil {
+		return fmt.Errorf("recovery: queue rollback of loser %#x: %w", e.TxID, err)
+	}
+	return nil
+}
+
+// isContainerCorruption reports whether err is a WAL container error that is
+// corruption wherever it occurs (fail-stop), as opposed to a final frame that
+// failed its checksum or decode (an unclean end) or a benign torn tail.
+func isContainerCorruption(err error) bool {
+	return errors.Is(err, wal.ErrTornFrameMasksData) ||
+		errors.Is(err, wal.ErrTornSegment) ||
+		errors.Is(err, wal.ErrSegmentGap) ||
+		errors.Is(err, wal.ErrSegmentHeader) ||
+		errors.Is(err, wal.ErrFramePosition) ||
+		errors.Is(err, wal.ErrPrevLink) ||
+		errors.Is(err, wal.ErrForeignStore) ||
+		errors.Is(err, wal.ErrMissingControl) ||
+		errors.Is(err, wal.ErrControlCorrupt)
+}
+
+// isUncleanTail reports whether err is a final frame recovery cannot read —
+// a checksum mismatch, a bad magic, an unsupported version or an oversized
+// length — which ends the log not cleanly.
+func isUncleanTail(err error) bool {
+	return errors.Is(err, wal.ErrCRCMismatch) ||
+		errors.Is(err, wal.ErrBadMagic) ||
+		errors.Is(err, wal.ErrUnsupportedVersion) ||
+		errors.Is(err, wal.ErrFrameTooLarge)
+}
+
+// pagedCorrupt builds a corruption error for the record at pos.
+func pagedCorrupt(pos uint64, reason string, cause error) error {
+	if cause == nil {
+		return fmt.Errorf("%w: record at %d: %s", ErrPagedCorrupt, pos, reason)
+	}
+	return fmt.Errorf("%w: record at %d: %s: %w", ErrPagedCorrupt, pos, reason, cause)
+}

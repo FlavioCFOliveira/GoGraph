@@ -7,9 +7,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newSeekResultsEngine builds an in-memory engine shaped like the
@@ -20,8 +18,7 @@ import (
 // so the verified answers really are index-served.
 func newSeekResultsEngine(t *testing.T, nodes int) *EngineAdapter {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i := 0; i < nodes; i++ {
@@ -193,7 +190,7 @@ func TestIndexSeekResults_FiresOnReferenceDivergence(t *testing.T) {
 // nothing, Finish must report the run as vacuous.
 func TestIndexSeekResults_FinishFiresOnVacuousRun(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	empty := NewEngineAdapter(cypher.NewEngine(g))
 	k := fixedSeekResults()
 	if v := k.Check(1, empty); len(v) != 0 {

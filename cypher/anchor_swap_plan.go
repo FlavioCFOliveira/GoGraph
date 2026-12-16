@@ -547,11 +547,12 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 	if len(sites) == 0 {
 		return nil
 	}
-	cs, _ := labelSrc.(countSource)
-	if cs == nil {
-		// No count store on the resolver → every D estimate falls back → veto all.
+	if pagedSeamOf(labelSrc) == nil {
+		// No paged store behind the resolver → every D estimate falls back → veto
+		// all.
 		return nil
 	}
+	cs := labelSrc
 	var swaps map[*ir.Expand]string
 	for _, s := range sites {
 		if s.mirrorFrom == "" {
@@ -668,10 +669,6 @@ func probeDepthEstimate(dFarOut float64) float64 {
 	}
 	return depth
 }
-
-// countSource is satisfied by *lpgLabelResolver; declared in count_estimate.go.
-// degreeCardinalityEstimate there takes a countSource directly, so this peephole
-// passes the asserted resolver rather than re-wrapping it.
 
 // tryBuildAnchorSwap is the build-time application of the anchor swap. When the
 // Selection p is the top of a matched single-edge site whose Expand was chosen

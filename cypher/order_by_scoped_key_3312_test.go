@@ -15,8 +15,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ob3312Graph builds three :A nodes, created in the order b, a, c so that the
@@ -24,7 +23,7 @@ import (
 // incoming :R edges (n:2), b one (n:1), c none (n:0).
 func ob3312Graph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	res, err := eng.RunAny(context.Background(),
 		`CREATE (b:A {k:'b', n:1}), (a:A {k:'a', n:2}), (c:A {k:'c', n:0}),
 		        (x1:C {n:1})-[:R]->(a), (x2:C {n:2})-[:R]->(a), (x3:C {n:3})-[:R]->(b)`, nil)

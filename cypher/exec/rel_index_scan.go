@@ -53,6 +53,11 @@ type RelIndexScanConfig struct {
 	StartTS uint64
 	// Fetch returns the instances the index names. It is called once, in Init.
 	Fetch func() []RelIndexHit
+	// FetchContext, when non-nil, replaces Fetch: the instances a paged index
+	// names at the reader's snapshot, every candidate rechecked (D9a), or the
+	// read failure. It is called once, in Init. A paged access path sets no
+	// Proof, so it never runs the Fallback (sprint 382 task 3455).
+	FetchContext func(ctx context.Context) ([]RelIndexHit, error)
 	// Admit, when non-nil, filters the bound node a (the leaf's label).
 	Admit func(a graph.NodeID) bool
 	// Detail is the EXPLAIN detail, e.g. "r:T(w)".
@@ -73,6 +78,15 @@ type relIndexScan struct {
 
 func (op *relIndexScan) init(ctx context.Context) error {
 	op.ctx, op.pos, op.hits = ctx, 0, nil
+	if op.cfg.FetchContext != nil {
+		hits, err := op.cfg.FetchContext(ctx)
+		if err != nil {
+			return err
+		}
+		op.useFallback = false
+		op.hits = hits
+		return nil
+	}
 	// READ FIRST, THEN PROVE (audit F2). The proof certifies that no index
 	// delivery overlapped the read, so it must be asked after the read: a
 	// delivery that starts between an earlier proof and the read is invisible

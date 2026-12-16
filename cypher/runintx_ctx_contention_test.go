@@ -3,97 +3,100 @@ package cypher_test
 // runintx_ctx_contention_test.go — task #1301 / rmp #2174 at the engine boundary,
 // restated for the mechanism that can actually block a write.
 //
-// # Why these tests changed — rmp #2306
+// # Why these tests changed — rmp #2306, rmp #3566
 //
-// They used to hold the store's capacity-one semaphore (by opening an
-// uncommitted txn.Tx) and assert that Engine.RunInTx could not commit while it was
-// held. That semaphore is retired: concurrency control is MVCC alone, so an open
-// transaction blocks nobody, and the old assertion would now assert the defect.
+// They first held the store's capacity-one semaphore, retired by rmp #2306, and
+// then a store quiesce (txn.Store.RunUnderCommitLock). On the paged engine a
+// Cypher write does not pass the txn.Store admission gate at all: it runs through
+// paged.Graph.UpdateTS, and nothing in production quiesces a paged store through
+// that gate, so the quiesce no longer blocks the write it was meant to block.
 //
 // The property worth gating survives and is gated below: whenever a write CAN
-// block, it must honour the caller's deadline. There is exactly one thing left
-// that blocks a write at this seam — a store quiesce
-// (txn.Store.RunUnderCommitLock) holding the admission gate closed — so that is
-// what these tests contend against.
+// block, it must honour the caller's deadline. The paged engine's write-admission
+// gate (graph/lpg/paged/admission.go, decisions D613/D617/D618) is what blocks a
+// write at this seam: at most the admission limit of write transactions live at
+// once, an explicit one holding its slot from its first write until it ends. The
+// store below has one undo stream, so the limit is one, and an open explicit
+// transaction that has written holds the only slot.
 
 import (
 	"context"
 	"errors"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// newWALStoreEngineWithStore is newWALStoreEngine plus a handle to the underlying
-// store, so a test can drive the store directly — open a transaction, or hold a
-// quiesce — to contend against the engine.
+// newWALStoreEngineWithStore opens a paged store with a single undo stream —
+// an admission limit of one write transaction — and returns the engine over it
+// and the store's transactional handle.
 func newWALStoreEngineWithStore(t *testing.T) (*cypher.Engine, *txn.Store[string, float64]) {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
+	opts := portDOptions()
+	opts.SyncLatency = synclatency.ForTest(t)
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(t.TempDir(), "store"), opts,
+		&paged.Options{Streams: 1})
 	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
+		t.Fatalf("store.OpenPagedCtx: %v", err)
 	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store), store
+	eng := cypher.NewEngineWithOpened(o)
+	portDCloser(t, o, eng)
+	return eng, o.Store()
 }
 
-// holdStoreQuiesce closes the store's writer-admission gate and returns once it is
-// provably closed. The returned release closure ends the quiesce and joins the
-// goroutine; the caller MUST invoke it so goleak sees no lingering goroutine.
-func holdStoreQuiesce(t *testing.T, store *txn.Store[string, float64]) (release func()) {
+// holdAdmission opens an explicit transaction that writes, so it holds the
+// store's only admission slot, and returns once it does. The returned release
+// rolls the transaction back, freeing the slot; it is idempotent and also
+// registered as cleanup, so the store's Close never waits on it.
+func holdAdmission(t *testing.T, eng *cypher.Engine) (release func()) {
 	t.Helper()
-	closed := make(chan struct{})
-	let := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = store.RunUnderCommitLock(func() error {
-			close(closed)
-			<-let
-			return nil
-		})
-	}()
-	<-closed
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			close(let)
-			wg.Wait()
-		})
+	tx, err := eng.BeginTx(context.Background())
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
 	}
+	released := false
+	release = func() {
+		if released {
+			return
+		}
+		released = true
+		if err := tx.Rollback(); err != nil {
+			t.Errorf("holder rollback: %v", err)
+		}
+	}
+	t.Cleanup(release)
+	res, err := tx.Exec("CREATE (:Holder)", nil)
+	if err != nil {
+		t.Fatalf("holder write: %v", err)
+	}
+	if err := drainExec(t, res); err != nil {
+		t.Fatalf("holder write drain: %v", err)
+	}
+	return release
 }
 
-// TestRunInTx_HonoursDeadlineUnderQuiesce is the task #1301 / rmp #2174 acceptance
-// criterion: with a store quiesce holding the admission gate closed,
-// Engine.RunInTx called with a 50 ms-deadline context must return a deadline error
-// within roughly that deadline rather than blocking for the quiesce's full
-// duration.
+// TestRunInTx_HonoursDeadlineUnderQuiesce is the task #1301 / rmp #2174
+// acceptance criterion: with every admission slot held, Engine.RunInTx called
+// with a 50 ms-deadline context must return a deadline error within roughly that
+// deadline rather than blocking for the holder's full tenure, and must write
+// nothing.
 //
 // The pre-fix defect it guards against is unchanged in kind: an acquire that
 // ignores the caller's context blocks for the holder's tenure, measured at ten
 // minutes against a 200 ms deadline before rmp #2174. Only the holder changed,
-// from a writer to a quiesce.
+// from a writer to a quiesce and now to the paged admission gate.
 func TestRunInTx_HonoursDeadlineUnderQuiesce(t *testing.T) {
 	t.Parallel()
-	eng, store := newWALStoreEngineWithStore(t)
+	eng, _ := newWALStoreEngineWithStore(t)
 
-	release := holdStoreQuiesce(t, store)
-	defer release()
+	release := holdAdmission(t, eng)
 
 	const deadline = 50 * time.Millisecond
 	const watchdog = 5 * time.Second
@@ -115,12 +118,9 @@ func TestRunInTx_HonoursDeadlineUnderQuiesce(t *testing.T) {
 	select {
 	case r := <-done:
 		if r.err == nil {
-			// Admitted during a quiesce: close the result so the deferred release
-			// does not deadlock, then report it.
 			_ = r.res.Close()
-			t.Fatal("RunInTx committed a write while a store quiesce held the admission " +
-				"gate closed. The quiesce would then close or truncate the WAL underneath " +
-				"a live commit.")
+			t.Fatal("RunInTx committed a write while every admission slot was held: " +
+				"the write-admission bound (D617) was bypassed.")
 		}
 		if !errors.Is(r.err, context.DeadlineExceeded) {
 			t.Fatalf("RunInTx err = %v, want context.DeadlineExceeded", r.err)
@@ -132,20 +132,27 @@ func TestRunInTx_HonoursDeadlineUnderQuiesce(t *testing.T) {
 			t.Fatalf("RunInTx returned after %v, want ~%v (deadline)", r.dt, deadline)
 		}
 	case <-time.After(watchdog):
-		t.Fatalf("RunInTx blocked for more than %v while a quiesce held the gate; the "+
+		release() // let the parked write finish so the goroutine ends
+		<-done
+		t.Fatalf("RunInTx blocked for more than %v while the admission slot was held; the "+
 			"engine write path is not context-aware (task #1301, rmp #2174)", watchdog)
+	}
+
+	release()
+	if n := countLabel3566(t, eng, "N"); n != 0 {
+		t.Fatalf("the timed-out RunInTx left %d :N nodes, want 0", n)
 	}
 }
 
-// TestRunInTx_AcquiresAfterQuiesceEnds is the liveness companion: once the quiesce
-// ends, a RunInTx with a generous deadline must be admitted and commit
-// successfully. This confirms the gate is genuinely reopened and that an
-// abandoned, deadline-expired admission left nothing behind.
+// TestRunInTx_AcquiresAfterQuiesceEnds is the liveness companion: once the
+// holder ends, a RunInTx with a generous deadline that was parked on the
+// admission gate must be admitted and commit. This confirms the slot is
+// genuinely handed on and that a parked admission left nothing behind.
 func TestRunInTx_AcquiresAfterQuiesceEnds(t *testing.T) {
 	t.Parallel()
-	eng, store := newWALStoreEngineWithStore(t)
+	eng, _ := newWALStoreEngineWithStore(t)
 
-	release := holdStoreQuiesce(t, store)
+	release := holdAdmission(t, eng)
 
 	type result struct {
 		res *cypher.Result
@@ -153,7 +160,7 @@ func TestRunInTx_AcquiresAfterQuiesceEnds(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		// A generous deadline: long enough to outlast the short quiesce below, so
+		// A generous deadline: long enough to outlast the short hold below, so
 		// the admission should succeed rather than time out.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -161,14 +168,22 @@ func TestRunInTx_AcquiresAfterQuiesceEnds(t *testing.T) {
 		done <- result{res: res, err: err}
 	}()
 
-	// Keep the gate closed briefly so RunInTx is genuinely parked, then reopen it.
+	// Keep the slot held briefly so RunInTx is genuinely parked, then free it.
 	time.Sleep(50 * time.Millisecond)
+	select {
+	case r := <-done:
+		if r.res != nil {
+			_ = r.res.Close()
+		}
+		t.Fatalf("RunInTx returned (err = %v) while the only admission slot was held", r.err)
+	default:
+	}
 	release()
 
 	select {
 	case r := <-done:
 		if r.err != nil {
-			t.Fatalf("RunInTx err = %v after the quiesce ended, want nil", r.err)
+			t.Fatalf("RunInTx err = %v after the holder ended, want nil", r.err)
 		}
 		for r.res.Next() { // drain the (empty) result set
 		}
@@ -179,9 +194,31 @@ func TestRunInTx_AcquiresAfterQuiesceEnds(t *testing.T) {
 			t.Fatalf("Result.Close: %v", err)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("RunInTx was never admitted after the quiesce ended; the admission gate " +
-			"was not reopened")
+		t.Fatal("RunInTx was never admitted after the holder ended; the admission slot " +
+			"was not handed on")
 	}
+	if n := countLabel3566(t, eng, "N"); n != 1 {
+		t.Fatalf("after the admitted RunInTx: %d :N nodes, want 1", n)
+	}
+}
+
+// countLabel3566 returns the number of nodes labelled label in a fresh
+// autocommit read.
+func countLabel3566(t *testing.T, eng *cypher.Engine, label string) int64 {
+	t.Helper()
+	res, err := eng.Run(context.Background(), "MATCH (n:"+label+") RETURN count(n) AS c", nil)
+	if err != nil {
+		t.Fatalf("count %s: %v", label, err)
+	}
+	defer func() { _ = res.Close() }()
+	if !res.Next() {
+		t.Fatalf("count %s: no row (err %v)", label, res.Err())
+	}
+	c, ok := res.Record()["c"].(expr.IntegerValue)
+	if !ok {
+		t.Fatalf("count %s: %v", label, res.Record()["c"])
+	}
+	return int64(c)
 }
 
 // TestRunInTx_CommitsWhileAnotherTransactionIsOpen is the assertion that replaces

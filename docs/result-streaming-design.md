@@ -1,5 +1,10 @@
 # Result-Streaming Feasibility Spike (#1525)
 
+> **Current state (sprint 382, 2026-12-16).** `Graph.ApplyAtomically`, `visMu`
+> and the other in-memory engine mechanisms this spike analyses were deleted
+> with that engine in `821f116a`. On the paged engine a statement reads at a
+> snapshot pinned in the horizon and writes through one storage transaction.
+
 Status: **spike — feasibility verdict, design-only.** No implementation ships
 with this document. This is the authoritative record of *why* bounded-memory
 streaming of large Cypher result sets cannot be done safely on the current F3

@@ -28,6 +28,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -227,6 +228,160 @@ func DFSCtx[W any](ctx context.Context, c *csr.CSR[W], src graph.NodeID, visit f
 				continue
 			}
 			st.stack = append(st.stack, frontierItem{node: nb, depth: top.depth + 1})
+		}
+	}
+	return nil
+}
+
+// BFSSource is [BFSCtx] over an [AdjacencySource]: breadth-first traversal of
+// s's out-arcs from src, invoking visit for every reached node in
+// non-decreasing depth order (depth 0 for src) until visit returns false. A
+// src that s does not hold visits nothing.
+//
+// The visited set and the two wavefront buffers are sized by the traversal's
+// reach and charged to budget before they grow; a refusal ends the traversal
+// with an error wrapping memtrack.ErrPoolExhausted. Everything charged is
+// released on return. A nil budget returns [ErrNoBudget]. ctx is checked once
+// per level and bounds the source's reads; a read error ends the traversal
+// with that error.
+//
+// Concurrency: BFSSource owns s for its duration; distinct calls need distinct
+// sources.
+func BFSSource[W any](ctx context.Context, s AdjacencySource[W], src graph.NodeID, budget *memtrack.Account,
+	visit func(node graph.NodeID, depth int) bool) error {
+	defer metrics.Time("search.BFSSource").Stop()
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return err
+	}
+	defer sb.release()
+	if ok, err := s.Has(ctx, src); err != nil || !ok {
+		return err
+	}
+	unitV, unitN := mapUnit[struct{}](), sliceUnit[graph.NodeID]()
+	var peakV, peakCur, peakNext int
+	if err := sb.admit(1, &peakV, unitV); err != nil {
+		return err
+	}
+	if err := sb.admit(1, &peakCur, unitN); err != nil {
+		return err
+	}
+	visited := map[graph.NodeID]struct{}{src: {}}
+	cur := []graph.NodeID{src}
+	var next []graph.NodeID
+	for depth := 0; len(cur) > 0; depth++ {
+		if err := ctx.Err(); err != nil {
+			metrics.IncCounter("search.BFSSource.errors", 1)
+			return err
+		}
+		for _, node := range cur {
+			if !visit(node, depth) {
+				return nil
+			}
+			var gerr error
+			for a := range s.Out(ctx, node) {
+				if _, seen := visited[a.To]; seen {
+					continue
+				}
+				if gerr = sb.admit(len(visited)+1, &peakV, unitV); gerr != nil {
+					break
+				}
+				if gerr = sb.admit(len(next)+1, &peakNext, unitN); gerr != nil {
+					break
+				}
+				visited[a.To] = struct{}{}
+				next = append(next, a.To)
+			}
+			if gerr == nil {
+				gerr = s.Err()
+			}
+			if gerr != nil {
+				metrics.IncCounter("search.BFSSource.errors", 1)
+				return gerr
+			}
+		}
+		cur, next = next, cur[:0]
+		peakCur, peakNext = peakNext, peakCur
+	}
+	return nil
+}
+
+// DFSSource is [DFSCtx] over an [AdjacencySource]: iterative depth-first
+// traversal of s's out-arcs from src, invoking visit for every reached node
+// with its depth until visit returns false. Neighbours are explored in the
+// order s yields them, as [DFS] explores them in CSR order. A src that s does
+// not hold visits nothing.
+//
+// The visited set, the explicit stack and the per-node neighbour buffer are
+// charged to budget before they grow; a refusal ends the traversal with an
+// error wrapping memtrack.ErrPoolExhausted. Everything charged is released on
+// return. A nil budget returns [ErrNoBudget]. ctx is checked every 4096 pops
+// and bounds the source's reads.
+//
+// Concurrency: DFSSource owns s for its duration.
+func DFSSource[W any](ctx context.Context, s AdjacencySource[W], src graph.NodeID, budget *memtrack.Account,
+	visit func(node graph.NodeID, depth int) bool) error {
+	defer metrics.Time("search.DFSSource").Stop()
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return err
+	}
+	defer sb.release()
+	if ok, err := s.Has(ctx, src); err != nil || !ok {
+		return err
+	}
+	unitV, unitS, unitB := mapUnit[struct{}](), sliceUnit[frontierItem](), sliceUnit[graph.NodeID]()
+	var peakV, peakS, peakB int
+	if err := sb.admit(1, &peakS, unitS); err != nil {
+		return err
+	}
+	visited := make(map[graph.NodeID]struct{})
+	stack := []frontierItem{{node: src}}
+	var buf []graph.NodeID
+	for pops := 0; len(stack) > 0; pops++ {
+		if pops&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				metrics.IncCounter("search.DFSSource.errors", 1)
+				return err
+			}
+		}
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := visited[top.node]; seen {
+			continue
+		}
+		if err := sb.admit(len(visited)+1, &peakV, unitV); err != nil {
+			return err
+		}
+		visited[top.node] = struct{}{}
+		if !visit(top.node, int(top.depth)) {
+			return nil
+		}
+		buf = buf[:0]
+		var gerr error
+		for a := range s.Out(ctx, top.node) {
+			if gerr = sb.admit(len(buf)+1, &peakB, unitB); gerr != nil {
+				break
+			}
+			buf = append(buf, a.To)
+		}
+		if gerr == nil {
+			gerr = s.Err()
+		}
+		if gerr != nil {
+			metrics.IncCounter("search.DFSSource.errors", 1)
+			return gerr
+		}
+		// Push in reverse so the first neighbour is popped first, as DFSCtx
+		// does over the CSR run.
+		for i := len(buf) - 1; i >= 0; i-- {
+			if _, seen := visited[buf[i]]; seen {
+				continue
+			}
+			if err := sb.admit(len(stack)+1, &peakS, unitS); err != nil {
+				return err
+			}
+			stack = append(stack, frontierItem{node: buf[i], depth: top.depth + 1})
 		}
 	}
 	return nil

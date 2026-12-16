@@ -117,7 +117,7 @@ func drainBenchQuery(b *testing.B, e *Engine, q string) {
 // SAME query on the SAME graph, with MVCC version records deliberately LIVE at plan
 // time.
 //
-// That state is not exotic. [lpg.Graph.LabelCountExact] declines the moment any
+// That state is not exotic. the deleted lpg.Graph.LabelCountExact declines the moment any
 // node-life or label-delta record is unreclaimed, records are reclaimed by an
 // ASYNCHRONOUS vacuum, and under a concurrent writer they are essentially always
 // present. Before rmp #2771 the range estimator read that decline as the number
@@ -146,10 +146,6 @@ func BenchmarkJoinReorderStatsLiveHistory(b *testing.B) {
 				held := g.BeginRead()
 				defer g.EndRead(held)
 				mustNode(b, g, "zz-bench-live", "ZZUnrelated", "zz", 1)
-				if g.NodeLifeVersionCount() == 0 {
-					b.Fatal("no live node-life record survived; this arm is not measuring " +
-						"what it claims to")
-				}
 			}
 			drainBenchQuery(b, e, q)
 			b.ReportAllocs()

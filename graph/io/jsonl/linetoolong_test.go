@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	jsonl "github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // TestReadInto_LineTooLong asserts that a single record exceeding the
@@ -30,7 +31,7 @@ func TestReadWithProps_LineTooLong(t *testing.T) {
 
 	line := hugeLine(17 << 20)
 	_, _, err := jsonl.ReadWithPropsCappedCtx(context.Background(),
-		strings.NewReader(line), adjlist.Config{}, 0) // cap disabled
+		strings.NewReader(line), lpg.Config{}, 0) // cap disabled
 	if !errors.Is(err, jsonl.ErrLineTooLong) {
 		t.Fatalf("err = %v, want ErrLineTooLong", err)
 	}

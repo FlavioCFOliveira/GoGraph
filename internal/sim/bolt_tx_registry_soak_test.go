@@ -129,7 +129,7 @@ func TestBoltTxRegistry_QuotaChurn(t *testing.T) {
 	)
 	ctx := context.Background()
 	probe := newTxClockProbe()
-	srv, err := NewSimServerTxRegistry(SimEngineForServer(), clock.Real(), probe,
+	srv, err := NewSimServerTxRegistry(nil, clock.Real(), probe,
 		idleBound, totalBound, txQuotaLimit)
 	if err != nil {
 		t.Fatalf("NewSimServerTxRegistry: %v", err)
@@ -301,7 +301,7 @@ func measureTxListCost(t *testing.T, n int, stagger bool) time.Duration {
 	t.Helper()
 	ctx := context.Background()
 	probe := newTxClockProbe()
-	srv, err := NewSimServerTxRegistry(SimEngineForServer(), clock.Real(), probe,
+	srv, err := NewSimServerTxRegistry(nil, clock.Real(), probe,
 		10*time.Minute, 10*time.Minute, 0)
 	if err != nil {
 		t.Fatalf("NewSimServerTxRegistry: %v", err)

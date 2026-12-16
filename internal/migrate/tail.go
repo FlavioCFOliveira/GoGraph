@@ -1,0 +1,433 @@
+package migrate
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
+	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
+)
+
+// Errors of the tail step.
+var (
+	// ErrInvalidConfig reports a [TailConfig] without a WAL path or a node
+	// codec, or a [ReplayTail] without a paged graph or a gate report.
+	ErrInvalidConfig = errors.New("migrate: invalid tail configuration")
+	// ErrTailNotClean reports an old WAL tail that the previous engine's
+	// recovery would classify as not clean ([recovery.Result.IsClean] false):
+	// genuine corruption, a committed transaction with an undecodable op, an
+	// over-cap transaction, or a snapshot that does not reach the log. It
+	// wraps the stop reason. Nothing is migrated from such a store.
+	ErrTailNotClean = errors.New("migrate: the old WAL tail is not clean")
+	// ErrTailNeedsOldRecovery reports a tail holding a committed transaction
+	// whose old semantics only the previous engine's in-memory recovery
+	// implements: a legacy undirected or simple-graph store, a history written
+	// before rmp #3138, or a snapshot that records no WAL redo position (the
+	// log may overlap the image, which only an idempotent replay onto the old
+	// graph tolerates). [Migrate] also returns it for a tail that creates or
+	// drops a constraint. This package no longer embeds the previous engine's
+	// recovery (D641). The remedy is to fold the tail into the snapshot with
+	// GoGraph v0.19.0, the last tagged release with the previous engine: open
+	// the store, run one checkpoint with that release's
+	// Checkpointer.RunCheckpoint (or close a store.DB that owns a checkpointer
+	// and was given store.WithFinalCheckpoint; a plain close does not
+	// checkpoint), then migrate. See docs/migration-v1.md.
+	ErrTailNeedsOldRecovery = errors.New("migrate: the old WAL tail needs the previous engine's recovery")
+	// ErrTailChanged reports a replay that did not read the tail the gate
+	// scan read (another transaction count or end position): the source
+	// changed between the two passes. The paged store must be discarded.
+	ErrTailChanged = errors.New("migrate: the old WAL tail changed after the gate scan")
+	// ErrLegacyMirrorConflict reports a legacy undirected store whose two
+	// directions of one edge hold different values (a property key with two
+	// values, or two different relationship types): a directed relationship has
+	// one value, so the migration refuses the store and leaves it unchanged.
+	ErrLegacyMirrorConflict = errors.New("migrate: legacy undirected edge holds different values in its two directions")
+)
+
+// localHandleBit marks a handle the replay gives a relationship created by the
+// transaction being replayed. Relationship-record ids never reach bit 63 (the
+// rule store/txn's paged store relies on for its own local handles), so a
+// local handle never equals the id of an existing relationship.
+const localHandleBit uint64 = 1 << 63
+
+// RelRef is one paged relationship an old edge handle was migrated to. An
+// old relationship with several types became one paged relationship per type
+// (user decision 551), so one handle may map to several. A RelRef is a plain
+// value.
+type RelRef struct {
+	// Type is the relationship's type.
+	Type string
+	// ID is the paged relationship id.
+	ID uint64
+}
+
+// TailConfig names the old store's WAL tail and how to decode it.
+//
+// WALPath is the old store's WAL path; SnapshotDir and Manifest its published
+// snapshot (Manifest nil: no snapshot, the whole log is the history). Legacy is
+// the snapshot's legacy shape (internal/snapstream Source.LegacyShape).
+// Codec (required) and WeightCodec are the old store's codecs, as recovery
+// takes them. Constraints and Indexes are the snapshot's schema
+// (constraints.bin, indexdefs.bin), the seeds of [TailReport]'s schema.
+// MaxTxnOps is the old store's per-transaction op cap, with the convention of
+// recovery.Options.MaxTxnOps.
+//
+// A TailConfig is a plain value; the functions of this package do not retain
+// it.
+type TailConfig[N comparable, W any] struct {
+	Codec       txn.Codec[N]
+	WeightCodec txn.WeightCodec[W]
+	Manifest    *snapshot.Manifest
+	WALPath     string
+	SnapshotDir string
+	Constraints []legacylog.ConstraintRecord
+	Indexes     []legacylog.IndexRecord
+	MaxTxnOps   int
+	Legacy      snapshot.LegacyShape
+}
+
+// TailReport is what a scan or replay of the tail found.
+//
+// Txns and Ops count the committed transactions and op frames at or above the
+// snapshot's redo position; End is the end of the valid log. MaxCommitTS is the
+// highest commit timestamp the log carries and SnapshotCommitTS the snapshot's
+// instant: the paged store's commit-timestamp floor is their maximum.
+// Constraints and Indexes are the old store's schema after the tail (the
+// snapshot's sets with every CREATE/DROP of the log applied), which the bulk
+// build must create; the replay applies no schema DDL. ConstraintDDL counts
+// the CREATE/DROP CONSTRAINT ops of the committed transactions.
+//
+// Refs is filled by [ScanTail]: one entry per old edge handle that a committed
+// transaction names by handle without an earlier transaction of the tail
+// having created it — the snapshot relationships the tail references, bounded
+// by the tail. ScanTail leaves every value empty; the migration appends the
+// paged relationships the bulk build gave each handle it finds in the
+// snapshot (ids are not preserved), and [ReplayTail] resolves those
+// references through it. An empty value names no relationship. Compat
+// reports a history written before rmp #3138.
+//
+// A TailReport is a plain value; Refs is not safe for concurrent mutation.
+type TailReport struct {
+	Refs             map[uint64][]RelRef
+	Constraints      []legacylog.ConstraintRecord
+	Indexes          []legacylog.IndexRecord
+	End              int64
+	Txns             int
+	Ops              int
+	ConstraintDDL    int
+	MaxCommitTS      uint64
+	SnapshotCommitTS uint64
+	Compat           bool
+}
+
+// Floor returns the commit-timestamp floor the paged store needs before the
+// first replayed commit: max(SnapshotCommitTS, MaxCommitTS).
+func (r *TailReport) Floor() uint64 { return max(r.SnapshotCommitTS, r.MaxCommitTS) }
+
+// ScanTail is the gate of the tail step: it reads the old WAL from the
+// snapshot's redo position to the end of the valid log, decoding every frame
+// and every committed transaction (CRC, magic and version checked by the WAL
+// reader, op records by store/recovery), and applies nothing. It returns
+// [ErrTailNotClean] wrapping the stop reason when the previous engine's
+// recovery would report the tail not clean, and [ErrTailNeedsOldRecovery] when
+// the tail holds a committed transaction this package cannot replay. The
+// source is never written.
+//
+// It also fills [TailReport.Refs] and [TailReport.ConstraintDDL]. Memory: one
+// set entry per relationship the tail creates and one map entry per snapshot
+// handle it references, both bounded by the tail.
+func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (TailReport, error) {
+	defer metrics.Time("internal.migrate.ScanTail").Stop()
+	if err := cfg.check(); err != nil {
+		return TailReport{}, err
+	}
+	refs := make(map[uint64][]RelRef)
+	created := make(map[uint64]struct{})
+	ddl := 0
+	rep, err := scan(ctx, &cfg, func(_ context.Context, t *legacylog.TailTxn[N, W]) error {
+		for i := range t.Ops {
+			op := &t.Ops[i]
+			switch op.Kind {
+			case txn.OpCreateConstraint, txn.OpDropConstraint:
+				ddl++
+			case txn.OpAddEdgeH:
+				created[op.Handle] = struct{}{}
+			case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
+				txn.OpRemoveEdgeInstanceByHandle, txn.OpRemoveEdgeByHandle:
+				if _, ok := created[op.Handle]; !ok {
+					refs[op.Handle] = nil
+				}
+			}
+		}
+		return nil
+	})
+	rep.Refs, rep.ConstraintDDL = refs, ddl
+	return rep, err
+}
+
+// ReplayTail replays the old WAL tail into g, the paged store built from the
+// old snapshot, and returns what it replayed. gate is the report of a
+// successful [ScanTail] of the same cfg; the replay must read the same tail
+// ([ErrTailChanged] otherwise).
+//
+// Before the first commit it raises g's commit-timestamp floor to
+// [TailReport.Floor], so every replayed and later commit gets a larger
+// timestamp; the old commit order is preserved because the transactions are
+// committed one at a time, in log order. Each old committed transaction
+// becomes one transaction of g, applied and made durable by the paged commit
+// path (pagedcommit): it is visible whole once its commit returns, and a
+// failure leaves nothing of it. Ops name nodes by user key; a relationship of
+// the snapshot by the paged ids gate.Refs maps its old handle to (ids are not
+// preserved: the bulk build assigned them); a relationship created by an
+// earlier replayed transaction by the id the paged engine gave it.
+//
+// An old relationship split into one paged relationship per type (user
+// decision 551) is resolved by this rule: a property write, a property
+// removal and a deletion by its handle apply to every relationship it was
+// split into, which shared its one property set and its one existence; a
+// type assertion (OpSetEdgeLabelByHandle) applies to the relationship of that
+// type, else to the one of the smallest type (which fails as a type change,
+// as it would on an unsplit relationship); a metadata-only removal applies to
+// the one of the smallest type. An op whose
+// handle names no relationship the replay knows — absent from the snapshot, or
+// deleted earlier in the tail — changes nothing, as the previous engine's
+// replay of a handle naming no slot changed nothing; it is counted under
+// internal.migrate.ReplayTail.absentHandle. Schema-DDL ops are skipped: the
+// bulk build created the schema after the tail ([TailReport.Constraints],
+// [TailReport.Indexes]).
+//
+// An op the paged record model cannot express (a relationship-type change, a
+// metadata-only relationship removal) fails the replay with an error wrapping
+// [txn.ErrNotSupportedByPagedStore]. The replay stops at the first error, which
+// it returns with the report so far: the transactions before it are committed
+// in g, so a failed migration discards g. ctx is checked before every
+// transaction. g must have no other writer while the replay runs.
+func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], g *paged.Graph[N, W], gate *TailReport) (TailReport, error) {
+	defer metrics.Time("internal.migrate.ReplayTail").Stop()
+	if err := cfg.check(); err != nil {
+		return TailReport{}, err
+	}
+	if g == nil || gate == nil {
+		return TailReport{}, fmt.Errorf("%w: nil paged graph or gate report", ErrInvalidConfig)
+	}
+	backend, err := pagedcommit.New(g)
+	if err != nil {
+		return TailReport{}, fmt.Errorf("migrate: %w", err)
+	}
+	if f := gate.Floor(); f > 0 {
+		// The replay is the store's only writer and no commit is in flight,
+		// the precondition of RatchetTo.
+		g.Components().Clock.RatchetTo(f)
+	}
+	r := &replayer[N, W]{
+		backend: backend,
+		remap:   make(map[uint64]uint64, len(gate.Refs)),
+		splits:  make(map[uint64][]RelRef),
+		inBatch: make(map[uint64]uint64),
+	}
+	for h, refs := range gate.Refs {
+		if len(refs) == 0 {
+			continue
+		}
+		refs = slices.Clone(refs)
+		slices.SortFunc(refs, func(a, b RelRef) int { return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.ID, b.ID)) })
+		r.remap[h] = refs[0].ID
+		if len(refs) > 1 {
+			r.splits[h] = refs
+		}
+	}
+	rep, err := scan(ctx, &cfg, r.commit)
+	if err != nil {
+		return rep, err
+	}
+	if rep.Txns != gate.Txns || rep.End != gate.End {
+		return rep, fmt.Errorf("%w: gate read %d transactions to position %d, replay %d to %d",
+			ErrTailChanged, gate.Txns, gate.End, rep.Txns, rep.End)
+	}
+	return rep, nil
+}
+
+// check validates the configuration.
+func (cfg *TailConfig[N, W]) check() error {
+	if cfg.WALPath == "" {
+		return fmt.Errorf("%w: empty WAL path", ErrInvalidConfig)
+	}
+	if cfg.Codec == nil {
+		return fmt.Errorf("%w: nil node codec", ErrInvalidConfig)
+	}
+	return nil
+}
+
+// scan runs one [legacylog.ScanTail] over cfg's tail, calling fn per committed
+// transaction after the old-semantics check, and classifies the outcome.
+func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn func(context.Context, *legacylog.TailTxn[N, W]) error) (TailReport, error) {
+	src, err := legacylog.OpenTail(cfg.WALPath, cfg.SnapshotDir, cfg.Manifest)
+	if err != nil {
+		if errors.Is(err, legacylog.ErrForeignSnapshot) || errors.Is(err, legacylog.ErrSnapshotTooOld) ||
+			errors.Is(err, legacylog.ErrMissingSnapshot) {
+			return TailReport{}, fmt.Errorf("%w: %w", ErrTailNotClean, err)
+		}
+		return TailReport{}, fmt.Errorf("migrate: open old WAL: %w", err)
+	}
+	defer func() { _ = src.Close() }() // read-only source; nothing to flush
+	_, positioned := src.RedoPos()
+	needsOld := ""
+	switch {
+	case cfg.Legacy.Undirected:
+		needsOld = "legacy undirected store"
+	case cfg.Legacy.Simple:
+		needsOld = "legacy simple-graph store"
+	case src.NeedsCompat():
+		needsOld = "history written before rmp #3138"
+	case cfg.Manifest != nil && !positioned:
+		needsOld = "snapshot records no WAL redo position"
+	}
+	res, err := legacylog.ScanTail(ctx, src, legacylog.TailOptions[N, W]{
+		Codec: cfg.Codec, WeightCodec: cfg.WeightCodec, MaxTxnOps: cfg.MaxTxnOps,
+		Constraints: cfg.Constraints, Indexes: cfg.Indexes,
+	}, func(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
+		if needsOld != "" {
+			return fmt.Errorf("%w: %s, committed transaction at WAL frame %d", ErrTailNeedsOldRecovery, needsOld, t.Frame)
+		}
+		return fn(ctx, t)
+	})
+	rep := TailReport{
+		Compat:      src.NeedsCompat(),
+		Constraints: res.Constraints, Indexes: res.Indexes,
+		End: res.End, Txns: res.Txns, Ops: res.Ops, MaxCommitTS: res.MaxCommitTS,
+	}
+	if cfg.Manifest != nil {
+		rep.SnapshotCommitTS = cfg.Manifest.CommitTS
+	}
+	if err != nil {
+		return rep, err
+	}
+	if !res.IsClean() {
+		return rep, fmt.Errorf("%w: %w", ErrTailNotClean, res.TailErr)
+	}
+	return rep, nil
+}
+
+// replayer is the apply side of one [ReplayTail]; it is owned by the
+// goroutine running the replay.
+type replayer[N comparable, W any] struct {
+	backend *pagedcommit.Backend[N, W]
+	// remap maps the old handle of every live relationship the replay can
+	// name to its paged id: the snapshot relationships the tail references
+	// (seeded from the gate's Refs) and those a committed replayed transaction
+	// created; an entry is removed when a replayed transaction deletes it.
+	remap map[uint64]uint64
+	// splits holds, for a referenced snapshot handle split into several
+	// relationships, all of them in ascending type order (remap holds the
+	// first).
+	splits map[uint64][]RelRef
+	// inBatch maps the old handle of each relationship the transaction being
+	// replayed creates to its local handle; localOld is the inverse, indexed
+	// by the local sequence minus one. removed lists the old handles of
+	// earlier-created relationships the transaction deletes.
+	inBatch  map[uint64]uint64
+	localOld []uint64
+	removed  []uint64
+	ops      []txn.Op[N, W]
+}
+
+// commit replays one old committed transaction as one paged transaction.
+func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	clear(r.inBatch)
+	r.localOld, r.removed = r.localOld[:0], r.removed[:0]
+	ops := r.ops[:0]
+	for i := range t.Ops {
+		op := t.Ops[i]
+		switch op.Kind {
+		case txn.OpCreateConstraint, txn.OpDropConstraint, txn.OpCreateIndex, txn.OpDropIndex:
+			continue
+		case txn.OpAddEdgeH:
+			r.localOld = append(r.localOld, op.Handle)
+			local := localHandleBit | uint64(len(r.localOld))
+			r.inBatch[op.Handle] = local
+			op.Handle = local
+		case txn.OpSetEdgeLabelByHandle, txn.OpRemoveEdgeInstanceByHandle:
+			h, ok := r.resolve(op.Handle)
+			if !ok {
+				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+				continue
+			}
+			if refs, split := r.splits[op.Handle]; split && op.Kind == txn.OpSetEdgeLabelByHandle {
+				for _, ref := range refs {
+					if ref.Type == op.Label {
+						h = ref.ID
+						break
+					}
+				}
+			}
+			op.Handle = h
+		case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle, txn.OpRemoveEdgeByHandle:
+			h, ok := r.resolve(op.Handle)
+			if !ok {
+				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+				continue
+			}
+			if op.Kind == txn.OpRemoveEdgeByHandle {
+				if _, local := r.inBatch[op.Handle]; !local {
+					r.removed = append(r.removed, op.Handle)
+				}
+			}
+			if refs, split := r.splits[op.Handle]; split {
+				for _, ref := range refs {
+					op.Handle = ref.ID
+					ops = append(ops, op)
+				}
+				continue
+			}
+			op.Handle = h
+		}
+		ops = append(ops, op)
+	}
+	r.ops = ops
+	if len(ops) == 0 {
+		return nil
+	}
+	err := r.backend.CommitOpsCreated(ctx, ops, r.created)
+	clear(ops)
+	if err != nil {
+		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
+	}
+	for _, h := range r.removed {
+		delete(r.remap, h)
+		delete(r.splits, h)
+	}
+	metrics.IncCounter("internal.migrate.ReplayTail.txns", 1)
+	return nil
+}
+
+// resolve returns the handle the paged commit path must see for old handle h:
+// the local handle of a relationship the transaction creates, or the paged id
+// of a snapshot relationship or of one an earlier replayed transaction
+// created. ok is false when h names no relationship the replay knows.
+func (r *replayer[N, W]) resolve(h uint64) (uint64, bool) {
+	if l, ok := r.inBatch[h]; ok {
+		return l, true
+	}
+	id, ok := r.remap[h]
+	return id, ok
+}
+
+// created records the paged id of a relationship the committed transaction
+// created under local handle local.
+func (r *replayer[N, W]) created(local, id uint64) {
+	seq := local &^ localHandleBit
+	if local&localHandleBit == 0 || seq == 0 || seq > uint64(len(r.localOld)) {
+		return
+	}
+	r.remap[r.localOld[seq-1]] = id
+}

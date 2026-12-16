@@ -8,15 +8,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedPeople builds a graph of n :P nodes whose age cycles over buckets, which is
 // the shape that makes an equi-join on age worth substituting a hash join for.
 func seedPeople(t *testing.T, n, buckets int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	for i := 0; i < n; i++ {
 		r, err := eng.RunInTx(context.Background(),

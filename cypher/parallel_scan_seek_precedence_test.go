@@ -26,9 +26,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // sspNodes is the :Item population and sspThreshold the parallel threshold the
@@ -49,7 +48,7 @@ var sspSchema = []string{
 
 func seedSSPGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range sspNodes {
 		k := "i" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -70,7 +69,6 @@ func seedSSPGraph(t *testing.T) *lpg.Graph[string, float64] {
 			}
 		}
 	}
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 
@@ -200,16 +198,16 @@ func TestParallelScanReusesPendingSeekVerdict(t *testing.T) {
 	var sc readBuildScaffold
 	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, newNowAwareRegistry(e.reg, time.Now()))
 	bopts.indexSeekEnabled = e.indexSeekEnabled
-	bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
+	bopts.idxSnap = indexSeekSnapshotOf(rv)
 	bopts.parallelScanEnabled = true
 	bopts.parallelScanThreshold = 10
 
-	if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{}, e.g.IndexManager(), bopts) {
+	if !indexSeekWouldFire(sel, walker, labelSrc, params, map[string]int{}, e.idxMgr, bopts) {
 		t.Fatal("probe did not fire")
 	}
 	recorded := bopts.seekProbe.op
 	op, claimed, err := tryBuildParallelScanProject(proj, walker, labelSrc, e.reg, params,
-		map[string]int{}, e.g.IndexManager(), e.procReg, bopts)
+		map[string]int{}, e.idxMgr, e.procReg, bopts)
 	if err != nil {
 		t.Fatal(err)
 	}

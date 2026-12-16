@@ -481,7 +481,7 @@ func writeTarFile(dst string, r io.Reader, hdr *tar.Header) error {
 // vertex file lists one int64 id per line; the edge file lists
 // "from to [weight]" (whitespace-separated). The loader interns
 // every vertex up-front and adds an edge for every line in `.e`.
-func parseGraphalyticsEdgeList(root, name string) (*lpg.Graph[int64, struct{}], error) {
+func parseGraphalyticsEdgeList(root, name string) (_ *lpg.Graph[int64, struct{}], err error) {
 	vPath := filepath.Join(root, name+".v")
 	ePath := filepath.Join(root, name+".e")
 	vf, err := os.Open(vPath) // #nosec G304 -- root is under the controlled cache.
@@ -494,7 +494,10 @@ func parseGraphalyticsEdgeList(root, name string) (*lpg.Graph[int64, struct{}], 
 		return nil, fmt.Errorf("shapegen: open %s: %w", ePath, err)
 	}
 	defer func() { _ = ef.Close() }()
-	g := lpg.New[int64, struct{}](adjlist.Config{})
+	g, err := newRecorder[int64, struct{}](adjlist.Config{})
+	if err != nil {
+		return nil, err
+	}
 	// Vertices.
 	vs := bufio.NewScanner(vf)
 	vs.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -541,5 +544,5 @@ func parseGraphalyticsEdgeList(root, name string) (*lpg.Graph[int64, struct{}], 
 	if err := es.Err(); err != nil {
 		return nil, fmt.Errorf("shapegen: scan %s: %w", ePath, err)
 	}
-	return g, nil
+	return g.bulkGraph(adjlist.Config{})
 }

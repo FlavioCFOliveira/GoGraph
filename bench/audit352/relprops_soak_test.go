@@ -65,7 +65,7 @@ import (
 )
 
 func TestRelationshipPropsPlans(t *testing.T) {
-	g := buildRelGraph()
+	g := buildRelGraph(t)
 	engine := cypher.NewEngine(g)
 	for _, s := range relShapes {
 		p, err := engine.Explain(s.query, nil)
@@ -77,7 +77,7 @@ func TestRelationshipPropsPlans(t *testing.T) {
 }
 
 func TestSubqueryShapeRowCounts(t *testing.T) {
-	g := buildRelGraph()
+	g := buildRelGraph(t)
 	engine := cypher.NewEngine(g)
 	for _, s := range subqueryShapes {
 		p, err := engine.Explain(s.query, nil)
@@ -94,7 +94,7 @@ func TestSubqueryShapeRowCounts(t *testing.T) {
 // of DISTINCT properties projected, and projecting all five costs about five
 // times projecting one — while `RETURN r`, which materialises once, stays flat.
 func TestRelPropertyMaterialisationCount(t *testing.T) {
-	g := buildRelGraph()
+	g := buildRelGraph(t)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 	shapes := []struct{ name, query string }{

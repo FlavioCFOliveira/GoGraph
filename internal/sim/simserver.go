@@ -2,6 +2,7 @@ package sim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,8 +12,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 )
 
@@ -48,7 +47,10 @@ type SimServer struct {
 	// wire DDL counters adjudication ([SchemaChanger.RunChecked], rmp #2829),
 	// which snapshots the engine's own schema registries either side of a DDL
 	// statement sent over the wire.
-	eng       *cypher.Engine
+	eng *cypher.Engine
+	// ownsEng reports that the server built eng (a nil engine passed to a
+	// constructor) and closes it in Close.
+	ownsEng   bool
 	ln        *SimListener
 	cancel    context.CancelFunc
 	serveErr  chan error
@@ -62,10 +64,12 @@ type SimServer struct {
 const defaultSimResultRowCap = 100_000
 
 // NewSimServer builds a SimServer over the given engine and starts it serving on
-// an in-memory listener whose connection deadlines route through clk. The engine
-// must be non-nil; callers typically pass an engine with a finite result-row cap
-// (see [SimEngineForServer]). The returned server is already accepting; obtain
-// connections with [SimServer.Dial] and tear it down with [SimServer.Close].
+// an in-memory listener whose connection deadlines route through clk. A nil
+// engine selects a fresh [SimEngineForServer] engine that the server owns and
+// closes in [SimServer.Close] (every constructor of this file follows the same
+// rule); a non-nil engine stays the caller's, who closes it after the server.
+// The returned server is already accepting; obtain connections with
+// [SimServer.Dial] and tear it down with [SimServer.Close].
 //
 // Authentication is [server.NoAuthHandler]; use [NewSimServerAuth] to drive a
 // server that validates credentials.
@@ -483,9 +487,17 @@ func newSimServerWithLogger(eng *cypher.Engine, clk clock.Clock, log *slog.Logge
 }
 
 // newSimServer is the single constructor behind every SimServer entry point.
-func newSimServer(eng *cypher.Engine, clk clock.Clock, opts *simServerOptions) (*SimServer, error) {
-	if eng == nil {
-		return nil, fmt.Errorf("sim: NewSimServer: nil engine")
+func newSimServer(eng *cypher.Engine, clk clock.Clock, opts *simServerOptions) (_ *SimServer, err error) {
+	owns := eng == nil
+	if owns {
+		if eng, err = SimEngineForServer(); err != nil {
+			return nil, fmt.Errorf("sim: NewSimServer: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, eng.Close())
+			}
+		}()
 	}
 	auth := opts.auth
 	if auth == nil {
@@ -534,6 +546,7 @@ func newSimServer(eng *cypher.Engine, clk clock.Clock, opts *simServerOptions) (
 		serveErr: make(chan error, 1),
 		clk:      clk,
 		eng:      eng,
+		ownsEng:  owns,
 	}
 	go func() { s.serveErr <- srv.Serve(ctx, serveLn) }()
 	return s, nil
@@ -542,14 +555,17 @@ func newSimServer(eng *cypher.Engine, clk clock.Clock, opts *simServerOptions) (
 // SimEngineForServer builds a fresh in-memory directed-multigraph engine with a
 // finite result-row cap, suitable for backing a [SimServer]. The multigraph
 // model matches openCypher's additive-CREATE relationship semantics that the
-// Bolt e2e path expects.
+// Bolt e2e path expects. The caller closes the engine (cypher.Engine.Close
+// closes its graph); a server constructor given a nil engine builds and owns
+// one of these.
 //
 //nolint:revive // "Sim" prefix is the DST harness naming scheme (see SimDisk, SimStore, SimConn); the apparent stutter is intentional and consistent across the package.
-func SimEngineForServer() *cypher.Engine {
-	return cypher.NewEngineWithOptions(
-		newSimServerGraph(),
-		cypher.EngineOptions{MaxResultRows: defaultSimResultRowCap},
-	)
+func SimEngineForServer() (*cypher.Engine, error) {
+	g, err := newSimGraph()
+	if err != nil {
+		return nil, err
+	}
+	return cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: defaultSimResultRowCap}), nil
 }
 
 // Dial opens a new client connection to the server over the in-memory listener,
@@ -584,8 +600,9 @@ func (s *SimServer) DialConn() (*SimConn, error) { return s.ln.Dial() }
 // be comparing that function with itself.
 func (s *SimServer) ListenerAddr() string { return s.ln.Addr().String() }
 
-// Close stops accepting new connections, cancels the serve context, and waits
-// for the server to drain. It is idempotent and returns the server's exit error
+// Close stops accepting new connections, cancels the serve context, waits
+// for the server to drain, and closes the engine the server owns (one it
+// built for a nil engine). It is idempotent and returns the server's exit error
 // (nil on a clean shutdown).
 func (s *SimServer) Close() error {
 	s.closeOnce.Do(func() {
@@ -597,12 +614,9 @@ func (s *SimServer) Close() error {
 		case <-time.After(10 * time.Second):
 			s.closeErr = fmt.Errorf("sim: SimServer.Close: serve goroutine did not exit")
 		}
+		if s.ownsEng {
+			s.closeErr = errors.Join(s.closeErr, s.eng.Close())
+		}
 	})
 	return s.closeErr
-}
-
-// newSimServerGraph builds the directed multigraph the SimServer engine runs on,
-// matching the additive-CREATE relationship model the Bolt e2e path expects.
-func newSimServerGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
 }

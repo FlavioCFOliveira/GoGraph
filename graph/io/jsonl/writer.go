@@ -8,13 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -143,19 +143,19 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 // records, then all property records. This ordering ensures that
 // [ReadWithProps] can reconstruct the graph in a single pass.
 //
-// Tombstoned nodes — those removed via [lpg.Graph.RemoveNode] — are
-// excluded, together with every edge and property record referencing
-// them, so an export→import round trip never resurrects deleted data.
+// The export is [WriteStoreWithProps] over the paged store behind g: every
+// record is read at one snapshot, pinned for the whole export, so the output
+// is a transactionally consistent image of g whatever writers run
+// concurrently, and a removed node and its edges and properties are never
+// exported. Node records come in node-id order with their labels sorted;
+// edge records in node-id order of the source and the store's traversal
+// order within a source; property records per node in ascending key order.
+// Every node must carry a user key ([ErrUnkeyedNode] otherwise). A graph
+// whose backend is not the paged engine returns an error wrapping
+// [lpg.ErrBackendUnsupported].
 //
-// Concurrency: WriteWithProps and [WriteWithPropsCtx] are safe to call while
-// other goroutines write to g. The node set is bounded by the
-// [adjlist.AdjList.MaxNodeID] read before the name table is built: a node
-// created after that read is omitted, together with its edges and properties.
-// Labels, adjacency and properties are read per node, as the phases reach it,
-// so the output is not an atomic snapshot of the graph: a concurrent write may
-// be reflected for some nodes and not for others, and a node removed during
-// the export may still appear. For a transactionally consistent export, stop
-// the writers first.
+// Concurrency: WriteWithProps and [WriteWithPropsCtx] are safe to call
+// concurrently with any reader or writer of g.
 func WriteWithProps(w io.Writer, g *lpg.Graph[string, int64]) (int, error) {
 	n, err := WriteWithPropsCtx(context.Background(), w, g)
 	if err != nil {
@@ -164,153 +164,20 @@ func WriteWithProps(w io.Writer, g *lpg.Graph[string, int64]) (int, error) {
 	return n, err
 }
 
-// WriteWithPropsCtx is the context-aware variant of [WriteWithProps].
-// ctx.Err() is checked every 4096 records.
-//
-// JSONL write: node/edge/property phases + ctx tick
+// WriteWithPropsCtx is the context-aware variant of [WriteWithProps]: ctx is
+// checked every 4096 records read, as [WriteStoreWithPropsCtx] checks it.
 func WriteWithPropsCtx(ctx context.Context, w io.Writer, g *lpg.Graph[string, int64]) (int, error) {
 	defer metrics.Time("graph.io.jsonl.WriteWithProps").Stop()
-	bw := bufio.NewWriterSize(w, 64*1024)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
-	written := 0
-
-	a := g.AdjList()
-	maxID := uint64(a.MaxNodeID())
-
-	// Pre-resolve live node names in one pass to avoid repeated
-	// Mapper.Resolve calls in the hot loops.
-	names := make([]string, maxID)
-	live := make([]bool, maxID)
-	a.Mapper().Walk(func(id graph.NodeID, v string) bool {
-		// A node interned after maxID was read carries an id at or above
-		// the table length; it is outside this export's node set (rmp #2902).
-		if uint64(id) >= maxID {
-			return true
-		}
-		names[uint64(id)] = v
-		live[uint64(id)] = true
-		return true
-	})
-	// The Mapper retains tombstoned (logically removed) ids for NodeID
-	// stability; exporting them would resurrect deleted nodes on
-	// re-import. Clear them from the live set once so the node, edge,
-	// and property phases below skip the node and every incident edge
-	// at zero per-record cost.
-	for _, id := range g.TombstonedIDsStored() {
-		if uint64(id) < maxID {
-			live[uint64(id)] = false
-		}
-	}
-
-	// Phase 1: node records.
-	for id := uint64(0); id < maxID; id++ {
-		if !live[id] {
-			continue
-		}
-		// Carry node labels so a labelled graph round-trips faithfully
-		// (#1793). Omitted from the wire when the node has none (omitempty),
-		// keeping label-less output byte-identical and back-compatible.
-		labels := g.NodeLabels(names[id])
-		if len(labels) == 0 {
-			labels = nil
-		}
-		// NodeLabels returns a fresh slice in unspecified order — a node with
-		// more than eight labels holds them in a Go map — so sort it, keeping
-		// the export a deterministic function of the graph (rmp #2534).
-		slices.Sort(labels)
-		if err := enc.Encode(Record{Type: "node", ID: &names[id], Labels: labels}); err != nil {
-			metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-			return written, err
-		}
-		written++
-	}
-
-	// Phase 2: edge records.
-	for id := uint64(0); id < maxID; id++ {
-		if !live[id] {
-			continue
-		}
-		// srcPtr points into the names slice so the edge record carries a
-		// non-nil "src" even when the id is empty (rmp #2043); no allocation.
-		srcPtr := &names[id]
-		nb, ws := a.LoadEntry(graph.NodeID(id))
-		for i, n := range nb {
-			if written&0xFFF == 0 {
-				if cerr := ctx.Err(); cerr != nil {
-					_ = bw.Flush()
-					metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-					return written, cerr
-				}
-			}
-			if uint64(n) >= maxID || !live[uint64(n)] {
-				continue
-			}
-			// A weightless source (Config.Weightless) carries no weights column,
-			// so ws is nil; emit the zero weight, identical to a genuine 0.
-			var weight int64
-			if ws != nil {
-				weight = ws[i]
-			}
-			if err := enc.Encode(Record{Type: "edge", Src: srcPtr, Dst: &names[uint64(n)], Weight: weight}); err != nil {
-				metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-				return written, err
-			}
-			written++
-		}
-	}
-
-	// Phase 3: property records.
-	var propNames []string
-	for id := uint64(0); id < maxID; id++ {
-		if !live[id] {
-			continue
-		}
-		nodeKey := names[id]
-		props := g.NodeProperties(nodeKey)
-		// Emit in ascending key order, never in map-iteration order, so two
-		// exports of the same graph are byte-identical (rmp #2534). This is
-		// the GraphML writer's precedent. The reader applies each property
-		// record independently, so it depends on no order.
-		propNames = propNames[:0]
-		for propName := range props {
-			propNames = append(propNames, propName)
-		}
-		slices.Sort(propNames)
-		for _, propName := range propNames {
-			pv := props[propName]
-			if written&0xFFF == 0 {
-				if cerr := ctx.Err(); cerr != nil {
-					_ = bw.Flush()
-					metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-					return written, cerr
-				}
-			}
-			kindStr, valStr, perr := encodePropertyValue(pv)
-			if perr != nil {
-				_ = bw.Flush()
-				metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-				return written, fmt.Errorf("jsonl: property %q on node %q: %w", propName, nodeKey, perr)
-			}
-			if err := enc.Encode(Record{
-				Type:  "property",
-				ID:    &nodeKey,
-				Key:   &propName,
-				Value: valStr,
-				Kind:  kindStr,
-			}); err != nil {
-				metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-				return written, err
-			}
-			written++
-		}
-	}
-
-	if err := bw.Flush(); err != nil {
+	pg, ok := g.Backend().(*paged.Graph[string, int64])
+	if !ok {
 		metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
-		return written, err
+		return 0, fmt.Errorf("jsonl: export of a %T backend: %w", g.Backend(), lpg.ErrBackendUnsupported)
 	}
-	return written, nil
+	n, err := writeStore(ctx, w, pg, true)
+	if err != nil {
+		metrics.IncCounter("graph.io.jsonl.WriteWithPropsCtx.errors", 1)
+	}
+	return n, err
 }
 
 // encodePropertyValue serialises pv into a (kind, value) pair of strings

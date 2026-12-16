@@ -37,8 +37,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // estTableColumn returns the index of the column whose header cell is exactly
@@ -178,7 +178,7 @@ func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *t
 // count is what the query actually returned.
 func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, grp string) {
 		t.Helper()
 		if err := g.AddNode(key); err != nil {
@@ -450,7 +450,7 @@ func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *test
 	const n = 60
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	g := e.g
-	beforeOrder := g.LiveOrder()
+	beforeOrder := lpgtest.Order(t, g)
 
 	// The subject: a read whose plan carries estimates.
 	plan, err := e.Explain("MATCH (p:Person) RETURN p", nil)
@@ -470,7 +470,7 @@ func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *test
 	if _, err := e.ExplainTable("MATCH (p:Person) DETACH DELETE p", nil); err != nil {
 		t.Fatalf("ExplainTable(DETACH DELETE): %v", err)
 	}
-	if order := g.LiveOrder(); order != beforeOrder {
+	if order := lpgtest.Order(t, g); order != beforeOrder {
 		t.Fatalf("EXPLAIN changed the graph: %d live nodes before, %d after. A "+
 			"diagnostic that executes its own control arm is not a diagnostic",
 			beforeOrder, order)
@@ -551,7 +551,7 @@ func countEstimatedNodes(n *exec.PlanNode) int {
 // no-estimate glyph would hide exactly the prediction a reader of an empty result
 // most wants to check.
 func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	ctx := context.Background()
@@ -681,8 +681,8 @@ func TestPlanEstimate_AttributionRules(t *testing.T) {
 	if err := e.RefreshStatistics(context.Background()); err != nil {
 		t.Fatalf("RefreshStatistics: %v", err)
 	}
-	src := &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
-	walker := &lpgNodeWalker{g: e.g.ReadAt(nil)}
+	src := &lpgLabelResolver{g: portCView(t, e.g), eng: e}
+	walker := &lpgNodeWalker{g: portCView(t, e.g)}
 
 	scan := ir.NewNodeByLabelScan("p", "Person")
 	// A Selection the estimator CAN estimate, over that scan. Its estimate is the

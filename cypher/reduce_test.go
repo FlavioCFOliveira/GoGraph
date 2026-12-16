@@ -13,8 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runReduceQuery runs q against an empty graph and returns the single
@@ -22,7 +21,7 @@ import (
 // Fails the test on any error.
 func runReduceQuery(tb testing.TB, q string) expr.Value {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {

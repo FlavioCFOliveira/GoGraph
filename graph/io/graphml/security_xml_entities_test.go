@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	graphml "github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // Security regression battery for the GraphML reader's resistance to the
@@ -93,6 +94,7 @@ func TestSec_IO_GraphMLReadRepelsXXE_WithProps(t *testing.T) {
 		`</graph></graphml>`
 
 	g, _, err := graphml.ReadWithProps(strings.NewReader(doc))
+	lpgtest.Own(t, g)
 	if err == nil {
 		t.Fatalf("XXE document accepted by ReadWithProps: want a parse error")
 	}

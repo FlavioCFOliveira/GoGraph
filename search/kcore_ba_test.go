@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -39,11 +39,12 @@ func TestKCore_BarabasiAlbert(t *testing.T) {
 	)
 
 	g, err := shapegen.BarabasiAlbert(n, m, seed).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
 
 	coreness := KCore(c)
 

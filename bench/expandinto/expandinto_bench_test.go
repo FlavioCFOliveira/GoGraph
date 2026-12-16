@@ -87,6 +87,11 @@ func benchClosingAt(b *testing.B, nodes int, q string, degrees []int, mutual boo
 				}
 			})
 		}
+		// One fixture at a time: each degree's graph is closed (its store
+		// deleted) before the next is seeded.
+		if err := g.Close(); err != nil {
+			b.Fatalf("close SeedRing(%d, %d): %v", nodes, d, err)
+		}
 	}
 }
 
@@ -162,6 +167,9 @@ func benchSymmetricSwap(b *testing.B, hubOuts []int) {
 					drain(b, eng, expandinto.SwapQuery)
 				}
 			})
+		}
+		if err := g.Close(); err != nil {
+			b.Fatalf("close SeedReverseHub(%d): %v", hubOut, err)
 		}
 	}
 }

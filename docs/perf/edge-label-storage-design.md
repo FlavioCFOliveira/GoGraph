@@ -1,5 +1,10 @@
 # Edge-label storage — memory redesign (SPIKE, task #1582)
 
+> **Current state (sprint 382, 2026-12-16).** The edge-label store this spike
+> redesigns lived in `graph/lpg/lpg.go` and was deleted with the in-memory engine
+> in `821f116a`. In the paged engine a relationship's type is a token id in its
+> relationship record, fixed at creation (`store/record`, storage format §9).
+
 **Status:** design / go-no-go. **Date:** 2026-06-18. **Sprint:** 205 (S-mem-2026-06-18 #1).
 
 ## Problem (measured)

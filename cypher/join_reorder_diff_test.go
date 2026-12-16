@@ -18,8 +18,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildReorderGraph creates a graph with, for each (label → count) entry,
@@ -27,7 +27,7 @@ import (
 // Node keys are globally unique across labels so every node is distinct.
 func buildReorderGraph(t *testing.T, spec map[string]int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	// Deterministic label order so label-id interning is reproducible.
 	labels := make([]string, 0, len(spec))
 	for l := range spec {

@@ -29,8 +29,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
@@ -442,7 +442,7 @@ func TestRowBindPlan_ConcurrentResolutionIsSafe(t *testing.T) {
 // observable rather than merely present.
 func rowBindCollisionGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for _, q := range []string{

@@ -20,12 +20,11 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestStringOperatorAfterWith_2981(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	if _, errText := wpsDrain(t, e,
 		"CREATE (:P {name: 'alpha'}), (:P {name: 'abc'}), (:P {name: 'beta'}), "+

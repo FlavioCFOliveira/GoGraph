@@ -1,0 +1,649 @@
+package migrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snapstream"
+	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// migrate.go — the migration of one store directory (task 3465, design
+// docs/research/sprint-382/phase2-gap-analysis.md §13.3, decisions D26, D16a
+// and the user decisions of 2026-12-11/12).
+//
+// Steps, each followed by its crashpoint:
+//
+//  1. Gate ([CrashpointGate]): resume an interrupted publication, take the
+//     source's lock, remove stale staging, open the snapshot, scan the WAL
+//     tail ([ScanTail]), refuse with [ErrTailNeedsOldRecovery] a tail only
+//     the previous engine's recovery can replay (D641), and check the free
+//     space.
+//  2. Stream ([CrashpointStream]): every snapshot component into the
+//     external sorts.
+//  3. Sort ([CrashpointSort]): the slots joined with their label cells.
+//  4. Identity ([CrashpointIdentity]): node ids assigned, relationship
+//     endpoints translated (inside the build's relationship stream).
+//  5. Build ([CrashpointBuild]): store/bulk Build into <dir>.migrating.
+//  6. Replay ([CrashpointReplay]): the staged store opened, the clock floor
+//     raised, the tail replayed ([ReplayTail]), a checkpoint made durable,
+//     the store closed.
+//  7. Publish ([CrashpointPublish]): <dir> renamed to <dir>.v2-backup,
+//     <dir>.migrating to <dir>, the parent directory fsynced.
+//
+// Atomicity: until step 7's first rename the source is untouched and the
+// staging directory is discardable; a rerun removes it and starts over. A
+// crash between the two renames leaves <dir>.v2-backup and <dir>.migrating
+// without <dir>; a rerun detects it and completes the publication.
+
+// Crashpoints of the migration (internal/crashpoint), for the crash-injection
+// battery: each fires after its step completed.
+const (
+	CrashpointGate     = "migrate.gate"
+	CrashpointStream   = "migrate.stream"
+	CrashpointSort     = "migrate.sort"
+	CrashpointIdentity = "migrate.identity"
+	CrashpointBuild    = "migrate.build"
+	CrashpointReplay   = "migrate.replay"
+	CrashpointPublish  = "migrate.publish"
+)
+
+// Directory names of the migration, relative to the source directory <dir>.
+const (
+	// StagingSuffix names the staging directory <dir>.migrating.
+	StagingSuffix = ".migrating"
+	// BackupSuffix names the published source, <dir>.v2-backup.
+	BackupSuffix = ".v2-backup"
+	// ScratchSuffix names the default scratch directory <dir>.migrate-scratch.
+	ScratchSuffix = ".migrate-scratch"
+)
+
+// Memory defaults of [Config].
+const (
+	// DefaultMemoryBytes is the memory budget when Config.MemoryBytes is 0.
+	DefaultMemoryBytes int64 = 1 << 30
+	// MinMemoryBytes is the smallest budget accepted.
+	MinMemoryBytes int64 = 64 << 20
+	// replayHeadroomBytes is the part of the staged store's memory budget
+	// kept, besides its page cache and WAL buffer, for the tail replay's
+	// transactions and the store's RAM metadata, which share the budget's
+	// remainder (paged.Options.MemoryBudgetBytes, D17a).
+	replayHeadroomBytes int64 = 16 << 20
+)
+
+// Errors of the migration.
+var (
+	// ErrBudget reports a memory budget too small for the migration: a sort
+	// buffer or a single record does not fit, or the staged store's page
+	// cache, WAL buffer and replay headroom do not.
+	ErrBudget = errors.New("migrate: memory budget exhausted")
+	// ErrSourceInvalid reports source content the migration cannot carry over
+	// faithfully: a record the snapshot decoder skips, a duplicate node id,
+	// an unknown schema kind, a weight of the wrong width, a special file.
+	ErrSourceInvalid = errors.New("migrate: the old store holds content that cannot be migrated")
+	// ErrScratchCorrupt reports a scratch file that does not read back as
+	// written (a disk fault or outside interference).
+	ErrScratchCorrupt = errors.New("migrate: scratch data is corrupt")
+	// ErrStoreLocked reports a source directory locked by a running store or
+	// another migration.
+	ErrStoreLocked = errors.New("migrate: the store directory is locked by another process")
+	// ErrNotFound reports a source directory that does not exist or holds no
+	// store of the previous engine.
+	ErrNotFound = errors.New("migrate: no store directory")
+	// ErrAlreadyMigrated reports a directory that already holds a paged
+	// store.
+	ErrAlreadyMigrated = errors.New("migrate: the directory already holds a paged store")
+	// ErrBackupExists reports a <dir>.v2-backup beside a source that is not a
+	// paged store: an earlier migration's backup the operator must move away.
+	ErrBackupExists = errors.New("migrate: a backup directory of an earlier migration exists")
+	// ErrInconsistentLayout reports a <dir>.v2-backup without <dir> and
+	// without <dir>.migrating: the publication cannot be completed.
+	ErrInconsistentLayout = errors.New("migrate: backup present but neither the store nor its staging directory")
+	// ErrInsufficientSpace reports a filesystem without the free space the
+	// migration needs.
+	ErrInsufficientSpace = errors.New("migrate: insufficient free disk space")
+)
+
+// Config configures [Migrate].
+//
+// Dir is the old store's directory (its snapshot under Dir/snapshot, its WAL
+// at Dir/wal). ScratchDir holds the external sorts' runs; "" selects
+// Dir + [ScratchSuffix]. MemoryBytes is
+// the memory budget, split between the migration's sorts, the bulk build and
+// the staged store's page cache; 0 selects [DefaultMemoryBytes]. Codec
+// (required) and WeightCodec are the codecs the old store was written with
+// and the paged store is created for (nil WeightCodec: a weightless store);
+// MaxTxnOps is the old store's per-transaction op cap
+// (recovery.Options.MaxTxnOps convention). Logger receives one line per
+// completed step; nil discards.
+//
+// A Config is a plain value; Migrate does not retain it.
+type Config[N comparable, W any] struct {
+	Codec       txn.Codec[N]
+	WeightCodec txn.WeightCodec[W]
+	Logger      *slog.Logger
+	Dir         string
+	ScratchDir  string
+	MemoryBytes int64
+	MaxTxnOps   int
+}
+
+// Report describes a migration. It is a plain value.
+type Report struct {
+	// Dir is the migrated store; BackupDir the untouched source.
+	Dir, BackupDir string
+	// Nodes and Rels are the records the build wrote.
+	Nodes, Rels uint64
+	// DroppedRels counts snapshot relationships with an endpoint that is no
+	// live node (tombstoned or never named by the mapper); the previous
+	// engine resolved no such relationship.
+	DroppedRels uint64
+	// SplitRels counts old relationships the previous engine reported with
+	// more than one type; each became one paged relationship per type (user
+	// decision 551), which adds SplitAddedRels relationships in all.
+	SplitRels, SplitAddedRels uint64
+	// TailTxns is the number of old WAL transactions replayed.
+	TailTxns int
+	// Duration is the wall time.
+	Duration time.Duration
+	// Resumed reports a run that only completed an interrupted publication.
+	Resumed bool
+}
+
+// Migrate converts the old store in cfg.Dir to a paged store, offline. On
+// success cfg.Dir holds the paged store and cfg.Dir + [BackupSuffix] the
+// untouched source. On any error before the publication the source is
+// unchanged and nothing is published; a rerun starts over. See the file
+// comment for the steps.
+//
+// Errors: [ErrInvalidConfig], [ErrNotFound], [ErrAlreadyMigrated],
+// [ErrBackupExists], [ErrInconsistentLayout], [ErrStoreLocked],
+// [ErrInsufficientSpace], [ErrTailNotClean], [ErrTailNeedsOldRecovery],
+// [ErrTailChanged], [ErrLegacyMirrorConflict], [ErrBudget],
+// [ErrSourceInvalid], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
+// failing its checksum), the bulk build's errors (a constraint the data
+// violates among them), the paged store's, and ctx's.
+//
+// Migrate must be the only process using cfg.Dir; it holds the previous
+// engine's WAL lock for its whole run.
+func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *Report, err error) {
+	defer metrics.Time("internal.migrate.Migrate").Stop()
+	start := time.Now()
+	if cfg.Codec == nil || cfg.Dir == "" {
+		return nil, fmt.Errorf("%w: a store directory and a node codec are required", ErrInvalidConfig)
+	}
+	if cfg.MemoryBytes == 0 {
+		cfg.MemoryBytes = DefaultMemoryBytes
+	}
+	if cfg.MemoryBytes < MinMemoryBytes {
+		return nil, fmt.Errorf("%w: memory budget %d below %d", ErrInvalidConfig, cfg.MemoryBytes, MinMemoryBytes)
+	}
+	// Refuse a budget the staged store cannot open under before any work.
+	if _, err := stagedPageCache(cfg.MemoryBytes); err != nil {
+		return nil, err
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	dir, err := filepath.Abs(cfg.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	staging, backup := dir+StagingSuffix, dir+BackupSuffix
+	rep = &Report{Dir: dir, BackupDir: backup}
+	if done, err := resume(dir, staging, backup); err != nil || done {
+		rep.Resumed = done
+		rep.Duration = time.Since(start)
+		return rep, err
+	}
+	lock, err := acquireLock(filepath.Join(dir, "wal.lock"))
+	if err != nil {
+		return nil, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			err = errors.Join(err, releaseLock(lock))
+		}
+	}()
+	scratch := cfg.ScratchDir
+	if scratch == "" {
+		scratch = dir + ScratchSuffix
+	}
+	work := filepath.Join(scratch, "gograph-migrate-"+filepath.Base(dir))
+	if err := os.RemoveAll(work); err != nil {
+		return nil, fmt.Errorf("migrate: remove stale scratch: %w", err)
+	}
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		return nil, fmt.Errorf("migrate: create scratch: %w", err)
+	}
+	defer func() {
+		if rerr := os.RemoveAll(work); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("migrate: remove scratch: %w", rerr))
+		}
+		if cfg.ScratchDir == "" {
+			_ = os.Remove(scratch) // the default scratch root, removed when empty; a non-empty one is the operator's
+		}
+	}()
+	if err := os.RemoveAll(staging); err != nil {
+		return nil, fmt.Errorf("migrate: remove stale staging: %w", err)
+	}
+	published := false
+	defer func() {
+		if err != nil && !published {
+			_ = os.RemoveAll(staging) // best effort: a rerun removes it too
+		}
+	}()
+
+	// Step 1: gate.
+	g, err := openGate(ctx, &cfg, dir, work)
+	if err != nil {
+		return nil, err
+	}
+	rep.TailTxns = g.tail.Txns
+	cfg.Logger.Info("migrate: gate passed", "dir", dir, "tail_txns", g.tail.Txns)
+	crashpoint.Breakpoint(CrashpointGate)
+
+	// Steps 2–5: stream, sort, identity, build.
+	weight, err := record.DetectWeightEncoding[W](weightEncoder(cfg.WeightCodec), record.WeightCopyDefault)
+	if err != nil {
+		return nil, fmt.Errorf("%w: weight codec: %w", ErrInvalidConfig, err)
+	}
+	if err := build(ctx, &cfg, g, rep, staging, filepath.Join(work, "runs"), weight); err != nil {
+		return nil, err
+	}
+	crashpoint.Breakpoint(CrashpointBuild)
+
+	// Step 6: replay and checkpoint.
+	if err := replay(ctx, &cfg, g, staging, weight); err != nil {
+		return nil, err
+	}
+	cfg.Logger.Info("migrate: tail replayed and checkpointed", "txns", g.tail.Txns)
+	crashpoint.Breakpoint(CrashpointReplay)
+
+	// Step 7: publish.
+	if !holdLockAcrossRename {
+		locked = false
+		if err := releaseLock(lock); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.Rename(dir, backup); err != nil {
+		return nil, fmt.Errorf("migrate: rename the source to the backup: %w", err)
+	}
+	published = true // the source is now the backup: the staging must stay
+	if err := os.Rename(staging, dir); err != nil {
+		return nil, fmt.Errorf("migrate: rename the staging store into place (rerun to complete): %w", err)
+	}
+	if err := syncDir(filepath.Dir(dir)); err != nil {
+		return nil, err
+	}
+	crashpoint.Breakpoint(CrashpointPublish)
+	rep.Duration = time.Since(start)
+	cfg.Logger.Info("migrate: published", "dir", dir, "backup", backup, "nodes", rep.Nodes, "rels", rep.Rels,
+		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels, "duration", rep.Duration)
+	return rep, nil
+}
+
+// weightEncoder returns c as a record.WeightEncoder, nil for a nil codec.
+func weightEncoder[W any](c txn.WeightCodec[W]) record.WeightEncoder[W] {
+	if c == nil {
+		return nil
+	}
+	return c
+}
+
+// resume inspects the directory layout. done reports a publication it
+// completed (a crash between the two renames of step 7).
+func resume(dir, staging, backup string) (done bool, err error) {
+	dirFI, dirErr := os.Lstat(dir)
+	_, bkErr := os.Lstat(backup)
+	if bkErr == nil {
+		switch {
+		case errors.Is(dirErr, fs.ErrNotExist):
+			if _, err := os.Lstat(staging); err != nil {
+				return false, fmt.Errorf("%w: %s", ErrInconsistentLayout, backup)
+			}
+			if err := os.Rename(staging, dir); err != nil {
+				return false, fmt.Errorf("migrate: complete the publication: %w", err)
+			}
+			return true, syncDir(filepath.Dir(dir))
+		case dirErr != nil:
+			return false, fmt.Errorf("migrate: stat %q: %w", dir, dirErr)
+		case isPaged(dir):
+			return false, ErrAlreadyMigrated
+		default:
+			return false, fmt.Errorf("%w: %s", ErrBackupExists, backup)
+		}
+	}
+	switch {
+	case errors.Is(dirErr, fs.ErrNotExist):
+		return false, fmt.Errorf("%w: %s", ErrNotFound, dir)
+	case dirErr != nil:
+		return false, fmt.Errorf("migrate: stat %q: %w", dir, dirErr)
+	case !dirFI.IsDir():
+		return false, fmt.Errorf("%w: %s is not a directory", ErrInvalidConfig, dir)
+	case isPaged(dir):
+		return false, ErrAlreadyMigrated
+	}
+	return false, nil
+}
+
+// isPaged reports whether dir holds a paged store's data-file directory.
+func isPaged(dir string) bool {
+	fi, err := os.Lstat(filepath.Join(dir, "pages"))
+	return err == nil && fi.IsDir()
+}
+
+// gate is the outcome of step 1: the snapshot to stream and the tail to
+// replay.
+type gate[N comparable, W any] struct {
+	src  snapstream.Source
+	tcfg TailConfig[N, W]
+	tail TailReport
+}
+
+// openGate runs step 1.
+func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, work string) (*gate[N, W], error) {
+	snapDir := filepath.Join(dir, "snapshot")
+	src, m, err := openSnapshot(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	if src == nil && !hasWAL(dir) {
+		return nil, fmt.Errorf("%w: %s holds neither a snapshot nor a WAL", ErrNotFound, dir)
+	}
+	g := &gate[N, W]{
+		src: src,
+		tcfg: TailConfig[N, W]{
+			Codec: cfg.Codec, WeightCodec: cfg.WeightCodec, MaxTxnOps: cfg.MaxTxnOps,
+			WALPath: filepath.Join(dir, "wal"), Manifest: m,
+		},
+	}
+	if src != nil {
+		g.tcfg.SnapshotDir = snapDir
+		u, s := src.LegacyShape()
+		g.tcfg.Legacy = snapshot.LegacyShape{Undirected: u, Simple: s}
+		if err := seedSchema(src, &g.tcfg); err != nil {
+			return nil, err
+		}
+	}
+	why := ""
+	switch {
+	case !hasWAL(dir):
+		// A snapshot-only store (cmd/gograph-import writes one): no tail.
+		g.tail = TailReport{Refs: map[uint64][]RelRef{}, Constraints: g.tcfg.Constraints, Indexes: g.tcfg.Indexes}
+		if m != nil {
+			g.tail.SnapshotCommitTS = m.CommitTS
+		}
+	default:
+		g.tail, err = ScanTail(ctx, g.tcfg)
+		switch {
+		case errors.Is(err, ErrTailNeedsOldRecovery):
+			why = err.Error()
+		case err != nil:
+			return nil, err
+		case g.tail.ConstraintDDL > 0:
+			why = "the WAL tail changes the constraint set"
+		}
+	}
+	if why != "" {
+		// D641: the tails only the previous engine's recovery could replay are
+		// refused. The operator folds the tail into the snapshot with a
+		// checkpoint taken by GoGraph v0.19.0, then migrates.
+		if !errors.Is(err, ErrTailNeedsOldRecovery) {
+			err = fmt.Errorf("%w: %s", ErrTailNeedsOldRecovery, why)
+		}
+		return nil, fmt.Errorf("%w; open the store with GoGraph v0.19.0, take one checkpoint (Checkpointer.RunCheckpoint, or close with store.WithFinalCheckpoint on a DB that owns a checkpointer), then migrate; see docs/migration-v1.md", err)
+	}
+	if err := checkSpace(dir, work, m); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// hasWAL reports whether dir holds a previous-engine WAL: the single-file
+// log or the control file of a segmented one.
+func hasWAL(dir string) bool {
+	for _, name := range []string{"wal", "wal.control"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// openSnapshot opens the snapshot in snapDir; nil without error when the
+// directory holds no published snapshot.
+func openSnapshot(snapDir string) (snapstream.Source, *snapshot.Manifest, error) {
+	if _, err := os.Lstat(filepath.Join(snapDir, "manifest.json")); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	src, err := snapstream.Open(snapDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: open snapshot: %w", err)
+	}
+	m, ok := src.Manifest().(snapshot.Manifest)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: unexpected manifest type %T", ErrSourceInvalid, src.Manifest())
+	}
+	return src, &m, nil
+}
+
+// seedSchema reads the snapshot's schema into the tail configuration.
+func seedSchema[N comparable, W any](src snapstream.Source, tcfg *TailConfig[N, W]) error {
+	c, err := src.Constraints()
+	if err != nil {
+		return fmt.Errorf("migrate: read constraints.bin: %w", err)
+	}
+	cr, ok := c.(snapshot.ConstraintsReadback)
+	if !ok {
+		return fmt.Errorf("%w: unexpected constraints type %T", ErrSourceInvalid, c)
+	}
+	ix, err := src.IndexDefs()
+	if err != nil {
+		return fmt.Errorf("migrate: read indexdefs.bin: %w", err)
+	}
+	ir, ok := ix.(snapshot.IndexDefsReadback)
+	if !ok {
+		return fmt.Errorf("%w: unexpected index definitions type %T", ErrSourceInvalid, ix)
+	}
+	tcfg.Constraints, tcfg.Indexes = constraintRecords(cr.Specs), indexRecords(ir.Specs)
+	return nil
+}
+
+// checkSpace checks, before anything is written, that the scratch and the
+// staging filesystems can hold the migration: scratch ≈ 3× the snapshot's
+// components (the sort runs); staging ≈ 2× the snapshot plus the WAL
+// (the paged store and the replayed tail). The figures are estimates; a
+// platform that cannot measure free space skips the check.
+func checkSpace(dir, work string, m *snapshot.Manifest) error {
+	var snapBytes uint64
+	if m != nil {
+		for _, f := range m.Files {
+			if f.Size > 0 {
+				snapBytes += uint64(f.Size)
+			}
+		}
+	}
+	walBytes, err := treeBytes(filepath.Join(dir, "wal"), filepath.Join(dir, "wal.d"))
+	if err != nil {
+		return err
+	}
+	scratchNeed := 3 * snapBytes
+	stagingNeed := 2*snapBytes + walBytes
+	sFree, sDev, sKnown, err := freeSpace(work)
+	if err != nil {
+		return err
+	}
+	tFree, tDev, tKnown, err := freeSpace(filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	if sKnown && tKnown && sDev == tDev {
+		if need := scratchNeed + stagingNeed; tFree < need {
+			return fmt.Errorf("%w: %d bytes free on %s, about %d needed", ErrInsufficientSpace, tFree, filepath.Dir(dir), need)
+		}
+		return nil
+	}
+	if sKnown && sFree < scratchNeed {
+		return fmt.Errorf("%w: %d bytes free on the scratch filesystem, about %d needed", ErrInsufficientSpace, sFree, scratchNeed)
+	}
+	if tKnown && tFree < stagingNeed {
+		return fmt.Errorf("%w: %d bytes free on %s, about %d needed", ErrInsufficientSpace, tFree, filepath.Dir(dir), stagingNeed)
+	}
+	return nil
+}
+
+// treeBytes sums the sizes of the regular files at or under the given paths;
+// an absent path counts zero.
+func treeBytes(paths ...string) (uint64, error) {
+	var n uint64
+	for _, root := range paths {
+		err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, werr error) error {
+			if errors.Is(werr, fs.ErrNotExist) {
+				return nil
+			}
+			if werr != nil {
+				return werr
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if fi.Size() > 0 {
+				n += uint64(fi.Size()) //nolint:gosec // G115: positive, checked above
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, fmt.Errorf("migrate: size %q: %w", root, err)
+		}
+	}
+	return n, nil
+}
+
+// build runs steps 2–5.
+func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], rep *Report, staging, runDir string, weight pagefile.WeightEncoding) error {
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return fmt.Errorf("migrate: create the sort directory: %w", err)
+	}
+	cons, err := buildConstraints(g.tail.Constraints)
+	if err != nil {
+		return err
+	}
+	idx, err := buildIndexes(g.tail.Indexes)
+	if err != nil {
+		return err
+	}
+	share := cfg.MemoryBytes / 2
+	p := &pipeline[N, W]{
+		codec: cfg.Codec, wcodec: cfg.WeightCodec, src: g.src, refs: g.tail.Refs, stats: rep,
+		runDir: runDir, chunk: int(min(share/4, 1<<30)), compat: g.tail.Compat, slotProps: true,
+	}
+	if g.src != nil {
+		undirected, _ := g.src.LegacyShape()
+		p.fold = undirected
+		p.slotProps = g.src.ManifestVersion() >= snapshot.ManifestVersionSlotProps
+	}
+	defer p.release()
+	if err := p.newSorts(); err != nil {
+		return err
+	}
+	if err := p.stream(ctx); err != nil {
+		return err
+	}
+	cfg.Logger.Info("migrate: snapshot streamed")
+	crashpoint.Breakpoint(CrashpointStream)
+	if err := p.joinSlots(ctx); err != nil {
+		return err
+	}
+	cfg.Logger.Info("migrate: slots joined with their types")
+	crashpoint.Breakpoint(CrashpointSort)
+	stats, err := bulk.Build(ctx, staging, &bulk.Input{
+		Nodes: p.nodes(ctx), Rels: p.rels(ctx), Indexes: idx, Constraints: cons,
+	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, MemoryBytes: cfg.MemoryBytes - share})
+	if err != nil {
+		return fmt.Errorf("migrate: bulk build: %w", err)
+	}
+	cfg.Logger.Info("migrate: paged store built", "nodes", stats.Nodes, "rels", stats.Rels,
+		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels)
+	return nil
+}
+
+// stagedPageCache returns the page cache of the staged store opened under the
+// memory budget memory: at most half of it, and small enough that the budget
+// also holds the WAL buffer (wal.DefaultBufferBytes, the one fixed
+// reservation at open) and [replayHeadroomBytes], so that
+// paged.Options.Validate accepts the budget and the replay has room. It
+// fails with an error wrapping [ErrBudget] when that leaves less than
+// paged.MinPageCacheBytes.
+func stagedPageCache(memory int64) (int64, error) {
+	pageCache := min(memory/2, memory-wal.DefaultBufferBytes-replayHeadroomBytes)
+	pageCache = pageCache / pagefile.PageSize * pagefile.PageSize
+	if pageCache < paged.MinPageCacheBytes {
+		return 0, fmt.Errorf("%w: memory budget %d bytes cannot hold the staged store's page cache (at least %d bytes), WAL buffer (%d bytes) and replay headroom (%d bytes)",
+			ErrBudget, memory, paged.MinPageCacheBytes, wal.DefaultBufferBytes, replayHeadroomBytes)
+	}
+	return pageCache, nil
+}
+
+// replay runs step 6 on the built store in staging.
+func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], staging string, weight pagefile.WeightEncoding) (err error) {
+	pageCache, err := stagedPageCache(cfg.MemoryBytes)
+	if err != nil {
+		return err
+	}
+	c, err := paged.Assemble(ctx, staging, &paged.Options{
+		PageCacheBytes: pageCache, MemoryBudgetBytes: cfg.MemoryBytes, WALBufferBytes: wal.DefaultBufferBytes,
+		Weight: &weight, Label: "migrate",
+	})
+	if err != nil {
+		return fmt.Errorf("migrate: assemble the built store: %w", err)
+	}
+	if err := c.Start(ctx); err != nil {
+		return errors.Join(fmt.Errorf("migrate: start the built store: %w", err), c.Close(context.WithoutCancel(ctx)))
+	}
+	pg, err := paged.New[N, W](c, paged.Config[N, W]{
+		Codec: cfg.Codec, WeightCodec: cfg.WeightCodec, Weightless: cfg.WeightCodec == nil,
+	})
+	if err != nil {
+		return errors.Join(fmt.Errorf("migrate: open the built store: %w", err), c.Close(context.WithoutCancel(ctx)))
+	}
+	defer func() {
+		if cerr := pg.Close(context.WithoutCancel(ctx)); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("migrate: close the built store: %w", cerr))
+		}
+	}()
+	if g.tail.Txns > 0 {
+		if _, err := ReplayTail(ctx, g.tcfg, pg, &g.tail); err != nil {
+			return err
+		}
+	} else if f := g.tail.Floor(); f > 0 {
+		// No commit runs: the floor is raised here and made durable by the
+		// checkpoint below, whose record carries the clock's allocation
+		// counter. The store has no other writer, RatchetTo's precondition.
+		pg.Components().Clock.RatchetTo(f)
+	}
+	if err := pg.Components().Checkpoint.RunOnce(ctx); err != nil {
+		return fmt.Errorf("migrate: checkpoint the migrated store: %w", err)
+	}
+	return nil
+}

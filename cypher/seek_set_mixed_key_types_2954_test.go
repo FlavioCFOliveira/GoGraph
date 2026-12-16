@@ -20,18 +20,13 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 const seed2954 = `UNWIND range(1, 100) AS i CREATE (:L {id: i, s: 'v' + toString(i)})`
@@ -110,7 +105,7 @@ func check2954(t *testing.T, eng, ref *cypher.Engine, kind string) {
 // scanRef2954 seeds the fixture on an engine with no index, the scan arm.
 func scanRef2954(t *testing.T) *cypher.Engine {
 	t.Helper()
-	ref := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	ref := cypher.NewEngine(lpgtest.StringFloat64(t))
 	run2954(t, ref, seed2954)
 	run2954(t, ref, mixed2954)
 	return ref
@@ -120,44 +115,23 @@ func TestSeekSetMixedKeyTypes_2954(t *testing.T) {
 	for _, kind := range []string{"hash", "btree"} {
 		ddl := `CREATE INDEX l_s FOR (n:L) ON (n.s) OPTIONS {indexType: '` + kind + `'}`
 		t.Run(kind+"/memory", func(t *testing.T) {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			for _, q := range []string{seed2954, mixed2954, ddl} {
 				run2954(t, eng, q)
 			}
 			check2954(t, eng, scanRef2954(t), kind)
 		})
 		t.Run(kind+"/wal/recovered", func(t *testing.T) {
-			dir := t.TempDir()
-			w, err := wal.Open(filepath.Join(dir, "wal"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("wal.Close: %v", err)
-				}
-			})
-			st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), w,
-				txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})
-			eng := cypher.NewEngineWithStore(st)
+			st := portINewStore(t, store.Options[string, float64]{})
+			eng := st.eng
 			// The index exists before the mixed values are written, so the
 			// write-path index maintenance is exercised as well as the backfill.
 			for _, q := range []string{seed2954, ddl, mixed2954} {
 				run2954(t, eng, q)
 			}
 			check2954(t, eng, scanRef2954(t), kind)
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			rec, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-				Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			check2954(t, cypher.NewEngineWithOptions(rec.Graph, cypher.EngineOptions{
-				RecoveredIndexes: cypher.IndexDefsFromRecovery(rec.Indexes),
-			}), scanRef2954(t), kind)
+			st.Reopen()
+			check2954(t, st.eng, scanRef2954(t), kind)
 		})
 	}
 }

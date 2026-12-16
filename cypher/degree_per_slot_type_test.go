@@ -19,14 +19,20 @@ package cypher
 // twice gone green over a real defect because both arms shared the broken code —
 // here, for instance, the typed rewrite and the enumeration agreed on 2 for a
 // pair holding one typed and one untyped edge, and both were wrong.
+//
+// Paged engine (rmp #3532): a relationship's type is fixed at creation, and
+// SetEdgeLabel/RemoveEdgeLabel cannot retype an existing relationship. The
+// cases that typed handle-less slots by naming the pair, gave one relationship
+// two types, or cleared every slot's type were deleted; the pair-naming cases
+// that only stood for "N parallel typed edges" now build them with
+// AddEdgeLabeled.
 
 import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // perSlotFixture returns an empty directed multigraph holding three :P nodes with
@@ -38,8 +44,7 @@ import (
 // (handle-carrying slot) and a Go-API AddEdge (handle-less slot) on ONE pair.
 func perSlotFixture(t *testing.T) (*lpg.Graph[string, float64], *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i, k := range []string{"a", "b", "c"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode(%q): %v", k, err)
@@ -84,23 +89,16 @@ type perSlotCase struct {
 func perSlotCases() []perSlotCase {
 	return []perSlotCase{
 		{
-			// SetEdgeLabel names the PAIR, so it types both handle-less slots.
-			name: "two handle-less parallel slots typed by SetEdgeLabel",
+			name: "two Go-API parallel K edges",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "b", 2)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "b", "K", 2)
 			},
 			far: "b", farQ: true, wantDeg: 2, wantK: 2, wantM: 0,
 		},
 		{
-			name: "three handle-less parallel slots typed by SetEdgeLabel",
+			name: "three Go-API parallel K edges",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "b", 3)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "b", "K", 3)
 			},
 			far: "b", farQ: true, wantDeg: 3, wantK: 3, wantM: 0,
 		},
@@ -132,66 +130,11 @@ func perSlotCases() []perSlotCase {
 			far: "b", farQ: true, wantDeg: 2, wantK: 1, wantM: 1,
 		},
 		{
-			// Different types on one pair, built by naming the pair TWICE. The
-			// first call types both free slots, so the second finds none free and
-			// the type applies to both slots as well: two relationships that each
-			// carry both types. That is what naming the pair means, and it is why
-			// the interleaved build in the next case differs.
-			name: "different types via SetEdgeLabel twice on two parallel slots",
-			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "b", 2)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
-				if err := g.SetEdgeLabel("a", "b", "M"); err != nil {
-					t.Fatal(err)
-				}
-			},
-			far: "b", farQ: true, wantDeg: 2, wantK: 2, wantM: 2,
-		},
-		{
-			// Interleaved: each SetEdgeLabel finds exactly one free slot, so the
-			// two relationships end up with one type each. Distinguishing this from
-			// the case above is only possible because the types are stored per-slot.
-			name: "different types via interleaved AddEdge and SetEdgeLabel",
-			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "b", 1)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
-				addEdges(t, g, "a", "b", 1)
-				if err := g.SetEdgeLabel("a", "b", "M"); err != nil {
-					t.Fatal(err)
-				}
-			},
-			far: "b", farQ: true, wantDeg: 2, wantK: 1, wantM: 1,
-		},
-		{
-			// A single slot named twice: the one relationship carries both types,
-			// the second of which has no free slot and lives in the pair's overflow.
-			name: "one slot named twice puts the second type in overflow",
-			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "b", 1)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
-				if err := g.SetEdgeLabel("a", "b", "M"); err != nil {
-					t.Fatal(err)
-				}
-			},
-			far: "b", farQ: true, wantDeg: 1, wantK: 1, wantM: 1,
-		},
-		{
-			// MIXED: one Cypher-created handle-carrying slot plus one Go-API
-			// handle-less slot, both typed :K. The handle record answers for the
-			// first, the label column for the second.
-			name: "mixed handle-carrying and handle-less slots both typed K",
+			// MIXED: one Cypher-created and one Go-API edge, both typed :K.
+			name: "mixed Cypher and Go-API edges both typed K",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], eng *Engine) {
 				createTyped(t, eng, 0, 1, "K")
-				addEdges(t, g, "a", "b", 1)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "b", "K", 1)
 			},
 			far: "b", farQ: true, wantDeg: 2, wantK: 2, wantM: 0,
 		},
@@ -206,16 +149,12 @@ func perSlotCases() []perSlotCase {
 			far: "b", farQ: true, wantDeg: 2, wantK: 1, wantM: 0,
 		},
 		{
-			// MIXED with different types: the Cypher slot is :M, the Go-API slot
-			// is typed :K by naming the pair. Naming the pair must not overwrite
-			// what the handle record says about the other slot.
-			name: "mixed handle-carrying M and a handle-less slot named K",
+			// MIXED with different types: the Cypher edge is :M, the Go-API edge
+			// :K.
+			name: "mixed Cypher M and a Go-API K edge",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], eng *Engine) {
 				createTyped(t, eng, 0, 1, "M")
-				addEdges(t, g, "a", "b", 1)
-				if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "b", "K", 1)
 			},
 			far: "b", farQ: true, wantDeg: 2, wantK: 1, wantM: 1,
 		},
@@ -234,12 +173,9 @@ func perSlotCases() []perSlotCase {
 		{
 			// The far node does NOT carry :Q, so every labelled spelling is 0 while
 			// the unlabelled ones are 2.
-			name: "two handle-less parallel slots to a far node without the label",
+			name: "two parallel K edges to a far node without the label",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "c", 2)
-				if err := g.SetEdgeLabel("a", "c", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "c", "K", 2)
 			},
 			far: "c", farQ: false, wantDeg: 2, wantK: 2, wantM: 0,
 		},
@@ -257,17 +193,24 @@ func perSlotCases() []perSlotCase {
 			far: "a", farQ: false, wantDeg: 12, wantK: 1, wantM: 0,
 		},
 		{
-			// SELF-LOOP whose untyped slots are then named: every one of the twelve
-			// slots is a :K relationship.
-			name: "self-loop with twelve slots all named by SetEdgeLabel",
+			// SELF-LOOP of twelve :K relationships.
+			name: "self-loop with twelve K edges",
 			build: func(t *testing.T, g *lpg.Graph[string, float64], _ *Engine) {
-				addEdges(t, g, "a", "a", 12)
-				if err := g.SetEdgeLabel("a", "a", "K"); err != nil {
-					t.Fatal(err)
-				}
+				addLabeledEdges(t, g, "a", "a", "K", 12)
 			},
 			far: "a", farQ: false, wantDeg: 12, wantK: 12, wantM: 0,
 		},
+	}
+}
+
+// addLabeledEdges appends n parallel edges of type relType from src to dst
+// through the Go API.
+func addLabeledEdges(t *testing.T, g *lpg.Graph[string, float64], src, dst, relType string, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := g.AddEdgeLabeled(src, dst, 1, relType); err != nil {
+			t.Fatalf("AddEdgeLabeled(%s, %s, %s): %v", src, dst, relType, err)
+		}
 	}
 }
 
@@ -357,104 +300,38 @@ func TestPerSlotRelType_EngineSpellingsAgreeWithAbsoluteOracle(t *testing.T) {
 	}
 }
 
-// TestPerSlotRelType_BoundedAndUnboundedDegreesAgree pins the lpg-level absolute
-// counts behind the engine's rewrites, and the contract the bounded and unbounded
-// walkers document: they may differ about WHEN they stop counting, never about
-// WHICH edges count. The unbounded form used to take a column-only fast path that
-// consulted neither the per-handle store nor the pair's overflow list, so it could
-// disagree with the bounded form it shares its documentation with.
-func TestPerSlotRelType_BoundedAndUnboundedDegreesAgree(t *testing.T) {
+// TestPerSlotRelType_PairLabelUnionAgrees pins the per-pair label answer behind
+// the per-slot counts: a pair's DERIVED type set is the union over its slots, so
+// HasEdgeLabel reports a type exactly when some slot carries it. Making the
+// storage per-slot must not change that. The per-type degree counts themselves
+// are pinned through the engine by
+// TestPerSlotRelType_EngineSpellingsAgreeWithAbsoluteOracle; the old engine's
+// OutDegree/OutDegreeByType(Bounded) walkers this test also covered were
+// deleted with that engine (D645).
+func TestPerSlotRelType_PairLabelUnionAgrees(t *testing.T) {
 	for _, tc := range perSlotCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			g, eng := perSlotFixture(t)
 			tc.build(t, g, eng)
 
-			if got, ok := g.OutDegree("a"); !ok || got != tc.wantDeg {
-				t.Fatalf("fixture not as claimed: OutDegree(a) = (%d, %v), want (%d, true)", got, ok, tc.wantDeg)
+			deg := 0
+			for range lpgtest.Project(t, g).Neighbours("a") {
+				deg++
+			}
+			if deg != tc.wantDeg {
+				t.Fatalf("fixture not as claimed: out-degree(a) = %d, want %d", deg, tc.wantDeg)
 			}
 			for _, ty := range []struct {
 				relType string
 				want    int
 			}{{"K", tc.wantK}, {"M", tc.wantM}} {
-				lid, known := g.Registry().Lookup(ty.relType)
-				if !known {
-					if ty.want != 0 {
-						t.Fatalf("relationship type %s was never interned but %d were expected",
-							ty.relType, ty.want)
-					}
-					continue
-				}
-				if got, ok := g.OutDegreeByType("a", lid); !ok || got != ty.want {
-					t.Errorf("OutDegreeByType(a, %s) = (%d, %v), want (%d, true)",
-						ty.relType, got, ok, ty.want)
-				}
-				// A cap above the true count must give the true count.
-				if got, ok := g.OutDegreeByTypeBounded("a", lid, tc.wantDeg+1); !ok || got != ty.want {
-					t.Errorf("OutDegreeByTypeBounded(a, %s, %d) = (%d, %v), want (%d, true)",
-						ty.relType, tc.wantDeg+1, got, ok, ty.want)
-				}
-				// The pair's DERIVED set is the union over its slots, so it reports
-				// the type exactly when some slot carries it. Making the storage
-				// per-slot must not change that: EdgeLabels/HasEdgeLabel are a
-				// per-pair question and keep their per-pair answer.
 				if got := g.HasEdgeLabel("a", tc.far, ty.relType); got != (ty.want > 0) {
 					t.Errorf("HasEdgeLabel(a, %s, %s) = %v, want %v",
 						tc.far, ty.relType, got, ty.want > 0)
 				}
-				// A cap below it must give the cap.
-				if ty.want > 1 {
-					if got, ok := g.OutDegreeByTypeBounded("a", lid, ty.want-1); !ok || got != ty.want-1 {
-						t.Errorf("OutDegreeByTypeBounded(a, %s, %d) = (%d, %v), want (%d, true)",
-							ty.relType, ty.want-1, got, ok, ty.want-1)
-					}
-				}
 			}
-			_ = eng
 		})
 	}
 }
 
-// TestPerSlotRelType_RemoveEdgeLabelClearsEverySlot is the inverse direction:
-// SetEdgeLabel types every free slot of the pair, so RemoveEdgeLabel must clear
-// every one of them. Clearing only the first left a parallel sibling still
-// reporting the type — the same per-pair-versus-per-slot mismatch, in the write
-// path rather than the read path.
-func TestPerSlotRelType_RemoveEdgeLabelClearsEverySlot(t *testing.T) {
-	g, eng := perSlotFixture(t)
-	addEdges(t, g, "a", "b", 3)
-	if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-		t.Fatal(err)
-	}
-
-	lid, known := g.Registry().Lookup("K")
-	if !known {
-		t.Fatal("relationship type K was not interned")
-	}
-	if got, _ := g.OutDegreeByType("a", lid); got != 3 {
-		t.Fatalf("precondition: OutDegreeByType(a, K) = %d, want 3", got)
-	}
-
-	if err := g.RemoveEdgeLabel("a", "b", "K"); err != nil {
-		t.Fatal(err)
-	}
-
-	if got, _ := g.OutDegreeByType("a", lid); got != 0 {
-		t.Errorf("after RemoveEdgeLabel: OutDegreeByType(a, K) = %d, want 0", got)
-	}
-	if g.HasEdgeLabel("a", "b", "K") {
-		t.Error("after RemoveEdgeLabel: HasEdgeLabel(a, b, K) = true, want false")
-	}
-	if got := degreeRun(t, eng, "MATCH (a:P {id: 0}) RETURN COUNT { (a)-[:K]->() }"); got[0] != enc(0) {
-		t.Errorf("after RemoveEdgeLabel: COUNT { (a)-[:K]->() } = %v, want %s", got, enc(0))
-	}
-	if got := degreeRun(t, eng, "MATCH (a:P {id: 0})-[r:K]->() RETURN count(r)"); got[0] != enc(0) {
-		t.Errorf("after RemoveEdgeLabel: MATCH count(r) = %v, want %s", got, enc(0))
-	}
-	// The edges themselves survive, untyped.
-	if got := degreeRun(t, eng, "MATCH (a:P {id: 0}) RETURN COUNT { (a)-->() }"); got[0] != enc(3) {
-		t.Errorf("after RemoveEdgeLabel: COUNT { (a)-->() } = %v, want %s", got, enc(3))
-	}
-}
-
-// enc renders an integer the way degreeRun renders a single scalar column.
 func enc(n int) string { return fmt.Sprintf("%d\x1f", n) }

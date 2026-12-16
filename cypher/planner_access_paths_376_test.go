@@ -12,93 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
-
-// TestSnapshotSeekResidual_MultiLabelLeaf pins the snapshot-bound half of the
-// multi-label seek (rmp #2207): the residual admits, and its label-scan fallback
-// returns, only nodes carrying EVERY label of the conjunction, while the zero leaf
-// keeps the single-label behaviour.
-func TestSnapshotSeekResidual_MultiLabelLeaf(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	add := func(id string, labels ...string) {
-		t.Helper()
-		if err := g.AddNode(id); err != nil {
-			t.Fatal(err)
-		}
-		for _, l := range labels {
-			if err := g.SetNodeLabel(id, l); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := g.SetNodeProperty(id, "s", lpg.StringValue("k")); err != nil {
-			t.Fatal(err)
-		}
-		if err := g.SetNodeProperty(id, "tag", lpg.StringValue(id)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	add("ab", "A", "B")
-	add("abc", "A", "B", "C")
-	add("a", "A")
-	add("ac", "A", "C")
-	view := g.ReadAt(nil)
-	tagOf := func(id uint64) string {
-		pv, ok := view.NodePropertyByID(graph.NodeID(id), "tag")
-		if !ok {
-			t.Fatalf("node %d has no tag", id)
-		}
-		tag, _ := pv.String()
-		return tag
-	}
-	tags := func(ids []uint64) []string {
-		out := make([]string, 0, len(ids))
-		for _, id := range ids {
-			out = append(out, tagOf(id))
-		}
-		sort.Strings(out)
-		return out
-	}
-	var allA []uint64
-	for it := (&lpgLabelResolver{g: view}).ResolveLabelBitmap("A").Iterator(); it.HasNext(); {
-		allA = append(allA, it.Next())
-	}
-	keys := []expr.Value{expr.StringValue("k")}
-
-	single := &snapshotSeekResidual{view: view, label: "A", key: "s"}
-	if got := tags(single.AppendMatching(keys, nil)); !slices.Equal(got, []string{"a", "ab", "abc", "ac"}) {
-		t.Fatalf("single-label fallback = %v, want all four :A nodes", got)
-	}
-
-	for _, tc := range []struct {
-		name  string
-		leaf  leafLabels
-		label string
-		want  []string
-	}{
-		{"A:B seeking A", leafLabels{scan: "A", extra: []string{"B"}}, "A", []string{"ab", "abc"}},
-		{"A:B seeking B", leafLabels{scan: "A", extra: []string{"B"}}, "B", []string{"ab", "abc"}},
-		{"A:B:C seeking C", leafLabels{scan: "A", extra: []string{"B", "C"}}, "C", []string{"abc"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &snapshotSeekResidual{view: view, label: tc.label, key: "s", leaf: tc.leaf}
-			// A prefix already in dst must be kept untouched.
-			got := r.AppendMatching(keys, []uint64{999})
-			if got[0] != 999 || !slices.Equal(tags(got[1:]), tc.want) {
-				t.Fatalf("AppendMatching = %v, want [999] + %v", got, tc.want)
-			}
-			for _, id := range allA {
-				if adm, exp := r.Admit(id), slices.Contains(tc.want, tagOf(id)); adm != exp {
-					t.Errorf("Admit(%s) = %v, want %v", tagOf(id), adm, exp)
-				}
-			}
-		})
-	}
-}
 
 // TestMinLabelResidualIsStableAcrossExecutions is rmp #2390 AC 1: the min-label
 // re-anchor of a multi-label pattern takes a bounded number of analyseNodeScalarUse
@@ -106,22 +22,22 @@ func TestSnapshotSeekResidual_MultiLabelLeaf(t *testing.T) {
 // predicate is one pointer per plan. It runs three times the memo's ceiling so an
 // unstable predicate would show one miss per execution.
 func TestMinLabelResidualIsStableAcrossExecutions(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	runWrite(t, seed, `CREATE (:Person:Admin {name:'a', age: 30}), (:Person {name:'b', age: 31})`)
 
 	e := NewEngine(g)
 	e.countMemoHitsForTest = true // the memo hit and re-anchor counters are off in production (rmp #3363, #3370)
 	const q = `MATCH (n:Person:Admin) WHERE n.age > 1 RETURN n.name AS name`
-	before := minLabelScanBuildCount.Load()
+	// On the paged engine the label intersection (task 3531) serves this shape
+	// ahead of the min-label re-anchor (its gate admits whenever the bound does
+	// not exceed the smallest label), so the plan carries no residual label
+	// filter; the memo bound below still holds for the plan's own Selection.
 	const executions = 3 * scalarUseMemoMaxEntries
 	for i := 0; i < executions; i++ {
 		if rows := drainRows(t, e, q); len(rows) != 1 || rows[0] != `name="a"` {
 			t.Fatalf("execution %d: rows %v, want [name=\"a\"]", i, rows)
 		}
-	}
-	if fired := minLabelScanBuildCount.Load() - before; fired < executions {
-		t.Fatalf("the min-label re-anchor fired %d times over %d executions; the shape no longer drives it", fired, executions)
 	}
 	entry, ok := e.cache.get(planCacheKeyFor(q))
 	if !ok {
@@ -163,7 +79,7 @@ func accessMemoVerdict(t *testing.T, e *Engine, q string) *uncoveredVerdict {
 // same graph, so the plan cache of the engine under test is not cleared and only
 // the catalog epoch can invalidate its memo.
 func TestAccessPathMemo_IndexChangesBetweenCachedExecutions(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	ddl := NewEngine(g)
@@ -214,7 +130,7 @@ func TestAccessPathMemo_IndexChangesBetweenCachedExecutions(t *testing.T) {
 // execution must return the full answer; under -race it also proves the memo's
 // concurrent reads and writes are safe.
 func TestAccessPathMemo_ConcurrentCatalogChurn(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ddl := NewEngine(g)
 	runWrite(t, e, `UNWIND range(1, 1200) AS i CREATE (:P {name: 'n-' + toString(i % 300)})`)
@@ -262,7 +178,7 @@ func TestAccessPathMemo_ConcurrentCatalogChurn(t *testing.T) {
 // covered Selection to its builders: the seek still fires and the answer is the
 // scan's.
 func TestAccessPathMemo_StaysCoveredForIndexedSelection(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `UNWIND range(1, 2000) AS i CREATE (:P {name: 'n-' + toString(i % 500), age: i})`)
 	runWrite(t, e, `CREATE INDEX p_name FOR (n:P) ON (n.name)`)

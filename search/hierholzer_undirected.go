@@ -5,7 +5,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // HierholzerUndirected computes an Eulerian circuit (or path) over
@@ -173,4 +176,45 @@ func pickUndirectedStart(deg []int, maxID int) (int, bool) {
 		return -1, false
 	}
 	return startCandidate, true
+}
+
+// HierholzerUndirectedStore is [HierholzerUndirectedCtx] over the undirected
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a). The trail lists store node ids; no Eulerian trail
+// returns [ErrNoEulerian].
+//
+// Working state reserved before the run: the degree and next-arc arrays (8n
+// bytes each); the twin index (8 bytes per arc) and the consumed and claimed
+// flags (1 byte per arc each); and the DFS stack and the trail, each grown by
+// append up to half the arcs plus one.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [HierholzerUndirectedCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func HierholzerUndirectedStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account) ([]graph.NodeID, error) {
+	var out []graph.NodeID
+	err := storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, 2*sizeInt)
+			ws.Array(e, sizeInt+2*sizeBool)
+			ws.Grown(e/2+1, 2*sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = HierholzerUndirectedCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

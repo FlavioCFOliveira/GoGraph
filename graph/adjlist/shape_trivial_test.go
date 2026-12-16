@@ -6,6 +6,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -19,10 +20,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 	t.Run("EmptyGraph", func(t *testing.T) {
 		t.Parallel()
 		g, err := shapegen.EmptyGraph().Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		if got := a.Order(); got != 0 {
 			t.Errorf("Order = %d, want 0", got)
 		}
@@ -34,10 +36,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 	t.Run("SingleNode", func(t *testing.T) {
 		t.Parallel()
 		g, err := shapegen.SingleNode().Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		if got := a.Order(); got != 1 {
 			t.Errorf("Order = %d, want 1", got)
 		}
@@ -50,10 +53,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 		t.Parallel()
 		// directed=true, weighted=false, selfLoop=false → K2 directed
 		g, err := shapegen.SingleEdge(false, false).Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		if got := a.Order(); got != 2 {
 			t.Errorf("Order = %d, want 2", got)
 		}
@@ -72,10 +76,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 		t.Parallel()
 		// directed=true, weighted=false, selfLoop=true
 		g, err := shapegen.SingleEdge(false, true).Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		if got := a.Order(); got != 1 {
 			t.Errorf("Order = %d, want 1", got)
 		}
@@ -96,10 +101,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 				t.Parallel()
 				// ParallelDigon forces Directed=true, Multigraph=true.
 				g, err := shapegen.ParallelDigon(k).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("ParallelDigon(%d) Build: %v", k, err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				if got := a.Order(); got != 2 {
 					t.Errorf("k=%d: Order = %d, want 2", k, got)
 				}
@@ -122,10 +128,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			k := rapid.IntRange(1, 1000).Draw(rt, "k")
 			g, err := shapegen.ParallelDigon(k).Build(adjlist.Config{})
+			defer lpgtest.Close(rt, g)
 			if err != nil {
 				rt.Fatalf("ParallelDigon(%d) Build: %v", k, err)
 			}
-			a := g.AdjList()
+			a := lpgtest.ToAdjList(t, g)
 			if got := a.Order(); got != 2 {
 				rt.Errorf("k=%d: Order = %d, want 2", k, got)
 			}
@@ -148,10 +155,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 			t.Run("", func(t *testing.T) {
 				t.Parallel()
 				g, err := shapegen.IsolatedOnly(n).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("IsolatedOnly(%d) Build: %v", n, err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				if got := a.Order(); got != uint64(n) {
 					t.Errorf("n=%d: Order = %d, want %d", n, got, n)
 				}
@@ -176,10 +184,11 @@ func TestAdjList_TrivialShapes(t *testing.T) {
 			t.Run("", func(t *testing.T) {
 				t.Parallel()
 				g, err := shapegen.UniversalSelfLoops(n, false).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("UniversalSelfLoops(%d) Build: %v", n, err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				if got := a.Order(); got != uint64(n) {
 					t.Errorf("n=%d: Order = %d, want %d", n, got, n)
 				}

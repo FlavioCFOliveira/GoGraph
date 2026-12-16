@@ -7,7 +7,9 @@ package exec
 // (rmp #1826), and neither is its input. With the window enabled:
 //
 //   - a FEEDER goroutine walks the node source and cuts its ids into morsels,
-//     handing each one over as soon as it is full;
+//     handing each one over as soon as it is full — or, for a source scanned
+//     by id ranges (task 3451), hands out the range indexes in ascending
+//     order, and each worker scans the range it takes with its own cursor;
 //   - the workers scan, filter and project morsels in parallel, and post each
 //     morsel's rows to a slot of its own;
 //   - the consumer reads the slots in morsel order;
@@ -56,6 +58,10 @@ import (
 type windowState struct {
 	// enabled is set by WithStreamWindow; active once Init started the window.
 	enabled, active bool
+	// ranges, when the source is scanned by id ranges (task 3451), makes the
+	// feeder send range indexes in ascending order instead of walking the
+	// source; each worker scans the range it takes with its own cursor.
+	ranges *nodeRangeMorsels
 	// feed carries the walk's morsels, in order, from the feeder to the workers.
 	feed chan feedMorsel
 	// fed is closed by the feeder when the walk ended; total is then the number
@@ -77,7 +83,8 @@ type windowState struct {
 	done   bool
 }
 
-// feedMorsel is one morsel of the walk, with its position in it.
+// feedMorsel is one morsel of the walk, with its position in it. On a ranged
+// source ids is nil and k is also the range index.
 type feedMorsel struct {
 	k   int
 	ids []graph.NodeID
@@ -104,10 +111,13 @@ func (op *ParallelScanProject) WithStreamWindow() *ParallelScanProject {
 }
 
 // startWindowed decides the worker budget and starts the feeder and the
-// workers; see the file comment.
-func (op *ParallelScanProject) startWindowed(ctx context.Context) error {
+// workers; see the file comment. rm, when non-nil, is the source's id ranges:
+// the budget is capped by their count and the feeder hands them out in order.
+func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeMorsels) error {
 	estimate := 0
-	if h, ok := op.g.(interface{ LiveOrderHint() int }); ok {
+	if rm != nil {
+		estimate = rm.count()
+	} else if h, ok := op.g.(interface{ LiveOrderHint() int }); ok {
 		if n := h.LiveOrderHint(); n > 0 {
 			estimate = (n + op.morselSize - 1) / op.morselSize
 		}
@@ -122,6 +132,7 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context) error {
 	}
 	w := &op.win
 	w.active = true
+	w.ranges = rm
 	window := 2 * nWorkers
 	w.feed = make(chan feedMorsel, window)
 	w.fed = make(chan struct{})
@@ -170,6 +181,15 @@ func (op *ParallelScanProject) feedMorsels(ctx context.Context) {
 			return false
 		}
 	}
+	if rm := w.ranges; rm != nil {
+		// The ranges are known: send their indexes in ascending (= walk) order.
+		for i := uint64(0); i < rm.n; i++ {
+			if !send(nil) {
+				return
+			}
+		}
+		return
+	}
 	morsel := make([]graph.NodeID, 0, op.morselSize)
 	stopped := false
 	op.g.WalkNodeIDs(func(id graph.NodeID) bool {
@@ -204,6 +224,7 @@ func (op *ParallelScanProject) runWindowWorker(ctx context.Context) {
 		sub  Operator
 		rb   morselRebinder
 		slab []expr.Value
+		ids  []graph.NodeID // this worker's range buffer, on a ranged source
 	)
 	defer func() {
 		if sub != nil {
@@ -228,6 +249,24 @@ func (op *ParallelScanProject) runWindowWorker(ctx context.Context) {
 			return
 		}
 		slot := w.slots[fm.k%len(w.slots)]
+		if w.ranges != nil {
+			// Scan the range into this worker's buffer. The previous morsel's
+			// rows are already copied into their own slab, and the sub-plan is
+			// rebound before its next Init, so the buffer is free to refill.
+			if ids == nil {
+				ids = make([]graph.NodeID, 0, w.ranges.span)
+			}
+			var err error
+			if ids, err = w.ranges.fill(ctx, uint64(fm.k), ids); err != nil {
+				slot <- windowMorsel{err: err}
+				return
+			}
+			if len(ids) == 0 {
+				slot <- windowMorsel{} // an empty range: no rows, consumed in order
+				continue
+			}
+			fm.ids = ids
+		}
 		var err error
 		if sub, rb, err = op.subFor(sub, rb, fm.ids); err != nil {
 			slot <- windowMorsel{err: err}

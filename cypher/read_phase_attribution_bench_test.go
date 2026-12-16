@@ -40,8 +40,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // phaseAcctNodes matches bench/mvccwrite's population so the two instruments measure the
@@ -63,7 +62,7 @@ const phaseReadQuery = "MATCH (n:Acct {id: $id}) RETURN n.bal AS b"
 // add a phase that the +12.38% measurement did not contain either.
 func newPhaseRig(tb testing.TB) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	if _, err := eng.RunInTx(ctx, "CREATE INDEX acct_id FOR (n:Acct) ON (n.id)", nil); err != nil {
@@ -260,7 +259,7 @@ func (e *Engine) runReadPrefix(ctx context.Context, phase readPhase, query strin
 	}
 
 	rs := exec.Run(ctx, op, cols)
-	r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 	r.globalMem = e.globalMem
 	r.notifications = entry.notifications
 	r.materialize()

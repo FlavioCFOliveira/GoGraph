@@ -16,14 +16,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newDirectedGraph creates a directed lpg.Graph with the given initial string nodes.
 func newDirectedGraph(tb testing.TB, nodes ...string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range nodes {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -94,14 +94,7 @@ func TestRunInTx_CreateNode(t *testing.T) {
 	res.Close()
 
 	// The label Person must now be registered.
-	_, ok := g.Registry().Lookup("Person")
-	if !ok {
-		t.Fatal("label Person not registered after CREATE")
-	}
-	// The node index for Person must be non-empty.
-	lid, _ := g.Registry().Lookup("Person")
-	bm := g.NodeIndex().Intersect(uint32(lid))
-	if bm.IsEmpty() {
+	if len(portILabelled(t, g, "Person")) == 0 {
 		t.Fatal("no node with label Person in node index after CREATE")
 	}
 }
@@ -111,7 +104,7 @@ func TestRunInTx_CreateNode(t *testing.T) {
 func TestRunInTx_CreateNode_Simple(t *testing.T) {
 	t.Parallel()
 	g := newDirectedGraph(t)
-	before := g.AdjList().Order()
+	before := lpgtest.Order(t, g)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.RunInTx(context.Background(), `CREATE (n:Person)`, nil)
@@ -126,7 +119,7 @@ func TestRunInTx_CreateNode_Simple(t *testing.T) {
 	}
 	res.Close()
 
-	after := g.AdjList().Order()
+	after := lpgtest.Order(t, g)
 	if after <= before {
 		t.Errorf("expected more nodes after CREATE: before=%d after=%d", before, after)
 	}
@@ -194,7 +187,7 @@ func TestRunInTx_SetProperty_SingleKey(t *testing.T) {
 
 	// Verify: walk all nodes and look for the Person node with updated property.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if v, ok := props["name"]; ok {
 			if sv, ok2 := v.String(); ok2 && sv == "Bob" {
@@ -219,8 +212,7 @@ func TestRunInTx_SetLabels_AddsLabel(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:Person) SET n:Employee`)
 
 	// The Employee label must now be in the registry.
-	_, ok := g.Registry().Lookup("Employee")
-	if !ok {
+	if len(portILabelled(t, g, "Employee")) == 0 {
 		t.Fatal("label Employee not registered after SET n:Employee")
 	}
 }
@@ -240,7 +232,7 @@ func TestRunInTx_RemoveProperty(t *testing.T) {
 
 	// Verify: no node should have a "name" property now.
 	hasProp := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if _, ok := props["name"]; ok {
 			hasProp = true
@@ -265,12 +257,7 @@ func TestRunInTx_RemoveLabels(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:Employee) REMOVE n:Employee`)
 
 	// After removal, no node should carry the Employee label in the index.
-	lid, ok := g.Registry().Lookup("Employee")
-	if !ok {
-		// Label was never registered — test is vacuously OK.
-		return
-	}
-	if len(labelIndexMembers(g, lid)) != 0 {
+	if len(portILabelled(t, g, "Employee")) != 0 {
 		t.Fatal("expected no nodes with label Employee after REMOVE n:Employee")
 	}
 }
@@ -287,18 +274,14 @@ func TestRunInTx_DeleteNode_Isolated(t *testing.T) {
 
 	drainRunInTx(t, eng, `CREATE (n:Isolated)`)
 
-	before := g.AdjList().Order()
+	before := lpgtest.Order(t, g)
 	if before == 0 {
 		t.Fatal("expected at least one node before DELETE")
 	}
 
 	drainRunInTx(t, eng, `MATCH (n:Isolated) DELETE n`)
 	// After DELETE, the label index should be empty (node stripped).
-	lid, ok := g.Registry().Lookup("Isolated")
-	if !ok {
-		return // label never registered — vacuously OK
-	}
-	if len(labelIndexMembers(g, lid)) != 0 {
+	if len(portILabelled(t, g, "Isolated")) != 0 {
 		t.Fatal("expected no Isolated nodes after DELETE")
 	}
 }
@@ -322,11 +305,7 @@ func TestRunInTx_DetachDelete(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:Hub) DETACH DELETE n`)
 
 	// Verify: no node carries the Hub label.
-	lid, ok := g.Registry().Lookup("Hub")
-	if !ok {
-		return
-	}
-	if len(labelIndexMembers(g, lid)) != 0 {
+	if len(portILabelled(t, g, "Hub")) != 0 {
 		t.Fatal("expected no Hub nodes after DETACH DELETE")
 	}
 }
@@ -344,13 +323,7 @@ func TestRunInTx_Merge_CreatePath(t *testing.T) {
 
 	drainRunInTx(t, eng, `MERGE (n:Company)`)
 
-	_, ok := g.Registry().Lookup("Company")
-	if !ok {
-		t.Fatal("label Company not registered after MERGE")
-	}
-	lid, _ := g.Registry().Lookup("Company")
-	bm := g.NodeIndex().Intersect(uint32(lid))
-	if bm.IsEmpty() {
+	if len(portILabelled(t, g, "Company")) == 0 {
 		t.Fatal("expected at least one Company node after MERGE")
 	}
 }
@@ -373,8 +346,8 @@ func TestRunInTx_CreateRelationship(t *testing.T) {
 
 	// drainRunInTx already asserts no error; verify the graph has at least two
 	// nodes (A and B synthetic keys created by the two CREATE statements).
-	if g.AdjList().Order() < 2 {
-		t.Errorf("expected at least 2 nodes, got %d", g.AdjList().Order())
+	if lpgtest.Order(t, g) < 2 {
+		t.Errorf("expected at least 2 nodes, got %d", lpgtest.Order(t, g))
 	}
 }
 
@@ -383,7 +356,7 @@ func TestRunInTx_CreateRelationship(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestCreateIndex_HashViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), "CREATE INDEX person_name FOR (n:Person) ON (n.name)", nil)
@@ -398,10 +371,7 @@ func TestCreateIndex_HashViaEngine(t *testing.T) {
 	}
 
 	// Verify the index was registered in the manager.
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("cypher.NewEngine guarantees a non-nil IndexManager via ensureIndexManager; nil here is a bug")
-	}
+	mgr := portICatalog(t, eng)
 	if _, err := mgr.GetIndex("person_name_hash"); err != nil {
 		// Try the auto-name fallback.
 		names := mgr.ListIndexes()
@@ -412,7 +382,7 @@ func TestCreateIndex_HashViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_BTreeViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	q := `CREATE INDEX city_zip FOR (n:City) ON (n.zip) OPTIONS {indexType: 'btree'}`
@@ -427,10 +397,7 @@ func TestCreateIndex_BTreeViaEngine(t *testing.T) {
 		t.Fatalf("iteration error: %v", err)
 	}
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("cypher.NewEngine guarantees a non-nil IndexManager; nil here is a bug")
-	}
+	mgr := portICatalog(t, eng)
 	sub, err := mgr.GetIndex("city_zip")
 	if err != nil {
 		t.Fatalf("index not found: %v", err)
@@ -441,7 +408,7 @@ func TestCreateIndex_BTreeViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -468,7 +435,7 @@ func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
 }
 
 func TestDropIndex_ViaEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -487,16 +454,13 @@ func TestDropIndex_ViaEngine(t *testing.T) {
 	drainResult(t, res2)
 
 	// Should be gone.
-	mgr := g.IndexManager()
-	if mgr != nil {
-		if _, err := mgr.GetIndex("drop_target"); err == nil {
-			t.Error("index still present after DROP INDEX")
-		}
+	if portIHasIndex(eng, "drop_target") {
+		t.Error("index still present after DROP INDEX")
 	}
 }
 
 func TestDropIndex_IfExists_Idempotent(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -533,7 +497,7 @@ func drainResult(t *testing.T, res *cypher.Result) {
 // "CREATE CONSTRAINT ... IS UNIQUE" is handled by the DDL fast-path and
 // registers a backing index in the manager.
 func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -544,10 +508,7 @@ func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
 	drainResult(t, res)
 
 	// The backing index must exist in the manager.
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("cypher.NewEngine guarantees a non-nil IndexManager; nil here is a bug")
-	}
+	mgr := portICatalog(t, eng)
 	sub, err := mgr.GetIndex("__uniq__Person.email")
 	if err != nil {
 		t.Fatalf("backing unique index not found: %v", err)
@@ -560,7 +521,7 @@ func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
 // TestEngine_CreateConstraint_NotNull_DDL verifies that
 // "CREATE CONSTRAINT ... IS NOT NULL" is handled by the DDL fast-path.
 func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -571,10 +532,7 @@ func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
 	drainResult(t, res)
 
 	// No backing index for NOT NULL.
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("cypher.NewEngine guarantees a non-nil IndexManager; nil here is a bug")
-	}
+	mgr := portICatalog(t, eng)
 	names := mgr.ListIndexes()
 	for _, n := range names {
 		if n == "__uniq__Person.name" {
@@ -587,7 +545,7 @@ func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
 // property value after a UNIQUE constraint is created returns an error during
 // iteration (write operators are Volcano-style; errors surface in Next).
 func TestEngine_UniqueConstraint_Violation(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -629,7 +587,7 @@ func TestEngine_UniqueConstraint_Violation(t *testing.T) {
 // TestEngine_NotNullConstraint_Violation verifies that inserting a node whose
 // constrained property is absent (null PropertyValue) returns an error.
 func TestEngine_NotNullConstraint_Violation(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

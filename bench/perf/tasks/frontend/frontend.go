@@ -60,12 +60,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // Defaults: the corpus and its golden file, relative to the module root.
@@ -216,8 +215,11 @@ func compute(corpusPath string) (map[string]digests, error) {
 	if err != nil {
 		return nil, err
 	}
-	eng := newEngine()
-	defer eng.Close() //nolint:errcheck // an in-memory engine
+	eng, err := newEngine()
+	if err != nil {
+		return nil, err
+	}
+	defer eng.Close() //nolint:errcheck // closes the empty in-memory paged graph; nothing to persist
 	out := make(map[string]digests, len(stmts))
 	for _, p := range stmts {
 		var d digests
@@ -238,11 +240,16 @@ func semaOutput(p *parsed) string {
 	return renderSema(errs, sema.MapToBolt(errs), sema.CollectParamNames(p.node))
 }
 
-// newEngine returns an engine over an empty graph: the corpus is planned,
-// never executed, so the graph's content does not enter the measurement
-// (as cypher/prepare_lab_bench_test.go newLabEngine).
-func newEngine() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+// newEngine returns an engine over an empty graph on the paged engine's
+// in-memory mode: the corpus is planned, never executed, so the graph's
+// content does not enter the measurement (as cypher/prepare_lab_bench_test.go
+// newLabEngine). Closing the engine closes the graph.
+func newEngine() (*cypher.Engine, error) {
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return cypher.NewEngine(g), nil
 }
 
 func loadCorpus(path string) ([]*parsed, error) {
@@ -542,7 +549,11 @@ func openCorpus(corpus, gpath string) (*corpusState, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &corpusState{byName: make(map[string]*parsed, len(stmts)), golden: golden, gpath: gp, eng: newEngine()}
+	eng, err := newEngine()
+	if err != nil {
+		return nil, err
+	}
+	s := &corpusState{byName: make(map[string]*parsed, len(stmts)), golden: golden, gpath: gp, eng: eng}
 	qs := make([]feed.Query, 0, len(stmts))
 	for _, p := range stmts {
 		if _, dup := s.byName[p.q.Name]; dup {

@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -29,11 +28,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 const fixture2941 = `CREATE (a:N {id: 1, p: 'old'})-[:R {p: 'old'}]->(b:N {id: 2})`
@@ -194,7 +190,7 @@ func TestNullListProperty_RefusedInMemory_2941(t *testing.T) {
 	for _, c := range cases2941() {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			if _, err := run2941(eng, fixture2941, nil); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
@@ -208,39 +204,16 @@ func TestNullListProperty_RefusedOnWAL_2941(t *testing.T) {
 	for _, c := range cases2941() {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			w, err := wal.Open(filepath.Join(dir, "wal"))
-			if err != nil {
-				t.Fatalf("wal.Open: %v", err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("wal.Close: %v", err)
-				}
-			})
-			g := lpg.New[string, float64](adjlist.Config{})
-			st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			eng := cypher.NewEngineWithStore(st)
+			st := portINewStore(t, store.Options[string, float64]{})
+			eng := st.eng
 			if _, err := run2941(eng, fixture2941, nil); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
 			assertRefused2941(t, eng, c)
 			live := state2941(t, eng)
 
-			if err := w.Close(); err != nil {
-				t.Fatalf("wal.Close: %v", err)
-			}
-			rec, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			if err != nil {
-				t.Fatalf("recovery.Open: %v", err)
-			}
-			if got := state2941(t, cypher.NewEngine(rec.Graph)); got != live {
+			st.Reopen()
+			if got := state2941(t, st.eng); got != live {
 				t.Errorf("recovered state differs from the live state\n  live:      %s\n  recovered: %s", live, got)
 			}
 		})
@@ -252,7 +225,7 @@ func TestNullListProperty_RefusedOnWAL_2941(t *testing.T) {
 // removal rather than an error.
 func TestNullListProperty_ControlsStillStore_2941(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	if _, err := run2941(eng, fixture2941, nil); err != nil {
 		t.Fatalf("fixture: %v", err)
 	}

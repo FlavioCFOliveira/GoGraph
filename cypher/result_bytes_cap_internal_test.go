@@ -16,8 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestResolveMaxResultBytes_Policy pins the zero/sentinel/positive mapping that
@@ -47,7 +46,7 @@ func TestResolveMaxResultBytes_Policy(t *testing.T) {
 // result under the row cap cannot materialise unbounded bytes. Pre-fix the field
 // did not exist / was 0 (unlimited); post-fix it equals DefaultMaxResultBytes.
 func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	eng := NewEngine(g)
 	if eng.maxResultBytes == 0 {
@@ -62,7 +61,7 @@ func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
 // TestNewEngineWithOptions_ByteBudgetWiring covers the public knob's effect on
 // the internal field for each interpreted band, including the unlimited opt-out.
 func TestNewEngineWithOptions_ByteBudgetWiring(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	cases := []struct {
 		name string

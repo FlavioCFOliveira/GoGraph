@@ -42,34 +42,20 @@ package cypher_test
 
 import (
 	"context"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // mergeRaceEngine builds the production wiring: a Cypher engine over a WAL-backed
 // store, which is the composition whose concurrency this file is about.
 func mergeRaceEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	w, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(store)
+	_, eng := portIOpenTemp(t, synclatency.ForTest(t))
+	return eng
 }
 
 // mergeRaceAliceCount returns how many :Person{name:"Alice"} nodes exist.

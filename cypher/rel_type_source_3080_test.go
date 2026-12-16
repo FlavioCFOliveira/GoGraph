@@ -20,9 +20,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestRelTypeSource3080(t *testing.T) {
@@ -155,8 +154,7 @@ func BenchmarkRelTypeSource3080(b *testing.B) {
 	const q = "MATCH (x:P {id: 0})-[r]->(y) RETURN type(r), r.w"
 	for _, mode := range []string{"cypher", "goapi"} {
 		b.Run(mode, func(b *testing.B) {
-			g := lpg.New[string, float64](adjlist.Config{})
-			g.SetIndexManager(index.NewManager())
+			g := lpgtest.StringFloat64(b)
 			eng := NewEngine(g)
 			for i := 0; i <= deg; i++ {
 				k := fmt.Sprintf("n%d", i)

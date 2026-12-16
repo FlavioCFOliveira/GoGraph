@@ -2,6 +2,7 @@ package shapegen
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"reflect"
 	"testing"
@@ -9,8 +10,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestAdversarial_IntCorpusBoundaries pins the canonical entries
@@ -209,30 +210,26 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// TestAdversarial_TimesCorpusEndpoints pins year-1 and the last
-// representable second of year-9999.
+// TestAdversarial_TimesCorpusEndpoints pins the two extremes of the paged
+// storage format's time range (int64 UTC Unix nanoseconds).
 func TestAdversarial_TimesCorpusEndpoints(t *testing.T) {
 	t.Parallel()
 	times := AdversarialTimes()
 	if len(times) < 2 {
 		t.Fatalf("AdversarialTimes len = %d, want >= 2", len(times))
 	}
-	want1 := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
-	want9999 := time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC)
-	var sawY1, sawY9999 bool
+	wantMin := time.Unix(0, math.MinInt64).UTC()
+	wantMax := time.Unix(0, math.MaxInt64).UTC()
+	var sawMin, sawMax bool
 	for _, ts := range times {
-		if ts.Equal(want1) {
-			sawY1 = true
-		}
-		if ts.Equal(want9999) {
-			sawY9999 = true
-		}
+		sawMin = sawMin || ts.Equal(wantMin)
+		sawMax = sawMax || ts.Equal(wantMax)
 	}
-	if !sawY1 {
-		t.Error("AdversarialTimes missing year 1")
+	if !sawMin {
+		t.Errorf("AdversarialTimes missing the earliest storable instant %v", wantMin)
 	}
-	if !sawY9999 {
-		t.Error("AdversarialTimes missing year 9999")
+	if !sawMax {
+		t.Errorf("AdversarialTimes missing the latest storable instant %v", wantMax)
 	}
 }
 
@@ -278,7 +275,9 @@ func TestAdversarial_ApplyNilGraphIsNoOp(t *testing.T) {
 			t.Fatalf("ApplyAdversarialProps(nil, _) panicked: %v", r)
 		}
 	}()
-	ApplyAdversarialProps[int, int64](nil, AllMix())
+	if err := ApplyAdversarialProps[int, int64](context.Background(), nil, nil, AllMix()); err != nil {
+		t.Fatalf("ApplyAdversarialProps(nil): %v", err)
+	}
 }
 
 // TestAdversarial_ApplyIsIdempotent exercises the AC #2 property
@@ -291,11 +290,19 @@ func TestAdversarial_ApplyIsIdempotent(t *testing.T) {
 	rapid.Check(t, func(r *rapid.T) {
 		n := rapid.IntRange(2, 12).Draw(r, "n")
 		mix := drawMix(r)
-		g1 := buildAdversarialFixture(t, n)
-		ApplyAdversarialProps(g1, mix)
-		snapshotA := snapshotAllProps(g1, n)
-		ApplyAdversarialProps(g1, mix)
-		snapshotB := snapshotAllProps(g1, n)
+		g1 := buildAdversarialFixture(r, n)
+		// Closed with the iteration: a graph per check kept to the end of
+		// the test held 100 stores at once (sprint comment 670, D649).
+		defer lpgtest.Close(r, g1)
+		keys := nodeKeys(r, g1, 0)
+		if err := ApplyAdversarialProps(context.Background(), g1, keys, mix); err != nil {
+			r.Fatalf("ApplyAdversarialProps: %v", err)
+		}
+		snapshotA := snapshotAllProps(r, g1, n)
+		if err := ApplyAdversarialProps(context.Background(), g1, keys, mix); err != nil {
+			r.Fatalf("ApplyAdversarialProps: %v", err)
+		}
+		snapshotB := snapshotAllProps(r, g1, n)
 		if !propsEqual(snapshotA, snapshotB) {
 			t.Fatalf("ApplyAdversarialProps not idempotent for n=%d, mix=%+v", n, mix)
 		}
@@ -309,7 +316,7 @@ func TestAdversarial_ApplyIsIdempotent(t *testing.T) {
 // normalise.
 func TestAdversarial_NFCRoundTripsByteEqual(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[int, int64](defaultCfg)
+	g := lpgtest.IntInt64(t)
 	if err := g.SetNodeProperty(0, "nfc", lpg.StringValue("é")); err != nil {
 		t.Fatalf("Set NFC: %v", err)
 	}
@@ -358,7 +365,10 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 	t.Parallel()
 	const n = 4
 	g := buildAdversarialFixture(t, n)
-	ApplyAdversarialProps(g, AllMix())
+	lpgtest.Own(t, g)
+	if err := ApplyAdversarialProps(t.Context(), g, nodeKeys(t, g, 0), AllMix()); err != nil {
+		t.Fatalf("ApplyAdversarialProps: %v", err)
+	}
 	wantKeys := []string{AdvKeyInt, AdvKeyFloat, AdvKeyString, AdvKeyBytes, AdvKeyTime, AdvKeyBool}
 	for v := 0; v < n; v++ {
 		for _, k := range wantKeys {
@@ -367,10 +377,9 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 			}
 		}
 	}
-	adj := g.AdjList()
 	saw := 0
 	for v := 0; v < n; v++ {
-		for w := range adj.Neighbours(v) {
+		for w := range mustNeighbours(t, g, v) {
 			for _, k := range wantKeys {
 				if _, ok := g.GetEdgeProperty(v, w, k); !ok {
 					t.Errorf("edge (%d,%d) missing %s", v, w, k)
@@ -385,10 +394,14 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 }
 
 // buildAdversarialFixture returns a small directed path-and-back
-// graph with int keys 0..n-1 used by the idempotency property tests.
-func buildAdversarialFixture(t *testing.T, n int) *lpg.Graph[int, int64] {
+// graph with int keys 0..n-1 used by the idempotency property tests. The
+// caller closes it.
+func buildAdversarialFixture(t fataler, n int) *lpg.Graph[int, int64] {
 	t.Helper()
-	g := lpg.New[int, int64](adjlist.Config{})
+	g, err := newGraph[int, int64](defaultCfg)
+	if err != nil {
+		t.Fatalf("newGraph: %v", err)
+	}
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(i); err != nil {
 			t.Fatalf("AddNode(%d): %v", i, err)
@@ -416,16 +429,15 @@ type propSnapshot struct {
 
 // snapshotAllProps returns a deep copy of every node and edge
 // property bag in g, keyed by (node id) and (src, dst).
-func snapshotAllProps(g *lpg.Graph[int, int64], n int) propSnapshot {
+func snapshotAllProps(t fataler, g *lpg.Graph[int, int64], n int) propSnapshot {
 	out := propSnapshot{
 		nodes: make(map[int]map[string]lpg.PropertyValue, n),
 		edges: make(map[[2]int]map[string]lpg.PropertyValue, n),
 	}
-	adj := g.AdjList()
 	for v := 0; v < n; v++ {
 		bag := g.NodeProperties(v)
 		out.nodes[v] = bag
-		for w := range adj.Neighbours(v) {
+		for w := range mustNeighbours(t, g, v) {
 			out.edges[[2]int{v, w}] = g.EdgeProperties(v, w)
 		}
 	}

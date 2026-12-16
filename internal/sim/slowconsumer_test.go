@@ -19,7 +19,7 @@ import (
 func TestSlowConsumer_BackpressureBounded(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestSlowConsumer_BackpressureBounded(t *testing.T) {
 func TestSlowConsumer_NoLeakOnAbruptClose(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestSlowConsumer_NoLeakOnAbruptClose(t *testing.T) {
 func TestSlowConsumer_FakeClockStall(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

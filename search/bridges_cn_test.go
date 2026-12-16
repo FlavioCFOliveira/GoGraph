@@ -12,7 +12,7 @@ package search
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -27,10 +27,11 @@ func TestBridges_Cn(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.Cycle(n, false).Build(defaultCfg())
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Cycle(%d).Build: %v", n, err)
 			}
-			c := csr.BuildFromAdjList(g.AdjList())
+			c := lpgtest.CSR(t, g)
 			res := HopcroftTarjanBCC(c)
 
 			if len(res.Bridges) != 0 {

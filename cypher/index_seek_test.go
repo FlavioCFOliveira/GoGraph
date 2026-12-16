@@ -15,10 +15,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -33,8 +31,8 @@ import (
 // Nodes are created via the Cypher engine (RunInTxAny) so they have the correct
 // label and property structure. The index is populated by walking the graph's
 // internal mapper and reading the "name" property directly from the LPG layer.
-func newPersonGraph(n int, withIndex bool) (*lpg.Graph[string, float64], *cypher.Engine) {
-	g := lpg.New[string, float64](adjlist.Config{})
+func newPersonGraph(tb testing.TB, n int, withIndex bool) (*lpg.Graph[string, float64], *cypher.Engine) {
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -55,82 +53,17 @@ func newPersonGraph(n int, withIndex bool) (*lpg.Graph[string, float64], *cypher
 	drainResultIdx(res)
 
 	if withIndex {
-		installPersonNameIndex(g)
+		installPersonNameIndex(tb, eng)
 	}
 	return g, eng
 }
 
-// installPersonNameIndex creates and populates a hash[string] index named
-// "person_name_hash" by walking every node in g that carries the label "Person"
-// and reading its "name" property directly from the LPG layer.
-//
-// The index is BOUND to (Person, name) through the Go API ([hash.NewBound]): the
-// planner serves reads only from a bound index, because an unbound one is
-// maintained by no path (rmp #2938). It is populated here with Insert rather than
-// through the change fan-out, since the nodes already exist.
-func installPersonNameIndex(g *lpg.Graph[string, float64]) {
-	idx := boundTestHashIndex(g, "Person", "name", func(pv lpg.PropertyValue) (string, bool) {
-		return pv.String()
-	})
-	if err := g.IndexManager().CreateIndex("person_name_hash", idx); err != nil {
-		if !strings.Contains(err.Error(), "already exists") {
-			panic(fmt.Sprintf("installPersonNameIndex CreateIndex: %v", err))
-		}
-		return
-	}
-
-	// Walk every node; insert those with label "Person" and a "name" property.
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, nodeKey string) bool {
-		if !g.HasNodeLabel(nodeKey, "Person") {
-			return true
-		}
-		pv, ok := g.GetNodeProperty(nodeKey, "name")
-		if !ok {
-			return true
-		}
-		if s, ok2 := pv.String(); ok2 {
-			idx.Insert(s, id)
-		}
-		return true
-	})
-}
-
-// boundTestHashIndex returns an empty hash index bound to (label, prop) on g
-// through the Go API, projecting a stored value with project. Its binding reads
-// g's present state, which is what the change fan-out resolves against.
-func boundTestHashIndex[V comparable](g *lpg.Graph[string, float64], label, prop string, project func(lpg.PropertyValue) (V, bool)) *hash.Index[V] {
-	proj := func(v any) (V, bool) {
-		switch x := v.(type) {
-		case lpg.PropertyValue:
-			return project(x)
-		case *lpg.PropertyValue:
-			if x != nil {
-				return project(*x)
-			}
-		}
-		var zero V
-		return zero, false
-	}
-	idx, err := hash.NewBound(hash.Binding[V]{
-		Label:      label,
-		Property:   prop,
-		LabelID:    labelIDOf(g.Registry(), label),
-		PropertyID: keyIDOf(g.PropertyKeys(), prop),
-		Project:    proj,
-		Eligible:   func(id graph.NodeID) bool { return g.HasNodeLabelByID(id, label) },
-		CurrentValue: func(id graph.NodeID) (V, bool) {
-			pv, ok := g.NodePropertyByID(id, prop)
-			if !ok {
-				var zero V
-				return zero, false
-			}
-			return project(pv)
-		},
-	})
-	if err != nil {
-		panic(fmt.Sprintf("boundTestHashIndex: %v", err))
-	}
-	return idx
+// installPersonNameIndex creates the property index "person_name_hash" on
+// (Person, name) through the engine's DDL; the paged store populates it from
+// the stored nodes.
+func installPersonNameIndex(tb testing.TB, eng *cypher.Engine) {
+	tb.Helper()
+	portIExec(tb, eng, "CREATE INDEX person_name_hash IF NOT EXISTS FOR (n:Person) ON (n.name)")
 }
 
 func drainResultIdx(r *cypher.Result) {
@@ -145,7 +78,7 @@ func drainResultIdx(r *cypher.Result) {
 
 func TestIndexSeek_ExplainShowsNodeByIndexSeek(t *testing.T) {
 	const n = 100
-	_, eng := newPersonGraph(n, true)
+	_, eng := newPersonGraph(t, n, true)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: 'Alice'}) RETURN n`, nil)
 	if err != nil {
@@ -175,9 +108,9 @@ func BenchmarkIndexSeek_vs_LabelScan(b *testing.B) {
 	const N = 100_000
 
 	// Build graph with index.
-	_, engIdx := newPersonGraph(N, true)
+	_, engIdx := newPersonGraph(b, N, true)
 	// Build graph without index.
-	_, engScan := newPersonGraph(N, false)
+	_, engScan := newPersonGraph(b, N, false)
 
 	ctx := context.Background()
 	q := `MATCH (n:Person {name: 'Alice'}) RETURN n`
@@ -220,7 +153,7 @@ func BenchmarkIndexSeek_vs_LabelScan(b *testing.B) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestIndexSeek_DropIndexFallsBackToLabelScan(t *testing.T) {
-	g, eng := newPersonGraph(10, true)
+	_, eng := newPersonGraph(t, 10, true)
 
 	// First: verify index seek is used.
 	plan, err := eng.Explain(`MATCH (n:Person {name: 'Alice'}) RETURN n`, nil)
@@ -232,7 +165,7 @@ func TestIndexSeek_DropIndexFallsBackToLabelScan(t *testing.T) {
 	}
 
 	// Drop the index.
-	if err := g.IndexManager().DropIndex("person_name_hash"); err != nil {
+	if err := portICatalog(t, eng).DropIndex("person_name_hash"); err != nil {
 		t.Fatalf("DropIndex: %v", err)
 	}
 
@@ -256,7 +189,7 @@ func TestIndexSeek_DropIndexFallsBackToLabelScan(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestIndexSeek_NoIndexKeepsLabelScan(t *testing.T) {
-	_, eng := newPersonGraph(10, false)
+	_, eng := newPersonGraph(t, 10, false)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: 'Alice'}) RETURN n`, nil)
 	if err != nil {
@@ -269,24 +202,4 @@ func TestIndexSeek_NoIndexKeepsLabelScan(t *testing.T) {
 	if !strings.Contains(plan, "LabelScan") && !strings.Contains(plan, "Selection") {
 		t.Errorf("expected LabelScan or Selection without index; plan:\n%s", plan)
 	}
-}
-
-// labelIDOf interns name in r and returns its id as an index.Change carries it.
-// Test names are short constants that the token bound (lpg.MaxTokenLen) cannot
-// refuse, so a refusal is a defect in the test itself and panics.
-func labelIDOf(r *lpg.LabelRegistry, name string) uint32 {
-	id, err := r.Intern(name)
-	if err != nil {
-		panic(err)
-	}
-	return uint32(id)
-}
-
-// keyIDOf is [labelIDOf] for a property key.
-func keyIDOf(r *lpg.PropertyKeyRegistry, name string) uint32 {
-	id, err := r.Intern(name)
-	if err != nil {
-		panic(err)
-	}
-	return uint32(id)
 }

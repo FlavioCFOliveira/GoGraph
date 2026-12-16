@@ -318,7 +318,6 @@ named elsewhere in it.
 | `github.com/FlavioCFOliveira/GoGraph/bench/mtaudit` | 16 |
 | `github.com/FlavioCFOliveira/GoGraph/examples/33_generation_swap` | 15 |
 | `github.com/FlavioCFOliveira/GoGraph/examples/35_mvcc_mixed_workload` | 15 |
-| `github.com/FlavioCFOliveira/GoGraph/cmd/sim-xrelease-helper` | 14 |
 | `github.com/FlavioCFOliveira/GoGraph/internal/docscheck` | 13 |
 | `github.com/FlavioCFOliveira/GoGraph/metrics` | 13 |
 | `github.com/FlavioCFOliveira/GoGraph/bench/cypher_scale` | 11 |

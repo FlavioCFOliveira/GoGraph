@@ -44,23 +44,24 @@ type CSR[W any] struct {
 	// construction and never changed, so it needs no synchronisation. false
 	// means "not known to be symmetric", never "asymmetric".
 	symmetric bool
+
+	// res is the memory reservation a budgeted build charged for the arrays
+	// above ([FromRunsBudget], [CSR.BuildReverseBudget],
+	// [CSR.BuildSymmetricBudget]); nil for every unbudgeted builder.
+	// [CSR.Release] returns it. Set once at construction.
+	res *Reservation
 }
 
-// BuildFromAdjList constructs an immutable CSR snapshot of the
-// adjacency stored in adj. The build is consistent against any single
-// quiescent state of adj; callers responsible for ingestion typically
-// invoke this once their writers have completed.
+// BuildFromAdjList constructs an immutable CSR snapshot of the adjacency stored
+// in adj. It reads the current entry of every node, so the build is consistent
+// only against a quiescent adj: callers build once their writers have
+// completed, or exclude writers for the duration.
 //
-// Complexity is O(V + E) work plus O(V + E) memory for the resulting
-// arrays. The function performs no concurrent fan-out and never
-// blocks the caller on adjacency mutations.
+// Complexity is O(V + E) work plus O(V + E) memory for the resulting arrays.
+// The function performs no concurrent fan-out.
 //
-// BuildFromAdjList is tombstone-agnostic: it faithfully reflects the raw
-// adjacency it is given. When the source is an [lpg.Graph]'s adjacency that may
-// hold nodes removed via RemoveNode (which tombstones the node but does not
-// strip its incident edges), those nodes' arcs would survive into the snapshot
-// as ghost edges. Callers building a search snapshot from such a graph must use
-// [BuildFromAdjListLive] with the graph's live-node predicate (#1790).
+// It keeps every arc adj holds. [BuildFromAdjListLive] omits the arcs of nodes
+// a liveness predicate rejects.
 func BuildFromAdjList[N comparable, W any](adj *adjlist.AdjList[N, W]) *CSR[W] {
 	return BuildFromAdjListLive(adj, nil)
 }
@@ -68,12 +69,8 @@ func BuildFromAdjList[N comparable, W any](adj *adjlist.AdjList[N, W]) *CSR[W] {
 // BuildFromAdjListCtx is [BuildFromAdjList] honouring ctx: it polls ctx every
 // [buildPollEvery] node ids in each pass over the adjacency, and between the
 // passes, and returns nil and ctx.Err() once ctx is done. A build that
-// completes returns exactly the CSR [BuildFromAdjList] returns.
-//
-// It exists for the offline bulk publish (store/bulkimport), whose build runs
-// for seconds on a large graph and must stop promptly when the caller is
-// cancelled (rmp #3303). A ctx that can never be cancelled (Done() == nil)
-// costs nothing beyond [BuildFromAdjList].
+// completes returns exactly the CSR [BuildFromAdjList] returns. A ctx that can
+// never be cancelled (Done() == nil) costs nothing beyond [BuildFromAdjList].
 //
 // The caller's obligations are [BuildFromAdjList]'s: it reads the current
 // adjacency and must exclude writers for the duration.
@@ -108,43 +105,15 @@ func cancelled(done <-chan struct{}) bool {
 	}
 }
 
-// BuildFromAdjListAsOf is [BuildFromAdjListLive] resolving every adjacency entry
-// as it stood at startTS for a reader running as txID, rather than as it stands
-// now.
+// BuildFromAdjListAsOf is [BuildFromAdjListLive] for a reader at startTS
+// running as txID. An [adjlist.AdjList] keeps no version history
+// ([adjlist.AdjList.EntryViewAsOf] returns the current entry for every
+// instant), so startTS and txID select nothing: the result is the CSR
+// [BuildFromAdjListLive] builds from the current entries, and the caller must
+// exclude writers for the duration.
 //
-// # Why a snapshot build has to exist
-//
-// A CSR is the topology its consumers expand over — nothing downstream of it
-// re-checks an arc's visibility — so under MVCC it must describe the READER's
-// instant. Building from the current adjacency instead lets a read observe an
-// edge committed after its snapshot started, which is an isolation violation
-// and not a stale-cache annoyance (rmp #2293).
-//
-// # It is also REPEATABLE, which the present-reading build is not
-//
-// The entry visible at a fixed startTS is immutable, and the reclamation
-// horizon pins it for as long as the reader holds its slot, so pass one and
-// pass two resolve the SAME entry for every node. A build that reads the
-// current entry twice has no such guarantee: a writer landing between the
-// passes makes pass two find arcs pass one did not count. That is why the
-// present-reading path needs the surplus-arc stop below and this one does not.
-//
-// live is applied exactly as [BuildFromAdjListLive] applies it, and callers
-// pass a predicate resolved at the same instant.
-//
-// Complexity is O(V + E), and on a graph with no live version the per-entry
-// resolution is one atomic load plus one uncontended gate read — what the
-// present-reading build already costs.
-//
-// # What selecting the instant costs
-//
-// Measured, benchstat n=6, Apple M4: the branch selecting the arm costs the
-// isolated build 4.89% geomean against the pre-MVCC build. It does NOT reach
-// query time — the 960k-edge cypher_scale Expand1Hop trio moves +0.62% geomean
-// with every individual result statistically indistinguishable (p=0.55, 0.22,
-// 0.84) — because the build is a small share of a query and the pair cache
-// amortises it across queries. That is the documented price of closing the
-// isolation violation above.
+// live is applied exactly as [BuildFromAdjListLive] applies it. Complexity is
+// O(V + E).
 func BuildFromAdjListAsOf[N comparable, W any](
 	adj *adjlist.AdjList[N, W], live func(graph.NodeID) bool, startTS, txID uint64,
 ) *CSR[W] {
@@ -152,27 +121,21 @@ func BuildFromAdjListAsOf[N comparable, W any](
 }
 
 // BuildFromAdjListLive is [BuildFromAdjList] with an optional liveness filter:
-// any arc whose source or destination fails live is omitted from the snapshot,
-// so a CSR built from an [lpg.Graph] holding tombstoned-but-not-stripped nodes
-// reflects exactly the live topology rather than ghost edges (#1790).
+// any arc whose source or destination fails live is omitted from the snapshot.
 //
-// When live is nil the build is identical to [BuildFromAdjList] — the common,
-// zero-overhead fast path. lpg callers pass [lpg.Graph.LiveNodeFilter], which
-// returns nil when the graph carries no tombstones, so a tombstone-free graph
-// never pays the per-arc predicate cost. Complexity is O(V + E) either way.
+// When live is nil the build is identical to [BuildFromAdjList]. Complexity is
+// O(V + E) either way.
 //
-// It reads the CURRENT entry of every node, so the caller must exclude writers
-// for the duration — see [BuildFromAdjListAsOf] for the snapshot build, which
-// needs no such exclusion.
+// It reads the current entry of every node, so the caller must exclude writers
+// for the duration.
 func BuildFromAdjListLive[N comparable, W any](adj *adjlist.AdjList[N, W], live func(graph.NodeID) bool) *CSR[W] {
 	return buildFromAdjList(adj, live, adjlist.At{})
 }
 
 // buildFromAdjList is the body of [BuildFromAdjListLive] and
-// [BuildFromAdjListAsOf], which differ only in the instant each entry resolves
-// at.
-//
-// two-pass build with optional per-arc liveness branch.
+// [BuildFromAdjListAsOf]: a two-pass build with an optional per-arc liveness
+// branch. at selects the entry accessor only; both resolve to the current
+// entry.
 func buildFromAdjList[N comparable, W any](
 	adj *adjlist.AdjList[N, W], live func(graph.NodeID) bool, at adjlist.At,
 ) *CSR[W] {
@@ -242,10 +205,9 @@ func buildFromAdjList[N comparable, W any](
 	// weights/handles columns stay arc-aligned after filtering.
 	for id := uint64(0); id < maxID; id++ {
 		// A source pass one counted no surviving arc for writes nothing here,
-		// so neither its entry nor its liveness is read again (rmp #3151).
-		// For a snapshot build the entry is immutable, so this is exact; for a
-		// present build it also stops a source that GREW between the passes
-		// from writing into the next source's slots.
+		// so neither its entry nor its liveness is read again (rmp #3151). It
+		// also stops a source that GREW between the passes from writing into
+		// the next source's slots.
 		if vertices[id] == vertices[id+1] {
 			continue
 		}
@@ -270,13 +232,9 @@ func buildFromAdjList[N comparable, W any](
 				// The adjacency GREW between pass one, which counted the arcs,
 				// and pass two, which writes them.
 				//
-				// Reachable ONLY on a present read (at.Versioned false) without
-				// the visibility barrier, because nothing then excludes a
-				// writer between the passes. It is unreachable for a snapshot
-				// build: the entry visible at a fixed startTS is immutable and
-				// horizon-pinned, so both passes resolve the same entry for
-				// every node. In-tree, the remaining exposure is the plan
-				// RENDERING path, which reads the present and holds nothing.
+				// Reachable when a writer changed adj between the passes: both
+				// accessors read the current entry, so a caller that does not
+				// exclude writers for the duration of the build reaches it.
 				//
 				// Stopping is the only sound response: the surplus arcs belong
 				// to a graph this CSR does not claim to describe, and its
@@ -716,9 +674,22 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	if c.symmetric {
 		return c
 	}
+	rv, _ := c.buildReverse(nil) // a nil reservation never refuses, so the error is always nil
+	return rv
+}
+
+// buildReverse is the body of [CSR.BuildReverse] and [CSR.BuildReverseBudget]
+// for a CSR that is not known to be symmetric. Every array is charged to r
+// before it is allocated; a nil r charges nothing and never fails, which is the
+// unbudgeted path. On error nothing is returned and r keeps what it reserved:
+// the caller releases it.
+func (c *CSR[W]) buildReverse(r *Reservation) (*CSR[W], error) {
 	maxID := uint64(c.MaxNodeID())
 	if maxID == 0 {
-		return &CSR[W]{vertices: []uint64{0}}
+		if err := r.ReserveArray(1, sizeU64); err != nil {
+			return nil, err
+		}
+		return &CSR[W]{vertices: []uint64{0}}, nil
 	}
 	// The offsets array is the ONLY NodeID-indexed allocation: the in-degree
 	// counts and the scatter cursors live in it too. A separate inDeg and
@@ -729,6 +700,9 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	// internal/sim).
 	//
 	// Pass 1: count incoming edges per destination into revVerts[v].
+	if err := r.ReserveArray(maxID+1, sizeU64); err != nil {
+		return nil, err
+	}
 	revVerts := make([]uint64, maxID+1)
 	for u := uint64(0); u+1 < uint64(len(c.vertices)); u++ {
 		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
@@ -752,6 +726,9 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	}
 	totalEdges := revVerts[maxID-1]
 	revVerts[maxID] = totalEdges
+	if err := r.ReserveColumns(totalEdges, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+		return nil, err
+	}
 	revEdges := make([]graph.NodeID, totalEdges)
 	var revWeights []W
 	if c.weights != nil {
@@ -794,7 +771,7 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 		handles:  revHandles,
 		order:    c.order,
 		size:     c.size,
-	}
+	}, nil
 }
 
 // BuildSymmetric returns a fresh symmetric CSR: the undirected view of c,
@@ -845,13 +822,29 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 // plus at most one [OrderRuns] scratch buffer per column. No allocation is
 // made per arc.
 func (c *CSR[W]) BuildSymmetric() *CSR[W] {
+	s, _ := c.buildSymmetric(nil) // a nil reservation never refuses, so the error is always nil
+	return s
+}
+
+// buildSymmetric is the body of [CSR.BuildSymmetric] and
+// [CSR.BuildSymmetricBudget]. Every array, the [OrderRuns] scratch included, is
+// charged to r before it is allocated; a nil r charges nothing and never fails,
+// which is the unbudgeted path. On error nothing is returned and r keeps what it
+// reserved: the caller releases it.
+func (c *CSR[W]) buildSymmetric(r *Reservation) (*CSR[W], error) {
 	if len(c.vertices) < 2 {
-		return &CSR[W]{vertices: []uint64{0}, order: c.order, symmetric: true}
+		if err := r.ReserveArray(1, sizeU64); err != nil {
+			return nil, err
+		}
+		return &CSR[W]{vertices: []uint64{0}, order: c.order, symmetric: true}, nil
 	}
 	maxID := uint64(len(c.vertices) - 1)
 
 	// Pass 1: count each node's symmetric degree into verts[x], then turn the
 	// counts into inclusive prefix sums, so verts[x] is the END of x's run.
+	if err := r.ReserveArray(maxID+1, sizeU64); err != nil {
+		return nil, err
+	}
 	verts := make([]uint64, maxID+1)
 	for u := range maxID {
 		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
@@ -867,6 +860,9 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 	total := verts[maxID-1]
 	verts[maxID] = total
 
+	if err := r.ReserveColumns(total, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+		return nil, err
+	}
 	edges := make([]graph.NodeID, total)
 	var weights []W
 	if c.weights != nil {
@@ -906,7 +902,9 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 
 	// Pass 3: order each run by (destination, handle), the invariant every CSR
 	// this package builds carries. See order.go.
-	OrderRuns(verts, edges, weights, handles)
+	if err := orderRuns(verts, edges, weights, handles, r); err != nil {
+		return nil, err
+	}
 
 	return &CSR[W]{
 		vertices:  verts,
@@ -916,7 +914,7 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 		order:     c.order,
 		size:      total,
 		symmetric: true,
-	}
+	}, nil
 }
 
 // KnownSymmetric reports, in O(1), whether c is symmetric by construction:

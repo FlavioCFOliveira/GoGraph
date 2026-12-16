@@ -44,7 +44,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
@@ -402,7 +402,14 @@ func TestMVCCRegression_RefusedEdgeCreateLeavesNoArc(t *testing.T) {
 //
 // Both ticks are run because the divergence heals: the seed is clean at 55-59
 // and again at 62-72, so a sweep that sampled only round numbers would miss it.
+//
+// On the paged engine (sprint 382) the same seed runs a different schedule: an
+// edge write claims both endpoint records (decision D19), so this seed's
+// conflicts differ from the in-memory engine's. The counters below are the
+// paged schedule, measured on 2026-12-12; the test keeps guarding that the
+// seed's drain leaves no leaked arc.
 func TestMVCCRegression_DetachDeleteDoesNotWipeAConcurrentAppend(t *testing.T) {
+	want := map[int][2]int{60: {9, 4}, 61: {9, 3}}
 	for _, ticks := range []int{60, 61} {
 		res, err := RunMVCCSessions(context.Background(),
 			MVCCSessionsConfig{Seed: 29, Ticks: ticks, Sessions: 4})
@@ -416,11 +423,11 @@ func TestMVCCRegression_DetachDeleteDoesNotWipeAConcurrentAppend(t *testing.T) {
 		// Non-vacuity: the schedule must actually have rolled transactions back
 		// and committed others, or "clean" would mean "nothing happened". These
 		// are the counters the defect was recorded with.
-		if res.TxCommitted != 11 || res.TxRolledBack != 3 {
-			t.Errorf("ticks=%d: committed=%d rolledBack=%d, want 11 and 3 — the "+
+		if w := want[ticks]; res.TxCommitted != w[0] || res.TxRolledBack != w[1] {
+			t.Errorf("ticks=%d: committed=%d rolledBack=%d, want %d and %d — the "+
 				"schedule this regression pins has changed and the test no "+
 				"longer exercises the interleaving it was written for",
-				ticks, res.TxCommitted, res.TxRolledBack)
+				ticks, res.TxCommitted, res.TxRolledBack, want[ticks][0], want[ticks][1])
 		}
 	}
 }
@@ -529,7 +536,7 @@ func TestMVCCRegression_SplitLifePairKeepsNodeVisibleToOldReaders(t *testing.T) 
 //
 // The journalling shape IS the same: every one of these adapters gates its
 // inverse on a PRESENT-STATE probe rather than on the write having applied
-// ([lpgMutatorAdapter.RemoveNodeLabel] on hadLabel, DelNodeProperty on had,
+// (the deleted lpgMutatorAdapter.RemoveNodeLabel on hadLabel, DelNodeProperty on had,
 // RemoveNode on wasLive). What differs is the REPRESENTATION the inverse writes
 // into. The node property, node label and node life stores all keep a per-object
 // version chain, so an inverse replayed by a doomed transaction stays
@@ -641,14 +648,14 @@ func TestMVCCRegression_RefusedRetirementPhasesStrandNothing(t *testing.T) {
 			if got := regressionRows(t, eng, arm.query); got != arm.want {
 				t.Errorf("engine reports %s, want %s", got, arm.want)
 			}
-			key := regressionKeyOfNamed(t, store, "x")
-			if v, ok := store.Graph().GetNodeProperty(key, "age"); !ok {
+			_, labels, props := regressionNodeNamed(t, store, "x")
+			if v, ok := props["age"]; !ok {
 				t.Errorf("physical store lost x.age entirely")
 			} else if n, isInt := v.Int64(); !isInt || n != arm.wantAge {
 				t.Errorf("physical x.age = %v, want %d — a refused retirement "+
 					"stranded a value in the store it never wrote to", v, arm.wantAge)
 			}
-			if got := fmt.Sprint(store.Graph().NodeLabels(key)); got != arm.wantLbls {
+			if got := fmt.Sprint(labels); got != arm.wantLbls {
 				t.Errorf("physical labels(x) = %s, want %s", got, arm.wantLbls)
 			}
 		})
@@ -766,73 +773,45 @@ func TestRegressionRowsForgivesOrderButNotMultiset(t *testing.T) {
 		})
 	}
 
-	// Half two: the same property end to end, on the very query and the very seed
-	// the multi-row arm uses.
-	//
-	// A FRESH STORE PER ITERATION IS LOAD-BEARING, and measured, not assumed. The
-	// emission order is STABLE WITHIN ONE ENGINE — 64 repeats of this query on a
-	// single engine returned one order 64 times — and varies BETWEEN stores, at
-	// close to one flip in two. Which of the two a store settles on, and what fixes
-	// it, was not established. Looping the query on one engine would therefore
-	// observe no reorder however long it ran. Each arm of the table opens its own
-	// store, so a store per iteration is also the faithful exercise.
-	//
-	// The order follows the mapper shards the two nodes' keys hash to. Those keys
-	// used to come from a process-global counter, which is what varied the order
-	// between stores; they now come from each graph's own key sequence, so the
-	// test varies it deliberately: store i starts its sequence at i, and the 40
-	// stores' key pairs land in different shard pairs.
-	const iterations = 40
-	rawOrders := map[string]int{}
-	rendered := map[string]int{}
-	for i := 0; i < iterations; i++ {
-		st := regressionStore(t)
-		st.Graph().KeySequence().Add(uint64(i))
-		eng := st.Engine()
-		seeder := eng.NewSession()
-		mustExecCommit(t, seeder, "CREATE (n:Person {name:'x', age:1})", nil)
-		mustExecCommit(t, seeder, "CREATE (n:Person {name:'y', age:2})", nil)
-		raw := regressionRawRows(t, eng, "MATCH (n:Person) RETURN n.name")
-		rawOrders[fmt.Sprint(raw)]++ // BEFORE the render, which sorts a copy
-		rendered[renderRegressionRows(raw)]++
-	}
-	if len(rendered) != 1 {
-		t.Errorf("%d identical queries produced %d distinct renders (%v); "+
-			"regressionRows is not order-independent", iterations, len(rendered), rendered)
-	}
-	if _, ok := rendered[base]; !ok {
-		t.Errorf("the engine rendered %v, want every run to render %s", rendered, base)
-	}
-	// NON-VACUITY. If the scan ever emits one fixed order, this half stops
-	// exercising a reorder and would pass without proving anything about one.
-	if len(rawOrders) < 2 {
-		t.Errorf("%d independent stores all emitted the SAME row order (%v), so "+
-			"this half no longer exercises a reorder and proves nothing about one. "+
-			"That is not necessarily a defect — the scan may have legitimately "+
-			"become order-stable — but establish that and pin the order "+
-			"deliberately; do not just delete this check", iterations, rawOrders)
+	// Half two: the same property end to end, on the very query the multi-row
+	// arm uses. On the retired in-memory engine the emission order followed the
+	// mapper shards the generated node keys hashed to and varied between stores,
+	// which this half used to exercise over 40 stores. The paged engine scans
+	// nodes in id order, so a store has no such source of reorder; the
+	// permutation case of half one is the deliberate reorder, and this half
+	// pins that the engine's own rows render to the base.
+	st := regressionStore(t)
+	eng := st.Engine()
+	seeder := eng.NewSession()
+	mustExecCommit(t, seeder, "CREATE (n:Person {name:'x', age:1})", nil)
+	mustExecCommit(t, seeder, "CREATE (n:Person {name:'y', age:2})", nil)
+	raw := regressionRawRows(t, eng, "MATCH (n:Person) RETURN n.name")
+	if got := renderRegressionRows(raw); got != base {
+		t.Errorf("the engine rendered %s, want %s", got, base)
 	}
 }
 
-// regressionKeyOfNamed resolves the lpg node key carrying name, so a test can
-// read the PHYSICAL stores. The Cypher layer mints its own opaque node keys, so
-// the graph cannot be addressed by the workload's own names.
-func regressionKeyOfNamed(t *testing.T, store *SimStore, name string) string {
+// regressionNodeNamed returns the id, the labels and the physical properties
+// of the node carrying name, read from the paged store's records rather than
+// through Cypher, so a test can see what the store itself holds.
+func regressionNodeNamed(t *testing.T, store *SimStore, name string) (uint64, []string, map[string]lpg.PropertyValue) {
 	t.Helper()
-	key := ""
-	store.Graph().AdjList().Mapper().Walk(func(_ graph.NodeID, k string) bool {
-		v, ok := store.Graph().GetNodeProperty(k, "name")
-		if !ok {
-			return true
-		}
-		if s, isStr := v.String(); isStr && s == name {
-			key = k
-			return false
-		}
-		return true
-	})
-	if key == "" {
-		t.Fatalf("no lpg node carries name=%q", name)
+	ctx := context.Background()
+	nodes, err := simLiveNodes(ctx, store.Paged())
+	if err != nil {
+		t.Fatalf("scan nodes: %v", err)
 	}
-	return key
+	for _, n := range nodes {
+		props, err := simNodeProps(ctx, store.Paged(), n.id)
+		if err != nil {
+			t.Fatalf("properties of node %d: %v", n.id, err)
+		}
+		if v, ok := props["name"]; ok {
+			if s, isStr := v.String(); isStr && s == name {
+				return n.id, n.labels, props
+			}
+		}
+	}
+	t.Fatalf("no node carries name=%q", name)
+	return 0, nil, nil
 }

@@ -8,7 +8,10 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // JohnsonAPSPParallel computes APSP on c using Johnson's algorithm
@@ -132,4 +135,42 @@ func JohnsonAPSPParallelCtx[W Weight](ctx context.Context, c *csr.CSR[W], numWor
 		}
 	}
 	return p.out, nil
+}
+
+// JohnsonAPSPParallelStore is [JohnsonAPSPParallelCtx] over the outgoing
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a). Weights are those src.Decode decodes; numWorkers is as
+// for [JohnsonAPSPParallel].
+//
+// Working state reserved before the run: that of [JohnsonAPSPStore] with the
+// Dijkstra scratch of every worker, the worker count being
+// numWorkers (GOMAXPROCS when ≤ 0) capped at live.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [JohnsonAPSPParallelCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func JohnsonAPSPParallelStore[W Weight](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, numWorkers int) (*APSP[W], error) {
+	var out *APSP[W]
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			johnsonState[W](ws, n, live, e, storeproj.Workers(numWorkers, live))
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = JohnsonAPSPParallelCtx(ctx, c, numWorkers)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

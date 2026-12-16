@@ -54,16 +54,12 @@ package cypher_test
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // failedCountersSeed is the fixture every case starts from: two :FC nodes, so a
@@ -106,7 +102,7 @@ var failingWriteCases = []failingWriteCase{
 // TestFailedStatementReportsNoCounters_InMemory drives the store-less engine.
 func TestFailedStatementReportsNoCounters_InMemory(t *testing.T) {
 	t.Parallel()
-	runFailedCounterCases(t, newFailedCountersEngine(t, nil))
+	runFailedCounterCases(t, newFailedCountersEngine(t, false))
 }
 
 // TestFailedStatementReportsNoCounters_WALStore drives the WAL-backed engine,
@@ -114,28 +110,18 @@ func TestFailedStatementReportsNoCounters_InMemory(t *testing.T) {
 // drop is on the shared path, so both wirings must show it.
 func TestFailedStatementReportsNoCounters_WALStore(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	runFailedCounterCases(t, newFailedCountersEngine(t, w))
+	runFailedCounterCases(t, newFailedCountersEngine(t, true))
 }
 
-// newFailedCountersEngine returns a seeded engine, WAL-backed when w is non-nil.
-func newFailedCountersEngine(t *testing.T, w *wal.Writer) *cypher.Engine {
+// newFailedCountersEngine returns a seeded engine, over a durable paged store
+// when durable is set and over an in-memory graph otherwise.
+func newFailedCountersEngine(t *testing.T, durable bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
 	var eng *cypher.Engine
-	if w == nil {
-		eng = cypher.NewEngine(g)
+	if !durable {
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
 	} else {
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w,
-			txn.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			}))
+		_, eng = portIOpenTemp(t, nil)
 	}
 	if _, _, err := runFailable(eng, failedCountersSeed); err != nil {
 		t.Fatalf("seed: %v", err)

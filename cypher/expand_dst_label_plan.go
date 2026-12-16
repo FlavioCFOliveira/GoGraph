@@ -57,8 +57,8 @@ package cypher
 // resolver and its memo ([lpgLabelResolver.statementLabelBitmap]), and probes it
 // with a lock-free Contains.
 //
-// [lpg.Graph.LabelBitmapAsOfContext] answers "carried the label AND was live at
-// S", where HasNodeLabelByID tests only the label bag. The two agree on every
+// The statement's label bitmap answers "carried the label AND was live at S",
+// where HasNodeLabelByID tests only the label bag. The two agree on every
 // destination the gate can see, because a pure snapshot read expands over the
 // pair built AS OF S, which holds no arc incident to a node not live at S
 // (rmp #1790, #2293). TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted
@@ -97,9 +97,8 @@ package cypher
 // pre-change answer.
 
 import (
+	"context"
 	"sync/atomic"
-
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -116,11 +115,6 @@ import (
 // Process-wide diagnostic counter, matching labelledHopRewriteCount and
 // exec.ExpandIntoSeekCount.
 var expandDstLabelPushCount atomic.Uint64
-
-// expandDstLabelBitmapResolves counts the destination gates that resolved their
-// labels' snapshot bitmaps (rmp #3333), so a test can prove the bitmap probe —
-// not the label-bag fallback — answered. Process-wide and monotonic.
-var expandDstLabelBitmapResolves atomic.Uint64
 
 // ExpandDstLabelPushCount reports how many times the far-endpoint label push
 // (rmp #2629) has fired since process start. It is a diagnostic seam for tests
@@ -173,129 +167,20 @@ func makeExpandDstLabelAdmit(
 	if g == nil || len(labels) == 0 {
 		return nil
 	}
-	if res := pureSnapshotLabelResolver(g, labelSrc); res != nil {
-		b := &dstLabelBitmapAdmit{res: res, g: g, names: labels}
-		return b.admit
-	}
-	if len(labels) == 1 {
-		// The overwhelmingly common case, kept off the loop so the gate is one
-		// call and no range setup per slot.
-		name := labels[0]
-		return func(dst graph.NodeID) bool { return g.HasNodeLabelByID(dst, name) }
-	}
+	ps := pagedOf(g)
+	// Paged engine (task 3456): each destination's labels are read through a
+	// node cursor at the statement's snapshot. A read failure is recorded on
+	// the view, which fails the statement, and rejects the slot.
 	want := make([]string, len(labels))
 	copy(want, labels)
 	return func(dst graph.NodeID) bool {
-		for _, name := range want {
-			if !g.HasNodeLabelByID(dst, name) {
-				return false
-			}
-		}
-		return true
-	}
-}
-
-// pureSnapshotLabelResolver returns the statement's label resolver when g is a
-// PURE snapshot read — a snapshot with transaction id zero — and the resolver
-// reads that same snapshot through a statement memo, or nil otherwise.
-func pureSnapshotLabelResolver(g *lpg.ReadView[string, float64], labelSrc labelResolverIface) *lpgLabelResolver {
-	snap := g.Snapshot()
-	if snap == nil || snap.TxID() != 0 {
-		return nil
-	}
-	res, ok := labelSrc.(*lpgLabelResolver)
-	if !ok || res == nil || res.memo == nil || res.g == nil || res.g.Snapshot() != snap {
-		return nil
-	}
-	return res
-}
-
-// dstLabelInline is the number of label bitmaps a [dstLabelBitmapAdmit] holds
-// without an allocation of their own.
-const dstLabelInline = 2
-
-// Resolution states of a [dstLabelBitmapAdmit].
-const (
-	dstBitmapsUnresolved uint32 = iota // no bitmap resolved; the next call tries
-	dstBitmapsResolving                // one call is resolving; others use the bag
-	dstBitmapsResolved                 // bms is published and read-only
-)
-
-// dstLabelBitmapAdmit is the destination gate of a pure snapshot read: each
-// label's snapshot-corrected bitmap, resolved once on first use and probed per
-// destination (rmp #3333). See the file comment for why it answers exactly as
-// HasNodeLabelByID does on every destination the gate sees.
-//
-// The resolved bitmaps live in the gate's own buffer for up to [dstLabelInline]
-// labels and the names are the plan's own, so a gate costs its own object and
-// the bound method only (rmp #3345); the label copy and the published bitmap
-// slice used to be three more allocations per hop per execution.
-//
-// It is safe for concurrent use. One caller at a time resolves — the one that
-// moves state from unresolved to resolving — and publishes bms with the store
-// of the resolved state; every other caller, and the resolver on a failed
-// resolution (which resets the state so a later call tries again), answers
-// from the label bag, which is answer-identical. bms is read only after a load
-// observes the resolved state, and never written again.
-type dstLabelBitmapAdmit struct {
-	res   *lpgLabelResolver
-	g     *lpg.ReadView[string, float64]
-	names []string
-	bms   []*roaring64.Bitmap
-	state atomic.Uint32
-	bmBuf [dstLabelInline]*roaring64.Bitmap
-}
-
-// admit is the [exec.DstAdmit].
-func (a *dstLabelBitmapAdmit) admit(dst graph.NodeID) bool {
-	if a.state.Load() != dstBitmapsResolved && !a.resolve() {
-		return a.bagAdmit(dst)
-	}
-	for _, bm := range a.bms {
-		if !bm.Contains(uint64(dst)) {
+		ok, err := pagedNodeMatches(context.Background(), ps, uint64(dst), want, nil)
+		if err != nil {
+			ps.PagedReadFailed(err)
 			return false
 		}
+		return ok
 	}
-	return true
-}
-
-// resolve resolves every label's bitmap under the statement's context and
-// reports whether bms is published. It reports false when another call is
-// resolving, or when one resolution failed, in which case a later call tries
-// again.
-func (a *dstLabelBitmapAdmit) resolve() bool {
-	if !a.state.CompareAndSwap(dstBitmapsUnresolved, dstBitmapsResolving) {
-		return a.state.Load() == dstBitmapsResolved
-	}
-	var out []*roaring64.Bitmap
-	if len(a.names) <= len(a.bmBuf) {
-		out = a.bmBuf[:len(a.names)]
-	} else {
-		out = make([]*roaring64.Bitmap, len(a.names))
-	}
-	for i, name := range a.names {
-		bm, err := a.res.statementLabelBitmap(name)
-		if err != nil || bm == nil {
-			clear(out)
-			a.state.Store(dstBitmapsUnresolved)
-			return false
-		}
-		out[i] = bm
-	}
-	a.bms = out
-	a.state.Store(dstBitmapsResolved)
-	expandDstLabelBitmapResolves.Add(1)
-	return true
-}
-
-// bagAdmit is the HasNodeLabelByID answer, the gate every other view uses.
-func (a *dstLabelBitmapAdmit) bagAdmit(dst graph.NodeID) bool {
-	for _, name := range a.names {
-		if !a.g.HasNodeLabelByID(dst, name) {
-			return false
-		}
-	}
-	return true
 }
 
 // pushDstLabelIntoExpand applies the far-endpoint label push to the row-mode

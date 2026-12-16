@@ -8,6 +8,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // goodPrefix is several well-formed JSONL records; appending a malformed
@@ -52,7 +54,7 @@ func TestReadInto_NilGraphOnParseError(t *testing.T) {
 // TestReadWithProps_NilGraphOnParseError is the property-graph analogue.
 func TestReadWithProps_NilGraphOnParseError(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{}
+	cfg := lpg.Config{}
 
 	cases := []struct {
 		name  string
@@ -69,6 +71,7 @@ func TestReadWithProps_NilGraphOnParseError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g, _, err := jsonl.ReadWithProps(strings.NewReader(tc.input), cfg)
+			lpgtest.Own(t, g)
 			if err == nil {
 				t.Fatalf("expected an error for %s, got nil", tc.name)
 			}
@@ -103,7 +106,8 @@ func TestReadWithProps_NilGraphOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	g, _, err := jsonl.ReadWithPropsCtx(ctx, strings.NewReader(goodPrefix), adjlist.Config{})
+	g, _, err := jsonl.ReadWithPropsCtx(ctx, strings.NewReader(goodPrefix), lpg.Config{})
+	lpgtest.Own(t, g)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}

@@ -1,5 +1,11 @@
 # MVCC scenario catalogue for `examples/37_mvcc_write_contention`
 
+> **Current state (sprint 382, 2026-12-16).** `examples/37_mvcc_write_contention`
+> and every other example were removed in `678ffd0e`, and the in-memory engine
+> surveyed in the GoGraph row below was deleted in `821f116a`. The catalogue of
+> PostgreSQL, InnoDB and Turso scenarios is unchanged; its mapping onto GoGraph
+> code names deleted identifiers.
+
 Specification input for rmp #2933 (deterministic catalogue), #2934 (concurrency ladder,
 history checking, growth) and #2935 (durability under concurrent writers).
 Survey date 2026-09-28. The survey read the sources without executing them.

@@ -27,7 +27,7 @@ func contTestConfig(seed uint64) MVCCContentionConfig {
 // refusal was the typed retriable one (TypedConflicts == TxConflicted by
 // construction: an untyped refusal is a hard error).
 func TestMVCCContention_DeterministicAndClean(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, seed := range []uint64{1, 7, 42} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -62,7 +62,7 @@ func TestMVCCContention_DeterministicAndClean(t *testing.T) {
 // TestMVCCContention_GreenAcrossSeeds runs the scenario across 20 seeds — the
 // determinism-independent green sweep.
 func TestMVCCContention_GreenAcrossSeeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for seed := uint64(1); seed <= 20; seed++ {
 		res, err := RunMVCCContention(ctx, contTestConfig(seed))
@@ -83,7 +83,7 @@ func TestMVCCContention_GreenAcrossSeeds(t *testing.T) {
 // increment than the engine applied (exactly what a lost update looks like
 // from the client's side — an acked write that is not in the data).
 func TestMVCCContention_LostUpdateInjection(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h := contInjectionHarness(t)
 	h.res.AckedIncrements[0]++ // acked but never applied: the lost update
 
@@ -100,7 +100,7 @@ func TestMVCCContention_LostUpdateInjection(t *testing.T) {
 // phantom apply: the engine holds an increment no acknowledged transaction
 // made (a refused transaction that left a trace).
 func TestMVCCContention_PhantomApplyInjection(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h := contInjectionHarness(t)
 	// Apply an increment directly, behind the bookkeeping's back.
 	setup := h.store.Engine().NewSession()
@@ -121,7 +121,7 @@ func TestMVCCContention_PhantomApplyInjection(t *testing.T) {
 // TestMVCCContention_ConflictTraceInjection proves the control-key half fires:
 // a value on a control key that no acknowledged transaction wrote.
 func TestMVCCContention_ConflictTraceInjection(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h := contInjectionHarness(t)
 	setup := h.store.Engine().NewSession()
 	if err := h.exec(context.Background(), setup, tmplCounterSet,

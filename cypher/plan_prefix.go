@@ -171,7 +171,7 @@ func (e *Engine) runExplainPrefixed(
 	// measures nothing, so these are the only figures it has to publish.
 	est := planEstimatesFor(entry.plan)
 	var hintNotes []Notification
-	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes, nil, false)
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes, nil, false, nil)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}
@@ -239,7 +239,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 		have  bool
 		stack []*exec.PlanNode // stack[d] is the node most recently opened at depth d
 	)
-	e.explainInputsFor(entry, params).walk(func(l planLine) {
+	in := e.explainInputsFor(entry, params)
+	defer in.close()
+	in.walk(func(l planLine) {
 		n := exec.PlanNode{Name: l.text}
 		d := l.depth()
 		if d == 0 || !have {
@@ -309,7 +311,7 @@ func planColumns(plan ir.LogicalPlan) []string {
 // no-execution guarantee expressed in the Result itself and not merely upheld by
 // the code above.
 func newPlanResult(cols []string, node *exec.PlanNode, mode parser.PlanMode) *Result {
-	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols, nil, nil, nil)
+	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols)
 	r.matOn = true
 	r.matRowLen = len(cols)
 	r.matRecords = 0

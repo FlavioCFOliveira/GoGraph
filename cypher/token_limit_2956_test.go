@@ -19,17 +19,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 const fixture2956 = `CREATE (:Seed {k: 1})-[:R {w: 1}]->(:Seed {k: 2})`
@@ -56,10 +55,8 @@ func statements2956() []struct{ name, query string } {
 func state2956(t *testing.T, g *lpg.Graph[string, float64]) string {
 	t.Helper()
 	var keys []string
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if !g.IsTombstoned(id) {
-			keys = append(keys, key)
-		}
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
+		keys = append(keys, key)
 		return true
 	})
 	sort.Strings(keys)
@@ -77,7 +74,7 @@ func state2956(t *testing.T, g *lpg.Graph[string, float64]) string {
 		sort.Strings(ls)
 		lines = append(lines, fmt.Sprintf("node %v {%s}", ls, props(g.NodeProperties(k))))
 		for _, d := range keys {
-			if !g.AdjList().HasEdge(k, d) {
+			if !lpgtest.HasEdge(t, g, k, d) {
 				continue
 			}
 			el := append([]string(nil), g.EdgeLabels(k, d)...)
@@ -89,24 +86,10 @@ func state2956(t *testing.T, g *lpg.Graph[string, float64]) string {
 	return fmt.Sprintf("%d nodes; %s", len(keys), strings.Join(lines, " | "))
 }
 
-func walEngine2956(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *wal.Writer, string) {
+func walEngine2956(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *portIStore) {
 	t.Helper()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g := lpg.New[string, float64](adjlist.Config{})
-	st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return cypher.NewEngineWithStore(st), g, w, dir
+	st := portINewStore(t, store.Options[string, float64]{})
+	return st.eng, st.Graph(), st
 }
 
 func assertRefused2956(t *testing.T, err error, query string) {
@@ -130,7 +113,7 @@ func TestTokenLimit_WALRefusesBeforeCommit_2956(t *testing.T) {
 	for _, st := range statements2956() {
 		t.Run(st.name, func(t *testing.T) {
 			t.Parallel()
-			eng, g, w, dir := walEngine2956(t)
+			eng, g, sto := walEngine2956(t)
 			if err := runToCompletion2747(t, eng, fixture2956); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
@@ -144,7 +127,7 @@ func TestTokenLimit_WALRefusesBeforeCommit_2956(t *testing.T) {
 				t.Fatalf("the store refused a valid write after the refusal: %v", err)
 			}
 			live := state2956(t, g)
-			if got := state2956(t, recoveredGraph2747(t, w, dir)); got != live {
+			if got := state2956(t, recoveredGraph2747(t, sto)); got != live {
 				t.Fatalf("recovered graph differs from the live graph\n  live:      %s\n  recovered: %s", live, got)
 			}
 		})
@@ -159,7 +142,7 @@ func TestTokenLimit_InMemoryMatchesWAL_2748(t *testing.T) {
 	for _, st := range statements2956() {
 		t.Run(st.name, func(t *testing.T) {
 			t.Parallel()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			mem := cypher.NewEngine(g)
 			if err := runToCompletion2747(t, mem, fixture2956); err != nil {
 				t.Fatalf("fixture: %v", err)
@@ -171,7 +154,7 @@ func TestTokenLimit_InMemoryMatchesWAL_2748(t *testing.T) {
 				t.Fatalf("the refused statement changed the in-memory graph\n  before: %s\n  after:  %s", before, after)
 			}
 
-			walEng, _, _, _ := walEngine2956(t)
+			walEng, _, _ := walEngine2956(t)
 			if err := runToCompletion2747(t, walEng, fixture2956); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
@@ -199,7 +182,7 @@ func tail(err error) string {
 // recovers intact.
 func TestTokenLimit_AtTheLimitIsAccepted_2748(t *testing.T) {
 	t.Parallel()
-	eng, g, w, dir := walEngine2956(t)
+	eng, g, sto := walEngine2956(t)
 	at := strings.Repeat("T", lpg.MaxTokenLen)
 	if err := runToCompletion2747(t, eng, "CREATE (:A)-[:"+at+"]->(:B)"); err != nil {
 		t.Fatalf("a %d-byte relationship type was refused: %v", lpg.MaxTokenLen, err)
@@ -208,15 +191,18 @@ func TestTokenLimit_AtTheLimitIsAccepted_2748(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Close()
 	if !res.Next() {
 		t.Fatal("no relationship")
 	}
-	if got := fmt.Sprint(res.Record()["n"]); got != fmt.Sprint(lpg.MaxTokenLen) {
+	got := fmt.Sprint(res.Record()["n"])
+	if err := res.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got != fmt.Sprint(lpg.MaxTokenLen) {
 		t.Fatalf("type length = %s, want %d", got, lpg.MaxTokenLen)
 	}
 	live := state2956(t, g)
-	if got := state2956(t, recoveredGraph2747(t, w, dir)); got != live {
+	if got := state2956(t, recoveredGraph2747(t, sto)); got != live {
 		t.Fatalf("recovered graph differs\n  live:      %.300s\n  recovered: %.300s", live, got)
 	}
 }

@@ -56,7 +56,14 @@ func campaign() Config {
 // execute statements and report no divergence. Not parallel: the generator's
 // configuration is a package variable.
 func TestRun_SelfComparisonAgrees(t *testing.T) {
-	ref, gg := target.NewGoGraph(), target.NewGoGraph()
+	ref, err := target.NewGoGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gg, err := target.NewGoGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = ref.Close(); _ = gg.Close() }()
 	rep, err := Run(context.Background(), campaign(), ggRef{ref}, gg)
 	if err != nil {

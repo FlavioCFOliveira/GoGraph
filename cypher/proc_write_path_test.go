@@ -41,9 +41,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // procParityEngine seeds a graph with enough labels, relationship types,
@@ -52,8 +51,7 @@ import (
 // make the comparison vacuous.
 func procParityEngine(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -65,11 +63,8 @@ func procParityEngine(t *testing.T) *Engine {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	if err := g.AddEdge("a", "b", 1); err != nil {
+	if err := g.AddEdgeLabeled("a", "b", 1, "K"); err != nil {
 		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := g.SetEdgeLabel("a", "b", "K"); err != nil {
-		t.Fatal(err)
 	}
 
 	eng := NewEngine(g)

@@ -12,9 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -481,7 +482,7 @@ func TestCPUModel_FixedAndMarginal(t *testing.T) {
 
 	// A tiny graph: these shapes must not touch it, and a large fixture
 	// would only add GC pressure to a measurement about query overhead.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	must(g.AddNode("seed"))
 	must(g.SetNodeLabel("seed", "Seed"))
 	engine := cypher.NewEngine(g)
@@ -545,7 +546,7 @@ func TestCPUModel_ScanShapes(t *testing.T) {
 	for _, n := range []int{5000, 50000} {
 		n := n
 		t.Run(fmt.Sprintf("nodes=%d", n), func(t *testing.T) {
-			engine, sq := newScanShapes(n)
+			engine, sq := newScanShapes(t, n)
 			qCount, qCountProp, qFilter, qShip, wantShip := sq.count, sq.countProp, sq.filter, sq.ship, sq.wantShip
 			for _, q := range []string{qCount, qCountProp, qFilter, qShip} {
 				p, err := engine.Explain(q, nil)
@@ -593,8 +594,8 @@ type scanShapes struct {
 
 // newScanShapes builds the n-node :Person fixture of TestCPUModel_ScanShapes
 // and returns an engine over it with the four scan queries.
-func newScanShapes(n int) (*cypher.Engine, scanShapes) {
-	g := lpg.New[string, float64](adjlist.Config{})
+func newScanShapes(tb testing.TB, n int) (*cypher.Engine, scanShapes) {
+	g := fixture.TestStringGraph(tb)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("p%d", i)
 		must(g.AddNode(k))
@@ -650,7 +651,7 @@ func shippedRows(tb testing.TB, engine *cypher.Engine, query string) int {
 // row count runArm asserts on every op. One run per shape instead of a
 // timed window, and the scan shapes at the smaller fixture size only.
 func TestCPUModel_ShapesShipExpectedRows(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	must(g.AddNode("seed"))
 	must(g.SetNodeLabel("seed", "Seed"))
 	engine := cypher.NewEngine(g)
@@ -666,7 +667,7 @@ func TestCPUModel_ShapesShipExpectedRows(t *testing.T) {
 		t.Errorf("noop shipped %d rows, want 1", got)
 	}
 
-	scan, sq := newScanShapes(5000)
+	scan, sq := newScanShapes(t, 5000)
 	for _, c := range []struct {
 		q    string
 		want int

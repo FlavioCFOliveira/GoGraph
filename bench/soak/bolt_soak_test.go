@@ -27,14 +27,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -69,7 +69,7 @@ func runBoltSoak(t *testing.T, conns, ops int) {
 	n := conns
 
 	// ── Build graph and engine ────────────────────────────────────────────────
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 
 	// Pre-seed the graph with two Person nodes via explicit transactions.

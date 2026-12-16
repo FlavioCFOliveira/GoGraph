@@ -6,8 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newTwoNodeEngine builds a Cypher engine backed by a graph with two nodes so
@@ -15,7 +14,7 @@ import (
 // paginated PULL with has_more=true then has_more=false.
 func newTwoNodeEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode alice: %v", err)
 	}
@@ -34,6 +33,8 @@ func newTwoNodeEngine(t *testing.T) *cypher.Engine {
 func TestStreaming_HasMoreKeepsStreaming(t *testing.T) {
 	t.Parallel()
 	sess := newSession(newTwoNodeEngine(t), NoAuthHandler{}, "")
+	// The stream is left open; end it before the graph's cleanup closes it.
+	t.Cleanup(sess.Close)
 
 	// HELLO → READY.
 	if _, err := sess.HandleMessage(context.Background(), helloMsg()); err != nil {

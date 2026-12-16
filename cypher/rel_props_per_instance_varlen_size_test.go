@@ -23,14 +23,10 @@ package cypher_test
 // Layer: short. goleak-clean (engines, graphs and WAL writers are local).
 
 import (
-	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ppiWrites builds two parallel a->b edges with different property maps (the
@@ -115,24 +111,12 @@ func TestRelPropsPerInstance_Durable(t *testing.T) {
 	}
 }
 
-// ppiReopen recovers dir and returns a durable engine over it; the WAL writer
-// is closed at test cleanup.
+// ppiReopen recovers dir and returns a durable engine over it; the store is
+// closed at test cleanup.
 func ppiReopen(t *testing.T, dir string) *cypher.Engine {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, bhRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := w.Close(); err != nil {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	return cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](res.Graph, w, bhStoreOpts()))
+	_, eng, _ := portIOpenDir(t, dir)
+	return eng
 }
 
 // rbEngineFromQueries builds a multigraph in-memory engine by running writes.

@@ -134,21 +134,18 @@ func TestReadTx_PinsReclamationHorizon(t *testing.T) {
 	eng, g := storelessEngineWithGraph(t)
 	autocommit(t, eng, "CREATE (:P {n: 0})")
 
-	base := g.MVCCStats()
+	base := portIActiveSnapshots(t, g)
 	rtx, err := eng.BeginReadTx(context.Background())
 	if err != nil {
 		t.Fatalf("BeginReadTx: %v", err)
 	}
 
-	during := g.MVCCStats()
-	if during.ActiveSnapshots != base.ActiveSnapshots+1 {
+	if during := portIActiveSnapshots(t, g); during != base+1 {
 		t.Fatalf("ActiveReaders %d while a read transaction is open, want %d: "+
-			"the handle did not register with the horizon",
-			during.ActiveSnapshots, base.ActiveSnapshots+1)
+			"the handle did not register with the horizon", during, base+1)
 	}
-	if during.UnregisteredSnapshots != 0 {
-		t.Fatalf("UnregisteredSnapshots %d: the reader could not get a slot, so nothing is reclaimed",
-			during.UnregisteredSnapshots)
+	if n := portIPaged(t, g).Components().Horizon.Unregistered(); n != 0 {
+		t.Fatalf("Unregistered %d: the reader could not get a slot, so nothing is reclaimed", n)
 	}
 
 	// Advance the clock underneath the open transaction. Its watermark must stay
@@ -157,20 +154,17 @@ func TestReadTx_PinsReclamationHorizon(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		autocommit(t, eng, "CREATE (:P)")
 	}
-	held := g.MVCCStats()
-	if held.OldestSnapshotAge() == 0 {
-		t.Fatalf("OldestSnapshotAge is 0 with an open read transaction and %d commits since it began "+
-			"(watermark %d, now %d): the horizon is not being pinned",
-			5, held.Watermark, held.Now)
+	if age := portIOldestSnapshotAge(t, g); age == 0 {
+		t.Fatalf("OldestSnapshotAge is 0 with an open read transaction and %d commits since it began: "+
+			"the horizon is not being pinned", 5)
 	}
 
 	if err := rtx.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	after := g.MVCCStats()
-	if after.ActiveSnapshots != base.ActiveSnapshots {
+	if after := portIActiveSnapshots(t, g); after != base {
 		t.Fatalf("ActiveReaders %d after Commit, want %d: the horizon slot was not returned",
-			after.ActiveSnapshots, base.ActiveSnapshots)
+			after, base)
 	}
 }
 
@@ -264,15 +258,15 @@ func TestReadTx_ReleasesHorizonSlotOnEveryExitPath(t *testing.T) {
 			eng, g := storelessEngineWithGraph(t)
 			autocommit(t, eng, "CREATE (:P)")
 
-			base := g.MVCCStats()
+			base := portIActiveSnapshots(t, g)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			tx, err := eng.BeginReadTx(ctx)
 			if err != nil {
 				t.Fatalf("BeginReadTx: %v", err)
 			}
-			if got := g.MVCCStats().ActiveSnapshots; got != base.ActiveSnapshots+1 {
-				t.Fatalf("ActiveReaders %d after BeginReadTx, want %d", got, base.ActiveSnapshots+1)
+			if got := portIActiveSnapshots(t, g); got != base+1 {
+				t.Fatalf("ActiveReaders %d after BeginReadTx, want %d", got, base+1)
 			}
 			if tc.name == "cancelled context then Rollback" {
 				cancel()
@@ -283,9 +277,9 @@ func TestReadTx_ReleasesHorizonSlotOnEveryExitPath(t *testing.T) {
 
 			tc.finish(t, tx)
 
-			if got := g.MVCCStats().ActiveSnapshots; got != base.ActiveSnapshots {
+			if got := portIActiveSnapshots(t, g); got != base {
 				t.Fatalf("ActiveReaders %d after %s, want %d: the horizon slot was not returned exactly once",
-					got, tc.name, base.ActiveSnapshots)
+					got, tc.name, base)
 			}
 			// The watermark must be free to advance again. With no reader
 			// registered, Horizon.Oldest falls back to the clock's current
@@ -293,9 +287,9 @@ func TestReadTx_ReleasesHorizonSlotOnEveryExitPath(t *testing.T) {
 			// slot would hold the watermark at the finished transaction's start
 			// timestamp and make the age non-zero.
 			autocommit(t, eng, "CREATE (:P)")
-			if s := g.MVCCStats(); s.OldestSnapshotAge() != 0 {
-				t.Fatalf("OldestSnapshotAge %d after %s with no active readers (watermark %d, now %d): "+
-					"a horizon slot is still held", s.OldestSnapshotAge(), tc.name, s.Watermark, s.Now)
+			if age := portIOldestSnapshotAge(t, g); age != 0 {
+				t.Fatalf("OldestSnapshotAge %d after %s with no active readers: "+
+					"a horizon slot is still held", age, tc.name)
 			}
 		})
 	}

@@ -1,0 +1,65 @@
+# Page cache
+
+The paged engine's bounded, off-heap cache of 16 KiB data-file pages (`store/pagecache`). Every read and write of a data page goes through it. Layouts of the state word, binding word and page-table entry: [`storage-format-v1.md`](storage-format-v1.md) §16. Metric names: [`metrics.md`](metrics.md#storepagecache).
+
+## 1. Components
+
+| Component | Type | Responsibility |
+|---|---|---|
+| Arena | `pagecache.Arena` | Frame memory: one anonymous `mmap` of exactly the configured size, allocated at open, fixed for the life of the store, invisible to the Go garbage collector. Under `go test -race` the frames are a Go `[]uint64` instead, so the race detector sees every access. |
+| Frame table | `pagecache.FrameTable` | One state word and one binding word per frame (Go memory): latches (optimistic, shared, exclusive), pins, dirty flag, CLOCK usage; the recLSN of every dirty frame. |
+| Page table | `pagecache.PageTable` | Page number → frame index, per data file. |
+| Pager | `pagecache.Pager` | Faults with de-duplicated, checksum-verified reads; zeroed new pages; write-back; data-file fsync; the limiter that bounds concurrent data-file I/O. |
+| Evictor | `pagecache.Evictor` | CLOCK eviction: free list, background evictor, write-back workers, cooperative eviction of clean frames by faulting goroutines, `ErrCacheExhausted`. |
+| Rings | `pagecache.Ring` | Bounded frame rings for bulk reads, bulk writes and purge, so large sequential operations do not flush the shared pool. |
+| Prefetcher | `pagecache.Prefetcher` | Bounded pool that reads ahead of ring scans; hints dropped when saturated are counted. |
+| Page logger | `pagecache.PageLogger` | Dirties a frame with its recLSN, decides full-page images against the WAL's FPI horizon, stamps the page LSN. |
+
+Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page a caller reads, and the metrics interval (the store's metrics publisher).
+
+## 2. Reads and writes
+
+* **Optimistic read** (format §1.3): copy the needed words with atomic loads, validate the frame version, decode from the copy. `Pager.ReadPage` makes 4 optimistic attempts, then copies under the shared latch.
+* **Fault**: a page not resident is read once, however many goroutines fault on it; its CRC and structure are verified under the frame's exclusive latch (format §4.3, §4.4). A failure fail-stops the Pager.
+* **Write**: under the exclusive latch the change is applied and logged (format §15.1); no wait happens inside an exclusive latch, and no metrics call is made while a page latch is held (D658).
+* **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
+* **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor at most 16 times before it returns `ErrCacheExhausted`.
+
+## 3. Configuration
+
+Set through `store.Options` / `paged.Options` ([`persistence.md`](persistence.md) §3.1) or `lpg.Config`.
+
+| Option | Default | Bound |
+|---|---|---|
+| `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames |
+| `EvictionReserve` (free frames kept) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
+| `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 |
+| `PrefetchWorkers` | 4 | ≤ 8 |
+| `PrefetchQueueLen` | 256 | ≤ 65 536 |
+| `IOMode` | `NoCache` (`F_NOCACHE`) on Darwin, `Buffered` elsewhere | `DirectIO` on Linux uses `O_DIRECT` only when `statx(STATX_DIOALIGN)` alignment fits; otherwise buffered, logged (UNVERIFIED: never executed on Linux) |
+
+Fixed values: concurrent data-file I/O ≤ 8 (`pagecache.DefaultMaxConcurrentIO`, measured queue depth on Darwin, task 3384); rings of 16 (bulk read), 1 024 (bulk write) and 128 (purge) frames.
+
+## 4. Memory budget
+
+The store has one memory budget (`MemoryBudgetBytes`, D17a, `internal/memtrack.Budget`). The arena is reserved from it once at open; the remainder is shared by query memory and RAM metadata accounts, and must hold at least the WAL buffer (`WALBufferBytes`), the one fixed reservation made at open. A refusal returns an error wrapping `memtrack.ErrPoolExhausted` (or `memtrack.ErrStatementExceeded` for one statement over its cap).
+
+| `MemoryBudgetBytes` | Effect |
+|---|---|
+| 0 | tracks every consumer, refuses none; a Cypher engine then bounds its query memory with its own pool of `EngineOptions.MemoryBudget` (D650) |
+| > 0 | must exceed `PageCacheBytes` + `WALBufferBytes`; Cypher statements draw from the shared pool, `EngineOptions.MemoryBudget` is ignored, and a statement's cap defaults to half the shared remainder |
+
+The write-admission limit is derived from the shared remainder ([`persistence.md`](persistence.md) §5.2).
+
+## 5. Failure
+
+| Condition | Result |
+|---|---|
+| No frame after bounded laps (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient |
+| Page fails its checksum or structural checks on read; data-file write or fsync fails; WAL reports its sticky failure | the Pager fail-stops (`pagecache.ErrFailed`, wraps `pagefile.ErrStoreUnavailable`) |
+| Panic in the page logger | the Pager fail-stops, so no unlogged change reaches disk (D658) |
+| Panic in a write-back goroutine (metrics backend) | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |
+
+## 6. Concurrency
+
+`Pager`, `Evictor`, `Prefetcher`, `FrameTable`, `PageTable` and `PageLogger` are safe for concurrent use, except their lifecycle calls: `Pager.Close` must not run concurrently with any other method, and `Evictor` / `Prefetcher` `Start` and `Close` are called once each by the store's owner goroutine. A fault of a resident page is lock-free: a page-table lookup and two atomic loads. Frame memory is unmapped only by `Arena.Close`, last in the store's Close, after every snapshot and transaction has been drained through the MVCC horizon (format §15.8).

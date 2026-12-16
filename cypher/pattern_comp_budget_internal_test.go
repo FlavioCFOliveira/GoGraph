@@ -27,8 +27,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // starGraph builds a single centre node ("c") with degree outgoing edges to
@@ -37,7 +37,7 @@ import (
 // budget.
 func starGraph(tb testing.TB, degree int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	if err := g.AddNode("c"); err != nil {
 		tb.Fatalf("AddNode centre: %v", err)
 	}
@@ -93,10 +93,7 @@ func singleHopComprehension(anchorVar, endVar string) *ast.PatternComprehension 
 // out-neighbours.
 func boundAnchorRow(tb testing.TB, g *lpg.Graph[string, float64], anchorVar string) expr.RowContext {
 	tb.Helper()
-	id, ok := g.AdjList().Mapper().Lookup("c")
-	if !ok {
-		tb.Fatal("centre node 'c' has no interned NodeID")
-	}
+	id := lpgtest.NodeID(tb, g, "c")
 	return expr.RowContextOf(map[string]expr.Value{anchorVar: expr.NodeValue{ID: uint64(id)}})
 }
 
@@ -129,7 +126,7 @@ func TestResolvePatternCompBudget_Policy(t *testing.T) {
 // TestNewPatternEvaluator_BudgetWiring confirms the constructor stores the
 // resolved ceiling for each interpreted band, including the unlimited opt-out.
 func TestNewPatternEvaluator_BudgetWiring(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	cases := []struct {
 		name string
 		in   int
@@ -141,7 +138,7 @@ func TestNewPatternEvaluator_BudgetWiring(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pe := newPatternEvaluator(g.ReadAt(nil), tc.in)
+			pe := newPatternEvaluator(portBView(t, g), tc.in)
 			if pe.maxCollectItems != tc.want {
 				t.Fatalf("maxCollectItems = %d, want %d", pe.maxCollectItems, tc.want)
 			}
@@ -161,7 +158,7 @@ func TestPatternEvaluator_EvalPatternComp_BudgetTrips(t *testing.T) {
 		budget = 8
 	)
 	g := starGraph(t, degree)
-	pe := newPatternEvaluator(g.ReadAt(nil), budget)
+	pe := newPatternEvaluator(portBView(t, g), budget)
 
 	pc := singleHopComprehension("a", "b")
 	row := boundAnchorRow(t, g, "a")
@@ -180,7 +177,7 @@ func TestPatternEvaluator_EvalPatternComp_BudgetTrips(t *testing.T) {
 func TestPatternEvaluator_EvalPatternComp_DefaultDoesNotTrip(t *testing.T) {
 	const degree = 6
 	g := starGraph(t, degree)
-	pe := newPatternEvaluator(g.ReadAt(nil), 0) // default budget
+	pe := newPatternEvaluator(portBView(t, g), 0) // default budget
 
 	pc := singleHopComprehension("a", "b")
 	row := boundAnchorRow(t, g, "a")
@@ -206,7 +203,7 @@ func TestPatternEvaluator_EvalPatternComp_DefaultDoesNotTrip(t *testing.T) {
 func TestPatternEvaluator_EvalPatternComp_CancelAborts(t *testing.T) {
 	const degree = 256
 	g := starGraph(t, degree)
-	pe := newPatternEvaluator(g.ReadAt(nil), MaxCollectItemsUnlimited) // no cap: isolate the ctx abort
+	pe := newPatternEvaluator(portBView(t, g), MaxCollectItemsUnlimited) // no cap: isolate the ctx abort
 
 	pc := singleHopComprehension("a", "b")
 	row := boundAnchorRow(t, g, "a")

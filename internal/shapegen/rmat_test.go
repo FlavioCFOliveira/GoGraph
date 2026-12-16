@@ -1,14 +1,15 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"testing"
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -57,13 +58,14 @@ func TestRandom_RMAT_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want scale:[1,30]/10, edgeFactor:[1,64]/16", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			n := uint64(1) << c.scale
 			m := uint64(c.edgeFactor) * n
 			assertOrder(t, g, n)
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if gotSize > m {
 				t.Fatalf("Size = %d, exceeds upper bound m = %d", gotSize, m)
 			}
@@ -116,14 +118,16 @@ func TestRandom_RMAT_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := RMAT(8, 4, 57, 19, 19, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := RMAT(8, 4, 57, 19, 19, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -161,10 +165,11 @@ func TestRandom_RMAT_EdgeCountWithinTolerance(t *testing.T) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			g, err := RMAT(scale, edgeFactor, 57, 19, 19, 5, seed).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if gotSize < floor {
 				t.Fatalf("Size = %d, below 0.80 * m = %d (m = %d)", gotSize, floor, m)
 			}
@@ -179,34 +184,32 @@ func TestRandom_RMAT_EdgeCountWithinTolerance(t *testing.T) {
 func TestRandom_RMAT_GoldenScale5(t *testing.T) {
 	t.Parallel()
 	g, err := RMAT(5, 4, 57, 19, 19, 5, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rmat-scale5-ef4-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rmat-scale5-ef4-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_RMAT_GoldenScale6 pins RMAT(6, 8, 57, 19, 19, 5, 42).
 func TestRandom_RMAT_GoldenScale6(t *testing.T) {
 	t.Parallel()
 	g, err := RMAT(6, 8, 57, 19, 19, 5, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rmat-scale6-ef8-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rmat-scale6-ef8-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_RMAT_ShardFullPropagates exercises the AddEdge error
-// path of buildRMAT. With MaxShardCapacity=1 a 512-node graph
-// (scale=9) is well past the 256-shard threshold; at least one
-// AddEdge from a source with intraIdx >= 1 must surface
-// adjlist.ErrShardFull. The harness invokes the production helper
-// directly, mirroring the dags-family shard-full tests.
-func TestRandom_RMAT_ShardFullPropagates(t *testing.T) {
+// TestRandom_RMAT_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_RMAT_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildRMAT(g, 9, 1, 57, 19, 19, 1); err == nil {
-		t.Fatal("buildRMAT(g, 9, 1, 57, 19, 19, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildRMAT(g, 9, 1, 57, 19, 19, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildRMAT(g, 9, 1, 57, 19, 19, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -256,21 +259,6 @@ func TestRandom_RMAT_AllQuadrantSwitches(t *testing.T) {
 	}
 }
 
-// TestRandom_RMAT_PreservesMaxShardCapacity confirms that RMAT
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_RMAT_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := RMAT(4, 2, 57, 19, 19, 5, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
 // TestRandom_RMAT_Properties_RapidSweep drives RMAT over a small
 // parameter sweep and asserts the catalogue invariants documented in
 // the constructor godoc. Bounds are kept small (scale <= 6,
@@ -285,15 +273,16 @@ func TestRandom_RMAT_Properties_RapidSweep(t *testing.T) {
 		edgeFactor := rapid.IntRange(1, 4).Draw(r, "edgeFactor")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := RMAT(scale, edgeFactor, 57, 19, 19, 5, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("scale=%d ef=%d: Build: %v", scale, edgeFactor, err)
 		}
 		n := uint64(1) << scale
 		m := uint64(edgeFactor) * n
-		if got := g.AdjList().Order(); got != n {
+		if got := mustOrder(t, g); got != n {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
-		if got := g.AdjList().Size(); got > m {
+		if got := mustSize(t, g); got > m {
 			t.Fatalf("Size = %d, exceeds m = %d", got, m)
 		}
 	})
@@ -320,13 +309,14 @@ func TestRandom_RMAT_Soak(t *testing.T) {
 	m := uint64(edgeFactor) * n
 	floor := uint64(float64(m) * 0.80)
 	g, err := RMAT(scale, edgeFactor, 57, 19, 19, 5, 0xBEAD).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != n {
+	if got := mustOrder(t, g); got != n {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	gotSize := g.AdjList().Size()
+	gotSize := mustSize(t, g)
 	if gotSize < floor {
 		t.Fatalf("Size = %d, below 0.80 * m = %d", gotSize, floor)
 	}

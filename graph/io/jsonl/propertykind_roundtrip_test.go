@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestJSONL_PropertyKindRoundtrip verifies that all six PropertyKind
@@ -130,7 +130,7 @@ func TestJSONL_PropertyKindRoundtrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			g := lpg.New[string, int64](adjlist.Config{})
+			g := lpgtest.StringInt64(t)
 			if err := g.AddNode("n"); err != nil {
 				t.Fatalf("AddNode: %v", err)
 			}
@@ -143,7 +143,8 @@ func TestJSONL_PropertyKindRoundtrip(t *testing.T) {
 				t.Fatalf("WriteWithProps: %v", err)
 			}
 
-			g2, _, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), adjlist.Config{})
+			g2, _, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), lpg.Config{})
+			lpgtest.Own(t, g2)
 			if err != nil {
 				t.Fatalf("ReadWithProps: %v", err)
 			}

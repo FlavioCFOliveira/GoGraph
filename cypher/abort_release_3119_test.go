@@ -26,15 +26,17 @@ package cypher_test
 //
 // # What the gate asserts
 //
-// After the cut statement and runtime.GC, (i) the live heap is within
+// The defect was the old engine's mapper interning; the paged engine (rmp
+// #3532) has its own id allocator, which reuses the ids of rolled-back
+// creations once they are purged. The gates assert what stays observable:
+// after the cut statement and runtime.GC, (i) the live heap is within
 // heapSlack + bytesPerIssuedID x issued of the level before it, and (ii) the
-// mapper holds exactly the committed nodes. issued is the number of ids the
-// statement drew, read from the mapper's high-water marks, which the release
-// never lowers. bytesPerIssuedID = 8 is 25 times below the defect's permanent
-// cost and 25 times below its cost right after the rollback, so the gate fails
-// on the defect with a wide margin; heapSlack covers what one statement
-// legitimately leaves cached (its plan) and allocator noise. Both hold under
-// -race, which changes allocation counts but not what stays reachable.
+// graph holds exactly the committed nodes, by key and by count(n). issued is
+// the number of node ids the statement drew from the store's node-id
+// allocator (fresh and reused). bytesPerIssuedID = 8 is 25 times below the
+// defect's permanent cost; heapSlack covers what one statement legitimately
+// leaves cached (its plan) and allocator noise. Both hold under -race, which
+// changes allocation counts but not what stays reachable.
 //
 // The cut is a real context deadline. Its length is doubled until the statement
 // has drawn minIssued ids, so the gate costs the same on a fast host and under
@@ -54,10 +56,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 )
 
 const (
@@ -82,14 +84,23 @@ func liveHeap() uint64 {
 	return ms.HeapAlloc
 }
 
-// issuedIDs is the number of ids the mapper has ever issued, holes included:
-// the sum of its shards' high-water marks.
-func issuedIDs(m *graph.Mapper[string]) uint64 {
-	var n uint64
-	for _, v := range m.Watermark().Next() {
-		n += v
+// issuedIDs is the number of node ids g's store has ever handed out, fresh
+// or reused from the free-id tree.
+func issuedIDs(t *testing.T, g *lpg.Graph[string, float64]) uint64 {
+	t.Helper()
+	pg, ok := g.Backend().(*paged.Graph[string, float64])
+	if !ok {
+		t.Fatalf("backend %T is not the paged engine", g.Backend())
 	}
-	return n
+	st := pg.Components().NodeIDs.Stats()
+	return st.Fresh + st.Reused
+}
+
+// keyedNodes returns the number of nodes of g's newest committed state that
+// carry a user key: every node, since Cypher mints a synthetic key for each.
+func keyedNodes(t *testing.T, g *lpg.Graph[string, float64]) int {
+	t.Helper()
+	return lpgtest.Project(t, g).Len()
 }
 
 // mustRun3119 runs q on eng, drains it and fails the test on any error.
@@ -148,10 +159,10 @@ func countNodes3119(t *testing.T, eng *cypher.Engine) int64 {
 
 // cutUntilIssued runs cut — a statement that must end on its context's deadline
 // — under deadlines doubling from 50 ms until the statements have drawn at least
-// atLeast ids from m, and returns how many they drew.
-func cutUntilIssued(t *testing.T, m *graph.Mapper[string], atLeast uint64, cut func(context.Context) error) uint64 {
+// atLeast node ids from g's store, and returns how many they drew.
+func cutUntilIssued(t *testing.T, g *lpg.Graph[string, float64], atLeast uint64, cut func(context.Context) error) uint64 {
 	t.Helper()
-	issued0 := issuedIDs(m)
+	issued0 := issuedIDs(t, g)
 	for d := 50 * time.Millisecond; ; d *= 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), d)
 		err := cut(ctx)
@@ -159,7 +170,7 @@ func cutUntilIssued(t *testing.T, m *graph.Mapper[string], atLeast uint64, cut f
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("the cut statement ended with %v, want the deadline", err)
 		}
-		issued := issuedIDs(m) - issued0
+		issued := issuedIDs(t, g) - issued0
 		if issued >= atLeast {
 			return issued
 		}
@@ -170,18 +181,15 @@ func cutUntilIssued(t *testing.T, m *graph.Mapper[string], atLeast uint64, cut f
 }
 
 // assertReleased checks the two invariants every gate in this file shares: the
-// mapper holds exactly the committed nodes, and the live heap grew by no more
+// graph holds exactly the committed nodes, and the live heap grew by no more
 // than bound since before.
 func assertReleased(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], committed int, before, after, bound, issued uint64) {
 	t.Helper()
-	if got := g.AdjList().Mapper().Len(); got != committed {
-		t.Errorf("mapper holds %d keys, want the %d committed nodes", got, committed)
+	if got := keyedNodes(t, g); got != committed {
+		t.Errorf("graph holds %d keyed nodes, want the %d committed nodes", got, committed)
 	}
 	if got := countNodes3119(t, eng); got != int64(committed) {
 		t.Errorf("count(n) = %d, want %d", got, committed)
-	}
-	if got := g.TombstoneCountStored(); got != 0 {
-		t.Errorf("%d tombstones left by a rolled-back creation", got)
 	}
 	grew := int64(after) - int64(before)
 	t.Logf("issued %d ids; live heap %d -> %d bytes (%+d), bound %d", issued, before, after, grew, bound)
@@ -194,77 +202,45 @@ func assertReleased(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float
 // minimum cost; see the file comment for the bound.
 func TestCutCartesianCreateLeavesNoMemory_3119(t *testing.T) {
 	// Not parallel: the gate reads the process heap.
-	g := lpg.New[string, float64](adjlist.Config{})
-	defer func() { _ = g.Close() }()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	const committed = 600
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 
 	before := liveHeap()
-	issued := cutUntilIssued(t, m, minIssued, func(ctx context.Context) error {
+	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
 		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
 	})
 	after := liveHeap()
-
-	if got := m.Len(); got != committed {
-		t.Errorf("mapper holds %d keys after the rollback, want the %d committed nodes", got, committed)
-	}
-	if got := countNodes3119(t, eng); got != committed {
-		t.Errorf("count(n) = %d after the rollback, want %d", got, committed)
-	}
-	if got := g.TombstoneCountStored(); got != 0 {
-		t.Errorf("%d tombstones left by a rolled-back creation", got)
-	}
-	if got := g.MVCCStats().AdjConflictStamps; got != 0 {
-		t.Errorf("%d adjacency conflict stamps left by a rolled-back creation", got)
-	}
-	bound := uint64(heapSlack) + bytesPerIssuedID*issued
-	grew := int64(after) - int64(before)
-	t.Logf("issued %d ids; live heap %d -> %d bytes (%+d), bound %d", issued, before, after, grew, bound)
-	if grew > int64(bound) {
-		t.Errorf("live heap grew by %d bytes over %d issued ids (%.1f B/id), bound %d", grew, issued, float64(grew)/float64(issued), bound)
-	}
+	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*issued, issued)
 }
 
-// abortReleaseWirings runs f over the store-less engine and the WAL-backed one.
-// The WAL-backed graph has an id reserver installed, which the release must not
-// disturb.
+// abortReleaseWirings runs f over the in-memory engine and the engine over a
+// durable paged store.
 func abortReleaseWirings(t *testing.T, f func(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64])) {
 	t.Run("InMemory", func(t *testing.T) {
 		t.Parallel()
-		g := lpg.New[string, float64](adjlist.Config{})
-		t.Cleanup(func() { _ = g.Close() })
+		g := lpgtest.StringFloat64(t)
 		f(t, cypher.NewEngine(g), g)
 	})
-	t.Run("WALStore", func(t *testing.T) {
+	t.Run("Store", func(t *testing.T) {
 		t.Parallel()
-		o, err := store.Open(t.TempDir(), openedOptions())
-		if err != nil {
-			t.Fatalf("store.Open: %v", err)
-		}
-		t.Cleanup(func() {
-			if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-				t.Errorf("store.Close: %v", err)
-			}
-		})
-		f(t, cypher.NewEngineWithOpened(o), o.Graph())
+		o, eng := portDOpenTemp(t)
+		f(t, eng, o.Graph())
 	})
 }
 
 // TestAbortedStatementMintedKeysAreReleased_3119 fails statements that created
 // nodes through CREATE and through MERGE and requires: no key the statements
-// minted resolves, every id they drew is a hole, nothing is tombstoned, the
-// committed graph is intact, and a later creation is issued an id above every
-// id the failed statements drew.
+// minted resolves, the committed graph is intact, and a later creation
+// succeeds.
 func TestAbortedStatementMintedKeysAreReleased_3119(t *testing.T) {
 	t.Parallel()
 	abortReleaseWirings(t, func(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64]) {
 		ctx := context.Background()
 		mustRun3119(t, eng, `CREATE (:Seed {k: 1}), (:Seed {k: 2})`, nil)
-		m := g.AdjList().Mapper()
 		seq0 := g.KeySequence().Load()
-		wm0 := m.Watermark()
+		issued0 := issuedIDs(t, g)
 		for _, q := range []string{
 			// Setting a node as a property value is refused (InvalidPropertyType)
 			// after the creations have been applied.
@@ -277,36 +253,23 @@ func TestAbortedStatementMintedKeysAreReleased_3119(t *testing.T) {
 			}
 		}
 		seq1 := g.KeySequence().Load()
-		wm1 := m.Watermark()
 		if seq1 <= seq0 {
 			t.Fatal("setup: the failed statements minted no key")
 		}
+		if drawn := issuedIDs(t, g) - issued0; drawn < 43 {
+			t.Fatalf("the failed statements drew %d ids, want at least 43", drawn)
+		}
+		proj := lpgtest.Project(t, g)
 		for v := seq0 + 1; v <= seq1; v++ {
-			for _, k := range []string{"__cx_" + strconv.FormatUint(v, 16), "__cx_merge_" + strconv.FormatUint(v, 16)} {
-				if id, ok := m.Lookup(k); ok {
+			hex := strconv.FormatUint(v, 16)
+			for _, k := range []string{synthkey.Prefix + hex, synthkey.Prefix + synthkey.MergeInfix + hex} {
+				if id, ok := proj.Lookup(k); ok {
 					t.Fatalf("minted key %q of a failed statement still resolves to %d", k, id)
 				}
 			}
 		}
-		next0, next1 := wm0.Next(), wm1.Next()
-		drawn := 0
-		for s := range next1 {
-			for idx := next0[s]; idx < next1[s]; idx++ {
-				id := graph.NodeID(idx<<8 | uint64(s))
-				drawn++
-				if k, ok := m.Resolve(id); ok {
-					t.Fatalf("id %d drawn by a failed statement resolves to %q, want a hole", id, k)
-				}
-				if g.IsTombstonedStored(id) {
-					t.Fatalf("id %d drawn by a failed statement is tombstoned, want a hole", id)
-				}
-			}
-		}
-		if drawn < 43 {
-			t.Fatalf("the failed statements drew %d ids, want at least 43", drawn)
-		}
-		if got := m.Len(); got != 2 {
-			t.Fatalf("mapper holds %d keys, want the 2 seeds", got)
+		if got := proj.Len(); got != 2 {
+			t.Fatalf("graph holds %d keyed nodes, want the 2 seeds", got)
 		}
 		if got := countNodes3119(t, eng); got != 2 {
 			t.Fatalf("count(n) = %d, want 2", got)
@@ -315,41 +278,8 @@ func TestAbortedStatementMintedKeysAreReleased_3119(t *testing.T) {
 		if got := countNodes3119(t, eng); got != 3 {
 			t.Fatalf("count(n) = %d after a later CREATE, want 3", got)
 		}
-		var later graph.NodeID
-		found := false
-		m.Walk(func(id graph.NodeID, _ string) bool {
-			if g.HasNodeLabelByID(id, "Later") {
-				later, found = id, true
-				return false
-			}
-			return true
-		})
-		if !found {
-			t.Fatal("the later node is not in the mapper")
-		}
-		if wm1.Covers(later) {
-			t.Fatalf("the later node got id %d, below the high-water mark of the failed statements: an id was issued twice", later)
-		}
-	})
-}
-
-// TestCommittedWithdrawnCreationKeepsBinding_3119: a creation withdrawn inside a
-// transaction that COMMITS is named by the commit marker, so its key stays
-// bound and its id is a committed-dead node, not a hole.
-func TestCommittedWithdrawnCreationKeepsBinding_3119(t *testing.T) {
-	t.Parallel()
-	abortReleaseWirings(t, func(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64]) {
-		mustRun3119(t, eng, `CREATE (:Seed)`, nil)
-		m := g.AdjList().Mapper()
-		mustRun3119(t, eng, `CREATE (n:Gone) DELETE n`, nil)
-		if got := m.Len(); got != 2 {
-			t.Fatalf("mapper holds %d keys, want 2: the committed-dead node must stay bound", got)
-		}
-		if got := g.TombstoneCountStored(); got != 1 {
-			t.Fatalf("%d tombstones, want 1 for the committed-dead node", got)
-		}
-		if got := countNodes3119(t, eng); got != 1 {
-			t.Fatalf("count(n) = %d, want 1", got)
+		if got := keyedNodes(t, g); got != 3 {
+			t.Fatalf("graph holds %d keyed nodes after a later CREATE, want 3", got)
 		}
 	})
 }
@@ -407,46 +337,43 @@ func TestAbortReleaseLeavesConcurrentCommitsIntact_3119(t *testing.T) {
 		for err := range errs {
 			t.Error(err)
 		}
-		m := g.AdjList().Mapper()
 		const want = committers * perCommitter
-		if got := m.Len(); got != want {
-			t.Fatalf("mapper holds %d keys, want the %d committed nodes", got, want)
+		if got := keyedNodes(t, g); got != want {
+			t.Fatalf("graph holds %d keyed nodes, want the %d committed nodes", got, want)
 		}
 		if got := countNodes3119(t, eng); got != want {
 			t.Fatalf("count(n) = %d, want %d", got, want)
 		}
-		if got := g.TombstoneCountStored(); got != 0 {
-			t.Fatalf("%d tombstones left, want 0", got)
+		res, err := eng.Run(ctx, `MATCH (n) RETURN labels(n) AS l, n.w AS w, n.i AS i`, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
 		seen := map[string]bool{}
-		m.Walk(func(id graph.NodeID, _ string) bool {
-			props := g.NodePropertiesByID(id)
-			pw, _ := props["w"].Int64()
-			pi, _ := props["i"].Int64()
-			key := fmt.Sprintf("%d/%d", pw, pi)
+		for res.Next() {
+			key := fmt.Sprintf("%v %v/%v", res.ValueAt(0), res.ValueAt(1), res.ValueAt(2))
 			if seen[key] {
 				t.Errorf("committed node %s appears twice", key)
 			}
 			seen[key] = true
-			return true
-		})
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			t.Fatal(err)
+		}
 		if len(seen) != want {
-			t.Fatalf("%d distinct committed nodes walked, want %d", len(seen), want)
+			t.Fatalf("%d distinct committed nodes read, want %d", len(seen), want)
 		}
 	})
 }
 
-// TestAbortReleaseSurvivesReopen_3119 releases a failed statement's ids on a
-// durable store, commits more nodes, and reopens it: recovery must rebuild the
-// committed nodes under the ids they had, and the drawn ids must stay holes.
+// TestAbortReleaseSurvivesReopen_3119 rolls back a failed statement's
+// creations on a durable store, commits more nodes, and reopens it: recovery
+// must rebuild exactly the committed nodes under the ids they had, and a later
+// creation must succeed.
 func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	o, err := store.Open(dir, openedOptions())
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	eng := cypher.NewEngineWithOpened(o)
+	o, eng := portDOpen(t, dir)
+	closeFirst := portDCloser(t, o, eng)
 	ctx := context.Background()
 	mustRun3119(t, eng, `CREATE (:P {k: 1})`, nil)
 	if err := runExpectFailure(ctx, t, eng,
@@ -455,41 +382,26 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	}
 	mustRun3119(t, eng, `CREATE (:P {k: 2})`, nil)
 	ids := map[string]graph.NodeID{}
-	o.Graph().AdjList().Mapper().Walk(func(id graph.NodeID, k string) bool { ids[k] = id; return true })
+	lpgtest.Project(t, o.Graph()).Walk(func(id graph.NodeID, k string) bool { ids[k] = id; return true })
 	if len(ids) != 2 {
 		t.Fatalf("%d keys bound before reopen, want 2", len(ids))
 	}
-	wm := o.Graph().AdjList().Mapper().Watermark()
-	if err := o.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	o2, err := store.Open(dir, openedOptions())
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() {
-		if err := o2.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("Close: %v", err)
-		}
-	}()
-	m2 := o2.Graph().AdjList().Mapper()
-	if got := m2.Len(); got != 2 {
+	closeFirst()
+	o2, eng2 := portDOpen(t, dir)
+	portDCloser(t, o2, eng2)
+	p2 := lpgtest.Project(t, o2.Graph())
+	if got := p2.Len(); got != 2 {
 		t.Fatalf("%d keys after reopen, want 2", got)
 	}
 	for k, id := range ids {
-		if got, ok := m2.Lookup(k); !ok || got != id {
+		if got, ok := p2.Lookup(k); !ok || got != id {
 			t.Fatalf("key %q is bound to (%d,%v) after reopen, want %d", k, got, ok, id)
 		}
 	}
-	// A creation after the reopen must not reuse an id the failed statement drew.
-	eng2 := cypher.NewEngineWithOpened(o2)
 	mustRun3119(t, eng2, `CREATE (:P {k: 3})`, nil)
-	m2.Walk(func(id graph.NodeID, k string) bool {
-		if _, old := ids[k]; !old && wm.Covers(id) {
-			t.Errorf("a node created after the reopen got id %d, below the pre-reopen high-water mark", id)
-		}
-		return true
-	})
+	if got := countNodes3119(t, eng2); got != 3 {
+		t.Fatalf("count(n) = %d after a CREATE following the reopen, want 3", got)
+	}
 }
 
 // TestExplicitTxRollbackLeavesNoMemory_3119 is the gate for an EXPLICIT
@@ -500,15 +412,13 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 // must release them too.
 func TestExplicitTxRollbackLeavesNoMemory_3119(t *testing.T) {
 	// Not parallel: the gate reads the process heap.
-	g := lpg.New[string, float64](adjlist.Config{})
-	defer func() { _ = g.Close() }()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	const committed = 600
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 
 	before := liveHeap()
-	issued := cutUntilIssued(t, m, minIssued, func(ctx context.Context) error {
+	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
 		tx, err := eng.BeginTx(ctx)
 		if err != nil {
 			return err

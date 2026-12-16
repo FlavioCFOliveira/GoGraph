@@ -54,6 +54,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // indexNestedLoopBuildCount counts how many times the planner has substituted an
@@ -147,13 +149,18 @@ func tryBuildIndexNestedLoopJoin(
 	// entry is stale — so an unflushed delta on that coordinate makes the join lose
 	// rows. Declining returns the shape to the hash join, whose build side reads
 	// the writer view.
-	numIdx, ok := findBoundNumericBTree(idxMgr, innerLabel, propKey, bopts.pendingIdx)
+	numIdx, ok := findBoundNumericBTree(idxMgr, innerLabel, propKey)
 	if !ok {
 		return nil, false, nil
 	}
 	pointIdx, ok := numIdx.(exec.NumericPointLookup)
 	if !ok {
 		return nil, false, nil
+	}
+	// The paged engine (task 3455) seeks the paged index on (innerLabel, propKey)
+	// under openCypher numeric equality, every candidate rechecked (D9a).
+	if ps := pagedOf(lw.g); ps != nil {
+		pointIdx = exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil).NumericPoint()
 	}
 
 	// ── The cost gate ──
@@ -213,7 +220,13 @@ func tryBuildIndexNestedLoopJoin(
 	// because its per-row proof fails for the same reason. A build with no proof (no
 	// snapshot-bound view) keeps the unguarded behaviour, as every other access
 	// path does.
-	if !numericIndexCoversScan(numIdx, innerRows) {
+	var covered bool
+	if ps := pagedOf(lw.g); ps != nil {
+		covered = pagedNumericIndexCoversScan(ctx, ps, innerLabel, propKey, innerRows)
+	} else {
+		covered = numericIndexCoversScan(numIdx, innerRows)
+	}
+	if !covered {
 		return nil, false, nil
 	}
 	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
@@ -286,12 +299,6 @@ func tryBuildIndexNestedLoopJoin(
 	// non-numeric key then needs no scan to establish that it matches nothing.
 	inlj := exec.NewIndexNestedLoopJoin(outerOp, innerOp, pointIdx, outerKeyFn, innerKeyFn).
 		WithProvenNumericCoverage(coverageProven)
-	// Every seek is asked, after it, whether the index described the reader's
-	// snapshot; a row whose seek cannot be vouched for takes the operator's own
-	// fallback, which drives the inner arm at that snapshot (rmp #2937).
-	if bopts.idxSnap.guarded() {
-		inlj.AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
-	}
 	var op exec.Operator = inlj
 
 	// Re-apply every residual conjunct as a Filter on the combined row, preserving
@@ -339,11 +346,49 @@ func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
 	return entries >= uint64(scanRows)
 }
 
+// pagedNumericIndexCoversScan is [numericIndexCoversScan] on the paged engine
+// (task 3458): the catalogued companion is an empty descriptor there, so the
+// coverage count is the paged index's on (label, prop) at the reader's
+// snapshot, over its numeric key ranges — every INTEGER, then every FLOAT from
+// −∞ to +∞ (the two classes are distinct ranges of the ordered key, D10a).
+// NaN is not counted, which can only make the proof fail. An index the paged
+// store cannot serve at the snapshot, or a read failure, reports no coverage,
+// which keeps the hash join.
+func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label, prop string, scanRows int) bool {
+	if scanRows <= 0 {
+		return false
+	}
+	budget := uint64(scanRows) + 1
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	ints, exact, err := idx.CountRange(ctx,
+		&sindex.Bound{Value: lpg.Int64Value(math.MinInt64)}, &sindex.Bound{Value: lpg.Int64Value(math.MaxInt64)}, budget)
+	if err != nil || !exact {
+		return false
+	}
+	if ints >= uint64(scanRows) {
+		return true
+	}
+	floats, exact, err := idx.CountRange(ctx,
+		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, budget-ints)
+	if err != nil || !exact {
+		return false
+	}
+	return ints+floats >= uint64(scanRows)
+}
+
 // coverageDescribesSnapshot reports whether a coverage count just read from a
 // property index may stand for the reader's snapshot: true for a build with no
 // proof to ask, otherwise the proof's verdict, asked after the read (rmp #3013).
+//
+// A paged build (sprint 382 task 3455) reports false: the coverage count is read
+// from the old engine's catalogued index, which does not describe the paged
+// store, so the non-numeric-key shortcut is not licensed and such a key takes
+// the operator's scan fallback, which reads the snapshot.
 func coverageDescribesSnapshot(snap seekSnapshot) bool {
-	return !snap.guarded() || snap.proof.DescribesSnapshot(snap.startTS)
+	if snap.paged != nil {
+		return false
+	}
+	return true
 }
 
 // indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row

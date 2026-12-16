@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // q076Query is Portal BASE Q076, verbatim.
@@ -47,7 +47,7 @@ LIMIT 100`
 // Every contract carries a signingDate spread over ten years and a price.
 func q076Graph(tb testing.TB, buyers, suppliers, contracts int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)

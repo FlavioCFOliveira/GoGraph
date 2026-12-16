@@ -1,14 +1,28 @@
-// Package bulk implements the bulk-loading path that bypasses the
-// transactional WAL stack and writes a Tier 2 csrfile directly from
-// a stream of edges.
+// Package bulk loads a whole graph at once, without committing it record by
+// record through the transactional stack. It has two independent paths with
+// different outputs:
 //
-// Bulk loading is the high-throughput equivalent of running many
-// txn.Commit calls back-to-back. The loader pipes edges into an
-// in-memory adjacency list and then writes the resulting CSR through
-// [csrfile.WriteToFile]; a future revision will introduce an external
-// k-way merge sort for graphs that exceed memory.
+//   - [Build] creates a paged store (docs/storage-format-v1.md) in an empty
+//     directory from streams of nodes (keys, labels, properties) and
+//     relationships (types, weights, properties), with the indexes and
+//     constraints of [Input]. The result is the store the engine itself
+//     writes, byte for byte, and is opened with the paged store open;
+//     cmd/gograph-import and the store migration (internal/migrate) run it.
+//     Its steps, atomic publication, memory budget and crash points are
+//     described beside its implementation (build.go); its memory is bounded
+//     by [BuildOptions.MemoryBytes] and its input is spooled and sorted on
+//     disk.
+//   - [Loader] reads a stream of [Edge] values (string endpoints, int64
+//     weight), builds a CSR in memory and, when [Options.OutputPath] is set,
+//     writes it as a Tier 2 csrfile through [csrfile.WriteToFile]
+//     (docs/tier2.md), the read-only analytic export. It writes no paged store, no write-ahead log and no property,
+//     label or index; the edges and the CSR are held in memory, so it is
+//     bounded by [Options.MaxRows], not by a byte budget.
 //
-// # Pre-sizing
+// The two paths share no code and no options: [Build] is configured by
+// [BuildOptions], [Loader] by [Options].
+//
+// # Loader pre-sizing
 //
 // When Options.MaxRows > 0 the loader treats the cap as a capacity hint
 // and pre-sizes the adjacency builder and its interning table via
@@ -17,7 +31,7 @@
 // never changes which NodeID a key receives nor the order of edges in
 // the resulting CSR.
 //
-// # Partitioned parallel ingest
+// # Loader partitioned parallel ingest
 //
 // For large loads the loader can build the adjacency in
 // parallel across bounded goroutines (see [Options.Parallel]) while

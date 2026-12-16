@@ -22,10 +22,10 @@ func TestSNAP_SocLiveJournal1_Nightly(t *testing.T) {
 		t.Fatalf("SocLiveJournal1: %v", err)
 	}
 	ds := SNAPDatasets["soc-LiveJournal1"]
-	if got := g.AdjList().Order(); got != ds.Nodes {
+	if got := mustOrder(t, g); got != ds.Nodes {
 		t.Errorf("Order = %d, want %d (SNAP-published)", got, ds.Nodes)
 	}
-	if got := g.AdjList().Size(); got != ds.Edges {
+	if got := mustSize(t, g); got != ds.Edges {
 		t.Errorf("Size = %d, want %d (SNAP-published)", got, ds.Edges)
 	}
 }

@@ -29,21 +29,23 @@ package cypher_test
 // reproduced this on roughly 1% of its runs, which is a defect report rather than
 // a gate.
 //
-// Here the collision is CONSTRUCTED instead of awaited. [lpg.Graph.SeedEdgeHandle]
-// raises the per-graph handle counter, so the next relationship the engine creates
-// is stamped with a handle chosen by the test — the id of a decoy node created
-// beforehand. The collision precondition is then VERIFIED against
-// [lpg.Graph.FirstEdgeHandle] rather than assumed, so the test cannot silently
-// decay into passing for the wrong reason if handle allocation ever changes.
+// Here the collision is CONSTRUCTED instead of awaited. On the paged engine
+// node ids and relationship ids come from two allocators that both start low,
+// so a first relationship created on fresh nodes carries the handle one of its
+// own endpoints holds as a node id. A block of :DECOY nodes is therefore created
+// first, which takes the low node ids; then the relationship, whose handle is
+// read back; then more :DECOY nodes, until one holds the node id equal to that
+// handle. The collision precondition is
+// then VERIFIED rather than assumed, so the test cannot silently decay into
+// passing for the wrong reason if id allocation ever changes.
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // handleCollisionFixture is a graph in which the single `:U` relationship's
@@ -53,53 +55,46 @@ type handleCollisionFixture struct {
 	handle uint64
 }
 
-// newHandleCollisionFixture builds that graph. The decoy is created first so its
-// id is known, the handle counter is seeded to that id, and only then is the
-// relationship created — so the engine itself stamps the colliding handle through
-// its ordinary write path rather than the test reaching past it.
+// newHandleCollisionFixture builds that graph: the relationship first, then
+// :DECOY nodes in batches until one holds the node id equal to the
+// relationship's handle, so the engine itself stamps both ids through its
+// ordinary write path rather than the test reaching past it.
 func newHandleCollisionFixture(t *testing.T) *handleCollisionFixture {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
-	// Two decoys: node ids start at 0 and 0 is the reserved "no handle" sentinel,
-	// so at least one of the two is a usable handle value.
-	drainRunInTx(t, eng, `CREATE (:DECOY),(:DECOY)`)
-	var decoyID graph.NodeID
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		if id > decoyID {
-			decoyID = id
+	drainRunInTx(t, eng, `UNWIND range(1, 8) AS i CREATE (:DECOY)`)
+	drainRunInTx(t, eng, `CREATE (:S)-[:U]->(:E)`)
+	srcKey, dstKey := portILabelled(t, g, "S")[0], portILabelled(t, g, "E")[0]
+	handles := portIHandles(t, g, srcKey, dstKey)
+	if len(handles) != 1 || handles[0] == 0 {
+		t.Fatalf("the :U relationship %q->%q carries handles %v, want one non-zero handle", srcKey, dstKey, handles)
+	}
+	handle := handles[0]
+	for _, k := range []string{srcKey, dstKey} {
+		if id := lpgtest.NodeID(t, g, k); uint64(id) == handle {
+			t.Fatalf("endpoint %q holds node id %d, the relationship's handle: no :DECOY can collide", k, id)
 		}
-		return true
-	})
-	if decoyID == 0 {
-		t.Fatal("no decoy node received a non-zero id; the collision cannot be constructed")
 	}
 
-	g.SeedEdgeHandle(uint64(decoyID))
-	drainRunInTx(t, eng, `CREATE (:S)-[:U]->(:E)`)
-
-	// Verify the precondition rather than assume it: without the collision this
-	// test proves nothing at all.
-	var srcKey, dstKey string
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
-		for _, l := range g.NodeLabels(key) {
-			switch l {
-			case "S":
-				srcKey = key
-			case "E":
-				dstKey = key
+	const batches, batch = 16, 256
+	for b := 0; ; b++ {
+		collides := false
+		for _, k := range portILabelled(t, g, "DECOY") {
+			if uint64(lpgtest.NodeID(t, g, k)) == handle {
+				collides = true
+				break
 			}
 		}
-		return true
-	})
-	handle, ok := g.FirstEdgeHandle(srcKey, dstKey)
-	if !ok {
-		t.Fatalf("the :U relationship %q->%q carries no stable handle", srcKey, dstKey)
-	}
-	if handle != uint64(decoyID) {
-		t.Fatalf("handle = %d, want %d (the decoy node's id): the collision this test "+
-			"exists to exercise was not constructed", handle, decoyID)
+		if collides {
+			break
+		}
+		if b == batches {
+			t.Fatalf("no :DECOY of %d holds node id %d (the relationship's handle): the collision this "+
+				"test exists to exercise was not constructed", batches*batch, handle)
+		}
+		drainRunInTx(t, eng, fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:DECOY)`, batch))
 	}
 	return &handleCollisionFixture{eng: eng, handle: handle}
 }

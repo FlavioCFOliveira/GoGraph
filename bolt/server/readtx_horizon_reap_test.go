@@ -27,8 +27,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestAbandonedReadTx_IdleReaperReleasesTheHorizonSlot opens a read transaction
@@ -41,7 +42,7 @@ func TestAbandonedReadTx_IdleReaperReleasesTheHorizonSlot(t *testing.T) {
 		idleBound  = 300 * time.Millisecond
 		totalBound = 20 * time.Second
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	addr := startTestServerWithEngine(t, eng, server.Options{
 		ConnTimeout:      30 * time.Second,
@@ -49,7 +50,7 @@ func TestAbandonedReadTx_IdleReaperReleasesTheHorizonSlot(t *testing.T) {
 		MaxTxIdleTime:    idleBound,
 	})
 
-	base := g.MVCCStats().ActiveSnapshots
+	base := portDActiveSnapshots(t, g)
 
 	// The abandoning client: BEGIN mode="r", one statement, then silence. It
 	// never sends COMMIT, ROLLBACK or RESET and never closes the socket.
@@ -64,7 +65,7 @@ func TestAbandonedReadTx_IdleReaperReleasesTheHorizonSlot(t *testing.T) {
 	// The slot is held while the transaction is open. Asserted first so a
 	// failure downstream cannot be explained by the slot never having been
 	// taken — which would make the release assertion vacuous.
-	if got := g.MVCCStats().ActiveSnapshots; got != base+1 {
+	if got := portDActiveSnapshots(t, g); got != base+1 {
 		t.Fatalf("ActiveReaders %d with an open Bolt read transaction, want %d: "+
 			"the handle is not pinning the horizon, so this test proves nothing about releasing it",
 			got, base+1)
@@ -73,13 +74,24 @@ func TestAbandonedReadTx_IdleReaperReleasesTheHorizonSlot(t *testing.T) {
 	// The idle reaper must return it, well inside the total bound.
 	deadline := time.Now().Add(idleBound * 20)
 	for time.Now().Before(deadline) {
-		if g.MVCCStats().ActiveSnapshots == base {
+		if portDActiveSnapshots(t, g) == base {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	s := g.MVCCStats()
-	t.Fatalf("ActiveReaders still %d after %v of silence (idle bound %v, total bound %v; "+
-		"watermark %d, now %d): an abandoned read transaction pins the reclamation horizon",
-		s.ActiveSnapshots, idleBound*20, idleBound, totalBound, s.Watermark, s.Now)
+	t.Fatalf("ActiveReaders still %d after %v of silence (idle bound %v, total bound %v): "+
+		"an abandoned read transaction pins the reclamation horizon",
+		portDActiveSnapshots(t, g), idleBound*20, idleBound, totalBound)
+}
+
+// portDActiveSnapshots returns the number of read snapshots registered in the
+// paged engine's reader horizon: the paged counterpart of the old engine's
+// MVCCStats().ActiveSnapshots.
+func portDActiveSnapshots(tb testing.TB, g *lpg.Graph[string, float64]) int {
+	tb.Helper()
+	pg, ok := g.Backend().(*paged.Graph[string, float64])
+	if !ok {
+		tb.Fatalf("backend is %T, want *paged.Graph[string, float64]", g.Backend())
+	}
+	return pg.Components().Horizon.Active()
 }

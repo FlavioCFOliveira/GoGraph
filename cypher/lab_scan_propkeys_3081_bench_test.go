@@ -16,14 +16,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func newLab3081Engine(b *testing.B) *cypher.Engine {
 	b.Helper()
 	const nodes, fanout = 20000, 4
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	name := func(i int) string { return fmt.Sprintf("t%d", i) }
 	for i := 0; i < nodes; i++ {
 		if err := g.AddNode(name(i)); err != nil {
@@ -39,10 +39,7 @@ func newLab3081Engine(b *testing.B) *cypher.Engine {
 	for i := 0; i < nodes; i++ {
 		for f := 1; f <= fanout; f++ {
 			j := (i + f*7) % nodes
-			if err := g.AddEdge(name(i), name(j), 1); err != nil {
-				b.Fatal(err)
-			}
-			if err := g.SetEdgeLabel(name(i), name(j), "DEPENDS_ON"); err != nil {
+			if err := g.AddEdgeLabeled(name(i), name(j), 1, "DEPENDS_ON"); err != nil {
 				b.Fatal(err)
 			}
 			if err := g.SetEdgeProperty(name(i), name(j), "kind", lpg.StringValue("hard")); err != nil {

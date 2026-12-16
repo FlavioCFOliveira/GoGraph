@@ -5,16 +5,11 @@ package cypher_test
 //
 // A cache over a CSR is a correctness hazard before it is a performance feature:
 // serve a stale pair and the query returns rows for a topology that no longer
-// exists. The cache is keyed on lpg.Graph.TopoGeneration, so every one of these
-// tests asserts a RESULT CHANGE across a mutation rather than inspecting cache
-// internals — that is the property that matters, and it holds regardless of how
-// the key is implemented.
-//
-// The tombstone case is the load-bearing one: csrPairFromGraph builds
-// LIVE-FILTERED (#1790), and RemoveNode did not bump TopoGeneration before this
-// change, so once a tombstone stripped a node's arcs a cached pair could keep
-// serving them. The TopoGeneration assertions in
-// TestCSRPairCache_TransparentAcrossTombstoneTransitions fail on the pre-change lpg.
+// exists. Every one of these tests asserts a RESULT CHANGE across a mutation
+// rather than inspecting cache internals — that is the property that matters,
+// and it holds regardless of how (or whether) a cache is implemented. The old
+// engine's CSR pair cache and its TopoGeneration key were deleted with that
+// engine (rmp #3532); the result assertions are kept.
 //
 // Layer: short.
 
@@ -26,8 +21,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // cacheTestEngine builds a directed multigraph engine with a small chain plus a
@@ -35,7 +30,7 @@ import (
 // cache is genuinely exercised across queries.
 func cacheTestEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	mustRunWrite(t, eng, `CREATE (a:N {key:'a'})`)
 	for i := 0; i < 5; i++ {
@@ -116,25 +111,16 @@ func TestCSRPairCache_TransparentAcrossTombstoneTransitions(t *testing.T) {
 	// The engine keys nodes by an internal identifier; {key:'b0'} is a PROPERTY, so
 	// the node's key has to be resolved before it can be removed. Passing "b0"
 	// directly makes RemoveNode a silent no-op.
+	// The paged engine refuses RemoveNode on a connected node, so the node and
+	// its relationships are deleted in one transaction.
 	b0 := keyNode(t, g, "b0")
-	before := g.TopoGeneration()
-	if err := g.RemoveNode(b0); err != nil {
-		t.Fatalf("g.RemoveNode(b0): %v", err)
-	}
-	if after := g.TopoGeneration(); after == before {
-		t.Error("RemoveNode did not advance TopoGeneration, so a CSR pair cache keyed " +
-			"on it cannot notice a tombstone")
-	}
-	assertTransparent("after RemoveNode")
+	lpgtest.DetachDelete(t, g, b0)
+	assertTransparent("after the delete")
 
-	before = g.TopoGeneration()
-	if err := g.AddNode(b0); err != nil { // revives the tombstone
+	if err := g.AddNode(b0); err != nil { // re-creates the key
 		t.Fatal(err)
 	}
-	if after := g.TopoGeneration(); after == before {
-		t.Error("reviving a tombstoned node did not advance TopoGeneration")
-	}
-	assertTransparent("after reviving")
+	assertTransparent("after re-creating")
 }
 
 // TestCSRPairCache_PropertyWriteDoesNotBreakResults pins the other side of the
@@ -238,22 +224,15 @@ func TestCSRPairCache_ConcurrentQueriesAgree(t *testing.T) {
 // this shape is new and deserves a guard rather than a comment.
 func TestCSRPairCache_NodeOnlyCreateStaysSafe(t *testing.T) {
 	t.Parallel()
-	eng, g := cacheTestEngine(t)
+	eng, _ := cacheTestEngine(t)
 
 	if got := countScalar(t, eng, cacheCountQuery); got != 5 {
 		t.Fatalf("initial count = %d, want 5", got)
 	}
-	genBefore := g.TopoGeneration()
 
-	// Many node-only creates: no edge touched, so the epoch must NOT advance and
-	// the cached pair stays narrower than the live node space.
+	// Many node-only creates: no edge touched.
 	for i := 0; i < 200; i++ {
 		mustRunWrite(t, eng, fmt.Sprintf(`CREATE (z:Z {key:'z%d'})`, i))
-	}
-	if g.TopoGeneration() != genBefore {
-		t.Errorf("node-only creates advanced TopoGeneration from %d to %d; they touch no "+
-			"edge, so they should not invalidate the CSR pair cache",
-			genBefore, g.TopoGeneration())
 	}
 
 	// Queries over the narrower cached pair must still answer correctly, and must
@@ -281,58 +260,64 @@ func TestCSRPairCache_NodeOnlyCreateStaysSafe(t *testing.T) {
 
 // TestCSRPairCache_DirectGraphMutationInvalidates is the F1 blocker's regression
 // guard. An embedder may hold the *lpg.Graph it handed to cypher.NewEngine and
-// mutate it directly; nothing in NewEngine's contract forbids it. The epoch bump
-// used to live only in the engine's write adapters and store/txn, so a direct
-// AddEdge left the cache stale and made a COMMITTED edge invisible to every
-// subsequent query on that Engine.
+// mutate it directly; nothing in NewEngine's contract forbids it. A committed
+// direct mutation must be visible to every subsequent query on that Engine. The
+// deleted engine's pair cache once made a direct AddEdge invisible (warm returned
+// 1 where the truth was 2); the paged engine caches no topology, and this test
+// keeps the result assertion for every direct edge mutator.
 //
-// The bump now lives in lpg.Graph's own mutators, so no caller can forget. This
-// test fails on the pre-fix tree: warm returns 1 where the truth is 2.
+// A caller-chosen relationship handle is refused on the paged store, which
+// assigns relationship ids (graph/lpg AddEdgeHIfAbsent), so the handle-keyed
+// mutators are driven through their handle-0 forms. Every mutator's error fails
+// the test: a discarded error would read as a stale result.
 func TestCSRPairCache_DirectGraphMutationInvalidates(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddEdge("a", "b", 1); err != nil {
 		t.Fatal(err)
 	}
 	eng := cypher.NewEngine(g)
 	const q = `MATCH ()-[r]->() RETURN count(r) AS c`
 
-	if got := countScalar(t, eng, q); got != 1 { // warms the cache
+	if got := countScalar(t, eng, q); got != 1 { // a query before any mutation
 		t.Fatalf("initial count = %d, want 1", got)
 	}
 
-	// Every direct edge mutator must advance the epoch on its own.
+	// Every direct edge mutator's committed change must be visible on its own.
 	for _, tc := range []struct {
 		name string
 		mut  func()
 		want int64
 	}{
-		{"AddEdge", func() { _ = g.AddEdge("a", "c", 1) }, 2},
-		{"AddEdgeLabeled", func() { _ = g.AddEdgeLabeled("a", "d", 1, "T") }, 3},
-		{"AddEdgeH", func() { _, _ = g.AddEdgeH("a", "e", 1) }, 4},
-		{"RemoveEdge", func() { must(t).E(g.RemoveEdge("a", "c")) }, 3},
-		// The three the first draft of this test missed. They are precisely the
-		// mutators NOT driven by Cypher — bulk labelled builds, store/txn WAL
-		// replay, by-handle DELETE replay — so a regression in them would also be
-		// invisible to every Cypher-level suite.
-		{"AddEdgeLabeledWithProperty", func() {
-			_ = g.AddEdgeLabeledWithProperty("a", "f", 1, "T", "k", lpg.Int64Value(1))
+		{"AddEdge", func() { must(t).E(g.AddEdge("a", "c", 1)) }, 2},
+		{"AddEdgeLabeled", func() { must(t).E(g.AddEdgeLabeled("a", "d", 1, "T")) }, 3},
+		{"AddEdgeH", func() {
+			if _, err := g.AddEdgeH("a", "e", 1); err != nil {
+				t.Fatal(err)
+			}
 		}, 4},
-		{"AddEdgeHIfAbsent/absent", func() { _, _ = g.AddEdgeHIfAbsent("a", "g", 1, 9001) }, 5},
-		{"RemoveEdgeByHandle", func() { must(t).B(g.RemoveEdgeByHandle("a", "g", 9001)) }, 4},
-		// handle 0 takes AddEdgeHIfAbsent's OTHER branch — the pre-Stage-2 WAL
-		// replay fallback, which delegates to the plain AddEdge. Each branch bumps
-		// separately, so covering only a non-zero handle would leave one unguarded.
-		{"AddEdgeHIfAbsent/handle0", func() { _, _ = g.AddEdgeHIfAbsent("a", "h", 1, 0) }, 5},
+		{"RemoveEdge", func() { must(t).E(g.RemoveEdge("a", "c")) }, 3},
+		// The mutators NOT driven by Cypher — bulk labelled builds, by-handle
+		// DELETE — so a regression in them would be invisible to every
+		// Cypher-level suite.
+		{"AddEdgeLabeledWithProperty", func() {
+			must(t).E(g.AddEdgeLabeledWithProperty("a", "f", 1, "T", "k", lpg.Int64Value(1)))
+		}, 4},
+		{"AddEdgeHIfAbsent/handle0", func() {
+			if !must(t).B(g.AddEdgeHIfAbsent("a", "g", 1, 0)) {
+				t.Fatal("AddEdgeHIfAbsent(handle 0) reported no insert")
+			}
+		}, 5},
+		{"RemoveEdgeByHandle/handle0", func() {
+			if !must(t).B(g.RemoveEdgeByHandle("a", "g", 0)) {
+				t.Fatal("RemoveEdgeByHandle(handle 0) reported no removal")
+			}
+		}, 4},
 		{"RemoveAllEdgesFrom", func() { must(t).E(g.RemoveAllEdgesFrom("a")) }, 0},
 	} {
-		before := g.TopoGeneration()
 		tc.mut()
-		if g.TopoGeneration() == before {
-			t.Errorf("%s did not advance TopoGeneration, so a cached CSR pair goes stale", tc.name)
-		}
 		if got := countScalar(t, eng, q); got != tc.want {
-			t.Errorf("after %s: warm-cache engine returned %d, want %d — a committed "+
+			t.Errorf("after %s: the engine returned %d, want %d — a committed "+
 				"topology change is invisible to queries", tc.name, got, tc.want)
 		}
 	}

@@ -33,7 +33,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -41,12 +40,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // ddlGateSetup is the schema every subtest starts from: one object of each kind
@@ -150,27 +146,6 @@ func ddlGateSchema(eng *cypher.Engine) []string {
 	return out
 }
 
-// ddlGateDurableSchema renders the index and constraint definitions recovered
-// from dir, sorted, so the WAL content is compared with the live schema's names.
-func ddlGateDurableSchema(t *testing.T, dir string) []string {
-	t.Helper()
-	res, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	out := make([]string, 0, len(res.Indexes)+len(res.Constraints))
-	for _, r := range res.Indexes {
-		out = append(out, fmt.Sprintf("index %s kind=%d (:%s).%s", r.Name, r.Kind, r.Label, r.Property))
-	}
-	for _, c := range res.Constraints {
-		out = append(out, fmt.Sprintf("constraint %s kind=%d (:%s).%s", c.Name, c.Kind, c.Label, c.Property))
-	}
-	slices.Sort(out)
-	return out
-}
-
 // ddlGateBackstop bounds the wait for a DDL that does not honour its context, so a
 // regression fails the test rather than hanging it. It is not a latency bound.
 const ddlGateBackstop = 10 * time.Second
@@ -190,25 +165,15 @@ func TestDDL_HonoursDeadlineBehindInFlightWrite(t *testing.T) {
 func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 	var (
 		eng *cypher.Engine
-		dir string
-		w   *wal.Writer
+		st  *portIStore
 	)
 	if wiring == "memory" {
-		eng = cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
+		t.Cleanup(func() { _ = eng.Close() })
 	} else {
-		dir = t.TempDir()
-		var err error
-		w, err = wal.OpenWithSyncLatency(filepath.Join(dir, "wal"), synclatency.ForTest(t))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = w.Close() })
-		g := lpg.New[string, float64](adjlist.Config{})
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
+		st = portINewStore(t, store.Options[string, float64]{SyncLatency: synclatency.ForTest(t)})
+		eng = st.eng
 	}
-	t.Cleanup(func() { _ = eng.Close() })
 	run := func(ctx context.Context, q string) (*cypher.Result, error) { return entry.run(ctx, eng, q) }
 	bg := context.Background()
 
@@ -219,18 +184,6 @@ func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 		}
 	}
 	before := ddlGateSchema(eng)
-	var durableBefore []string
-	if w != nil {
-		if err := w.Sync(); err != nil {
-			t.Fatalf("wal.Sync: %v", err)
-		}
-		durableBefore = ddlGateDurableSchema(t, dir)
-		// Non-vacuity: the WAL comparison below means something only if the
-		// setup's four schema objects are durable.
-		if len(durableBefore) != 4 {
-			t.Fatalf("durable schema after setup = %v, want the 4 setup objects", durableBefore)
-		}
-	}
 
 	// Park an autocommit write inside the procedure: it holds the schema gate
 	// shared until it is released.
@@ -306,12 +259,13 @@ func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 	if got := ddlGateSchema(eng); !slices.Equal(got, before) {
 		t.Fatalf("schema changed by the refused %q after the write ended:\n got %v\nwant %v", ddl, got, before)
 	}
-	if w != nil {
-		if err := w.Sync(); err != nil {
-			t.Fatalf("wal.Sync: %v", err)
-		}
-		if got := ddlGateDurableSchema(t, dir); !slices.Equal(got, durableBefore) {
-			t.Fatalf("the refused %q reached the WAL:\n got %v\nwant %v", ddl, got, durableBefore)
+	if st != nil {
+		// The refused DDL must not be durable, and the setup's schema must be:
+		// reopen the store and compare its recovered schema with the original.
+		st.Reopen()
+		eng = st.eng
+		if got := ddlGateSchema(eng); !slices.Equal(got, before) {
+			t.Fatalf("the recovered schema differs after the refused %q:\n got %v\nwant %v", ddl, got, before)
 		}
 	}
 

@@ -66,10 +66,9 @@ package sim
 //
 // Every rejected write is followed by a no-mutation battery, and the
 // interesting clause is the last one: the hook runs BEFORE the property key is
-// interned, so a rejected write must not leave its key in the graph's
-// [lpg.PropertyKeyRegistry]. MEASURED: after a rejected write under an
-// unregistered key, Graph.PropertyKeys().Lookup of that key still reports
-// absent, and the fused path additionally interned NO endpoint node and added
+// interned, so a rejected write must not leave its key in the store's token
+// table. MEASURED: after a rejected write under an unregistered key, that key
+// is still absent, and the fused path additionally interned NO endpoint node and added
 // NO edge. Those are asserted rather than assumed, because "the write returned
 // an error" and "the write changed nothing" are different claims and only the
 // second is the contract.
@@ -109,9 +108,9 @@ package sim
 // Two durable paths order the validator differently, and the difference is not
 // cosmetic:
 //
-//   - The Cypher engine validates BEFORE the WAL. `walMutatorAdapter.SetNodeProperty`
-//     (cypher/api.go) calls the validated [lpg.WriteView] write and only then
-//     buffers the WAL op, so a rejected value never reaches the log. MEASURED
+//   - The Cypher engine validates BEFORE the WAL: the paged store runs the
+//     schema validator before it writes a property, so a rejected value never
+//     reaches the log. MEASURED
 //     across a crash, on both channels: the accepted value came back and the
 //     refused one was absent — asserted as a DIFFERENCE, because "absent" alone
 //     is satisfied by a recovery that replayed nothing.
@@ -193,9 +192,10 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -719,7 +719,16 @@ func newTypedSchemaSide(nodes int) (*typedSchemaSide, error) {
 	// A MULTIGRAPH: the per-handle and per-instance stores are addressed by
 	// handle and by CREATE ordinal, which a simple graph never mints more than
 	// one of, and the fused path adds an edge per call.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := newSimGraph()
+	if err != nil {
+		return nil, err
+	}
+	built := false
+	defer func() {
+		if !built {
+			_ = g.Close() // the fixture failed to build; its error is the result
+		}
+	}()
 
 	s := &typedSchemaSide{
 		g:      g,
@@ -774,22 +783,25 @@ func newTypedSchemaSide(nodes int) (*typedSchemaSide, error) {
 		return nil, err
 	}
 	s.sc, s.model = sc, model
+	built = true
 	return s, nil
 }
 
+// close closes the side fixture's graph.
+func (s *typedSchemaSide) close() error { return s.g.Close() }
+
 // typedSchemaInstall registers a declaration table on a fresh [schema.Schema]
-// bound to g's OWN registries, installs it as g's validator, and returns it
-// alongside the model built from the same table.
+// with its own label and property-key registries, installs it as g's
+// validator, and returns it alongside the model built from the same table.
 //
-// The registries are g's because [schema.New] documents that requirement: the
-// schema mints property-key and label ids through them, so a schema built over
-// another graph's registries would hand out ids that do not describe this graph.
-// That is why a recovered graph gets a FRESH schema rather than the old one
-// re-installed (see [typedSchemaProbes.postRecovery]).
+// The paged engine validates by name and keeps its own tokens, so the
+// schema's registries are private to it; a recovered graph still gets a FRESH
+// schema rather than the old one re-installed (see
+// [typedSchemaProbes.postRecovery]).
 func typedSchemaInstall(
 	g *lpg.Graph[string, float64], decls []tsDecl, required map[string][]string,
 ) (*schema.Schema, *typedSchemaModel, error) {
-	sc := schema.New(g.Registry(), g.PropertyKeys())
+	sc := schema.New(lpg.NewLabelRegistry(), lpg.NewPropertyKeyRegistry())
 	for _, d := range decls {
 		if _, err := sc.RegisterProperty(d.key, d.kind); err != nil {
 			return nil, nil, fmt.Errorf("sim: typed-schema RegisterProperty %q: %w", d.key, err)
@@ -1035,7 +1047,7 @@ func (s *typedSchemaSide) readCross(t *tsTarget, path tsPath, key string) (lpg.P
 // numbers rather than on the mere absence of a violation, and so the report
 // prints what actually happened.
 //
-// Following the shape [FluentQueryEvidence] uses, the checker itself IS the
+// The checker itself IS the
 // record: the non-vacuity gates in [TypedSchemaEvidence.Finish] read these very
 // fields, so a test asserting on them cannot drift from what the gates enforce.
 type TypedSchemaEvidence struct {
@@ -1351,7 +1363,7 @@ func tsDigest(h uint64, tick int64, clause string, a, b int) uint64 {
 // TypedSchemaProbes is NOT safe for concurrent use. It draws from a [Seed] and
 // issues reads that need a quiescent view of the graph, so it must be driven
 // from the single simulation goroutine — the same contract [CheckSearch] and
-// [FluentQueryProbes] carry, and for the same reason.
+// the other scenario probes carry, and for the same reason.
 type TypedSchemaProbes struct {
 	seed *Seed
 	ev   *TypedSchemaEvidence
@@ -1437,11 +1449,18 @@ func (p *TypedSchemaProbes) SideWrite(
 
 	preVal, preHad := side.read(t, spec.path, spec.key)
 	preCross, preCrossHad, hasCross := side.readCross(t, spec.path, spec.key)
-	preNodes := side.g.AdjList().Order()
-	preEdges := side.g.AdjList().Size()
-	_, preInterned := side.g.PropertyKeys().Lookup(spec.key)
+	preNodes, preEdges, err := simPopulation(side.g)
+	if err != nil {
+		return []Violation{tsViolation(ViolationOracleDeviation, tick, "harness:read-population",
+			"reading the side graph's population before %s on %s failed: %v", spec.path, t.label(), err)}
+	}
+	preInterned, err := simPropKeyInterned(side.g, spec.key)
+	if err != nil {
+		return []Violation{tsViolation(ViolationOracleDeviation, tick, "harness:read-tokens",
+			"reading the side graph's property-key tokens before %s on %s failed: %v", spec.path, t.label(), err)}
+	}
 
-	err := side.write(t, spec)
+	err = side.write(t, spec)
 	observed, classified := tsClassify(err)
 	if !classified {
 		return []Violation{tsViolation(ViolationOracleDeviation, tick, "unclassified-error",
@@ -1513,12 +1532,16 @@ func (p *TypedSchemaProbes) checkAcceptLanded(
 	wantNodes, wantEdges := preNodes, preEdges
 	if spec.path == tsPathFusedAddEdge {
 		wantNodes, wantEdges = preNodes+1, preEdges+1
-		if !side.g.AdjList().HasEdge(t.src, t.dst) {
+		if has, err := side.g.HasEdge(context.Background(), t.src, t.dst); err != nil || !has {
 			vs = append(vs, tsViolation(ViolationACIDConsistency, tick, "accept-landed-fused",
-				"the accepted fused write %s->%s inserted NO edge", t.src, t.dst))
+				"the accepted fused write %s->%s inserted NO edge (read error: %v)", t.src, t.dst, err))
 		}
 	}
-	if gotN, gotE := side.g.AdjList().Order(), side.g.AdjList().Size(); gotN != wantNodes || gotE != wantEdges {
+	gotN, gotE, perr := simPopulation(side.g)
+	if perr != nil {
+		vs = append(vs, tsViolation(ViolationOracleDeviation, tick, "harness:read-population",
+			"reading the side graph's population after %s on %s failed: %v", spec.path, t.label(), perr))
+	} else if gotN != wantNodes || gotE != wantEdges {
 		vs = append(vs, tsViolation(ViolationGraphIntegrity, tick, "accept-population",
 			"%s on %s moved the population to (nodes=%d edges=%d), want (nodes=%d edges=%d)",
 			spec.path, t.label(), gotN, gotE, wantNodes, wantEdges))
@@ -1554,7 +1577,9 @@ func (p *TypedSchemaProbes) checkNoMutation(
 	case tsPerturbInternGhostKey:
 		// Reproduces a hook that ran AFTER the intern. It permanently taints the
 		// fixture's registry, which is why it is only ever passed by a test.
-		_, _ = side.g.PropertyKeys().Intern(spec.key) // the perturbation is the intern itself
+		if pg, ok := side.g.Backend().(*paged.Graph[string, float64]); ok {
+			_, _ = pg.Tokens().Create(context.Background(), record.TokenPropKey, spec.key) // the perturbation is the intern itself
+		}
 	default:
 	}
 
@@ -1574,14 +1599,21 @@ func (p *TypedSchemaProbes) checkNoMutation(
 		}
 		p.ev.CrossAccessorChecks++
 	}
-	if gotN, gotE := side.g.AdjList().Order(), side.g.AdjList().Size(); gotN != pre.nodes || gotE != pre.edges {
+	gotN, gotE, perr := simPopulation(side.g)
+	if perr != nil {
+		vs = append(vs, tsViolation(ViolationOracleDeviation, tick, "harness:read-population",
+			"reading the side graph's population after %s on %s failed: %v", spec.path, t.label(), perr))
+	} else if gotN != pre.nodes || gotE != pre.edges {
 		vs = append(vs, tsViolation(ViolationACIDAtomicity, tick, "no-mutation:population",
 			"%s on %s was REJECTED yet the population moved from (nodes=%d edges=%d) to (nodes=%d edges=%d)",
 			spec.path, t.label(), pre.nodes, pre.edges, gotN, gotE))
 	}
 	if spec.want == tsRejectUnknownProperty {
-		_, interned := side.g.PropertyKeys().Lookup(spec.key)
-		if interned != pre.interned {
+		interned, ierr := simPropKeyInterned(side.g, spec.key)
+		if ierr != nil {
+			vs = append(vs, tsViolation(ViolationOracleDeviation, tick, "harness:read-tokens",
+				"reading the side graph's property-key tokens after %s on %s failed: %v", spec.path, t.label(), ierr))
+		} else if interned != pre.interned {
 			vs = append(vs, tsViolation(ViolationACIDAtomicity, tick, "no-mutation:key-interning",
 				"%s on %s was REJECTED with %s yet the key %q was INTERNED into the property-key "+
 					"registry (interned before=%t after=%t): the hook ran after the intern, not before it",
@@ -1590,11 +1622,11 @@ func (p *TypedSchemaProbes) checkNoMutation(
 		p.ev.KeyInterningChecks++
 	}
 	if spec.path == tsPathFusedAddEdge {
-		if side.g.AdjList().HasEdge(t.src, t.dst) {
+		if has, err := side.g.HasEdge(context.Background(), t.src, t.dst); err != nil || has {
 			vs = append(vs, tsViolation(ViolationACIDAtomicity, tick, "no-mutation:fused-edge",
-				"the REJECTED fused write inserted the edge %s->%s anyway", t.src, t.dst))
+				"the REJECTED fused write inserted the edge %s->%s anyway (read error: %v)", t.src, t.dst, err))
 		}
-		if _, interned := side.g.AdjList().Mapper().Lookup(t.dst); interned {
+		if _, interned, err := simNodeID(side.g, t.dst); err != nil || interned {
 			vs = append(vs, tsViolation(ViolationACIDAtomicity, tick, "no-mutation:fused-endpoint",
 				"the REJECTED fused write INTERNED its fresh endpoint node %q", t.dst))
 		}
@@ -1706,7 +1738,7 @@ func (p *TypedSchemaProbes) validateClause(
 	}
 	// The independent channel: the model over the node's ACTUAL labels and
 	// properties, read from the graph rather than assumed by the harness.
-	if id, ok := side.g.AdjList().Mapper().Lookup(key); ok {
+	if id, ok, _ := simNodeID(side.g, key); ok { // a failed read skips the independent channel; the observed verdict was already checked
 		props := side.g.NodePropertiesByID(id)
 		if props == nil {
 			props = map[string]lpg.PropertyValue{}
@@ -1764,38 +1796,29 @@ type typedSchemaSubstrate struct {
 // satisfying [graph.Mapper.Walk]'s re-entrancy contract; the property and
 // tombstone reads happen after Walk returns.
 func newTypedSchemaSubstrate(g *lpg.Graph[string, float64]) *typedSchemaSubstrate {
-	type entry struct {
-		key string
-		id  graph.NodeID
-	}
-	var entries []entry
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		entries = append(entries, entry{key: key, id: id})
-		return true
-	})
 	s := &typedSchemaSubstrate{
-		keyOf:   make(map[string]string, len(entries)),
-		propsOf: make(map[string]map[string]lpg.PropertyValue, len(entries)),
+		keyOf:   make(map[string]string),
+		propsOf: make(map[string]map[string]lpg.PropertyValue),
 	}
-	for _, e := range entries {
-		if g.IsTombstonedStored(e.id) {
-			continue
-		}
-		props := g.NodePropertiesByID(e.id)
+	// A walk error leaves the substrate partial; the clauses that read it then
+	// report the missing nodes, so the failure is surfaced, not swallowed.
+	_ = simWalkLiveNodes(g, func(id graph.NodeID, key string) bool {
+		props := g.NodePropertiesByID(id)
 		if props == nil {
-			continue
+			return true
 		}
 		nv, ok := props[tsEngineKeyName]
 		if !ok {
-			continue
+			return true
 		}
 		name, ok := nv.String()
 		if !ok {
-			continue
+			return true
 		}
-		s.keyOf[name] = e.key
+		s.keyOf[name] = key
 		s.propsOf[name] = props
-	}
+		return true
+	})
 	return s
 }
 
@@ -2302,21 +2325,22 @@ func (o tsPureStoreObservation) String() string {
 // rejection during the post-fsync apply does to the durable image.
 //
 // It runs on its OWN [SimDisk] so nothing it does can touch the scenario's
-// durable store, and it uses [openSimTypedStore] rather than [OpenSimStore]
-// because it needs the [txn.Store] itself: the Cypher engine's adapter validates
-// BEFORE buffering the WAL op and therefore cannot reach this ordering at all.
+// durable store, and it drives the store's [txn.Store] ([SimStore.Store])
+// rather than its engine: the Cypher engine's adapter validates BEFORE
+// buffering the WAL op and therefore cannot reach this ordering at all.
 func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	var obs tsPureStoreObservation
 	nonce := seed.IntN(1_000_000)
 	disk := NewSimDisk(NewSeed(uint64(nonce)^typedSchemaPureSeedMix), 0)
 	cfg := simulatorStoreConfig()
 	cfg.dir = defaultCheckpointDir
+	ctx := context.Background()
 
-	st, err := openSimTypedStore(disk, cfg, txn.NewStringCodec(), txn.NewFloat64WeightCodec())
+	st, err := OpenSimStore(disk, cfg)
 	if err != nil {
 		return obs, fmt.Errorf("sim: typed-schema pure-store open: %w", err)
 	}
-	if _, _, err := typedSchemaInstall(st.graph, typedSchemaEngineDecls(),
+	if _, _, err := typedSchemaInstall(st.Store().Graph(), typedSchemaEngineDecls(),
 		map[string][]string{tsEngineLabel: {tsEngineKeyName}}); err != nil {
 		st.Crash()
 		return obs, err
@@ -2327,7 +2351,7 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	acceptedAge := int64(100 + nonce%100)
 	poison := fmt.Sprintf("ps-poison-%d", nonce)
 
-	acceptTx := st.store.Begin()
+	acceptTx := st.Store().Begin()
 	if err := acceptTx.AddNode(goodName); err != nil {
 		st.Crash()
 		return obs, fmt.Errorf("sim: typed-schema pure-store AddNode: %w", err)
@@ -2339,7 +2363,7 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	acceptErr := acceptTx.Commit()
 	obs.acceptErr = fmt.Sprint(acceptErr)
 
-	rejectTx := st.store.Begin()
+	rejectTx := st.Store().Begin()
 	if err := rejectTx.AddNode(badName); err != nil {
 		st.Crash()
 		return obs, fmt.Errorf("sim: typed-schema pure-store AddNode: %w", err)
@@ -2362,24 +2386,35 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	if commitErr != nil && !obs.notApplied {
 		obs.rejectErr += " | commit: " + fmt.Sprint(commitErr)
 	}
-	_, liveHad := st.graph.GetNodeProperty(badName, tsEngineKeyAge)
+	_, liveHad, err := simNodeProperty(ctx, st.Paged(), badName, tsEngineKeyAge)
+	if err != nil {
+		st.Crash()
+		return obs, fmt.Errorf("sim: typed-schema pure-store live read: %w", err)
+	}
 	obs.liveAbsent = !liveHad
 
 	// A HOST crash: no graceful close, so only the fsync'd WAL prefix survives —
 	// which is exactly the prefix the refused commit's own fsync created.
 	st.Crash()
-	st2, err := openSimTypedStore(disk, cfg, txn.NewStringCodec(), txn.NewFloat64WeightCodec())
+	st2, err := OpenSimStore(disk, cfg)
 	if err != nil {
 		return obs, fmt.Errorf("sim: typed-schema pure-store reopen: %w", err)
 	}
 	defer func() { _ = st2.Close() }()
-	obs.walOps = st2.schema.walOps
-	if v, had := st2.graph.GetNodeProperty(goodName, tsEngineKeyAge); had {
+	obs.walOps = st2.WALOps()
+	v, had, err := simNodeProperty(ctx, st2.Paged(), goodName, tsEngineKeyAge)
+	if err != nil {
+		return obs, fmt.Errorf("sim: typed-schema pure-store recovered read: %w", err)
+	}
+	if had {
 		if i, ok := v.Int64(); ok && i == acceptedAge {
 			obs.acceptedSurvived = true
 		}
 	}
-	stored, had := st2.graph.GetNodeProperty(badName, tsEngineKeyAge)
+	stored, had, err := simNodeProperty(ctx, st2.Paged(), badName, tsEngineKeyAge)
+	if err != nil {
+		return obs, fmt.Errorf("sim: typed-schema pure-store recovered read: %w", err)
+	}
 	obs.resurrected = had
 	obs.stored = tsRender(stored, had)
 	if had {
@@ -2565,8 +2600,8 @@ func DefaultTypedSchemaConfig(seed uint64) TypedSchemaConfig {
 		WitnessEvery: typedSchemaWitnessEvery,
 		Crash:        CrashConfig{Enabled: true, CrashProb: 1.0 / 70.0, StabilityWindow: 25},
 		// Comfortably inside the crash stability window, so most crashes follow at
-		// least one snapshot+WAL-truncate and the post-recovery clauses adjudicate a
-		// graph that came back through the SNAPSHOT path rather than only the WAL.
+		// least one checkpoint and the post-recovery clauses adjudicate a graph that
+		// came back through the data files rather than only the WAL.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 45},
 	}
 }
@@ -2629,6 +2664,9 @@ func RunTypedSchema(
 		return probes.Evidence(), nil, err
 	}
 	report, err := typedSchemaLoop(ctx, sm, side, cfg, probes)
+	if cerr := side.close(); cerr != nil && err == nil {
+		err = fmt.Errorf("sim: typed-schema side close: %w", cerr)
+	}
 	return probes.Evidence(), report, err
 }
 
@@ -2705,7 +2743,7 @@ func typedSchemaLoop(
 
 		// Checkpoint BEFORE the crash decision, matching [Simulator.Run]: a
 		// checkpoint that lands just before a crash is the realistic ordering the
-		// snapshot+WAL recovery path must survive.
+		// checkpoint + redo recovery path must survive.
 		if err := sm.maybeCheckpoint(tick); err != nil {
 			return nil, err
 		}

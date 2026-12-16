@@ -1260,14 +1260,23 @@ truncated to `int64`), `float32`/`float64`, `string`, `[]any` (recursively),
 `map[string]any` (recursively), and any `expr.Value` (passed through
 unchanged). Other types return an error.
 
-Parameters are type-checked at plan time and a type mismatch returns a
-`*sema.ParamTypeError` before execution begins. Inference is index-aware: a
-property-vs-parameter equality (`n.prop = $p`) is typed from the index that
-backs `n.prop` when one exists — an integer-keyed index proves an `Integer`
-parameter, a string-keyed index a `String` parameter. Absent a matching index
-the inference defaults to `String`. This means an integer parameter is accepted
-on an integer-property index seek, while a string parameter against an
-integer-keyed index is rejected.
+A property-vs-parameter equality (`n.prop = $p` or `$p = n.prop`, with `n`
+scanned by a label) is type-checked at plan time only when a property-type
+constraint fixes the property's type (`CREATE CONSTRAINT … REQUIRE n.prop IS
+:: <TYPE>`). A parameter whose type cannot equal any value of that type then
+returns a `*sema.ParamTypeError` before execution begins. `NULL` is always
+accepted, and `INTEGER` and `FLOAT` are accepted for each other, because
+openCypher numeric equality is cross-type (`5 = 5.0` is `true`). A union type
+other than `INTEGER | FLOAT` gives no type, so no parameter is refused.
+
+Without a property-type constraint no parameter is refused. The comparison
+follows openCypher: a value of another type compares `false`, so the query
+returns no row. An index does not type its property, because one index holds
+values of every type.
+
+The inferred types are cached with the query's plan. Creating or dropping a
+constraint, through this engine or through another engine over the same store,
+clears the plan cache, so the next run checks against the current schema.
 
 ---
 
@@ -1318,10 +1327,16 @@ The returned `*ExplicitTx` exposes:
 |---|---|---|
 | `Exec` | `Exec(query string, params map[string]expr.Value) (*Result, error)` | Run one statement; its writes accumulate in the transaction. |
 | `ExecAny` | `ExecAny(query string, params map[string]any) (*Result, error)` | As `Exec`, converting native Go params via `BindParams`. |
-| `Commit` | `Commit() error` | Make every accumulated write durable and visible, publishing the transaction's commit record at a single instant. |
+| `Commit` | `Commit() error` | Make every accumulated write durable and visible, publishing the transaction's commit record at a single instant. On a poisoned transaction (a prior `Exec` failed) it rolls the transaction back and returns `cypher.ErrTxPoisoned`. |
 | `Rollback` | `Rollback() error` | Unwind every accumulated write, leaving no trace of the transaction. |
 
 The caller MUST finish the handle with exactly one `Commit` or `Rollback`.
+A statement whose `Exec` fails (an `*cypher.ErrStatementPipeline`, for example
+a write refused by a concurrent writer) poisons the transaction: it can no
+longer commit. `Commit` on a poisoned transaction rolls it back and releases it,
+then returns `cypher.ErrTxPoisoned`, so none of its writes survive and nothing
+stays open even if the caller only checks the error; a `Rollback` after it is a
+no-op that returns nil.
 Leaving it open holds no lock — a concurrent writer neither blocks nor is blocked
 — but it does pin the reclamation horizon, and on a WAL-backed engine it keeps
 the store's writer registration, which holds a quiesce off. Each `Exec` applies
@@ -1410,13 +1425,10 @@ It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
   and matches Memgraph's default. Until rmp #2307 each `Exec` took its own
   per-statement snapshot — read-committed across statements — which made an
   explicit read transaction weaker than a single autocommit statement.
-- **It pins the reclamation horizon while it is open.** No version the
-  transaction could still reach is freed until it finishes, so a long-lived read
-  transaction holds version memory. `lpg.MVCCStats.ActiveSnapshots` and
-  `OldestSnapshotAge()` report it — renamed in sprint 334, because the horizon
-  holds a writer's snapshot as well as a reader's and the old names
-  (`ActiveReaders`, `OldestReaderAge()`) under-reported what was pinning it.
-  Finish the handle promptly; over Bolt, the idle and total transaction timeouts
+- **It holds back purge while it is open.** Undo history the transaction could
+  still reach is not purged until it finishes, so a long-lived read transaction
+  holds undo space; the gauge `undo.space.live_bytes` reports the live undo
+  space. Finish the handle promptly; over Bolt, the idle and total transaction timeouts
   bound an abandoned one.
 - **Read-your-own-writes across transactions needs a `Session`.** The commit
   frontier is contiguous, so a commit is acknowledged at an instant that may not
@@ -1555,6 +1567,13 @@ exact heap accounting.
 - **Atomicity.** A write that fails with either error is rolled back completely.
 - **`MaxStatementMemory`** is enforced whenever tracking is on, including when
   `MemoryBudget` is zero.
+- **Store with a finite memory budget.** When the graph's store has a finite
+  memory budget (`MemoryBudgetBytes` > 0 in `lpg.Config` or `store.Options`),
+  `MemoryBudget` is ignored: statements are admitted against the memory the
+  page cache leaves to query memory and the store's RAM metadata together,
+  tracking cannot be switched off, and a zero `MaxStatementMemory` selects half
+  of that remainder. With `MemoryBudgetBytes` 0 (the default) the store only
+  tracks, and the options above apply to a pool that holds query memory only.
 - **What the budget does not cover.** It counts the estimated bytes held by the
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.
@@ -1657,8 +1676,11 @@ for both, and the physical plans carry the same figure on the operator, computed
 by the same estimate helper. The count-store leaves (`LabelCountScan`,
 `AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
 one row by construction — while the logical aggregation they replace carries no
-estimate. The morsel-parallel leaves render `-`: they replace a projection or an
-aggregation, and neither carries an estimate on this surface either.
+estimate. A `ParallelScanProject` that fuses a `WHERE` filter carries that
+filter's estimate on the physical plans, because it emits exactly the filter's
+rows, and PROFILE scores its q-error. The other morsel-parallel leaves render `-`:
+they replace a projection or an aggregation, and neither carries an estimate on
+this surface either.
 
 Reach for this when a plan looks wrong and you suspect the estimate that drove it,
 or when the provenance or the error term is what you need.

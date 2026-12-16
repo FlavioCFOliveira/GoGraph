@@ -23,8 +23,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // shapeBenchNodes matches the audit's traversal fixture size.
@@ -36,7 +36,7 @@ const shapeBenchNodes = 20_000
 // result — which is what makes the labelled arms exact controls.
 func seedShapeGraph(b *testing.B) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	keys := make([]string, shapeBenchNodes)
 	for i := 0; i < shapeBenchNodes; i++ {
 		k := "n" + strconv.Itoa(i)
@@ -55,11 +55,8 @@ func seedShapeGraph(b *testing.B) *lpg.Graph[string, float64] {
 		}
 	}
 	for i := 0; i+1 < shapeBenchNodes; i++ {
-		if err := g.AddEdge(keys[i], keys[i+1], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[i], keys[i+1], 1.0, "K"); err != nil {
 			b.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[i+1], "K"); err != nil {
-			b.Fatal(err)
 		}
 	}
 	return g

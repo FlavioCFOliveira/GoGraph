@@ -15,7 +15,7 @@
 // # The entry
 //
 // A relationship instance is identified by its stable, graph-global edge handle
-// (lpg.Graph.NextEdgeHandle; 0 is "no handle"), so parallel relationships
+// (0 is "no handle"), so parallel relationships
 // between one pair are distinct entries. The handle is the posting id under the
 // instance's key in an ordered tree (graph/index/btree, reused for its lock-free
 // copy-on-write reads), and a handle → (start, end) table records the endpoints,

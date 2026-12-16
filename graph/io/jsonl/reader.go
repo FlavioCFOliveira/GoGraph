@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -129,8 +130,10 @@ func ReadInto(r io.Reader, cfg adjlist.Config) (*adjlist.AdjList[string, int64],
 // On any error — a parse error, context cancellation, or the
 // [ErrInputTooLarge] cap — the returned graph is nil; the import is
 // all-or-nothing at the in-memory level, so a caller cannot accidentally
-// commit a half-built graph. The typed error is returned unchanged; only
-// the graph value is discarded.
+// commit a half-built graph. The half-built graph is closed; the typed error
+// is returned unchanged (joined with the close error only when the close
+// fails). On success the caller owns the returned graph and must close it
+// ([lpg.Graph.Close]).
 func ReadIntoCtx(ctx context.Context, r io.Reader, cfg adjlist.Config) (*adjlist.AdjList[string, int64], int, error) {
 	return ReadIntoCappedCtx(ctx, r, cfg, DefaultMaxBytes)
 }
@@ -213,7 +216,7 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 // labelled property graph. It handles "node", "edge", and "property"
 // record types. Property records must appear after the "node" record
 // for the referenced ID.
-func ReadWithProps(r io.Reader, cfg adjlist.Config) (*lpg.Graph[string, int64], int, error) {
+func ReadWithProps(r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r, cfg)
 	if err != nil {
 		metrics.IncCounter("graph.io.jsonl.ReadWithProps.errors", 1)
@@ -229,9 +232,11 @@ func ReadWithProps(r io.Reader, cfg adjlist.Config) (*lpg.Graph[string, int64], 
 // On any error — a parse error, context cancellation, or the
 // [ErrInputTooLarge] cap — the returned graph is nil; the import is
 // all-or-nothing at the in-memory level, so a caller cannot accidentally
-// commit a half-built graph. The typed error is returned unchanged; only
-// the graph value is discarded.
-func ReadWithPropsCtx(ctx context.Context, r io.Reader, cfg adjlist.Config) (*lpg.Graph[string, int64], int, error) {
+// commit a half-built graph. The half-built graph is closed; the typed error
+// is returned unchanged (joined with the close error only when the close
+// fails). On success the caller owns the returned graph and must close it
+// ([lpg.Graph.Close]).
+func ReadWithPropsCtx(ctx context.Context, r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int, error) {
 	return ReadWithPropsCappedCtx(ctx, r, cfg, DefaultMaxBytes)
 }
 
@@ -242,12 +247,24 @@ func ReadWithPropsCtx(ctx context.Context, r io.Reader, cfg adjlist.Config) (*lp
 // disables the cap.
 //
 // JSONL decode + node/edge/property dispatch + kind decode + ctx tick
-func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
+func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg lpg.Config, maxBytes int64) (_ *lpg.Graph[string, int64], _ int, err error) {
 	defer metrics.Time("graph.io.jsonl.ReadWithProps").Stop()
 	if maxBytes > 0 {
 		r = newLimitReader(r, maxBytes)
 	}
-	g := lpg.New[string, int64](cfg)
+	g, err := newPropsGraph(ctx, cfg)
+	if err != nil {
+		metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
+		return nil, 0, err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if cerr := g.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	rows := 0
@@ -331,6 +348,16 @@ func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config
 		return nil, rows, translateScanErr(err)
 	}
 	return g, rows, nil
+}
+
+// newPropsGraph returns the empty graph [ReadWithPropsCappedCtx] fills: string
+// keys, int64 weights (none when cfg.Weightless).
+func newPropsGraph(ctx context.Context, cfg lpg.Config) (*lpg.Graph[string, int64], error) {
+	var weights codec.WeightCodec[int64]
+	if !cfg.Weightless {
+		weights = codec.Int64Weight()
+	}
+	return lpg.NewCtx[string, int64](ctx, cfg, codec.String(), weights)
 }
 
 // decodePropertyValue reconstructs a [lpg.PropertyValue] from its

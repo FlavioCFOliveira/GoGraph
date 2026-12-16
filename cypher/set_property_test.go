@@ -11,15 +11,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSet_NonExistentPropertyIsCreated verifies that SET creates a property
 // that did not exist on the node before.
 func TestSet_NonExistentPropertyIsCreated(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Node created without an email property.
@@ -29,7 +28,7 @@ func TestSet_NonExistentPropertyIsCreated(t *testing.T) {
 
 	// Verify via graph walk.
 	found := false
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if ev, ok := props["email"]; ok {
 			if sv, ok2 := ev.String(); ok2 && sv == "dave@example.com" {
@@ -48,7 +47,7 @@ func TestSet_NonExistentPropertyIsCreated(t *testing.T) {
 // have its properties updated via SET.
 func TestSet_FoundViaLabelScan(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -73,7 +72,7 @@ func TestSet_FoundViaLabelScan(t *testing.T) {
 // immediately visible in a subsequent RETURN within the same query.
 func TestSet_PropertyVisibleViaReturn(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

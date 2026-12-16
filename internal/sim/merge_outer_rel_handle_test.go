@@ -19,10 +19,10 @@ package sim
 // That precondition is a property of the graph, not of the statement, so no
 // actor draw can be relied on to produce it: the equivalent end-to-end matrix in
 // cypher/merge_outer_target_test.go reproduced it on about 1% of its runs. Here
-// the collision is CONSTRUCTED — [lpg.Graph.SeedEdgeHandle] raises the per-graph
+// the collision is CONSTRUCTED — the deleted lpg.Graph.SeedEdgeHandle raises the per-graph
 // handle counter so the next relationship the engine creates is stamped with the
 // id of a Person created beforehand — and then VERIFIED against
-// [lpg.Graph.FirstEdgeHandle] before the statement runs, so the arm cannot decay
+// the deleted lpg.Graph.FirstEdgeHandle before the statement runs, so the arm cannot decay
 // into passing for the wrong reason.
 //
 // The graph is configured exactly as the simulator's default engine is
@@ -36,9 +36,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // tmplMergeNodeOuterRel is the statement this arm pins: a NODE-only MERGE whose
@@ -57,12 +57,12 @@ type outerRelCollisionFixture struct {
 	handle  uint64
 }
 
-// newOuterRelCollisionFixture builds that engine: two named Persons, the handle
-// counter seeded to the larger of their ids, and only then the PAIRED edge — so
-// the engine's own write path stamps the colliding handle.
+// newOuterRelCollisionFixture builds that engine: two named Persons and then
+// the PAIRED edge, whose relationship id must equal one of the Persons' node
+// ids — the collision the arm exercises.
 func newOuterRelCollisionFixture(t *testing.T) *outerRelCollisionFixture {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	a := NewEngineAdapter(cypher.NewEngine(g))
 
 	for _, name := range []string{"wp0", "wp1"} {
@@ -72,48 +72,35 @@ func newOuterRelCollisionFixture(t *testing.T) *outerRelCollisionFixture {
 		}
 	}
 
-	// Node ids start at 0 and 0 is the reserved "no handle" sentinel, so the
-	// larger of the two ids is the one that can be a handle.
-	var decoyID graph.NodeID
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		if id > decoyID {
-			decoyID = id
-		}
-		return true
-	})
-	if decoyID == 0 {
-		t.Fatal("no seeded Person received a non-zero id; the collision cannot be constructed")
-	}
-	g.SeedEdgeHandle(uint64(decoyID))
-
 	edge := Op{Kind: OpCreate, Cypher: "MATCH (x:Person {name:$x}),(y:Person {name:$y}) CREATE (x)-[:PAIRED]->(y)",
 		Params: map[string]any{"x": "wp0", "y": "wp1"}}
 	if committed, _ := runCountedOp(t, a, edge); !committed {
 		t.Fatal("seed CREATE of the PAIRED edge did not commit")
 	}
 
-	var srcKey, dstKey string
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
-		name, ok := g.NodeProperties(key)["name"]
-		if !ok {
-			return true
-		}
-		switch s, isStr := name.String(); {
-		case !isStr:
-		case s == "wp0":
-			srcKey = key
-		case s == "wp1":
-			dstKey = key
-		}
-		return true
-	})
-	handle, ok := g.FirstEdgeHandle(srcKey, dstKey)
-	if !ok {
-		t.Fatalf("the PAIRED edge %q->%q carries no stable handle", srcKey, dstKey)
+	// On the paged engine relationship ids come from their own allocator, which
+	// starts where the node allocator starts, so the first relationship of the
+	// fresh graph draws an id a seeded Person already holds (the measured
+	// allocation of merge_surface.go's fixture): the collision is constructed by
+	// the engine's own allocation, and verified rather than assumed.
+	got, err := a.projectRowValues(context.Background(),
+		"MATCH (:Person {name:'wp0'})-[k:PAIRED]->(:Person {name:'wp1'}) RETURN id(k)", 1)
+	if err != nil || got == nil || got[0] == nil {
+		t.Fatalf("read the PAIRED relationship's id: %v (row %v)", err, got)
 	}
-	if handle != uint64(decoyID) {
-		t.Fatalf("handle = %d, want %d (a Person's node id): the collision this arm exists "+
-			"to exercise was not constructed", handle, decoyID)
+	rid, ok := got[0].(expr.IntegerValue)
+	if !ok || rid <= 0 {
+		t.Fatalf("id(k) = %v, want a positive integer", got[0])
+	}
+	handle := uint64(rid)
+	collides := false
+	lpgtest.Project(t, g).Walk(func(id graph.NodeID, _ string) bool {
+		collides = collides || uint64(id) == handle
+		return !collides
+	})
+	if !collides {
+		t.Fatalf("relationship id %d is no seeded Person's node id: the collision this arm exists "+
+			"to exercise was not constructed", handle)
 	}
 	return &outerRelCollisionFixture{adapter: a, handle: handle}
 }

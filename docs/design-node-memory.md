@@ -1,5 +1,7 @@
 # Design: split the in-memory model so nodes stop paying edge-shaped costs
 
+> **Historical (rmp task 3495, 2026-12-16).** This design concerns the in-memory model, which sprint 382 removed (D642). It does not describe the current code. Node and relationship records: [`storage-format-v1.md`](storage-format-v1.md) §8–§9.
+
 **Task #2192** · round-3 audit finding `r3-node-memory-worse-than-both-incumbents` · drafted 2026-07-26
 
 Status: **design only, not implemented.** This is the research-and-design step that must

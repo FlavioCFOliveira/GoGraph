@@ -5,16 +5,16 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newInProcEngine builds a minimal Cypher engine for the in-package option
 // tests. It is kept separate from the external test helper of the same intent
 // because the resolved-default assertions must read the unexported
 // Server.opts, which is only reachable from within package server.
-func newInProcEngine() *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
+func newInProcEngine(tb testing.TB) *cypher.Engine {
+	tb.Helper()
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngine(g)
 }
 
@@ -34,7 +34,7 @@ func newInProcEngine() *cypher.Engine {
 // unconditionally — TestHandshakeTimeoutIsAlwaysArmed below — so what changed is
 // the post-handshake message loop, not the pre-handshake one.
 func TestNewServer_LeavesConnTimeoutDisabled(t *testing.T) {
-	srv, err := NewServer(newInProcEngine(), Options{Auth: NoAuthHandler{}})
+	srv, err := NewServer(newInProcEngine(t), Options{Auth: NoAuthHandler{}})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestHandshakeTimeoutIsAlwaysArmed(t *testing.T) {
 // untouched.
 func TestNewServer_RespectsExplicitTimeouts(t *testing.T) {
 	const connTO = 7 * time.Second
-	srv, err := NewServer(newInProcEngine(), Options{
+	srv, err := NewServer(newInProcEngine(t), Options{
 		ConnTimeout: connTO,
 		Auth:        NoAuthHandler{},
 	})

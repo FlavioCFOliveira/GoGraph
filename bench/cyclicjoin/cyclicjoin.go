@@ -42,10 +42,13 @@
 package cyclicjoin
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -79,8 +82,18 @@ const AcyclicQuery = `MATCH (a)-[:K]->(b)-[:K]->(c) RETURN count(*) AS n`
 // case: the SPIKE proved the two plans' work terms are exactly equal here, so
 // whatever this measures is the constant-factor and materialisation difference with
 // no skew advantage whatsoever.
-func SeedUniform(n, degree int) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+func SeedUniform(n, degree int) (g *lpg.Graph[string, float64], err error) {
+	opened, err := fixture.NewSeedStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
 	keys := make([]string, n)
 	for i := 0; i < n; i++ {
 		keys[i] = "n" + itoa(i)
@@ -92,11 +105,8 @@ func SeedUniform(n, degree int) (*lpg.Graph[string, float64], error) {
 		}
 	}
 	link := func(i, j int) error {
-		if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
-			return fmt.Errorf("AddEdge: %w", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[j], "K"); err != nil {
-			return err
+		if err := g.AddEdgeLabeled(keys[i], keys[j], 1.0, "K"); err != nil {
+			return fmt.Errorf("AddEdgeLabeled: %w", err)
 		}
 		return nil
 	}
@@ -121,9 +131,19 @@ func SeedUniform(n, degree int) (*lpg.Graph[string, float64], error) {
 // The RNG is explicitly seeded so the fixture is deterministic and the numbers are
 // reproducible; Date.now-style nondeterminism in a benchmark fixture would make
 // every recorded figure unreproducible.
-func SeedPowerLaw(n, mEdges int, triadP float64, seed int64) (*lpg.Graph[string, float64], error) {
+func SeedPowerLaw(n, mEdges int, triadP float64, seed int64) (g *lpg.Graph[string, float64], err error) {
 	rng := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic fixture, not security
-	g := lpg.New[string, float64](adjlist.Config{})
+	opened, err := fixture.NewSeedStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
 	keys := make([]string, n)
 	for i := 0; i < n; i++ {
 		keys[i] = "n" + itoa(i)
@@ -145,11 +165,8 @@ func SeedPowerLaw(n, mEdges int, triadP float64, seed int64) (*lpg.Graph[string,
 		linked[[2]int{u, v}] = true
 		linked[[2]int{v, u}] = true
 		for _, e := range [][2]int{{u, v}, {v, u}} {
-			if err := g.AddEdge(keys[e[0]], keys[e[1]], 1.0); err != nil {
-				return fmt.Errorf("AddEdge: %w", err)
-			}
-			if err := g.SetEdgeLabel(keys[e[0]], keys[e[1]], "K"); err != nil {
-				return err
+			if err := g.AddEdgeLabeled(keys[e[0]], keys[e[1]], 1.0, "K"); err != nil {
+				return fmt.Errorf("AddEdgeLabeled: %w", err)
 			}
 		}
 		repeated = append(repeated, u, v)

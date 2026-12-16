@@ -36,8 +36,8 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seekArc is one directed edge the fixture writes. Several arcs may share (from,to):
@@ -48,7 +48,7 @@ type seekArc struct{ from, to int }
 // property i) with exactly the given arcs, all of type K.
 func seekFixture(t *testing.T, n int, arcs []seekArc) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -63,11 +63,8 @@ func seekFixture(t *testing.T, n int, arcs []seekArc) *lpg.Graph[string, float64
 	}
 	for _, a := range arcs {
 		from, to := fmt.Sprintf("n%d", a.from), fmt.Sprintf("n%d", a.to)
-		if err := g.AddEdge(from, to, 1.0); err != nil {
+		if err := g.AddEdgeLabeled(from, to, 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge(%s->%s): %v", from, to, err)
-		}
-		if err := g.SetEdgeLabel(from, to, "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

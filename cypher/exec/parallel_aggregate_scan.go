@@ -378,6 +378,17 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 		}
 	}
 
+	// A source scanned by id ranges collects nothing: each worker scans the
+	// ranges it takes (task 3451).
+	rm, rerr := rangeMorselsOf(ctx, op.g, op.morselSize)
+	if rerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init: %w", rerr)
+		return op.initErr
+	}
+	if rm != nil {
+		return op.startRanged(ctx, rm)
+	}
+
 	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
 	if cerr != nil {
 		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", cerr)
@@ -461,6 +472,67 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	return nil
 }
 
+// startRanged runs the leaf over a source scanned by id ranges (task 3451):
+// the governor budget is sized by the range count, and each worker — or, at a
+// budget of one with no serial plan, the calling goroutine — takes ranges in
+// ascending order, scans each with its own cursor and folds it as a morsel
+// whose scan base is the range's first id. Ranges are disjoint and ascending
+// and a range of to−from ids holds at most that many rows, so the positions
+// keep the serial scan's order, which is all the reducers and the first-seen
+// group order compare.
+func (op *ParallelAggregateScan) startRanged(ctx context.Context, rm *nodeRangeMorsels) error {
+	if rm.n == 0 {
+		op.emptyIn = true
+		return nil
+	}
+	nWorkers := op.gov.budget(rm.count())
+	metrics.IncCounter(metricParallelAggregateEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelAggregateSerial, 1)
+		if done, err := op.runSerialPlan(ctx, false); done {
+			return err
+		}
+		op.ranInline = true
+		st, err := op.runFeed(ctx, rm.feed().nextAggMorsel)
+		if err != nil {
+			op.inlineErr = err
+			//nolint:nilerr // the inline error is stashed in op.inlineErr and returned by Next before combine() can reach the nil op.states
+			return nil
+		}
+		op.states = []*workerState{st}
+		return nil
+	}
+
+	wCtx, cancel := context.WithCancel(ctx)
+	op.cancel = cancel
+	op.states = make([]*workerState, nWorkers)
+	op.workErr = make(chan error, nWorkers)
+	op.wg.Add(nWorkers)
+	for i := range nWorkers {
+		go func() {
+			defer op.wg.Done()
+			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-aggregate-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+				st, err := op.runFeed(ctx, rm.feed().nextAggMorsel)
+				if err != nil {
+					select {
+					case op.workErr <- err:
+					default:
+					}
+					return
+				}
+				op.states[i] = st
+			})
+		}()
+	}
+	return nil
+}
+
+// nextAggMorsel is [rangeFeed.nextMorsel] in the aggregate leaf's morsel form.
+func (f *rangeFeed) nextAggMorsel(ctx context.Context) (aggMorsel, bool, error) {
+	ids, base, ok, err := f.nextMorsel(ctx)
+	return aggMorsel{ids: ids, base: base}, ok, err
+}
+
 // runSerialPlan switches the leaf to its source's serial plan when the source
 // offers one ([serialPlanner]), reporting whether it did. count records the
 // engagement metrics, which the post-walk caller has already recorded. A build or
@@ -514,6 +586,16 @@ func splitMorselsWithBase(ids []graph.NodeID, size int) []aggMorsel {
 // state or the first error (sub-plan build/exec, a memory cap, or ctx
 // cancellation).
 func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan aggMorsel) (*workerState, error) {
+	return op.runFeed(ctx, func(context.Context) (aggMorsel, bool, error) {
+		m, ok := <-workCh
+		return m, ok, nil
+	})
+}
+
+// runFeed is a worker's body over any morsel feed: next returns the worker's
+// next morsel, false once there is none, or an error. It accumulates the
+// worker's private partial state; see [ParallelAggregateScan.runWorker].
+func (op *ParallelAggregateScan) runFeed(ctx context.Context, next func(context.Context) (aggMorsel, bool, error)) (*workerState, error) {
 	st := op.newWorkerState()
 	defer st.finish()
 	var byteB byteBudget
@@ -525,7 +607,14 @@ func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan ag
 	byteB.begin(ctx, op.groupEntryBytes())
 	defer byteB.end()
 
-	for m := range workCh {
+	for {
+		m, ok, err := next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return st, nil
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -533,7 +622,6 @@ func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan ag
 			return nil, err
 		}
 	}
-	return st, nil
 }
 
 // runMorselsInline runs the single governed worker synchronously over every morsel,

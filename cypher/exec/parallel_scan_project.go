@@ -518,10 +518,21 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 		}
 	}
 
+	// A source scanned by id ranges collects no id at all: each worker scans
+	// the ranges it takes with its own cursor (task 3451).
+	rm, rerr := rangeMorselsOf(ctx, op.g, op.morselSize)
+	if rerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelScanProject init: %w", rerr)
+		return op.initErr
+	}
+
 	// A streamed read collects no id up front: its walk feeds the workers one
 	// morsel at a time, through the bounded window (rmp #3228).
 	if op.win.enabled {
-		return op.startWindowed(ctx)
+		return op.startWindowed(ctx, rm)
+	}
+	if rm != nil {
+		return op.startRanged(ctx, rm)
 	}
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
@@ -621,6 +632,54 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	return nil
 }
 
+// startRanged runs the materialised leaf over a source scanned by id ranges
+// (task 3451): the governor budget is sized by the range count; at a budget of
+// one the serial plan runs when the source offers one, and otherwise every
+// worker — one at least — takes ranges in ascending order, scans each with its
+// own cursor into its own buffer and drives its sub-plan over it, exactly as
+// over a collected morsel. No goroutine holds more than one range of ids.
+func (op *ParallelScanProject) startRanged(ctx context.Context, rm *nodeRangeMorsels) error {
+	if rm.n == 0 {
+		return nil // nothing to scan: zero result rows, no workers
+	}
+	nWorkers := op.gov.budget(rm.count())
+	metrics.IncCounter(metricParallelScanProjectEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelScanProjectSerial, 1)
+		if done, err := op.runSerialPlan(ctx, false); done {
+			return err
+		}
+	}
+	op.setBudgetThresholds(nWorkers)
+
+	wCtx, cancel := context.WithCancel(ctx)
+	op.cancel = cancel
+	op.results = make([][]rowBatch, nWorkers)
+	op.workErr = make(chan error, nWorkers)
+	op.wg.Add(nWorkers)
+	for i := range nWorkers {
+		go func() {
+			defer op.wg.Done()
+			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+				f := rm.feed()
+				rows, err := op.runFeed(ctx, func(ctx context.Context) ([]graph.NodeID, bool, error) {
+					ids, _, ok, err := f.nextMorsel(ctx)
+					return ids, ok, err
+				})
+				if err != nil {
+					select {
+					case op.workErr <- err:
+					default:
+					}
+					return
+				}
+				op.results[i] = rows
+			})
+		}()
+	}
+	return nil
+}
+
 // runWorker dequeues morsels and drives the fused sub-plan over each, appending
 // deep-copied result rows to the worker's private buffer. It returns the
 // accumulated rows or the first error (sub-plan build/exec error or ctx
@@ -635,6 +694,16 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 // per-morsel row slice copied a second time into the worker buffer — and in the
 // garbage collection its 6.9x byte volume drove, not in the factory's own CPU.
 func (op *ParallelScanProject) runWorker(ctx context.Context, workCh <-chan []graph.NodeID) ([]rowBatch, error) {
+	return op.runFeed(ctx, func(context.Context) ([]graph.NodeID, bool, error) {
+		m, ok := <-workCh
+		return m, ok, nil
+	})
+}
+
+// runFeed is a worker's body over any morsel feed: next returns the worker's
+// next non-empty morsel, false once there is none, or an error. See
+// [ParallelScanProject.runWorker].
+func (op *ParallelScanProject) runFeed(ctx context.Context, next func(context.Context) ([]graph.NodeID, bool, error)) ([]rowBatch, error) {
 	// out is a list of packed batches rather than one growing []Row: a contiguous
 	// buffer re-grows by ~1.25x per step once large, which allocated about five
 	// times the final row-header size and copied every header several times, and
@@ -656,11 +725,17 @@ func (op *ParallelScanProject) runWorker(ctx context.Context, workCh <-chan []gr
 			_ = sub.Close()
 		}
 	}()
-	for morsel := range workCh {
+	for {
+		morsel, ok, err := next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var err error
 		if sub, rb, err = op.subFor(sub, rb, morsel); err != nil {
 			return nil, err
 		}

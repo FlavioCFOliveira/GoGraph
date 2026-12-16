@@ -1,5 +1,7 @@
 # Design: per-object MVCC via delta chains
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records the per-object delta-chain MVCC of the in-memory engine, which sprint 382 removed (D642). It does not describe the current code. The paged engine keeps the newest version in place and older versions in undo records: [`storage-format-v1.md`](storage-format-v1.md) §7 and §13.
+
 **Status:** approved for execution (user decision, 2026-07-31). **P0 and P1 delivered**; see
 §7 for phase state and [`mvcc-p0-measurement.md`](mvcc-p0-measurement.md) for the measurement
 that authorised the rest.

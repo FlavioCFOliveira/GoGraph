@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"go.uber.org/goleak"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -25,8 +27,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // socialGraph is a small deterministic social network used by all IC tests.
@@ -84,7 +84,7 @@ func startICServer(t *testing.T) (addr string, driver neo4j.DriverWithContext) {
 		goleak.VerifyNone(t)
 	})
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 
 	srv, err := server.NewServer(eng, server.Options{

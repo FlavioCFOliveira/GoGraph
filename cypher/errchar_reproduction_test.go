@@ -23,15 +23,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newErrCharFixture builds the audit's graph: 2 `:A` nodes and 3 `:B` nodes,
 // each carrying an integer property v.
 func newErrCharFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const seed = `CREATE (:A {v: 1}), (:A {v: 2}), (:B {v: 3}), (:B {v: 4}), (:B {v: 5})`

@@ -24,8 +24,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runTx executes a write Cypher statement via RunInTx and drains the result.
@@ -74,7 +73,7 @@ func runRead(eng *cypher.Engine, query string) error {
 func TestCreateIndex_ReaderNeverSeesPartialBackfill(t *testing.T) {
 	// Deliberately not parallel: the test is already running two goroutines
 	// internally and needs scheduler time to drive both.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -151,7 +150,7 @@ func TestCreateIndex_ReaderNeverSeesPartialBackfill(t *testing.T) {
 // the constraint must also see its complete value-set.
 func TestCreateConstraint_ReaderNeverSeesPartialValueSet(t *testing.T) {
 	// Deliberately not parallel.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

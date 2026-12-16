@@ -22,8 +22,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedRelGraph builds a graph of nNodes nodes connected in a ring with `fanout`
@@ -54,7 +53,7 @@ import (
 // [TestRelBenchFixtureAcceptsParallelEdges] puts the fixture on the short layer.
 func newRelBenchEngine(b testing.TB, nNodes, fanout int) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	seedRelGraph(b, eng, nNodes, fanout)
 	return eng
@@ -126,7 +125,7 @@ func BenchmarkRelProjection_Large(b *testing.B) { benchmarkRelProjection(b, 400,
 // scalar projection (RETURN n.i). Both build a RowContext per matched row that
 // is consumed and discarded, so the pooled map should cut per-row allocations.
 func BenchmarkScalarFilterProjection(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	for i := 0; i < 2000; i++ {
 		res, err := eng.RunInTx(context.Background(), fmt.Sprintf("CREATE (:N {i:%d, j:%d})", i, i*2), nil)

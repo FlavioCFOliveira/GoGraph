@@ -10,23 +10,20 @@ package cypher
 // at 25999b58: a node of another label sharing the indexed value, a node whose
 // label was removed, a node whose label was added after CREATE INDEX, and the
 // same label changes made earlier in the reading transaction all leave the
-// seek's answer equal to the nested loop's, in memory and on the WAL-recovered
-// engine. The guarantee is the binding, so this test pins it: it fails if a
+// seek's answer equal to the nested loop's, in memory and on the reopened
+// paged store. The guarantee is the binding, so this test pins it: it fails if a
 // seek hit of another label is ever emitted.
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 const (
@@ -90,14 +87,14 @@ func check2955(t *testing.T, eng *Engine) {
 
 func TestIndexNestedLoopJoin_SeekHitsCarryTheLabel_2955(t *testing.T) {
 	t.Run("memory", func(t *testing.T) {
-		eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := NewEngine(lpgtest.StringFloat64(t))
 		runAll2955(t, eng, seed2955)
 		mustCreateIndex(t, eng)
 		runAll2955(t, eng, relabel2955)
 		check2955(t, eng)
 	})
 	t.Run("memory/same transaction", func(t *testing.T) {
-		eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := NewEngine(lpgtest.StringFloat64(t))
 		runAll2955(t, eng, seed2955)
 		mustCreateIndex(t, eng)
 		tx, err := eng.BeginTx(context.Background())
@@ -126,33 +123,30 @@ func TestIndexNestedLoopJoin_SeekHitsCarryTheLabel_2955(t *testing.T) {
 			t.Fatalf("in-transaction join:\n got %q\nwant %q", got, want2955)
 		}
 	})
-	t.Run("wal/recovered", func(t *testing.T) {
-		dir := t.TempDir()
-		w, err := wal.Open(filepath.Join(dir, "wal"))
+	t.Run("paged/reopened", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		opts := store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
+		o, err := store.Open[string, float64](dir, opts)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("store.Open: %v", err)
 		}
-		t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-			if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-				t.Errorf("wal.Close: %v", err)
-			}
-		})
-		st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), w,
-			txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})
-		eng := NewEngineWithStore(st)
+		eng := NewEngineWithOpened(o)
 		runAll2955(t, eng, seed2955)
 		mustCreateIndex(t, eng)
 		runAll2955(t, eng, relabel2955)
 		check2955(t, eng)
-		if err := w.Close(); err != nil {
-			t.Fatal(err)
+		if err := o.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
 		}
-		rec, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-			Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-		})
+		o2, err := store.Open[string, float64](dir, opts)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("reopen: %v", err)
 		}
-		check2955(t, NewEngineWithOptions(rec.Graph, EngineOptions{RecoveredIndexes: IndexDefsFromRecovery(rec.Indexes)}))
+		t.Cleanup(func() {
+			if err := o2.Close(); err != nil {
+				t.Errorf("store.Close: %v", err)
+			}
+		})
+		check2955(t, NewEngineWithOpened(o2))
 	})
 }

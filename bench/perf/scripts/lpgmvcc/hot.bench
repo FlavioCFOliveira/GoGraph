@@ -14,7 +14,6 @@ MVCCOpen(hot: 4)
   [ { "PropGet" PropGet(keys: "hot") > : 8 ] : ${workers}
   [ { "LabelAddRemove" LabelAddRemove(keys: "hot") > : 8 ] : ${workers}
   [ { "CommitAbortMix" CommitAbortMix(keys: "hot") > : 8 ] : ${workers}
-  Vacuum
   MVCCVerify
   NewRound
 } : 5

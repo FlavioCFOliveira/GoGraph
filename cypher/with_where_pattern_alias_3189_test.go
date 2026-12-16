@@ -12,12 +12,11 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestWithWherePatternReadsAlias_3189(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, `CREATE (h:H {k: 1})-[:R]->(:T {v: 10}), (h)-[:R]->(:T {v: 20}), (:H {k: 2})`)
 	cases := []struct {

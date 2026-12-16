@@ -10,8 +10,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func BenchmarkMem3378Q073Tracking(b *testing.B) {
@@ -28,7 +27,7 @@ LIMIT $limit`
 		budget int64
 	}{{"tracking=off", -1}, {"tracking=on", 0}} {
 		b.Run(bc.name, func(b *testing.B) {
-			eng := cypher.NewEngineWithOptions(lpg.New[string, float64](adjlist.Config{}), cypher.EngineOptions{MemoryBudget: bc.budget})
+			eng := cypher.NewEngineWithOptions(lpgtest.StringFloat64(b), cypher.EngineOptions{MemoryBudget: bc.budget})
 			defer func() { _ = eng.Close() }()
 			ctx := context.Background()
 			drain := func(q string, params map[string]any) {

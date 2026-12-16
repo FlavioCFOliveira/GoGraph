@@ -121,8 +121,17 @@ func (f *freshNodeReader) fresh(args []expr.Value) (expr.Value, error) {
 		raw    map[string]lpg.PropertyValue
 		labels []string
 	)
-	if tv, isView := f.mut.(txReadViewer); isView && tv.txReadView() != nil {
-		view := tv.txReadView()
+	var view *lpg.ReadView[string, float64]
+	if tv, isView := f.mut.(txReadViewer); isView {
+		view = tv.txReadView()
+	}
+	if pagedOf(view) != nil {
+		// A paged statement (task 3458): the view's lpg accessors read the
+		// in-memory skeleton, which holds nothing; the paged mutator's own
+		// accessors read the transaction's state, as buildRowCtxFromMutator does.
+		view = nil
+	}
+	if view != nil {
 		raw, labels = view.NodeProperties(key), view.NodeLabels(key)
 	} else {
 		raw, labels = f.mut.NodeProperties(key), f.mut.NodeLabels(key)

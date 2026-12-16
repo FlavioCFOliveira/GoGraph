@@ -29,8 +29,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // valuesByteIdentical reports whether two boxed projection values are identical
@@ -83,7 +83,7 @@ func drainScalarProjection(t *testing.T, g *lpg.Graph[string, float64], query st
 // "val" = v, or no such property when set is false.
 func singleValGraph(t *testing.T, v lpg.PropertyValue, set bool) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("n0"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestColumnarProjection_ByteIdentity_Scalars(t *testing.T) {
 // byte-identical over the shared scan order.
 func TestColumnarProjection_ByteIdentity_Heterogeneous(t *testing.T) {
 	build := func() *lpg.Graph[string, float64] {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		add := func(key string, v lpg.PropertyValue, set bool) {
 			if err := g.AddNode(key); err != nil {
 				t.Fatalf("AddNode(%s): %v", key, err)
@@ -197,9 +197,12 @@ func TestColumnarProjection_ByteIdentity_Heterogeneous(t *testing.T) {
 		return g
 	}
 
-	colRes, colVals := drainScalarProjection(t, build(), "MATCH (n) RETURN n.val AS v")
+	// One graph for both arms: the paged engine assigns ids in no fixed order
+	// (FINDING 5763), so twin graphs scan in different orders.
+	shared := build()
+	colRes, colVals := drainScalarProjection(t, shared, "MATCH (n) RETURN n.val AS v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainScalarProjection(t, build(), "MATCH (n) RETURN coalesce(n.val) AS v")
+	rowRes, rowVals := drainScalarProjection(t, shared, "MATCH (n) RETURN coalesce(n.val) AS v")
 	defer func() { _ = rowRes.Close() }()
 
 	if colRes.matChunk == nil {

@@ -172,6 +172,27 @@ func writeSectionsToFile[W any](fsys fs, path string, nVertices, nEdges uint64, 
 		return Header{}, err
 	}
 
+	if err := publishFile(fsys, path, total, func(w io.Writer, h hash.Hash32) error {
+		return writeSections(w, h, header, verts, edges, weights)
+	}); err != nil {
+		return Header{}, err
+	}
+	return header, nil
+}
+
+// publishFile is the publication protocol shared by [WriteToFile] and
+// [ExportFromStore]: create path + ".tmp" mode 0600, size it to total on the
+// descriptor, stream body through a 1 MiB buffer tee'd into the CRC32C, append
+// the trailing CRC32C over every preceding byte, fsync, close, rename onto
+// path, and fsync the parent directory. body must write exactly
+// total - 4 bytes (everything but the trailer).
+//
+// Its error contract is [WriteToFile]'s: any failure before the rename removes
+// the temp file and leaves the previous generation intact; a parent-fsync
+// failure after the rename returns an error wrapping [ErrPublishedNotDurable].
+// Each failure is counted under the step it stopped at; a body error counts as
+// the write step.
+func publishFile(fsys fs, path string, total uint64, body func(w io.Writer, h hash.Hash32) error) error {
 	tmp := path + ".tmp"
 	// Create the temp file mode 0600: the CSR payload contains full
 	// edge and weight data, so it must not be world- or group-readable.
@@ -179,27 +200,27 @@ func writeSectionsToFile[W any](fsys fs, path string, nVertices, nEdges uint64, 
 	f, err := fsys.Create(tmp)
 	if err != nil {
 		notePublishFailure(stepCreate)
-		return Header{}, err
+		return err
 	}
 	// On the DESCRIPTOR, not the path (rmp #2580). A path-based os.Truncate here
 	// re-resolved a predictable name moments after the create, which is a TOCTOU
 	// window an attacker who can write the directory could step into.
-	//nolint:gosec // G115: total comes from layoutForWrite, which fail-stops above on Layout's zero-totalBytes signal, so total is at least HeaderSize+4 here; reaching 1<<63 needs ~2^60 in-memory elements, and a negative length fail-stops on Truncate's EINVAL
+	//nolint:gosec // G115: total comes from layoutForWrite, which fail-stops on Layout's zero-totalBytes signal, so total is at least HeaderSize+4 here; reaching 1<<63 needs ~2^60 elements, and a negative length fail-stops on Truncate's EINVAL
 	if err := f.Truncate(int64(total)); err != nil {
 		notePublishFailure(stepTruncate)
 		_ = f.Close()        // best-effort: already on error path, truncate err preserved
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, truncate err preserved
-		return Header{}, err
+		return err
 	}
 	bw := bufio.NewWriterSize(f, 1<<20)
 	h := crc32.New(castagnoli)
 	tee := io.MultiWriter(bw, h)
 
-	if err := writeSections(tee, h, header, verts, edges, weights); err != nil {
+	if err := body(tee, h); err != nil {
 		notePublishFailure(stepWrite)
-		_ = f.Close()        // best-effort: already on error path, writeSections err preserved
-		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, writeSections err preserved
-		return Header{}, err
+		_ = f.Close()        // best-effort: already on error path, body err preserved
+		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, body err preserved
+		return err
 	}
 
 	// Append the trailing CRC32C over every preceding byte.
@@ -207,29 +228,29 @@ func writeSectionsToFile[W any](fsys fs, path string, nVertices, nEdges uint64, 
 		notePublishFailure(stepWrite)
 		_ = f.Close()        // best-effort: already on error path, CRC write err preserved
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, CRC write err preserved
-		return Header{}, err
+		return err
 	}
 	if err := bw.Flush(); err != nil {
 		notePublishFailure(stepWrite)
 		_ = f.Close()        // best-effort: already on error path, flush err preserved
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, flush err preserved
-		return Header{}, err
+		return err
 	}
 	if err := f.Sync(); err != nil {
 		notePublishFailure(stepSync)
 		_ = f.Close()        // best-effort: already on error path, sync err preserved
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, sync err preserved
-		return Header{}, err
+		return err
 	}
 	if err := f.Close(); err != nil {
 		notePublishFailure(stepClose)
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, close err preserved
-		return Header{}, err
+		return err
 	}
 	if err := fsys.Rename(tmp, path); err != nil {
 		notePublishFailure(stepRename)
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, rename err preserved
-		return Header{}, fmt.Errorf("csrfile: publish rename: %w", err)
+		return fmt.Errorf("csrfile: publish rename: %w", err)
 	}
 	notePublishStep("rename", path)
 	// Make the rename durable: fsync the parent directory so the new
@@ -245,10 +266,10 @@ func writeSectionsToFile[W any](fsys fs, path string, nVertices, nEdges uint64, 
 		// (rmp #2581). ErrPublishedNotDurable is what lets a caller tell this
 		// apart from every earlier failure, each of which leaves the previous
 		// generation intact.
-		return Header{}, fmt.Errorf("%w: parent fsync of %q: %w", ErrPublishedNotDurable, path, err)
+		return fmt.Errorf("%w: parent fsync of %q: %w", ErrPublishedNotDurable, path, err)
 	}
 	notePublishStep("parent-fsync", path)
-	return header, nil
+	return nil
 }
 
 // writeSections writes the header + each section + padding so the

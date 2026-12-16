@@ -23,7 +23,7 @@ import (
 func TestConcurrentTx_ContendedConflictsAndNoLostUpdates(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestConcurrentTx_ContendedConflictsAndNoLostUpdates(t *testing.T) {
 func TestConcurrentTx_DisjointCommitsAndRollbacks(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestConcurrentTx_DisjointCommitsAndRollbacks(t *testing.T) {
 func TestConcurrentTx_QuiescenceVerifierFires(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

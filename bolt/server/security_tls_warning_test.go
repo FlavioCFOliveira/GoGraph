@@ -31,7 +31,7 @@ func TestSec_Bolt_NoTLSEmitsWarning(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	srv, err := NewServer(newInProcEngine(), Options{
+	srv, err := NewServer(newInProcEngine(t), Options{
 		Auth:   BasicAuthHandler{Validate: ConstantTimeValidate("alice", "correct-horse-battery-staple")},
 		Logger: secBoltCaptureLogger(&buf),
 	})
@@ -59,7 +59,7 @@ func TestSec_Bolt_TLSConfigNoWarning(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	_, err := NewServer(newInProcEngine(), Options{
+	_, err := NewServer(newInProcEngine(t), Options{
 		Auth:      BasicAuthHandler{Validate: ConstantTimeValidate("alice", "correct-horse-battery-staple")},
 		TLSConfig: DefaultTLSConfig(),
 		Logger:    secBoltCaptureLogger(&buf),

@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // parallelTimeNodes sizes the rmp #3379 fixture: large enough that the parallel
@@ -63,7 +62,7 @@ func profiledTime(t *testing.T, plan, operator string) time.Duration {
 func TestProfile_ParallelTierReportsItsPhaseTime(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{ParallelScanThreshold: 10})
 	t.Cleanup(func() { _ = eng.Close() })
 	const batch = 1000

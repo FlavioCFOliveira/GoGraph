@@ -19,8 +19,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // iiPop is the :Doc population — above rangeSeekMinLabelPopulation so the shipped
@@ -41,7 +41,7 @@ type iiRow struct {
 // alone covers far more of the label.
 func iiFixture(t testing.TB) (*lpg.Graph[string, float64], []iiRow) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	rows := make([]iiRow, 0, iiPop)
 	for i := 0; i < iiPop; i++ {
 		key := fmt.Sprintf("d%06d", i)

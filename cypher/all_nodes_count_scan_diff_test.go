@@ -18,8 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countViaScan computes the live-node count by materialising every node row (the
@@ -106,8 +105,8 @@ func TestAllNodesCountPushdown_AboveThresholdUsesTheCountStore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain(%q): %v", q, err)
 		}
-		if !strings.Contains(plan, "AllNodesCountScan") || strings.Contains(plan, "ParallelCountScan") {
-			t.Errorf("%q above the parallel threshold planned:\n%s\nwant AllNodesCountScan, the "+
+		if !strings.Contains(plan, "PagedNodeCount") || strings.Contains(plan, "ParallelCountScan") {
+			t.Errorf("%q above the parallel threshold planned:\n%s\nwant PagedNodeCount, the "+
 				"O(1) count store, and no ParallelCountScan (rmp #3192)", q, plan)
 		}
 		abefore := allNodesCountScanBuildCount.Load()
@@ -128,7 +127,7 @@ func TestAllNodesCountPushdown_AboveThresholdUsesTheCountStore(t *testing.T) {
 // full scan after deletions: WalkNodeIDs skips tombstones, so LiveOrder() equals
 // the number of rows a bare scan emits.
 func TestAllNodesCountPushdown_Tombstones(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const total = 80
 	for i := 0; i < total; i++ {
 		k := fmt.Sprintf("n%d", i)
@@ -161,38 +160,32 @@ func TestAllNodesCountPushdown_Tombstones(t *testing.T) {
 	}
 }
 
-// TestAllNodesCountPushdown_InexactCounterWalksInParallel is rmp #3195's gate.
-// While another transaction holds an uncommitted CREATE, the count store cannot
-// answer the reader's snapshot and AllNodesCountScan walks every node; above the
-// parallel threshold that walk must run through the parallel count reduce, and
-// below it, or on a drained substrate, it must not. Every count must equal the
-// serial full scan of the same snapshot, which excludes the uncommitted node.
-//
-// Not parallel: it reads process-global build seams.
-func TestAllNodesCountPushdown_InexactCounterWalksInParallel(t *testing.T) {
+// TestAllNodesCountPushdown_UncommittedPeerCreateIsExcluded is rmp #3195's
+// gate, ported to the paged engine. While another transaction holds an
+// uncommitted CREATE, the count must equal the serial full scan of the reader's
+// snapshot, which excludes the uncommitted node, above and below the parallel
+// threshold. On the old engine the uncommitted CREATE made the counter inexact
+// and forced the parallel walk; the paged engine's durable counter stays exact
+// for the snapshot (it declines only when its RAM log was trimmed above the
+// snapshot, D24), so the walk-ran assertion was removed.
+func TestAllNodesCountPushdown_UncommittedPeerCreateIsExcluded(t *testing.T) {
 	const q = `MATCH (n) RETURN count(*) AS c`
 	cases := []struct {
-		name     string
-		n        int
-		parallel bool
+		name string
+		n    int
 	}{
-		{"aboveThreshold", 4 * psTestThreshold, true},
-		{"belowThreshold", psTestThreshold - 10, false},
+		{"aboveThreshold", 4 * psTestThreshold},
+		{"belowThreshold", psTestThreshold - 10},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := buildPSTestGraph(t, tc.n)
-			g.ReclaimNow()
 			e := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 			want := []string{fmt.Sprintf("c=%d", tc.n)}
 
-			// Control: a drained substrate answers from the counter and walks nothing.
-			before := allNodesCountParallelWalkCount.Load()
+			// Control: with no transaction open the count is the committed one.
 			if got := drainSortedPS(t, e, q); fmt.Sprint(got) != fmt.Sprint(want) {
 				t.Fatalf("control count = %v, want %v", got, want)
-			}
-			if allNodesCountParallelWalkCount.Load() != before {
-				t.Fatal("control: the exact counter still ran the parallel walk")
 			}
 
 			tx, err := e.BeginTx(context.Background())
@@ -211,15 +204,9 @@ func TestAllNodesCountPushdown_InexactCounterWalksInParallel(t *testing.T) {
 			}
 			_ = r.Close()
 
-			before = allNodesCountParallelWalkCount.Load()
 			got := drainSortedPS(t, e, q)
-			walked := allNodesCountParallelWalkCount.Load() != before
-			if walked != tc.parallel {
-				t.Fatalf("inexact counter on %d nodes: parallel walk ran=%v, want %v",
-					tc.n, walked, tc.parallel)
-			}
 			if fmt.Sprint(got) != fmt.Sprint(want) {
-				t.Fatalf("inexact-counter count = %v, want %v", got, want)
+				t.Fatalf("count beside an uncommitted CREATE = %v, want %v", got, want)
 			}
 			if serial := countViaScan(t, e); serial != int64(tc.n) {
 				t.Fatalf("serial scan of the same snapshot = %d, want %d", serial, tc.n)

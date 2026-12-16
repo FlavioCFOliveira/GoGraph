@@ -20,65 +20,26 @@ package cypher_test
 // entry served across such a shift does not merely miss a relationship, it
 // MISTYPES one. TestRelTypeColumn_InvalidatesOnPositionShift below constructs
 // exactly that shift and proves it is not served across it.
+//
+// The paged engine (rmp #3532) reads relationship types from its own adjacency
+// records and builds no CSR pair or type column, so the tests that counted the
+// column's builds and reuses (cypher.reltype_column.builds/reuses) were deleted
+// with it. The correctness tests stay: the writes that shifted CSR positions
+// must still leave every typed match exact.
 
 import (
 	"context"
-	"path/filepath"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
-
-// relTypeColumnProbe records how often the slot-aligned relationship-type column
-// was BUILT (the O(V+E) resolution) and how often an already-built one was reused,
-// via the global metrics backend — mirroring cacheProbe's role for the plan cache
-// (plan_cache_engine_hit_test.go).
-//
-// Builds and reuses are the right pair to count here, and hits/misses on the CSR
-// pair are not: the pair can hit while the column is still absent (an untyped
-// query warmed the pair), so only a counter on the column itself can say whether
-// the O(V+E) resolution actually ran. NOT parallel-safe: installs a global
-// metrics backend.
-type relTypeColumnProbe struct {
-	builds atomic.Uint64
-	reuses atomic.Uint64
-}
-
-func (p *relTypeColumnProbe) IncCounter(name string, delta uint64) {
-	switch name {
-	case "cypher.reltype_column.builds":
-		p.builds.Add(delta)
-	case "cypher.reltype_column.reuses":
-		p.reuses.Add(delta)
-	}
-}
-
-func (p *relTypeColumnProbe) ObserveLatency(string, time.Duration) {}
-
-func (p *relTypeColumnProbe) SetGauge(string, float64) {}
-
-// withRelTypeColumnProbe installs a fresh probe, runs fn, restores the
-// default no-op backend, then returns the probe for inspection.
-func withRelTypeColumnProbe(t *testing.T, fn func()) *relTypeColumnProbe {
-	t.Helper()
-	p := &relTypeColumnProbe{}
-	cmetrics.SetBackend(p)
-	t.Cleanup(func() { cmetrics.SetBackend(nil) })
-	fn()
-	return p
-}
 
 func newRelTypeColumnEngine(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return g, cypher.NewEngine(g)
 }
 
@@ -163,94 +124,6 @@ func TestRelTypeColumn_InvalidatesOnRemoval(t *testing.T) {
 	assertCount(ctx, t, eng, `MATCH (n)-[:KNOWS]->(m) RETURN count(*) AS n`, 0)
 }
 
-// TestRelTypeColumn_ReusedOnRepeatedQuery proves the caching is actually
-// occurring (not merely harmless): repeated queries against an unchanged graph
-// must reuse the resolved column, not re-resolve it.
-//
-// NOT parallel: installs a global metrics backend.
-func TestRelTypeColumn_ReusedOnRepeatedQuery(t *testing.T) {
-	ctx := context.Background()
-	_, eng := newRelTypeColumnEngine(t)
-	drainRunInTx(t, eng, `CREATE (:P {name: 'A'})-[:LIKES]->(:P {name: 'B'})`)
-
-	const q = `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`
-	p := withRelTypeColumnProbe(t, func() {
-		assertCount(ctx, t, eng, q, 1)
-		assertCount(ctx, t, eng, q, 1)
-		assertCount(ctx, t, eng, q, 1)
-	})
-
-	if got := p.builds.Load(); got != 1 {
-		t.Errorf("builds = %d, want exactly 1 (first query only)", got)
-	}
-	if got := p.reuses.Load(); got != 2 {
-		t.Errorf("reuses = %d, want exactly 2 (second and third query)", got)
-	}
-}
-
-// TestRelTypeColumn_RebuiltAfterWrite proves a graph mutation between two
-// otherwise-identical queries forces a real re-resolution rather than an
-// undetected stale reuse.
-//
-// NOT parallel: installs a global metrics backend.
-func TestRelTypeColumn_RebuiltAfterWrite(t *testing.T) {
-	ctx := context.Background()
-	_, eng := newRelTypeColumnEngine(t)
-	drainRunInTx(t, eng, `CREATE (:P {name: 'A'})-[:LIKES]->(:P {name: 'B'})`)
-
-	const q = `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`
-	p := withRelTypeColumnProbe(t, func() {
-		assertCount(ctx, t, eng, q, 1)
-		drainRunInTx(t, eng, `CREATE (:P {name: 'C'})-[:LIKES]->(:P {name: 'D'})`)
-		assertCount(ctx, t, eng, q, 2)
-	})
-
-	if got := p.builds.Load(); got != 2 {
-		t.Errorf("builds = %d, want exactly 2 (the write must force a second resolution)", got)
-	}
-	if got := p.reuses.Load(); got != 0 {
-		t.Errorf("reuses = %d, want 0 (no query repeated without an intervening write)", got)
-	}
-}
-
-// TestRelTypeColumn_SharedAcrossTypeSets is the test the retired
-// TestEdgeTypeFilterCache_CapacityOption became.
-//
-// That test existed because the old structure was keyed by RELATIONSHIP-TYPE SET:
-// a workload alternating `[:LIKES]` and `[:KNOWS]` needed one cached map each, so
-// the cache needed a capacity bound, and the bound needed an option, and the
-// option needed proving wired. The column is keyed by nothing but the CSR pair,
-// so all four of those disappear — and what has to be proved instead is the
-// property that made them disappear: TWO DIFFERENT type sets over ONE graph state
-// resolve the slot types exactly ONCE between them.
-//
-// This is the load-bearing test for the change, not a leftover. If the column ever
-// became type-set dependent again, every assertion above would still pass and only
-// this one would fail.
-func TestRelTypeColumn_SharedAcrossTypeSets(t *testing.T) {
-	ctx := context.Background()
-	_, eng := newRelTypeColumnEngine(t)
-
-	drainRunInTx(t, eng, `CREATE (:P {name: 'A'})-[:LIKES]->(:P {name: 'B'})`)
-	drainRunInTx(t, eng, `CREATE (:P {name: 'C'})-[:KNOWS]->(:P {name: 'D'})`)
-
-	p := withRelTypeColumnProbe(t, func() {
-		assertCount(ctx, t, eng, `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`, 1)
-		assertCount(ctx, t, eng, `MATCH (n)-[:KNOWS]->(m) RETURN count(*) AS n`, 1)
-		assertCount(ctx, t, eng, `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`, 1)
-		assertCount(ctx, t, eng, `MATCH (n)-[:LIKES|KNOWS]->(m) RETURN count(*) AS n`, 2)
-	})
-
-	if got := p.builds.Load(); got != 1 {
-		t.Errorf("builds = %d, want exactly 1 — the column must be TYPE-SET INDEPENDENT, "+
-			"so four queries naming three different type sets over one unchanged graph "+
-			"state resolve the slot types once between them", got)
-	}
-	if got := p.reuses.Load(); got != 3 {
-		t.Errorf("reuses = %d, want exactly 3", got)
-	}
-}
-
 // TestRelTypeColumn_InvalidatesOnDirectStoreWrite is the store-direct
 // counterpart to TestRelTypeColumn_InvalidatesOnPositionShift: a
 // concurrency-architect review of this fix (rmp #1871) found that a caller
@@ -258,26 +131,16 @@ func TestRelTypeColumn_SharedAcrossTypeSets(t *testing.T) {
 // adapters entirely — [store/txn.Tx.AddEdge]/[store/txn.Tx.Commit], the same
 // pattern examples/24_social_network_cli and examples/25_software_house_api
 // already use for seeding) could shift an existing edge's forward-CSR
-// position without ever bumping [lpg.Graph.TopoGeneration], since only the
+// position without ever bumping the deleted lpg.Graph.TopoGeneration, since only the
 // Cypher-facing mutator adapters bumped it. Fixed by also bumping it from
-// inside store/txn's own applyOp (via the new [lpg.Graph.BumpTopoGeneration]).
+// inside store/txn's own applyOp (via the deleted lpg.Graph.BumpTopoGeneration).
 // This test proves the fix: a direct store.Begin/Tx.AddEdge/Tx.Commit
 // sequence between two otherwise-identical Cypher queries must not leave the
 // second query serving a stale, now-mismatched position mapping.
 func TestRelTypeColumn_InvalidatesOnDirectStoreWrite(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(store)
+	o, eng := portIOpenTemp(t, nil)
+	store := o.Store()
 
 	// Everything built via the direct store/txn API with explicit keys (not
 	// via Cypher, whose auto-generated internal node keys this test cannot

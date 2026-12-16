@@ -7,9 +7,14 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"sync"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // WeightedBetweennessParallel computes the weighted betweenness
@@ -147,4 +152,49 @@ func WeightedBetweennessParallelCtx(ctx context.Context, c *csr.CSR[float64], nu
 		}
 	}
 	return cb, nil
+}
+
+// WeightedBetweennessParallelStore is [WeightedBetweennessParallelCtx] over a
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a); proj selects the convention the
+// [csr.CSR] entry point leaves to its caller: [search.ProjectOutgoing] for
+// the CSR as stored, [search.ProjectIncoming] for its reverse,
+// [search.ProjectUndirected] for its symmetric closure.
+// Weights are those src.Decode decodes; numWorkers is as for
+// [WeightedBetweennessParallel]; scores are indexed by store node id.
+//
+// Working state reserved before the run: the shared score vector and
+// in-degrees (8n bytes each), and the sweep state of
+// [WeightedBetweennessStore] per worker, the worker count being
+// numWorkers resolved as the parallel entry point resolves it (GOMAXPROCS when ≤ 0), capped at n.
+//
+// Errors: [search.ErrNoBudget] for a nil budget; [search.ErrProjection] for
+// an undeclared projection; an error wrapping memtrack.ErrPoolExhausted,
+// with nothing allocated past the refusal, when budget refuses the
+// projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [WeightedBetweennessParallelCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func WeightedBetweennessParallelStore(ctx context.Context, src storecsr.Source[float64], filter storecsr.Filter,
+	proj search.Projection, budget *memtrack.Account, numWorkers int) ([]float64, error) {
+	var out []float64
+	err := storeproj.Run(ctx, src, filter, storeproj.Projection(proj), budget,
+		func(c *csr.CSR[float64], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, 2*stateWord)
+			brandesState(ws, storeproj.Workers(numWorkers, n), n, e, uint64(unsafe.Sizeof(weightedHeapItem{})))
+		},
+		func(c *csr.CSR[float64]) error {
+			var rerr error
+			out, rerr = WeightedBetweennessParallelCtx(ctx, c, numWorkers)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

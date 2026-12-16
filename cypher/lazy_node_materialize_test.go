@@ -16,15 +16,15 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLazyGraph builds a single Person node carrying three properties and two
 // labels, the fixture for the lazy-materialisation guards.
 func newLazyGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	if err := g.AddNode("n0"); err != nil {
 		tb.Fatalf("AddNode: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestLazy_SnapshotConsistency(t *testing.T) {
 // 2). A type or value divergence here would mean the on-demand fetch decodes a
 // property differently from the full materialiser.
 func TestLazy_PropertyTypeFidelity(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("v"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestLazy_LabelPredicateConjunction(t *testing.T) {
 // Deleted-flag check fires. This proves the lazy path cannot smuggle a stale
 // read past an in-statement deletion.
 func TestLazy_DeletedEntityViaScalarPath(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

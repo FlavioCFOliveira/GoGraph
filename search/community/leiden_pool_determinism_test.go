@@ -16,6 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -25,10 +26,11 @@ func buildPlantedCSR(t *testing.T, k, blockSize, pIn, pOut int, seed uint64) *cs
 	t.Helper()
 	g, err := shapegen.PlantedPartition(k, blockSize, pIn, pOut, seed).
 		Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("PlantedPartition Build: %v", err)
 	}
-	return csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	return lpgtest.CSR(t, g).BuildSymmetric()
 }
 
 func partitionsEqual(a, b Partition) bool {

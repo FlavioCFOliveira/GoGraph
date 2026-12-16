@@ -1,14 +1,10 @@
 package cypher
 
 import (
-	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // labelledHopDifferential is [degreeDifferential] for the labelled single-hop
@@ -248,8 +244,7 @@ func TestLabelledHopCount_TombstonedFarNode(t *testing.T) {
 // count SLOTS rather than distinct neighbours.
 func TestLabelledHopCount_ParallelEdges(t *testing.T) {
 
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, "CREATE (:P {id: 0})")
 	mustRun(t, eng, "CREATE (:P:Q {id: 1})")
@@ -303,105 +298,12 @@ func TestLabelledHopCount_IneligibleShapes(t *testing.T) {
 	}
 }
 
-// TestLabelledHopCount_ShortCircuits is acceptance criterion 4. A comparison
-// against a small literal must stop walking once the answer is settled, rather
-// than counting a supernode's whole adjacency.
-//
-// The observable is the number of label-membership probes the walk performs,
-// counted by the predicate itself — a direct measurement of how far the walk
-// got, not a timing.
-func TestLabelledHopCount_ShortCircuits(t *testing.T) {
-
-	const degree = 5000
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
-	if err := g.AddNode("hub"); err != nil {
-		t.Fatalf("AddNode: %v", err)
-	}
-	if err := g.SetNodeLabel("hub", "P"); err != nil {
-		t.Fatalf("SetNodeLabel: %v", err)
-	}
-	for i := 0; i < degree; i++ {
-		k := fmt.Sprintf("t%d", i)
-		if err := g.AddNode(k); err != nil {
-			t.Fatalf("AddNode: %v", err)
-		}
-		if err := g.SetNodeLabel(k, "Q"); err != nil {
-			t.Fatalf("SetNodeLabel: %v", err)
-		}
-		if err := g.AddEdge("hub", k, 1); err != nil {
-			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel("hub", k, "K"); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	sh := &labelledHopShape{anchorVar: "a", typed: true, typeName: "K", farLabels: []string{"Q"}}
-	hubID, ok := g.AdjList().Mapper().Lookup("hub")
-	if !ok {
-		t.Fatal("the hub node is not interned")
-	}
-	row := expr.RowContextOf(map[string]expr.Value{"a": expr.NodeValue{ID: uint64(hubID)}})
-
-	// Capped at 3: the walk must stop at the third match, not at edge 5000.
-	probes := countLabelProbes(t, g, sh, row, 3)
-	if probes > 3 {
-		t.Errorf("a cap of 3 probed %d neighbours on a degree-%d anchor; the walk did not short-circuit",
-			probes, degree)
-	}
-
-	// Uncapped, the same walk must reach the end — otherwise the cap above proves
-	// nothing, since a walk that always stops early would pass it too.
-	full := countLabelProbes(t, g, sh, row, -1)
-	if full != degree {
-		t.Errorf("an uncapped walk probed %d neighbours, want %d — the capped case is "+
-			"only evidence if the uncapped one really walks the whole adjacency", full, degree)
-	}
-}
-
-// countLabelProbes runs the shape's walk with an instrumented graph index,
-// returning how many far nodes the label predicate was asked about.
-func countLabelProbes(t *testing.T, g *lpg.Graph[string, float64], sh *labelledHopShape, row expr.RowContext, limit int64) int {
-	t.Helper()
-	probes := 0
-	// Reproduce count's walk with a counting predicate. Going through
-	// OutDegreeMatchingBoundedByID directly is what makes this a measurement of
-	// the WALK rather than of the shape's bookkeeping.
-	if !sh.resolveRelType(g.ReadAt(nil)) || !sh.resolveFarLabels(g.ReadAt(nil)) {
-		t.Fatal("fixture did not intern the type or the label")
-	}
-	anchor, _ := row.Get("a")
-	id, ok := nodeIDFromValue(anchor, g.AdjList().Mapper())
-	if !ok {
-		t.Fatal("anchor did not resolve to a node id")
-	}
-	ceiling := maxDegreeLimit
-	if limit >= 0 {
-		ceiling = int(limit)
-	}
-	idx := g.NodeIndex()
-	if _, found := g.OutDegreeMatchingBoundedByID(id, sh.relType, sh.typed, ceiling, func(dst graph.NodeID) bool {
-		probes++
-		for _, lid := range sh.farIDs {
-			if !idx.Has(lid, dst) {
-				return false
-			}
-		}
-		return true
-	}); !found {
-		t.Fatal("the anchor was not interned")
-	}
-	return probes
-}
-
 // mutableHopFixture builds a tiny graph the mutation cases can change: node 0 is
 // the anchor with :K edges to nodes 1 and 2, of which only node 1 starts out
 // carrying :Marked.
 func mutableHopFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, "CREATE (:P {id: 0})")
 	mustRun(t, eng, "CREATE (:P:Marked {id: 1})")

@@ -16,7 +16,6 @@ import (
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/db"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
@@ -34,12 +33,9 @@ func TestFailureCode_SnapshotTooOld(t *testing.T) {
 		err  error
 	}{
 		{"the mvcc sentinel", mvcc.ErrSnapshotTooOld},
-		{"the lpg alias", lpg.ErrSnapshotTooOld},
 		// cypher/exectx.go returns a revoked read as &ErrStatementPipeline{Err: ...}.
-		{"in a statement pipeline error", &cypher.ErrStatementPipeline{Err: lpg.ErrSnapshotTooOld}},
+		{"in a statement pipeline error", &cypher.ErrStatementPipeline{Err: mvcc.ErrSnapshotTooOld}},
 		{"wrapped once", fmt.Errorf("cypher: commit: %w", mvcc.ErrSnapshotTooOld)},
-		// The shape wrapUndoFailure gives a revoked COMMIT whose undo also failed.
-		{"with an undo failure", fmt.Errorf("%w (additionally: %w)", lpg.ErrSnapshotTooOld, cypher.ErrUndoFailed)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

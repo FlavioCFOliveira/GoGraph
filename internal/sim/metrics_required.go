@@ -331,11 +331,8 @@ func ObserveMetrics(fn func() error) (MetricsObservation, error) {
 // Arm keys for the declarations whose scenario has more than one fault shape.
 const (
 	// DeclDBTeardownFaultOnClose is the db-teardown arm that arms a one-shot
-	// fsync fault on the WAL close's own fsync (step 3 of the composed teardown).
+	// fsync fault inside the paged store's close.
 	DeclDBTeardownFaultOnClose = "db-teardown[fault-on-close]"
-	// DeclCheckpointCadenceTransientFault is the cadence arm whose one periodic
-	// fire fails inside its snapshot publish and whose next fire must recover.
-	DeclCheckpointCadenceTransientFault = "checkpoint-cadence[transient-fault]"
 )
 
 // ScenarioCounterDecls returns every per-scenario required-counters declaration,
@@ -348,305 +345,36 @@ const (
 // Nothing here was copied out of docs/metrics.md.
 func ScenarioCounterDecls() []ScenarioCounterDecl {
 	return []ScenarioCounterDecl{
-		csrFilePublishFaultDecl(),
-		walCorruptionDecl(),
-		checkpointDirFsyncDecl(),
-		checkpointCrashStormDecl(),
-		snapshotCorruptionDecl(),
 		dbTeardownFaultDecl(),
-		checkpointCadenceTransientDecl(),
 	}
-}
-
-// csrFilePublishFaultDecl declares the ST4 csrfile-publish arm.
-//
-// Until rmp #2532 this arm was declared METRICS-BLIND: store/csrfile emitted no
-// metric, and a driven run produced none. csrfile now names the publish step a
-// failed publish stopped at, the validation class an opened image was refused
-// under, and the access-hint path. Every name below was OBSERVED by driving the
-// scenario with the recording sink across seeds 0xC5F11E00 and 1..5; the counts
-// were identical on every seed (truncate=3, sync=1, header_too_short=5,
-// header_inconsistent=15, SetHint.skipped=27).
-//
-// All four are UNIQUE to the path: csrfile is the only emitter of the
-// store.csrfile namespace, and within it a failure step is counted only on that
-// step's error return, a rejection class only on that validation's refusal, and
-// SetHint.skipped only on a byte-backed reader. The floors are structural:
-//
-//   - truncate >= 3: three publishes run under an ENOSPC bound — the republish
-//     of part (a), the first publish of part 2, and the drawn-weight-kind arm of
-//     part 4 — and each grows its temp file with Truncate, which is where the
-//     bound bites;
-//   - sync >= 1: part (b) arms exactly one Sync fault on the temp file's fsync;
-//   - header_too_short >= 1 and header_inconsistent >= 1: the truncation battery
-//     cuts published images both below and above the header, and the reader must
-//     refuse each cut with its sentinel; one of each is the least the battery's
-//     two regimes produce;
-//   - SetHint.skipped >= 1: the access matrix hints a live byte-backed reader,
-//     which has no mapping to advise — the very skip rmp #2478 found invisible.
-func csrFilePublishFaultDecl() ScenarioCounterDecl {
-	return ScenarioCounterDecl{
-		Scenario: ScenarioCSRFilePublishFault,
-		Required: []RequiredCounter{
-			{
-				Name:       `store.csrfile.WriteToFile.failures{step="truncate"}`,
-				Why:        "each ENOSPC-bounded publish failed growing its temp file, before the rename",
-				Min:        3,
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       `store.csrfile.WriteToFile.failures{step="sync"}`,
-				Why:        "the armed one-shot Sync fault hit the temp file's fsync, before the rename",
-				Min:        1,
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       `store.csrfile.Open.rejected{class="header_too_short"}`,
-				Why:        "the truncation battery cut an image below the header and the reader refused it",
-				Min:        1,
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       `store.csrfile.Open.rejected{class="header_inconsistent"}`,
-				Why:        "the truncation battery cut an image past the header and the layout check refused it",
-				Min:        1,
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       "store.csrfile.SetHint.skipped",
-				Why:        "the access matrix hinted a byte-backed reader, whose hint has no mapping to reach",
-				Min:        1,
-				Uniqueness: CounterUniqueToPath,
-			},
-		},
-	}
-}
-
-// walCorruptionDecl declares the ST5 WAL-corruption arm.
-//
-// The counter it must move is "store.wal.Decode.errors", and that counter is the
-// textbook case of the trap this file is built around. store/wal/format.go
-// increments it on EVERY decode failure class — including the io.EOF /
-// io.ErrUnexpectedEOF path that yields [wal.ErrTornFrame], which is the ordinary
-// shape of a WAL whose writer was killed mid-write and involves no corruption at
-// all. Declaring it alone would be satisfied by a benign crash tail.
-//
-// The discriminator is a CONTROL, in the shape rmp #2471 kept as a standing
-// guard: [runWALCorruptionFailStopWith] runs the identical scenario with the
-// interior byte flip WITHHELD, and the control requires the counter to stay at
-// zero. The clean replay, the prefix replay and the clean reopen the scenario
-// performs before the flip all end at a frame boundary, so nothing but the
-// corruption can move it.
-func walCorruptionDecl() ScenarioCounterDecl {
-	return ScenarioCounterDecl{
-		Scenario: ScenarioWALCorruptionFailStop,
-		Required: []RequiredCounter{{
-			Name: "store.wal.Decode.errors",
-			Min:  2,
-			Why:  "the corrupt interior frame fails its CRC once on the measured replay and once again on the fail-stop reopen, so a run that detected the corruption moves it at least twice",
-			// MEASURED: 2 on every seed of the scenario's fixed spread.
-			Uniqueness:    CounterSharedWithOtherPaths,
-			Discriminator: "store/wal/format.go raises it for a BENIGN torn tail too; the control arm runs the same scenario with the byte flip withheld and requires it to stay at 0 (TestMetricsRequiredCounters_WALCorruptionControlWithdrawsTheFault)",
-		}},
-	}
-}
-
-// checkpointDirFsyncDecl declares the ST6 control-file dir-fsync arm.
-//
-// The fault lands on the parent-directory fsync the checkpoint's control-file
-// write issues after its rename. The control write fails, the checkpoint
-// reports it, and the WAL writer stays healthy (no log byte was touched).
-func checkpointDirFsyncDecl() ScenarioCounterDecl {
-	return ScenarioCounterDecl{
-		Scenario: ScenarioCheckpointDirFsyncFault,
-		Required: []RequiredCounter{
-			{
-				Name:       "store.wal.MarkCheckpoint.errors",
-				Min:        1,
-				Why:        "the injected post-rename parent-dir fsync fault fails the checkpoint's control-file write itself",
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       "store.checkpoint.RunCheckpoint.errors",
-				Min:        1,
-				Why:        "the failed control write propagates out of the checkpoint that requested it",
-				Uniqueness: CounterSharedWithOtherPaths,
-				Discriminator: "any checkpoint failure moves it; store.wal.MarkCheckpoint.errors above is unique to the control " +
-					"write and pins WHICH step of the checkpoint failed",
-			},
-		},
-	}
-}
-
-// checkpointCrashStormDecl declares the checkpoint-crash-storm scenario.
-//
-// The storm drives one cycle per publish window ([checkpointStormWindows]), each
-// with a one-shot, path-keyed fault inside the snapshot publish, then crashes.
-// The floors are therefore the window count, not a run's observed total.
-//
-// The load-bearing name is "store.recovery.snapshot.promoteParentFsync": it has
-// exactly ONE emission site in the module, on the branch that promotes a stranded
-// backup onto the live snapshot name, so an increment IS the interrupted-publish
-// repair running. It is the same observable the pre-existing
-// TestCheckpointCrashStorm_PromoteBranchEnteredMetric pins for one window; the
-// declaration makes it a standing requirement of the whole storm.
-func checkpointCrashStormDecl() ScenarioCounterDecl {
-	windows := uint64(len(checkpointStormWindows()))
-	return ScenarioCounterDecl{
-		Scenario: ScenarioCheckpointCrashStorm,
-		Required: []RequiredCounter{
-			{
-				Name:       "store.recovery.snapshot.promoteParentFsync",
-				Min:        1,
-				Why:        "recovery promoted a stranded backup onto the live snapshot name — the interrupted-publish repair branch, reached only by the stranded-backup window",
-				Uniqueness: CounterUniqueToPath,
-			},
-			{
-				Name:       "store.checkpoint.RunCheckpoint.errors",
-				Min:        windows,
-				Why:        "every publish window aborts the checkpoint that entered it, so one cycle per window must fail",
-				Uniqueness: CounterSharedWithOtherPaths,
-				Discriminator: "any checkpoint failure moves it; store.recovery.snapshot.promoteParentFsync above is unique to the repair branch " +
-					"and store.snapshot.WriteSnapshotFullCtx.errors below pins the failure inside the PUBLISH rather than before it",
-			},
-			{
-				Name:       "store.snapshot.WriteSnapshotFullCtx.errors",
-				Min:        windows,
-				Why:        "each window's fault fires inside the full-snapshot publish, so the publish — not something upstream of it — is what failed",
-				Uniqueness: CounterSharedWithOtherPaths,
-				Discriminator: "any snapshot write failure moves it; it is required at the WINDOW COUNT alongside " +
-					"store.checkpoint.RunCheckpoint.errors, so a single incidental write failure cannot satisfy it",
-			},
-		},
-	}
-}
-
-// snapshotCorruptionDecl declares the snapshot-corruption battery.
-//
-// The battery corrupts each published component in turn and requires recovery to
-// fail-stop with that component's typed sentinel. The aggregates
-// ("store.recovery.OpenCtxFS.errors", "store.recovery.openCodec.errors",
-// "store.snapshot.LoadSnapshotFull.errors") move for ANY reopen failure, WAL-side
-// included, so none of them can say the damage was seen where it was done. The
-// per-component reader counters can, and they are what discriminates: each is
-// emitted only by its own component's decoder.
-//
-// One component has no such counter. The MAPPER arm's damage is caught before
-// [snapshot.ReadMapperString] is reached, so "store.snapshot.ReadMapperString
-// .errors" never moves and the mapper arm is witnessed only by the aggregates.
-// That is recorded here rather than papered over: eight of the nine components
-// carry a unique per-component witness, the mapper does not.
-func snapshotCorruptionDecl() ScenarioCounterDecl {
-	components := uint64(len(snapshotCorruptionComponents()))
-	perComponent := []struct{ name, comp string }{
-		{"store.snapshot.ReadCSR.errors", "csr.bin"},
-		{"store.snapshot.ReadLabels.errors", "labels.bin"},
-		{"store.snapshot.ReadProperties.errors", "properties.bin"},
-		{"store.snapshot.ReadTombstones.errors", "tombstones.bin"},
-		{"store.snapshot.ReadEdgeHandles.errors", "edgehandles.bin"},
-		{"store.snapshot.ReadConstraints.errors", "constraints.bin"},
-		{"store.snapshot.ReadIndexDefs.errors", "indexdefs.bin"},
-		{"store.snapshot.ReadManifestFile.errors", "manifest.json"},
-	}
-	req := make([]RequiredCounter, 0, 3+len(perComponent))
-	req = append(req,
-		RequiredCounter{
-			Name:       "store.snapshot.LoadSnapshotFull.errors",
-			Min:        components,
-			Why:        "every corrupted component must abort the snapshot load rather than yielding a half-graph, so the count is at least one per component arm",
-			Uniqueness: CounterSharedWithOtherPaths,
-			Discriminator: "it moves for any snapshot-load failure; the per-component reader counters below are unique to their own decoder " +
-				"and are what say the damage was detected where it was done",
-		},
-		RequiredCounter{
-			Name:       "store.recovery.openCodec.errors",
-			Min:        components,
-			Why:        "recovery must refuse to open over each corrupted image rather than proceeding",
-			Uniqueness: CounterSharedWithOtherPaths,
-			Discriminator: "it moves for any recovery-open failure including a WAL-side one; the per-component reader counters below discriminate, " +
-				"and the scenario's own sentinel assertions pin the typed error",
-		},
-		RequiredCounter{
-			Name:       "store.recovery.OpenCtxFS.errors",
-			Min:        components,
-			Why:        "the refusal reached the recovery entry point the store actually opens through, so no arm was adjudicated on an inner call the store never makes",
-			Uniqueness: CounterSharedWithOtherPaths,
-			Discriminator: "it is the outermost aggregate and moves for ANY reopen failure; the per-component reader counters below are what " +
-				"say the damage was seen at the component the arm damaged",
-		},
-	)
-	for _, pc := range perComponent {
-		req = append(req, RequiredCounter{
-			Name:       pc.name,
-			Min:        1,
-			Why:        "the " + pc.comp + " arm's damage was detected by that component's own decoder, not merely by an aggregate",
-			Uniqueness: CounterUniqueToPath,
-		})
-	}
-	return ScenarioCounterDecl{Scenario: ScenarioSnapshotCorruptionFailStop, Required: req}
 }
 
 // dbTeardownFaultDecl declares the db-teardown fault arm.
 //
-// The arm makes step 3 of the composed teardown fail deterministically by arming
-// a one-shot Sync fault on the WAL close's own fsync. "store.DB.Close.errors" has
-// exactly one emission site in store/db.go, and "store.wal.Close.errors" is
-// emitted only from the WAL's Close — together they say the teardown failed AND
-// that it failed at the step the fault was armed on, not somewhere else.
-//
-// The control is free and already an arm of the same suite: the identical
-// configuration with FaultOnClose withheld moves NEITHER counter (MEASURED).
+// The arm arms a one-shot fsync fault on the next Sync, which the paged
+// store's close reaches in its final checkpoint's write-back. MEASURED on
+// 2026-12-12 (seed 0x2479_FA0_17ED, 16 closers): the faulted close moves
+// "store.checkpoint.paged.errors" (the final checkpoint failed) and
+// "store.wal.Close.errors" (the WAL, poisoned by the failed fsync, fails its
+// close) once each; the identical clean arm moves neither — the standing
+// control (TestMetricsRequiredCounters_DBTeardownCleanArmWithdrawsTheFault).
 func dbTeardownFaultDecl() ScenarioCounterDecl {
 	return ScenarioCounterDecl{
 		Scenario: DeclDBTeardownFaultOnClose,
 		Required: []RequiredCounter{
 			{
-				Name:       "store.DB.Close.errors",
+				Name:       "store.checkpoint.paged.errors",
 				Min:        1,
-				Why:        "the composed teardown published a non-nil error, which is what the identity clause pins across every caller",
-				Uniqueness: CounterUniqueToPath,
+				Why:        "the close's final checkpoint met the armed fsync fault and failed",
+				Uniqueness: CounterSharedWithOtherPaths,
+				Discriminator: "any paged checkpoint failure moves it; the clean arm of the same geometry moves it 0 times " +
+					"(TestMetricsRequiredCounters_DBTeardownCleanArmWithdrawsTheFault)",
 			},
 			{
 				Name:       "store.wal.Close.errors",
 				Min:        1,
-				Why:        "the failure came from step 3 — the WAL close's own fsync, where the fault was armed — and not from the final checkpoint or the goroutine join",
+				Why:        "the WAL the failed fsync poisoned failed its close: the failure reached the close's last step",
 				Uniqueness: CounterUniqueToPath,
-			},
-		},
-	}
-}
-
-// checkpointCadenceTransientDecl declares the cadence transient-failure arm.
-//
-// The arm arms a one-shot fsync fault immediately before one periodic fire, so
-// exactly one cadence fire fails INSIDE its snapshot publish — before the WAL is
-// synced and long before the prefix truncate — and the next fire must recover.
-// The cadence env drives the checkpointer through its own fold callback rather
-// than store/checkpoint's RunCheckpoint, so "store.checkpoint.RunCheckpoint
-// .errors" never moves here: the counters that do are the snapshot writer's, as
-// MEASURED. That is precisely why the names are driven out rather than guessed.
-//
-// The control is free and already an arm of the same suite: the clean arm runs the
-// same geometry and the same commits with no fault and moves NEITHER counter.
-func checkpointCadenceTransientDecl() ScenarioCounterDecl {
-	return ScenarioCounterDecl{
-		Scenario: DeclCheckpointCadenceTransientFault,
-		Required: []RequiredCounter{
-			{
-				Name:       "store.snapshot.WriteSnapshotFullCtx.errors",
-				Min:        1,
-				Why:        "exactly one periodic fire failed inside the full-snapshot publish",
-				Uniqueness: CounterSharedWithOtherPaths,
-				Discriminator: "any snapshot write failure moves it; the CLEAN cadence arm is the standing control and moves it 0 times " +
-					"(TestMetricsRequiredCounters_CadenceCleanArmWithdrawsTheFault)",
-			},
-			{
-				Name:       "store.snapshot.WriteCapture.errors",
-				Min:        1,
-				Why:        "the failure landed in the capture/write phase of the publish, which is where the fault was armed — before the WAL sync",
-				Uniqueness: CounterSharedWithOtherPaths,
-				Discriminator: "see store.snapshot.WriteSnapshotFullCtx.errors — the clean arm is the control for both, and the pair " +
-					"together locates the failure inside the publish rather than at its edges",
 			},
 		},
 	}

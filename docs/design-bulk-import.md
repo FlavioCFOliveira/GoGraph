@@ -1,5 +1,7 @@
 # Design: a Cypher-reachable durable bulk-ingest path
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records the design of `store/bulkimport`, which published a snapshot of the removed snapshot + WAL format; sprint 382 removed both. It does not describe the current code. A paged store is bulk-built by `store/bulk.Build` ([`persistence.md`](persistence.md) §10, [`storage-format-v1.md`](storage-format-v1.md) §3.2).
+
 **Spike for rmp #2177** · sprint 318 · 2026-07-26 · baseline `8955709`
 
 Every figure below was measured during this spike on an Apple M4, on the audit's

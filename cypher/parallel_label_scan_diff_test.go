@@ -33,8 +33,8 @@ import (
 
 	"go.uber.org/goleak"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildSubsetLabelGraph builds n nodes of which only every third carries label Few,
@@ -43,7 +43,7 @@ import (
 // for a `:Few` query instead of n/3 — a difference this fixture makes loud.
 func buildSubsetLabelGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := "s" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -110,7 +110,7 @@ func TestParallelLabelScan_BelowLabelThresholdStaysSerial(t *testing.T) {
 	// 600 nodes, all Many; only 10 carry Rare. With a threshold of 50 the graph is
 	// over it and Many is over it, but Rare (10) is under it.
 	const n = 600
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := "r" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -274,7 +274,9 @@ func TestParallelLabelScan_ExactValueSet(t *testing.T) {
 // TestParallelLabelScan_NoGoroutineLeak pins that the partitioned leaf leaves no worker
 // behind, on both the projection and the aggregate path.
 func TestParallelLabelScan_NoGoroutineLeak(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	g := buildSubsetLabelGraph(t, 600)
 	on, _ := engines(g)
 	for _, q := range []string{

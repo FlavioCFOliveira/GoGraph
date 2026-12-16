@@ -144,8 +144,13 @@ func graphIOModel(s *Seed) (*adjlist.AdjList[string, int64], error) {
 // distinguishes — string, int64, float64, bool, time, bytes, list — because the
 // wire format tags each with its own "kind" literal and a kind that is never
 // written is a kind whose decode is never exercised.
-func graphIOPropModel() (*lpg.Graph[string, int64], []string) {
-	g := lpg.New[string, int64](adjlist.Config{})
+//
+// The caller closes the graph.
+func graphIOPropModel() (*lpg.Graph[string, int64], []string, error) {
+	g, err := newSimIOGraph()
+	if err != nil {
+		return nil, nil, err
+	}
 	keys := []string{"p0", "p1", "p2", "p3"}
 	// A fixed instant with a NON-UTC offset: the encoder formats in the value's
 	// own location (rmp #1769), so a UTC-only fixture would not detect a
@@ -170,7 +175,7 @@ func graphIOPropModel() (*lpg.Graph[string, int64], []string) {
 	_ = g.AddEdge("p0", "p1", 11)
 	_ = g.AddEdge("p1", "p2", 0)
 	_ = g.AddEdge("p0", "p3", -5)
-	return g, keys
+	return g, keys, nil
 }
 
 // graphIOPropKinds names every property key graphIOPropModel writes, so the
@@ -514,7 +519,11 @@ const graphIOJSONLPropsEncoder = "jsonl.WriteWithProps"
 // graphIOMeasureExportStability re-exports the same two models through every
 // encoder and counts how many repeats differ from the first.
 func graphIOMeasureExportStability(ctx context.Context, model *adjlist.AdjList[string, int64]) (map[string]int, error) {
-	propModel, _ := graphIOPropModel()
+	propModel, _, err := graphIOPropModel()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = propModel.Close() }() // read-only model; the measurement is already taken when it closes
 	encoders := map[string]func() ([]byte, error){
 		"dot.Write": func() ([]byte, error) {
 			var b bytes.Buffer
@@ -657,7 +666,7 @@ func runGraphIOSurface(ctx context.Context, seed uint64, opts graphIOSurfaceOpts
 	r.JSONLNodes, r.JSONLTriples = adjNodeNames(jGot), edgeTriples(jGot)
 
 	// --- the JSONL property-graph path. ---
-	props, perr2 := graphIOPropsRoundTrip(ctx, cfg)
+	props, perr2 := graphIOPropsRoundTrip(ctx, lpg.Config{})
 	if perr2 != nil {
 		return r, fmt.Errorf("sim: graph-io jsonl props: %w", perr2)
 	}
@@ -693,9 +702,13 @@ func runGraphIOSurface(ctx context.Context, seed uint64, opts graphIOSurfaceOpts
 // graphIOPropsRoundTrip exports the property model through jsonl.WriteWithPropsCtx
 // and re-imports it through jsonl.ReadWithPropsCtx, censusing the wire so the
 // arm's non-vacuity can be judged from what was actually written.
-func graphIOPropsRoundTrip(ctx context.Context, cfg adjlist.Config) (GraphIOPropsObservation, error) {
+func graphIOPropsRoundTrip(ctx context.Context, cfg lpg.Config) (GraphIOPropsObservation, error) {
 	var obs GraphIOPropsObservation
-	model, keys := graphIOPropModel()
+	model, keys, err := graphIOPropModel()
+	if err != nil {
+		return obs, err
+	}
+	defer func() { _ = model.Close() }() // read-only model; the observation is already taken when it closes
 	var buf bytes.Buffer
 	rows, werr := jsonl.WriteWithPropsCtx(ctx, &buf, model)
 	if werr != nil {
@@ -728,6 +741,9 @@ func graphIOPropsRoundTrip(ctx context.Context, cfg adjlist.Config) (GraphIOProp
 		return obs, fmt.Errorf("import: %w", rerr)
 	}
 	obs.Equal, obs.Mismatch = graphIOPropsEqual(got, model, keys)
+	if err := got.Close(); err != nil {
+		return obs, fmt.Errorf("close import: %w", err)
+	}
 	return obs, nil
 }
 
@@ -738,13 +754,21 @@ func graphIOPropsEqual(got, want *lpg.Graph[string, int64], keys []string) (bool
 	if got == nil {
 		return false, "the import returned a nil graph"
 	}
-	if got.AdjList().Order() != want.AdjList().Order() {
-		return false, fmt.Sprintf("order %d, want %d", got.AdjList().Order(), want.AdjList().Order())
+	gt, gOrder, gSize, err := lpgEdgeTriples(got)
+	if err != nil {
+		return false, fmt.Sprintf("read the import: %v", err)
 	}
-	if got.AdjList().Size() != want.AdjList().Size() {
-		return false, fmt.Sprintf("size %d, want %d", got.AdjList().Size(), want.AdjList().Size())
+	wt, wOrder, wSize, err := lpgEdgeTriples(want)
+	if err != nil {
+		return false, fmt.Sprintf("read the model: %v", err)
 	}
-	if !triplesEqual(edgeTriples(want.AdjList()), edgeTriples(got.AdjList())) {
+	if gOrder != wOrder {
+		return false, fmt.Sprintf("order %d, want %d", gOrder, wOrder)
+	}
+	if gSize != wSize {
+		return false, fmt.Sprintf("size %d, want %d", gSize, wSize)
+	}
+	if !triplesEqual(wt, gt) {
 		return false, "the edge multiset differs"
 	}
 	for _, k := range keys {
@@ -1026,7 +1050,11 @@ func graphIOMutationSweep(
 	if err := graphml.WriteCtx(ctx, &graphmlBuf, model); err != nil {
 		return nil, 0, 0, fmt.Errorf("graphml export: %w", err)
 	}
-	propModel, propKeys := graphIOPropModel()
+	propModel, propKeys, err := graphIOPropModel()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() { _ = propModel.Close() }() // read-only model; the sweep's results are already taken when it closes
 	var propBuf bytes.Buffer
 	if _, err := jsonl.WriteWithPropsCtx(ctx, &propBuf, propModel); err != nil {
 		return nil, 0, 0, fmt.Errorf("jsonl props export: %w", err)
@@ -1061,9 +1089,12 @@ func graphIOMutationSweep(
 			return got != nil && triplesEqual(want, edgeTriples(got)), err
 		}},
 		{name: "jsonl-props", src: propSrc, imp: func(r io.Reader, capBytes int64) (bool, error) {
-			got, _, err := jsonl.ReadWithPropsCappedCtx(ctx, r, cfg, capBytes)
+			got, _, err := jsonl.ReadWithPropsCappedCtx(ctx, r, lpg.Config{}, capBytes)
+			if got == nil {
+				return false, err
+			}
 			eq, _ := graphIOPropsEqual(got, propModel, propKeys)
-			return eq, err
+			return eq, errors.Join(err, got.Close())
 		}},
 	}
 
@@ -1711,11 +1742,16 @@ func graphIOCapProbes() []graphIOCapProbe {
 		}
 		return v
 	}
-	oneProp := func(pv lpg.PropertyValue) *lpg.Graph[string, int64] {
-		g := lpg.New[string, int64](cfg)
+	// oneProp runs export over a fresh graph holding one node whose property
+	// p is pv, and closes the graph.
+	oneProp := func(pv lpg.PropertyValue, export func(g *lpg.Graph[string, int64]) error) error {
+		g, err := newSimIOGraph()
+		if err != nil {
+			return err
+		}
 		_ = g.AddNode("a")
 		_ = g.SetNodeProperty("a", "p", pv)
-		return g
+		return errors.Join(export(g), g.Close())
 	}
 	return []graphIOCapProbe{
 		{name: "csv.ErrInputTooLarge", run: func(ctx context.Context) (int64, bool, error) {
@@ -1789,22 +1825,32 @@ func graphIOCapProbes() []graphIOCapProbe {
 			return int64(len(doc)), false, err
 		}},
 		{name: "jsonl.ErrPropertyValueTooLarge", run: func(ctx context.Context) (int64, bool, error) {
-			_, err := jsonl.WriteWithPropsCtx(ctx, io.Discard, oneProp(hugeList()))
-			return 0, false, err
+			return 0, false, oneProp(hugeList(), func(g *lpg.Graph[string, int64]) error {
+				_, err := jsonl.WriteWithPropsCtx(ctx, io.Discard, g)
+				return err
+			})
 		}},
 		{name: "jsonl.ErrPropertyNestingTooDeep", run: func(ctx context.Context) (int64, bool, error) {
-			_, err := jsonl.WriteWithPropsCtx(ctx, io.Discard, oneProp(deepList()))
-			return 0, false, err
+			return 0, false, oneProp(deepList(), func(g *lpg.Graph[string, int64]) error {
+				_, err := jsonl.WriteWithPropsCtx(ctx, io.Discard, g)
+				return err
+			})
 		}},
 		{name: "graphml.ErrPropertyValueTooLarge", run: func(ctx context.Context) (int64, bool, error) {
-			return 0, false, graphml.WriteWithPropsCtx(ctx, io.Discard, oneProp(hugeList()))
+			return 0, false, oneProp(hugeList(), func(g *lpg.Graph[string, int64]) error {
+				return graphml.WriteWithPropsCtx(ctx, io.Discard, g)
+			})
 		}},
 		{name: "graphml.ErrPropertyNestingTooDeep", run: func(ctx context.Context) (int64, bool, error) {
-			return 0, false, graphml.WriteWithPropsCtx(ctx, io.Discard, oneProp(deepList()))
+			return 0, false, oneProp(deepList(), func(g *lpg.Graph[string, int64]) error {
+				return graphml.WriteWithPropsCtx(ctx, io.Discard, g)
+			})
 		}},
 		{name: "graphml.ErrInvalidXMLChar", run: func(ctx context.Context) (int64, bool, error) {
 			// U+0000 is not representable in XML 1.0 at all — not even escaped.
-			return 0, false, graphml.WriteWithPropsCtx(ctx, io.Discard, oneProp(lpg.StringValue("bad\x00char")))
+			return 0, false, oneProp(lpg.StringValue("bad\x00char"), func(g *lpg.Graph[string, int64]) error {
+				return graphml.WriteWithPropsCtx(ctx, io.Discard, g)
+			})
 		}},
 	}
 }
@@ -1820,20 +1866,32 @@ func graphIOCapProbes() []graphIOCapProbe {
 // these documents twice would double the most expensive part of the battery to
 // learn nothing extra.
 func graphIOListDepthCensus(maxDepth int) (sizes []int, deepest int, err error) {
-	cfg := adjlist.Config{}
+	cfg := lpg.Config{}
 	sizes = make([]int, 0, maxDepth)
 	v := lpg.StringValue("leaf")
 	for d := 1; d <= maxDepth; d++ {
 		v = lpg.ListValue([]lpg.PropertyValue{v})
-		g := lpg.New[string, int64](cfg)
+		g, gerr := newSimIOGraph()
+		if gerr != nil {
+			return sizes, deepest, gerr
+		}
 		_ = g.AddNode("a")
 		_ = g.SetNodeProperty("a", "p", v)
 		var buf bytes.Buffer
-		if _, werr := jsonl.WriteWithProps(&buf, g); werr != nil {
+		_, werr := jsonl.WriteWithProps(&buf, g)
+		if cerr := g.Close(); cerr != nil {
+			return sizes, deepest, fmt.Errorf("close depth %d: %w", d, cerr)
+		}
+		if werr != nil {
 			return sizes, deepest, fmt.Errorf("write depth %d: %w", d, werr)
 		}
 		sizes = append(sizes, buf.Len())
 		got, _, rerr := jsonl.ReadWithProps(bytes.NewReader(buf.Bytes()), cfg)
+		if got != nil {
+			if cerr := got.Close(); cerr != nil {
+				return sizes, deepest, fmt.Errorf("close read depth %d: %w", d, cerr)
+			}
+		}
 		switch {
 		case errors.Is(rerr, jsonl.ErrListTooDeep):
 			return sizes, deepest, nil
@@ -1861,18 +1919,32 @@ const graphIOCancelEdges = 12000
 const graphIOCancelTriggerUnit = 5000
 
 // graphIOCancelModels builds the chain graph in both representations.
+//
+// The caller closes the lpg graph.
 func graphIOCancelModels() (*adjlist.AdjList[string, int64], *lpg.Graph[string, int64], error) {
-	cfg := adjlist.Config{}
-	a := adjlist.New[string, int64](cfg)
-	g := lpg.New[string, int64](cfg)
+	a := adjlist.New[string, int64](adjlist.Config{})
 	for i := 0; i < graphIOCancelEdges; i++ {
 		src, dst := "c"+strconv.Itoa(i), "c"+strconv.Itoa(i+1)
 		if err := a.AddEdge(src, dst, int64(i)); err != nil {
 			return nil, nil, fmt.Errorf("AddEdge %d: %w", i, err)
 		}
-		if err := g.AddEdge(src, dst, int64(i)); err != nil {
-			return nil, nil, fmt.Errorf("lpg AddEdge %d: %w", i, err)
+	}
+	g, err := newSimIOGraph()
+	if err != nil {
+		return nil, nil, err
+	}
+	// One write transaction for the chain: the model is built, not measured.
+	err = g.ApplyVersioned(func(tx lpg.WriteTx) error {
+		w := g.Writer(tx)
+		for i := 0; i < graphIOCancelEdges; i++ {
+			if err := w.AddEdge("c"+strconv.Itoa(i), "c"+strconv.Itoa(i+1), int64(i)); err != nil {
+				return fmt.Errorf("lpg AddEdge %d: %w", i, err)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, errors.Join(err, g.Close())
 	}
 	// One labelled, propertied vertex so the property readers decode their own
 	// record shapes rather than only the edge records the plain readers see.
@@ -1898,6 +1970,7 @@ func graphIOCancelArms(ctx context.Context) ([]graphIOCancelArm, map[string]int,
 	if err != nil {
 		return nil, nil, err
 	}
+	defer func() { _ = g.Close() }() // read-only model, closed once its exports below are written
 	want := edgeTriples(adj)
 	cfg := adjlist.Config{}
 
@@ -1937,11 +2010,8 @@ func graphIOCancelArms(ctx context.Context) ([]graphIOCancelArm, map[string]int,
 		{
 			name: "jsonl.ReadWithPropsCtx", src: jsonlPropBuf.Bytes(), marker: "\n",
 			read: func(c context.Context, r io.Reader) (int, map[string]int, error) {
-				got, rows, rerr := jsonl.ReadWithPropsCtx(c, r, cfg)
-				if got == nil {
-					return rows, nil, rerr
-				}
-				return rows, edgeTriples(got.AdjList()), rerr
+				got, rows, rerr := jsonl.ReadWithPropsCtx(c, r, lpg.Config{})
+				return rows, lpgTriplesOrNil(got), rerr
 			},
 		},
 		{
@@ -1955,13 +2025,24 @@ func graphIOCancelArms(ctx context.Context) ([]graphIOCancelArm, map[string]int,
 			name: "graphml.ReadWithPropsCtx", src: graphmlPropBuf.Bytes(), marker: "<edge",
 			read: func(c context.Context, r io.Reader) (int, map[string]int, error) {
 				got, rows, rerr := graphml.ReadWithPropsCtx(c, r)
-				if got == nil {
-					return rows, nil, rerr
-				}
-				return rows, edgeTriples(got.AdjList()), rerr
+				return rows, lpgTriplesOrNil(got), rerr
 			},
 		},
 	}, want, nil
+}
+
+// lpgTriplesOrNil is [lpgEdgeTriples] of g, which it then closes, preserving
+// the nil-graph distinction the cancellation contract turns on; a read or
+// close failure yields an empty multiset, which no control equals.
+func lpgTriplesOrNil(g *lpg.Graph[string, int64]) map[string]int {
+	if g == nil {
+		return nil
+	}
+	t, _, _, err := lpgEdgeTriples(g)
+	if cerr := g.Close(); err != nil || cerr != nil {
+		return map[string]int{}
+	}
+	return t
 }
 
 // adjTriplesOrNil is edgeTriples, preserving the nil-graph distinction the
@@ -2249,4 +2330,50 @@ func CheckGraphIOGuardDeclShape(decls []GraphIOGuardDecl) []Violation {
 		add("every cap is declared unreachable — the battery provokes nothing")
 	}
 	return v
+}
+
+// edgeTriples builds the name-keyed edge multiset of a, so two graphs can be
+// compared for edge-set identity independently of internal NodeID assignment.
+// The key is src\x00dst\x00weight; the value is the multiplicity (always 1 for a
+// simple graph, but a multiset keeps the comparison correct for any config).
+func edgeTriples(a *adjlist.AdjList[string, int64]) map[string]int {
+	names := make(map[graph.NodeID]string)
+	a.Mapper().Walk(func(id graph.NodeID, name string) bool {
+		names[id] = name
+		return true
+	})
+	triples := make(map[string]int)
+	maxID := uint64(a.MaxNodeID())
+	for id := uint64(0); id < maxID; id++ {
+		src, ok := names[graph.NodeID(id)]
+		if !ok {
+			continue
+		}
+		nb, ws := a.LoadEntry(graph.NodeID(id))
+		for i, n := range nb {
+			dst, ok := names[n]
+			if !ok {
+				continue
+			}
+			var w int64
+			if ws != nil {
+				w = ws[i]
+			}
+			triples[src+"\x00"+dst+"\x00"+strconv.FormatInt(w, 10)]++
+		}
+	}
+	return triples
+}
+
+// triplesEqual reports whether two edge multisets are identical.
+func triplesEqual(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, na := range a {
+		if b[k] != na {
+			return false
+		}
+	}
+	return true
 }

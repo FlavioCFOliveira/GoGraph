@@ -6,6 +6,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -27,10 +28,11 @@ func TestCSR_NeighboursByID_ZeroAllocs(t *testing.T) {
 			name: "EmptyGraph",
 			buildFn: func() (*csr.CSR[int64], graph.NodeID) {
 				g, err := shapegen.EmptyGraph().Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					panic(err)
 				}
-				c := csr.BuildFromAdjList(g.AdjList())
+				c := csr.BuildFromAdjList(lpgtest.ToAdjList(t, g))
 				return c, 0
 			},
 		},
@@ -38,10 +40,11 @@ func TestCSR_NeighboursByID_ZeroAllocs(t *testing.T) {
 			name: "SingleEdge",
 			buildFn: func() (*csr.CSR[int64], graph.NodeID) {
 				g, err := shapegen.SingleEdge(false, false).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					panic(err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				c := csr.BuildFromAdjList(a)
 				src := c.MaxNodeID() / 2
 				return c, src
@@ -51,10 +54,11 @@ func TestCSR_NeighboursByID_ZeroAllocs(t *testing.T) {
 			name: "Cycle10",
 			buildFn: func() (*csr.CSR[int64], graph.NodeID) {
 				g, err := shapegen.Cycle(10, true).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					panic(err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				c := csr.BuildFromAdjList(a)
 				src := c.MaxNodeID() / 2
 				return c, src
@@ -64,10 +68,11 @@ func TestCSR_NeighboursByID_ZeroAllocs(t *testing.T) {
 			name: "Complete8",
 			buildFn: func() (*csr.CSR[int64], graph.NodeID) {
 				g, err := shapegen.Complete(8, true).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					panic(err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				c := csr.BuildFromAdjList(a)
 				src := c.MaxNodeID() / 2
 				return c, src
@@ -77,10 +82,11 @@ func TestCSR_NeighboursByID_ZeroAllocs(t *testing.T) {
 			name: "BarabasiAlbert100",
 			buildFn: func() (*csr.CSR[int64], graph.NodeID) {
 				g, err := shapegen.BarabasiAlbert(100, 3, 7).Build(adjlist.Config{})
+				lpgtest.Own(t, g)
 				if err != nil {
 					panic(err)
 				}
-				a := g.AdjList()
+				a := lpgtest.ToAdjList(t, g)
 				c := csr.BuildFromAdjList(a)
 				src := c.MaxNodeID() / 2
 				return c, src

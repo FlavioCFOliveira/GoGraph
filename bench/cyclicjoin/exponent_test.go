@@ -56,6 +56,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/cyclicjoin"
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -177,6 +179,7 @@ func runCyclicSweep(t *testing.T, timedRuns int) *cyclicSweep {
 		if err != nil {
 			t.Fatalf("SeedUniform(%d, %d): %v", cyclicSweepNodes, d, err)
 		}
+		fixture.CloseAtCleanup(t, g)
 		// Each node contributes d forward edges plus one back-edge.
 		sw.ms = append(sw.ms, cyclicSweepNodes*(d+1))
 
@@ -244,12 +247,24 @@ func checkCyclicStructure(t *testing.T, sw *cyclicSweep) {
 	}
 }
 
+// skipAllocGateUnderRace skips a test that asserts allocation counts when the
+// race detector is active: the race runtime drops one sync.Pool.Put in four,
+// so the counts measure the pool's random drops rather than the plan (sprint
+// 382 decision D595, task 3484). The gates assert in every uninstrumented run.
+func skipAllocGateUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("race detector active: sync.Pool drops items at random, so allocation counts are not a property of the executed plan (D595)")
+	}
+}
+
 // TestCyclicJoin_FusedArmAllocatesLess is the short-layer half of the sweep: the
 // engagement and per-point allocation claims, which are properties of the
 // executed plans and hold on a loaded machine. It runs the full sweep, untimed.
 // The timed half — the fitted exponents and the wall-clock guard — is
 // TestCyclicJoin_FittedExponents.
 func TestCyclicJoin_FusedArmAllocatesLess(t *testing.T) {
+	skipAllocGateUnderRace(t)
 	checkCyclicStructure(t, runCyclicSweep(t, 0))
 }
 
@@ -263,6 +278,7 @@ func TestCyclicJoin_FusedArmAllocatesLess(t *testing.T) {
 // and on any single-package run. Its structural half asserts in the short layer
 // as TestCyclicJoin_FusedArmAllocatesLess.
 func TestCyclicJoin_FittedExponents(t *testing.T) {
+	skipAllocGateUnderRace(t)
 	testlayers.RequireQuietMachine(t, "the fitted scaling exponents of both arms and the per-point wall-clock ratio")
 	sw := runCyclicSweep(t, 5)
 	ms, twoCosts, fusedCosts := sw.ms, sw.twoCosts, sw.fusedCosts

@@ -1,0 +1,180 @@
+package paged
+
+import (
+	"context"
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// indexmaint.go — property-index maintenance of the storage transaction
+// (sprint 382 task 3444; docs/storage-format-v1.md §12.6, §15.1, §15.6;
+// decisions D9a, D10a).
+//
+// # Protocol
+//
+// Index entries are unversioned candidates (D9a): a writer adds the entry of
+// every indexed value its new record version holds and never removes one;
+// purge removes an entry once no version a snapshot may read justifies it,
+// and the rollback of the insert removes it with the transaction. So the
+// maintenance of a record write is, in this order:
+//
+//  1. the record version is written (write-before-index, store/index doc.go);
+//  2. holding no page latch, the entry of each indexed value the version holds
+//     is inserted as a write of the transaction — through
+//     index.Constraints.InsertUnique for the backing tree of a UNIQUE
+//     constraint (the value stripe makes the check exact only for the inserts
+//     that take it), through index.PropIndex.Insert for every other tree;
+//  3. a version that drops an indexed value — a label or relationship whose
+//     index covers the property removed, the property replaced or removed —
+//     is written with undo.FlagPurgeAction, so purge visits its undo record
+//     and removes the stale entry ([Tx.keyIndexed]); a label removal and a
+//     delete already carry it. An index whose build has begun counts as
+//     indexed before it is registered (indexbuild.go), so the entries its
+//     bulk load takes from versions replaced meanwhile are purged too.
+//
+// Inserting an entry already present writes nothing (no IDXINS undo), so a
+// rollback never removes an entry another version needs. Populating indexes
+// (store/index populate.go) are maintained like any other: their build
+// relies on it.
+//
+// The entries are WAL v5 WRITE records of the committing transaction, logged
+// when each insert happens, before its COMMIT record (task text: "inside the
+// committing storage transaction"); an aborted or crashed transaction's
+// entries are undone by the CLRs of its IDXINS records.
+//
+// # Call sites
+//
+// The record writers of tx*.go call, after their record write:
+// [Tx.indexEntity] for a created or revived node (its labels and initial
+// properties) and a created relationship (its type and properties);
+// [Tx.indexValue] for a property set on a node (its labels) or relationship
+// (its type); [Tx.indexLabelAdded] for a label added to a node; and, while
+// they build the version, [Tx.keyIndexed] for the FlagPurgeAction of a
+// property replaced or removed.
+
+// indexEntity maintains the property indexes after a version of entity id
+// of kind e was written carrying tokens (labels, or the one relationship
+// type) and holding props (sorted by key, one entry per key: encodeProps's
+// output). It inserts, as writes of t, the entry of every value an index on
+// one of tokens covers.
+func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, tokens []uint32, props []record.Prop) error {
+	if len(props) == 0 {
+		return nil
+	}
+	x := t.g.c.Indexes
+	for _, tok := range tokens {
+		for _, p := range x.Indexed(e, tok) {
+			key := p.Def().PropKey
+			i, found := slices.BinarySearchFunc(props, key, func(a record.Prop, k uint32) int {
+				switch {
+				case a.Key < k:
+					return -1
+				case a.Key > k:
+					return 1
+				}
+				return 0
+			})
+			if !found {
+				continue
+			}
+			if err := t.insertEntry(ctx, p, props[i].Value, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// indexValue maintains the property indexes after a version of entity id of
+// kind e was written carrying tokens and holding property key = v: it
+// inserts (v, id) into every index on one of tokens over key.
+func (t *Tx[N, W]) indexValue(ctx context.Context, e index.Entity, id uint64, tokens []uint32, key uint32, v value.PropertyValue) error {
+	x := t.g.c.Indexes
+	for _, tok := range tokens {
+		for _, p := range x.Indexed(e, tok) {
+			if p.Def().PropKey != key {
+				continue
+			}
+			if err := t.insertEntry(ctx, p, v, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// indexLabelAdded maintains the property indexes after a version of node id
+// that gained label was written: it reads the node as the transaction sees it
+// (every own write) and inserts the entry of each value an index on label
+// covers.
+func (t *Tx[N, W]) indexLabelAdded(ctx context.Context, id uint64, label uint32) error {
+	idx := t.g.c.Indexes.Indexed(index.EntityNode, label)
+	if len(idx) == 0 {
+		return nil
+	}
+	pc := t.g.c.Kernel.PropertyCursor()
+	defer pc.Close()
+	ok, err := pc.InitNode(ctx, t.Snapshot(), id)
+	if err != nil || !ok {
+		return err
+	}
+	for _, p := range idx {
+		found, err := pc.Find(p.Def().PropKey)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		v, err := pc.Value()
+		if err != nil {
+			return err
+		}
+		if err := t.insertEntry(ctx, p, v, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keyIndexed reports whether property key of an entity of kind e carrying
+// tokens is covered by a registered property index, or by one whose build has
+// begun and that is not yet registered ([Graph.PopulateIndex]'s building
+// set): a version that replaces or removes the property leaves an entry purge
+// must remove, so it is written with undo.FlagPurgeAction. One registry load
+// per token and one load of the building set, no allocation.
+func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool {
+	x := t.g.c.Indexes
+	for _, tok := range tokens {
+		for _, p := range x.Indexed(e, tok) {
+			if p.Def().PropKey == key {
+				return true
+			}
+		}
+	}
+	if b := t.g.building.Load(); b != nil {
+		for _, d := range *b {
+			if d.Entity == e && d.PropKey == key && slices.Contains(tokens, d.Token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// insertEntry inserts (v, id) into p as a write of t: through the UNIQUE
+// insert when p backs a UNIQUE constraint, through p.Insert otherwise. The
+// caller has written the record version that holds v and holds no latch.
+func (t *Tx[N, W]) insertEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	c := t.g.c
+	if k, ok := c.Constraints.UniqueByTree(p.Def().TreeID); ok {
+		return c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id)
+	}
+	return p.Insert(ctx, &t.iw, v, id)
+}

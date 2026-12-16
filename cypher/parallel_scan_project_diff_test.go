@@ -22,8 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestParallelScanProject_Differential proves the fused scan→filter→project path
@@ -251,7 +250,7 @@ func TestParallelScanProject_SmallGraphStaysSerial(t *testing.T) {
 // yields zero rows on both paths (the fused path declines: live count 0 is not >
 // threshold).
 func TestParallelScanProject_EmptyGraph(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 0})
 	got := drainSortedPS(t, on, `MATCH (n) RETURN n.v AS v`)
 	if len(got) != 0 {

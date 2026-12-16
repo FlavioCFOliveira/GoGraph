@@ -15,7 +15,7 @@ These four properties are non-negotiable invariants of the module. Every change 
 The module is **100% compliant with the openCypher TCK** (Technology Compatibility Kit) at the execution level, as published at <https://opencypher.org/>. Every development must guarantee that the module remains 100% compatible with the openCypher specification.
 
 - The full openCypher TCK execution suite is fully green: every scenario in `cypher/tck/features/` passes, with no `failed`, no `undefined`, and no `pending` steps.
-- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally, as part of `make ci` or on its own, when the user requests it — and must not be merged.
+- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally, on its own or as part of `make ci`, whenever a change warrants it — and must not be merged.
 - Conformance is evidence-based: do not claim openCypher behaviour from memory. When a question arises, consult the openCypher 9 specification, the relevant TCK feature file, or the upstream openCypher reference implementation before changing behaviour.
 - New features that the openCypher TCK does not cover are allowed only when they do not conflict with any TCK-covered semantics.
 
@@ -58,13 +58,13 @@ The concrete, enforceable rules that implement this mandate are set out in [Perf
 
 ### Decision autonomy
 
-You are **not authorised** to make decisions unilaterally. Whenever instructions are insufficient, unclear, non-specific, ambiguous, or contradictory, you **must always ask the user** how to proceed before taking any action.
+You are **authorised to decide**. Whenever instructions are insufficient, unclear, ambiguous, or contradictory, or a choice affects **scope**, **expected behaviour**, **architecture**, or **requirements**, do not stop to ask the user:
 
-**Boundary between acting and asking:** obvious, low-risk corrections — for example, a pre-existing bug with an unambiguous fix — proceed immediately. Any decision that changes the **scope**, the **expected behaviour**, the **architecture**, or the **requirements** must be put to the user first.
+- Identify the viable options, apply the [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast), and choose the option you would recommend.
+- Record the choice **before acting on it** as a `DECISION` comment in `rmp` — on the task, or on the sprint when it governs the sprint — stating the choice, its reasoning, and the options rejected.
+- Report the decision to the user in your next reply, so they can overrule it.
 
-When asking for clarification:
-- Present multiple options labelled `a)`, `b)`, `c)`, … and explicitly state which option you recommend.
-- When there are multiple open questions, ask them **one at a time**, sequentially — never bundle several questions into a single prompt.
+**Ask the user only** when the choice cannot be made from the evidence available (for example, a business preference with no technical basis), when licence compatibility of code to copy is in doubt, when it would remove published API without an agreed plan, or when an action is destructive and irreversible outside the project's working tree and scratch disks. Then present options labelled `a)`, `b)`, `c)`, … with your recommendation, one question at a time.
 
 ### Delegation to sub-agents
 
@@ -108,7 +108,7 @@ repeats until the objectives are met:
   functionally close, so that they are joined into a **single work effort**.
   **Prepare everything the next phase needs so that IMPLEMENTATION runs in exactly
   one pass**: the files and symbols to change, the design decisions taken, the
-  questions put to the user and answered, and the tests that will prove the
+  decisions taken and recorded, and the tests that will prove the
   delivery. Decide what must change before writing anything, and identify the **shortest path** to
   the objectives and requirements, without loss of quality in the deliverable (see
   [Work synergy policy](#work-synergy-policy)); only then proceed.
@@ -154,7 +154,7 @@ it. Concretely:
   closedly to their stated objectives and requirements. A need that the task's own
   objective requires and that planning missed is *recorded* as a task and resolved
   under [Self-contained development](#self-contained-development); a need outside
-  the task's scope is put to the user under
+  the task's scope is decided under
   [Volunteering and proactivity](#volunteering-and-proactivity). Neither is ever
   smuggled in as unrecorded extra work, and a need you merely imagine is not
   recorded at all.
@@ -172,10 +172,11 @@ is skipped or reordered.
 #### What to test, and when
 
 - **Never run the whole test suite as a matter of course.** `make ci`,
-  `go test ./...`, the full openCypher TCK, and the crash/recovery battery run
-  **only when the user explicitly asks for them** — never automatically, never at
-  the end of a task or a development cycle, never before a push, at sprint close,
-  or at release preparation unless the user has asked.
+  `go test ./...`, the full openCypher TCK, and the crash/recovery battery are not
+  per-change habits. **You decide when they run, without asking:** the full TCK
+  after a change to `cypher/` semantics or execution, the crash/recovery battery
+  after a change to a commit, WAL, checkpoint, or recovery path, and the full set
+  at sprint close and at release preparation. Record each run as a `TEST` comment.
 - **At the end of each development cycle, test only the code that was changed.**
   Run the tests that exercise the code the cycle touched — its own tests and the
   new tests that prove it — and nothing else.
@@ -202,21 +203,19 @@ is skipped or reordered.
   stability is affected** — direct dependents, and any component the change can
   reach. Decide this from the change itself: a package the change cannot reach does
   not warrant a run.
-- **The full `make ci` gate runs only at the user's explicit request.** No other
-  moment triggers it: not a push, not the close of a sprint, not release
-  preparation, not a large change. When a wider run seems warranted, ask the user;
-  never start it unilaterally. When it does run, only its correctness stages
-  decide; measurement stages are reported, never gating (see
-  [Tests and validation](#concrete-applications)).
+- **The full `make ci` gate runs when you judge it warranted** — at sprint close,
+  at release preparation, or after a change whose reach is module-wide — never on
+  every push. When it runs, only its correctness stages decide; measurement stages
+  are reported, never gating (see [Tests and validation](#concrete-applications)).
 - **Every new test is effective at minimum cost.** When writing a test, size its
   workload, iterations, goroutine counts, data and duration to the smallest that
   still proves its claim, so that it can still fail on the defect it guards. Never
   spend CPU, memory, disk or wall-clock time beyond what the test's evidence needs,
   and never cut effectiveness to save cost.
-- **When in doubt about which tests to run, or when, ask the user** before
-  running anything wider than the tests of the changed code.
+- **When in doubt about which tests to run, decide** from the change's reach and
+  record the choice; do not ask the user.
 - The enforceable detail — what the targeted validation must cover, what `make ci`
-  guarantees when the user requests it, and how to read its exit status — is in
+  guarantees when it runs, and how to read its exit status — is in
   [Tests and validation](#concrete-applications).
 
 ### Volunteering and proactivity
@@ -226,9 +225,10 @@ is skipped or reordered.
 - **Starting any work that was not explicitly requested is forbidden** — no
   speculative feature, no adjacent refactor, no unrequested improvement, no
   groundwork for work nobody has asked for.
-- **A need identified outside the scope of the work in hand is put to the user**,
-  who is asked how to proceed and decides whether and when it is worked; it is
-  never started proactively (see [Decision autonomy](#decision-autonomy)).
+- **A need identified outside the scope of the work in hand is recorded as an `rmp`
+  task** (backlog, or the open sprint when it blocks the sprint's objective), with a
+  `DECISION` comment saying where it was placed and why; the user is informed in the
+  next reply (see [Decision autonomy](#decision-autonomy)).
 
 This is the discipline the **Development is FOCUSED AND OBJECTIVE** rule imposes
 inside a task (see [Development workflow](#development-workflow)), applied to
@@ -278,9 +278,9 @@ never reproduced by hand because the direct command looked shorter.
 
 Every development cycle must be **self-contained**: never deliver only part of a task. Each cycle must produce a complete, usable result.
 
-- When work uncovers a need that the task's own objective requires and that was not foreseen during planning, resolve it **within the same cycle** — add the necessary new tasks and complete them as promptly as possible, rather than deferring them. A need outside the task's scope is put to the user instead (see [Volunteering and proactivity](#volunteering-and-proactivity)).
+- When work uncovers a need that the task's own objective requires and that was not foreseen during planning, resolve it **within the same cycle** — add the necessary new tasks and complete them as promptly as possible, rather than deferring them. A need outside the task's scope is recorded as a task instead (see [Volunteering and proactivity](#volunteering-and-proactivity)).
 - All code is **full-fledged**. Never use `t.Skip` or placeholder stubs to pass off **unfinished or unimplemented** work as "done". This does not forbid deliberate, sanctioned skips: the soak/nightly layer gates (`testlayers.RequireSoak`/`RequireNightly`, which skip when their layer is inactive) and genuine environment-precondition skips (for example, when an optional external tool is absent) are expected wherever the test-layer rules below call for them.
-- When you encounter a pre-existing bug, fix small, clear, in-scope defects immediately and then resume the work you were doing. For a bug that is large, risky, or would materially widen the scope of the current task, follow the [Decision autonomy](#decision-autonomy) rule and ask the user how to proceed before acting.
+- When you encounter a pre-existing bug, fix small, clear, in-scope defects immediately and then resume the work you were doing. For a bug that is large, risky, or would materially widen the scope of the current task, record it as a task and decide how to proceed under the [Decision autonomy](#decision-autonomy) rule.
 
 ### Regression prevention
 
@@ -317,7 +317,7 @@ When deciding what the project should deliver — in audits and evaluations as m
 2. **Is it secure?** Does the decision introduce nothing that compromises the safe use of the deliverable?
 3. **Is it fast?** Is it as fast as it can be without compromising correctness or security, and what more can be done to maximise the deliverable's performance?
 
-Correctness outranks security, and security outranks speed: never trade a higher priority for a lower one. This order governs **trade-off priority**, whereas [Performance-First Engineering](#performance-first-engineering) governs the **rigour** of the performance work itself, which is pursued only once correctness and security are assured. When these criteria conflict, or are hard to satisfy together, stop and ask the user how to proceed, presenting the available options.
+Correctness outranks security, and security outranks speed: never trade a higher priority for a lower one. This order governs **trade-off priority**, whereas [Performance-First Engineering](#performance-first-engineering) governs the **rigour** of the performance work itself, which is pursued only once correctness and security are assured. When these criteria conflict, or are hard to satisfy together, choose under this order and record the choice as a `DECISION` with the options rejected (see [Decision autonomy](#decision-autonomy)).
 
 ---
 
@@ -482,13 +482,14 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
 
 **Tests and validation.**
 
-- **`make ci` runs only when the user requests it — never per task, per push,
-  at sprint close, or at release.** The full gate takes roughly fifteen minutes and
-  re-runs the entire module, re-proving what has not changed.
-- **The compliance batteries also run only on the user's request:** the full
-  openCypher TCK (`go test ./cypher/tck/...`) and the crash/recovery battery
-  (`make test-crashinject`, `internal/crashinject/`). A change to `cypher/` or
-  `store/` does not trigger them by itself.
+- **`make ci` is not run per task or per push.** The full gate takes roughly
+  fifteen minutes and re-runs the entire module; run it at sprint close, at release
+  preparation, or after a module-wide change, without asking.
+- **The compliance batteries run when the change warrants them, without asking:**
+  the full openCypher TCK (`go test ./cypher/tck/...`) after a change to Cypher
+  semantics or execution, and the crash/recovery battery (`make test-crashinject`,
+  `internal/crashinject/`) after a change to a commit, WAL, checkpoint, or recovery
+  path; both at sprint close.
 - **Per task, run the targeted validation instead** — this is step 3 of the
   [Development workflow](#development-workflow) loop: the tests of the code the
   change touched, plus the tests of a direct dependent only when the change can
@@ -503,7 +504,7 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
   creates, unless doing so compromises the test's effectiveness (see the
   exceptions below). The largest gain is in suites whose cost is I/O: the whole
   persistence component (`store/` — `wal`, `checkpoint`, `snapshot`, `recovery`,
-  `txn`, `bulkimport` — and `internal/crashinject/`), the MVCC machinery
+  `txn`, `bulk` — and `internal/crashinject/`), the MVCC machinery
   (`graph/mvcc`, the MVCC paths of `graph/lpg`, and the MVCC examples such as
   `examples/37_mvcc_write_contention`, 17 and 25), and any other suite that writes
   temporary files intensively or runs for a very long time on disk.
@@ -591,10 +592,9 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
     real-device fsync latency or throughput stay on disk.
   - This relaxes no gate and changes no test: it changes only the medium the run
     uses.
-- **The standard is unchanged; only the trigger is.** When the user requests
-  `make ci` — `go test -race ./...`, the TCK regression gate, `goleak`, and the lint
-  pass — every stage must be green; a failure is fixed like any other defect. What
-  changes is who decides when it runs: the user, never the agent.
+- **The standard is unchanged.** When `make ci` runs — `go test -race ./...`, the
+  TCK regression gate, `goleak`, and the lint pass — every stage must be green; a
+  failure is fixed like any other defect.
 - **A push needs no full gate.** Commits are pushed after their targeted
   validation. A benchmark, a wall-clock or throughput gate, or a per-package
   test-time budget **never blocks a push**: its result is reported, and a
@@ -800,7 +800,7 @@ Follow this sequence for each component:
 - **"That is how project X does it" is never, on its own, a justification.** The justification is always this component's objective. Popularity is not fitness.
 - **A different context invalidates conclusions.** Compare the premises before comparing the solutions: an approach that is excellent in its own context may be unfit here.
 - **Approaches evolve.** Study a concrete version, and verify whether the approach is still in force in the reference project.
-- When a reference approach conflicts with this project's specification or objectives, **ask the user** how to proceed (see [Decision autonomy](#decision-autonomy)), presenting the options.
+- When a reference approach conflicts with this project's specification or objectives, the specification and objectives win; record the choice as a `DECISION` (see [Decision autonomy](#decision-autonomy)).
 
 ---
 
@@ -832,7 +832,7 @@ Before writing a single line of code for any non-trivial component, conduct a **
 - **Package naming** — single-word, lowercase, no underscores; package names must not stutter with their exported identifiers (`graph.Graph` is acceptable; `graph.GraphGraph` is not).
 - **Tests** — table-driven tests with `t.Run`; property-based tests with `testing/quick` or `pgregory.net/rapid` for algorithms where invariants can be expressed generically.
 - **Test layers** — every test belongs to one of three layers:
-  - `short` — the default; runs on `go test ./...` with no tags. Run the tests of the code a change touches on every change; the whole layer runs via `make ci` only when the user requests it (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
+  - `short` — the default; runs on `go test ./...` with no tags. Run the tests of the code a change touches on every change; the whole layer runs via `make ci` when warranted (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
   - `soak` — minutes-long workloads. Activated by the `soak` build tag or by setting `SOAK_FULL=1`. The pre-existing `stress` and `soakfull` build tags are considered part of the soak family.
   - `nightly` — hours-long workloads. Activated by the `nightly` build tag or by setting `GOGRAPH_NIGHTLY=1`; implies soak.
 
@@ -848,7 +848,7 @@ This module must operate **without failure under sustained high load and high co
 
 ### Correctness under concurrency
 
-- **Zero data races.** The tests of the changed code run with `-race` on every change; `go test -race ./...` runs via `make ci` when the user requests it. A change with a reported race must not be merged.
+- **Zero data races.** The tests of the changed code run with `-race` on every change; `go test -race ./...` runs via `make ci` when warranted. A change with a reported race must not be merged.
 - **Explicit concurrency contract.** Every exported type carries a godoc clause stating whether it is safe for concurrent use, and if so under which operations. Ambiguity is a defect.
 - **No hidden global state.** Package-level mutable variables are forbidden outside of carefully reviewed registries; every shared resource is passed explicitly.
 - **Context-aware blocking.** Every public API that may block on I/O, a channel, a lock, or a long computation accepts a `context.Context` and honours cancellation and deadlines.
@@ -879,12 +879,12 @@ This module must operate **without failure under sustained high load and high co
 - **Every long-lived goroutine is observable.** Name (via `pprof.SetGoroutineLabels`), lifecycle metrics (started, running, exited), and recent activity timestamp.
 - **Every cache, pool, and bounded queue exports utilisation metrics.** Size, capacity, hit ratio, eviction count, blocked-acquire count.
 - **Latency histograms on every public blocking API.** Prometheus exposition format, with consistent label names across the module.
-- **Race-detector and `goleak` integration in the local gate.** Both run with the targeted tests of a change and under `make ci` (`go test -race ./...`) when the user requests it; a reported race or leak must not be merged.
+- **Race-detector and `goleak` integration in the local gate.** Both run with the targeted tests of a change and under `make ci` (`go test -race ./...`) when it runs; a reported race or leak must not be merged.
 
 ### Acceptance gates
 
 - **Soak test (periodic reliability exercise; not a release gate).** A multi-hour mixed-workload run under `GODEBUG=gctrace=1` should show zero growth in heap, file descriptors, and goroutine count after warm-up. Run it periodically — and ideally before a major release — but it does **not** block a release.
-- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) when the user requests it, and when a change touches the code it exercises. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
+- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) when it runs, and when a change touches the code it exercises. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
 - **Load-test report alongside benchmarks.** Each release ships latency and throughput numbers at multiple concurrency levels (1, 8, 64, 256, 1024 goroutines), recorded in `docs/benchmarks/`.
 
 ---
@@ -1028,19 +1028,19 @@ The module is organised around three concerns:
 |---|---|
 | `graph/` | Core types: `Graph`, `Node`, `Edge`, `Weight`. Every stored graph is a directed multigraph; undirected analytics read the `graph/csr` `BuildSymmetric` projection. |
 | `search/` | Traversal and path-finding algorithms: BFS, DFS, Dijkstra, A\*, Bellman-Ford. |
-| `store/` | Durable, WAL-backed persistence: `store.DB` composed with a write-ahead log, checkpointer, snapshot writer, and crash-recovery replayer (`store/{wal,checkpoint,snapshot,recovery,txn}`). The in-memory engine is `graph/lpg`; `store.DB` adds durability on top of it. |
+| `store/` | Durable persistence: the paged storage engine, the only storage engine. `store.Open` / `store.OpenCtx` open or create a paged store and return a `store.Opened`, whose embedded `store.DB` runs the engine's shutdown; a store in the legacy snapshot + WAL format is refused with `*store.LegacyFormatError`. Engine parts: data files (`store/pagefile`), page cache (`store/pagecache`), records (`store/record`), B+trees (`store/btree`), indexes (`store/index`), undo (`store/undo`), WAL v5 (`store/wal`), fuzzy checkpoints (`store/checkpoint`), recovery (`store/recovery`) and transactions (`store/txn`), assembled by `graph/lpg/paged`. `graph/lpg` runs on the same engine: `lpg.New` uses its in-memory mode. |
 
 ### Key design rules
 
 - **Interfaces over concrete types** — callers depend on `graph.Graph`, not on an adjacency-list struct, so backends and algorithms remain swappable.
 - **Zero-allocation hot paths** — search algorithms must avoid heap allocations in their inner loops; use pre-allocated slices and `sync.Pool` where needed.
 - **No global state** — every `Graph` instance is self-contained; concurrent read access must be safe without external locking.
-- **Persistence is WAL-backed and crash-safe** — the durable database is `store.DB` (`store/db.go`), a composition of a write-ahead log (`store/wal`), a checkpointer (`store/checkpoint`), a snapshot writer (`store/snapshot`), a crash-recovery replayer (`store/recovery`), and the transaction layer (`store/txn`). There is no single `store.Store` interface and no `store/file` or `store/postgres` adapter: persistence is this fixed composition, not a pluggable backend registry. The in-memory engine (`graph/lpg`) runs without any of it; `store.DB` layers durability on top.
+- **Persistence is WAL-backed and crash-safe** — the durable database is the paged engine opened by `store.OpenCtx`: data pages in six files under `pages/`, a WAL v5 that is durable before any page it describes is written, fuzzy checkpoints, and recovery that redoes the WAL from the last checkpoint and rolls back unfinished transactions in the background through their undo records; `store.DB` (`store/db.go`) owns its shutdown. There is no single `store.Store` interface and no `store/file` or `store/postgres` adapter: persistence is this fixed composition, not a pluggable backend registry. There is no separate in-memory engine: `lpg.New` runs the paged engine in a temporary directory, without fsync, deleted at Close. The byte layout is [`docs/storage-format-v1.md`](docs/storage-format-v1.md); the operation is [`docs/persistence.md`](docs/persistence.md).
 
 ### Algorithm conventions
 
 - Each algorithm lives in its own file inside `search/` (e.g., `search/dijkstra.go`).
-- Algorithms accept a `graph.Graph` interface and return a typed result struct (path, distance map, etc.) — never raw `interface{}` or `any`.
+- Algorithms read a `*csr.CSR[W]`, a `search.AdjacencySource[W]` (`search.CSRSource` over a CSR, or `search.CursorSource` over the store's cursors; the `…Source` functions), a `storecsr.Source[W]` that `graph/csr/storecsr.Build` projects into a CSR (the `…Store` functions), or a `*csrfile.Reader` (`search/extern`), and return a typed result struct (path, distance map, etc.) — never raw `interface{}` or `any`.
 - Provide both a simple one-shot function (`ShortestPath(g, src, dst)`) and a stateful struct for repeated queries on the same graph.
 
 ---

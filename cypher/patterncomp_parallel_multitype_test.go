@@ -30,8 +30,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildParallelMultiTypeEngine builds a directed multigraph with one :A and one
@@ -39,7 +38,7 @@ import (
 func buildParallelMultiTypeEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (a:A), (b:B)`,

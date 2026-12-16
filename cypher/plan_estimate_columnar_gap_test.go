@@ -40,8 +40,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // The two queries differ in ONE thing: what the RETURN projects. Everything the
@@ -67,7 +67,7 @@ const (
 // planner is sure of and no figure at all.
 func seedEstimateGapGraph(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, tag string) {
 		t.Helper()
 		if err := g.AddNode(key); err != nil {

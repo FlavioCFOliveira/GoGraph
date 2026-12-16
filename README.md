@@ -1,7 +1,12 @@
 # GoGraph
 
-A Go module for graph persistence, manipulation, and fast search,
-designed to scale from in-memory graphs to graphs that exceed RAM.
+A Go module for graph persistence, manipulation, and fast search. Its
+storage engine keeps the graph in 16 KiB pages on disk behind a page cache
+of fixed size, so a store can be larger than RAM. Single-source and
+point-to-point searches can read the store through its cursors; whole-graph
+algorithms run over a CSR projection of the store held in RAM, or, for the
+semi-external BFS and PageRank of `search/extern`, over a memory-mapped
+csrfile export.
 
 ## Status
 
@@ -123,23 +128,12 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/store/csrfile` — mmap-backed Tier 2 CSR file format,
   writer, reader, `Reinterpret` zero-copy helper, deterministic
   fixture generator.
-- `github.com/FlavioCFOliveira/GoGraph/store/bulk` — high-throughput bulk loader bypassing
-  the WAL. Adjacency only: no labels, no properties, and its output is a Tier 2
-  csrfile rather than a store.
-- `github.com/FlavioCFOliveira/GoGraph/store/bulkimport` — offline bulk **import**: builds a
-  labelled property graph and publishes it as a store snapshot, so
-  `recovery.Open` reads it back with no WAL. Loads 20 000 nodes and 200 000 edges
-  in **0.28 s** of process wall clock (a 233 ms import phase, 0.86 M edges/s) —
-  see
-  [docs/benchmarks/bulk-import-2026-07-26.md](docs/benchmarks/bulk-import-2026-07-26.md)
-  and [docs/design-bulk-import.md](docs/design-bulk-import.md). For scale, the
-  Cypher write path loads comparable data (20 000 nodes / 199 941 edges in
-  `UNWIND` batches of 5 000) in **2.056 s**, measured in
-  [docs/benchmarks/threeway-durability-2026-07-27.md](docs/benchmarks/threeway-durability-2026-07-27.md)
-  — down from 35 m 10 s before `#2228` admitted the hash join for writing
-  statements. Those are two different harnesses, so treat them as two figures
-  rather than one ratio. The whole import is atomic; it is not a transaction, it
-  cannot be rolled back, and it requires an empty target directory.
+- `github.com/FlavioCFOliveira/GoGraph/store/bulk` — high-throughput bulk loading that
+  bypasses the transactional write path, in two forms: `bulk.Build` creates a
+  paged store in an empty directory from streams of nodes (keys, labels,
+  properties) and relationships (types, weights, properties), with indexes and
+  constraints, and is what `cmd/gograph-import` runs; `bulk.Loader` takes
+  adjacency only (no labels, no properties) and produces a Tier 2 csrfile.
 
 ### Cypher engine (`cypher/`)
 
@@ -181,85 +175,16 @@ Subsystem references: [docs/persistence.md](docs/persistence.md)
 · [docs/io.md](docs/io.md) (interchange formats)
 · [docs/algorithms.md](docs/algorithms.md) (algorithms catalogue)
 · [docs/cypher.md](docs/cypher.md) (Cypher engine)
-· [docs/bolt.md](docs/bolt.md) (Bolt server).
+· [docs/bolt.md](docs/bolt.md) (Bolt server)
+· [docs/migration-v1.md](docs/migration-v1.md) (migrating a previous-engine store)
+· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM).
 
 ## Examples
 
-The `examples/` directory contains **37 runnable demonstrations**, numbered
-`01`–`37`. They are not part of the module — nothing in GoGraph imports them —
-they are exercise harnesses and usage simulators: each drives real features
-under realistic conditions and emits telemetry, and **every one can produce a
-pprof profile**. See [examples/README.md](examples/README.md) for the full
-categorized index with per-example links and run commands.
-
-### Basics
-
-- **01_basic** — Dijkstra on a small European routing graph.
-- **02_property_graph** — labels + typed properties + indexed query.
-- **03_advanced_algorithms** — BFS, Dijkstra, Brandes betweenness, and PageRank composed over one CSR snapshot.
-
-### Persistence and out-of-core
-
-- **04_persistence** — WAL transactions + recovery.
-- **05_out_of_core** — Tier 2 csrfile + mmap + semi-external PageRank.
-- **17_transactional_log** — WAL + background checkpointer + crash-recovery walk-through.
-- **18_oocore_pipeline** — CSV → CSR → csrfile → mmap → semi-external BFS + PageRank.
-- **21_typed_recovery** — generic `recovery.Open[N, W]` over an `(int64, float64)` graph with typed properties; round-trips through a v2 snapshot.
-
-### Cypher and Bolt
-
-- **22_cypher** — Cypher execution engine social-graph demo: label scan with `ORDER BY`, `WHERE` filter, relationship pattern, and `CREATE` — values printed in human-readable form.
-- **23_bolt_server** — Bolt v5 server round-trip: a real `neo4j-go-driver` v5 client runs a Cypher query over the wire, then the server shuts down cleanly with no goroutine leak.
-- **24_social_network_cli** — interactive CLI over a persistent LPG social network (WAL + recovery + Cypher queries).
-- **25_software_house_api** — multi-layer LPG REST API over a software-house domain (Code/Work/People entities).
-
-### Interchange
-
-- **06_csv_import** — CSV read / write + JSON Lines.
-- **07_graphml_roundtrip** — GraphML read / write + DOT.
-
-### Algorithms
-
-- **08_pagerank** — PageRank on a directed authority web, ranking pages from most to least important with distinct ranks.
-- **09_leiden** — community detection on two cliques + bridge.
-- **10_dimacs9_routing** — DIMACS 9 synthetic road network + a concrete Dijkstra SSSP query with a reconstructed shortest path.
-- **14_routing_alternatives** — Dijkstra, Yen k-shortest, and A\* with a coordinate-based Euclidean heuristic that expands fewer nodes for the same optimal cost.
-- **15_task_assignment** — Hungarian (cost-minimising) + Hopcroft-Karp (cardinality).
-- **16_centrality_analytics** — Brandes betweenness + label propagation.
-
-### Real-world recipes
-
-- **11_social_network** — labels + PageRank + Leiden + friend-of-friend recommendations.
-- **12_build_dependency** — topological sort + Tarjan SCC for circular-dependency detection.
-- **13_network_reliability** — Hopcroft-Tarjan SPOF analysis + max-flow with the limiting min-cut bottleneck, both over the same network.
-- **19_pattern_query** — multi-hop MATCH-style queries combining labels and property predicates.
-- **20_concurrent_reads** — multiple algorithms run concurrently over a shared immutable CSR.
-- **28_negative_weights** — negative-weight routing.
-- **29_all_pairs** — all-pairs shortest paths.
-- **30_min_spanning_tree** — minimum spanning tree as a least-cost backbone.
-- **32_euler** — Eulerian circuits for route inspection.
-
-### Concurrency, MVCC and isolation
-
-- **27_concurrent_txn** — concurrent transaction isolation, with a conserved-total oracle.
-- **33_generation_swap** — generation snapshot-swap on a read-mostly workload.
-- **35_mvcc_mixed_workload** — reader latency under a mixed OLTP-and-analytics workload.
-- **36_mvcc_snapshot_topology** — snapshot isolation on the topology dimension.
-- **37_mvcc_write_contention** — MVCC under concurrent **writers**.
-
-### Scale, observability and operations
-
-- **26_social_scale_bench** — social-network scale benchmark; the reference harness for planner and execution work.
-- **31_metrics_observability** — the `metrics` seam exported in Prometheus format.
-- **34_bolt_transactions** — Bolt transactions, writes, auth and TLS.
-
-Run any example with `go run ./examples/<NAME>/`, and `-h` to see its flags.
-Every example binds one identical profiling contract from
-`examples/internal/exprof`: **`-profile-dir`** writes `cpu.pprof` and
-`heap.pprof`, and **`-trace`** writes a `runtime/trace`. Both are **inert by
-default** — with neither flag set no profiler runs and not one byte reaches the
-example's output, which is what lets each example's regression test pin its
-deterministic output unedited. Flags beyond those two vary per example.
+The `examples/` directory and its example programs were removed in `678ffd0e`,
+during the switch to the paged storage engine; the module currently ships no
+example programs. The runnable `Example` functions in the packages' test files
+remain, for example in [`cypher/example_test.go`](cypher/example_test.go).
 
 ## Getting Started
 
@@ -319,8 +244,7 @@ The pipeline runs, in this order, `go mod tidy`, `gofmt`, `go vet`,
 `go build`, `govulncheck`,
 `golangci-lint run`, and then the three test phases — the
 uninstrumented phase, the serial timing phase, and the short test
-layer under the race detector (`go test -race` over every package except
-`./examples/...`, which `make test-examples` runs deliberately). The order is
+layer under the race detector (`go test -race` over every package). The order is
 deliberate: every check that concludes in seconds runs before any test
 phase, so a lint or vet failure costs seconds rather than the whole
 suite, and the module suite runs **exactly once**. It must be green
@@ -538,8 +462,7 @@ store/txn                 — transactions (Begin/Commit/Rollback); writers run 
 store/checkpoint          — background WAL → snapshot folder goroutine
 store/recovery            — snapshot + WAL replay on open
 store/csrfile             — mmap'd Tier 2 CSR file format (versioned, 64-byte aligned)
-store/bulk                — high-throughput bulk ingestion bypassing the WAL (adjacency only)
-store/bulkimport          — offline import: labelled property graph → published store snapshot
+store/bulk                — bulk loading: bulk.Build → paged store; bulk.Loader → Tier 2 csrfile
 
 cypher/                   — openCypher parser, planner and execution engine; snapshot-isolated
                             read transactions, lock-free write transactions, Session (RYOW)
@@ -557,7 +480,7 @@ bolt/server               — TCP server for neo4j-go-driver v5 / cypher-shell; 
 ds/                       — supporting data structures (Union-Find, ...)
 metrics/                  — public observability seam (SetBackend, counters, gauges, latency)
 
-cmd/gograph-import        — offline CSV → store importer (see store/bulkimport)
+cmd/gograph-import        — offline CSV → paged store importer (store/bulk.Build)
 
 bench/ldbc                — LDBC SNB SF1 / SF10 benchmark harness
 bench/dimacs9             — DIMACS 9 USA-road SSSP benchmark
@@ -580,26 +503,63 @@ internal/goldens          — golden-file assertion helper with -update and atom
 See [docs/test-battery.md](docs/test-battery.md) for the production-readiness
 test battery guide and the add-new-shape recipe.
 
-examples/                 — 37 runnable example programs, each pprof-able (see "Examples")
 ```
 
 ## Labelled Property Graph + Query Example
 
+The same code runs as `Example_labelledPropertyGraph` in
+[`cypher/example_test.go`](cypher/example_test.go), so `go test ./cypher`
+compiles it and checks its output.
+
 ```go
-g := lpg.New[string, int64](adjlist.Config{})
-g.SetNodeLabel("alice", "Person")
-g.SetNodeLabel("alice", "Admin")
-g.SetNodeProperty("alice", "age", lpg.Int64Value(30))
-g.AddEdge("alice", "bob", 1)
+package main
 
-c := csr.BuildFromAdjList(g.AdjList())
-e := query.New(g, c)
+import (
+	"context"
+	"fmt"
 
-for _, n := range e.Match().Vertex(
-    query.WithLabel[string, int64]("Admin"),
-    query.WithProperty[string, int64]("age", lpg.Int64Value(30)),
-).Collect() {
-    fmt.Println(n)
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+)
+
+func main() {
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
+
+	for _, err := range []error{
+		g.SetNodeLabel("alice", "Person"),
+		g.SetNodeLabel("alice", "Admin"),
+		g.SetNodeProperty("alice", "age", lpg.Int64Value(30)),
+		g.SetNodeLabel("bob", "Person"),
+		g.AddEdgeLabeled("alice", "bob", 1, "KNOWS"),
+	} {
+		if err != nil {
+			fmt.Println("error:", err)
+			return
+		}
+	}
+
+	eng := cypher.NewEngine(g)
+	res, err := eng.Run(context.Background(),
+		"MATCH (a:Admin {age: 30})-[:KNOWS]->(b:Person) RETURN a.age AS age, count(b) AS friends", nil)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer res.Close()
+	for res.Next() {
+		rec := res.Record()
+		fmt.Println("age:", rec["age"], "friends:", rec["friends"])
+	}
+	if err := res.Err(); err != nil {
+		fmt.Println("error:", err)
+	}
+	// Output: age: 30 friends: 1
 }
 ```
 

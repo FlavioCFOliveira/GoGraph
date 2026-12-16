@@ -8,8 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countOperator reports how many nodes of the rendered plan name the given
@@ -171,7 +170,7 @@ func TestProjectElision_ResultsAreUnchanged(t *testing.T) {
 // them in a different order.
 func seedRelated(t *testing.T, n int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	for i := 0; i < n; i++ {
 		mustRun(t, eng, fmt.Sprintf("CREATE (:P {name: 'p%d', age: %d})", i, i))

@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -33,11 +33,12 @@ func TestTopologicalSort_Tournament(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.TransitiveTournament(n).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("TransitiveTournament(%d).Build: %v", n, err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a)
+			a := lpgtest.Project(t, g)
+			c := a.CSR
 
 			order, err := TopologicalSort(c)
 			if err != nil {
@@ -51,7 +52,7 @@ func TestTopologicalSort_Tournament(t *testing.T) {
 			// The only valid linearisation of the transitive tournament
 			// is [0, 1, ..., n-1].  Resolve each NodeID back to its
 			// user key and verify the key sequence is the identity.
-			mapper := a.Mapper()
+			mapper := a
 			for i, nodeID := range order {
 				key, ok := mapper.Resolve(nodeID)
 				if !ok {

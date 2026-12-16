@@ -1,8 +1,7 @@
 package cypher
 
-// plan_reuse_3328_test.go — regression gates for rmp #3328 (the reverse→forward
-// position table built once per cached CSR pair, not once per execution) and
-// rmp #3329 (a cached point lookup resolves its covering index and its fused
+// plan_reuse_3328_test.go — regression gates for rmp #3328 (the answers of
+// repeated reverse traversals) and rmp #3329 (a cached point lookup resolves its covering index and its fused
 // bind program once, not once per execution).
 //
 // Layer: short.
@@ -15,10 +14,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // reuseRows runs q with params on e and returns its rows rendered and sorted.
@@ -58,7 +55,7 @@ func keyRows(keys ...string) string {
 // :T leaves per child, each classified by one :C node, and returns its engine.
 func revToFwdTreeEngine(t *testing.T) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	runWrite(t, e, `CREATE (:T {code: 'root'})`)
 	runWrite(t, e, `MATCH (r:T {code: 'root'}) UNWIND range(0, 2) AS i CREATE (:T {code: 'm' + toString(i)})-[:PARENT]->(r)`)
 	runWrite(t, e, `MATCH (m:T) WHERE m.code STARTS WITH 'm' UNWIND range(0, 2) AS j
@@ -68,12 +65,10 @@ func revToFwdTreeEngine(t *testing.T) *Engine {
 
 const revToFwdVLEQuery = `MATCH (r:T {code: $code})<-[:PARENT*0..3]-(:T)<-[:CLASSIFIED_AS]-(c:C) RETURN c.k AS k`
 
-// TestRevToFwdShared_BuiltOncePerPair pins rmp #3328's acceptance criteria:
-// repeated executions of reverse-traversing searches over an unchanged graph
-// build the reverse→forward table ONCE — variable-length expand and shortestPath
-// alike — and a write that yields a new pair rebuilds it, with the new topology
-// in the answer.
-func TestRevToFwdShared_BuiltOncePerPair(t *testing.T) {
+// TestReverseVLE_RepeatedExecutionsAndWrite pins the answers of rmp #3328's
+// shape: repeated executions of a reverse variable-length search over an
+// unchanged graph answer alike, and a topology write is in the next answer.
+func TestReverseVLE_RepeatedExecutionsAndWrite(t *testing.T) {
 	e := revToFwdTreeEngine(t)
 	root := map[string]expr.Value{"code": expr.StringValue("root")}
 	wantRoot := keyRows("m0_0", "m0_1", "m0_2", "m1_0", "m1_1", "m1_2", "m2_0", "m2_1", "m2_2")
@@ -85,24 +80,17 @@ func TestRevToFwdShared_BuiltOncePerPair(t *testing.T) {
 	if got := reuseRows(t, e, revToFwdVLEQuery, map[string]expr.Value{"code": expr.StringValue("m1")}); got != keyRows("m1_0", "m1_1", "m1_2") {
 		t.Fatalf("m1: got\n%s", got)
 	}
-	if n := e.csrPairCache.revToFwdBuilds.Load(); n != 1 {
-		t.Fatalf("%d reverse→forward table builds over repeated executions on one pair, want 1", n)
-	}
 
-	// A new edge is a new pair: the table must be rebuilt for it, and the answer
-	// must include the new arc.
+	// The answer must include a new arc.
 	runWrite(t, e, `MATCH (m:T {code: 'm0'}) CREATE (:C {k: 'new'})-[:CLASSIFIED_AS]->(:T {code: 'm0_9'})-[:PARENT]->(m)`)
 	if got := reuseRows(t, e, revToFwdVLEQuery, map[string]expr.Value{"code": expr.StringValue("m0")}); got != keyRows("m0_0", "m0_1", "m0_2", "new") {
 		t.Fatalf("after write: got\n%s", got)
 	}
-	if n := e.csrPairCache.revToFwdBuilds.Load(); n != 2 {
-		t.Fatalf("%d table builds after a topology write, want 2 (one per pair)", n)
-	}
 }
 
-// TestRevToFwdShared_ShortestPathUsesTheSharedTable pins the shortestPath wiring
-// of rmp #3328: repeated reverse shortestPath executions build the table once.
-func TestRevToFwdShared_ShortestPathUsesTheSharedTable(t *testing.T) {
+// TestReverseShortestPath_RepeatedExecutions pins the answers of repeated
+// reverse shortestPath and allShortestPaths executions (rmp #3328's shape).
+func TestReverseShortestPath_RepeatedExecutions(t *testing.T) {
 	e := revToFwdTreeEngine(t)
 	const sp = `MATCH (a:C {k: 'm2_1'}), (r:T {code: 'root'}) MATCH p = shortestPath((r)<-[*]-(a)) RETURN length(p) AS n`
 	const allSP = `MATCH (a:C {k: 'm2_1'}), (r:T {code: 'root'}) MATCH p = allShortestPaths((r)<-[*]-(a)) RETURN length(p) AS n`
@@ -114,21 +102,12 @@ func TestRevToFwdShared_ShortestPathUsesTheSharedTable(t *testing.T) {
 			t.Fatalf("allShortestPaths: got %q, want %q", got, "3|")
 		}
 	}
-	if n := e.csrPairCache.revToFwdBuilds.Load(); n != 1 {
-		t.Fatalf("%d table builds over repeated reverse shortest-path executions, want 1", n)
-	}
 }
 
-// TestRevToFwdShared_ConcurrentFirstUseBuildsOnce pins the cold-burst bound: many
-// readers asking for the table of one cached pair at once share one build.
-func TestRevToFwdShared_ConcurrentFirstUseBuildsOnce(t *testing.T) {
+// TestReverseVLE_ConcurrentFirstUse runs a cold burst of concurrent reverse
+// variable-length searches and checks every answer.
+func TestReverseVLE_ConcurrentFirstUse(t *testing.T) {
 	e := revToFwdTreeEngine(t)
-	// Cache the pair first, with a forward-only traversal that builds no table, so
-	// every reader below resolves the SAME pair and only the table is cold.
-	_ = reuseRows(t, e, `MATCH (c:C)-[:CLASSIFIED_AS]->(x) RETURN count(x) AS n`, nil)
-	if n := e.csrPairCache.revToFwdBuilds.Load(); n != 0 {
-		t.Fatalf("fixture: a forward-only query built %d tables", n)
-	}
 	const workers = 8
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
@@ -160,35 +139,6 @@ func TestRevToFwdShared_ConcurrentFirstUseBuildsOnce(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	if n := e.csrPairCache.revToFwdBuilds.Load(); n != 1 {
-		t.Fatalf("%d table builds for %d concurrent readers of one pair, want 1", n, workers)
-	}
-}
-
-// TestRevToFwdFor_ServesOnlyTheCachedPair pins the identity rule: the cache never
-// hands a table to a pair it does not hold, and the table it hands is exactly the
-// one an operator would build itself.
-func TestRevToFwdFor_ServesOnlyTheCachedPair(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	e := NewEngine(g)
-	runWrite(t, e, `CREATE (:A)-[:R]->(:B)<-[:R]-(:A)`)
-	f, r := csrPairCached(e.csrPairCache, g.ReadAt(nil))
-	other, otherRev := csrPairFromGraph(g.ReadAt(nil))
-	if got := e.csrPairCache.revToFwdFor(other, otherRev); got != nil {
-		t.Fatal("a pair the cache does not hold was served a table")
-	}
-	if got := e.csrPairCache.revToFwdFor(f, otherRev); got != nil {
-		t.Fatal("a mixed pair was served a table")
-	}
-	var nilCache *csrPairCache
-	if got := nilCache.revToFwdFor(f, r); got != nil {
-		t.Fatal("a nil cache served a table")
-	}
-	got := e.csrPairCache.revToFwdFor(f, r)
-	want := exec.BuildRevToFwd(f, r)
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("shared table %v, want %v", got, want)
-	}
 }
 
 // pointLookupEngine returns an engine over a graph of :Contract nodes whose key is
@@ -198,7 +148,7 @@ func TestRevToFwdFor_ServesOnlyTheCachedPair(t *testing.T) {
 // not cleared and only the catalog epoch can invalidate its memo.
 func pointLookupEngine(t *testing.T) (e, ddl *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e = NewEngine(g)
 	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	ddl = NewEngine(g)
@@ -259,7 +209,7 @@ func TestCoveringHashIndexes_ResolvedOncePerCatalogEpoch(t *testing.T) {
 	// the scan before the seek is tried, so the stored list is not re-resolved;
 	// what matters is that it is filed under a superseded epoch, so no execution
 	// can be served it.
-	if _, epoch := hashSeekList(t, memo, "Contract", "contractId"); epoch == e.g.IndexManager().CatalogEpoch() {
+	if _, epoch := hashSeekList(t, memo, "Contract", "contractId"); epoch == e.idxMgr.CatalogEpoch() {
 		t.Fatal("after DROP INDEX: the list naming the dropped index is still filed under the current epoch")
 	}
 
@@ -268,9 +218,9 @@ func TestCoveringHashIndexes_ResolvedOncePerCatalogEpoch(t *testing.T) {
 		t.Fatalf("after CREATE INDEX: got %q, want %q", got, want(9))
 	}
 	subs, epoch := hashSeekList(t, memo, "Contract", "contractId")
-	if len(subs) != 1 || epoch != e.g.IndexManager().CatalogEpoch() {
+	if len(subs) != 1 || epoch != e.idxMgr.CatalogEpoch() {
 		t.Fatalf("after CREATE INDEX: %d covering indexes listed at epoch %d (current %d), want 1 at the current epoch",
-			len(subs), epoch, e.g.IndexManager().CatalogEpoch())
+			len(subs), epoch, e.idxMgr.CatalogEpoch())
 	}
 	if walks := memo.hashSeekWalks.Load(); walks != 2 {
 		t.Fatalf("%d catalog walks, want 2 (one per catalog epoch at which the seek was tried)", walks)
@@ -284,7 +234,7 @@ func TestCoveringHashIndexes_ResolvedOncePerCatalogEpoch(t *testing.T) {
 	if got := reuseRows(t, e, pointLookupQuery, param(42)); got != want(42) {
 		t.Fatalf("after dropping the listed index: got %q, want %q", got, want(42))
 	}
-	survivor, err := e.g.IndexManager().GetIndex("pb_contract_id3")
+	survivor, err := e.idxMgr.GetIndex("pb_contract_id3")
 	if err != nil {
 		t.Fatal(err)
 	}

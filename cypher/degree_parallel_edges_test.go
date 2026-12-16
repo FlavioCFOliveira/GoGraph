@@ -4,9 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // This file is the regression gate for rmp #2241: the typed degree rewrite
@@ -29,8 +28,7 @@ import (
 // node — so every entry is a parallel edge of the pair.
 func parallelFixture(t *testing.T, spec ...string) (*lpg.Graph[string, float64], *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, "CREATE (:P {id: 0})")
 	mustRun(t, eng, "CREATE (:P:Q {id: 1})")

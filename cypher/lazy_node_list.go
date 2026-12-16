@@ -74,33 +74,17 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// listNodeResolver is the [expr.DetachedNodeResolver] of the lazy nodes a
-// collect(n) list holds: [lazyNodeResolver] for single reads, and the whole node
-// as [upgradeNodeIDToValue] builds it. Safe for concurrent use.
-type listNodeResolver struct {
-	g *lpg.ReadView[string, float64]
+// pagedListNodeResolver is [listNodeResolver] on the paged engine (task 3456):
+// single reads through [pagedNodeResolver], the whole node as
+// [pagedUpgradeNodeID] builds it, all at the statement's snapshot. Safe for
+// concurrent use.
+type pagedListNodeResolver struct {
+	pagedNodeResolver
 }
 
-// NodeProperty implements [expr.NodeResolver].
-func (r listNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool) {
-	return lazyNodeResolver(r).NodeProperty(id, key)
-}
-
-// NodeDateProperty implements the evaluator's unboxed Date read, as
-// [lazyNodeResolver.NodeDateProperty] does.
-func (r listNodeResolver) NodeDateProperty(id uint64, key string) (days int64, isDate, present bool) {
-	return lazyNodeResolver(r).NodeDateProperty(id, key)
-}
-
-// HasNodeLabel implements [expr.NodeResolver].
-func (r listNodeResolver) HasNodeLabel(id uint64, label string) bool {
-	return lazyNodeResolver(r).HasNodeLabel(id, label)
-}
-
-// MaterializeNode implements [expr.NodeMaterializer] with the build collect(n)
-// performed before rmp #3339.
-func (r listNodeResolver) MaterializeNode(id uint64) (expr.NodeValue, bool) {
-	nv, ok := upgradeNodeIDToValue(expr.IntegerValue(int64(id)), r.g).(expr.NodeValue)
+// MaterializeNode implements [expr.NodeMaterializer].
+func (r pagedListNodeResolver) MaterializeNode(id uint64) (expr.NodeValue, bool) {
+	nv, ok := pagedUpgradeNodeID(r.ps, expr.IntegerValue(int64(id))).(expr.NodeValue)
 	return nv, ok
 }
 
@@ -134,15 +118,15 @@ func newLazyCollectArgEval(
 		return nil
 	}
 	ref, _ := newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
-	var res expr.DetachedNodeResolver = listNodeResolver{g: g}
-	mapper := g.AdjList().Mapper()
+	ps := pagedOf(g)
+	res := pagedListNodeResolver{pagedNodeResolver{ps: ps}}
 	return func(row exec.Row) (expr.Value, error) {
 		cell, err := ref(row)
 		if err != nil {
 			return nil, err
 		}
 		iv, isID := cell.(expr.IntegerValue)
-		if !isID || !mapper.Exists(graph.NodeID(iv)) {
+		if !isID || iv < 0 || !pagedNodeExists(ps, graph.NodeID(iv)) {
 			// The identity gate of upgradeNodeIDToValue: a value that names no
 			// node is collected as it is.
 			return cell, nil

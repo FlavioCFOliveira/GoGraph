@@ -21,8 +21,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // q079Query is Portal BASE Q079, verbatim.
@@ -46,7 +46,7 @@ LIMIT 100`
 // pattern closes triangles.
 func q079TriangleGraph(tb testing.TB, entities, buyers, contracts, cpvs int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)

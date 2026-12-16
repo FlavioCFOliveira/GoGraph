@@ -35,8 +35,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // iiSmallPop is BELOW rangeSeekMinLabelPopulation, so every conjunct over
@@ -54,7 +54,7 @@ const iiSmallPop = 32
 // the floor and not merely by a missing index.
 func iiSmallLabelFixture(tb testing.TB) (*lpg.Graph[string, float64], *Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < iiSmallPop; i++ {
 		key := fmt.Sprintf("m%06d", i)
 		if err := g.AddNode(key); err != nil {
@@ -190,7 +190,7 @@ func TestIndexIntersect_EngagementVerdictsAreStable(t *testing.T) {
 // #2266 hoisted ahead of the counting. Hoisting a check changes WHEN a verdict is
 // reached; this asserts it did not change WHAT the verdict is.
 func TestIndexIntersect_SmallLabelNeverComposes(t *testing.T) {
-	g, eng := iiSmallLabelFixture(t)
+	_, eng := iiSmallLabelFixture(t)
 
 	const q = `MATCH (n:Small) WHERE n.a < 60 AND n.b < 60 RETURN n.a AS a`
 	before := indexIntersectBuildCount.Load()
@@ -215,7 +215,7 @@ func TestIndexIntersect_SmallLabelNeverComposes(t *testing.T) {
 	// Each CREATE INDEX registers a string btree AND its unified numeric companion
 	// (#1652), so two DDL statements yield four subscribers. Both properties hold
 	// integers, so it is the *_num companions that a conjunct here would probe.
-	got := g.IndexManager().ListIndexes()
+	got := eng.idxMgr.ListIndexes()
 	for _, want := range []string{"small_a_btree_num", "small_b_btree_num"} {
 		found := false
 		for _, name := range got {

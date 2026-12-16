@@ -13,8 +13,8 @@ package cypher_test
 //     Apply rebase shifted the path's legacy list column but not the segment
 //     columns the decoder reads.
 //
-// Every case runs on a Cypher-created graph and on the same graph bulk-imported
-// through store/bulkimport, and is checked against the value the same pattern
+// Every case runs on a Cypher-created graph and on the same graph built by
+// store/bulk.Build (rmp #3532), and is checked against the value the same pattern
 // yields with no projection boundary in front of it.
 //
 // Layer: short.
@@ -27,7 +27,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // The fixture: an undirected-reachable chain a <-R- x -R-> b <-R- y -R-> c
@@ -40,33 +40,24 @@ const create3311 = "CREATE (a:E {k:'a'}), (b:E {k:'b'}), (c:E {k:'c'}), (x:C {k:
 
 func engines3311(t *testing.T) map[string]*cypher.Engine {
 	t.Helper()
-	cy := newEngine3040()
-	mustRun3040(t, cy, create3311)
+	cy := cypher.NewEngine(lpgtest.StringFloat64(t))
+	portDMustRun(t, cy, create3311)
 
-	b := bulkimport.New[float64](bulkimport.Options{})
-	nodes := make([]bulkimport.Node, 0, 9)
+	nodes := make([]portDBulkNode, 0, 9)
 	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g"} {
-		nodes = append(nodes, bulkimport.Node{Key: k, Labels: []string{"E"}, Properties: map[string]lpg.PropertyValue{"k": lpg.StringValue(k)}})
+		nodes = append(nodes, portDBulkNode{Key: k, Labels: []string{"E"}, Props: map[string]lpg.PropertyValue{"k": lpg.StringValue(k)}})
 	}
 	for _, k := range []string{"x", "y"} {
-		nodes = append(nodes, bulkimport.Node{Key: k, Labels: []string{"C"}, Properties: map[string]lpg.PropertyValue{"k": lpg.StringValue(k)}})
+		nodes = append(nodes, portDBulkNode{Key: k, Labels: []string{"C"}, Props: map[string]lpg.PropertyValue{"k": lpg.StringValue(k)}})
 	}
-	if err := b.AddNodes(nodes); err != nil {
-		t.Fatalf("AddNodes: %v", err)
+	rel := func(s, d, typ string, i int64) portDBulkRel {
+		return portDBulkRel{Src: s, Dst: d, Type: typ, Props: map[string]lpg.PropertyValue{"i": lpg.Int64Value(i)}}
 	}
-	edge := func(s, d, typ string, i int64) bulkimport.Edge[float64] {
-		return bulkimport.Edge[float64]{Src: s, Dst: d, Type: typ, Properties: map[string]lpg.PropertyValue{"i": lpg.Int64Value(i)}}
-	}
-	if err := b.AddEdges([]bulkimport.Edge[float64]{
-		edge("x", "a", "R", 1), edge("x", "b", "R", 2), edge("y", "b", "R", 3), edge("y", "c", "R", 4),
-		edge("d", "e", "S", 10), edge("e", "f", "S", 11), edge("f", "g", "S", 12),
-	}); err != nil {
-		t.Fatalf("AddEdges: %v", err)
-	}
-	if _, err := b.Finish(); err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	return map[string]*cypher.Engine{"cypher": cy, "bulk": cypher.NewEngine(b.Graph())}
+	bulkEng := portDBulkStore(t, nodes, []portDBulkRel{
+		rel("x", "a", "R", 1), rel("x", "b", "R", 2), rel("y", "b", "R", 3), rel("y", "c", "R", 4),
+		rel("d", "e", "S", 10), rel("e", "f", "S", 11), rel("f", "g", "S", 12),
+	})
+	return map[string]*cypher.Engine{"cypher": cy, "bulk": bulkEng}
 }
 
 // tail3311 is the projection every query ends with. It exposes the path, its
@@ -79,7 +70,7 @@ const tail3311 = " RETURN p, length(p) AS l, size(nodes(p)) AS n, " +
 // relationships(p).
 func paths3311(t *testing.T, eng *cypher.Engine, q string) []string {
 	t.Helper()
-	_, rows := mustRun3040(t, eng, q)
+	rows := portDMustRun(t, eng, q)
 	out := make([]string, 0, len(rows))
 	for _, row := range rows {
 		pv, ok := row["p"].(expr.PathValue)
@@ -217,7 +208,7 @@ func TestVLENamedRelListAfterWith_3311(t *testing.T) {
 			"WITH 1 AS one MATCH (m:E {k:'a'})-[r:R*2]-(x:E)",
 		} {
 			full := q + " RETURN [e IN r | [startNode(e).k, endNode(e).k, e.i]] AS rs"
-			_, rows := mustRun3040(t, eng, full)
+			rows := portDMustRun(t, eng, full)
 			if len(rows) != 1 {
 				t.Fatalf("%s: %q returned %d rows, want 1", name, full, len(rows))
 			}

@@ -1,5 +1,7 @@
 # Design: schema objects, relationship and bit-sliced indexes, hints, parallel publish (sprint 376)
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records a design that predates the paged engine. It was not re-verified against the current code. Since sprint 382 index and constraint definitions are versioned records of the SCHEMA tree and indexes are B+trees of index.bin (`store/index`; [`storage-format-v1.md`](storage-format-v1.md) §12.3, §12.6).
+
 Status: **design only, awaiting the user's decisions in §8**. No production code exists for any item below.
 
 Tasks: #2202 (property-type constraints), #2166 (relationship-property and edge-type index), #3200 (bit-sliced

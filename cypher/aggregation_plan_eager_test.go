@@ -27,15 +27,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newAggregationPlanEngine returns an engine with 5 :Person nodes whose ages
 // are 20, 25, 25, 30, 30 — giving two distinct age groups.
 func newAggregationPlanEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for i, age := range []int{20, 25, 25, 30, 30} {
 		q := fmt.Sprintf(`CREATE (:Person {name: 'p%d', age: %d})`, i, age)
@@ -116,13 +115,13 @@ func TestAggregationPlan_ExecutionCorrectness(t *testing.T) {
 // input row to carry a value CountAgg could never reject.
 //
 // Since rmp #2654 the BARE LABELLED case is claimed one level cheaper still, by
-// the labelled-count pushdown (exec.LabelCountScan), which reads the label
-// index's maintained cardinality in O(1) and does not visit a row at all —
+// the labelled-count pushdown — on the paged engine exec.PagedNodeCount, which
+// reads the durable count store and does not visit a row at all —
 // CountRows still visits every row, it only stops BUILDING them. The pushdown
 // used to be gated behind the morsel-parallel threshold, so on a 5-node fixture
 // CountRows won by default rather than on merit. Both subtests below are
 // asserted, so retargeting the labelled case cannot silently delete #2625's
-// coverage: the filtered case is a shape LabelCountScan must decline (the WHERE
+// coverage: the filtered case is a shape PagedNodeCount must decline (the WHERE
 // realises as a Selection above the scan) and CountRows must still serve.
 func TestAggregationPlan_GlobalAggregate(t *testing.T) {
 	t.Parallel()
@@ -136,9 +135,9 @@ func TestAggregationPlan_GlobalAggregate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain: %v", err)
 		}
-		if !strings.Contains(plan, "LabelCountScan") {
-			t.Errorf("bare labelled count(*) plan missing LabelCountScan: a constant-time "+
-				"index read is available for this shape and something claimed it first:\n%s", plan)
+		if !strings.Contains(plan, "PagedNodeCount") {
+			t.Errorf("bare labelled count(*) plan missing PagedNodeCount: a count-store "+
+				"read is available for this shape and something claimed it first:\n%s", plan)
 		}
 		if strings.Contains(plan, "EagerAggregation") {
 			t.Errorf("bare labelled count(*) still builds an aggregation the pushdown replaces:\n%s", plan)
@@ -167,8 +166,8 @@ func TestAggregationPlan_GlobalAggregate(t *testing.T) {
 		if !strings.Contains(plan, "CountRows") {
 			t.Errorf("filtered global count(*) plan missing CountRows:\n%s", plan)
 		}
-		if strings.Contains(plan, "LabelCountScan") {
-			t.Errorf("filtered global count(*) used LabelCountScan, which would count the "+
+		if strings.Contains(plan, "PagedNodeCount") {
+			t.Errorf("filtered global count(*) used PagedNodeCount, which would count the "+
 				"whole label and ignore the WHERE:\n%s", plan)
 		}
 		if strings.Contains(plan, "EagerAggregation") {

@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"context"
 	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -9,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // Recognising a key SET and serving it with one seek (task #2183).
@@ -87,9 +89,9 @@ import (
 // ok is false whenever the rewrite does not apply, which the caller treats as
 // "build the child scan instead". An over-budget key set is one such case, not an
 // error: the scan is the correct and cheaper answer.
-// bopts supplies the rmp #2814 conditions the key-set seek shares with the
-// single-key seek it sits behind: the DisableIndexSeek kill switch and the
-// transaction's pending-index-delta. A nil bopts declines, exactly as in
+// bopts supplies the rmp #2814 condition the key-set seek shares with the
+// single-key seek it sits behind: the DisableIndexSeek kill switch. A nil
+// bopts declines, exactly as in
 // [tryBuildIndexSeekFromSelection] and for the same reason.
 func tryBuildIndexSeekSetFromSelection(
 	sel *ir.Selection,
@@ -180,19 +182,13 @@ func tryBuildIndexSeekSetFromSelection(
 		// The labels the subsumed leaf carried must still qualify every candidate
 		// (rmp #2423); a set seek that cannot verify them declines, exactly as the
 		// single-key seek does.
-		//
-		// On a snapshot-bound build the guard checks the labels, and also proves
-		// after the probes that the index described the reader's snapshot,
-		// answering from that snapshot when it cannot (rmp #2937).
 		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
-		if !guard.snapshotBound() {
-			admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
-			if !canVerify {
-				return nil, false
-			}
-			guard.admit = admit
+		admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
+		if !canVerify {
+			return nil, false
 		}
-		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard, bopts.pendingIdx); ok {
+		guard.admit = admit
+		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard); ok {
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true
 		}
@@ -244,21 +240,10 @@ const maxSeekSetDisjuncts = 1 << 20
 // This is the plan-time half of the gate; [exec.NodeByIndexSeekSet] enforces the
 // budget itself once the exact count is known.
 func seekSetBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
-	lid, err := g.Registry().Intern(label)
-	if err != nil {
-		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
-		// and no seek can win (rmp #2748).
-		return 0, false
-	}
-	nLabel := g.NodeIndex().Count(uint32(lid))
-	if nLabel < rangeSeekMinLabelPopulation {
-		return 0, false
-	}
-	budget := uint64(float64(nLabel) * rangeSeekMaxSelectivity)
-	if budget == 0 {
-		return 0, false
-	}
-	return budget, true
+	ps := pagedOf(g)
+	// Paged engine (task 3456): the population is the durable N(label)
+	// counter; a declined counter declines the seek (a cost decision).
+	return pagedLabelBudget(ps, label)
 }
 
 // buildSeekSetOperator finds a hash index covering (label, propKey) and builds the
@@ -278,15 +263,7 @@ func buildSeekSetOperator(
 	nodeVar string,
 	schema map[string]int,
 	guard *hashSeekGuard,
-	pending *pendingIndexDelta,
 ) (exec.Operator, bool) {
-	// The transaction has already moved this coordinate in the graph without the
-	// index being told (rmp #2814). The key-set seek keeps only the label residual,
-	// exactly as the single-key seek does, so a stale posting list is a stale
-	// answer; decline and let the scan+filter read the writer view.
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
 	for _, name := range idxMgr.ListIndexes() {
 		sub, err := idxMgr.GetIndex(name)
 		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
@@ -295,6 +272,18 @@ func buildSeekSetOperator(
 		sl, isStr := sub.(hashStringLookup)
 		if !isStr {
 			continue
+		}
+		if ps := guard.snap.paged; ps != nil && guard.label != "" && guard.key != "" {
+			// Paged engine (task 3456): the catalogue entry decides the plan shape;
+			// the merged posting count is the paged index's, at the reader's
+			// snapshot, and an index the paged store has not registered declines.
+			if !pagedPostingCountWithinBudget(ps, guard.label, guard.key, keys, budget) {
+				return nil, false
+			}
+			// The paged index rechecks the label and every leaf label per
+			// candidate (task 3455); no proof, no admit closure.
+			schema[nodeVar] = schemaWidth(schema)
+			return newPagedSeekSet(keys, budget, guard), true
 		}
 		card, hasCard := sub.(hashStringCardinality)
 		if !hasCard {
@@ -309,15 +298,60 @@ func buildSeekSetOperator(
 			return nil, false
 		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
-		if guard.snapshotBound() {
-			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
-		} else {
-			op.Admitting(guard.admit)
-		}
+		op.Admitting(guard.admit)
 		schema[nodeVar] = schemaWidth(schema)
 		return op, true
 	}
 	return nil, false
+}
+
+// pagedPostingCountWithinBudget is [mergedPostingCountWithinBudget] on the
+// paged engine: the exact count of each distinct string key is the paged node
+// index's equality count on (label, prop) at the reader's snapshot, every
+// candidate rechecked (D9a), and the running total stops past budget. The
+// keys are on one property, so their counts are disjoint and the sum is the
+// merged result's exact size. A read failure, or an index the paged store has
+// not registered, declines the seek — a cost decision, never a correctness
+// one: the scan answers instead.
+func pagedPostingCountWithinBudget(ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {
+	ctx := context.Background()
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	var total uint64
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		sv, isStr := k.(expr.StringValue)
+		if !isStr {
+			continue
+		}
+		s := string(sv)
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		b := &sindex.Bound{Value: lpg.StringValue(s)}
+		n, exact, err := idx.CountRange(ctx, b, b, budget-total)
+		if err != nil || !exact {
+			return false
+		}
+		total += n
+	}
+	return true
+}
+
+// pagedLabelBudget is the population half of the seek gates on the paged
+// engine: the durable N(label) counter at the reader's snapshot, the shared
+// population floor and selectivity ceiling applied. ok is false when the
+// counter declines (D24) or the label is too small for a seek to win.
+func pagedLabelBudget(ps exec.PagedSource, label string) (uint64, bool) {
+	n, exact := pagedNodeCount(context.Background(), ps, label)
+	if !exact || n < int64(rangeSeekMinLabelPopulation) {
+		return 0, false
+	}
+	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
+	if budget == 0 {
+		return 0, false
+	}
+	return budget, true
 }
 
 // mergedPostingCountWithinBudget sums the exact posting counts of the distinct
@@ -440,7 +474,7 @@ func seekClaimsHint(
 	g *lpg.ReadView[string, float64],
 ) bool {
 	// See the EXPLAIN-rendering note in [explainWithIndexesNode] for why this
-	// renderer passes indexSeekEnabled: true and a nil pending delta (rmp #2814).
+	// renderer passes indexSeekEnabled: true (rmp #2814).
 	renderOpts := &buildOpts{indexSeekEnabled: true}
 	if op, fired, err := tryBuildIndexSeekFromSelection(sel, params, make(map[string]int), idxMgr, labelSrcFromView(g), renderOpts); err == nil && fired && op != nil {
 		return true

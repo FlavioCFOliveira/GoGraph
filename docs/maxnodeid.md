@@ -1,124 +1,43 @@
-# NodeID packing, `MaxNodeID()`, and live-node enumeration
+# NodeID spaces, `MaxNodeID()`, and live-node enumeration
 
-This document explains the relationship between user-supplied node
-keys (the `N comparable` type parameter), the internal `graph.NodeID`
-space, and how analytical algorithms expose results in that space.
+A CSR (`graph/csr.CSR`) indexes its vertices by `graph.NodeID`. Two producers assign those ids differently, and neither assigns them densely from 0, so a CSR's id space has holes. Algorithms size their per-node buffers by `MaxNodeID()` and leave holes at a sentinel value.
 
-## How NodeIDs get assigned
+## Where NodeIDs come from
 
-`graph.Mapper[N]` interns user keys into compact `NodeID` values. To
-keep concurrent inserts contention-free, the mapper is sharded into
-**256 stripes** by the low 8 bits of a deterministic, deliberately
-unseeded FNV-1a hash of the key (`mapperShardFor`,
-`graph/mapper.go:502`; the hash is fixed so that shard placement is
-reproducible across processes). The shard index is encoded in the
-**low** byte of the resulting NodeID and the intra-shard index in the
-high bits (`packNodeID(shard, idx) = (idx << 8) | (shard & 0xFF)`,
-`graph/mapper.go:551`).
+| Producer | NodeID | Holes |
+|---|---|---|
+| Projection of a paged store (`graph/csr/storecsr.Build`; the `search` `…Store` functions; `csrfile.ExportFromStore`) | the store's node record id | id 0 (never allocated); ids of an extent its undo stream has not used (each stream takes 127 ids at a time, storage format §5.4), including those a crash or Close leaves unused; deleted nodes; nodes the filter drops |
+| `graph/adjlist.AdjList` builder (interchange readers, generators) through `graph.Mapper[N]` | `(idx << 8) \| shard`: 256 shards chosen by the low 8 bits of an unseeded FNV-1a hash of the key | every shard position below the fullest shard's count that its shard has not filled |
 
-A consequence: NodeIDs are *not* assigned densely starting at 0. The
-first interned key lands in some stripe — say stripe 17, position 0 —
-and gets `NodeID(17)`. The second goes to whichever stripe its hash
-routes to; a *second* key landing in stripe 17 takes position 1 and so
-gets `NodeID((1 << 8) | 17)` = `NodeID(273)`. After a handful of
-insertions the NodeID space is sparse.
+For a store projection, the offsets array has one entry per id up to the largest node id the snapshot holds, so `MaxNodeID()` is that id + 1 (`storecsr.Build`). For a Mapper-built CSR, `MaxNodeID()` is `256 × maxIntra`, where `maxIntra` is the largest number of slots any shard holds (`Mapper.MaxNodeID`).
 
-`graph.Mapper.MaxNodeID()` returns the smallest NodeID strictly
-greater than every NodeID actually assigned. It is computed as
-`packNodeID(255, maxIntra-1) + 1` (`graph/mapper.go:458`), where
-`maxIntra` is the largest number of keys any single shard holds, so it
-always equals **`256 × maxIntra`**. On a graph built from **5 unique
-keys** that hash to five distinct shards, `MaxNodeID()` is therefore
-**256**; it rises to 512 as soon as any one shard holds a second key.
-
-A NodeID `id` with `id < MaxNodeID()` is **not necessarily live** —
-it may be a "ghost slot" within a shard whose intervening positions
-were never filled.
+A NodeID `id < MaxNodeID()` is not necessarily a live node.
 
 ## What this means for algorithms
 
-Algorithms that allocate per-NodeID buffers (rank vectors, community
-ID slices, distance matrices) use `MaxNodeID()` as the buffer length.
-Ghost slots receive a sentinel value:
+Algorithms that allocate per-NodeID buffers use `MaxNodeID()` as the buffer length. Holes receive a sentinel:
 
-| Algorithm                                  | Output type                                   | Ghost-slot value |
-|--------------------------------------------|-----------------------------------------------|------------------|
-| `centrality.PageRank`                      | `[]float64`                                   | `0.0`            |
-| `centrality.PersonalisedPushPageRank`      | `[]float64`                                   | `0.0`            |
-| `extern.PageRank`                          | `[]float64`                                   | `0.0`            |
-| `community.Leiden.Community`               | `[]int`                                       | `-1`             |
-| `community.LabelPropagation.Community`     | `[]int`                                       | `-1`             |
-| `search.APSP.At(i, j)`                     | `(W, bool)`                                   | `(zero, false)`  |
+| Algorithm | Output type | Hole value |
+|---|---|---|
+| `centrality.PageRank` | `[]float64` | `0.0` |
+| `centrality.PersonalisedPushPageRank` | `[]float64` | `0.0` |
+| `extern.PageRank` | `[]float64` | `0.0` |
+| `community.Partition.Community` (Leiden, label propagation) | `[]int` | `-1` |
+| `search.APSP.At(i, j)` | `(W, bool)` | `(zero, false)` |
 
 ## Reading back live results
 
-Use `graph/csr.CSR.LiveMask`, `LiveNodes`, or `LiveCount` to
-enumerate only the NodeIDs that participate in at least one edge:
+`csr.CSR.LiveMask`, `LiveNodes` and `LiveCount` enumerate only the NodeIDs that participate in at least one edge:
 
 ```go
-mask := c.LiveMask()                                   // []bool of length MaxNodeID()
-for id, alive := range mask {
-    if !alive {
-        continue
-    }
-    fmt.Println(id, ranks[id])
+for _, id := range c.LiveNodes() { // sorted []graph.NodeID
+	fmt.Println(id, ranks[id])
 }
-```
-
-```go
-ids := c.LiveNodes()                                   // sorted []NodeID
-for _, id := range ids {
-    fmt.Println(id, p.Community[id])
-}
-```
-
-```go
-liveCount := c.LiveCount()                             // O(V+E) cardinality
-fmt.Printf("PageRank produced %d live ranks\n", liveCount)
 ```
 
 ## Translating back to user keys
 
-The user-key value associated with a live NodeID is recovered through
-the originating `Mapper`:
-
-```go
-mapper := adjlist.Mapper()
-for _, id := range c.LiveNodes() {
-    key, _ := mapper.Resolve(id)
-    fmt.Println(key, ranks[id])
-}
-```
-
-`Mapper.Resolve(id)` is a constant-time lookup; pre-allocating a
-`[]N` of length `LiveCount()` and filling it once is the
-recommended pattern when post-processing many algorithms over the
-same CSR.
-
-## Example walkthrough
-
-A 5-node directed cycle built via `int` keys:
-
-```go
-a := adjlist.New[int, struct{}](adjlist.Config{})
-for i := 0; i < 5; i++ {
-    a.AddEdge(i, (i+1)%5, struct{}{})
-}
-c := csr.BuildFromAdjList(a)
-ranks, _, _ := centrality.PageRank(c, centrality.DefaultPageRankOptions())
-```
-
-`c.MaxNodeID()` is **256** here (the 5 ints distribute into 5 different
-shards, each landing at position 0; MaxNodeID rounds to the top of the
-highest occupied shard).
-
-`len(ranks)` is **256**, but only **5** entries carry non-zero values.
-Reading `for i, r := range ranks { fmt.Println(i, r) }` prints 256
-lines, most of them `0.0`. To print the meaningful output, walk via
-`c.LiveNodes()` or the Mapper.
-
-This is *expected* behaviour, not a bug: it is the price of the
-allocation-free sharded Mapper. The
-`examples/08_pagerank`, `examples/09_leiden`,
-`examples/18_oocore_pipeline`, and `examples/20_concurrent_reads`
-programs all demonstrate the live-NodeID iteration pattern.
+| Producer | Key of a NodeID |
+|---|---|
+| Store projection | `graph.View.Nodes(ctx)` of the graph (`lpg.Graph.View`) yields `(NodeID, key)` for every node that exists at the view's instant and carries a user key, in ascending NodeID order |
+| Mapper-built CSR | `Mapper.Resolve(id)` |

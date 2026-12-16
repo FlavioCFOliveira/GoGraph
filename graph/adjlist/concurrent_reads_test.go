@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -22,10 +23,11 @@ func TestAdjList_ConcurrentReads_NeighboursIterator(t *testing.T) {
 
 	shape := shapegen.BarabasiAlbert(10000, 3, 42)
 	g, err := shape.Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
+	a := lpgtest.ToAdjList(t, g)
 
 	// Collect all user keys into a flat slice for O(1) random sampling.
 	var keys []int
@@ -79,10 +81,11 @@ func TestAdjList_ConcurrentReads_NeighboursIterator(t *testing.T) {
 func TestAdjList_ConcurrentReads_ZeroAllocs(t *testing.T) {
 	shape := shapegen.BarabasiAlbert(1000, 3, 42)
 	g, err := shape.Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
+	a := lpgtest.ToAdjList(t, g)
 
 	var keys []int
 	a.Mapper().Walk(func(_ graph.NodeID, k int) bool {

@@ -1,67 +1,29 @@
 package cypher_test
 
 // pattern_predicate_bulk_3310_test.go — rmp #3310: a typed pattern predicate
-// in WHERE answers from each relationship's own type, so a graph built by
-// store/bulkimport (whose relationships are typed by handle only, with an
-// empty label column) agrees with MATCH, EXISTS { } and a Cypher-built graph.
-// Before the fix the pattern evaluator gated every hop on the pair's
-// column-derived type union, so `WHERE (d)-[:P]->()` was false for every bulk
-// relationship and `NOT (d)-[:P]->()` true.
+// in WHERE answers from each relationship's own type, so a graph built by the
+// bulk builder agrees with MATCH, EXISTS { } and a Cypher-built graph. Before
+// the fix (on the old engine's bulk importer, whose relationships were typed by
+// handle only) `WHERE (d)-[:P]->()` was false for every bulk relationship and
+// `NOT (d)-[:P]->()` true. The bulk graph is now built by store/bulk.Build
+// (rmp #3532).
 //
 // Layer: short.
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// bulkEngine3310 bulk-imports nodes and edges and returns an engine over the
-// built graph, in memory or, with published set, over the store the builder
-// publishes and store.Open reopens.
-func bulkEngine3310(t *testing.T, nodes []bulkimport.Node, edges []bulkimport.Edge[float64], published bool) *cypher.Engine {
-	t.Helper()
-	b := bulkimport.New[float64](bulkimport.Options{})
-	if err := b.AddNodes(nodes); err != nil {
-		t.Fatalf("AddNodes: %v", err)
-	}
-	if err := b.AddEdges(edges); err != nil {
-		t.Fatalf("AddEdges: %v", err)
-	}
-	if _, err := b.Finish(); err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	if !published {
-		return cypher.NewEngine(b.Graph())
-	}
-	dir := filepath.Join(t.TempDir(), "store")
-	if _, err := bulkimport.Publish(context.Background(), dir, b); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	o, err := store.Open(dir, openedOptions())
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("store.Close: %v", err)
-		}
-	})
-	return cypher.NewEngineWithOpened(o)
-}
-
 // keyed3310 is a bulk node keyed and labelled as given, carrying its key as k.
-func keyed3310(key string, labels ...string) bulkimport.Node {
-	return bulkimport.Node{Key: key, Labels: labels, Properties: map[string]lpg.PropertyValue{"k": lpg.StringValue(key)}}
+func keyed3310(key string, labels ...string) portDBulkNode {
+	return portDBulkNode{Key: key, Labels: labels, Props: map[string]lpg.PropertyValue{"k": lpg.StringValue(key)}}
 }
 
 // column3310 runs q and returns its column r, sorted.
@@ -71,7 +33,7 @@ func column3310(t *testing.T, eng *cypher.Engine, q string) []string {
 	if err != nil {
 		t.Fatalf("%s: %v", q, err)
 	}
-	rows := collectProc(t, res)
+	rows := portDCollectStrings(t, res)
 	out := make([]string, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, row["r"])
@@ -86,27 +48,18 @@ func column3310(t *testing.T, eng *cypher.Engine, q string) []string {
 // Before the fix: [], [child root] and [] (verified against the unfixed code).
 func TestPatternPredicate_BulkTyped_3310(t *testing.T) {
 	t.Parallel()
-	nodes := []bulkimport.Node{keyed3310("child", "C"), keyed3310("root", "C")}
-	edges := []bulkimport.Edge[float64]{{Src: "child", Dst: "root", Type: "P"}}
-	for _, published := range []bool{false, true} {
-		name := "memory"
-		if published {
-			name = "published"
+	nodes := []portDBulkNode{keyed3310("child", "C"), keyed3310("root", "C")}
+	rels := []portDBulkRel{{Src: "child", Dst: "root", Type: "P"}}
+	eng := portDBulkStore(t, nodes, rels)
+	for _, c := range []struct{ q, want string }{
+		{`MATCH (d:C) WHERE (d)-[:P]->() RETURN d.k AS r`, "child"},
+		{`MATCH (d:C) WHERE NOT (d)-[:P]->() RETURN d.k AS r`, "root"},
+		{`MATCH (d:C) WHERE (d)<-[:P]-() RETURN d.k AS r`, "root"},
+		{`MATCH (d:C), (e:C) WHERE (d)-[:P]->(e) RETURN d.k + '>' + e.k AS r`, "child>root"},
+	} {
+		if got := strings.Join(column3310(t, eng, c.q), ","); got != c.want {
+			t.Errorf("%s = [%s], want [%s]", c.q, got, c.want)
 		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			eng := bulkEngine3310(t, nodes, edges, published)
-			for _, c := range []struct{ q, want string }{
-				{`MATCH (d:C) WHERE (d)-[:P]->() RETURN d.k AS r`, "child"},
-				{`MATCH (d:C) WHERE NOT (d)-[:P]->() RETURN d.k AS r`, "root"},
-				{`MATCH (d:C) WHERE (d)<-[:P]-() RETURN d.k AS r`, "root"},
-				{`MATCH (d:C), (e:C) WHERE (d)-[:P]->(e) RETURN d.k + '>' + e.k AS r`, "child>root"},
-			} {
-				if got := strings.Join(column3310(t, eng, c.q), ","); got != c.want {
-					t.Errorf("%s = [%s], want [%s]", c.q, got, c.want)
-				}
-			}
-		})
 	}
 }
 
@@ -114,10 +67,10 @@ func TestPatternPredicate_BulkTyped_3310(t *testing.T) {
 // two types (a→b :T and :U), a typed self-loop, an incoming edge, a two-hop
 // chain and an unlabelled node with no edge.
 var (
-	nodes3310 = []bulkimport.Node{
+	nodes3310 = []portDBulkNode{
 		keyed3310("a", "A"), keyed3310("b", "B"), keyed3310("c", "A"), keyed3310("d"),
 	}
-	edges3310 = []bulkimport.Edge[float64]{
+	edges3310 = []portDBulkRel{
 		{Src: "a", Dst: "b", Type: "T"}, {Src: "a", Dst: "b", Type: "U"},
 		{Src: "a", Dst: "c", Type: "U"}, {Src: "c", Dst: "c", Type: "T"},
 		{Src: "b", Dst: "a", Type: "T"},
@@ -150,13 +103,13 @@ var patterns3310 = []string{
 
 // TestPatternPredicate_BulkDifferential_3310 compares, for every pattern of
 // patterns3310, the bare pattern predicate and its negation with EXISTS { } on
-// a bulk-built graph (in memory and published), and requires the bulk answers
+// a bulk-built store, and requires the bulk answers
 // to equal the Cypher-built graph's. Before the fix every typed pattern
 // disagreed with EXISTS { } on the bulk graph.
 func TestPatternPredicate_BulkDifferential_3310(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	built := cypher.NewEngine(newProcTestGraph())
+	built := cypher.NewEngine(lpgtest.StringFloat64(t))
 	res, err := built.RunInTx(ctx, create3310, nil)
 	if err != nil {
 		t.Fatalf("CREATE: %v", err)
@@ -169,8 +122,7 @@ func TestPatternPredicate_BulkDifferential_3310(t *testing.T) {
 		eng  *cypher.Engine
 	}{
 		{"cypher", built},
-		{"bulk", bulkEngine3310(t, nodes3310, edges3310, false)},
-		{"bulk-published", bulkEngine3310(t, nodes3310, edges3310, true)},
+		{"bulk", portDBulkStore(t, nodes3310, edges3310)},
 	}
 	for _, p := range patterns3310 {
 		match, ret := `MATCH (x)`, `x.k`

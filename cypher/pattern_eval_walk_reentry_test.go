@@ -31,8 +31,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -44,7 +43,7 @@ const (
 
 func TestPatternEval_IncomingWalkDoesNotReenterMapper(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("h"); err != nil {
 		t.Fatalf("AddNode h: %v", err)
 	}
@@ -122,7 +121,10 @@ func TestPatternEval_IncomingWalkDoesNotReenterMapper(t *testing.T) {
 				default:
 				}
 				p := probes[i%len(probes)]
-				v, err := p.run(newPatternEvaluator(g.ReadAt(nil), 0))
+				// The paged engine reads only through a registered snapshot.
+				snap := g.BeginRead()
+				v, err := p.run(newPatternEvaluator(g.ReadAt(snap), 0))
+				g.EndRead(snap)
 				if err != nil {
 					errs <- fmt.Errorf("%s: %w", p.name, err)
 					return

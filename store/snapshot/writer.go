@@ -29,11 +29,6 @@ const (
 	componentBufMax = 1 << 20
 	// componentBufMin is the smallest staging buffer: bufio's own default.
 	componentBufMin = 4 << 10
-	// captureBufSize is the staging buffer for a component serialised into
-	// memory at capture time (captureComponent's bytes.Buffer). The destination
-	// is already a buffer, so a larger staging buffer saves no syscall: it
-	// only allocates. It was 1 MiB per component per checkpoint before #3083.
-	captureBufSize = componentBufMin
 )
 
 // componentBufSize returns the staging-buffer size for a file component whose
@@ -385,7 +380,7 @@ type CSRReadback struct {
 
 // CodecWeights reports whether this readback carries a codec-encoded,
 // variable-width weights section, which can only be decoded with a weight
-// codec ([ApplyCSRToGraphWithWeightCodec]).
+// codec (the deleted ApplyCSRToGraphWithWeightCodec).
 func (r *CSRReadback) CodecWeights() bool {
 	return r.HasWeights && r.WeightSize == weightSizeCodec
 }
@@ -457,7 +452,7 @@ func readCSRLimited(r io.Reader, maxBytes int64) (CSRReadback, error) {
 	// corruption error, never a fallthrough into one of the branches. Without
 	// this, an unknown width (3, 7, 100 — a single flipped bit in an 8 or a 4)
 	// silently took the dense path and mis-sliced the whole weights column,
-	// caught only later and only if ApplyCSRToGraph happened to be reached.
+	// caught only later and only if the deleted ApplyCSRToGraph happened to be reached.
 	//
 	// This mirrors Lucene, which does exactly this for its own sentinel-bearing
 	// header fields before acting on them: Lucene90DocValuesProducer.java
@@ -614,7 +609,7 @@ func weightsByteLen(wsize uint8, nE uint64, maxBytes int64, byteBudget uint64) (
 // WriteSnapshotCSR is the legacy high-level helper that lays a
 // snapshot directory containing a CSR-only manifest plus the CSR. It is
 // retained for backward compatibility: callers that also need LPG
-// label durability must use [WriteSnapshotFull], which also writes
+// label durability must use the deleted WriteSnapshotFull, which also writes
 // labels.bin and properties.bin. The manifest is stamped at
 // [ManifestVersion], like every manifest this build writes, so a build
 // that predates it refuses the directory. Atomic publication is

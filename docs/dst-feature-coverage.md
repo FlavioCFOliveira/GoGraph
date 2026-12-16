@@ -902,8 +902,8 @@ readings and so remains the stricter one.
 
 ### Cross-release testing reached the WAL and nothing else (rmp #2477)
 
-The cross-release harness (`internal/sim/crossrelease*.go`,
-`cmd/sim-xrelease-helper`) imported `store/wal`, `store/recovery` and
+The cross-release harness of `internal/sim`, since deleted with the previous
+storage engine (sprint 382, D561), imported `store/wal`, `store/recovery` and
 `store/txn` — grepping that path for `snapshot` returned nothing. A prior
 release therefore only ever handed the current code a **WAL**: no prior
 release's snapshot directory had ever been opened by current code, and no v1 or
@@ -2671,7 +2671,7 @@ battery, each clause separate because they fail for different reasons:
 |---|---|
 | `no-mutation:value` | the target slot through the path's own accessor |
 | `no-mutation:cross-accessor` | the columnar per-pair store through its SECOND public reader (`EdgeProperties` beside `GetEdgeProperty`) |
-| `no-mutation:population` | `AdjList().Order()` and `AdjList().Size()` |
+| `no-mutation:population` | `lpg.Graph.Order` and `lpg.Graph.Size` at the newest committed state (`simPopulation`, `internal/sim/lpggraph.go`) |
 | `no-mutation:key-interning` | whether the unregistered key entered `Graph.PropertyKeys()` |
 | `no-mutation:fused-edge` / `fused-endpoint` | whether the refused fused write inserted the edge or interned its fresh endpoint |
 

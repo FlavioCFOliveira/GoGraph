@@ -5,8 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildMotifFixture creates a hand-analysable motif graph in BOTH the engine
@@ -17,7 +16,7 @@ import (
 // FOLLOWS a→b over the existing KNOWS a→b.
 func buildMotifFixture(t *testing.T) (*EngineAdapter, *GraphOracle) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	a := NewEngineAdapter(cypher.NewEngine(g))
 	o := NewGraphOracle()
 	ctx := context.Background()

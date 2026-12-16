@@ -5,15 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/cucumber/godog"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
+
+// tckPagedCacheBytes is the page-cache arena of each scenario's paged store.
+// TCK graphs hold at most a few hundred records, so 4 MiB (256 frames) keeps
+// every scenario resident while 3,897 stores open and close in sequence.
+const tckPagedCacheBytes = 4 << 20
+
+// openScenarioEngine opens the scenario's graph and engine on a fresh paged
+// store (store.OpenPaged, rmp #3483), and returns the opened store and its
+// directory, which [world.closeStore] closes and removes. The directory is
+// created under os.TempDir, so TMPDIR places it (the RAM drive under the
+// project's test rules).
+func openScenarioEngine() (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
+	dir, err := os.MkdirTemp("", "tck-paged-")
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
+	}
+	o, err := store.OpenPaged(filepath.Join(dir, "db"),
+		store.Options[string, float64]{Codec: txn.NewStringCodec()},
+		&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes})
+	if err != nil {
+		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
+	}
+	g := o.Graph()
+	return g, cypher.NewEngineWithOptions(g, tckEngineOptions()), o, dir, nil
+}
 
 // tckEngineOptions returns the EngineOptions every scenario engine is built with.
 //
@@ -43,6 +72,14 @@ type world struct {
 	g      *lpg.Graph[string, float64]
 	eng    *cypher.Engine
 	result *cypher.Result
+
+	// opened and dir are the scenario's paged store and its directory; nil
+	// and empty on the legacy engine. openErr is the error of the last
+	// [openScenarioEngine]; it fails every step that needs the engine.
+	opened  *store.Opened[string, float64]
+	dir     string
+	openErr error
+
 	err    error
 	params map[string]any
 
@@ -57,18 +94,11 @@ type world struct {
 	// It is used to abort result iteration if the engine goroutines hang.
 	queryCancel context.CancelFunc
 
-	// nodesBefore / relsBefore capture graph size before the test query runs,
-	// enabling lightweight side-effect verification.
-	nodesBefore int64
-	relsBefore  int64
-	// Per-direction counters snapshotted before the test query runs.
-	// openCypher's side-effect spec tracks ADDITIONS and REMOVALS
-	// separately (not net change), so the comparator subtracts the
-	// before-snapshot from the after-snapshot of each counter.
-	nodesAddedBefore   uint64
-	nodesRemovedBefore uint64
-	edgesAddedBefore   uint64
-	edgesRemovedBefore uint64
+	// counters are the write effects the test query applied (Result.Counters),
+	// nil when it failed or wrote nothing. openCypher's side-effect spec
+	// tracks ADDITIONS and REMOVALS separately (not net change), which the
+	// counters do.
+	counters *exec.QueryCounters
 
 	// pristine is true from [newWorld] until the scenario's first step ends:
 	// the graph and engine are then exactly what "an empty graph" would build,
@@ -76,20 +106,45 @@ type world struct {
 	pristine bool
 }
 
-// newWorld allocates a fresh world backed by an empty directed graph.
+// newWorld allocates a fresh world backed by an empty directed graph on the
+// engine [tckEngineEnv] selects.
 func newWorld() *world {
-	g := lpg.New[string, float64](adjlist.Config{})
-	return &world{g: g, eng: cypher.NewEngineWithOptions(g, tckEngineOptions()), pristine: true}
+	w := &world{pristine: true}
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine()
+	return w
 }
 
-// release cancels the last query and drops every reference the world holds, so
-// the scenario's graph and engine can be collected once it ends; godog keeps
-// the step closures, and therefore w itself, until the suite ends.
-func (w *world) release() {
+// closeStore closes the world's paged store, if any, and removes its
+// directory. The open result is closed only after the last result set: the
+// caller cancels the query and closes w.result first.
+func (w *world) closeStore() error {
+	if w.opened == nil {
+		return nil
+	}
+	err := errors.Join(w.opened.CloseCtx(context.Background()), os.RemoveAll(w.dir))
+	w.opened, w.dir = nil, ""
+	if err != nil {
+		return fmt.Errorf("tck: close paged store: %w", err)
+	}
+	return nil
+}
+
+// release cancels the last query, closes the scenario's store and drops every
+// reference the world holds, so the scenario's graph and engine can be
+// collected once it ends; godog keeps the step closures, and therefore w
+// itself, until the suite ends. It returns the store's close error.
+func (w *world) release() error {
 	if w.queryCancel != nil {
 		w.queryCancel()
 	}
+	if w.result != nil {
+		// The scenario's verdict is already decided; the result is closed only
+		// so that the store below closes with no open read.
+		_ = w.result.Close()
+	}
+	err := w.closeStore()
 	*w = world{}
+	return err
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,15 +155,24 @@ func (w *world) release() {
 // already holds one, built by [newWorld], and is kept.
 func (w *world) givenAnEmptyGraph(_ context.Context) error {
 	if w.pristine {
-		return nil
+		return w.openErr
 	}
 	if w.queryCancel != nil {
 		w.queryCancel()
 		w.queryCancel = nil
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
-	w.g = g
-	w.eng = cypher.NewEngineWithOptions(g, tckEngineOptions())
+	if w.result != nil {
+		// A result from an earlier step is never read again once the graph is
+		// replaced; it is closed so the old store closes with no open read.
+		_ = w.result.Close()
+	}
+	if err := w.closeStore(); err != nil {
+		return err
+	}
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine()
+	if w.openErr != nil {
+		return w.openErr
+	}
 	w.result = nil
 	w.err = nil
 	w.params = nil
@@ -116,7 +180,7 @@ func (w *world) givenAnEmptyGraph(_ context.Context) error {
 }
 
 // givenAnyGraph is a no-op — the existing graph (empty by default) is used.
-func (w *world) givenAnyGraph(_ context.Context) error { return nil }
+func (w *world) givenAnyGraph(_ context.Context) error { return w.openErr }
 
 // givenBinaryTree1 builds the canonical openCypher TCK binary-tree-1 graph.
 // 13 nodes (a:A + b1..b4:X + c11..c42:X), edges :KNOWS / :FOLLOWS / :FRIEND.
@@ -406,6 +470,9 @@ func topLevelColonIdx(s string) int {
 // idempotent: TCK backgrounds sometimes declare the same procedure on
 // multiple Given/And lines.
 func (w *world) thereExistsAProcedure(_ context.Context, sig string, table *godog.Table) error {
+	if w.openErr != nil {
+		return w.openErr
+	}
 	parsed, err := parseProcedureSignature(sig)
 	if err != nil {
 		return fmt.Errorf("there exists a procedure: %w", err)
@@ -434,6 +501,9 @@ func (w *world) thereExistsAProcedure(_ context.Context, sig string, table *godo
 // Panics from the engine are recovered and returned as errors so that the
 // godog scenario fails gracefully.
 func (w *world) runSetup(ctx context.Context, query string) (retErr error) {
+	if w.openErr != nil {
+		return w.openErr
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("setup panic: %v", r)
@@ -451,13 +521,4 @@ func (w *world) runSetup(ctx context.Context, query string) (retErr error) {
 		return fmt.Errorf("setup query iteration: %w", err)
 	}
 	return res.Close()
-}
-
-// snapshotCounts records the current node and relationship counts and the
-// per-direction side-effect counters before the test query runs so the
-// comparator can verify ADD-vs-REMOVE counts independently.
-func (w *world) snapshotCounts() {
-	w.nodesBefore = int64(w.g.LiveOrder())
-	w.relsBefore = int64(w.g.AdjList().Size())
-	w.nodesAddedBefore, w.nodesRemovedBefore, w.edgesAddedBefore, w.edgesRemovedBefore = w.g.SideEffectCounters()
 }

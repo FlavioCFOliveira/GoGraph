@@ -12,8 +12,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -23,7 +23,7 @@ import (
 // newGraph creates an lpg.Graph populated with n nodes.
 func newGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(string(rune('A'+i%26)) + string(rune('0'+i%10))); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -37,7 +37,7 @@ func newGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_EmptyGraph(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
@@ -90,7 +90,7 @@ func TestEngine_MatchAllNodes(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_ParseError(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	_, err := eng.Run(context.Background(), "MATCH RETURN", nil) // syntactically invalid

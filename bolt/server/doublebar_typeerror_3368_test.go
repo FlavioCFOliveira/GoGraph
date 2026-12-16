@@ -4,8 +4,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestFailure_DoubleBarTypeError_3368 pins the Bolt status of a non-STRING or
@@ -22,7 +21,7 @@ func TestFailure_DoubleBarTypeError_3368(t *testing.T) {
 	} {
 		t.Run(q, func(t *testing.T) {
 			t.Parallel()
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			f := runToFailure(t, newReadySessionFor(t, eng), q)
 			assertFailure(t, f, "Neo.ClientError.Statement.TypeError", `InvalidArgumentType: operator "||" expects two Strings or two Lists`)
 		})

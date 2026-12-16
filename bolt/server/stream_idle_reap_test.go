@@ -13,15 +13,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestIdleAutocommitStream_IsReaped(t *testing.T) {
 	t.Parallel()
 	const idleBound = 300 * time.Millisecond
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	addr := startTestServerWithEngine(t, eng, server.Options{
 		ConnTimeout:   30 * time.Second,
@@ -40,12 +39,12 @@ func TestIdleAutocommitStream_IsReaped(t *testing.T) {
 	if s := c.recvSuccess(t); s.Metadata["has_more"] != true {
 		t.Fatalf("PULL 1 SUCCESS %v, want has_more", s.Metadata)
 	}
-	if got := g.MVCCStats().ActiveSnapshots; got != 1 {
+	if got := portDActiveSnapshots(t, g); got != 1 {
 		t.Fatalf("%d snapshots with an open stream, want 1: the stream holds none, so this test proves nothing", got)
 	}
 
 	deadline := time.Now().Add(idleBound * 20)
-	for g.MVCCStats().ActiveSnapshots != 0 {
+	for portDActiveSnapshots(t, g) != 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("the idle stream still holds its snapshot after %v (idle bound %v)", idleBound*20, idleBound)
 		}

@@ -71,9 +71,10 @@ s
 ----
 "zz"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1rb: ROLLBACK
 step s3dr: <vacuum drain>
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -101,9 +102,10 @@ s
 ----
 "zz"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s3dr: <vacuum drain>
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -162,8 +164,9 @@ s
 "zz"
 (1 row)
 step s3dr: <vacuum drain>
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -186,7 +189,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s1w s1rb s3dr
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'zzz' WITH n CREATE (c:L {name:'c1', s:'zz'}) RETURN c.s AS s
 s   
 ----
@@ -194,6 +197,7 @@ s
 (1 row)
 step s1rb: ROLLBACK
 step s3dr: <vacuum drain>
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -216,7 +220,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s1w s3dr s1rb
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'zzz' WITH n CREATE (c:L {name:'c1', s:'zz'}) RETURN c.s AS s
 s   
 ----
@@ -224,6 +228,7 @@ s
 (1 row)
 step s3dr: <vacuum drain>
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -246,7 +251,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s3dr s1w s1rb
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s3dr: <vacuum drain>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'zzz' WITH n CREATE (c:L {name:'c1', s:'zz'}) RETURN c.s AS s
 s   
@@ -254,6 +259,7 @@ s
 "zz"
 (1 row)
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -312,8 +318,9 @@ s
 ----
 "zz"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -337,13 +344,14 @@ seek|scan
 
 starting permutation: s3dr s2ix s1w s1rb
 step s3dr: <vacuum drain>
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'zzz' WITH n CREATE (c:L {name:'c1', s:'zz'}) RETURN c.s AS s
 s   
 ----
 "zz"
 (1 row)
 step s1rb: ROLLBACK
+step s2ix: <... completed>
 final fzzz: MATCH (n:L {s:'zzz'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'zzz' RETURN seek, count(m) AS scan
 seek|scan
 ----+----

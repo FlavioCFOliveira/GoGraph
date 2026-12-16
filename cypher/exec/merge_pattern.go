@@ -81,8 +81,8 @@ package exec
 // only calls plain [GraphMutator] methods, each of which records its own
 // inverse on the caller's undo log. Atomicity across the whole created
 // pattern (all nodes and relationships appearing together, or not at all)
-// is provided entirely by the standard commit/rollback barrier
-// (Engine.RunInTx / ApplyAtomically), exactly as for [MergeRelationship] and
+// is provided entirely by the statement's storage transaction
+// (Engine.RunInTx), exactly as for [MergeRelationship] and
 // [CreateNode]/[CreateRelationship].
 
 import (
@@ -1125,7 +1125,7 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		hop := &op.hops[i]
 		srcIdx, dstIdx := hop.storageOrder(i)
 		srcKey, dstKey := keys[srcIdx], keys[dstIdx]
-		_, _, handle, err := op.mutator.AddEdgeH(srcKey, dstKey, 0)
+		_, _, handle, err := addEdgeTyped(op.mutator, srcKey, dstKey, 0, hop.relType)
 		if err != nil {
 			return nil, fmt.Errorf("AddEdge: %w", err)
 		}

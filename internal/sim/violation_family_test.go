@@ -5,8 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // engineDeviationKinds is the family that means THE ENGINE MISBEHAVED. A gate
@@ -48,20 +47,13 @@ func TestVacuousRunIsNotAnEngineDeviation(t *testing.T) {
 			name: "IndexSeekResults on an empty graph",
 			fire: func(t *testing.T) []Violation {
 				t.Helper()
-				g := lpg.New[string, float64](adjlist.Config{})
+				g := lpgtest.StringFloat64(t)
 				empty := NewEngineAdapter(cypher.NewEngine(g))
 				k := fixedSeekResults()
 				if v := k.Check(1, empty); len(v) != 0 {
 					t.Fatalf("precondition: an empty-graph check must be clean, got:\n%v", v)
 				}
 				return k.Finish(2)
-			},
-		},
-		{
-			name: "MVCC substrate never sampled",
-			fire: func(t *testing.T) []Violation {
-				t.Helper()
-				return checkMVCCSubstrateNonVacuity(1, &mvccSubstrateEvidence{label: "unsampled"})
 			},
 		},
 	} {

@@ -16,8 +16,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestEngine_ReturnBareNodeVariable_EmitsNodeValue verifies that a Cypher
@@ -25,7 +25,7 @@ import (
 // NodeValue record cell whose ID, Labels and Properties match the node
 // that was matched.
 func TestEngine_ReturnBareNodeVariable_EmitsNodeValue(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestEngine_ReturnBareNodeVariable_EmitsNodeValue(t *testing.T) {
 // that NodeID. The schema-name and string-alias fast paths return the
 // scalar verbatim.
 func TestEngine_ReturnAggregateAlias_NotUpgraded(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode(%q): %v", k, err)

@@ -1,18 +1,30 @@
-// Package count holds the derived, non-durable relationship count-store that
-// backs exact cardinality estimates for the Cypher planner (design
-// docs/count-store-design.md, task #2082). It maintains three relationship
-// statistics keyed by the stable interned ids of the graph's single
-// label/relationship-type registry:
+// Package count holds the relationship and node counters behind the exact
+// cardinality estimates of the Cypher planner. It has two stores:
+//
+//   - [Counts], the durable count store of the paged engine and the one the
+//     engine opens or builds (graph/lpg/paged, store/kernel, store/recovery,
+//     store/bulk): node, node-by-label, E, D, T and dense DEGREE counters kept
+//     in the COUNTS B+tree (docs/storage-format-v1.md §12.7), fed by the count
+//     deltas of COMMIT records, folded by the checkpoint, replayed by recovery
+//     and answered exactly or not at all at any snapshot. See "Durable count
+//     store" below;
+//   - [Store], the derived, non-durable in-memory store of the old engine
+//     (design docs/count-store-design.md, historical). The engine no longer
+//     creates one: it is built only by bench/contention and by this package's
+//     tests.
+//
+// [Store] keeps three relationship statistics, keyed by the stable interned
+// ids of the label/relationship-type registry:
 //
 //	E(relType)            — live edges of a relationship type
 //	D(label, relType, dir)— degree-sum: edge endpoints of relType in a direction
 //	                        whose this-end node carries label
 //	T(labelA, relType, labelB) — live edges (:labelA)-[:relType]->(:labelB)
 //
-// The node statistic N(label) is NOT stored here; it is read from the existing
-// label index (see cypher/api.go ResolveLabelCount).
+// [Store] does not hold N(label); the engine read it from the label index.
+// [Counts] does hold it.
 //
-// # Structure
+// # Store structure
 //
 // Each cell is an [atomic.Int64] held in one of a fixed number of shards; a
 // cell is created on first observation of a combination and DELETED when its
@@ -28,7 +40,7 @@
 // increment never rebuilds a map. See [addCell] for why that split is what
 // makes the store scale.
 //
-// # Concurrency contract
+// # Store concurrency contract
 //
 // The Store is safe for concurrent use, and it no longer rests on any exclusion
 // the engine provides. This contract used to say that all MUTATIONS were
@@ -129,6 +141,16 @@
 // little work the critical section does. Copy-on-write removes the read-side
 // read-modify-write entirely: a reader performs a plain atomic LOAD, which leaves
 // the line in shared state on every core at once.
+//
+// # Durable count store
+//
+// [Counts] is the durable counterpart (sprint 382, task 3442): the node,
+// node-by-label, E, D, T and dense DEGREE counters of the COUNTS B+tree
+// (docs/storage-format-v1.md §12.7), fed by the count deltas of COMMIT records,
+// folded by the checkpoint, replayed by recovery, and answered exactly or not
+// at all at any snapshot (D24, §15.9). It owns the counter keys, the RAM delta
+// log and the COUNTS entries; it does not own the commit protocol, the
+// checkpoint barrier or the WAL replay loop, which call it.
 package count
 
 import (

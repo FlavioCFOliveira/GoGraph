@@ -22,8 +22,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -239,8 +237,8 @@ func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { 
 // Packages exercised by the task types.
 var (
 	fetchPackages  = []string{"bench/perf/tasks/portalbase"}
-	ingestPackages = []string{"store/bulkimport", "store", "store/txn", "store/checkpoint", "graph/lpg"}
-	openPackages   = []string{"store", "store/recovery", "cypher"}
+	ingestPackages = []string{"store/bulk", "store", "store/txn", "store/checkpoint", "graph/lpg/paged"}
+	openPackages   = []string{"store", "store/recovery", "graph/lpg/paged", "cypher"}
 	schemaPackages = []string{"cypher", "cypher/exec", "graph/index"}
 )
 
@@ -250,7 +248,7 @@ func (f *family) types() []*perf.TaskType {
 		{Name: "PortalBaseParse", Unit: "record", Serial: true, Packages: fetchPackages, New: f.newParse},
 		{Name: "PortalBaseIngest", Unit: "element", Serial: true, Fixture: true, Packages: ingestPackages,
 			Params: []perf.ParamSpec{
-				{Name: "path", Kind: perf.KindString, Default: PathBulk, Doc: "ingestion path: bulk (store/bulkimport snapshot publish) or txn (batched durable transactions)"},
+				{Name: "path", Kind: perf.KindString, Default: PathBulk, Doc: "ingestion path: bulk (store/bulk paged build) or txn (batched durable transactions)"},
 				{Name: "batch", Kind: perf.KindInt, Default: "200000", Doc: "operations per transaction of the txn path"},
 			},
 			Check: func(p perf.Params) error {
@@ -559,12 +557,12 @@ func (f *family) newParse(perf.Params) (perf.Task, error) {
 
 // newIngest builds the graph into a new durable store under data.dir.
 //
-// Path bulk loads into a bulkimport.Builder and publishes it as the store's
-// snapshot: the snapshot is assembled under a temporary name and renamed into
-// place, so the store holds either nothing or the whole graph. Path txn opens
-// an empty store and commits the load in durable transactions of batch
-// operations, then takes a checkpoint so the store opens from a snapshot as
-// the bulk store does. Either way the store directory is private to the run
+// Path bulk collects the load as records and builds the paged store with the
+// paged bulk builder (fixture.Publish, store/bulk.Build), which leaves the
+// store either absent or complete. Path txn opens an empty paged store and
+// commits the load in durable transactions of batch operations, then runs a
+// checkpoint so the store opens with an empty redo tail, as the bulk store
+// does. Either way the store directory is private to the run
 // and is published to later tasks only when Do succeeds; a failed ingestion
 // removes it, so no partial graph is ever visible. Count: nodes plus
 // relationships.
@@ -664,23 +662,19 @@ func propDecoders(rc *perf.RunContext) (int, error) {
 	return int(n), nil
 }
 
-// ingestBulk loads ds into a bulkimport.Builder with the given number of
-// decoders (see load) and publishes it into dir.
+// ingestBulk loads ds into records with the given number of decoders (see
+// load) and builds the paged store at dir from them (fixture.Publish).
 func ingestBulk(ctx context.Context, ds Dataset, dir string, decoders int) (LoadResult, error) {
 	s := newBulkSink(expectNodes(ds))
 	res, err := load(ctx, ds, s, decoders)
 	if err != nil {
 		return LoadResult{}, err
 	}
-	stats, err := s.b.Finish()
-	if err != nil {
-		return LoadResult{}, err
+	// The sink merges a repeated node key; the model never repeats one.
+	if n := res.Volumes.TotalNodes(); int64(len(s.nodes)) != n {
+		return LoadResult{}, fmt.Errorf("%w: %d nodes emitted, %d distinct node keys", ErrMismatch, n, len(s.nodes))
 	}
-	// The builder merges a repeated node key; the model never repeats one.
-	if n := res.Volumes.TotalNodes(); int64(stats.Nodes) != n {
-		return LoadResult{}, fmt.Errorf("%w: %d nodes emitted, %d distinct node keys", ErrMismatch, n, stats.Nodes)
-	}
-	if _, err := bulkimport.PublishWithWeightCodec(ctx, dir, s.b, txn.NewFloat64WeightCodec()); err != nil {
+	if err := fixture.Publish(ctx, dir, s.nodes, s.edges); err != nil {
 		return LoadResult{}, err
 	}
 	return res, nil
@@ -695,13 +689,10 @@ func expectNodes(ds Dataset) int {
 }
 
 // ingestTxn loads ds with the given number of decoders (see load) through
-// durable transactions of batch operations into a new store at dir, then
-// checkpoints and closes it.
+// durable transactions of batch operations into a new paged store at dir,
+// then checkpoints and closes it.
 func ingestTxn(ctx context.Context, ds Dataset, dir string, batch, decoders int) (LoadResult, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return LoadResult{}, err
-	}
-	o, err := store.OpenCtx(ctx, dir, fixture.StoreOptions(nil))
+	o, err := store.OpenPagedCtx(ctx, dir, fixture.StoreOptions(nil), nil)
 	if err != nil {
 		return LoadResult{}, err
 	}
@@ -717,12 +708,7 @@ func ingestTxn(ctx context.Context, ds Dataset, dir string, batch, decoders int)
 		s.rollback()
 		return LoadResult{}, errors.Join(err, o.Close())
 	}
-	var unused sync.Mutex // superseded by the commit serialiser
-	cp := checkpoint.New(checkpoint.Config{Dir: dir}, o.Graph(), o.WAL(), &unused,
-		checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithWeightCodec[string, float64](o.Store().WeightCodec()))
-	if err := cp.RunCheckpoint(); err != nil {
+	if err := o.Paged().Components().Checkpoint.RunOnce(ctx); err != nil {
 		return LoadResult{}, errors.Join(err, o.Close())
 	}
 	return res, o.Close()
@@ -730,7 +716,7 @@ func ingestTxn(ctx context.Context, ds Dataset, dir string, batch, decoders int)
 
 // ---- PortalBaseOpen ----------------------------------------------------------
 
-// newOpen opens the ingested store (snapshot load and recovery) and builds the
+// newOpen opens the ingested paged store (recovery of its WAL tail) and builds the
 // Cypher engine over it; the state then serves queries. Count: nodes plus
 // relationships loaded. Verify counts every label and relationship type through
 // Cypher and requires exactly the ingested volumes.

@@ -42,8 +42,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -195,12 +195,18 @@ const (
 // with every cold value and its retention would rest on the heap's hash tie-break.
 func seedStaleMCVGraph(t *testing.T) (e *Engine, hotAfter int64) {
 	t.Helper()
+	return seedStaleMCVGraphWith(t, &EngineOptions{})
+}
+
+// seedStaleMCVGraphWith is [seedStaleMCVGraph] on an engine built with opts.
+func seedStaleMCVGraphWith(t *testing.T, opts *EngineOptions) (e *Engine, hotAfter int64) {
+	t.Helper()
 	const (
 		hot    = staleMCVHot
 		cold   = staleMCVCold
 		remain = staleMCVRemain
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, label, grp string, rank int64) {
 		t.Helper()
 		if err := g.AddNode(key); err != nil {
@@ -229,7 +235,7 @@ func seedStaleMCVGraph(t *testing.T) (e *Engine, hotAfter int64) {
 	for i := 0; i < 3; i++ {
 		add(fmt.Sprintf("city%d", i), "City", "c", -1)
 	}
-	e = NewEngine(g)
+	e = NewEngineWithOptions(g, *opts)
 	t.Cleanup(func() { _ = e.Close() })
 	ctx := context.Background()
 	if err := e.RefreshStatistics(ctx); err != nil {
@@ -246,7 +252,7 @@ func seedStaleMCVGraph(t *testing.T) (e *Engine, hotAfter int64) {
 	// bumping Δ here, or a tightening of the staleness screen, would silently demote
 	// the estimate and turn those gates into assertions about an absent sample, which
 	// is not what they claim to hold.
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, okStats := lookupStats(src, "Person", "grp")
 	if !okStats {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")

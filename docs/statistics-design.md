@@ -1,5 +1,7 @@
 # Planner Statistics Foundation — Design (P4, F5b)
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records the design spike of the planner statistics (sprint 308). It was not re-verified against the current code. Since sprint 382 a statistics set is persisted by generation swap in the STATS tree of index.bin ([`storage-format-v1.md`](storage-format-v1.md) §5.2 slot 5, §12.8; DECISION 545).
+
 Status: design spike (#2096, sprint 308). No production code changed by this
 document. Specialist input: ai-mathematician (error bounds, the promotion
 inequality, staleness) grounding the graph-theory-expert F5 ranking. Date

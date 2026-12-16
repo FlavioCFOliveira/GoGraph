@@ -5,6 +5,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -29,14 +30,15 @@ import (
 // secBuildDirectedChainCSR builds a directed path 0→1→…→(n-1) and returns
 // its CSR plus the backing adjlist (for NodeID resolution). It reuses the
 // shapegen Path generator that the existing DFS soak test relies on.
-func secBuildDirectedChainCSR(tb testing.TB, n int) (*csr.CSR[int64], *adjlist.AdjList[int, int64]) {
+func secBuildDirectedChainCSR(tb testing.TB, n int) (*csr.CSR[int64], *lpgtest.Projection[int, int64]) {
 	tb.Helper()
 	g, err := shapegen.Path(n).Build(adjlist.Config{})
+	lpgtest.Own(tb, g)
 	if err != nil {
 		tb.Fatalf("shapegen.Path(%d): %v", n, err)
 	}
-	a := g.AdjList()
-	return csr.BuildFromAdjList(a), a
+	a := lpgtest.Project(tb, g)
+	return a.CSR, a
 }
 
 // secBuildUndirectedChainCSR builds an undirected path 0—1—…—(n-1), the
@@ -46,10 +48,11 @@ func secBuildDirectedChainCSR(tb testing.TB, n int) (*csr.CSR[int64], *adjlist.A
 func secBuildUndirectedChainCSR(tb testing.TB, n int) *csr.CSR[int64] {
 	tb.Helper()
 	g, err := shapegen.Path(n).Build(adjlist.Config{})
+	lpgtest.Own(tb, g)
 	if err != nil {
 		tb.Fatalf("shapegen.Path(%d): %v", n, err)
 	}
-	return csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	return lpgtest.CSR(tb, g).BuildSymmetric()
 }
 
 // TestSec_Core_TarjanSCCDeepChainNoStackOverflow runs Tarjan SCC on a

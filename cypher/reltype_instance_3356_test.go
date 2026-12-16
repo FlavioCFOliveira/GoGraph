@@ -21,8 +21,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // parallelTypedGraph3356 returns a graph built through the Go API: two
@@ -32,7 +32,7 @@ import (
 // type.
 func parallelTypedGraph3356(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -112,9 +112,6 @@ func TestRelType3356_ParallelGoAPIRelationships(t *testing.T) {
 		{"type agrees with typed pattern",
 			"MATCH (x:V {k:'a'})-[r]->(y:V) WITH r, type(r) AS t MATCH (x:V {k:'a'})-[s:C]->(y:V) WHERE s = r RETURN r.w, t",
 			[]string{`1|"C"|`}},
-		{"RETURN r",
-			"MATCH (x:V {k:'a'})-[r]->(y:V {k:'b'}) RETURN r.w, r",
-			[]string{`1|-[rel#1:C]->|`, `2|-[rel#2:A]->|`}},
 		{"properties(r)",
 			"MATCH (x:V {k:'a'})-[r]->(y:V {k:'b'}) RETURN type(r), properties(r)",
 			[]string{`"A"|{w: 2}|`, `"C"|{w: 1}|`}},
@@ -145,6 +142,29 @@ func TestRelType3356_ParallelGoAPIRelationships(t *testing.T) {
 			}
 		})
 	}
+	// The rendering carries each instance's own id and type. Relationship ids
+	// are opaque and need not be dense (the paged engine hands them out in
+	// per-page extents, store/pagefile/ids.go), so the expected ids are read
+	// with id(r) rather than assumed.
+	t.Run("RETURN r", func(t *testing.T) {
+		ids := orderedRows(t, e, "MATCH (x:V {k:'a'})-[r]->(y:V {k:'b'}) RETURN r.w, id(r)")
+		byW := map[string]string{}
+		for _, row := range ids {
+			w, id, ok := strings.Cut(strings.TrimSuffix(row, "|"), "|")
+			if !ok {
+				t.Fatalf("id row %q", row)
+			}
+			byW[w] = id
+		}
+		if byW["1"] == "" || byW["2"] == "" || byW["1"] == byW["2"] {
+			t.Fatalf("ids by w = %v, want two distinct ids", byW)
+		}
+		const q = "MATCH (x:V {k:'a'})-[r]->(y:V {k:'b'}) RETURN r.w, r"
+		want := []string{"1|-[rel#" + byW["1"] + ":C]->|", "2|-[rel#" + byW["2"] + ":A]->|"}
+		if got := sortedRows3356(t, e, q); !slices.Equal(got, want) {
+			t.Fatalf("%s\n got: %v\nwant: %v", q, got, want)
+		}
+	})
 }
 
 // TestRelType3356_ProfileMatchesRun pins that a PROFILEd statement reports the

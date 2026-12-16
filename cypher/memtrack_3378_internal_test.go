@@ -22,14 +22,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mem3378Engine returns an in-memory engine with opts, seeded by setup.
 func mem3378Engine(t testing.TB, opts *EngineOptions, setup ...string) *Engine {
 	t.Helper()
-	eng := NewEngineWithOptions(lpg.New[string, float64](adjlist.Config{}), *opts)
+	eng := NewEngineWithOptions(lpgtest.StringFloat64(t), *opts)
 	t.Cleanup(func() { _ = eng.Close() })
 	for _, q := range setup {
 		if _, err := mem3378Drain(eng.RunInTx(context.Background(), q, nil)); err != nil {
@@ -98,12 +97,11 @@ LIMIT $limit`
 	if !entry.memRetains {
 		t.Fatal("the Q073 shape is not recognised as retaining memory")
 	}
-	// Warm every cache the statement builds, and reclaim the setup write's
-	// version history, so neither moves the live heap while it is measured.
+	// Warm every cache the statement builds, so none moves the live heap while
+	// it is measured.
 	if _, err := mem3378Drain(eng.Run(context.Background(), q, params)); err != nil {
 		t.Fatal(err)
 	}
-	eng.g.ReclaimNow()
 
 	ctx, st, err := eng.memPool.Begin(context.Background(), 0, 0, 0)
 	if err != nil {

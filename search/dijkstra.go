@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -733,4 +734,158 @@ func acquireDijkHeap[W Weight](sizeHint uint64) *dijkHeap[W] {
 
 func releaseDijkHeap[W Weight](h *dijkHeap[W]) {
 	dijkHeapPool[W]().Put(h)
+}
+
+// DijkstraSource is [DijkstraCtx] over an [AdjacencySource]: single-source
+// shortest paths over s's out-arcs from src. A src that s does not hold
+// reaches nothing (an empty result).
+//
+// Weights are checked as they are relaxed rather than in a whole-column
+// pre-scan (a source has no column): the first NaN or ±Inf weight met returns
+// [ErrInvalidInput], the first negative one [ErrNegativeWeight]; an
+// inadmissible weight the search never reaches is not reported. The
+// integer-overflow precondition of [Dijkstra] applies unchanged.
+//
+// The distance map and the heap are charged to budget before they grow; a
+// refusal returns an error wrapping memtrack.ErrPoolExhausted. The heap's
+// reservation is released on return; the map's is handed to the result,
+// which holds it until [SourceDistances.Release]. On error everything is
+// released. A nil budget returns [ErrNoBudget]. ctx is checked every 4096 heap
+// pops and bounds the reads.
+//
+// Concurrency: DijkstraSource owns s for its duration; the result is
+// immutable.
+func DijkstraSource[W Weight](ctx context.Context, s AdjacencySource[W], src graph.NodeID, budget *memtrack.Account) (*SourceDistances[W], error) {
+	defer metrics.Time("search.DijkstraSource").Stop()
+	r, err := newDijkSourceRun(s, budget)
+	if err != nil {
+		return nil, err
+	}
+	defer r.release()
+	ok, err := s.Has(ctx, src)
+	if err == nil && ok {
+		err = r.run(ctx, src, src, false, nil, nil)
+	}
+	if err != nil {
+		metrics.IncCounter("search.DijkstraSource.errors", 1)
+		return nil, err
+	}
+	return newSourceDistances(src, r.m, &r.mb), nil
+}
+
+// dijkSourceRun is the reusable state of a Dijkstra over an
+// [AdjacencySource]: the distance map and the heap, each with its own budget
+// so the map's reservation can be handed to a result while the heap's is
+// released. Yen's algorithm reruns it once per spur, clearing but keeping both.
+type dijkSourceRun[W Weight] struct {
+	s      AdjacencySource[W]
+	m      map[graph.NodeID]srcEntry[W]
+	h      dijkHeap[W]
+	mb, hb stateBudget
+	peakM  int
+	peakH  int
+	unitM  int64
+	unitH  int64
+}
+
+func newDijkSourceRun[W Weight](s AdjacencySource[W], budget *memtrack.Account) (*dijkSourceRun[W], error) {
+	mb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, err
+	}
+	return &dijkSourceRun[W]{
+		s:     s,
+		m:     make(map[graph.NodeID]srcEntry[W]),
+		mb:    mb,
+		hb:    stateBudget{acct: budget},
+		unitM: mapUnit[srcEntry[W]](),
+		unitH: sliceUnit[dijkItem[W]](),
+	}, nil
+}
+
+// release returns both reservations; after a hand-over to a result the map's
+// is already empty.
+func (r *dijkSourceRun[W]) release() {
+	r.mb.release()
+	r.hb.release()
+}
+
+// push records nb at dist cand with predecessor from and queues it, charging
+// a new map entry and the heap growth first.
+func (r *dijkSourceRun[W]) push(nb, from graph.NodeID, cand W, e srcEntry[W], known bool) error {
+	if !known {
+		if err := r.mb.admit(len(r.m)+1, &r.peakM, r.unitM); err != nil {
+			return err
+		}
+	}
+	if err := r.hb.admit(len(r.h.items)+1, &r.peakH, r.unitH); err != nil {
+		return err
+	}
+	e.dist, e.parent = cand, from
+	r.m[nb] = e
+	r.h.push(cand, nb)
+	return nil
+}
+
+// run computes shortest paths from src. With stopAtDst it stops when dst is
+// popped (point-to-point). Arcs in banned and arcs into excluded nodes are
+// skipped (Yen's spur search); both may be nil. Each node is expanded once, at
+// its first pop: with non-negative weights that pop carries its final
+// distance, so this settles exactly what [dijkstraCore]'s stale-entry test
+// settles.
+func (r *dijkSourceRun[W]) run(ctx context.Context, src, dst graph.NodeID, stopAtDst bool,
+	banned map[edgeKey]struct{}, excluded map[graph.NodeID]struct{}) error {
+	clear(r.m)
+	r.h.items = r.h.items[:0]
+	var zero W
+	if err := r.push(src, src, zero, srcEntry[W]{}, false); err != nil {
+		return err
+	}
+	for pops := 0; r.h.len() > 0; pops++ {
+		if pops&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		top := r.h.pop()
+		if stopAtDst && top.node == dst {
+			return nil
+		}
+		e := r.m[top.node]
+		if e.done {
+			continue
+		}
+		e.done = true
+		r.m[top.node] = e
+		var err error
+		for a := range r.s.Out(ctx, top.node) {
+			if banned != nil {
+				if _, skip := banned[edgeKey{from: top.node, to: a.To}]; skip {
+					continue
+				}
+			}
+			if excluded != nil {
+				if _, skip := excluded[a.To]; skip {
+					continue
+				}
+			}
+			if err = checkArcWeight(a.Weight); err != nil {
+				break
+			}
+			cand := top.dist + a.Weight
+			nbE, known := r.m[a.To]
+			if !known || cand < nbE.dist {
+				if err = r.push(a.To, top.node, cand, nbE, known); err != nil {
+					break
+				}
+			}
+		}
+		if err == nil {
+			err = r.s.Err()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -16,7 +16,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // LeidenOptions configures [Leiden].
@@ -1085,4 +1088,64 @@ func (g *aggGraph) aggregate(parent, refined []int, out *graphBufs) (newG *aggGr
 		m2:      m2,
 		lifted:  newLifted,
 	}, newParent
+}
+
+// LeidenStore is [LeidenCtx] over the undirected projection of the paged
+// store (the undirected input [Leiden] documents), built from src through
+// filter and run under the shared budget (D11a). Community labels are indexed
+// by store node id.
+//
+// Working state reserved before the run, as an upper bound of the pass loop:
+//
+//   - NodeID-indexed: the live mask and the split visited flags (n bytes
+//     each); the compact index, level-0 order, id map, lifted output,
+//     community remap and split output (8n bytes each, the remap counted as a
+//     map of n entries);
+//   - per aggregation level, two levels live at once (the current one and the
+//     one being built): offsets, adjacency and weights (8(live+1) bytes plus
+//     16 bytes per arc), degree, self-loop and lift arrays, the two
+//     accumulator buffers and the build cursor (48 bytes per live node);
+//   - the aggregation scratch: four relabel and counting-sort arrays and the
+//     coalesce accumulator (40 bytes per live node), the sorted targets and
+//     weights (16 bytes per arc);
+//   - the community, refined and parent arrays (8 bytes per live node each),
+//     the seen flags, and the touched lists and split queue grown by append
+//     up to the live nodes.
+//
+// Errors: search.ErrNoBudget for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's
+// errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [LeidenCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func LeidenStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, opts LeidenOptions) (Partition, error) {
+	var out Partition
+	err := storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			ws.Array(n, 2*stateFlag+5*stateWord)
+			ws.Map(n, 2*stateWord)
+			ws.Matrix(2, live+1, stateWord)
+			ws.Matrix(2, e, 2*stateWord)
+			ws.Matrix(2, live, 6*stateWord)
+			ws.Array(live, 5*stateWord)
+			ws.Array(e, 2*stateWord)
+			ws.Array(live, 3*stateWord+stateFlag)
+			ws.Grown(live, 4*stateWord)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = LeidenCtx(ctx, c, opts)
+			return rerr
+		})
+	if err != nil {
+		return Partition{}, err
+	}
+	return out, nil
 }

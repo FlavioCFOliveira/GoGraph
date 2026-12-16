@@ -29,8 +29,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // scalarCount runs a `RETURN count(...) AS c` query and returns the integer.
@@ -58,7 +57,7 @@ func scalarCount(t *testing.T, eng *cypher.Engine, q string, params map[string]e
 // for, and requires the seek and the predicate over the SAME property to agree.
 func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -24,8 +24,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -37,7 +37,7 @@ const limitFixtureRows = 8200
 // equal to its index, so a result's ORDER-free prefix is still checkable by value set.
 func seedLimitGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < limitFixtureRows; i++ {
 		k := "L" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

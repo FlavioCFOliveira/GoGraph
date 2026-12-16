@@ -1404,13 +1404,19 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// directly and never builds the per-row map that Record() would. row is
 		// the reused streaming buffer or a fresh slice (#1520, see newRow).
 		row := newRow()
+		var fillErr error
 		if streaming {
 			// The sink consumes each row synchronously and retains nothing, so
 			// an all-scalar row is stored raw and encoded via the typed writers,
 			// skipping the per-cell any re-box (#1838; see fillRowRawScalar).
-			fillRowRawScalar(row, s.result, s.boltVersion.Major)
+			fillErr = fillRowRawScalar(row, s.result, s.boltVersion.Major)
 		} else {
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			fillErr = fillPackRow(row, s.result, s.boltVersion.Major)
+		}
+		if fillErr != nil {
+			// An entity's properties could not be read (rmp #3471): the row is
+			// incomplete, so it is not sent and the stream ends with FAILURE.
+			return s.streamFailure(fillErr), nil
 		}
 		// The row's entities were read after Next validated the snapshot;
 		// validate again before the row leaves (rmp #1825). A failure ends the
@@ -1444,7 +1450,9 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// early-termination (fetched < n) are always exhausted.
 		if s.result.Next() {
 			row := make([]packstream.Value, len(s.columns))
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			if err := fillPackRow(row, s.result, s.boltVersion.Major); err != nil {
+				return s.streamFailure(err), nil
+			}
 			if s.result.CheckRow() == nil {
 				s.peeked = &row
 				hasMore = true
@@ -1602,7 +1610,9 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	if n > 0 && discarded == n {
 		if s.result.Next() {
 			row := make([]packstream.Value, len(s.columns))
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			if err := fillPackRow(row, s.result, s.boltVersion.Major); err != nil {
+				return s.streamFailure(err), nil
+			}
 			if s.result.CheckRow() == nil {
 				s.peeked = &row
 				hasMore = true
@@ -1872,10 +1882,11 @@ func (s *Session) handleCommit() ([]any, error) {
 	// Commit the transaction if one is active.
 	if s.tx != nil {
 		if err := s.tx.Commit(); err != nil {
-			// A failed Commit already released the engine writer serialisation and
-			// finished the engine transaction (cypher.ExplicitTx.Commit defers
-			// release even on error). enterFailed clears the now-finished s.tx; its
-			// abortTx→Rollback is a clean ErrTxFinished no-op, never a double
+			// A failed Commit has already ended the engine transaction: a
+			// commit failure rolls it back, and so does a Commit of a poisoned
+			// transaction (cypher.ExplicitTx.Commit, task 3557). enterFailed
+			// clears the finished s.tx; its abortTx→Rollback is a no-op
+			// (ErrTxFinished, or nil after a poisoned Commit), never a double
 			// rollback (#1312).
 			s.enterFailed()
 			s.log.Error("bolt: commit failed", slog.String("session", s.id), slog.String("err", err.Error()))
@@ -2292,30 +2303,54 @@ func isFastScalar(v any) bool {
 // cell aliases the value owned by the materialised result, which is immutable
 // for the result's lifetime. The buffered and peeked paths, which retain rows,
 // keep calling [exprToPackstream] and never use this helper.
-func fillRowRawScalar(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
+//
+// The error is [fillPackRow]'s.
+func fillRowRawScalar(dst []packstream.Value, r *cypher.Result, boltMajor uint8) error {
 	for i := range dst {
 		if _, entity := r.EntityAt(i); entity || !isFastScalar(r.ValueAt(i)) {
-			fillPackRow(dst, r, boltMajor)
-			return
+			return fillPackRow(dst, r, boltMajor)
 		}
 	}
 	for i := range dst {
 		dst[i] = r.ValueAt(i)
 	}
+	return nil
 }
 
 // fillPackRow fills dst with the current result row as self-contained
 // packstream values: an entity of a result switched to direct entity reads is
 // encoded straight from the statement's snapshot ([entityToStruct]), every other
 // cell through [exprToPackstream].
-func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
+//
+// The error is an entity's storage read failure ([entityToStruct]); dst is
+// then incomplete and must not be sent.
+func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) error {
 	for i := range dst {
 		if e, ok := r.EntityAt(i); ok {
-			dst[i] = entityToStruct(e, boltMajor)
+			st, err := entityToStruct(e, boltMajor)
+			if err != nil {
+				return err
+			}
+			dst[i] = st
 			continue
 		}
 		dst[i] = exprToPackstream(r.ValueAt(i), boltMajor)
 	}
+	return nil
+}
+
+// streamFailure ends a result stream that failed while a row was being read:
+// it fails the session (draining the cursor and rolling back an open explicit
+// transaction, as every other stream failure does), logs err server-side, and
+// returns the FAILURE response, classified by [FailureCode] and with the
+// client-visible message filtered by [Session.sanitiseErr].
+func (s *Session) streamFailure(err error) []any {
+	s.enterFailed()
+	s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+	return []any{&proto.Failure{
+		Code:    FailureCode(err),
+		Message: s.sanitiseErr(err),
+	}}
 }
 
 // encodeRecordFast encodes a RECORD message into enc. When every cell is a raw

@@ -22,7 +22,7 @@ import (
 func TestSchemaChanger_AllFamiliesMeetContract(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestSchemaChanger_AllFamiliesMeetContract(t *testing.T) {
 func TestSchemaChanger_IfNotExistsRecreateSucceeds(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestSchemaChanger_IfNotExistsRecreateSucceeds(t *testing.T) {
 func TestSchemaChanger_DDLUnderConcurrentWritesConsistent(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

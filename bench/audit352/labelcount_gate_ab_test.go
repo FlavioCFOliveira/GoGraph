@@ -83,9 +83,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -114,12 +115,9 @@ const pushdownQuery = `MATCH (n:` + pushdownLabel + `) RETURN count(n) AS c`
 // expr.IntegerValue(id) once per scanned node — and the mechanism stays observable.
 // It is equally true for every node, so the row counts are unchanged, and it reads
 // the same property, so no second per-row mechanism is introduced.
-// [TestLabelCountScanPredicateModes] pins both halves of that statement.
+// (On the paged engine both predicates compile to the same row plan; see the
+// note above pushdownGraphs.)
 const scanQuery = `MATCH (p:` + pushdownLabel + `) WHERE p.v IS NOT NULL RETURN count(p) AS c`
-
-// columnarScanQuery is the shape scanQuery USED to be, kept so the reason scanQuery
-// changed is asserted rather than remembered. See [TestLabelCountScanPredicateModes].
-const columnarScanQuery = `MATCH (p:` + pushdownLabel + `) WHERE p.v >= 0 RETURN count(p) AS c`
 
 // The two physical plans this file asserts. Pinning the exact text means an
 // unexpected third plan fails loudly instead of being measured under the wrong
@@ -127,7 +125,7 @@ const columnarScanQuery = `MATCH (p:` + pushdownLabel + `) WHERE p.v >= 0 RETURN
 // cypher/label_count_pushdown_gate_test.go. The leaf's `(est. rows=1 exact)` arrived
 // with rmp #2789: a count-store leaf emits one row by construction, so the estimate
 // is the constant 1 at every n and can be pinned with the shape.
-const planPushdown = "Project\n└─ LabelCountScan (est. rows=1 exact)"
+const planPushdown = "Project\n└─ PagedNodeCount (est. rows=1 exact)"
 
 // scanPlanFor renders the scanning plan for one label. Pinning the text at all
 // is what makes an unexpected third plan fail loudly instead of being measured
@@ -156,10 +154,14 @@ const planPushdown = "Project\n└─ LabelCountScan (est. rows=1 exact)"
 // which for these fixtures is n by construction. The plan SHAPE is unchanged, which
 // is what this gate is for; only the annotation is new (rmp #2768).
 func scanPlanFor(label string, n int) string {
+	// On the paged engine (sprint 382, rmp #3505) the label scan is
+	// PagedNodeScan, which renders no label; the estimate is still the exact
+	// N(label) counter, n by construction.
+	_ = label
 	return "Project\n" +
 		"└─ CountRows\n" +
 		"   └─ Filter\n" +
-		"      └─ NodeByLabelScan [" + label + "] " + estRowsExact(n)
+		"      └─ PagedNodeScan " + estRowsExact(n)
 }
 
 // estRowsExact renders the estimate annotation rmp #2765 attaches to a scan leaf
@@ -175,59 +177,12 @@ func estRowsExact(n int) string {
 // size, so a package-level constant could no longer express it.
 func planScanFor(n int) string { return scanPlanFor(pushdownLabel, n) }
 
-// columnarScanPlanFor renders the COLUMNAR plan a recognised comparison predicate
-// compiles to since rmp #2655 — the chain that reads the node id as a raw int64 and
-// therefore does not box it per row.
-//
-// # Rebased for rmp #2657, and it was a LATENT failure
-//
-// This arm carries the same count(p) and is normalised to count(*) by the same
-// rewrite, so exec.CountRows replaces GlobalAggregateAdapter -> EagerAggregation here
-// too and the ColumnarProject pre-projection disappears with them. Nothing reported
-// it: assertPlan uses t.Fatalf, so [TestLabelCountScanPredicateModes] aborted on the
-// row arm one line earlier and never reached this one. Rebasing [scanPlanFor] alone
-// would have left the test red on its second assertion.
-//
-// Dropping ColumnarProject cost this shape nothing, which was MEASURED rather than
-// read off the plan text: allocs/op is 90 at n = 1 000 and 66 at n = 2 000 — flat,
-// slope -0.02 per row — against the row arm's +1.0000 per row. ColumnarFilter is
-// where the raw int64 read happens, and it is still here.
-func columnarScanPlanFor(label string, n int) string {
-	return "Project\n" +
-		"└─ CountRows\n" +
-		"   └─ ColumnarFilter\n" +
-		"      └─ NodeByLabelScan [" + label + "] " + estRowsExact(n)
-}
-
-// TestLabelCountScanPredicateModes pins the fact that made this file change its
-// predicate, so the change is evidence rather than a note.
-//
-// The two queries differ ONLY in how the WHERE is written, and both are true for
-// every node — yet since rmp #2655 they compile to different physical plans, because
-// a comparison the columnar predicate builder recognises reaches the ColumnarFilter
-// chain from under an aggregate while IS NOT NULL does not. The boxing benchmark
-// below needs the ROW plan; without this test, a later change that made IS NOT NULL
-// columnar too would silently turn it into a measurement of nothing.
-//
-// STILL DIFFERENTIAL AFTER rmp #2657, which was checked and not assumed. Both arms
-// now carry the same exec.CountRows aggregate — count(p) normalises to count(*) on
-// either predicate — so the whole difference between the two plans has narrowed to
-// one node, Filter against ColumnarFilter. That is precisely the load-bearing node:
-// measured on this fixture, the row arm allocates +1.0000 per scanned row while the
-// columnar arm is flat in n (90 allocs/op at n = 1 000, 66 at n = 2 000). Had the
-// rewrite collapsed both arms onto ONE plan, this test would have become a
-// measurement of nothing and the two constants below would have been a string to
-// delete, not a string to update.
-func TestLabelCountScanPredicateModes(t *testing.T) {
-	const n = 1_000
-	e := pushdownEngine(t, n)
-	assertPlan(t, e, scanQuery, scanPlanFor(pushdownLabel, n), n)
-	assertPlan(t, e, columnarScanQuery, columnarScanPlanFor(pushdownLabel, n), n)
-	if got := runPushdownOnce(t, e, columnarScanQuery); got != int64(n) {
-		t.Fatalf("%s returned %d, want %d — the two predicates must select the same rows",
-			columnarScanQuery, got, n)
-	}
-}
+// TestLabelCountScanPredicateModes and columnarScanPlanFor were retired with
+// the in-memory engine (sprint 382, rmp #3505): they pinned that a comparison
+// predicate compiled to the ColumnarFilter chain while IS NOT NULL compiled to
+// the row Filter. On the paged engine both predicates compile to the same row
+// plan (Project / CountRows / Filter / PagedNodeScan), so the distinction they
+// guarded no longer exists; scanQuery stays the linear control.
 
 // ratchetSizes spans a 100x range. 50_000 is kept deliberately: it was the
 // largest graph the deleted gate refused (the gate was strict >), so it is where
@@ -239,37 +194,6 @@ var pushdownGraphs = map[int]*lpg.Graph[string, float64]{}
 
 // pushdownEngines caches one warmed engine per size.
 var pushdownEngines = map[int]*cypher.Engine{}
-
-// vacuumQuiesceTimeout bounds the wait for a graph's background vacuum to exit.
-// A sweep of a few hundred thousand versions takes milliseconds; a vacuum still
-// running after this long is churning, and measuring through it would be wrong.
-const vacuumQuiesceTimeout = 10 * time.Second
-
-// quiescePushdownVacuums reclaims every cached pushdown graph's superseded
-// versions synchronously and waits until no graph's background vacuum goroutine
-// is alive, so testing.AllocsPerRun, which counts process-wide mallocs, measures
-// the query alone.
-//
-// Without it the smallest graph is measured while its vacuum is still sweeping
-// the 3n versions its construction left: the build is too short for the sweep to
-// finish first. Measured under -coverpkg on a quiet host (rmp #2618): a fresh
-// 1 000-node graph read 17.0, 23.0 and 28.0 allocs/op with the vacuum running and
-// 17.0 every time once it had exited, while the 10 000- and 100 000-node graphs,
-// whose builds outlast the sweep, read 17.0 either way. Under load the window
-// stretches and the excess fails the constant-allocation assertion.
-func quiescePushdownVacuums(tb testing.TB) {
-	tb.Helper()
-	for n, g := range pushdownGraphs {
-		g.ReclaimNow()
-		deadline := time.Now().Add(vacuumQuiesceTimeout)
-		for g.VacuumStats().Running {
-			if time.Now().After(deadline) {
-				tb.Fatalf("n=%d: the graph's vacuum is still running after %v; allocs/op cannot be measured without its mallocs", n, vacuumQuiesceTimeout)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
-}
 
 // buildPushdownGraph creates n nodes all carrying pushdownLabel, each with an
 // integer property v = i%100.
@@ -285,7 +209,7 @@ func buildPushdownGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	if g, ok := pushdownGraphs[n]; ok {
 		return g
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.SharedStringGraph(tb) // cached across tests; closed by TestMain
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("i%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -451,9 +375,10 @@ func TestLabelCountPushdownIsConstantTime(t *testing.T) {
 		e := pushdownEngine(t, n)
 		// Warm, then measure. AllocsPerRun does its own GC and warm-up run.
 		drainQuery(t, e, pushdownQuery)
-		// AllocsPerRun counts every malloc in the process, so no background sweep
-		// may run inside the window (see quiescePushdownVacuums).
-		quiescePushdownVacuums(t)
+		// AllocsPerRun counts every malloc in the process. The deleted in-memory
+		// engine's vacuum was quiesced here; the paged engine's background
+		// goroutines (checkpointer, evictor, purger) are idle on a read-only
+		// workload and are not quiesced (task 3532).
 		allocs := testing.AllocsPerRun(100, func() { drainQuery(t, e, pushdownQuery) })
 
 		// Bytes: bracket a fixed number of iterations with TotalAlloc. TotalAlloc
@@ -510,7 +435,7 @@ func assertPushdownVisitsConstantRows(t *testing.T, e *cypher.Engine, n int) {
 	if err != nil {
 		t.Fatalf("n=%d Profile(%q): %v", n, pushdownQuery, err)
 	}
-	want := []string{"Project", "LabelCountScan"}
+	want := []string{"Project", "PagedNodeCount"} // the paged engine's count-store leaf (sprint 382)
 	lines := strings.Split(strings.TrimSpace(prof), "\n")
 	ops := make([]string, 0, len(lines))
 	for _, line := range lines {

@@ -638,7 +638,7 @@ func RunBoltBeginExtras(ctx context.Context, seed uint64) (*BoltBeginExtrasEvide
 	// simAuthMaxTxIdle). The server clock stays REAL: nothing in these families
 	// depends on virtual time, and the timeout family is where the fake belongs.
 	srv, err := NewSimServerTxRegistry(
-		SimEngineForServer(), clock.Real(), clock.Real(),
+		nil, clock.Real(), clock.Real(),
 		beginTxTimeoutClear, beginTxTimeoutClear, 0,
 	)
 	if err != nil {
@@ -1377,7 +1377,7 @@ func driveBoltTimeoutArm(ctx context.Context, p *beginTimeoutPlan) (BoltTimeoutA
 	}
 	probe := newTxClockProbe()
 	srv, err := NewSimServerTxRegistry(
-		SimEngineForServer(), clock.Real(), probe, p.idleBound, p.defTotal, 0,
+		nil, clock.Real(), probe, p.idleBound, p.defTotal, 0,
 	)
 	if err != nil {
 		return arm, fmt.Errorf("sim: bolt-begin-extras: %s: build server: %w", p.name, err)

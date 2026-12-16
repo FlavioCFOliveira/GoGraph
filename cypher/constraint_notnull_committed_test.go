@@ -67,24 +67,24 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // notNullDDL is the statement under test on every arm below.
 const notNullDDL = `CREATE CONSTRAINT c_email FOR (n:Person) REQUIRE n.email IS NOT NULL`
 
-// notNullViolationMsg is the fragment validatePreExisting produces when the
-// pre-existing data fails the NOT NULL check. Asserting it stops an arm passing
-// on an unrelated refusal (a name clash, a cancelled context).
-const notNullViolationMsg = "pre-existing node has a null value"
+// notNullViolationMsg is the fragment the paged engine's CREATE CONSTRAINT
+// produces when the committed data fails the NOT NULL check. Asserting it stops
+// an arm passing on an unrelated refusal (a name clash, a cancelled context).
+const notNullViolationMsg = "property is null on a node carrying the constrained label in its committed state"
 
 // notNullEngine seeds :Person nodes from tag -> email, where an empty email
 // means the node carries NO email property at all, plus one :Other node "o1"
 // with no email for the add-label shape. The engine has no constraint yet.
 func notNullEngine(tb testing.TB, emails map[string]string) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for key, email := range emails {
 		if err := g.SetNodeLabel(key, "Person"); err != nil {
 			tb.Fatalf("seed label %s: %v", key, err)
@@ -106,7 +106,6 @@ func notNullEngine(tb testing.TB, emails map[string]string) *Engine {
 		tb.Fatalf("seed tag o1: %v", err)
 	}
 	e := NewEngine(g)
-	e.parallelBackfillEnabled = false
 	return e
 }
 
@@ -123,10 +122,10 @@ func notNullCompliantFixture() map[string]string {
 	return map[string]string{"k1": "a@x", "k2": "b@x", "k3": "c@x"}
 }
 
-// notNullDDLUnderOpenTx runs eager inside an explicit transaction, then runs the
-// NOT NULL DDL while that transaction is still open, and returns the DDL's
-// verdict together with whether the constraint ended up registered. The
-// transaction is rolled back before returning, so the caller reads COMMITTED
+// notNullDDLUnderOpenTx runs eager inside an explicit transaction, then starts
+// the NOT NULL DDL while that transaction is still open, rolls the transaction
+// back, and returns the DDL's verdict together with whether the constraint
+// ended up registered. The transaction is rolled back before returning, so the caller reads COMMITTED
 // state afterwards. An empty eager runs no statement, which is the no-transaction
 // control.
 func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered bool, err error) {
@@ -139,11 +138,14 @@ func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered b
 		sres, serr := tx.Exec(eager, nil)
 		drainConstraintStmt(tb, sres, serr)
 	}
-	err = runConstraintWrite(tb, e, notNullDDL)
-	registered = e.constraintReg.HasNotNull("Person", "email")
+	// The paged engine's DDL waits for the transaction that began before it, so
+	// it runs on its own goroutine and its verdict is read after the rollback.
+	ddl := straddleDDLStart(e, notNullDDL)
 	if rerr := tx.Rollback(); rerr != nil {
 		tb.Fatalf("Rollback: %v", rerr)
 	}
+	err = straddleDDLVerdict(tb, ddl)
+	registered = e.constraintReg.HasNotNull("Person", "email")
 	return registered, err
 }
 
@@ -294,14 +296,17 @@ func TestCreateConstraint_NotNull_EagerNullIsRefusedAtItsCommit(t *testing.T) {
 			}
 			sres, serr := tx.Exec(arm.eager, nil)
 			drainConstraintStmt(t, sres, serr)
-			if err := runConstraintWrite(t, e, notNullDDL); err != nil {
+			// The paged engine's DDL waits for the transaction that began before
+			// it: the transaction commits first, and the DDL's verdict is read after.
+			ddl := straddleDDLWaits(t, e, notNullDDL)
+			cerr := tx.Commit()
+			if err := straddleDDLVerdict(t, ddl); err != nil {
 				t.Errorf("CREATE CONSTRAINT ... IS NOT NULL was REFUSED over compliant committed "+
 					"data because an open transaction held an eager null from %q: %v", arm.eager, err)
 			}
 			if !e.constraintReg.HasNotNull("Person", "email") {
 				t.Error("CREATE CONSTRAINT registered no NOT NULL constraint on (Person).email")
 			}
-			cerr := tx.Commit()
 			if cerr == nil {
 				t.Fatalf("the transaction that began before the constraint COMMITTED its null "+
 					"from %q under the active NOT NULL constraint", arm.eager)

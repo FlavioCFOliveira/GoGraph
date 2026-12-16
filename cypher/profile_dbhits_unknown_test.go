@@ -39,8 +39,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/explain"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // fanGraph builds one :Root with `fan` outgoing :LIKES edges to :Leaf nodes.
@@ -48,7 +47,7 @@ import (
 // unmistakable next to a plan that claims a single-digit db-hit total.
 func fanGraph(t *testing.T, fan int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	mustRun(t, eng, "CREATE (:Root {k:0})")
@@ -116,8 +115,8 @@ func TestProfileDbHits_PureTransformerReportsAKnownZero(t *testing.T) {
 	}
 	// Non-vacuity: the same plan must contain a cell in each of the other two
 	// states, or "0" here would prove only that the renderer prints zeros.
-	if got := dbHitsCellOf(t, plan, "Expand"); got == "0" || got == exec.DbHitsUnknown {
-		t.Errorf("the Expand in the control plan rendered dbhits=%s; it reads one "+
+	if got := dbHitsCellOf(t, plan, "PagedExpand"); got == "0" || got == exec.DbHitsUnknown {
+		t.Errorf("the PagedExpand in the control plan rendered dbhits=%s; it reads one "+
 			"relationship slot per emitted row, so a derived figure is expected and "+
 			"this gate needs it to prove the zero above is discriminating:\n%s", got, plan)
 	}

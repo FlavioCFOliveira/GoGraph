@@ -4,15 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // storeIsolationCount runs q as an autocommit read and returns its single
@@ -59,16 +55,8 @@ func execAll(tx *cypher.ExplicitTx, q string) error {
 // record holds it. The store commit is now refused retryably while T1 holds a,
 // and succeeds once T1 has ended.
 func TestStoreCommit_CannotPublishARolledBackCypherTransactionsEdge(t *testing.T) {
-	w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(st)
+	o, eng := portIOpenTemp(t, nil)
+	st := o.Store()
 
 	seed := st.Begin()
 	for _, k := range []string{"a", "c", "d", "z"} {
@@ -93,7 +81,7 @@ func TestStoreCommit_CannotPublishARolledBackCypherTransactionsEdge(t *testing.T
 	}
 
 	other := st.Begin()
-	if err := other.AddEdgeWithHandle("a", "d", 1, g.NextEdgeHandle()); err != nil {
+	if err := other.AddEdge("a", "d", 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := other.Commit(); !errors.Is(err, mvcc.ErrSerializationConflict) {
@@ -120,14 +108,13 @@ func TestStoreCommit_CannotPublishARolledBackCypherTransactionsEdge(t *testing.T
 	if err := t3.Rollback(); err != nil {
 		t.Fatalf("T3 rollback: %v", err)
 	}
-	g.ReclaimNow()
 	if n := storeIsolationCount(t, eng, "MATCH ({id:'a'})-[r]->({id:'c'}) RETURN count(r) AS n"); n != 0 {
 		t.Errorf("ATOMICITY: rolled-back T1's a->c is in the graph (%d); the WAL holds no such edge", n)
 	}
 
 	// The refusal was retryable.
 	retry := st.Begin()
-	if err := retry.AddEdgeWithHandle("a", "d", 1, g.NextEdgeHandle()); err != nil {
+	if err := retry.AddEdge("a", "d", 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := retry.Commit(); err != nil {

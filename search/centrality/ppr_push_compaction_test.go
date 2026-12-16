@@ -7,6 +7,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -102,14 +103,15 @@ func buildPPREquivCases(t *testing.T) []pprEquivCase {
 	t.Helper()
 	mk := func(name string, sh shapegen.Shape[int, int64], directed bool, src int) pprEquivCase {
 		g, err := sh.Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("%s build: %v", name, err)
 		}
-		c := csr.BuildFromAdjList(g.AdjList())
+		c := lpgtest.CSR(t, g)
 		if !directed {
 			c = c.BuildSymmetric()
 		}
-		s, ok := g.AdjList().Mapper().Lookup(src)
+		s, ok := lpgtest.Project(t, g).Lookup(src)
 		if !ok {
 			t.Fatalf("%s: source %d not interned", name, src)
 		}
@@ -173,11 +175,12 @@ func TestPPRPush_CompactionPreservesResults(t *testing.T) {
 func TestPPRPush_CompactionPreservesResults_VariedParams(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.Complete(96, false).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
-	src, _ := g.AdjList().Mapper().Lookup(0)
+	c := lpgtest.CSR(t, g).BuildSymmetric()
+	src, _ := lpgtest.Project(t, g).Lookup(0)
 
 	params := []PPRPushOptions{
 		{Damping: 0.85, Epsilon: 1e-4},
@@ -242,11 +245,12 @@ func (p *worklistPeak) observe(qlen, qcap int) {
 func TestPPRPush_WorklistTracksFrontier(t *testing.T) {
 	const order = 200 // dense clique: order*(order-1) directed arcs
 	g, err := shapegen.Complete(order, true).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
-	src, _ := g.AdjList().Mapper().Lookup(0)
+	c := lpgtest.CSR(t, g)
+	src, _ := lpgtest.Project(t, g).Lookup(0)
 
 	// Tight epsilon so the push wavefront keeps re-activating nodes,
 	// maximising total pushes and thus the pre-fix worklist growth.

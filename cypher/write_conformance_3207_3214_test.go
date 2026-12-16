@@ -51,7 +51,7 @@ func TestWritingUnion_3207(t *testing.T) {
 				{"CREATE (:W) RETURN 0 AS a " + kw + " MATCH (w:W) RETURN count(w) AS a", 2, 1},
 			}
 			for _, tc := range cases {
-				eng := newEngine3040()
+				eng := newEngine3040(t)
 				_, rows := mustRun3040(t, eng, tc.q)
 				want := tc.rows
 				if kw == "UNION" && rows != nil && tc.q == "RETURN 1 AS a UNION CREATE (n) RETURN 1 AS a" {
@@ -65,7 +65,7 @@ func TestWritingUnion_3207(t *testing.T) {
 				}
 			}
 			// The later read branch reads the value the first branch wrote.
-			eng := newEngine3040()
+			eng := newEngine3040(t)
 			_, rows := mustRun3040(t, eng, "CREATE (:W {v: 7}) RETURN 0 AS a "+kw+" MATCH (w:W) RETURN w.v AS a")
 			seen := false
 			for _, r := range rows {
@@ -81,7 +81,7 @@ func TestWritingUnion_3207(t *testing.T) {
 				"CREATE (:R) RETURN 1 AS a " + kw + " UNWIND [1, 0] AS d RETURN 1 / d AS a",
 				"RETURN 1 AS a " + kw + " CREATE (:R) WITH 1 AS one RETURN 1 / 0 AS a",
 			} {
-				eng := newEngine3040()
+				eng := newEngine3040(t)
 				if _, _, err := run3040(t, eng, q); err == nil {
 					t.Errorf("%s: no error, want division by zero", q)
 				}
@@ -90,7 +90,7 @@ func TestWritingUnion_3207(t *testing.T) {
 				}
 			}
 			// The read-only entry point still refuses a writing statement.
-			eng = newEngine3040()
+			eng = newEngine3040(t)
 			q := "RETURN 1 AS a " + kw + " CREATE (n) RETURN 1 AS a"
 			if res, err := eng.Run(context.Background(), q, nil); err == nil {
 				for res.Next() {
@@ -110,7 +110,7 @@ func TestWritingUnion_3207(t *testing.T) {
 
 func TestWriteTargetsNullAndExpressions_3208(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	// The two reproductions of the report.
 	cols, rows := mustRun3040(t, eng, "SET null.p = 1 RETURN 1 AS a")
 	if !equalCols3040(cols, []string{"a"}) || len(rows) != 1 || !sameValue3040(rows[0]["a"], expr.IntegerValue(1)) {
@@ -182,7 +182,7 @@ func TestWriteTargetsNullAndExpressions_3208(t *testing.T) {
 
 func TestCyclicMerge_3209(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	const q = "MERGE (a:X)-[:R]->(b:Y)-[:R]->(a) RETURN count(*) AS c"
 	for run := 1; run <= 2; run++ {
 		if got := singleValue3040(t, eng, q, "c"); !sameValue3040(got, expr.IntegerValue(1)) {
@@ -193,7 +193,7 @@ func TestCyclicMerge_3209(t *testing.T) {
 		}
 	}
 	// A self-loop: the repeated position is the same node.
-	eng = newEngine3040()
+	eng = newEngine3040(t)
 	for run := 1; run <= 2; run++ {
 		if got := singleValue3040(t, eng, "MERGE (a:S)-[:L]->(a) RETURN count(*) AS c", "c"); !sameValue3040(got, expr.IntegerValue(1)) {
 			t.Fatalf("self-loop run %d: count %v, want 1", run, got)
@@ -216,7 +216,7 @@ func TestCyclicMergeDifferential_3209(t *testing.T) {
 	for seed := uint64(1); seed <= 24; seed++ {
 		r := rand.New(rand.NewPCG(seed, 3209)) //nolint:gosec // G404: a seeded, reproducible test-graph generator, not a security use
 		setup := randomGraph3209(r)
-		merged, alt := newEngine3040(), newEngine3040()
+		merged, alt := newEngine3040(t), newEngine3040(t)
 		for _, e := range []*cypher.Engine{merged, alt} {
 			if setup != "" {
 				mustRun3040(t, e, setup)
@@ -277,7 +277,7 @@ func graphSignature3209(t *testing.T, eng *cypher.Engine) string {
 
 func TestReturnStarProjectsUserScope_3212(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	cases := []struct {
 		q    string
 		want []string
@@ -313,7 +313,7 @@ func TestReturnStarProjectsUserScope_3212(t *testing.T) {
 
 func TestSetOnScalarIsTypeError_3214(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	// Node ids 0..9 exist, so an integer target would otherwise resolve.
 	mustRun3040(t, eng, "UNWIND range(1, 10) AS i CREATE (:Victim {i: i})")
 	stmts := []string{

@@ -8,8 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newConcurrentSubqueryEngine builds a small fixed graph: A KNOWS B, A KNOWS C,
@@ -17,7 +16,7 @@ import (
 // EMPTY — which is the whole point, see the file-level note on priming below.
 func newConcurrentSubqueryEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	runSetup(t, eng, `CREATE (:Person {name:'A', age:30})-[:KNOWS {since:2020}]->(:Person {name:'B', age:40})`)
 	runSetup(t, eng, `MATCH (a:Person {name:'A'}) CREATE (a)-[:KNOWS {since:1999}]->(:Person {name:'C', age:50})`)

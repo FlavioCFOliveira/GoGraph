@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newBenchGraph builds an lpg.Graph with n bare nodes (no properties) for the
@@ -27,7 +27,7 @@ import (
 // lives in the white-box package so the benchmark can share the cypher scope.
 func newBenchGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(string(rune('A'+i%26)) + string(rune('0'+i%10)) + itoaBench(i)); err != nil {
 			b.Fatalf("AddNode: %v", err)
@@ -41,7 +41,7 @@ func newBenchGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 // value. Used to guard the wide-row path of the estimator against allocation.
 func newBenchGraphWide(b *testing.B, n, blobLen int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	blob := strings.Repeat("x", blobLen)
 	for i := 0; i < n; i++ {
 		key := "K" + itoaBench(i)

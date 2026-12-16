@@ -23,8 +23,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedFieldExtractorGraph builds a tiny directed graph:
@@ -34,7 +33,7 @@ import (
 // with stable IDs captured so the field-extractor results can be checked exactly.
 func seedFieldExtractorGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	run := func(q string) {
 		res, err := eng.RunInTx(context.Background(), q, nil)

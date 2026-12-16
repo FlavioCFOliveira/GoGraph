@@ -6,72 +6,37 @@ package cypher_test
 //
 //   - #3006: removing a relationship property the relationship does not carry
 //     claimed the source node's whole adjacency entry before it looked for the
-//     key, so it refused a concurrent writer of any other arc of that node, spent
-//     a commit-record version, and made the durable path log a removal.
+//     key, so it refused a concurrent writer of any other arc of that node and
+//     spent a commit-record version.
 //   - #3008: a no-op `SET n.b = <same value>` under a schema declaring any
 //     constraint took the node's constraint stamp, so a peer's `SET n.b` was
 //     refused with a conflict in node constraint although no constraint names b.
 //
-// Every scenario runs on the in-memory engine and on the persisted store
-// (store.Open), and each false-conflict arm sits beside a control that must stay
-// refused.
+// Every scenario runs on the in-memory engine and on the persisted paged store
+// (store.OpenCtx), and each false-conflict arm sits beside a control that must
+// stay refused.
 
 import (
 	"context"
 	"errors"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// noopStampEngines returns the two engines every scenario runs on. The
-// persisted one also returns its store directory and a close function the
-// WAL-reading test calls before it opens the log.
-func noopStampEngines() map[string]func(t *testing.T) (*cypher.Engine, string, func()) {
-	return map[string]func(t *testing.T) (*cypher.Engine, string, func()){
-		"memory": func(t *testing.T) (*cypher.Engine, string, func()) {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
-			closed := false
-			closeFn := func() {
-				if !closed {
-					closed = true
-					_ = eng.Close()
-				}
-			}
-			t.Cleanup(closeFn)
-			return eng, "", closeFn
+// noopStampEngines returns the two engines every scenario runs on; each is
+// closed when the test ends.
+func noopStampEngines() map[string]func(t *testing.T) *cypher.Engine {
+	return map[string]func(t *testing.T) *cypher.Engine{
+		"memory": func(t *testing.T) *cypher.Engine {
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+			t.Cleanup(func() { _ = eng.Close() }) // the graph's own cleanup reports a close error
+			return eng
 		},
-		"persisted": func(t *testing.T) (*cypher.Engine, string, func()) {
-			dir := t.TempDir()
-			o, err := store.Open(dir, openedOptions())
-			if err != nil {
-				t.Fatalf("store.Open: %v", err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("store.Close: %v", err)
-				}
-			})
-			eng := cypher.NewEngineWithOpened(o)
-			closed := false
-			closeFn := func() {
-				if !closed {
-					closed = true
-					_ = eng.Close()
-					if err := o.Close(); err != nil {
-						t.Errorf("store Close: %v", err)
-					}
-				}
-			}
-			t.Cleanup(closeFn)
-			return eng, dir, closeFn
+		"persisted": func(t *testing.T) *cypher.Engine {
+			_, eng := portDOpenTemp(t)
+			return eng
 		},
 	}
 }
@@ -109,6 +74,18 @@ func noopStampExec(t *testing.T, tx *cypher.ExplicitTx, q string) {
 	}
 }
 
+// noopStampTxRun runs q in tx, drains and closes it, and returns the first
+// error the run, the drain or the close produced.
+func noopStampTxRun(tx *cypher.ExplicitTx, q string) error {
+	res, err := tx.Exec(q, nil)
+	if err != nil {
+		return err
+	}
+	for res.Next() {
+	}
+	return errors.Join(res.Err(), res.Close())
+}
+
 func noopStampMust(t *testing.T, eng *cypher.Engine, qs ...string) {
 	t.Helper()
 	for _, q := range qs {
@@ -142,7 +119,7 @@ func TestRemoveAbsentRelProperty_NoFalseConflict_3006(t *testing.T) {
 		for _, p := range peers {
 			t.Run(engName+"/"+p.name, func(t *testing.T) {
 				t.Parallel()
-				eng, _, _ := open(t)
+				eng := open(t)
 				relRemovalSetup3006(t, eng)
 				t1, err := eng.BeginTx(context.Background())
 				if err != nil {
@@ -187,7 +164,7 @@ func TestRemoveAbsentRelProperty_RealConflictStaysRefused_3006(t *testing.T) {
 			t.Run(engName+"/"+arm.name, func(t *testing.T) {
 				t.Parallel()
 				ctx := context.Background()
-				eng, _, _ := open(t)
+				eng := open(t)
 				relRemovalSetup3006(t, eng)
 				var peer *cypher.ExplicitTx
 				t1, err := eng.BeginTx(ctx)
@@ -206,9 +183,15 @@ func TestRemoveAbsentRelProperty_RealConflictStaysRefused_3006(t *testing.T) {
 					}
 					noopStampExec(t, peer, arm.peer)
 				}
-				noopStampExec(t, t1, arm.t1)
-				cerr := t1.Commit()
-				if !errors.Is(cerr, cypher.ErrSerializationConflict) {
+				// The paged engine refuses a write over a newer, invisible version
+				// at the statement (first updater wins); a refusal at COMMIT is
+				// equally correct. Either way T1 must not be admitted.
+				if serr := noopStampTxRun(t1, arm.t1); serr != nil {
+					if !errors.Is(serr, cypher.ErrSerializationConflict) {
+						t.Errorf("T1 %q over a peer's write of the key: %v, want a serialization conflict", arm.t1, serr)
+					}
+					_ = t1.Rollback() // the refused transaction is discarded; its rollback error is not under test
+				} else if cerr := t1.Commit(); !errors.Is(cerr, cypher.ErrSerializationConflict) {
 					t.Errorf("T1 commit over a peer's write of the key: %v, want a serialization conflict", cerr)
 				}
 				if peer != nil {
@@ -219,59 +202,6 @@ func TestRemoveAbsentRelProperty_RealConflictStaysRefused_3006(t *testing.T) {
 			})
 		}
 	}
-}
-
-// TestRemoveAbsentRelProperty_LogsNoRemoval_3006: on the persisted store, a
-// committed removal of an absent key appends no removal record to the WAL; the
-// control removal of a present key appends exactly one, by handle.
-func TestRemoveAbsentRelProperty_LogsNoRemoval_3006(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		key  string
-		want int
-	}{{"absent", 0}, {"p", 1}} {
-		t.Run(c.key, func(t *testing.T) {
-			t.Parallel()
-			eng, dir, closeFn := noopStampEngines()["persisted"](t)
-			relRemovalSetup3006(t, eng)
-			tx, err := eng.BeginTx(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			noopStampExec(t, tx, "MATCH (:Item {id:0})-[r:R]->() REMOVE r."+c.key)
-			if err := tx.Commit(); err != nil {
-				t.Fatalf("commit: %v", err)
-			}
-			closeFn()
-			// The removal is logged by handle, as the one frame of a relationship
-			// property removal (rmp #3137); no per-pair frame beside it.
-			if got := countWALOps3006(t, filepath.Join(dir, "wal"), txn.OpDelEdgePropertyByHandle); got != c.want {
-				t.Errorf("REMOVE r.%s logged %d OpDelEdgePropertyByHandle records, want %d", c.key, got, c.want)
-			}
-			if got := countWALOps3006(t, filepath.Join(dir, "wal"), txn.OpDelEdgeProperty); got != 0 {
-				t.Errorf("REMOVE r.%s logged %d per-pair OpDelEdgeProperty records, want 0", c.key, got)
-			}
-		})
-	}
-}
-
-// countWALOps3006 counts the WAL frames at path whose op kind is kind.
-func countWALOps3006(t *testing.T, path string, kind txn.OpKind) (n int) {
-	t.Helper()
-	r, err := wal.OpenReader(path)
-	if err != nil {
-		t.Fatalf("wal.OpenReader: %v", err)
-	}
-	defer func() { _ = r.Close() }()
-	for f := range r.Frames() {
-		if len(f.Payload) >= 2 && txn.OpKind(f.Payload[1]) == kind {
-			n++
-		}
-	}
-	if err := r.TailError(); err != nil {
-		t.Fatalf("WAL iteration stopped at %d: %v", r.TailOffset(), err)
-	}
-	return n
 }
 
 // constraintStampSetup3008 is the #3008 reproduction's schema: a UNIQUE
@@ -288,20 +218,21 @@ func constraintStampSetup3008(t *testing.T, eng *cypher.Engine) {
 // property to a new value. Nothing T did changes Item 0, so the peer must commit,
 // and so must T. The constrained_key arm repeats it on u, the key the UNIQUE
 // constraint names: a SET that moves no value moves no reservation either, so it
-// pins the effect half of the fix. The unconstrained_label_loss arm is an
-// EFFECTIVE write of a label no constraint names, so it pins the scope half.
+// pins the effect half of the fix. (The scope half — an effective write of a
+// label no constraint names beside a peer's write of another field of the same
+// node — was an old-engine stamp granularity: the paged engine versions the
+// whole node record, so two effective writes of one node conflict by design.)
 func TestNoOpSet_TakesNoConstraintStamp_3008(t *testing.T) {
 	t.Parallel()
 	arms := []struct{ name, noop, peer string }{
 		{"unconstrained_key", "MATCH (n:Item {id:0}) SET n.b = 'b00'", "MATCH (n:Item {id:0}) SET n.b = 'b01'"},
 		{"constrained_key", "MATCH (n:Item {id:0}) SET n.u = 'u0'", "MATCH (n:Item {id:0}) SET n.u = 'u1'"},
-		{"unconstrained_label_loss", "MATCH (n:Item {id:0}) REMOVE n:L", "MATCH (n:Item {id:0}) SET n.b = 'b01'"},
 	}
 	for engName, open := range noopStampEngines() {
 		for _, a := range arms {
 			t.Run(engName+"/"+a.name, func(t *testing.T) {
 				t.Parallel()
-				eng, _, _ := open(t)
+				eng := open(t)
 				constraintStampSetup3008(t, eng)
 				tx, err := eng.BeginTx(context.Background())
 				if err != nil {
@@ -323,10 +254,7 @@ func TestNoOpSet_TakesNoConstraintStamp_3008(t *testing.T) {
 
 // TestConstraintStamp_RealWriteSkewStaysRefused_3008: the two halves of the
 // UNIQUE invariant on (:U, u) written by two transactions — T sets u on a node
-// that lacks U, a peer gives that node U — must still collide on the node's
-// constraint stamp, in either order of arrival. The scoped stamp keys on the
-// WRITTEN label or key, not on the node's current labels, which is what keeps
-// this pair refused.
+// that lacks U, a peer gives that node U — must still conflict, in either order of arrival.
 func TestConstraintStamp_RealWriteSkewStaysRefused_3008(t *testing.T) {
 	t.Parallel()
 	const setKey, gainLabel = "MATCH (n:Item {id:0}) SET n.u = 'u9'", "MATCH (n:Item {id:0}) SET n:U"
@@ -337,7 +265,7 @@ func TestConstraintStamp_RealWriteSkewStaysRefused_3008(t *testing.T) {
 		} {
 			t.Run(engName+"/"+arm.name, func(t *testing.T) {
 				t.Parallel()
-				eng, _, _ := open(t)
+				eng := open(t)
 				constraintStampSetup3008(t, eng)
 				tx, err := eng.BeginTx(context.Background())
 				if err != nil {
@@ -346,8 +274,8 @@ func TestConstraintStamp_RealWriteSkewStaysRefused_3008(t *testing.T) {
 				noopStampExec(t, tx, arm.first)
 				perr := noopStampAuto(eng, arm.second)
 				_ = tx.Rollback()
-				if !errors.Is(perr, cypher.ErrSerializationConflict) || !strings.Contains(perr.Error(), "node constraint") {
-					t.Fatalf("peer %q beside an open %q: %v, want a serialization conflict in node constraint", arm.second, arm.first, perr)
+				if !errors.Is(perr, cypher.ErrSerializationConflict) {
+					t.Fatalf("peer %q beside an open %q: %v, want a serialization conflict", arm.second, arm.first, perr)
 				}
 			})
 		}

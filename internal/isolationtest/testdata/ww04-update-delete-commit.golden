@@ -11,12 +11,9 @@ x
 (1 row)
 step s1c: COMMIT
 step s2d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
-step s2c: COMMIT
 ERROR: serialization conflict
+step s2c: COMMIT
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name
 name|x
 ----+-
@@ -31,13 +28,10 @@ x
 1
 (1 row)
 step s2d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: serialization conflict
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name
 name|x
 ----+-
@@ -52,12 +46,9 @@ x
 1
 (1 row)
 step s2d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
-step s2c: COMMIT
 ERROR: serialization conflict
+step s2c: COMMIT
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name
 name|x

@@ -545,13 +545,11 @@ func CheckEdgeProperties(tick int64, oracle *GraphOracle, engine *EngineAdapter)
 //
 // Checkpointing is enabled (rmp #2468) so the per-instance property maps are
 // proven across BOTH durable paths. A crash before the next checkpoint restores
-// them by replaying the WAL through the transaction codec; a crash after one
-// restores them from the published snapshot, where each relationship's
-// properties have their own record (store/snapshot/edgehandles.go) precisely
-// because labels.bin and properties.bin deliberately collapse parallel edges
-// onto a single per-pair record. A snapshot that lost those records would hand every
-// twin of a pair the per-pair UNION of their maps — which is exactly what the
-// eid-pinned read-back below refuses.
+// them by redoing the WAL; a crash after one restores them from the data
+// files, where each relationship is its own record with its own property
+// chain. A store that merged parallel relationships would hand every twin of a
+// pair the UNION of their maps — which is exactly what the eid-pinned read-back
+// below refuses.
 func edgePropertiesScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioEdgeProperties,
@@ -679,7 +677,7 @@ func runEdgePropertiesWith(ctx context.Context, cfg Config) (*Simulator, *SimRep
 		return sm, rep, nil
 	}
 
-	// ── the snapshot boundary, forced and measured (rmp #2468) ───────────────
+	// ── the checkpoint boundary, forced and measured ───────────────
 	// The gate runs FIRST: the forced crossing publishes a checkpoint of its
 	// own, so running it afterwards would let a loop that never calls
 	// maybeCheckpoint pass on the strength of the crossing alone.
@@ -687,20 +685,18 @@ func runEdgePropertiesWith(ctx context.Context, cfg Config) (*Simulator, *SimRep
 		rep := sm.report(lastTick, lastOp, v)
 		return sm, rep, nil
 	}
-	if err := sm.crossSnapshotBoundary("edge-properties terminal snapshot boundary"); err != nil {
+	if err := sm.crossCheckpointBoundary("edge-properties terminal checkpoint boundary"); err != nil {
 		return sm, nil, err
 	}
-	if v := checkSnapshotSourcedRecovery(lastTick, sm.boundary); len(v) > 0 {
+	if v := checkCheckpointSourcedRecovery(lastTick, sm.boundary); len(v) > 0 {
 		rep := sm.report(lastTick, lastOp, v)
 		return sm, rep, nil
 	}
-	// The WAL is empty and the replay contributed nothing, so every surviving
-	// instance's own property map, every parallel twin's separate map, and every
-	// DELETE r tombstone the checks below adjudicate was reconstructed by the
-	// snapshot codec alone — csr.bin's handle column plus edgehandles.bin, not
-	// the per-pair union in labels.bin/properties.bin.
+	// Recovery redid no committed transaction, so every surviving instance's own
+	// property map, every parallel twin's separate map, and every DELETE r the
+	// checks below adjudicate was decoded from the data files alone.
 	if v := sm.checker.CheckDurability(lastTick, sm.oracle, sm.engine); len(v) > 0 {
-		rep := sm.report(lastTick, Op{Kind: OpMatch, Cypher: "<post-snapshot durability>"}, v)
+		rep := sm.report(lastTick, Op{Kind: OpMatch, Cypher: "<post-checkpoint durability>"}, v)
 		return sm, rep, nil
 	}
 	if v := CheckEdgeProperties(lastTick, sm.oracle, sm.engine); len(v) > 0 {

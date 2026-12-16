@@ -3,9 +3,11 @@ package search
 import (
 	"context"
 	"sort"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -477,4 +479,165 @@ func minHopWeight[W Weight](c *csr.CSR[W], weights []W, from, to graph.NodeID) W
 		}
 	}
 	return best
+}
+
+// YenKShortestSource is [YenKShortestCtx] over an [AdjacencySource]: up to k
+// node-simple shortest paths from src to dst over s's out-arcs (Yen 1971),
+// sorted by cost ascending, with the multigraph semantics of [YenKShortest]
+// (parallel arcs collapse to their minimum weight). It returns nil when src
+// cannot reach dst or either endpoint is absent from s.
+//
+// Weights are checked as they are relaxed: the first NaN or ±Inf weight met
+// returns [ErrInvalidInput], the first negative one [ErrNegativeWeight].
+//
+// The Dijkstra working set (reused by every spur search), the banned-arc and
+// excluded-node sets, and the candidate paths are charged to budget before
+// they grow; a refusal returns an error wrapping memtrack.ErrPoolExhausted.
+// Everything charged is released on return, the returned paths included: they
+// are the caller's, bounded by k. A nil budget returns [ErrNoBudget]. ctx is
+// checked at every spur and inside every spur search.
+//
+// Concurrency: YenKShortestSource owns s for its duration; the returned paths
+// are freshly allocated.
+func YenKShortestSource[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID, k int,
+	budget *memtrack.Account) ([]YenPath[W], error) {
+	defer metrics.Time("search.YenKShortestSource").Stop()
+	if budget == nil {
+		return nil, ErrNoBudget
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	r, err := newDijkSourceRun(s, budget)
+	if err != nil {
+		return nil, err
+	}
+	defer r.release()
+	out, err := yenSourceCore(ctx, s, src, dst, k, r)
+	if err != nil {
+		metrics.IncCounter("search.YenKShortestSource.errors", 1)
+		return nil, err
+	}
+	return out, nil
+}
+
+// yenSourceCore is the body of [YenKShortestSource]. The run's map budget also
+// carries the banned, excluded and candidate state.
+func yenSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID, k int,
+	r *dijkSourceRun[W]) ([]YenPath[W], error) {
+	for _, n := range [2]graph.NodeID{src, dst} {
+		ok, err := s.Has(ctx, n)
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+	if err := r.run(ctx, src, src, false, nil, nil); err != nil {
+		return nil, err
+	}
+	if _, ok := r.m[dst]; !ok {
+		return nil, nil
+	}
+	parent := func(e srcEntry[W]) graph.NodeID { return e.parent }
+	first := pathFromParents(r.m, parent, src, dst)
+	b := &r.mb
+	if err := b.charge(int64(len(first)) * int64(unsafe.Sizeof(graph.NodeID(0)))); err != nil {
+		return nil, err
+	}
+	result := []YenPath[W]{{Nodes: first, Cost: r.m[dst].dist}}
+	if k == 1 {
+		return result, nil
+	}
+
+	seen := newPathSet(k * 4)
+	seen.add(first)
+	type candidate struct {
+		cost  W
+		nodes []graph.NodeID
+	}
+	var candidates []candidate
+	banned := make(map[edgeKey]struct{})
+	excluded := make(map[graph.NodeID]struct{})
+	var peakBanned, peakExcluded int
+	unitBanned, unitExcluded := 2*int64(unsafe.Sizeof(edgeKey{})+1), mapUnit[struct{}]()
+	nodeBytes := int64(unsafe.Sizeof(graph.NodeID(0)))
+	// A candidate costs its node slice, its slot in candidates and its entry
+	// in the dedup set.
+	candOverhead := sliceUnit[candidate]() + mapUnit[[]graph.NodeID]()
+
+	for i := 1; i < k; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		prev := result[i-1].Nodes
+		var rootCost W
+		for spurIdx := 0; spurIdx < len(prev)-1; spurIdx++ {
+			spur := prev[spurIdx]
+			root := prev[:spurIdx+1]
+			if spurIdx > 0 {
+				w, err := minHopWeightSource(ctx, s, prev[spurIdx-1], spur)
+				if err != nil {
+					return nil, err
+				}
+				rootCost += w
+			}
+			clear(banned)
+			for _, p := range result {
+				if len(p.Nodes) > spurIdx+1 && nodesEqual(p.Nodes[:spurIdx+1], root) {
+					if err := b.admit(len(banned)+1, &peakBanned, unitBanned); err != nil {
+						return nil, err
+					}
+					banned[edgeKey{from: p.Nodes[spurIdx], to: p.Nodes[spurIdx+1]}] = struct{}{}
+				}
+			}
+			clear(excluded)
+			for _, n := range root[:len(root)-1] {
+				if err := b.admit(len(excluded)+1, &peakExcluded, unitExcluded); err != nil {
+					return nil, err
+				}
+				excluded[n] = struct{}{}
+			}
+			// The spur search's map lives in r.m; keep its charges across
+			// spurs (cleared, not freed) by running on the same run.
+			if err := r.run(ctx, spur, dst, true, banned, excluded); err != nil {
+				return nil, err
+			}
+			dE, ok := r.m[dst]
+			if !ok {
+				continue
+			}
+			spurPath := pathFromParents(r.m, parent, spur, dst)
+			full := make([]graph.NodeID, 0, len(root)-1+len(spurPath))
+			full = append(full, root[:len(root)-1]...)
+			full = append(full, spurPath...)
+			if err := b.charge(int64(len(full))*nodeBytes + candOverhead); err != nil {
+				return nil, err
+			}
+			if !seen.add(full) {
+				b.uncharge(int64(len(full))*nodeBytes + candOverhead)
+				continue
+			}
+			candidates = append(candidates, candidate{cost: rootCost + dE.dist, nodes: full})
+		}
+		if len(candidates) == 0 {
+			break
+		}
+		sort.SliceStable(candidates, func(a, c int) bool { return candidates[a].cost < candidates[c].cost })
+		best := candidates[0]
+		result = append(result, YenPath[W]{Nodes: best.nodes, Cost: best.cost})
+		candidates = candidates[1:]
+	}
+	return result, nil
+}
+
+// minHopWeightSource is [minHopWeight] over an [AdjacencySource]: the minimum
+// weight over the parallel from → to arcs, 0 when there is none.
+func minHopWeightSource[W Weight](ctx context.Context, s AdjacencySource[W], from, to graph.NodeID) (W, error) {
+	var best W
+	seen := false
+	for a := range s.Out(ctx, from) {
+		if a.To == to && (!seen || a.Weight < best) {
+			best, seen = a.Weight, true
+		}
+	}
+	return best, s.Err()
 }

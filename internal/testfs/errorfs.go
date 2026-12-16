@@ -71,8 +71,9 @@ const (
 	OpRename
 	// OpRemove is [FS.Remove].
 	OpRemove
-	// OpDirSync is [FS.ParentDirSync]; its path is the child path whose
-	// parent directory is fsynced.
+	// OpDirSync is [FS.ParentDirSync], whose path is the child path whose
+	// parent directory is fsynced, or [FS.DirSync], whose path is the
+	// directory itself.
 	OpDirSync
 	// OpReadDir is [FS.ReadDir].
 	OpReadDir
@@ -480,6 +481,23 @@ func (fs *FS) ParentDirSync(childPath string) error {
 	})
 }
 
+// DirSync fsyncs the directory dir itself ([OpDirSync], matched on dir). It
+// is the directory-level form the store/pagefile seam uses.
+func (fs *FS) DirSync(dir string) error {
+	return fs.do(Op{Kind: OpDirSync, Path: dir}, func() error {
+		d, err := os.Open(dir) //nolint:gosec // G304: caller-supplied test path
+		if err != nil {
+			return err
+		}
+		syncErr := d.Sync()
+		closeErr := d.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		return closeErr
+	})
+}
+
 // ReadDir lists the entry names of dir, sorted ([OpReadDir]).
 func (fs *FS) ReadDir(dir string) ([]string, error) {
 	var names []string
@@ -505,12 +523,13 @@ func (fs *FS) MkdirAll(dir string) error {
 	return fs.do(Op{Kind: OpMkdirAll, Path: dir}, func() error { return os.MkdirAll(dir, 0o700) })
 }
 
-// FSFile is a file opened by an [FS]: its Write, Sync and Truncate run
-// through the FS's rules; Read, Seek and Close pass through.
+// FSFile is a file opened by an [FS]: its Write, WriteAt, Sync and Truncate
+// run through the FS's rules; Read, ReadAt, Seek, Stat and Close pass through.
 //
-// It implements [File]. Concurrency: each call delegates to the underlying
-// *os.File, which serialises its own operations; rule evaluation serialises
-// on the owning FS.
+// It implements [File] and store/pagefile.File. Concurrency: each call
+// delegates to the underlying *os.File, which serialises its own operations
+// (ReadAt and WriteAt are positional and may run concurrently); rule
+// evaluation serialises on the owning FS.
 type FSFile struct {
 	f    *os.File
 	fs   *FS
@@ -542,6 +561,37 @@ func (ff *FSFile) Write(p []byte) (int, error) {
 	}
 	return n, ff.fs.end(id, op, err)
 }
+
+// WriteAt writes p at offset off ([OpWrite]). A firing rule with
+// ShortWrite > 0 writes only the first ShortWrite bytes of p before returning
+// its error, modelling a torn page write.
+func (ff *FSFile) WriteAt(p []byte, off int64) (int, error) {
+	op := Op{Kind: OpWrite, Path: ff.path}
+	r, id := ff.fs.begin(op)
+	r.wait()
+	var (
+		n   int
+		err error
+	)
+	switch {
+	case r == nil || r.Err == nil:
+		n, err = ff.f.WriteAt(p, off)
+	case r.ShortWrite > 0:
+		n, err = ff.f.WriteAt(p[:min(r.ShortWrite, len(p))], off)
+		if err == nil {
+			err = r.Err
+		}
+	default:
+		err = r.Err
+	}
+	return n, ff.fs.end(id, op, err)
+}
+
+// ReadAt reads len(p) bytes at offset off; it is not subject to rules.
+func (ff *FSFile) ReadAt(p []byte, off int64) (int, error) { return ff.f.ReadAt(p, off) }
+
+// Stat returns the file's metadata; it is not subject to rules.
+func (ff *FSFile) Stat() (os.FileInfo, error) { return ff.f.Stat() }
 
 // Sync fsyncs the file ([OpSync]). An injected failure does not discard any
 // written byte; see [FaultFile] for the fsyncgate discard model.

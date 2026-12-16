@@ -13,7 +13,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // pageRankParallelThreshold is the live-node count below which the
@@ -1182,3 +1185,52 @@ func (e *pageRankEngine) iterate(next, cur []float64, isLive []bool, outdeg []ui
 
 // close terminates the worker pool. It is safe to call exactly once.
 func (e *pageRankEngine) close() { close(e.quit) }
+
+// Element sizes, in bytes, of the working arrays the store-backed entry
+// points of this package declare to a working set.
+const (
+	stateWord = 8 // int, uint64, float64, graph.NodeID on 64-bit targets
+	stateHalf = 4 // int32, uint32
+	stateFlag = 1 // bool
+)
+
+// PageRankStore is [PageRankCtx] over the outgoing projection of the paged
+// store, built from src through filter and run under the shared budget
+// (D11a). Ranks are indexed by store node id.
+//
+// Working state reserved before the run, as an upper bound that assumes the
+// parallel pull path: the live flags (n bytes), out-degrees (4n bytes), the
+// result and iteration vectors (8n bytes each), the structure-only reverse
+// CSR (8(n+1) + 8 bytes per arc) with its scatter cursor (8n bytes), and the
+// two contribution vectors (8n bytes each).
+//
+// Errors: search.ErrNoBudget for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's
+// errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [PageRankCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func PageRankStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, opts PageRankOptions) (ranks []float64, iterations int, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, stateFlag+stateHalf+6*stateWord)
+			ws.Array(1, stateWord)
+			ws.Array(e, stateWord)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			ranks, iterations, rerr = PageRankCtx(ctx, c, opts)
+			return rerr
+		})
+	if err != nil {
+		return nil, 0, err
+	}
+	return ranks, iterations, nil
+}

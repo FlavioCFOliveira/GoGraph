@@ -28,8 +28,8 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pfxDiffPop is the number of ordinary "name%04d" nodes. Comfortably above
@@ -73,7 +73,7 @@ var pfxExtra = []string{
 // test itself wrote, independently of anything the engine does.
 func buildPrefixDiffGraph(t *testing.T) (*lpg.Graph[string, float64], map[string]string) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	truth := make(map[string]string, pfxDiffPop+len(pfxExtra))
 
 	add := func(key, label string) {
@@ -619,7 +619,7 @@ func TestPrefixSeekRapid(t *testing.T) {
 		).Draw(rt, "values")
 		prefix := rapid.StringOfN(rapid.SampledFrom([]rune(pfxRapidAlphabet)), 0, 4, -1).Draw(rt, "prefix")
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		truth := make(map[string]string, pop)
 		for i, v := range vals {
 			key := fmt.Sprintf("r%05d", i)

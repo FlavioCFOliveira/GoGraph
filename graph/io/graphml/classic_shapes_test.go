@@ -8,6 +8,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -84,11 +85,12 @@ func TestGraphMLRoundtrip_ClassicShapes(t *testing.T) {
 
 			cfg := adjlist.Config{}
 			g, err := tc.shape.Build(cfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 
-			orig := g.AdjList()
+			orig := lpgtest.ToAdjList(t, g)
 			sa := toStringAdj(orig)
 
 			var buf bytes.Buffer

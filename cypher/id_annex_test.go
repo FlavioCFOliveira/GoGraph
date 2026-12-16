@@ -8,33 +8,21 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func annexOpen(t *testing.T, dir string) (*store.Opened[string, float64], *cypher.Engine) {
 	t.Helper()
-	o, err := store.Open[string, float64](dir, store.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	return o, cypher.NewEngineWithOpened(o)
+	return portDOpen(t, dir)
 }
 
 func annexClose(t *testing.T, o *store.Opened[string, float64], eng *cypher.Engine) {
 	t.Helper()
-	_ = eng.Close()
-	if err := o.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	portDClose(t, o, eng)
 }
 
 // annexIDs runs q in a read and returns tag -> id(n) for every row (columns: tag, id).
@@ -85,19 +73,10 @@ func TestAnnex_CypherCreateIDSurvivesRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				tag := fmt.Sprintf("c%d", i)
-				ids := mintInts(t, eng, fmt.Sprintf("CREATE (n:C {tag: '%s'}) RETURN id(n)", tag))
+				ids := portDMintInts(t, eng, fmt.Sprintf("CREATE (n:C {tag: '%s'}) RETURN id(n)", tag))
 				want[tag] = ids[0]
 				if withCheckpoint && i == rounds/2 {
-					var unused sync.Mutex
-					cp := checkpoint.New(checkpoint.Config{Dir: dir}, o.Graph(), o.WAL(), &unused,
-						checkpoint.WithCommitSerialiser[string, float64](o.Store().RunUnderCommitLock),
-						checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-						checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()),
-						checkpoint.WithConstraintSpecs[string, float64](eng.ConstraintSpecsForSnapshot),
-						checkpoint.WithIndexSpecs[string, float64](eng.IndexSpecsForSnapshot))
-					if err := cp.RunCheckpoint(); err != nil {
-						t.Fatalf("RunCheckpoint: %v", err)
-					}
+					portDCheckpoint(t, o)
 				}
 			}
 			annexClose(t, o, eng)
@@ -135,7 +114,7 @@ func TestAnnex_CypherStatementUndoKeepsIDs(t *testing.T) {
 	want := map[string]int64{}
 	for i := range 100 {
 		a := fmt.Sprintf("a%d", i)
-		want[a] = mintInts(t, eng, fmt.Sprintf("CREATE (n:A {tag: '%s'}) RETURN id(n)", a))[0]
+		want[a] = portDMintInts(t, eng, fmt.Sprintf("CREATE (n:A {tag: '%s'}) RETURN id(n)", a))[0]
 		// Autocommit: creates its node, then fails at run time: undone.
 		if res, err := eng.RunInTx(ctx, fmt.Sprintf("CREATE (m:U {tag: 'u%d'}) RETURN 1 / 0", i), nil); err == nil {
 			if _, derr := annexDrain(res, nil); derr == nil {
@@ -158,7 +137,7 @@ func TestAnnex_CypherStatementUndoKeepsIDs(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := fmt.Sprintf("c%d", i)
-		want[c] = mintInts(t, eng, fmt.Sprintf("CREATE (n:A {tag: '%s'}) RETURN id(n)", c))[0]
+		want[c] = portDMintInts(t, eng, fmt.Sprintf("CREATE (n:A {tag: '%s'}) RETURN id(n)", c))[0]
 	}
 	annexClose(t, o, eng)
 	o2, eng2 := annexOpen(t, dir)

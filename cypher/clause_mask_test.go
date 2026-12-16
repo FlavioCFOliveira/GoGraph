@@ -6,9 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestQueryHasWritingClause_IgnoresCommentsAndStrings is the regression gate for
@@ -206,8 +205,7 @@ func TestRunAnyDispatch_CommentDoesNotForceTheWritePath(t *testing.T) {
 // newMaskTestGraph builds a small labelled graph for the dispatch test.
 func newMaskTestGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	for _, cy := range []string{
 		`CREATE (:Person {name: 'a'})`,

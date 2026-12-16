@@ -177,8 +177,7 @@ func TestDeleteParallelEdgeInstance_DeletedRowView_IsBoundInstance(t *testing.T)
 // rejects the trailing SET, so the whole statement rolls back inside the
 // visibility barrier via the write-query undo log.
 func TestDeleteParallelEdgeInstance_RollbackRestoresExactInstance(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	defer w.Close()
+	eng, g, _ := walEngineWithGraph(t)
 
 	seedTwoDistinctlyTypedParallelEdges(t, eng)
 

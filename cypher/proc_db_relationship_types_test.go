@@ -18,7 +18,7 @@ import (
 // returns zero rows on a graph with no edges.
 func TestProcDbRelationshipTypes_Empty(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(),
@@ -39,7 +39,7 @@ func TestProcDbRelationshipTypes_Empty(t *testing.T) {
 // a set. KNOWS is attached to two edges to confirm the result is de-duplicated.
 func TestProcDbRelationshipTypes_AfterCreatingEdges(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g) // installs the index.Manager on g
 
 	// Seed nodes and typed edges directly on the graph; db.relationshipTypes()
@@ -49,23 +49,16 @@ func TestProcDbRelationshipTypes_AfterCreatingEdges(t *testing.T) {
 			t.Fatalf("AddNode(%q): %v", n, err)
 		}
 	}
-	for _, e := range [][2]string{{"alice", "bob"}, {"alice", "acme"}} {
-		if err := g.AddEdge(e[0], e[1], 1); err != nil {
-			t.Fatalf("AddEdge(%q,%q): %v", e[0], e[1], err)
+	// KNOWS is borne by two distinct edges to confirm de-duplication. A paged
+	// relationship has one type fixed at creation, so each type is its own
+	// (parallel) relationship.
+	for _, e := range [][3]string{
+		{"alice", "bob", "KNOWS"}, {"alice", "bob", "LIKES"},
+		{"alice", "acme", "KNOWS"}, {"alice", "acme", "WORKS_WITH"},
+	} {
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, e[2]); err != nil {
+			t.Fatalf("AddEdgeLabeled(%q,%q,%q): %v", e[0], e[1], e[2], err)
 		}
-	}
-	// KNOWS is borne by two distinct edges to confirm de-duplication.
-	if err := g.SetEdgeLabel("alice", "bob", "KNOWS"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("alice", "bob", "LIKES"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("alice", "acme", "KNOWS"); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetEdgeLabel("alice", "acme", "WORKS_WITH"); err != nil {
-		t.Fatal(err)
 	}
 
 	res, err := eng.Run(context.Background(),

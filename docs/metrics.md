@@ -5,38 +5,13 @@ public blocking APIs. It is the companion to the `internal/metrics`
 package and the CLAUDE.md mandate on "latency histograms on every
 public blocking API".
 
-> **Correction (2026-09-08): this inventory is partial, and the shortfall
-> is one-directional.** It used to claim to enumerate *every* metric, and
-> it does not. Counted from the non-test sources of the module proper
-> (excluding `bench/`, `examples/` and `cmd/`), the module emits **555
-> distinct metric names**, which collapse to **390 families** once the
-> paired `.errors` siblings described below are folded in. The tables in
-> this document name **211** of those families — 206 before this
-> correction, plus the five added by it — so **179 families remain
-> undocumented here**. At least 78 of the absent families are latency
-> observations taken with `metrics.Time`; the remainder are counters and
-> gauges.
->
-> Nothing documented here is stale: every table row corresponds to a name
-> the current tree still emits. The five rows whose names carry `<…>` or
-> `{…}` placeholders are the documented forms of names composed at
-> runtime, and they match by expansion rather than literally.
->
-> Enumerating the remaining 179 families is out of scope for this
-> correction. Treat the tables below as an index of the metrics that have
-> been reviewed and described, not as the complete emission surface; read
-> the emission surface from the source.
-
-> **Addendum (2026-09-17, `v0.15.0`).** The `cypher.csr_pair_cache` family —
-> six counters, two of them added in `v0.15.0` — is now documented below.
-> **The four figures in the correction above were NOT re-derived**, and this
-> addendum deliberately does not adjust them. A scan of literal metric-name
-> arguments over the same file set at this release's commit counts **527
-> distinct names collapsing to 362 families**, which does not reproduce the
-> 555/390 recorded above; the two counts were taken by different methods and
-> the discrepancy has not been attributed. Read the emission surface from the
-> source, exactly as the correction says, and treat every count on this page —
-> the ones above and this one — as needing re-derivation before it is quoted.
+> **Scope.** This inventory is partial: it describes the metrics that have
+> been reviewed, not the whole emission surface; read that from the source.
+> Every metric name in the tables below was checked against the non-test
+> sources at `f704d660` (rmp task 3495): each appears there as a metric name.
+> The descriptions of the storage sections (`store/*`, `graph/lpg/paged`,
+> `internal/memtrack`, the MVCC write-side series) were checked against the
+> same sources; the descriptions of the other sections were not re-checked.
 
 The metrics are emitted through the [`metrics.Backend`][pubmetrics]
 interface, exposed by the public `github.com/FlavioCFOliveira/GoGraph/metrics`
@@ -96,8 +71,8 @@ latency samples aggregate across label values, and a labelled gauge is
 last-writer-wins.
 
 Series published before labels existed keep their name-encoded dimensions
-(`bolt.server.HandleMessage.message.<type>`, `lpg.mvcc.conflicts.store.<store>`,
-`lpg.mvcc.chain_depth.bucket.<n>`): renaming a published series is an observable
+(`bolt.server.HandleMessage.message.<type>`,
+`lpg.mvcc.conflicts.total.store.<store>`): renaming a published series is an observable
 change and has not been made.
 
 ## Latency overhead
@@ -330,6 +305,24 @@ a call records a single sample regardless of entry point (rmp #1524).
 | `store.wal.Encode`                  | Encode one frame to a writer.                                      |
 | `store.wal.Decode`                  | Decode one frame from a reader.                                    |
 
+Counters of the paged writer's append path (sprint 382 D658). The append path
+runs under the callers' page latches, so it calls no metrics backend: each event
+is counted in an atomic and reported by `wal.Writer.PublishAppendCounters`, which
+the store's metrics publisher runs on every tick and once at Close, and which
+`wal.Writer.Close` runs once more. A series therefore lags its events by up to
+one publication interval (`metrics.DefaultPublishInterval` unless configured).
+A writer of an older frame version still reports them at once.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `store.wal.AppendRecordFPI.reassembled` | counter | Page-change records assembled again because a checkpoint moved the full-page-image horizon before their reservation. |
+| `store.wal.paged.directFrames` | counter | Frames larger than half of the WAL buffer, written directly instead of through the buffer. |
+| `store.wal.Encode.errors` | counter | Frames refused because their payload exceeds the frame size limit. |
+| `store.wal.segment.rollover` | counter | Switches to a new WAL segment. |
+| `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
+| `store.wal.segment.created` | counter | WAL segment files created. |
+| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
+
 ### `store/csrfile`
 
 Source: `store/csrfile/metrics.go` (rmp #2532). `WriteToFileWith` records under
@@ -353,6 +346,11 @@ consumer's traversal loop.
 
 ### `store/snapshot`
 
+`store/snapshot` reads and writes the legacy snapshot format. Only the legacy
+store migration (`internal/migrate`, run by `cmd/gograph-migrate`) and
+`cmd/fmtfixture` use it, so these series appear only while a legacy store is
+migrated.
+
 | Metric                                  | Description                                                    |
 | --------------------------------------- | -------------------------------------------------------------- |
 | `store.snapshot.WriteCSR`               | Serialise a CSR to a snapshot writer.                          |
@@ -371,56 +369,165 @@ consumer's traversal loop.
 
 ### `store/txn`
 
+`store/txn` is the transactional surface of a store opened with `store.Open`:
+a transaction buffers its ops and `Commit` hands them to the paged engine
+through `store/txn/pagedcommit`, which applies and commits them as one storage
+transaction.
+
 | Metric                       | Description                                                           |
 | ---------------------------- | --------------------------------------------------------------------- |
 | `store.txn.Begin`            | Open a new transaction (synchronous wrapper).                         |
 | `store.txn.BeginCtx`         | Open a new transaction with context.                                  |
-| `store.txn.Commit`           | fsync-append every buffered op then apply to the graph.               |
-| `store.txn.Rollback`         | Discard buffered ops without touching WAL or graph.                   |
-| `store.txn.NewReadOnlyStore` | Construct a store with no WAL that refuses every commit that would write (`store/txn/txn.go`). |
-| `store.txn.appendOnly.handleRecordTooLarge` | Counter: commits refused **before** a sequence was minted because an edge handle would carry more labels or properties than `store/snapshot` can capture, which would commit a record that then blocks every checkpoint for ever (`store/txn/txn.go:2025`). |
+| `store.txn.Commit`           | Commit the buffered ops through the paged engine; returns once the COMMIT record is durable and the transaction visible. |
+| `store.txn.Rollback`         | Discard the buffered ops; no page was touched before `Commit`.        |
+| `store.txn.RunUnderCommitLock` | Run a callback while no commit is in flight.                        |
+| `store.txn.NewPagedStore`    | Construct the transactional store over the paged engine (`store/txn/paged.go`). |
+| `store.txn.enterWriter.blocked` | Counter: `Begin` calls that waited for a `RunUnderCommitLock` quiesce. |
+| `store.txn.appendOnly.txnTooLarge` | Counter: commits refused because the transaction holds more ops than the store's `MaxTxnOps` bound (`store/txn/paged.go`). |
 
 ### `store`
 
 | Metric       | Description                                                                                         |
 | ------------ | --------------------------------------------------------------------------------------------------- |
-| `store.Open` | Composed open of a store directory: recovery, the clean gate, the WAL open, and the store built from the recovery result (`store/open.go`). The `.errors` sibling counts every refused or failed open, including an unclean recovery. |
-| `store.Open.readOnly` | Counter: unclean recoveries opened read-only because `Options.AllowUnclean` was set (`store/open.go`). |
+| `store.Open` | `store.Open` / `store.OpenCtx` of a store directory (`store/open.go`). The `.errors` sibling counts every refused or failed open. |
+| `store.OpenPaged` | The paged open behind `store.Open`: format gate, creation of a new store, assembly and recovery (`store/paged_open.go`). The `.errors` sibling counts every refused or failed open. |
+| `store.OpenPaged.created` | Counter: opens that created a new, empty store. |
+| `store.OpenPaged.unclean` | Counter: opens refused because the WAL did not end cleanly (`store.UncleanPagedError`). |
+| `store.DB.Close` | `DB.Close` / `DB.CloseCtx`: the paged engine's shutdown (`store/db.go`). The `.errors` sibling counts failed closes. |
 
 ### `store/checkpoint`
 
+The paged engine's fuzzy checkpointer (`store/checkpoint/paged.go`), emitted
+once per checkpoint by `Paged.RunOnce` and by the trigger loop.
+
 | Metric                                       | Description                                                              |
 | -------------------------------------------- | ------------------------------------------------------------------------ |
-| `store.checkpoint.Trigger`                   | Request a checkpoint (synchronous wrapper).                              |
-| `store.checkpoint.TriggerCtx`                | Request a checkpoint with context.                                       |
-| `store.checkpoint.wal_truncated_bytes`       | Counter: bytes reclaimed from the WAL prefix on each successful checkpoint. Emitted post-snapshot, post-truncate; the lifetime aggregate is also surfaced as `Stats.WALTruncBytes`. |
-| `store.checkpoint.snapshot_unreadable`       | Counter: published snapshots that `VerifySnapshotReadable` rejected. The checkpoint then fails stop and **retains** the WAL rather than truncating it (`store/checkpoint/checkpoint.go:1111`). |
+| `store.checkpoint.paged`                     | Latency of one checkpoint.                                               |
+| `store.checkpoint.paged.errors`              | Counter: failed checkpoints.                                             |
+| `store.checkpoint.paged.pages_flushed`       | Counter: frames written back.                                            |
+| `store.checkpoint.paged.redo_distance_bytes` | Gauge: WAL bytes past the redo point at completion, the WAL a recovery would replay. |
+| `store.checkpoint.paged.panics`              | Counter: metrics-backend panics contained in the trigger-loop goroutine. Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
+
+### `store/undo`
+
+Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
+(`undo.space.*`, `undo.purge.*`), `store/undo/retention.go`
+(`undo.retention.*`) and `store/undo/rollback.go` (`undo.rollback.*`); task
+3472. None is emitted while a page latch is held.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `undo.pages.allocated` | counter | Undo pages linked into a stream. |
+| `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass. |
+| `undo.purge.pass` | latency | One purge pass. |
+| `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
+| `undo.purge.failures` | counter | Purge fail-stops. |
+| `undo.purge.history` | gauge | Streams whose head transaction has ended and is not yet purged, once per pass. |
+| `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. |
+| `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |
+| `undo.retention.held_by_plain_reader_passes` / `.suspended_passes` | counter | Retention passes held by a plain reader / suspended. |
+| `undo.purge.panics` | counter | A metrics-backend panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
+| `undo.rollback.steps` | counter | Undo records restored by a rollback, inline or on the rollback pool; counted after each restore. |
+| `undo.rollback.completed` | counter | Rollbacks that logged END, released their undo stream and recorded the transaction ABORTED. |
+| `undo.rollback.handoffs` | counter | Rollbacks that `RollbackPool.Rollback` handed to the background rollback pool after an inline step returned a non-fatal error; the transaction stays ABORTING until the pool ends it. |
+| `undo.rollback.failures` | counter | Rollback jobs that failed; each fail-stops the undo store, and the transaction stays ABORTING for the next open to roll back. |
+| `undo.rollback.panics` | counter | A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
+
+### `store/pagecache`
+
+Source: `store/pagecache/stats.go`, `store/pagecache/fpi.go` (tasks 3407,
+3472). Cache events are counted in atomics, never through the metrics backend
+on the hot path; the store's metrics publisher emits them on its interval,
+counters as deltas since the previous publication. See
+[`page-cache.md`](page-cache.md).
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `store.pagecache.hits` | counter | Faults that found the page resident. |
+| `store.pagecache.faults` | counter | Faults that read the page from its data file. |
+| `store.pagecache.bytes_read` / `.bytes_written` | counter | Data-file bytes read (faults and prefetch) / written (pages × 16 KiB). |
+| `store.pagecache.flushes` | counter | Page writes completed by `Pager.WriteBack` (write-back workers, rings, checkpoint). |
+| `store.pagecache.write.errors` | counter | Page writes that failed (`ENOSPC` included). |
+| `store.pagecache.evictions{state}` | counter | Evictions; `state` = `clean` or `dirty` (written back first). |
+| `store.pagecache.evictions.cooperative` | counter | Evictions done by a faulting goroutine rather than the background evictor. |
+| `store.pagecache.ring.reclaims` / `.ring.writebacks` | counter | Ring frames reused in place (`Evictor.Reclaim`) / dirty ring frames written back by their ring. |
+| `store.pagecache.acquire.blocked` | counter | Frame acquisitions that found the free list empty and had to sweep or wait. |
+| `store.pagecache.io.blocked` | counter | Data-file I/O that waited for an I/O slot. |
+| `store.pagecache.exhausted` | counter | Faults that returned `ErrCacheExhausted`. |
+| `store.pagecache.checksum_failures` | counter | Pages read that failed checksum or structural verification; each fail-stopped the Pager. |
+| `store.pagecache.writeback.errors` | counter | Background write-backs that failed. |
+| `store.pagecache.prefetch.requests` / `.pages` / `.resident` / `.errors` | counter | Hints accepted into the queue, pages read by the prefetcher, hinted pages already resident or being read, failed prefetch reads. |
+| `store.pagecache.prefetch.dropped_pages{reason}` | counter | Read-ahead pages dropped; `reason` = `queue_full`, `no_frame` or `no_io_slot`. |
+| `store.pagecache.capacity` / `.size` | gauge | Frames / resident frames. |
+| `store.pagecache.hit_ratio` | gauge | Hits / (hits + faults) since the Pager was created; 0 before the first fault. |
+| `store.pagecache.free` / `.dirty` / `.pinned` | gauge | Free, dirty and pinned frames. |
+| `store.pagecache.reserve` | gauge | Free frames the evictor keeps. |
+| `store.pagecache.writeback.in_flight` | gauge | Background write-backs in progress. |
+| `store.pagecache.io.slots.capacity` / `.in_use` | gauge | I/O slots of the data-file I/O limiter / slots held. |
+| `store.pagecache.prefetch.queue.size` / `.capacity` | gauge | Prefetch requests queued / queue bound. |
+| `store.pagecache.goroutines{component}` | gauge | Live goroutines; `component` = `evictor` or `prefetch`. |
+| `store.pagecache.fpi.images` / `.fpi.bytes` | counter | Full-page images written to the WAL / their bytes (16 KiB minus the elided hole each). |
+| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A metrics-backend panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
+
+### `internal/memtrack` (store memory budget)
+
+Source: `internal/memtrack/budget.go` (`Budget.Publish`, sprint 382 D17a). The
+store's metrics publisher emits them on its interval; the counter is the delta
+since the previous publication. `consumer` = `page_cache` (the fixed page-cache
+reservation), `query` (open statements: shared-pool usage minus the metadata
+accounts) or a metadata account name.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `memtrack.budget.total_bytes` | gauge | The whole budget; 0 when the budget only tracks. |
+| `memtrack.budget.shared_bytes` | gauge | The remainder shared by query memory and metadata after the page-cache reservation; 0 when the budget only tracks. |
+| `memtrack.budget.reserved_bytes{consumer}` | gauge | Bytes each consumer holds. |
+| `memtrack.budget.refused{consumer}` | counter | Reservations refused with `ErrPoolExhausted`; `consumer` = `query` or a metadata account name. |
+
+### `graph/lpg/paged`
+
+Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `paged.admission.capacity` | gauge | Write transactions admitted at once (D617). |
+| `paged.admission.in_use` | gauge | Admission slots held. |
+| `paged.admission.waiting` | gauge | Writers queued for a slot. |
+| `paged.admission.blocked` | counter | Acquisitions that had to queue, counted when they queue. |
+| `paged.admission.wait` | latency | Time a queued acquisition waited, admitted or ended by its context. |
+| `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
+| `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
+| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
+
+### `internal/metrics`
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A metrics-backend panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
 
 ### `store/recovery`
 
+Paged recovery (`store/recovery/paged.go`), once per open:
+
 | Metric                                | Description                                                      |
 | ------------------------------------- | ---------------------------------------------------------------- |
-| `store.recovery.Decode`               | Decode one transactional WAL payload.                            |
-| `store.recovery.Open`                 | Snapshot+WAL recovery into a fresh graph (any key type).         |
-| `store.recovery.OpenCtx`              | Context-aware recovery; honours cancellation and deadlines.      |
-| `store.recovery.NewStoreCapped.producerCapClamped` | Counter: reopens where the requested producer transaction op cap exceeded this recovery's replay cap and was ratcheted down to it, so a committed transaction cannot become unreplayable (`store/recovery/recovery.go:401`). |
-| `store.recovery.openCodec.committedTxnCorruptOp`   | Counter: committed transactions whose op body could not be decoded. That transaction and every later one are discarded, the result is classified **not** clean, and `ErrCommittedTxnCorruptOp` is reported through `Result.TailErr` (`store/recovery/recovery.go:2033`). |
+| `store.recovery.paged.records`        | Counter: WAL v5 records scanned from the redo position.          |
+| `store.recovery.paged.images`         | Counter: blocks installed from a full-page image.                |
+| `store.recovery.paged.applied`        | Counter: op blocks applied.                                      |
+| `store.recovery.paged.skipped`        | Counter: op blocks skipped because the page was already newer.   |
+| `store.recovery.paged.losers`         | Counter: transactions found in flight, queued for rollback.      |
+| `store.recovery.paged.unclean`        | Counter: recoveries whose WAL did not end cleanly.               |
 
-The counters below are emitted by the **engine** (`cypher`) as it re-registers
-each recovered secondary index, not by `store/recovery` itself, which loads none.
-They name the recovery event rather than the emitting package so an operator can
-read a reopen's index work as one group. See "Recovery semantics" in
-[`persistence.md`](persistence.md).
-
-| Metric                                       | Description                                                                    |
-| -------------------------------------------- | ------------------------------------------------------------------------------ |
-| `store.recovery.indexes.hydrated`            | Counter: indexes populated from a snapshot `indexes/<name>.bin` payload.        |
-| `store.recovery.indexes.rebuilt`             | Counter: indexes populated by scanning the recovered graph instead.             |
-| `store.recovery.indexes.backfill_nodes`      | Counter: node references those rebuilds materialised (the work hydration saves).|
-| `store.recovery.indexes.payload_unreadable`  | Counter: payloads recovery reported unreadable (missing file or CRC mismatch).  |
-| `store.recovery.indexes.payload_corrupted`   | Counter: CRC-valid payloads whose own `Deserialize` rejected them.              |
+The `store.recovery.Decode`, `store.recovery.OpenTail`,
+`store.recovery.ScanTail.*` and `store.recovery.openCodec.*` series are emitted
+only by the legacy-store migration (`internal/migrate/legacylog`), which reads a
+legacy WAL.
 
 ### `store/bulk`
+
+These series belong to `bulk.Loader`, the adjacency-only loader that writes a
+Tier 2 csrfile ([`tier2.md`](tier2.md)); `bulk.Build`, which creates a paged
+store, emits none of them.
 
 | Metric                       | Description                                                           |
 | ---------------------------- | --------------------------------------------------------------------- |
@@ -468,9 +575,7 @@ counter is a subset of its `.engage` counter.
 | `cypher.exec.columnar_project.engage` | `ColumnarProject` filled its first chunk (column-major output). |
 | `cypher.exec.columnar_limit.engage` | `ColumnarLimit` filled its first chunk (the LIMIT kept the chunk chain unbroken). |
 | `cypher.exec.parallel_aggregate.engage` / `.serial` | `ParallelAggregateScan` dispatched its morsels / with a budget of one worker, run inline. |
-| `cypher.exec.parallel_count.engage` / `.serial` | `ParallelCountScan` dispatched its morsels / with a budget of one worker. |
 | `cypher.exec.parallel_scan_project.engage` / `.serial` | `ParallelScanProject` dispatched its morsels / with a budget of one worker. |
-| `cypher.exec.allnodes_count.engage` / `.fallback` | `AllNodesCountScan` answered a count / by walking every live node because the O(1) live count declined. |
 
 Plan-cache event counters (no latency dimension; incremented as raw counters):
 
@@ -481,54 +586,15 @@ Plan-cache event counters (no latency dimension; incremented as raw counters):
 | `cypher.plan_cache.evictions`       | Entry evicted from the bounded plan cache (S3-FIFO per shard; one per install at capacity). |
 | `cypher.plan_cache.invalidations`   | Entry invalidated by a schema change (DDL).      |
 
-CSR pair-cache events (`cypher/csr_pair_cache.go`). The cache holds derived
-adjacency pairs keyed by the snapshot they were built at, so a consultation
-either reaches the map or is **bypassed** before the map is read.
-
-**The first four counters partition every consultation exactly.** `hits` and
-`misses` are incremented inside the map lookup; the two `bypasses_*` counters
-cover the paths that never reach it. That partition is what makes a measured hit
-rate readable at all — without it, a workload in which every consultation was
-bypassed reads 100 %. The identity
-`misses + bypasses == Δ csrPairUncachedBuildCount` holds over any drive and is
-pinned by `TestCSRPairCache_ConsultationsPartitionExactly`. The two `bypasses_*`
-counters were added in `v0.15.0` (rmp #2866).
-
-The last two counters are on the **put** path and are not part of that
-partition.
-
-| Counter                                      | Description                                                                                                                       |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `cypher.csr_pair_cache.hits`                 | Consultation that reached the map and found a usable entry.                                                                        |
-| `cypher.csr_pair_cache.misses`               | Consultation that reached the map and found none.                                                                                  |
-| `cypher.csr_pair_cache.bypasses_no_cache`    | Consultation short-circuited because there was no cache to consult (`cache == nil`).                                               |
-| `cypher.csr_pair_cache.bypasses_own_writes`  | Consultation short-circuited because the view resolves through a write transaction and therefore sees its own uncommitted writes, which must neither be served from nor stored into a cache shared across transactions (rmp #2446). |
-| `cypher.csr_pair_cache.replacements`         | Entry replaced at a superseded state — the equivalent of an eviction, and the signal that the graph is being written often enough that the cache is not paying for itself. |
-| `cypher.csr_pair_cache.stale_puts_dropped`   | Put discarded because the cache already holds a key newer than the one offered.                                                     |
-
-**The guard has three conditions and only two buckets, deliberately.** It is
-`cache == nil || g == nil || viewCarriesOwnWrites(g)`, but a nil view falls
-through to a dereference and panics before any reader could observe its bucket.
-A third bucket was written, found impossible to move in a surviving process, and
-removed rather than shipped as a counter that cannot increment.
-
-Measured bypass behaviour at `v0.15.0` (rmp #2866): a read-only workload hits
-**99.98 %**; a topology-mutating workload hits **19.5 %** at `-spokes 400` and
-**8.5 %** at 4 000, because the snapshot in the key moves under it. **No new key
-was implemented** — see
-[`docs/campaign-whole-surface-2026-09-16.md`](campaign-whole-surface-2026-09-16.md).
-
-Relationship count-store events (`cypher/count_metrics.go`, task #2087, design
-`docs/count-store-design.md`). The store is derived and non-durable; it is
-maintained from the write path and read by the exact-count estimate providers:
+Relationship count-store consultations (`cypher/count_metrics.go`,
+`cypher/paged_estimate.go`). The counts are the paged store's durable count
+store (storage format §12.7, D575); the estimate reads a relationship counter
+at the query's snapshot:
 
 | Metric                             | Kind      | Description                                                                                          |
 | ---------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
-| `cypher.countstore.recompute`      | histogram | One O(V+E) reopen recompute, start to finish.                                                          |
-| `cypher.countstore.delta.applied`  | counter   | Individual E/D/T cell increments applied on a write transaction's commit fan-out.                       |
-| `cypher.countstore.lookup`         | counter   | Provider consultations that reached a present store.                                                   |
-| `cypher.countstore.lookup.veto`    | counter   | The subset a dirty X-scoped family forced to `estFallback`.                                            |
-| `cypher.countstore.relabel.dirtied`| counter   | Node relabels that marked count cells non-exact.                                                        |
+| `cypher.countstore.lookup`         | counter   | Relationship-count estimates requested from the store.                                                |
+| `cypher.countstore.lookup.veto`    | counter   | The subset where the counter declined or the read failed, so the estimate fell back (`estFallback`).  |
 
 Planner-statistics events (`cypher/stats_metrics.go` and `cypher/plan_qerror.go`,
 tasks #2102 and #2767, design `docs/statistics-design.md`). Statistics are
@@ -620,8 +686,7 @@ per-message latencies in `bolt/server/msgmetrics.go`.
 
 ### Bounded-resource utilisation gauges
 
-Every bounded cache, queue and budget outside `graph/lpg` (whose MVCC gauges are
-listed in their own section) publishes its occupancy and its bound as gauges
+Every bounded cache, queue and budget listed below publishes its occupancy and its bound as gauges
 (rmp #2201). Each is published when the occupancy changes — never on a cache
 hit — and is process-wide: with several engines, servers or budgets in one
 process, a gauge shows the most recent writer's instance.
@@ -630,11 +695,9 @@ process, a gauge shows the most recent writer's instance.
 | --- | --- |
 | `cypher.plan_cache.size` / `.capacity` | Cached plans across every shard / the configured total bound. Published on install and on clear. |
 | `cypher.expr.regex_cache.size` / `.capacity` | Compiled `=~` patterns in the process-wide cache / its bound (1024). Published when a miss stores a pattern. |
-| `cypher.csr_pair_cache.entries` / `.capacity` / `.bytes` | The single-entry CSR pair cache: occupancy (0 or 1), bound (1), and the resident bytes of the cached pair's arrays. Published when a pair is installed. |
 | `bolt.server.tx.quota.in_use` / `.principals` / `.limit` | Explicit-transaction slots held across all principals / principals holding at least one / the per-principal bound (`Options.MaxOpenTxPerPrincipal`). Published on every acquire and release of an enabled quota. |
 | `bolt.packstream.inbound_budget.in_use` / `.capacity` | Bytes reserved from the engine-wide inbound-decode budget / its ceiling. `in_use` is published on every reservation and release of an enabled budget; `capacity` once, when the budget is constructed (`NewServer`), so install the backend before constructing the server. |
 | `bolt.server.conn.slots.in_use` / `.capacity` | See [`bolt/server`](#boltserver). |
-| `store.checkpoint.trigger_queue.depth` / `.capacity` | Manual `Trigger` requests buffered and not yet taken by the checkpoint loop / the queue bound (4). Published on every submission and take. |
 | `search.centrality.pagerank_budget.in_use` / `.capacity` | Worker slots held by running PageRank calls / the budget's capacity. Published on every acquire and release. |
 
 ### Pool utilisation counters
@@ -645,7 +708,7 @@ module:** only the pools in the two tables below are instrumented.
 
 Every pool counter is named `<area>.pool.<name>.<event>`: `<area>` is the
 area prefix the owning package's other metrics use (`search`, `bolt`,
-`cypher`, `lpg`, `graph`, `store`), `<name>` is the pool's name in snake_case,
+`cypher`, `store`), `<name>` is the pool's name in snake_case,
 and `<event>` is `get`, `put` or `new`.
 
 The first table holds the original pools, which emit a `get` and a `put`
@@ -685,26 +748,19 @@ left the pool and were not returned.
 
 | Counter prefix | Pool | Acquire site |
 | --- | --- | --- |
-| `cypher.pool.stats_node_ref` | `cypher` `statsNodeRefPool` | `(key, id)` pair buffer of a statistics scan (`RefreshStatistics`). |
-| `cypher.pool.commit_node_states` | `cypher` `commitNodeStates` | Per-commit resolution state of an index-maintaining commit. |
 | `cypher.pool.node_id_chunk` | `cypher/exec` `nodeIDChunkPool` | Default-capacity node-id chunk handed out by the node scans. |
 | `cypher.pool.transpose_cursor` | `cypher/exec` `transposeCursorPool` | Per-vertex cursor of the transpose replay in a CSR pair build. |
-| `lpg.pool.commit_apply_snaps` | `graph/lpg` `Graph.commitApplySnaps` | Snapshot of a commit whose `CommitApplier` holds no shard lock. |
-| `graph.pool.node_ref` | `graph/io/graphml` `nodeRefPool` | `(name, id)` pair buffer of a GraphML export. |
 | `search.pool.graph_buf_free_list` | `search/community` `graphBufFreeListPool` | Cross-call free list of Leiden's level graph buffers. |
 | `search.pool.agg_scratch` | `search/community` `aggScratchPool` | Leiden aggregation scratch. |
 | `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |
 | `store.pool.edge_handles_encoders` | `store/snapshot` `edgeHandlesEncoders` | zstd encoder of an edge-handles snapshot file. |
 | `store.pool.edge_handles_decoders` | `store/snapshot` `edgeHandlesDecoders` | zstd decoder of an edge-handles snapshot file. |
 | `store.pool.encode_scratch` | `store/txn` `encodeScratchPool` | WAL frame encode scratch of a commit. |
-| `store.pool.op_frames` | `store/txn` `opFramesPool` | Run list of a commit that coalesces ops into frames. |
-| `store.pool.annex_id` | `store/txn` `annexIDPool` | Created-node id buffer of a commit's id annex. |
-| `store.pool.apply_slot` | `store/txn` `applySlotPool` | Apply-gate parking slot of a committer that waits its turn. |
 
 `search.JohnsonAPSP` has no pool of its own: it borrows from the Dijkstra pool
 and is counted by `search.pool.dijkstra.*`.
 
-Four pools on per-row or per-write paths deliberately emit **no** counter,
+Two pools on per-row or per-write paths deliberately emit **no** counter,
 because the counters regressed their benchmark on the no-op backend
 (measurements in
 [`docs/benchmarks/sync-pool-counters-2026-12-02-3183/`](benchmarks/sync-pool-counters-2026-12-02-3183/README.md)):
@@ -712,130 +768,50 @@ because the counters regressed their benchmark on the no-op backend
 | Pool | Benchmark | ns/op without → with counters |
 | --- | --- | --- |
 | `cypher` `rowCtxPool` (per-row evaluation context) | `BenchmarkRowCtxPool_Width4` | 43.8 → 48.4 (+10.4 %) |
-| `cypher` `walkIDPool` (mutator node-id walk buffer) | `BenchmarkPoolSite_WalkMutatorNodeIDs` | 1089 → 1112 (+2.1 %) |
-| `graph/lpg` `Graph.implicitCtx` (implicit-transaction state of a direct write) | `BenchmarkDirectWriteUncontended/set-property` | 162.2 → 166.1 (+2.4 %) |
 | `graph/index/count` `Store.tokens` (reader-lock slot token, every applied delta) | `BenchmarkApply_HotSerial` | 12.3 → 15.8 (+28.4 %) |
 
-`graph/lpg`'s per-transaction write state (`Graph.writeCtxFree`) is a one-slot
-atomic cache, not a `sync.Pool`, and has no counter.
+### MVCC write side (`graph/lpg/paged`, `graph/mvcc`)
 
-### `graph/lpg` — the MVCC substrate
+Multi-version concurrency control is GoGraph's only concurrency-control
+mechanism. The paged engine publishes its write-side series on the store's
+metrics interval (`graph/lpg/paged/writemetrics.go`, D575); the waits are
+counted where they happen (`graph/mvcc/txwait.go`, `graph/mvcc/claim.go`).
+Bucketed series carry the bucket in the NAME, not in a label (see
+[Labelled series](#labelled-series)); the bucket set is closed and the names are
+built once.
 
-Multi-version concurrency control is GoGraph's **only** concurrency-control
-mechanism, so the health of the MVCC substrate is the health of the module. These
-series are what makes it observable.
-
-Two naming shapes appear here, and the difference is deliberate:
-
-* the **latency** series follow the module-wide
-  `<package-path>.<ExportedSymbol>` convention, because they instrument public
-  blocking APIs exactly as every other entry in this document does;
-* the **substrate** series are named `lpg.mvcc.<quantity>`, because they describe a
-  mechanism rather than a call. They are gauges and counters published from the
-  background vacuum, not from any request path, so the workload they describe does
-  not pay for them.
-
-Bucketed series carry the bucket in the NAME (`…store.node_labels`,
-`…bucket.4_7`) rather than in a Prometheus label: they were published before
-`metrics.LabelledBackend` existed and keep their names (see
-[Labelled series](#labelled-series)). Every such name is drawn from a closed set
-and built once at init, so cardinality is bounded by construction and publication
-allocates nothing.
-
-#### Commit latency
-
-| Metric | Description |
-| --- | --- |
-| `graph.lpg.ApplyVersioned` | One autocommit write transaction, open to publish. |
-| `graph.lpg.ApplyVersionedCtx` | As above, with a context-bounded barrier acquisition. |
-| `graph.lpg.EndVersionedTx` | The publish of a multi-statement transaction. |
-| `lpg.mvcc.vacuum.pass` | One reclamation pass, start to finish. |
-
-The durable commit is measured a layer up, by `store.txn.Commit` and
-`store.txn.CommitWALOnly`; the client-visible one by `cypher.ExplicitTx.Commit` and
-`cypher.RunInTx`.
-
-#### Write outcomes
-
-`Commits` and `Aborts` are the two outcomes and partition the transactions that
-reached one. `Conflicts` is a CAUSE and is a **subset of aborts**, not a third
-bucket — the same relationship `pg_stat_database` has between `xact_rollback` and
-its conflict counters. A transaction that versioned nothing and hit no conflict is
-in neither: there was no decision to record.
+`Commits` and `Aborts` partition the transactions that reached an outcome.
+`Conflicts` is a cause and a subset of aborts.
 
 | Metric | Kind | Description |
 | --- | --- | --- |
 | `lpg.mvcc.writers.active` | gauge | Write transactions in flight. |
-| `lpg.mvcc.commits` | gauge | Transactions that published an instant. |
+| `lpg.mvcc.commits` | gauge | Transactions that published a commit timestamp. |
 | `lpg.mvcc.aborts` | gauge | Transactions refused publication. |
-| `lpg.mvcc.conflicts` | counter | One per DOOMED TRANSACTION, at the detection site. |
-| `lpg.mvcc.conflicts.store.<store>` | counter | The same, attributed to the store that refused it. |
 | `lpg.mvcc.conflicts.total` | gauge | Cumulative conflicts, sampled with the commit count so the two can be divided without racing two scrapes. |
 | `lpg.mvcc.conflicts.total.store.<store>` | gauge | Cumulative conflicts per store. |
 | `lpg.mvcc.conflict_rate` | gauge | `conflicts / (commits + aborts)`. |
+| `lpg.mvcc.commit_waits` | counter | Writers that queued behind an in-flight writer of the same object. |
+| `lpg.mvcc.commit_wait_timeouts` / `.commit_wait_cancels` | counter | Those waits that ended at the wait budget (`mvcc.DefaultWaitBudget`) / by the caller's context. |
+| `lpg.mvcc.unique_commit_waits` | counter | UNIQUE inserts that waited for a committing transaction holding the same value (D651). |
+| `lpg.mvcc.unique_commit_wait_cycles` | counter | Those that would have closed a cycle of committing transactions and doomed themselves instead. |
+| `lpg.mvcc.unique_commit_wait_timeouts` / `.unique_commit_wait_cancels` | counter | Those waits that ended at the wait budget / by the caller's context. |
 
 `<store>` is one of `node_labels`, `node_properties`, `node_existence`,
 `adjacency`, `edge_types`, `edge_types_by_handle`, `edge_types_by_ordinal`,
-`edge_props_by_handle`, `edge_props_by_ordinal`, `other`.
+`edge_props_by_handle`, `edge_props_by_ordinal`, `node_constraint`, `other`
+(`graph/mvcc/stores.go`).
 
-#### Retention and the reclamation horizon
+Commit latency (`graph/lpg/lpg.go`):
 
-| Metric | Kind | Description |
-| --- | --- | --- |
-| `lpg.mvcc.versions.{label,property,adjacency,edge_side,node_life}` | gauge | Live version records per store. |
-| `lpg.mvcc.versions.total` | gauge | Their sum: the memory the substrate is responsible for. |
-| `lpg.mvcc.versions.bound` | gauge | The churn bound the settled state returns to. |
-| `lpg.mvcc.versions.ceiling` | gauge | The instantaneous bound a committer waits at. |
-| `lpg.mvcc.index_removal_backlog` | gauge | Label-index removals waiting for the watermark. |
-| `lpg.mvcc.adjacency_conflict_stamps` | gauge | Nodes carrying an adjacency conflict stamp. |
-| `lpg.mvcc.watermark` | gauge | The oldest start timestamp any active snapshot holds. |
-| `lpg.mvcc.oldest_snapshot_age` | gauge | `now - watermark`. This IS the watermark age; it is published once, under one name. |
-| `lpg.mvcc.in_flight_commits` | gauge | Timestamps allocated but not yet published. |
-| `lpg.mvcc.sessions.waiting` | gauge | Sessions blocked waiting for the frontier to reach their own last commit. Read with `in_flight_commits`: those commits are what is holding the frontier back. |
-| `lpg.mvcc.snapshots.active` | gauge | Snapshots registered with the horizon — readers AND writers. |
-| `lpg.mvcc.readers.active` | gauge | `snapshots.active - writers.active`. |
-| `lpg.mvcc.snapshots.unregistered` | gauge | Snapshots that could not get a slot. **While this is non-zero reclamation is SUSPENDED** and version memory has no bound. |
-| `lpg.mvcc.snapshots.capacity` | gauge | The slot capacity the two above should be read against. |
-| `lpg.mvcc.horizon.capacity` | gauge | The same constant, published beside the vacuum's series. |
+| Metric | Description |
+| --- | --- |
+| `graph.lpg.ApplyVersioned` | `Graph.ApplyVersioned`: one storage write transaction, `fn` to commit or rollback. |
+| `graph.lpg.ApplyVersionedCtx` | The same, with a context: `Graph.ApplyVersionedCtx` and `lpg.Session` writes. |
+| `graph.lpg.EndVersionedTx` | `Graph.EndVersionedTx`: the commit or rollback of a transaction opened with `BeginVersionedTx`. |
 
-#### Version-chain depth
-
-Chain depth is read cost: a read steps back through each record newer than its own
-instant. The distribution is what matters, because one object with a chain of 200 is
-a latency spike that a mean over a million short chains reports as 1.0002. The
-buckets hold **retained** depth — what a read arriving now would walk — measured by
-the reclaimer during the walk it already performs.
-
-Each store's contribution describes that store's most recent complete sweep.
-
-| Metric | Kind | Description |
-| --- | --- | --- |
-| `lpg.mvcc.chain_depth.bucket.<b>` | gauge | Chains whose retained depth is in bucket `<b>`: `1`, `2_3`, `4_7`, `8_15`, `16_31`, `32_63`, `64_127`, `128_inf`. |
-| `lpg.mvcc.chain_depth.chains` | gauge | Chains counted, over every store. |
-| `lpg.mvcc.chain_depth.deepest` | gauge | The exact deepest retained chain — the last bucket is unbounded above, so without this a chain of 130 and one of 5000 read alike. |
-| `lpg.mvcc.chain_depth.{chains,deepest}.store.<s>` | gauge | The same, per store: `node_labels`, `node_properties`, `edge_sides`, `adjacency`. |
-
-Node existence has no entry: it is versioned, but at most one birth and one death
-per node, so it keeps no chain. Its retention is `lpg.mvcc.versions.node_life`.
-
-#### The background vacuum
-
-| Metric | Kind | Description |
-| --- | --- | --- |
-| `lpg.mvcc.vacuum.running` | gauge | 1 while a sweeper goroutine is alive. |
-| `lpg.mvcc.vacuum.starts` / `.exits` | gauge | Sweeper lifecycle. They differ by at most one. |
-| `lpg.mvcc.vacuum.passes` | gauge | Completed passes. |
-| `lpg.mvcc.vacuum.reclaimed` | gauge | Records released in total. |
-| `lpg.mvcc.vacuum.capped_passes` | gauge | Passes that stopped at the per-pass record bound. |
-| `lpg.mvcc.vacuum.backlog` | gauge | Versions created since the last pass began. |
-| `lpg.mvcc.vacuum.records_per_pass` | gauge | The per-pass upper bound on work. |
-| `lpg.mvcc.vacuum.pass_mean_ns` | gauge | Mean pass duration, for a consumer with no histogram backend. |
-| `lpg.mvcc.vacuum.pressure_unrelieved` | counter | A committer waited at the ceiling and the sweep freed nothing. |
-
-The measured cost of all of the above is recorded in
-[`benchmarks/mvcc-observability-2026-08-05.md`](benchmarks/mvcc-observability-2026-08-05.md):
-the read path is unchanged, and a write transaction pays two atomic increments —
-1.42 ns on an otherwise empty bracket, unmeasurable on one that writes.
+The durable store's commit is also measured by `store.txn.Commit`; the
+client-visible one by `cypher.ExplicitTx.Commit` and `cypher.RunInTx`.
 
 ## Error counters
 

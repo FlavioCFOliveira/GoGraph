@@ -14,15 +14,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const relHubDegree = 2000
 
 func relHubGoAPI(b *testing.B) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	must := func(err error) {
 		if err != nil {
 			b.Fatal(err)
@@ -40,7 +40,7 @@ func relHubGoAPI(b *testing.B) *cypher.Engine {
 
 func relHubCypher(b *testing.B) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunInTx(context.Background(), fmt.Sprintf(
 		"CREATE (h:H) WITH h UNWIND range(1, %d) AS i CREATE (h)-[:FRIEND {since: i}]->(:T)", relHubDegree), nil)

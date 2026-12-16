@@ -13,6 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
@@ -627,6 +628,7 @@ func setupTransportArmLazy(
 // separately before either number could be read.
 type transportServer struct {
 	srv      *server.Server
+	eng      *cypher.Engine // closed by Close, after the server drained
 	ln       net.Listener
 	dial     func() (net.Conn, error)
 	cancel   context.CancelFunc
@@ -702,7 +704,12 @@ func newTransportServer(kind string) (*transportServer, error) {
 	if !spec.defaultLog {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	srv, err := server.NewServer(sim.SimEngineForServer(), server.Options{
+	eng, err := sim.SimEngineForServer()
+	if err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("new engine (%s): %w", kind, err)
+	}
+	srv, err := server.NewServer(eng, server.Options{
 		Auth:        server.NoAuthHandler{},
 		ConnTimeout: transportConnTimeout,
 		// Discarded on both A/B arms. server.NewServer logs a NoAuth and a
@@ -713,11 +720,12 @@ func newTransportServer(kind string) (*transportServer, error) {
 	})
 	if err != nil {
 		_ = ln.Close()
-		return nil, fmt.Errorf("new server (%s): %w", kind, err)
+		return nil, errors.Join(fmt.Errorf("new server (%s): %w", kind, err), eng.Close())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &transportServer{
 		srv:      srv,
+		eng:      eng,
 		ln:       ln,
 		dial:     dial,
 		cancel:   cancel,
@@ -727,19 +735,21 @@ func newTransportServer(kind string) (*transportServer, error) {
 	return ts, nil
 }
 
-// Close cancels the serve context and waits for the server to drain.
+// Close cancels the serve context, waits for the server to drain, and closes
+// the engine.
 //
 // [server.Server.Serve] closes the listener itself once its accept context is
 // cancelled and then waits for every connection goroutine, so the listener is
 // deliberately NOT closed here: doing so would race the server's own close.
 func (t *transportServer) Close() error {
 	t.cancel()
+	var err error
 	select {
-	case err := <-t.serveErr:
-		return err
+	case err = <-t.serveErr:
 	case <-time.After(30 * time.Second):
-		return fmt.Errorf("transport server (%T): serve goroutine did not exit", t.ln)
+		err = fmt.Errorf("transport server (%T): serve goroutine did not exit", t.ln)
 	}
+	return errors.Join(err, t.eng.Close())
 }
 
 // transportOut is the record count of the records in slot, with the RUN and

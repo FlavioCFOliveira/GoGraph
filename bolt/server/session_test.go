@@ -9,15 +9,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newTestEngine creates a minimal, populated Cypher engine for use in
 // session tests.
 func newTestEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -261,6 +260,9 @@ func TestSession_IllegalTransition(t *testing.T) {
 func newReadySession(t *testing.T) *Session {
 	t.Helper()
 	sess := newSession(newTestEngine(t), NoAuthHandler{}, "")
+	// End any stream or transaction the test leaves open before the graph's
+	// own cleanup closes it: the paged engine's Close waits for them.
+	t.Cleanup(sess.Close)
 	if _, err := sess.HandleMessage(context.Background(), helloMsg()); err != nil {
 		t.Fatalf("HELLO: %v", err)
 	}
@@ -281,7 +283,7 @@ func TestSession_Run_Pull_All(t *testing.T) {
 	t.Parallel()
 
 	// Build a graph with two nodes so MATCH (n) RETURN n yields 2 rows.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -367,7 +369,7 @@ func TestSession_Run_Pull_All(t *testing.T) {
 func TestSession_Pull_Paginated(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -436,7 +438,7 @@ func TestSession_Pull_Paginated(t *testing.T) {
 func TestSession_Discard(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

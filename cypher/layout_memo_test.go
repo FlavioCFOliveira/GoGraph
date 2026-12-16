@@ -86,8 +86,8 @@ func TestLayoutMemo_CachedMatchesRebuilt(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.swap {
-				labelSrc := &lpgLabelResolver{g: cached.g.ReadAt(nil), eng: cached, ctx: context.Background()}
-				swaps, err := computeReorderSwaps(context.Background(), entry.reorderCandidates, labelSrc, tc.params, int64(cached.g.LiveOrderStored()))
+				labelSrc := &lpgLabelResolver{g: portBView(t, cached.g), eng: cached, ctx: context.Background()}
+				swaps, err := computeReorderSwaps(context.Background(), entry.reorderCandidates, labelSrc, tc.params, liveNodeTotal(context.Background(), portBView(t, cached.g)))
 				if err != nil || len(swaps) == 0 {
 					t.Fatalf("the swap shape did not fire a swap (err=%v): the test would not cover it", err)
 				}

@@ -47,7 +47,7 @@ func injectionHarness(t *testing.T) (*mvccHarness, *mvccSessionState) {
 // disagrees with the engine (the oracle was never told about a committed
 // node) must produce a snapshot-stability violation.
 func TestMVCCIsolation_StabilityCheckerFires(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, s := injectionHarness(t)
 	mustExecCommit(t, s.sess, "CREATE (n:Person {name:'x', age:1})", nil)
 
@@ -77,7 +77,7 @@ func TestMVCCIsolation_StabilityCheckerFires(t *testing.T) {
 // the rmp #2354 contract allows a refused-void write to diverge — and a clean
 // COMMIT of the suspect transaction must then convert it into a violation.
 func TestMVCCIsolation_RYOWCheckerFires(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, s := injectionHarness(t)
 
 	tx, err := s.sess.BeginTx(context.Background())
@@ -119,7 +119,7 @@ func TestMVCCIsolation_RYOWCheckerFires(t *testing.T) {
 // transaction, the engine holds no such node, and the probe at the next BEGIN
 // must fire.
 func TestMVCCIsolation_CrossTxRYOWCheckerFires(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, s := injectionHarness(t)
 	// Broken adjudication: the committed model holds a name the engine lacks.
 	h.oracle.ApplyCreate(tmplCreatePerson, map[string]any{"name": "ghost", "age": int64(1)})
@@ -149,7 +149,7 @@ func TestMVCCIsolation_CrossTxRYOWCheckerFires(t *testing.T) {
 // pair exists on the engine, so every probe and the present-state sweep must
 // report the strict subset.
 func TestMVCCIsolation_PairCheckerFires(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, s := injectionHarness(t)
 	// Half a pair on the engine; the registry claims the pair committed whole.
 	mustExecCommit(t, s.sess, "CREATE (n:Person {name:'mv-s0-pa0', age:1})", nil)
@@ -188,7 +188,7 @@ func TestMVCCIsolation_PairCheckerFires(t *testing.T) {
 // stability probes with commits folded between BEGIN and the read, doomed
 // transactions observed surfacing as conflicts, and committed pairs probed.
 func TestMVCCSessions_IsolationGreen20Seeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	var agg MVCCSessionsResult
 	for seed := uint64(1); seed <= 20; seed++ {
@@ -216,9 +216,11 @@ func TestMVCCSessions_IsolationGreen20Seeds(t *testing.T) {
 	if agg.RYOWCrossTx == 0 || agg.PairsCommitted == 0 || agg.PairProbes == 0 {
 		t.Fatalf("checker never exercised: %+v", agg)
 	}
-	if agg.TxDoomed == 0 {
-		t.Fatal("no doomed transaction observed surfacing as a conflict across 20 seeds — the rmp #2354 contract path never ran")
-	}
+	// No TxDoomed floor: on the paged engine a refused write fails its own
+	// statement with a serialization conflict (first-updater-wins at write
+	// time), so a transaction never runs on in a doomed state whose reads
+	// diverge — the rmp #2354 path is unreachable (sprint 382 task 3476).
+	// TxDoomed is still counted and logged.
 	t.Logf("aggregate: stab=%d/%d ryow=%d cross=%d pairs=%d probes=%d doomed=%d",
 		agg.StabilityProbes, agg.StabilityInterleaved, agg.RYOWProbes,
 		agg.RYOWCrossTx, agg.PairsCommitted, agg.PairProbes, agg.TxDoomed)

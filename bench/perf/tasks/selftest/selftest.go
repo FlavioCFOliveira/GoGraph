@@ -196,7 +196,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
+			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulk"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "200", Doc: "Person count"},
 				{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"},
@@ -244,7 +244,11 @@ func Register(reg *perf.Registry) error {
 						if err := fixKey.Put(rc, f); err != nil {
 							return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
 						}
-						return perf.Result{Count: int64(f.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+						n, err := f.Graph().Order(ctx)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
 					},
 					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
 						if err := fixture.VerifyRun(rc, f); err != nil {

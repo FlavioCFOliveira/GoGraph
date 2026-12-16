@@ -17,7 +17,6 @@ package cypher
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -33,7 +32,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // projectBSIPropValue classifies a property payload for the bit-sliced index:
@@ -55,18 +54,15 @@ func projectBSIPropValue(v any) bsi.State {
 // newBoundNodeBSIIndex builds a bsi.Index bound to (label, prop) on g, from
 // the same reads the hash and btree bindings use.
 func newBoundNodeBSIIndex(g *lpg.ReadView[string, float64], label, prop string) (*bsi.Index, error) {
-	labelID, propID, err := indexTokenIDs(g, label, prop)
-	if err != nil {
+	if err := indexTokens(label, prop); err != nil {
 		return nil, err
 	}
 	rawValue := nodeIndexRawValue(g, prop)
 	return bsi.New(bsi.Binding{
-		PropertyID: propID,
-		LabelID:    labelID,
-		Label:      label,
-		Property:   prop,
-		Project:    projectBSIPropValue,
-		Eligible:   nodeIndexEligible(g, labelID),
+		Label:    label,
+		Property: prop,
+		Project:  projectBSIPropValue,
+		Eligible: nodeIndexEligible(g, label),
 		Current: func(id graph.NodeID) bsi.State {
 			pv, ok := rawValue(id)
 			if !ok {
@@ -77,156 +73,16 @@ func newBoundNodeBSIIndex(g *lpg.ReadView[string, float64], label, prop string) 
 	})
 }
 
-// backfillNodeBSIIndex loads every node of label holding prop AS OF rv's
-// instant into idx. It follows the two-phase scan and the cancellation-poll
-// granularity of [Engine.backfillNodeBTreeIndexNumeric]; on cancellation it
-// returns ctx.Err() and the index, never registered, is discarded.
-func (e *Engine) backfillNodeBSIIndex(
-	ctx context.Context, rv *lpg.ReadView[string, float64], idx *bsi.Index, label, prop string,
-) error {
-	mapper := rv.AdjList().Mapper()
-	type nodeRef struct {
-		key string
-		id  graph.NodeID
-	}
-	refs := make([]nodeRef, 0, mapper.Len())
-	mapper.Walk(func(id graph.NodeID, key string) bool {
-		refs = append(refs, nodeRef{id: id, key: key})
-		return true
-	})
-	ids := make([]graph.NodeID, 0, len(refs))
-	states := make([]bsi.State, 0, len(refs))
-	for i := range refs {
-		if i&pollGranularityMask == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		r := refs[i]
-		if rv.IsTombstoned(r.id) || !rv.HasNodeLabel(r.key, label) {
-			continue
-		}
-		pv, ok := rv.GetNodeProperty(r.key, prop)
-		if !ok {
-			continue
-		}
-		ids = append(ids, r.id)
-		states = append(states, projectBSIPropValue(pv))
-	}
-	idx.Load(ids, states)
-	return nil
-}
-
-// runCreateBSIIndex executes CREATE INDEX … OPTIONS {indexType: 'bsi'} under
-// the same serialisation as [Engine.runCreateHashIndex].
-func (e *Engine) runCreateBSIIndex(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, err
-	}
-	defer e.schemaGate.StrongUnlock()
-	if e.store == nil {
-		return e.createBSIIndexLocked(ctx, p, idxMgr, nil)
-	}
-	tx, err := e.store.BeginCtx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	res, rerr := e.createBSIIndexLocked(ctx, p, idxMgr, tx)
-	_ = tx.Rollback() // guarded no-op after CommitWALOnly
-	return res, rerr
-}
-
-// createBSIIndexLocked is [Engine.createHashIndexLocked] for one bit-sliced
-// index: the same build-log protocol (record, wait out deciding commits, scan a
-// snapshot, replay and register under one exclusive hold), the same
-// record-before-commit order of the definition (#F-STORE1), and the same
-// unwind when the WAL commit fails (registered ⇔ durable). It builds no
-// numeric companion.
-func (e *Engine) createBSIIndexLocked(ctx context.Context, p *ir.CreateIndex, idxMgr *index.Manager, tx *txn.Tx[string, float64]) (*Result, error) {
-	if _, gerr := idxMgr.GetIndex(p.Name); gerr == nil {
-		if p.IfNotExists {
-			return emptyDDLResult(), nil
-		}
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name,
-			fmt.Errorf("%w: %q", index.ErrIndexExists, p.Name))
-	}
-	buildLog, scanView, releaseScanView, err := e.beginIndexBuild(ctx, idxMgr, p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	defer idxMgr.AbandonBuild(buildLog)
-	defer releaseScanView()
-
-	idx, err := newBoundNodeBSIIndex(e.g.ReadAt(nil), p.Label, p.Property)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	if berr := e.backfillNodeBSIIndex(ctx, scanView, idx, p.Label, p.Property); berr != nil {
-		return nil, berr
-	}
-	releaseScanView()
-
-	if ferr := idxMgr.FinishBuild(buildLog, func(reg index.RegisterFunc) error {
-		if cerr := reg(p.Name, idx); cerr != nil {
-			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, cerr)
-		}
-		return nil
-	}); ferr != nil {
-		if p.IfNotExists && errors.Is(ferr, index.ErrIndexExists) {
-			return emptyDDLResult(), nil
-		}
-		return nil, ferr
-	}
-	e.ClearPlanCache()
-	e.recordBSIIndexDef(p.Name, p.Label, p.Property)
-	if tx != nil {
-		if err := commitIndexTx(tx, txn.OpCreateIndex, txn.IndexKindBSI, p.Label, p.Property, p.Name); err != nil {
-			e.forgetIndexDef(p.Name)
-			if derr := idxMgr.DropIndex(p.Name); derr != nil {
-				return nil, errors.Join(err, fmt.Errorf("cypher: unwind CREATE INDEX registration: %w", derr))
-			}
-			e.ClearPlanCache()
-			return nil, err
-		}
-	}
-	return countedDDLResult(func(c *exec.QueryCounters) { c.IndexesAdded++ }), nil
-}
-
 // recordBSIIndexDef records a bit-sliced index definition; see
 // [Engine.recordIndexDef].
 func (e *Engine) recordBSIIndexDef(name, label, property string) {
 	e.indexDefReg.record(name, indexDefEntry{bsi: true, label: label, property: property})
-	e.syncIndexCount()
-}
-
-// registerRecoveredBSIIndex rebuilds a recovered bit-sliced index from the
-// recovered graph and registers it (design D7). The live view is read for the
-// reason [Engine.registerRecoveredIndexes] gives: recovery runs before the
-// engine is published, so the live state is the committed state.
-func (e *Engine) registerRecoveredBSIIndex(d IndexDef) {
-	e.indexDefReg.record(d.Name, indexDefEntry{bsi: true, label: d.Label, property: d.Property})
-	idxMgr := e.g.IndexManager()
-	if _, gerr := idxMgr.GetIndex(d.Name); gerr == nil {
-		return
-	}
-	idx, err := newBoundNodeBSIIndex(e.g.ReadAt(nil), d.Label, d.Property)
-	if err != nil {
-		return
-	}
-	e.populateRecoveredIndex(d.Name, d.Label, d.Property, idx, func() {
-		// A background context never cancels, so the backfill cannot fail.
-		_ = e.backfillNodeBSIIndex(context.Background(), e.g.ReadAt(nil), idx, d.Label, d.Property)
-	})
-	_ = idxMgr.CreateIndex(d.Name, idx) // absorb ErrIndexExists
 }
 
 // findBoundBSI returns the bit-sliced index covering (label, propKey) and its
-// name. pending declines exactly as for [findBoundNumericBTree] (rmp #2814).
-func findBoundBSI(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (*bsi.Index, string, bool) {
-	if idxMgr == nil || pending.blocksNodeIndex(label, propKey) {
+// name.
+func findBoundBSI(idxMgr *index.Manager, label, propKey string) (*bsi.Index, string, bool) {
+	if idxMgr == nil {
 		return nil, "", false
 	}
 	for _, name := range idxMgr.ListIndexes() {
@@ -251,11 +107,11 @@ func findBoundBSI(idxMgr *index.Manager, label, propKey string, pending *pending
 // was measured faster for every range the seek gate admits: a btree range costs
 // O(log n + k), a BSI range O(n · planes / 64) (rmp #3200, design §11). The BSI
 // still serves aggregates through NodeIndexAggregation.
-func findBoundNumericRange(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundNumericRange, bool) {
-	if bt, ok := findBoundNumericBTree(idxMgr, label, propKey, pending); ok {
+func findBoundNumericRange(idxMgr *index.Manager, label, propKey string) (boundNumericRange, bool) {
+	if bt, ok := findBoundNumericBTree(idxMgr, label, propKey); ok {
 		return bt, true
 	}
-	if x, _, ok := findBoundBSI(idxMgr, label, propKey, pending); ok {
+	if x, _, ok := findBoundBSI(idxMgr, label, propKey); ok {
 		return x, true
 	}
 	return nil, false
@@ -272,10 +128,10 @@ func bsiRangeDetail(sel *ir.Selection, idxMgr *index.Manager, params map[string]
 	if !ok {
 		return ""
 	}
-	if _, ok := findBoundNumericBTree(idxMgr, scan.Label, pred.propKey, nil); ok {
+	if _, ok := findBoundNumericBTree(idxMgr, scan.Label, pred.propKey); ok {
 		return ""
 	}
-	if _, name, ok := findBoundBSI(idxMgr, scan.Label, pred.propKey, nil); ok {
+	if _, name, ok := findBoundBSI(idxMgr, scan.Label, pred.propKey); ok {
 		return " [index=" + name + " (bsi)]"
 	}
 	return ""
@@ -316,10 +172,10 @@ type bsiAggShape struct {
 //   - the child is a bare NodeByLabelScan, or a Selection over one whose whole
 //     predicate is a conjunction of comparisons of nodeVar.prop with INTEGER
 //     literals or parameters ([extractExactIntRange]);
-//   - a bit-sliced index covers (label, prop), with no pending delta on it.
+//   - a bit-sliced index covers (label, prop).
 //
 // Every other shape is declined and costs nothing.
-func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params map[string]expr.Value, pending *pendingIndexDelta) (bsiAggShape, bool) {
+func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params map[string]expr.Value) (bsiAggShape, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) == 0 || idxMgr == nil {
 		return bsiAggShape{}, false
 	}
@@ -375,7 +231,7 @@ func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params m
 		}
 		shape.lo, shape.hi, shape.ranged = lo, hi, true
 	}
-	x, name, ok := findBoundBSI(idxMgr, shape.label, shape.prop, pending)
+	x, name, ok := findBoundBSI(idxMgr, shape.label, shape.prop)
 	if !ok {
 		return bsiAggShape{}, false
 	}
@@ -587,17 +443,17 @@ func tryBuildBSIAggregation(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
-	// Read path only: a statement that reads a pinned snapshot, whose index
-	// proof can hold. A writer's view has no snapshot, so its proof never holds
-	// and the leaf would always fall back.
-	if bopts == nil || !bopts.rangeSeekEnabled || !bopts.pinnedRead || bopts.bsiAggSkip == p || !bopts.idxSnap.guarded() {
+	// Read path only: a statement that reads a pinned snapshot of the paged
+	// engine, whose index answers at that snapshot (D9a).
+	if bopts == nil || !bopts.rangeSeekEnabled || !bopts.pinnedRead || bopts.bsiAggSkip == p ||
+		bopts.idxSnap.paged == nil {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
 	if !ok || lw.morsel != nil || lw.g == nil {
 		return nil, false, nil
 	}
-	shape, ok := matchBSIAggregation(p, idxMgr, params, bopts.pendingIdx)
+	shape, ok := matchBSIAggregation(p, idxMgr, params)
 	if !ok || !bopts.hints.admitsIndex(shape.nodeVar, shape.label, shape.prop) {
 		return nil, false, nil
 	}
@@ -616,15 +472,152 @@ func tryBuildBSIAggregation(
 		}
 		cols[i] = c
 	}
+	bsiAggregationBuildCount.Add(1)
+	bopts.hints.claimIndex(shape.nodeVar, shape.label, shape.prop)
+	if ps := bopts.idxSnap.paged; ps != nil {
+		// Paged engine (task 3455, NOTE 4712): the BSI definition is served by
+		// the paged property index on (label, prop); no label bitmap, no proof.
+		psrc := &pagedBSIAggSource{
+			shape: shape,
+			idx:   exec.NewPagedNodeIndex(ps, shape.label, shape.prop, nil),
+			cols:  cols,
+			width: schemaWidth(schema),
+		}
+		return exec.NewNodeIndexAggregation(psrc, fallback, "index="+shape.name+" (bsi)"), true, nil
+	}
 	src := &bsiAggSource{
 		shape:   shape,
 		labelBM: labelBitmapOf(lw.g, shape.label),
 		cols:    cols,
 		width:   schemaWidth(schema),
 	}
-	bsiAggregationBuildCount.Add(1)
-	bopts.hints.claimIndex(shape.nodeVar, shape.label, shape.prop)
-	op := exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)").
-		AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
-	return op, true, nil
+	return exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)"), true, nil
+}
+
+// pagedBSIAggSource is [bsiAggSource] on the paged engine (sprint 382 task
+// 3455, NOTE 4712): the aggregates of one BSI shape answered by the paged
+// property index on the shape's (label, property) at the reader's snapshot,
+// every candidate rechecked (D9a), so the label needs no bitmap.
+//
+//   - the non-INTEGER guard is [sindex.PropIndex.HasNonInt];
+//   - sums, count, min and max of a ranged or value-reading shape are one
+//     [sindex.PropIndex.IntAggregate] over [lo, hi] (MinInt64..MaxInt64 when
+//     unranged);
+//   - a lone unranged count is [sindex.PropIndex.CountRange] over every value.
+//
+// It declines, exactly as bsiAggSource does, whenever the aggregate cannot be
+// answered exactly from INTEGER values, and the fallback pipeline runs.
+//
+// A pagedBSIAggSource is read-only after construction and owned by its operator.
+type pagedBSIAggSource struct {
+	shape bsiAggShape
+	idx   *exec.PagedPropIndex
+	cols  []int
+	width int
+}
+
+// Aggregate implements [exec.IndexAggregateSource].
+func (s *pagedBSIAggSource) Aggregate(ctx context.Context) (exec.Row, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	pidx, ok, err := s.idx.Resolve(ctx)
+	if errors.Is(err, exec.ErrPagedIndexUnavailable) {
+		// The index cannot be sought at this snapshot (populating, ONLINE
+		// after the snapshot started, or dropped): the fallback pipeline
+		// answers.
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	row := make(exec.Row, s.width)
+	if !ok {
+		// The label or the property key was never created: the aggregates of an
+		// empty set.
+		for i, k := range s.shape.kinds {
+			if k == bsiAggCount {
+				row[s.cols[i]] = expr.IntegerValue(0)
+			} else {
+				row[s.cols[i]] = expr.Null
+			}
+		}
+		return row, true, nil
+	}
+	snap := s.idx.Snapshot()
+	onlyCount := true
+	for _, k := range s.shape.kinds {
+		if k != bsiAggCount {
+			onlyCount = false
+		}
+	}
+	if !s.shape.ranged && onlyCount {
+		n, _, cerr := pidx.CountRange(ctx, nil, nil, snap, math.MaxUint64)
+		if cerr != nil {
+			return nil, false, cerr
+		}
+		for i := range s.shape.kinds {
+			row[s.cols[i]] = expr.IntegerValue(int64(n))
+		}
+		return row, true, nil
+	}
+	others, err := pidx.HasNonInt(ctx, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	if others {
+		return nil, false, nil
+	}
+	agg, err := pidx.IntAggregate(ctx, s.shape.lo, s.shape.hi, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	sm := agg.Sums
+	for i, k := range s.shape.kinds {
+		var out expr.Value
+		switch k {
+		case bsiAggCount:
+			out = expr.IntegerValue(int64(sm.Count))
+		case bsiAggSum:
+			if !sm.NoPartialOverflow() {
+				return nil, false, nil
+			}
+			total, exact := exactIntSum(sm)
+			if !exact {
+				return nil, false, nil
+			}
+			out = expr.IntegerValue(total)
+		case bsiAggAvg:
+			if !sm.FloatExact() {
+				return nil, false, nil
+			}
+			if sm.Count == 0 {
+				out = expr.Null
+				break
+			}
+			total, exact := exactIntSum(sm)
+			if !exact {
+				return nil, false, nil
+			}
+			out = expr.FloatValue(float64(total) / float64(sm.Count))
+		case bsiAggMin, bsiAggMax:
+			switch {
+			case sm.Count == 0:
+				out = expr.Null
+			case k == bsiAggMin:
+				out = expr.IntegerValue(agg.Min)
+			default:
+				out = expr.IntegerValue(agg.Max)
+			}
+		}
+		row[s.cols[i]] = out
+	}
+	return row, true, nil
+}
+
+// exactIntSum is [exactInt64] for the paged index's sums: the total and true
+// when it fits int64, false when the aggregate must decline to the fallback.
+func exactIntSum(s sindex.IntSums) (int64, bool) {
+	v, err := s.Int64()
+	return v, err == nil
 }

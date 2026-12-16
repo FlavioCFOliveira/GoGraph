@@ -333,21 +333,34 @@ func shapeFixture(name, gen string, sh shapegen.Shape[int, int64], label string)
 		return nil, err
 	}
 	defer lg.Close() //nolint:errcheck // in-memory graph: Close releases nothing that can fail here
-	adj := lg.AdjList()
-	n := int(adj.Order()) //nolint:gosec // G115: shapegen orders are small
+	// The generator is read through its fallible graph.View (engine-neutral).
+	ctx := context.Background()
+	v, err := lg.View(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer v.Close()
+	order, err := v.Order(ctx)
+	if err != nil {
+		return nil, err
+	}
+	n := int(order) //nolint:gosec // G115: shapegen orders are small
 	planted := make([]int, n)
 	var src, dst []graph.NodeID
-	for v := range n {
-		pv, ok := lg.GetNodeProperty(v, label)
+	for u := range n {
+		pv, ok := lg.GetNodeProperty(u, label)
 		c, isInt := pv.Int64()
 		if !ok || !isInt {
-			return nil, fmt.Errorf("quality: %s node %d has no %s", gen, v, label)
+			return nil, fmt.Errorf("quality: %s node %d has no %s", gen, u, label)
 		}
-		planted[v] = int(c)
-		for d := range adj.Neighbours(v) {
-			src = append(src, graph.NodeID(v)) //nolint:gosec // G115: keys >= 0
+		planted[u] = int(c)
+		for d := range v.Neighbours(ctx, u) {
+			src = append(src, graph.NodeID(u)) //nolint:gosec // G115: keys >= 0
 			dst = append(dst, graph.NodeID(d)) //nolint:gosec // G115: keys >= 0
 		}
+	}
+	if err := v.Err(); err != nil {
+		return nil, err
 	}
 	w := make([]float64, len(src))
 	for i := range w {

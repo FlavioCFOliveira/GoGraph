@@ -58,8 +58,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // gateNodes is comfortably below the threshold the test sets, so the gate's
@@ -69,7 +69,7 @@ const gateNodes = 4096
 // seedGateGraph builds n :P nodes with an int64 v property.
 func seedGateGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range n {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {

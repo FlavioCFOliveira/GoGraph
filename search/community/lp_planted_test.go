@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -32,11 +32,12 @@ func TestLabelPropagation_Planted(t *testing.T) {
 
 	g, err := shapegen.PlantedPartition(k, blockSize, pIn, pOut, seed).
 		Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("PlantedPartition Build: %v", err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
 
 	p := LabelPropagation(c, DefaultLabelPropagationOptions())
 

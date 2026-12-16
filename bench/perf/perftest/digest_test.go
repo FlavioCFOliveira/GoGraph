@@ -25,7 +25,9 @@ var verifiedOutsideDo = []string{
 	// quality
 	"Modularity", "PageRankError", "GraphalyticsCheck",
 	// indexes
-	"SeekEq", "SeekRange", "BSISum", "LabelScan", "CountLookup", "RelPropSeek", "StatsEstimate",
+	// (BSISum, RelPropSeek and StatsEstimate retired with the in-memory
+	// index kinds, sprint 382 D571)
+	"SeekEq", "SeekRange", "LabelScan", "CountLookup",
 	// interchange
 	"CSVWrite", "JSONLWrite", "GraphMLWrite", "DOTWrite",
 	// execution

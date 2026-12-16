@@ -21,10 +21,10 @@ package cypher_test
 //   - #2951: a compound MERGE returned its relationship as it stood BEFORE its
 //     ON MATCH / ON CREATE actions.
 //
-// Every case runs on three wirings: the in-memory engine, the WAL-backed engine
-// reopened gracefully (final checkpoint, recovery from the snapshot), and the
-// WAL-backed engine abandoned without a close (a crash: recovery from a copy of
-// the directory as the writer left it). The read-back checks run live and after
+// Every case runs on three wirings: the in-memory engine, the durable paged
+// store reopened gracefully (final checkpoint, then close), and the durable
+// store abandoned without a close (a crash: recovery from a copy of the
+// directory as the writer left it). The read-back checks run live and after
 // the reopen.
 //
 // Controls. Some cases were already correct before the fix and are kept so the
@@ -41,22 +41,15 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // relIDStep is one statement and what it must return. want is compared as a
@@ -565,63 +558,35 @@ func joinCols(cols []string) string {
 	return out
 }
 
-// relIDDurable is a WAL-backed engine over a store directory.
+// relIDDurable is an engine over a durable paged store in a directory of its
+// own.
 type relIDDurable struct {
-	g   *lpg.Graph[string, float64]
-	w   *wal.Writer
-	cp  *checkpoint.Checkpointer[string, float64]
-	mu  *sync.Mutex
+	st  *portIStore
 	eng *cypher.Engine
 	dir string
-	cfg adjlist.Config
 }
 
-// newRelIDDurable creates a store directory and takes its first checkpoint, so
-// recovery always starts from a snapshot.
-func newRelIDDurable(t *testing.T, cfg adjlist.Config) *relIDDurable {
+// newRelIDDurable opens a fresh durable paged store and the engine over it.
+func newRelIDDurable(t *testing.T) *relIDDurable {
 	t.Helper()
-	dir := t.TempDir()
-	g := lpg.New[string, float64](cfg)
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	d := &relIDDurable{g: g, w: w, mu: &sync.Mutex{}, dir: dir, cfg: cfg}
-	d.cp = checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, g, w, d.mu)
-	if err := d.cp.RunCheckpoint(); err != nil {
-		t.Fatalf("initial checkpoint: %v", err)
-	}
-	d.eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, parallelEdgeStoreOpts()))
-	return d
+	st := portINewStore(t, store.Options[string, float64]{})
+	return &relIDDurable{st: st, eng: st.eng, dir: st.dir}
 }
 
-// closeGracefully closes the store through [store.DB] with a final checkpoint.
+// closeGracefully runs a final checkpoint and closes the store, so the next
+// open recovers from the checkpointed data files.
 func (d *relIDDurable) closeGracefully(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	d.cp.Start(ctx)
-	db := store.New(d.w, store.WithCheckpointer(d.cp), store.WithFinalCheckpoint())
-	if err := db.Close(); err != nil {
-		t.Fatalf("store.DB.Close: %v", err)
-	}
-	if st := d.cp.Stats(); st.LastError != "" {
-		t.Fatalf("final checkpoint failed: %v", st.LastError)
-	}
+	portDCheckpoint(t, d.st.o)
+	d.st.Close()
 }
 
 // crashCopy copies the store directory as the writer left it, without closing
-// anything — the on-disk state a kill -9 leaves — and closes the abandoned
-// writer only at test end.
+// anything — the on-disk state a kill -9 leaves; the store itself is closed
+// only at test end.
 func (d *relIDDurable) crashCopy(t *testing.T) string {
 	t.Helper()
-	t.Cleanup(func() { _ = d.w.Close() })
-	dst := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "crash")
 	err := filepath.WalkDir(d.dir, func(path string, e os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -646,25 +611,18 @@ func (d *relIDDurable) crashCopy(t *testing.T) string {
 	return dst
 }
 
-// recoverRelID reopens dir through recovery and returns an engine over it.
-func recoverRelID(t *testing.T, dir string, cfg adjlist.Config) *cypher.Engine {
+// recoverRelID opens the store in dir (running recovery) and returns an
+// engine over it; both are closed when the test ends.
+func recoverRelID(t *testing.T, dir string) *cypher.Engine {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, parallelEdgeRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	return cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](res.Graph, w, parallelEdgeStoreOpts()))
+	o, eng := portDOpen(t, dir)
+	portDCloser(t, o, eng)
+	return eng
 }
 
 // runRelIDCase runs c on the in-memory, graceful-reopen and crash wirings.
 func runRelIDCase(t *testing.T, c relIDCase) {
 	t.Helper()
-	cfg := adjlist.Config{}
 	runLive := func(t *testing.T, eng *cypher.Engine) {
 		t.Helper()
 		for _, s := range c.steps {
@@ -675,21 +633,21 @@ func runRelIDCase(t *testing.T, c relIDCase) {
 		}
 	}
 	t.Run("memory", func(t *testing.T) {
-		runLive(t, cypher.NewEngine(lpg.New[string, float64](cfg)))
+		runLive(t, cypher.NewEngine(lpgtest.StringFloat64(t)))
 	})
 	t.Run("wal-graceful-reopen", func(t *testing.T) {
-		d := newRelIDDurable(t, cfg)
+		d := newRelIDDurable(t)
 		runLive(t, d.eng)
 		d.closeGracefully(t)
-		eng := recoverRelID(t, d.dir, cfg)
+		eng := recoverRelID(t, d.dir)
 		for _, s := range c.checks {
 			relIDRun(t, eng, s)
 		}
 	})
 	t.Run("wal-crash", func(t *testing.T) {
-		d := newRelIDDurable(t, cfg)
+		d := newRelIDDurable(t)
 		runLive(t, d.eng)
-		eng := recoverRelID(t, d.crashCopy(t), cfg)
+		eng := recoverRelID(t, d.crashCopy(t))
 		for _, s := range c.checks {
 			relIDRun(t, eng, s)
 		}
@@ -843,11 +801,10 @@ var relIDRollbackSeed = withSeed(relIDStep{q: "MATCH (:P {key:'a'})-[r:R]->(:P {
 // against the stored direction and through MERGE — and requires the committed
 // graph to come back exactly, in memory and after a graceful reopen.
 func TestRollback_WriteOnOneParallelInstance_2939_2945(t *testing.T) {
-	cfg := adjlist.Config{}
 	t.Run("memory", func(t *testing.T) {
 		for _, c := range relIDRollbackCases {
 			t.Run(c.stmt, func(t *testing.T) {
-				eng := cypher.NewEngine(lpg.New[string, float64](cfg))
+				eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 				for _, s := range relIDRollbackSeed {
 					relIDRun(t, eng, s)
 				}
@@ -856,7 +813,7 @@ func TestRollback_WriteOnOneParallelInstance_2939_2945(t *testing.T) {
 		}
 	})
 	t.Run("wal-graceful-reopen", func(t *testing.T) {
-		d := newRelIDDurable(t, cfg)
+		d := newRelIDDurable(t)
 		for _, s := range relIDRollbackSeed {
 			relIDRun(t, d.eng, s)
 		}
@@ -865,7 +822,7 @@ func TestRollback_WriteOnOneParallelInstance_2939_2945(t *testing.T) {
 			assertRelIDRollback(t, d.eng, base, c)
 		}
 		d.closeGracefully(t)
-		if got := relIDDump(t, recoverRelID(t, d.dir, cfg)); !slices.Equal(got, base) {
+		if got := relIDDump(t, recoverRelID(t, d.dir)); !slices.Equal(got, base) {
 			t.Fatalf("after checkpoint + reopen the recovered graph differs from the committed one:\n got  %v\n want %v", got, base)
 		}
 	})

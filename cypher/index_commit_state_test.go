@@ -11,6 +11,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -19,15 +20,16 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // commitStateEngine seeds 512 :L nodes, each with tag t<i> and s = "s<i>", and
 // runs ddl. 512 because the seek paths are population-gated.
 func commitStateEngine(t *testing.T, ddl string) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 512; i++ {
 		n := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(n); err != nil {
@@ -78,6 +80,22 @@ func commitStateCount(t *testing.T, eng *Engine, q string) int64 {
 }
 
 // commitStateExec runs a write statement on the autocommit path.
+// commitStateRun runs q autocommit and returns the error of the run, the drain
+// or the commit.
+func commitStateRun(eng *Engine, q string) error {
+	res, err := eng.RunAny(context.Background(), q, nil)
+	if err != nil {
+		return err
+	}
+	for res.Next() {
+	}
+	err = res.Err()
+	if cerr := res.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
 func commitStateExec(t *testing.T, eng *Engine, q string) {
 	t.Helper()
 	res, err := eng.RunAny(context.Background(), q, nil)
@@ -144,9 +162,19 @@ func TestIndexCommitState_PeerRollbackDoesNotPolluteIndex(t *testing.T) {
 			for res.Next() {
 			}
 			_ = res.Close()
-			commitStateExec(t, eng, `MATCH (n {tag: 't33'}) SET n:L`)
+			// The paged engine versions the whole node record, so the label add
+			// on a node the open transaction has written is refused retryably
+			// (first updater wins); it is retried once the transaction ends.
+			// Either way the index must agree with the graph.
+			labelErr := commitStateRun(eng, `MATCH (n {tag: 't33'}) SET n:L`)
+			if labelErr != nil && !errors.Is(labelErr, mvcc.ErrSerializationConflict) {
+				t.Fatalf("label add beside an open writer: %v", labelErr)
+			}
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
+			}
+			if labelErr != nil {
+				commitStateExec(t, eng, `MATCH (n {tag: 't33'}) SET n:L`)
 			}
 
 			for _, v := range []string{"s33", "polluted"} {
@@ -181,7 +209,7 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 		writers = 4
 		rounds  = 10
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < nodes; i++ {
 		n := fmt.Sprintf("c%d", i)
 		if err := g.AddNode(n); err != nil {
@@ -232,11 +260,20 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 							_ = res.Close()
 						}
 						time.Sleep(time.Duration(rng.IntN(200)) * time.Microsecond)
-						if rng.IntN(2) == 0 {
+						switch {
+						case rng.IntN(2) == 0:
 							_ = tx.Rollback()
 							rolledBack.Add(1)
-						} else if tx.Commit() == nil {
+						case tx.Commit() == nil:
 							committed.Add(1)
+						default:
+							// A statement refused by a peer's write (first writer
+							// wins) poisons the transaction: Commit rolls it back
+							// and returns ErrTxPoisoned (task 3557). The Rollback
+							// is then a no-op; it keeps the worker correct for any
+							// other Commit failure.
+							_ = tx.Rollback()
+							rolledBack.Add(1)
 						}
 						continue
 					}
@@ -287,7 +324,7 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 
 // TestIndexCommitState_ConcurrentCreateChurnNeverDiverges is the churn test over
 // nodes created while the workload runs. A commit's applier takes no shard lock
-// for a node the transaction created ([lpg.CommitNodes.Private]), so this drives
+// for a node the transaction created (the deleted lpg.CommitNodes.Private), so this drives
 // exactly those commits — batched creates, some inside explicit transactions that
 // roll back — against writers that re-value, relabel and delete the freshly
 // created nodes of every writer, and asserts at every quiescent point that every
@@ -300,7 +337,7 @@ func TestIndexCommitState_ConcurrentCreateChurnNeverDiverges(t *testing.T) {
 		rounds  = 8
 		batch   = 8
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	for _, ddl := range []string{
 		"CREATE INDEX FOR (n:L) ON (n.s)",

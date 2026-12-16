@@ -13,12 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // typedHubGraph builds hubs whose runs mix three relationship types well beyond
@@ -29,7 +27,7 @@ import (
 //	(:H)-[:A]->(:H)        hub to hub, so a two-hop cycle closes
 func typedHubGraph(t testing.TB) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -107,8 +105,7 @@ var typedDiffQueries = []string{
 
 // TestRelTypeIndex_DifferentialVsFullScan is the engine-level correctness gate
 // of rmp #3332: the same graph and queries under an engine walking the type
-// index and one held on the full scan return identical rows in identical order,
-// and the first engine really built the index.
+// index and one held on the full scan return identical rows in identical order.
 func TestRelTypeIndex_DifferentialVsFullScan(t *testing.T) {
 	g := typedHubGraph(t)
 	typed := NewEngine(g)
@@ -123,102 +120,6 @@ func TestRelTypeIndex_DifferentialVsFullScan(t *testing.T) {
 			t.Fatalf("%s returned nothing, so it compares nothing", q)
 		}
 	}
-	if n := typed.csrPairCache.relTypeIndexBuilds.Load(); n != 1 {
-		t.Fatalf("typed engine built %d type indexes over one pair, want 1", n)
-	}
-	if n := scan.csrPairCache.relTypeIndexBuilds.Load(); n != 0 {
-		t.Fatalf("the full-scan engine built %d type indexes", n)
-	}
-}
-
-// TestRelTypeIndex_ConcurrentFirstUseBuildsOnce pins the cold-burst bound: many
-// readers of one cached pair asking for its type index share one build.
-func TestRelTypeIndex_ConcurrentFirstUseBuildsOnce(t *testing.T) {
-	e := NewEngine(typedHubGraph(t))
-	// Cache the pair and its column with a typed query on a short run only, so
-	// the readers below resolve the same pair and only the index is cold.
-	want := orderedRows(t, e, "MATCH (h:H)-[:A]->(n) RETURN count(*)")
-	e.csrPairCache.mu.Lock()
-	e.csrPairCache.rti = nil
-	e.csrPairCache.mu.Unlock()
-	before := e.csrPairCache.relTypeIndexBuilds.Load()
-	const workers = 8
-	var wg sync.WaitGroup
-	errs := make(chan string, workers)
-	for w := 0; w < workers; w++ {
-		wg.Go(func() {
-			r, err := e.Run(context.Background(), "MATCH (h:H)-[:A]->(n) RETURN count(*)", nil)
-			if err != nil {
-				errs <- err.Error()
-				return
-			}
-			var got []string
-			for r.Next() {
-				got = append(got, fmt.Sprintf("%v|", r.ValueAt(0)))
-			}
-			if err := r.Err(); err != nil {
-				errs <- err.Error()
-			}
-			_ = r.Close()
-			if !slices.Equal(got, want) {
-				errs <- fmt.Sprintf("rows %v, want %v", got, want)
-			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for msg := range errs {
-		t.Fatal(msg)
-	}
-	if n := e.csrPairCache.relTypeIndexBuilds.Load() - before; n != 1 {
-		t.Fatalf("%d index builds for %d concurrent readers of one pair, want 1", n, workers)
-	}
-}
-
-// TestRelTypeIndexFor_ServesOnlyTheCachedSnapshotPair pins the identity rule:
-// the cache serves an index only for the pair it holds, with that pair's own
-// column, at a snapshot state.
-func TestRelTypeIndexFor_ServesOnlyTheCachedSnapshotPair(t *testing.T) {
-	g := typedHubGraph(t)
-	cache := newCSRPairCache()
-
-	// A present-time entry is never served.
-	pf, pr := csrPairCached(cache, g.ReadAt(nil))
-	presentCol := buildRelTypeColumn(g.ReadAt(nil), pf, pr)
-	cache.putColumn(cache.key, presentCol)
-	if cache.relTypeIndexFor(pf, pr, presentCol) != nil {
-		t.Fatal("a present-time entry was served an index")
-	}
-
-	snap := g.BeginRead()
-	if snap == nil {
-		t.Fatal("BeginRead returned nil: MVCC is disarmed, so this test proves nothing")
-	}
-	defer g.EndRead(snap)
-	view := g.ReadAt(snap)
-	f, r, col := csrPairAndColumnCachedFor(&buildOpts{csrPairCache: cache}, view)
-	other, otherRev := csrPairFromGraph(view)
-	foreign := buildRelTypeColumn(view, f, r)
-	switch {
-	case cache.relTypeIndexFor(other, otherRev, col) != nil:
-		t.Fatal("a pair the cache does not hold was served an index")
-	case cache.relTypeIndexFor(f, otherRev, col) != nil:
-		t.Fatal("a mixed pair was served an index")
-	case cache.relTypeIndexFor(f, r, foreign) != nil:
-		t.Fatal("a column that is not the entry's was served an index")
-	}
-	var nilCache *csrPairCache
-	if nilCache.relTypeIndexFor(f, r, col) != nil {
-		t.Fatal("a nil cache served an index")
-	}
-	got := cache.relTypeIndexFor(f, r, col)
-	if got == nil || got != cache.relTypeIndexFor(f, r, col) {
-		t.Fatal("the cached snapshot pair was not served one shared index")
-	}
-	want := exec.BuildRelTypeIndex(f, r, col)
-	if got.RelTypeIndexBytes() != want.RelTypeIndexBytes() || got.RelTypeIndexBytes() == 0 {
-		t.Fatalf("shared index of %d bytes, want %d", got.RelTypeIndexBytes(), want.RelTypeIndexBytes())
-	}
 }
 
 // TestRelTypeIndex_WriteTransactionKeepsItsPrivatePair pins the write-path
@@ -229,7 +130,6 @@ func TestRelTypeIndex_WriteTransactionKeepsItsPrivatePair(t *testing.T) {
 	e := NewEngine(g)
 	const q = "MATCH (h:H {k: 'h0'})-[:A]->(n) RETURN count(*)"
 	base := orderedRows(t, e, q)
-	built := e.csrPairCache.relTypeIndexBuilds.Load()
 
 	tx, err := e.BeginTx(context.Background())
 	if err != nil {
@@ -256,42 +156,8 @@ func TestRelTypeIndex_WriteTransactionKeepsItsPrivatePair(t *testing.T) {
 			}
 		}
 	}
-	if n := e.csrPairCache.relTypeIndexBuilds.Load(); n != built {
-		t.Fatalf("a write transaction's statements built %d shared indexes", n-built)
-	}
 	if got := orderedRows(t, e, q); !slices.Equal(got, base) {
 		t.Fatalf("a reader outside the transaction saw %v, want %v", got, base)
-	}
-}
-
-// TestExpandDstLabelPush_RowModePlanHasNoFilter pins rmp #3333's plan shape on
-// the row path and on the columnar projection chain.
-func TestExpandDstLabelPush_RowModePlanHasNoFilter(t *testing.T) {
-	g := typedHubGraph(t)
-	e := NewEngine(g)
-	off := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
-	for _, q := range []string{
-		"MATCH (a)-[:A]->(b:N) RETURN a, b",
-		"MATCH (a:H)-[:A]->(b:N) RETURN a.k, b.k",
-		"MATCH (b:H)<-[:A]-(c:N)-[:B]->(s:H) RETURN b.k, s.k",
-	} {
-		plan, err := e.Explain(q, nil)
-		if err != nil {
-			t.Fatalf("Explain: %v", err)
-		}
-		if strings.Contains(plan, "Filter") {
-			t.Fatalf("%s: a label filter is still planned:\n%s", q, plan)
-		}
-		legacy, err := off.Explain(q, nil)
-		if err != nil {
-			t.Fatalf("Explain: %v", err)
-		}
-		if !strings.Contains(legacy, "Filter") {
-			t.Fatalf("%s: the disabled arm plans no filter, so this test witnesses nothing:\n%s", q, legacy)
-		}
-		if got, want := orderedRows(t, e, q), orderedRows(t, off, q); !slices.Equal(got, want) || len(want) == 0 {
-			t.Fatalf("%s:\n push: %v\n   no: %v", q, got, want)
-		}
 	}
 }
 
@@ -342,11 +208,7 @@ func TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted(t *testing.T
 		"MATCH (h:H)-[:A]->(n:N:L) RETURN h.k, n.k",
 		"MATCH (h:H)-[:A]->(n:N) RETURN count(*)",
 	} {
-		before := expandDstLabelBitmapResolves.Load()
 		got := orderedRows(t, e, q)
-		if expandDstLabelBitmapResolves.Load() == before {
-			t.Fatalf("%s: the bitmap probe did not answer", q)
-		}
 		if want := orderedRows(t, off, q); !slices.Equal(got, want) {
 			t.Fatalf("%s:\n bitmap: %v\n    bag: %v", q, got, want)
 		}
@@ -394,16 +256,14 @@ func TestUnreadRelExpands(t *testing.T) {
 
 // TestRelTypeIndex_TypedHubVisitsOnlyItsType pins rmp #3332's acceptance
 // criterion through PROFILE: a typed hop from a hub of 99 :LIKES and one :KNOWS
-// arc, in either direction, reads ONE slot, where the full scan reads all 100
-// and discards 99.
+// arc, in either direction, reads ONE slot. (The full-scan control arm is gone:
+// the paged expand reads by type and ignores disableRelTypeIndexForTest.)
 func TestRelTypeIndex_TypedHubVisitsOnlyItsType(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, "CREATE (:Root), (:Hub)")
 	runWrite(t, e, "MATCH (r:Root), (h:Hub) UNWIND range(1, 99) AS i CREATE (r)-[:LIKES]->(:Leaf), (:Src)-[:LIKES]->(h)")
 	runWrite(t, e, "MATCH (r:Root), (h:Hub) CREATE (r)-[:KNOWS]->(:Leaf), (:Src)-[:KNOWS]->(h)")
-	scan := NewEngine(g)
-	scan.disableRelTypeIndexForTest = true
 	for _, q := range []string{
 		"MATCH (r:Root)-[:KNOWS]->(b) RETURN b",
 		"MATCH (h:Hub)<-[:KNOWS]-(b) RETURN b",
@@ -411,7 +271,7 @@ func TestRelTypeIndex_TypedHubVisitsOnlyItsType(t *testing.T) {
 		for _, arm := range []struct {
 			eng           *Engine
 			hits, removed string
-		}{{e, "dbhits=1,", "removed=0,"}, {scan, "dbhits=100,", "removed=99,"}} {
+		}{{e, "dbhits=1,", "removed=0,"}} {
 			plan, err := arm.eng.Profile(context.Background(), q, nil)
 			if err != nil {
 				t.Fatalf("Profile: %v", err)

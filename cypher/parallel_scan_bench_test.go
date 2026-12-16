@@ -27,15 +27,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedGraphDirect inserts n bare nodes straight onto the graph (bypassing the
 // engine write path), so a large benchmark fixture builds quickly.
 func seedGraphDirect(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "n" + itoaBench(i)
 		if err := g.AddNode(k); err != nil {
@@ -135,7 +135,7 @@ func BenchmarkParallelScan_CountSmall_Disabled(b *testing.B) {
 // scan+filter benchmarks have a property to project and filter on.
 func seedGraphWithProp(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "n" + itoaBench(i)
 		if err := g.AddNode(k); err != nil {

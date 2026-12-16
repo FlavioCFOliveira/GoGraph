@@ -37,8 +37,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // degreeFixture is a randomised multigraph together with the tallies its
@@ -57,7 +57,7 @@ type degreeFixture struct {
 func buildDegreeFixture(t *testing.T, seed int64, nodes, edges int) *degreeFixture {
 	t.Helper()
 	rng := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic fixture, not security
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	key := func(i int) string { return fmt.Sprintf("n%d", i) }
 	for i := 0; i < nodes; i++ {
@@ -108,9 +108,9 @@ func buildDegreeFixture(t *testing.T, seed int64, nodes, edges int) *degreeFixtu
 			continue
 		}
 		removed[n] = true
-		if err := g.RemoveNode(key(n)); err != nil {
-			t.Fatalf("g.RemoveNode(key(n)): %v", err)
-		}
+		// The paged engine refuses RemoveNode on a connected node: the node
+		// and its relationships are deleted in one transaction.
+		lpgtest.DetachDelete(t, g, key(n))
 	}
 
 	f := &degreeFixture{

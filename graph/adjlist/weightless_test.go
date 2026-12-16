@@ -1,7 +1,6 @@
 package adjlist
 
 import (
-	"context"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -125,11 +124,11 @@ func TestAdjList_Weightless_NeighboursYieldsZero(t *testing.T) {
 	}
 }
 
-// TestAdjList_Weightless_RemoveCompactKeepNil exercises the compactEntry path
-// (RemoveEdge on a multi-edge source) and the trimEntry path (Compact) for a
-// weightless graph, proving the weights column stays nil through both — neither
-// a removal nor a Compact may resurrect a zero-filled weights slice.
-func TestAdjList_Weightless_RemoveCompactKeepNil(t *testing.T) {
+// TestAdjList_Weightless_RemoveKeepsNil exercises the compactEntry path
+// (RemoveEdge on a multi-edge source) for a weightless graph, proving the
+// weights column stays nil: a removal may not resurrect a zero-filled weights
+// slice.
+func TestAdjList_Weightless_RemoveKeepsNil(t *testing.T) {
 	t.Parallel()
 	a := New[string, int64](Config{Weightless: true})
 	for i := 0; i < 10; i++ {
@@ -145,16 +144,7 @@ func TestAdjList_Weightless_RemoveCompactKeepNil(t *testing.T) {
 		t.Fatalf("weightless after RemoveEdge: entry.weights = %v, want nil", e.weights)
 	}
 
-	// Compact: exercises trimEntry. The geometric-growth slack in neighbours is
-	// reclaimed, but the nil weights column must remain nil.
-	a.Compact(context.Background())
-	if _, ws := a.LoadEntry(idHub); ws != nil {
-		t.Fatalf("weightless after Compact: weights = %v, want nil", ws)
-	}
-	if e := loadEntry[int64](&a.shards[idHub&shardMask], uint64(idHub)>>shardBits); e != nil && e.weights != nil {
-		t.Fatalf("weightless after Compact: entry.weights = %v, want nil", e.weights)
-	}
-	// Topology after removal+compaction: 9 edges, n5 gone.
+	// Topology after removal: 9 edges, n5 gone.
 	if a.Size() != 9 {
 		t.Fatalf("weightless: Size after remove = %d, want 9", a.Size())
 	}

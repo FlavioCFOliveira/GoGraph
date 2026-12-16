@@ -170,7 +170,7 @@ func (op *NodeByIndexSeekSet) Init(ctx context.Context) error {
 		if op.keys[i] == nil || op.keys[i].Kind() == expr.KindNull {
 			continue
 		}
-		next, err := op.idx.LookupAppend(op.keys[i], ids)
+		next, err := lookupAppend(ctx, op.idx, op.keys[i], ids)
 		if err != nil {
 			if errors.Is(err, ErrIndexTypeMismatch) {
 				return &SeekSetKeyTypeError{Index: i, Kind: op.keys[i].Kind()}

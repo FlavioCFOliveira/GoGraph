@@ -47,7 +47,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // DefaultInTransactionsBatchSize is the number of outer rows a
@@ -217,7 +216,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	var outer exec.Operator = exec.NewSingleRowOperator()
 	if cs.Outer != nil {
 		st.outerPhase = true
-		op, _, berr := e.buildReadPhysicalNotes(ctx, entry, cs.Outer, params, queryReg, nil, outerLife.snap, nil, nil, st, false)
+		op, _, berr := e.buildReadPhysicalNotes(ctx, entry, cs.Outer, params, queryReg, nil, outerLife.snap, nil, nil, st, false, &outerLife)
 		st.outerPhase = false
 		if berr != nil {
 			return nil, fmt.Errorf("cypher: build plan: %w", berr)
@@ -327,7 +326,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		if herr != nil {
 			return nil, fail(0, herr)
 		}
-		r := newResultWithLimit(exec.Run(ctx, exec.NewStaticRows(nil), nil), nil, nil, nil, nil, 0, 0)
+		r := newResultWithLimit(exec.Run(ctx, exec.NewStaticRows(nil), nil), nil, 0, 0)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.counters = &counters
 		return r, nil
@@ -340,11 +339,11 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
 	var hintNotes []Notification
-	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false)
+	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false, &endLife)
 	if berr != nil {
 		return nil, fail(0, fmt.Errorf("cypher: build plan: %w", berr))
 	}
-	r := newResultWithLimit(exec.Run(ctx, op, cols), cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r := newResultWithLimit(exec.Run(ctx, op, cols), cols, e.maxResultRows, e.maxResultBytes)
 	r.globalMem = e.globalMem
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
 	r.materialize()
@@ -365,48 +364,10 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 // positional and laid out as st.outSchema records. On any failure the batch is
 // rolled back before runInTxBatch returns.
 func (e *Engine) runInTxBatch(ctx context.Context, lsess *lpg.Session[string, float64], cs *ir.CallSubquery, st *inTxBuild, params map[string]expr.Value, stmtNow time.Time) (rows []exec.Row, counters *exec.QueryCounters, err error) {
-	var walTx *txn.Tx[string, float64]
-	// A panic past Begin must release the batch's writer registration; the
-	// enclosing statement's recover boundary converts the panic itself.
-	defer func() {
-		if p := recover(); p != nil {
-			if walTx != nil {
-				_ = walTx.Rollback()
-			}
-			panic(p)
-		}
-	}()
-	touched, stampCon := e.autocommitConstraintState()
-	if e.store != nil {
-		if walTx, err = e.store.BeginCtx(ctx); err != nil {
-			return nil, nil, err
-		}
+	// The paged engine runs the batch in its own storage transaction (task 3450).
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return nil, nil, errNotPagedEngine
 	}
-	mutator, buf, undo, queryReg := e.newAutocommitMutator(walTx, touched, stampCon, stmtNow)
-	r, buildErr := e.execUnderBarrier(ctx, cs, queryReg, params, mutator, buf, undo, walTx, true,
-		func(apply func(lpg.WriteTx) error) error {
-			return lsess.ApplyVersionedCtx(ctx, apply)
-		}, touched, nil, nil, st)
-	if buildErr != nil {
-		if walTx != nil {
-			_ = walTx.Rollback()
-		}
-		if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
-			return nil, nil, fmt.Errorf("cypher: acquire write bracket: %w", buildErr)
-		}
-		return nil, nil, fmt.Errorf("cypher: build plan: %w", buildErr)
-	}
-	r.applyOwedReleases()
-	defer func() { _ = r.Close() }()
-	if r.commitErr != nil {
-		return nil, nil, r.commitFailureError()
-	}
-	if rerr := r.Err(); rerr != nil {
-		return nil, nil, rerr
-	}
-	rows = make([]exec.Row, r.matRecords)
-	for i := range rows {
-		rows[i] = append(exec.Row(nil), r.RowAt(i)...)
-	}
-	return rows, r.Counters(), nil
+	return e.runInTxBatchPaged(ctx, pg, lsess, cs, st, params, stmtNow)
 }

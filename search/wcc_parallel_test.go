@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -41,10 +42,11 @@ func TestWCCParallel_EqualSerial_Shapes(t *testing.T) {
 	}
 	mk := func(t *testing.T, s shapegen.Shape[int, int64], directed bool) *csr.CSR[int64] {
 		g, err := s.Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		c := csr.BuildFromAdjList(g.AdjList())
+		c := lpgtest.CSR(t, g)
 		if !directed {
 			c = c.BuildSymmetric()
 		}
@@ -99,10 +101,11 @@ func TestWCCParallel_EmptyAndGhost(t *testing.T) {
 func TestWCCParallel_Cancellation(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(40000, 10, 5).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	comp, k, err := WCCParallelCtx(ctx, c, 8)
@@ -115,10 +118,11 @@ func TestWCCParallel_Cancellation(t *testing.T) {
 // wccParallelMinEdges) for the scaling benchmark.
 func buildWCCBenchGraph(b *testing.B) *csr.CSR[int64] {
 	g, err := shapegen.BarabasiAlbert(100000, 12, 7).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("Build: %v", err)
 	}
-	return csr.BuildFromAdjList(g.AdjList())
+	return lpgtest.CSR(b, g)
 }
 
 // BenchmarkWCC_Serial_Scaling and BenchmarkWCC_Parallel_Scaling are the

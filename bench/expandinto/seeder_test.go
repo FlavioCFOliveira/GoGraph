@@ -1,12 +1,15 @@
 package expandinto
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
 // seeder_test.go — the fixture writer's error contract, in the short layer.
@@ -25,7 +28,7 @@ var longToken = strings.Repeat("x", lpg.MaxTokenLen+1)
 // newSeeder returns a seeder over a fresh graph closed at the end of the test.
 func newSeeder(t *testing.T) *seeder {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	t.Cleanup(func() { _ = g.Close() })
 	return &seeder{g: g}
 }
@@ -54,7 +57,7 @@ func TestSeeder_ReportsTheFirstErrorOfEachCall(t *testing.T) {
 			holdUncommitted(t, s, func(w lpg.WriteView[string, float64]) error { return w.AddNode("a") })
 			s.node("a", "P")
 			return s
-		}, "AddNode(a): ", lpg.ErrDirectWriteConflict},
+		}, "AddNode(a): ", mvcc.ErrSerializationConflict}, // paged engine: the holder's uncommitted version refuses the write (D565)
 		{"SetNodeLabel", func(t *testing.T) *seeder {
 			s := newSeeder(t)
 			s.node("a", longToken)
@@ -72,12 +75,12 @@ func TestSeeder_ReportsTheFirstErrorOfEachCall(t *testing.T) {
 			holdUncommitted(t, s, func(w lpg.WriteView[string, float64]) error { return w.AddEdge("a", "c", 1) })
 			s.edge("a", "b", "K")
 			return s
-		}, "AddEdge(a->b): ", lpg.ErrDirectWriteConflict},
-		{"SetEdgeLabel", func(t *testing.T) *seeder {
+		}, "AddEdgeLabeled(a->b, K): ", mvcc.ErrSerializationConflict}, // paged engine: the holder's uncommitted version refuses the write (D565)
+		{"AddEdgeLabeledLongType", func(t *testing.T) *seeder {
 			s := newSeeder(t)
 			s.edge("a", "b", longToken)
 			return s
-		}, "SetEdgeLabel(a->b, ", lpg.ErrTokenTooLong},
+		}, "AddEdgeLabeled(a->b, ", lpg.ErrTokenTooLong},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.write(t)
@@ -86,11 +89,14 @@ func TestSeeder_ReportsTheFirstErrorOfEachCall(t *testing.T) {
 				t.Fatalf("error = %v, want one starting %q wrapping %v", first, tc.prefix, tc.target)
 			}
 			// Every later call is a no-op: the first error stands and nothing is written.
-			order := s.g.LiveOrder()
+			order, oerr := s.g.Order(context.Background())
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
 			s.node("after", "P")
 			s.intProperty("after", "i", 1)
 			s.edge("after", "after2", "K")
-			if got := s.g.LiveOrder(); got != order {
+			if got, gerr := s.g.Order(context.Background()); gerr != nil || got != order {
 				t.Fatalf("live nodes %d -> %d: a call after the first error still wrote the graph", order, got)
 			}
 			if g, err := s.result(); g != nil || !errors.Is(err, first) {

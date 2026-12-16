@@ -38,45 +38,6 @@ func BenchmarkWritePath_ManyShards(b *testing.B) {
 	}
 }
 
-// BenchmarkWritePath_BulkBuildWindowed is the bracketed counterpart of
-// BenchmarkWritePath_BulkBuild: the whole build runs inside one commit window
-// (BeginCommit/EndCommit), the sanctioned exclusive-build mode. The hub's shard
-// is cloned once on first touch and mutated in place thereafter, so cost should
-// return to ~baseline (the per-op clone regression is eliminated). This models
-// the production Cypher commit path (lpg.ApplyAtomically brackets the window)
-// and recovery replay / bulk ingest (one window over the loop).
-func BenchmarkWritePath_BulkBuildWindowed(b *testing.B) {
-	for _, d := range []int{16, 256, 4096} {
-		b.Run(benchName(d), func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				a := adjlist.New[int, int64](adjlist.Config{})
-				a.BeginCommit()
-				for k := 1; k <= d; k++ {
-					_ = a.AddEdge(0, k, int64(k))
-				}
-				a.EndCommit()
-			}
-		})
-	}
-}
-
-// BenchmarkWritePath_ManyShardsWindowed brackets the spread-source build in one
-// window. Each shard is cloned once on first touch; later same-shard writes
-// mutate the builder in place.
-func BenchmarkWritePath_ManyShardsWindowed(b *testing.B) {
-	const edges = 4096
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		a := adjlist.New[int, int64](adjlist.Config{})
-		a.BeginCommit()
-		for k := 0; k < edges; k++ {
-			_ = a.AddEdge(k, k+1, 1)
-		}
-		a.EndCommit()
-	}
-}
-
 func benchName(d int) string {
 	switch d {
 	case 16:

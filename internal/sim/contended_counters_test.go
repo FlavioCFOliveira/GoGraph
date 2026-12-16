@@ -71,7 +71,7 @@ func TestRunConcurrent_CounterEvidenceWellFormedWithoutContendedWriters(t *testi
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+			srv, err := NewSimServer(nil, clock.Real())
 			if err != nil {
 				t.Fatalf("NewSimServer: %v", err)
 			}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
@@ -306,9 +305,18 @@ func RunMVCCSessions(ctx context.Context, cfg MVCCSessionsConfig) (*MVCCSessions
 	if err != nil {
 		return nil, fmt.Errorf("sim: open SimDisk-backed store: %w", err)
 	}
-	defer func() { _ = store.Close() }()
+	var h *mvccHarness
+	// Closes the store the harness holds at return — the reopened one after a
+	// crash, never only the first.
+	defer func() {
+		if h != nil {
+			_ = h.store.Close()
+		} else {
+			_ = store.Close()
+		}
+	}()
 
-	h := &mvccHarness{
+	h = &mvccHarness{
 		cfg:     cfg,
 		store:   store,
 		oracle:  NewGraphOracle(),
@@ -418,8 +426,8 @@ func (h *mvccHarness) maybeCrash(tick int64) error {
 	// HOST crash: no graceful close; every byte no successful fsync covered and
 	// every not-yet-durable directory entry are lost, exactly as a power failure
 	// loses them ([SimDisk.Crash] is [SimDisk.CrashHost]).
-	idsBefore := liveNodeIDs(h.store.Graph())
-	h.disk.Crash()
+	idsBefore := liveNodeIDs(h.store.Paged())
+	h.store.CrashHost()
 	store, err := OpenSimStore(h.disk, h.store.Config())
 	if err != nil {
 		return fmt.Errorf("sim: crash recovery at tick %d: %w", tick, err)
@@ -454,7 +462,7 @@ func (h *mvccHarness) maybeCrash(tick int64) error {
 		return nil
 	}
 	h.res.Violations = append(h.res.Violations, h.crashPairSweep(tick)...)
-	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Graph())
+	n, idViolations := checkNodeIDStability(tick, idsBefore, store.Paged())
 	h.res.NodeIDsCompared += n
 	h.res.Violations = append(h.res.Violations, idViolations...)
 	return nil
@@ -665,14 +673,8 @@ func (h *mvccHarness) nameDiff(tick int64) []Violation {
 		for res.Next() {
 			nodeID, _ := res.IntAt(0)
 			name, _ := res.StringAt(1)
-			g := h.store.Graph()
-			id := graph.NodeID(nodeID)
-			snap := g.BeginRead()
-			state := fmt.Sprintf("tombstoned=%v existsPresent=%v existsSnap=%v",
-				g.IsTombstonedStored(id), g.NodeExistsAsOf(id, nil), g.NodeExistsAsOf(id, snap))
-			g.EndRead(snap)
 			out = append(out, Violation{Tick: tick, Op: "name diff", Kind: ViolationACIDConsistency,
-				Message: fmt.Sprintf("engine holds a non-Person node (id=%d name=%q, %s) the workload never creates", nodeID, name, state)})
+				Message: fmt.Sprintf("engine holds a non-Person node (id=%d name=%q, %s) the workload never creates", nodeID, name, h.storeState(uint64(nodeID)))})
 		}
 		_ = res.Close()
 	}
@@ -700,20 +702,36 @@ func extractArcNames(row string) string {
 	return fmt.Sprintf("%q->%q", names[0], names[1])
 }
 
-// lpgState renders the lpg-level existence facts for the named node, so a
-// name-diff violation carries the substrate's own answer alongside the
-// query-level symptom.
+// lpgState renders the store-level facts for the named node, so a name-diff
+// violation carries the substrate's own answer alongside the query-level
+// symptom: the ids of the nodes named name visible to a new read.
 func (h *mvccHarness) lpgState(name string) string {
-	g := h.store.Graph()
-	id, ok := g.AdjList().Mapper().Lookup(name)
-	if !ok {
-		return "mapper: name not interned"
+	res, err := h.adapter.Run(context.Background(), "MATCH (n {name: $name}) RETURN id(n)", map[string]any{"name": name})
+	if err != nil {
+		return "store state unavailable: " + err.Error()
 	}
-	snap := g.BeginRead()
-	existsSnap := g.NodeExistsAsOf(id, snap)
-	g.EndRead(snap)
-	return fmt.Sprintf("id=%d tombstoned=%v existsPresent=%v existsSnap=%v",
-		id, g.IsTombstonedStored(id), g.NodeExistsAsOf(id, nil), existsSnap)
+	var ids []int64
+	for res.Next() {
+		id, _ := res.IntAt(0)
+		ids = append(ids, id)
+	}
+	_ = res.Close() // diagnostic read: its error only loses detail
+	return fmt.Sprintf("visible ids named %q: %v", name, ids)
+}
+
+// storeState renders the store-level facts for node id: whether a new read
+// of the paged store sees it, and its labels.
+func (h *mvccHarness) storeState(id uint64) string {
+	nodes, err := simLiveNodes(context.Background(), h.store.Paged())
+	if err != nil {
+		return "store state unavailable: " + err.Error()
+	}
+	for _, n := range nodes {
+		if n.id == id {
+			return fmt.Sprintf("visible with labels %v", n.labels)
+		}
+	}
+	return "not visible to a new read"
 }
 
 // observeOverlap updates the overlap counters for the current tick.
@@ -952,14 +970,9 @@ func (h *mvccHarness) drawStatement(s *mvccSessionState) (string, map[string]any
 }
 
 // knowsPairTaken reports whether a KNOWS edge for the ordered pair (a, b)
-// already occupies the engine's PRESENT adjacency, which is exactly the
-// predicate the engine's parallel-edge guard evaluates before it writes:
-// `AdjList().HasEdge(src, dst)` on the live graph, version-blind, with no
-// regard for the writing transaction's snapshot (cypher/api.go,
-// walMutatorAdapter.AddEdgeH). A CREATE for a pair the adjacency already holds
-// is refused with cypher.ErrParallelEdgeInSimpleGraph, and the harness has no
-// concession path for it — only mvcc.ErrSerializationConflict is conceded, so
-// anything else aborts the whole run. The generator must not draw one.
+// already occupies the engine's PRESENT adjacency. The harness concedes only
+// mvcc.ErrSerializationConflict, so any other refusal of a CREATE for such a
+// pair aborts the whole run, and the generator must not draw one.
 //
 // The present adjacency is the union of two sets, and BOTH must be excluded:
 //

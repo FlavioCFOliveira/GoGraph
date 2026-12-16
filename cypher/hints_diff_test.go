@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hintDiffQuery is a hinted query; its unhinted twin is the same text with the
@@ -86,7 +85,7 @@ func hintDiffQueries(rng *rand.Rand) []hintDiffQuery {
 // the handles a relationship index needs, and every index the hints use.
 func hintDiffGraph(t *testing.T, rng *rand.Rand) *Engine {
 	t.Helper()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	const n = 90
 	labels := []string{"A", "B", "C"}
 	for k := 0; k < n; k++ {

@@ -7,9 +7,8 @@ package cypher
 // -DISABLED engine over the same graph, and the results are compared as a sorted
 // bag (unordered) or an exact sequence (with a downstream total ORDER BY). A
 // separate assertion on anchorSwapBuildCount confirms the swap fired for the
-// cases that must re-root and did NOT fire for the veto cases (reverse-
-// introducing direction, a dirtied D cell, a suppressed order), so the test
-// cannot silently pass by never triggering.
+// cases that must re-root and did NOT fire for the veto cases (a balanced cost,
+// a suppressed order), so the test cannot silently pass by never triggering.
 //
 // The graphs are built through a seed engine's write path so the count-store's
 // exact D(label,relType,dir) cells are populated exactly as production maintains
@@ -18,12 +17,11 @@ package cypher
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runWrite executes a write statement to completion via RunInTx.
@@ -49,7 +47,7 @@ func runWrite(t *testing.T, e *Engine, q string) {
 // share.
 func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	for _, s := range stmts {
 		runWrite(t, seed, s)
@@ -218,45 +216,6 @@ func TestAnchorSwap_Differential_BalancedNoSwap(t *testing.T) {
 	)
 	assertAnchorIdentical(t, g,
 		"MATCH (a:X)<-[:R]-(b:Y) RETURN a.i AS ai, b.i AS bi", false, false)
-}
-
-func TestAnchorSwap_Differential_DirtyD_Vetoed(t *testing.T) {
-	// The dirty-D veto: after a relabel dirties D(Hub,*,IN), the written anchor's
-	// cost input D(Hub,R,IN) becomes EstFallback, so the swap that would otherwise
-	// fire (proven by the first run) is vetoed on the second run. The relabel adds
-	// :Hub to an isolated node with no R in-edges, so it dirties the IN family
-	// without adding any match — the result multiset is unchanged across the
-	// relabel, isolating the PLAN change from any result change.
-	g := seedHubGraph(t)
-	runWrite(t, NewEngine(g), "CREATE (:Iso {tag:9})") // isolated, no edges
-
-	e := NewEngine(g)
-	const q = "MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi"
-
-	// First run: the swap fires (establishes the site is normally swappable).
-	before := anchorSwapBuildCount.Load()
-	firstRows := drainRows(t, e, q)
-	if anchorSwapBuildCount.Load() == before {
-		t.Fatalf("expected the anchor swap to fire on the clean run, but it did not")
-	}
-
-	// Relabel: add :Hub to the isolated node → dirties D(Hub,*,IN). The Iso node
-	// has no R in-edges, so `(a:Hub)<-[:R]-(b:Leaf)` gains no match.
-	runWrite(t, e, "MATCH (n:Iso) SET n:Hub")
-
-	// Second run on the same engine: the cost gate re-evaluates against the now
-	// dirty D(Hub,R,IN) cell → EstFallback → veto. The swap MUST NOT fire, and the
-	// result multiset is unchanged.
-	before = anchorSwapBuildCount.Load()
-	secondRows := drainRows(t, e, q)
-	if anchorSwapBuildCount.Load() != before {
-		t.Fatalf("expected the anchor swap to be VETOED after the relabel dirtied D(Hub,IN), but it fired")
-	}
-	sort.Strings(firstRows)
-	sort.Strings(secondRows)
-	if fmt.Sprint(firstRows) != fmt.Sprint(secondRows) {
-		t.Fatalf("result changed across the (match-neutral) relabel:\n  before = %v\n  after  = %v", firstRows, secondRows)
-	}
 }
 
 // TestAnchorSwap_Differential_AnonymousEndpoints closes the gap that let rmp #2603

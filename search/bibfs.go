@@ -3,9 +3,11 @@ package search
 import (
 	"context"
 	"errors"
+	"iter"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -321,4 +323,173 @@ func joinPath(meet graph.NodeID, parentF, parentB []graph.NodeID, src, dst graph
 		cur = parentB[uint64(cur)]
 	}
 	return head
+}
+
+// bibfsMark is the state of one node reached by one side of [BiBFSSource].
+type bibfsMark struct {
+	parent graph.NodeID
+	depth  int32
+}
+
+// bibfsSide is one side of [BiBFSSource]: its reached nodes, its frontier and
+// the entry counts already charged for them.
+type bibfsSide struct {
+	reached   map[graph.NodeID]bibfsMark
+	front     []graph.NodeID
+	depth     int32
+	peakM     int
+	peakFront int
+	peakNext  int
+	next      []graph.NodeID
+}
+
+// BiBFSSource is [BiBFSOnCtx] over an [AdjacencySource]: bidirectional
+// breadth-first search from src to dst, the forward side reading s's
+// out-arcs and the backward side its in-arcs, with the same level-complete
+// intersection rule (the returned path has the true unweighted shortest
+// length). It returns the path, both endpoints included, or [ErrNoPath] when
+// either endpoint is absent from s or dst is unreachable.
+//
+// Both sides' reached sets and frontiers are charged to budget before they
+// grow; a refusal returns an error wrapping memtrack.ErrPoolExhausted.
+// Everything charged is released on return. A nil budget returns
+// [ErrNoBudget]. ctx is checked at every alternation and bounds the reads.
+//
+// Concurrency: BiBFSSource owns s for its duration.
+func BiBFSSource[W any](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID, budget *memtrack.Account) ([]graph.NodeID, error) {
+	defer metrics.Time("search.BiBFSSource").Stop()
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, err
+	}
+	defer sb.release()
+	for _, n := range [2]graph.NodeID{src, dst} {
+		ok, err := s.Has(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrNoPath
+		}
+	}
+	if src == dst {
+		return []graph.NodeID{src}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	unitM, unitN := mapUnit[bibfsMark](), sliceUnit[graph.NodeID]()
+	if err := sb.charge(2 * (unitM + unitN)); err != nil {
+		return nil, err
+	}
+	fwd := &bibfsSide{reached: map[graph.NodeID]bibfsMark{src: {parent: src}}, front: []graph.NodeID{src}, peakM: 1, peakFront: 1}
+	bwd := &bibfsSide{reached: map[graph.NodeID]bibfsMark{dst: {parent: dst}}, front: []graph.NodeID{dst}, peakM: 1, peakFront: 1}
+
+	var (
+		bestMeet    graph.NodeID
+		bestTotal   = int32(-1)
+		foundAny    bool
+		expandOther uint8 // 0 = heuristic, 1 = force forward, 2 = force backward
+	)
+	for len(fwd.front) > 0 && len(bwd.front) > 0 {
+		if err := ctx.Err(); err != nil {
+			metrics.IncCounter("search.BiBFSSource.errors", 1)
+			return nil, err
+		}
+		var expandFwd bool
+		switch expandOther {
+		case 1:
+			expandFwd = true
+		case 2:
+			expandFwd = false
+		default:
+			expandFwd = len(fwd.front) <= len(bwd.front)
+		}
+		same, other := bwd, fwd
+		if expandFwd {
+			same, other = fwd, bwd
+		}
+		meet, total, found, err := bibfsExpandSource(ctx, s, expandFwd, same, other, &sb, unitM, unitN)
+		if err != nil {
+			metrics.IncCounter("search.BiBFSSource.errors", 1)
+			return nil, err
+		}
+		if found && (bestTotal < 0 || total < bestTotal) {
+			bestMeet, bestTotal = meet, total
+		}
+		if foundAny {
+			break
+		}
+		if found {
+			foundAny = true
+			if len(other.front) == 0 {
+				break
+			}
+			if expandFwd {
+				expandOther = 2
+			} else {
+				expandOther = 1
+			}
+		}
+	}
+	if !foundAny {
+		metrics.IncCounter("search.BiBFSSource.errors", 1)
+		return nil, ErrNoPath
+	}
+	parent := func(m bibfsMark) graph.NodeID { return m.parent }
+	head := pathFromParents(fwd.reached, parent, src, bestMeet)
+	for cur := bestMeet; cur != dst; {
+		cur = bwd.reached[cur].parent
+		head = append(head, cur)
+	}
+	return head, nil
+}
+
+// bibfsExpandSource expands one level of side same (forward over out-arcs when
+// out, backward over in-arcs otherwise), records every collision with side
+// other, and returns the meet minimising the total depth, as [bibfsExpand]
+// does over a CSR.
+func bibfsExpandSource[W any](ctx context.Context, s AdjacencySource[W], out bool, same, other *bibfsSide,
+	sb *stateBudget, unitM, unitN int64) (meet graph.NodeID, best int32, found bool, err error) {
+	best = -1
+	newDepth := same.depth + 1
+	same.next = same.next[:0]
+	for _, n := range same.front {
+		var seq iter.Seq[Arc[W]]
+		if out {
+			seq = s.Out(ctx, n)
+		} else {
+			seq = s.In(ctx, n)
+		}
+		for a := range seq {
+			nb := a.To
+			if _, seen := same.reached[nb]; seen {
+				continue
+			}
+			if err = sb.admit(len(same.reached)+1, &same.peakM, unitM); err != nil {
+				break
+			}
+			same.reached[nb] = bibfsMark{parent: n, depth: newDepth}
+			if o, hit := other.reached[nb]; hit {
+				if total := newDepth + o.depth; !found || total < best {
+					meet, best, found = nb, total, true
+				}
+				continue
+			}
+			if err = sb.admit(len(same.next)+1, &same.peakNext, unitN); err != nil {
+				break
+			}
+			same.next = append(same.next, nb)
+		}
+		if err == nil {
+			err = s.Err()
+		}
+		if err != nil {
+			return 0, 0, false, err
+		}
+	}
+	same.front, same.next = same.next, same.front
+	same.peakFront, same.peakNext = same.peakNext, same.peakFront
+	same.depth = newDepth
+	return meet, best, found, nil
 }

@@ -20,8 +20,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // boundEndSpokes is the hub's out-degree. It is large enough that a per-neighbour
@@ -33,7 +33,7 @@ const boundEndSpokes = 256
 // node "lone" nothing points at.
 func boundEndHubGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	mustNode := func(k string) {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -74,10 +74,7 @@ func bindRow(t *testing.T, g *lpg.Graph[string, float64], pairs ...string) expr.
 	t.Helper()
 	row := expr.RowContext{}
 	for i := 0; i+1 < len(pairs); i += 2 {
-		id, ok := g.AdjList().Mapper().Lookup(pairs[i+1])
-		if !ok {
-			t.Fatalf("node %q has no interned NodeID", pairs[i+1])
-		}
+		id := lpgtest.NodeID(t, g, pairs[i+1])
 		row.Set(pairs[i], expr.NodeValue{ID: uint64(id)})
 	}
 	return row
@@ -130,7 +127,7 @@ func TestPatternPredicate_BoundEndBoundsLabelLookups(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			found, lookups := evalCounting(t, g.ReadAt(nil), tc.pp, bindRow(t, g, tc.row...))
+			found, lookups := evalCounting(t, portBView(t, g), tc.pp, bindRow(t, g, tc.row...))
 			if found != tc.want {
 				t.Fatalf("verdict = %v, want %v", found, tc.want)
 			}
@@ -142,28 +139,12 @@ func TestPatternPredicate_BoundEndBoundsLabelLookups(t *testing.T) {
 	}
 }
 
-// TestPatternPredicate_UnboundEndStillScans is the control for the test above:
-// with the end node unbound the evaluator must still look at the neighbours, so
-// the lookup counter is shown to observe the work it bounds.
-func TestPatternPredicate_UnboundEndStillScans(t *testing.T) {
-	t.Parallel()
-	g := boundEndHubGraph(t)
-	pp := typedHop("h", "s", "OTHER", ast.RelDirectionOutgoing)
-	found, lookups := evalCounting(t, g.ReadAt(nil), pp, bindRow(t, g, "h", "h"))
-	if found {
-		t.Fatal("verdict = true, want false: no :OTHER arc exists")
-	}
-	if lookups != boundEndSpokes {
-		t.Fatalf("edge-type lookups = %d, want %d (one per neighbour of the hub)", lookups, boundEndSpokes)
-	}
-}
-
 // TestPatternPredicate_BoundEndVerdicts pins the verdicts the guard must not
 // change: parallel edges of different types, self-loops in every direction, and
 // the undirected composition.
 func TestPatternPredicate_BoundEndVerdicts(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b", "c", "loop"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -199,7 +180,7 @@ func TestPatternPredicate_BoundEndVerdicts(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			found, _ := evalCounting(t, g.ReadAt(nil), tc.pp, bindRow(t, g, tc.row...))
+			found, _ := evalCounting(t, portBView(t, g), tc.pp, bindRow(t, g, tc.row...))
 			if found != tc.want {
 				t.Fatalf("verdict = %v, want %v", found, tc.want)
 			}
@@ -239,7 +220,7 @@ func TestPatternPredicate_BoundEndSnapshotVisibility(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			row := bindRow(t, g, tc.row...)
-			if got, _ := evalCounting(t, g.ReadAt(nil), tc.pp, row); got != tc.wantNow {
+			if got, _ := evalCounting(t, portBView(t, g), tc.pp, row); got != tc.wantNow {
 				t.Fatalf("verdict at the CURRENT instant = %v, want %v: the fixture is wrong", got, tc.wantNow)
 			}
 			if got, _ := evalCounting(t, g.ReadAt(old), tc.pp, row); got != tc.wantSnap {

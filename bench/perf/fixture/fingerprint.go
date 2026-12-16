@@ -3,32 +3,32 @@ package fixture
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
+	"strconv"
+	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // FileSum is one file of a store fixture: its slash-separated path relative
-// to the store directory, its size and its SHA-256. The snapshot manifest's
-// hash covers its JSON document with the "created_at" value blanked and
-// without the CRC32C trailer: the snapshot writer stamps the wall-clock time
-// there (store/snapshot/full.go), and the trailer checksums those bytes; they
-// are the only bytes that differ between two builds of the same content; its
-// Size is that of the hashed bytes. The copy itself is byte-for-byte.
+// to the store directory, its size and its SHA-256. The copy is
+// byte-for-byte.
 //
 // A FileSum is a plain value, safe for concurrent reads.
 type FileSum struct {
@@ -38,10 +38,10 @@ type FileSum struct {
 }
 
 // Fingerprint identifies a fixture: Logical hashes its logical content
-// (nodes, labels, properties, edges, independent of node ids, edge handles and
-// insertion order), Files lists the pristine store's files (empty for a
-// memory fixture), and Shards is the node-id mapper's shard count, the
-// layout parameter that places node ids.
+// (nodes, labels, properties, edges, independent of node ids, relationship
+// ids and insertion order), Files lists the pristine store's files (empty
+// for a memory fixture), and PageSize is the data-file page size, the layout
+// parameter of a paged store (pagefile.PageSize).
 //
 // A Fingerprint is plain data, safe for concurrent reads.
 //
@@ -49,84 +49,214 @@ type FileSum struct {
 // yet: build publishes the store without it, and Fixture.Verify or Build
 // records it; a verified fingerprint never carries it.
 type Fingerprint struct {
-	Key     string    `json:"key"`
-	Logical uint64    `json:"logical,string"`
-	Pending bool      `json:"logical_pending,omitempty"`
-	Files   []FileSum `json:"files"`
-	Shards  int       `json:"shards"`
+	Key      string    `json:"key"`
+	Logical  uint64    `json:"logical,string"`
+	Pending  bool      `json:"logical_pending,omitempty"`
+	Files    []FileSum `json:"files"`
+	PageSize int       `json:"page_size"`
 }
+
+// ErrNotPaged is returned by Logical for a graph that is not backed by the
+// paged engine.
+var ErrNotPaged = errors.New("fixture: graph is not backed by the paged engine")
 
 // Logical returns the first 8 bytes, big-endian, of a SHA-256 over g's
 // canonical content: the nodes sorted by key, each with its sorted labels and
-// its properties sorted by name; then every edge (source key, target key,
-// sorted types, weight bits, sorted properties) in the sorted order of those
-// encodings. Every field is length-prefixed. It reads the stored state and
-// must not run concurrently with writes to g.
+// its properties sorted by name; then every relationship (source key, target
+// key, type, weight bits, sorted properties) in the sorted order of those
+// encodings. Every field is length-prefixed. g must be backed by the paged
+// engine (ErrNotPaged otherwise); Logical reads it at one snapshot through
+// the storage kernel's cursors (every node, every relationship, and their
+// tokens, keys and properties), so it is exact under concurrent writes, which
+// it does not see.
 func Logical(g *lpg.Graph[string, float64]) (uint64, error) {
-	adj := g.AdjList()
-	type idKey struct {
-		id  graph.NodeID
-		key string
+	pg, ok := g.Backend().(*paged.Graph[string, float64])
+	if !ok {
+		return 0, ErrNotPaged
 	}
-	var nodes []idKey
-	live := g.LiveNodeFilter()
-	adj.Mapper().Walk(func(id graph.NodeID, k string) bool {
-		if live == nil || live(id) {
-			nodes = append(nodes, idKey{id, k})
+	ctx := context.Background()
+	gv, err := pg.View(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer gv.Close()
+	v, ok := gv.(*paged.ReadView[string, float64])
+	if !ok {
+		return 0, fmt.Errorf("fixture: paged view is %T", gv)
+	}
+	k, snap, tokens, keys := v.PagedKernel(), v.PagedSnapshot(), v.PagedTokens(), pg.UserKeys()
+	names := map[record.TokenKind]map[uint32]string{}
+	name := func(kind record.TokenKind, id uint32) (string, error) {
+		m := names[kind]
+		if m == nil {
+			m = map[uint32]string{}
+			names[kind] = m
 		}
-		return true
-	})
-	slices.SortFunc(nodes, func(a, b idKey) int { return cmp.Compare(a.key, b.key) })
-	keyOf := make(map[graph.NodeID]string, len(nodes))
-	for _, n := range nodes {
-		keyOf[n.id] = n.key
+		if s, ok := m[id]; ok {
+			return s, nil
+		}
+		s, ok, err := tokens.Resolve(ctx, kind, id)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", fmt.Errorf("fixture: unknown %s token %d", kind, id)
+		}
+		m[id] = s
+		return s, nil
+	}
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	props := func(init func(*kernel.PropertyCursor) error) (map[string]lpg.PropertyValue, error) {
+		if err := init(pc); err != nil {
+			return nil, err
+		}
+		out := map[string]lpg.PropertyValue{}
+		for pc.Next() {
+			key, err := name(record.TokenPropKey, pc.Key())
+			if err != nil {
+				return nil, err
+			}
+			if out[key], err = pc.Value(); err != nil {
+				return nil, err
+			}
+		}
+		return out, pc.Err()
 	}
 
+	var nodes []recNode
+	keyOf := map[uint64]string{}
+	nc := k.NodeCursor()
+	defer nc.Close()
+	var lids []uint32
+	for nc.Scan(ctx, snap, 0, 0); nc.Next(); {
+		id := nc.ID()
+		key, ok, err := keys.KeyOf(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("fixture: node %d has no user key", id)
+		}
+		if lids, err = nc.Labels(lids[:0]); err != nil {
+			return 0, err
+		}
+		labels := make([]string, 0, len(lids))
+		for _, l := range lids {
+			s, err := name(record.TokenLabel, l)
+			if err != nil {
+				return 0, err
+			}
+			labels = append(labels, s)
+		}
+		p, err := props(nc.Properties)
+		if err != nil {
+			return 0, fmt.Errorf("fixture: node %q: %w", key, err)
+		}
+		keyOf[id] = key
+		nodes = append(nodes, recNode{key: key, labels: labels, props: p})
+	}
+	if err := nc.Err(); err != nil {
+		return 0, err
+	}
+
+	codec := txn.NewFloat64WeightCodec()
+	var edges []recEdge
+	rc := k.RelCursor()
+	defer rc.Close()
+	for rc.Scan(ctx, snap, 0, 0); rc.Next(); {
+		src, sok := keyOf[rc.Source()]
+		dst, dok := keyOf[rc.Target()]
+		if !sok || !dok {
+			return 0, fmt.Errorf("fixture: relationship %d joins a node the snapshot does not hold", rc.ID())
+		}
+		typ, err := name(record.TokenRelType, rc.Type())
+		if err != nil {
+			return 0, err
+		}
+		w := 0.0
+		if wb := rc.Weight(); len(wb) > 0 {
+			if w, _, err = codec.Decode(wb); err != nil {
+				return 0, fmt.Errorf("fixture: relationship %d weight: %w", rc.ID(), err)
+			}
+		}
+		p, err := props(rc.Properties)
+		if err != nil {
+			return 0, fmt.Errorf("fixture: relationship %d: %w", rc.ID(), err)
+		}
+		edges = append(edges, recEdge{src: src, dst: dst, typ: typ, weight: w, props: p})
+	}
+	if err := rc.Err(); err != nil {
+		return 0, err
+	}
+	return hashContent(nodes, edges)
+}
+
+// recNode and recEdge are the canonical content Logical and
+// logicalOfRecords hash.
+type recNode struct {
+	key    string
+	labels []string
+	props  map[string]lpg.PropertyValue
+}
+
+type recEdge struct {
+	src, dst, typ string
+	weight        float64
+	props         map[string]lpg.PropertyValue
+}
+
+// logicalOfRecords returns the logical fingerprint of generated records: the
+// value Logical returns for the store publish builds from them.
+func logicalOfRecords(nodes []Node, edges []Edge) (uint64, error) {
+	rn := make([]recNode, len(nodes))
+	for i, n := range nodes {
+		rn[i] = recNode{key: n.Key, labels: dedup(n.Labels), props: n.Properties}
+	}
+	re := make([]recEdge, len(edges))
+	for i, e := range edges {
+		re[i] = recEdge{src: e.Src, dst: e.Dst, typ: e.Type, weight: e.Weight, props: e.Properties}
+	}
+	return hashContent(rn, re)
+}
+
+// dedup returns labels without duplicates (a node holds a label once).
+func dedup(labels []string) []string {
+	out := slices.Clone(labels)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// hashContent hashes nodes and edges in the canonical order Logical
+// documents.
+func hashContent(nodes []recNode, edges []recEdge) (uint64, error) {
+	slices.SortFunc(nodes, func(a, b recNode) int { return cmp.Compare(a.key, b.key) })
 	h := sha256.New()
 	buf := binary.BigEndian.AppendUint64(nil, uint64(len(nodes)))
 	var err error
 	for _, n := range nodes {
 		buf = appendStr(buf, n.key)
-		buf = appendLabels(buf, g.NodeLabelsByID(n.id))
-		if buf, err = appendProps(buf, g.NodePropertiesByID(n.id)); err != nil {
+		buf = appendLabels(buf, n.labels)
+		if buf, err = appendProps(buf, n.props); err != nil {
 			return 0, fmt.Errorf("fixture: node %q: %w", n.key, err)
 		}
 		h.Write(buf)
 		buf = buf[:0]
 	}
-
-	var edges [][]byte
-	for _, n := range nodes {
-		nbrs, ws, hs := adj.LoadEntryH(n.id)
-		for j, d := range nbrs {
-			dk, ok := keyOf[d]
-			if !ok {
-				continue
-			}
-			var labels []string
-			var props map[string]lpg.PropertyValue
-			if j < len(hs) && hs[j] != 0 {
-				labels, props = g.EdgeLabelsByHandleID(n.id, d, hs[j]), g.EdgePropertiesByHandleID(n.id, d, hs[j])
-			} else {
-				labels, props = g.EdgeLabelsByID(n.id, d), g.EdgePropertiesByID(n.id, d)
-			}
-			e := appendStr(nil, n.key)
-			e = appendStr(e, dk)
-			e = appendLabels(e, labels)
-			w := 0.0
-			if ws != nil {
-				w = ws[j]
-			}
-			e = binary.BigEndian.AppendUint64(e, math.Float64bits(w))
-			if e, err = appendProps(e, props); err != nil {
-				return 0, fmt.Errorf("fixture: edge %q->%q: %w", n.key, dk, err)
-			}
-			edges = append(edges, e)
-		}
-	}
-	slices.SortFunc(edges, bytes.Compare)
-	h.Write(binary.BigEndian.AppendUint64(buf, uint64(len(edges))))
+	enc := make([][]byte, 0, len(edges))
 	for _, e := range edges {
+		b := appendStr(nil, e.src)
+		b = appendStr(b, e.dst)
+		b = appendLabels(b, []string{e.typ})
+		b = binary.BigEndian.AppendUint64(b, math.Float64bits(e.weight))
+		if b, err = appendProps(b, e.props); err != nil {
+			return 0, fmt.Errorf("fixture: edge %q->%q: %w", e.src, e.dst, err)
+		}
+		enc = append(enc, b)
+	}
+	slices.SortFunc(enc, bytes.Compare)
+	h.Write(binary.BigEndian.AppendUint64(buf, uint64(len(enc))))
+	for _, e := range enc {
 		h.Write(e)
 	}
 	return binary.BigEndian.Uint64(h.Sum(nil)[:8]), nil
@@ -170,7 +300,10 @@ func appendProps(b []byte, props map[string]lpg.PropertyValue) ([]byte, error) {
 				b = append(b, 0)
 			}
 		default:
-			return nil, fmt.Errorf("property %q has kind %d, which fixtures do not generate", k, v.Kind())
+			var err error
+			if b, err = appendOther(b, v); err != nil {
+				return nil, fmt.Errorf("property %q: %w", k, err)
+			}
 		}
 	}
 	return b, nil
@@ -223,9 +356,6 @@ func copyFile(p, dst, rel string) (sum FileSum, err error) {
 			err = cerr
 		}
 	}()
-	if path.Base(filepath.ToSlash(rel)) == manifestName {
-		return copyManifest(in, dst, rel)
-	}
 	h := sha256.New()
 	var w io.Writer = h
 	var out *os.File
@@ -248,37 +378,32 @@ func copyFile(p, dst, rel string) (sum FileSum, err error) {
 	return FileSum{Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-// manifestName is the snapshot manifest's file name.
-const manifestName = "manifest.json"
-
-// createdAtRe matches the manifest's creation timestamp.
-var createdAtRe = regexp.MustCompile(`"created_at"\s*:\s*"[^"]*"`)
-
-// maxManifest bounds the manifest read into memory.
-const maxManifest = 1 << 20
-
-func copyManifest(in io.Reader, dst, rel string) (FileSum, error) {
-	b, err := io.ReadAll(io.LimitReader(in, maxManifest+1))
-	if err != nil {
-		return FileSum{}, err
+// appendOther encodes the property kinds beyond the four scalars exactly:
+// byte arrays, temporals and points by their fields (plain value structs),
+// times in UTC with their offset, lists element by element.
+func appendOther(b []byte, v lpg.PropertyValue) ([]byte, error) {
+	if x, ok := v.Bytes(); ok {
+		return appendStr(b, string(x)), nil
 	}
-	if len(b) > maxManifest {
-		return FileSum{}, fmt.Errorf("fixture: %s exceeds %d bytes", rel, maxManifest)
+	if x, ok := v.Temporal(); ok {
+		return appendStr(b, fmt.Sprintf("%+v", x)), nil
 	}
-	if dst != "" {
-		if err := os.WriteFile(filepath.Join(dst, rel), b, 0o600); err != nil {
-			return FileSum{}, err
+	if x, ok := v.Point(); ok {
+		return appendStr(b, fmt.Sprintf("%+v", x)), nil
+	}
+	if x, ok := v.Time(); ok {
+		_, off := x.Zone()
+		return appendStr(b, x.UTC().Format(time.RFC3339Nano)+"/"+strconv.Itoa(off)), nil
+	}
+	if xs, ok := v.List(); ok {
+		b = binary.BigEndian.AppendUint64(b, uint64(len(xs)))
+		var err error
+		for _, x := range xs {
+			if b, err = appendProps(b, map[string]lpg.PropertyValue{"": x}); err != nil {
+				return nil, err
+			}
 		}
+		return b, nil
 	}
-	// Hash the JSON document only: the CRC32C trailer after it
-	// (store/snapshot/manifest.go, appendManifestTrailer) is a function of the
-	// JSON bytes, including the timestamp.
-	dec := json.NewDecoder(bytes.NewReader(b))
-	var doc json.RawMessage
-	if err := dec.Decode(&doc); err != nil {
-		return FileSum{}, fmt.Errorf("fixture: %s: %w", rel, err)
-	}
-	norm := createdAtRe.ReplaceAll(b[:dec.InputOffset()], []byte(`"created_at":""`))
-	sum := sha256.Sum256(norm)
-	return FileSum{Size: int64(len(norm)), SHA256: hex.EncodeToString(sum[:])}, nil
+	return nil, fmt.Errorf("kind %d has no fingerprint encoding", v.Kind())
 }

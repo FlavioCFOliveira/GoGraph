@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -42,10 +43,11 @@ func TestPageRanker_BitIdenticalToOneShot(t *testing.T) {
 	t.Run("parallel-path-large", func(t *testing.T) {
 		t.Parallel()
 		g, err := shapegen.BarabasiAlbert(10000, 6, 17).Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("BarabasiAlbert.Build: %v", err)
 		}
-		c := csr.BuildFromAdjList(g.AdjList())
+		c := lpgtest.CSR(t, g)
 		assertRankerMatchesOneShot(t, c, opts)
 	})
 }
@@ -120,10 +122,11 @@ func TestPageRanker_InvalidOptions(t *testing.T) {
 func TestPageRanker_ConcurrentIndependent(t *testing.T) {
 	t.Parallel()
 	g, err := shapegen.BarabasiAlbert(5000, 5, 23).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(t, g)
 	opts := PageRankOptions{Damping: 0.85, MaxIterations: 40, Tolerance: 1e-9}
 	want, _, err := PageRank(c, opts)
 	if err != nil {

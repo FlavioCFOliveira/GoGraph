@@ -19,7 +19,7 @@ import (
 func TestOverloadActor_AllFamiliesBounded(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}
@@ -84,7 +84,7 @@ func runOverloadWithDeadline(t *testing.T, srv *SimServer, actor OverloadActor, 
 func TestOverloadActor_LargeTxDurable(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	srv, err := NewSimServer(SimEngineForServer(), clock.Real())
+	srv, err := NewSimServer(nil, clock.Real())
 	if err != nil {
 		t.Fatalf("NewSimServer: %v", err)
 	}

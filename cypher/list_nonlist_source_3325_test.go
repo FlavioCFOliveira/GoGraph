@@ -27,7 +27,7 @@ import (
 func TestNonListIterationSource3325(t *testing.T) {
 	t.Parallel()
 
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (:A {k: 1})-[:R]->(:A {k: 2})")
 	ctx := context.Background()
 

@@ -19,13 +19,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // concatEngine returns an engine over an empty in-memory graph.
-func concatEngine() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+func concatEngine(tb testing.TB) *cypher.Engine {
+	return cypher.NewEngine(lpgtest.StringFloat64(tb))
 }
 
 // concatScalar runs q and returns column r of its single row, or the error
@@ -59,7 +58,7 @@ func assertConcat(t *testing.T, cases []struct {
 	want expr.Value
 }) {
 	t.Helper()
-	eng := concatEngine()
+	eng := concatEngine(t)
 	for _, tc := range cases {
 		t.Run(tc.q, func(t *testing.T) {
 			got, err := concatScalar(t, eng, tc.q)
@@ -111,7 +110,7 @@ func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
 // TestStringPlusEntity_ReturnsNull_3365 pins that node, relationship and path
 // operands keep null.
 func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
-	eng := concatEngine()
+	eng := concatEngine(t)
 	res, err := eng.RunInTxAny(context.Background(), `CREATE (:A)-[:R]->(:B)`, nil)
 	if err != nil {
 		t.Fatalf("seed: %v", err)
@@ -136,7 +135,7 @@ func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
 // empty STRING + v, and v + the empty STRING, for every kind toString()
 // supports.
 func TestToStringEqualsEmptyStringPlus_3365(t *testing.T) {
-	eng := concatEngine()
+	eng := concatEngine(t)
 	for _, v := range []string{
 		`'abc'`,
 		`42`,
@@ -203,7 +202,7 @@ func TestDoubleBarConcat_3368(t *testing.T) {
 // or mixed operand pair is a typed InvalidArgumentType error, never a
 // conversion and never null.
 func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
-	eng := concatEngine()
+	eng := concatEngine(t)
 	for _, q := range []string{
 		`RETURN 't' || 1 AS r`,
 		`RETURN 1 || 't' AS r`,
@@ -225,7 +224,7 @@ func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
 // *expr.EvalError as STRING + STRING (#1482). On the old code the "+" query
 // completed with null and the "||" query failed to parse.
 func TestConcatByteBudget_3365_3368(t *testing.T) {
-	eng := concatEngine()
+	eng := concatEngine(t)
 	budgetErr := func(q string) string {
 		_, err := concatScalar(t, eng, q)
 		var ee *expr.EvalError

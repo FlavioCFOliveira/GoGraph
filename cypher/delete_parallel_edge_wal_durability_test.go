@@ -15,15 +15,9 @@ package cypher_test
 // slot, so replay would retire T1 and leave T2 — the opposite of the intent.
 
 import (
-	"errors"
-	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // TestCypher_DeleteParallelEdgeInstance_WALDurability creates two distinctly
@@ -31,50 +25,23 @@ import (
 // recovers from the WAL twice and asserts the surviving edge is T1 only.
 func TestCypher_DeleteParallelEdgeInstance_WALDurability(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
+	st := portINewStore(t, store.Options[string, float64]{})
 
 	// open 1: seed nodes and the two parallel typed edges (T1 first, T2 second).
-	w1, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open1 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w1.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
-	deleteWALEngineRun(t, g1, w1,
+	deleteWALEngineRun(t, st,
 		`CREATE (a:N {key:'x'})`,
 		`CREATE (b:N {key:'y'})`,
 		`MATCH (a:N {key:'x'}),(b:N {key:'y'}) CREATE (a)-[:T1]->(b)`,
 		`MATCH (a:N {key:'x'}),(b:N {key:'y'}) CREATE (a)-[:T2]->(b)`,
 	)
 
-	// open 2 (WAL replay): delete the T2 instance.
-	res2, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open2 recovery.Open: %v", err)
-	}
-	w2, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open2 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w2.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	deleteWALEngineRun(t, res2.Graph, w2,
+	// open 2 (recovery): delete the T2 instance.
+	deleteWALEngineRun(t, st,
 		`MATCH (:N {key:'x'})-[r:T2]->(:N {key:'y'}) DELETE r`)
 
-	// open 3 (WAL replay): only the T1 instance may survive.
-	res3, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open3 recovery.Open: %v", err)
-	}
-	eng3 := cypher.NewEngine(res3.Graph)
+	// open 3 (recovery): only the T1 instance may survive.
+	eng3 := st.eng
+	g3 := st.Graph()
 
 	got := survivingRelTypes(t, eng3)
 	if len(got) != 1 || got[0] != "T1" {
@@ -82,16 +49,7 @@ func TestCypher_DeleteParallelEdgeInstance_WALDurability(t *testing.T) {
 	}
 
 	// Belt-and-braces: exactly one adjacency slot survives between the pair.
-	srcID, _ := res3.Graph.AdjList().Mapper().Lookup(keyNode(t, res3.Graph, "x"))
-	dstID, _ := res3.Graph.AdjList().Mapper().Lookup(keyNode(t, res3.Graph, "y"))
-	parallel := 0
-	res3.Graph.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-		if tr.Src == srcID && tr.Dst == dstID {
-			parallel++
-		}
-		return true
-	})
-	if parallel != 1 {
+	if parallel := len(portIHandles(t, g3, keyNode(t, g3, "x"), keyNode(t, g3, "y"))); parallel != 1 {
 		t.Fatalf("recovered %d parallel by-handle instances, want 1", parallel)
 	}
 }

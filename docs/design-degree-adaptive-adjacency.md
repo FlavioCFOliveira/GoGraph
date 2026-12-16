@@ -1,5 +1,15 @@
 # Degree-adaptive neighbour ordering — design and calibration
 
+> **Current state (sprint 382, 2026-12-16).** The chosen design of §4 is
+> implemented: every CSR source run is ordered by (destination, handle)
+> (`graph/csr/order.go`) and probed by binary search
+> (`cypher/exec/csrprobe.go`). The analysis of the in-memory adjacency in §5 and
+> §6 (`AuxColumn`, `AdjList` versioning and commit windows, the snapshot apply
+> path `ApplyCSRToGraph`, `csr.bin` in the snapshot directory) describes code
+> deleted in `821f116a` and `07efd3e5`. `graph/adjlist` is now an in-memory
+> builder for projections only; the paged engine stores adjacency in node
+> records and dense adjacency trees (`store/record`, storage format §8).
+
 Deliverable of rmp #2139 (SPIKE), sprint 313. Records the empirical calibration
 of the adjacency-probe crossover, the representation decision, the maintenance
 strategy, the parallel-edge contract, the durability and recovery analysis, the

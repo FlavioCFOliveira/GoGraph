@@ -15,8 +15,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // degreeCapFixture builds three :H hubs over one graph:
@@ -29,7 +29,7 @@ import (
 // leading-tombstone layout of "h" is what makes a wrongly charged cap visible.
 func degreeCapFixture(t *testing.T, dead, live int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	add := func(key, label string) {
 		if err := g.AddNode(key); err != nil {
@@ -68,9 +68,9 @@ func degreeCapFixture(t *testing.T, dead, live int) *lpg.Graph[string, float64] 
 		edge("clean", l)
 	}
 	for i := 0; i < dead; i++ {
-		if err := g.RemoveNode(fmt.Sprintf("dead%d", i)); err != nil {
-			t.Fatalf("g.RemoveNode(fmt.Sprintf(\"dead%%d\", i)): %v", err)
-		}
+		// The paged engine refuses RemoveNode on a connected node: the node and
+		// its relationships are deleted in one transaction.
+		lpgtest.DetachDelete(t, g, fmt.Sprintf("dead%d", i))
 	}
 	return g
 }

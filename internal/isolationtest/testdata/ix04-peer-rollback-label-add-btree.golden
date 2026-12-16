@@ -47,16 +47,13 @@ s
 "v999p"
 (1 row)
 step s2l: MATCH (n {name:'n33'}) SET n:L RETURN n.name AS name
-name 
------
-"n33"
-(1 row)
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 step s2p: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
@@ -66,7 +63,7 @@ seek|scan
 final fv: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 final fp: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
@@ -81,14 +78,11 @@ s
 "v999p"
 (1 row)
 step s2l: MATCH (n {name:'n33'}) SET n:L RETURN n.name AS name
-name 
------
-"n33"
-(1 row)
+ERROR: serialization conflict
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
@@ -100,7 +94,7 @@ seek|scan
 final fv: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 final fp: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
@@ -115,14 +109,11 @@ s
 "v999p"
 (1 row)
 step s2l: MATCH (n {name:'n33'}) SET n:L RETURN n.name AS name
-name 
------
-"n33"
-(1 row)
+ERROR: serialization conflict
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 step s2p: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
@@ -134,7 +125,7 @@ step s1dr: <vacuum drain>
 final fv: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-11  |11  
+10  |10  
 (1 row)
 final fp: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
@@ -149,10 +140,7 @@ name
 "n33"
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
@@ -183,10 +171,7 @@ name
 "n33"
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -217,10 +202,7 @@ name
 "n33"
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s2v: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -256,10 +238,7 @@ seek|scan
 11  |11  
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2p: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
@@ -290,10 +269,7 @@ seek|scan
 11  |11  
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s2p: MATCH (n:L) WHERE n.s STARTS WITH 'v999' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v999')) = 'v999' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -329,10 +305,7 @@ seek|scan
 1   |1   
 (1 row)
 step s1w: MATCH (n {name:'n33'}) SET n.s = 'v999p' RETURN n.s AS s
-s      
--------
-"v999p"
-(1 row)
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 final fv: MATCH (n:L) WHERE n.s STARTS WITH 'v33' WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE left(m.s, size('v33')) = 'v33' RETURN seek, count(m) AS scan

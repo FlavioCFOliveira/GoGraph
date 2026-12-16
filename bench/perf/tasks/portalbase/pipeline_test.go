@@ -7,8 +7,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"go.uber.org/goleak"
 )
 
@@ -69,45 +74,50 @@ func mapsEqual(a, b map[string]int64) bool {
 	return true
 }
 
-// requireSameFiles requires the regular files under a and b to have the same
-// relative names and bytes.
+// requireSameFiles requires the paged stores at a and b to hold the same
+// logical content (fixture.Logical: nodes, labels, properties, relationships)
+// and the same set of data files (pages/). Their bytes differ by construction: every
+// paged store carries its own random store id (pagefile.CreateOptions.StoreID).
 func requireSameFiles(t *testing.T, a, b string) {
 	t.Helper()
-	read := func(root string) map[string][]byte {
-		out := make(map[string][]byte)
-		err := filepath.WalkDir(root, func(p string, e os.DirEntry, err error) error {
+	ctx := context.Background()
+	logical := func(dir string) (uint64, []string) {
+		var names []string
+		if err := filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
 			if err != nil || !e.Type().IsRegular() {
 				return err
 			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return err
+			rel, err := filepath.Rel(dir, p)
+			if strings.HasPrefix(filepath.ToSlash(rel), "pages/") {
+				// The data files; the WAL's segment count follows the
+				// builder's log volume, which is not byte-reproducible.
+				names = append(names, rel)
 			}
-			out[rel], err = os.ReadFile(p) //nolint:gosec // G304: the test's own directory
 			return err
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := store.OpenPagedCtx(ctx, dir, fixture.StoreOptions(nil), &paged.Options{NoSync: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return out
+		fp, err := fixture.Logical(o.Graph())
+		if err := errors.Join(err, o.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return fp, names
 	}
-	x, y := read(a), read(b)
-	if len(x) == 0 {
+	// Names first: opening a store writes into it (recovery, final checkpoint).
+	fa, na := logical(a)
+	fb, nb := logical(b)
+	if len(na) == 0 {
 		t.Fatalf("%s holds no file", a)
 	}
-	for name, bx := range x {
-		by, ok := y[name]
-		if ok && filepath.Base(name) == "manifest.json" {
-			bx, by = withoutCreatedAt(t, bx), withoutCreatedAt(t, by)
-		}
-		if !ok || !bytes.Equal(bx, by) {
-			t.Errorf("%s: %d bytes sequential, %d pipelined (present %v), or different content", name, len(bx), len(by), ok)
-		}
+	if !slices.Equal(na, nb) {
+		t.Errorf("data files differ: sequential %v, pipelined %v", na, nb)
 	}
-	for name := range y {
-		if _, ok := x[name]; !ok {
-			t.Errorf("%s: only in the pipelined store", name)
-		}
+	if fa != fb {
+		t.Errorf("logical content differs: sequential %016x, pipelined %016x", fa, fb)
 	}
 }
 

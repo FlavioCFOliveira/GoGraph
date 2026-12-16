@@ -6,6 +6,17 @@ package sim
 // `RecomputeReset` + replay path ([cypher.Engine.recomputeCountStore]) asserted
 // CORRECT rather than merely executed.
 //
+// # On the paged store (sprint 382 task 3476)
+//
+// The scenario's store is now the paged engine, whose counters are durable
+// records of the store itself (storage format §12.7), exact or declined
+// (decision D24), recovered by redo rather than recomputed. The observation
+// reads them through the kernel's count cursor ([csObservePaged]); a declined
+// counter is recorded as dirty. The dirty and negative states and their heal at
+// reopen, described below for the in-memory count store, cannot occur there:
+// the gates that demanded them are retired and the remaining clauses compare
+// every counter with the model, live and after recovery.
+//
 // # What was unreached, and why the gap was invisible
 //
 // The count-store is the planner's exact-cardinality source: `E(relType)`,
@@ -60,8 +71,10 @@ package sim
 // ([lpg.LabelRegistry]), assigned in first-intern order, so whether they survive
 // a reopen is an empirical question. MEASURED, on this harness: they did — a
 // pre-crash registry of `0=Person 1=KNOWS 2=Vip 3=Gold` came back identical
-// after a WAL-only replay AND after a snapshot+WAL reopen, and `Vip` kept id 2
-// even in a run where no live node carried it any more. Nothing DOCUMENTS that,
+// after a redo-only recovery AND after a checkpoint + redo recovery, and `Vip`
+// kept id 2 even in a run where no live node carried it any more (measured on
+// the retired in-memory engine; the paged engine keeps token ids in its token
+// store). Nothing DOCUMENTS that,
 // so the model keys by NAME and resolves through the recovered graph's own
 // registry at comparison time. The measurement is the reason the choice is
 // cheap, not the reason it is safe.
@@ -214,9 +227,8 @@ package sim
 // `D(X,*,OUT)` and `T(X,*,*)` only when the relabelled node's out-degree exceeds
 // `EngineOptions.MaxLabelRecountEdges`, whose default is 4096, and that option
 // does not reach the durable store at all: `OpenSimStore` builds its engine with
-// `EngineOptions{Store, RecoveredConstraints, RecoveredIndexes,
-// RecoveredIndexPayloads}` and nothing else, while [Config.EngineOpts] is applied
-// only on the plain in-memory path. So `DirtyDOut` and `DirtyTA` are EMPTY for
+// `cypher.NewEngineWithStore` and nothing else, while [Config.EngineOpts] is
+// applied only on the plain in-memory path. So `DirtyDOut` and `DirtyTA` are EMPTY for
 // every observation this scenario takes — which is why `parity:DOut` is always
 // compared live, and why the over-budget branch is left to `cypher`'s own
 // in-package `TestCountStore_BudgetTripDirtiesOut`. Threading the budget through
@@ -242,7 +254,8 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // ScenarioCountStore is the catalogue key of the count-store oracle scenario
@@ -566,61 +579,91 @@ type csObserved struct {
 	cells int
 }
 
-// csResolve resolves one interned id to its name through reg, recording a
-// failure in *bad rather than guessing.
-func csResolve(reg *lpg.LabelRegistry, id uint32, family string, bad *[]string) (string, bool) {
-	name, ok := reg.Resolve(lpg.LabelID(id))
-	if !ok || name == "" {
-		*bad = append(*bad, fmt.Sprintf("%s id=%d", family, id))
-		return "", false
-	}
-	return name, true
-}
-
-// csObserve translates snap into name space through the registry of the graph
-// the snapshot was taken from, and classifies every negative cell as
-// dirty-covered or not.
-//
-// The registry MUST be the one belonging to that same graph generation: a
-// recovered graph re-interns from scratch, so resolving a pre-crash snapshot
-// through a post-crash registry would compare two different id spaces. Every
-// caller here takes both from the same [Simulator] in one step.
-func csObserve(reg *lpg.LabelRegistry, snap *count.Snapshot, cells int) csObserved {
+// csObservePaged builds the observation from the durable counters of a paged
+// store (sprint 382 task 3476): every E(rel), D(label, rel, OUT/IN) and
+// T(a, rel, b) over the label and relationship-type names the run has seen,
+// read through one kernel count cursor at one snapshot. The paged counters are
+// exact or declined (decision D24): a declined counter is recorded as dirty,
+// the family's "not exact" marking, so the live phase skips it exactly as it
+// skips a dirty in-memory cell. A name the store never interned has no counter
+// and is not observed. Cells counts the non-zero cells read.
+func csObservePaged(g *paged.Graph[string, float64], labels, rels map[string]struct{}) csObserved {
 	obs := csObserved{
-		e:         make(map[string]int64, len(snap.E)),
-		dOut:      make(map[csDKey]int64, len(snap.DOut)),
-		dIn:       make(map[csDKey]int64, len(snap.DIn)),
-		t:         make(map[csTKey]int64, len(snap.T)),
-		dirtyDOut: csDirtySet(reg, snap.DirtyDOut),
-		dirtyDIn:  csDirtySet(reg, snap.DirtyDIn),
-		dirtyTA:   csDirtySet(reg, snap.DirtyTA),
-		dirtyTB:   csDirtySet(reg, snap.DirtyTB),
-		cells:     cells,
+		e:         map[string]int64{},
+		dOut:      map[csDKey]int64{},
+		dIn:       map[csDKey]int64{},
+		t:         map[csTKey]int64{},
+		dirtyDOut: map[string]struct{}{},
+		dirtyDIn:  map[string]struct{}{},
+		dirtyTA:   map[string]struct{}{},
+		dirtyTB:   map[string]struct{}{},
 	}
-	for id, v := range snap.E {
-		if rel, ok := csResolve(reg, id, "E.relType", &obs.unresolved); ok {
-			obs.e[rel] = v
+	if g == nil {
+		obs.unresolved = append(obs.unresolved, "the graph is not backed by the paged engine")
+		return obs
+	}
+	ctx := context.Background()
+	tok := func(kind record.TokenKind, name string) (uint32, bool) {
+		id, ok, err := g.Tokens().Lookup(ctx, kind, name)
+		if err != nil {
+			obs.unresolved = append(obs.unresolved, fmt.Sprintf("%s: %v", name, err))
+			return 0, false
+		}
+		return id, ok
+	}
+	labelIDs := map[string]uint32{}
+	for l := range labels {
+		if id, ok := tok(record.TokenLabel, l); ok {
+			labelIDs[l] = id
 		}
 	}
-	readD := func(m map[uint64]int64, dst map[csDKey]int64, family string) {
-		for k, v := range m {
-			label, ok1 := csResolve(reg, uint32(k>>32), family+".label", &obs.unresolved)
-			rel, ok2 := csResolve(reg, uint32(k), family+".relType", &obs.unresolved)
-			if ok1 && ok2 {
-				dst[csDKey{label: label, rel: rel}] = v
+	relIDs := map[string]uint32{}
+	for r := range rels {
+		if id, ok := tok(record.TokenRelType, r); ok {
+			relIDs[r] = id
+		}
+	}
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		obs.unresolved = append(obs.unresolved, fmt.Sprintf("begin: %v", err))
+		return obs
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // read-only transaction
+	cc := g.Kernel().Counts(tx.Snapshot(), nil)
+	read := func(start, rel, end uint32) (int64, bool) {
+		n, exact, err := cc.Relationships(ctx, start, rel, end)
+		if err != nil {
+			obs.unresolved = append(obs.unresolved, fmt.Sprintf("count (%d,%d,%d): %v", start, rel, end, err))
+			return 0, false
+		}
+		return n, exact
+	}
+	for rn, rid := range relIDs {
+		if n, exact := read(count.AnyLabel, rid, count.AnyLabel); exact && n != 0 {
+			obs.e[rn] = n
+		}
+		for ln, lid := range labelIDs {
+			if n, exact := read(lid, rid, count.AnyLabel); !exact {
+				obs.dirtyDOut[ln] = struct{}{}
+			} else if n != 0 {
+				obs.dOut[csDKey{label: ln, rel: rn}] = n
+			}
+			if n, exact := read(count.AnyLabel, rid, lid); !exact {
+				obs.dirtyDIn[ln] = struct{}{}
+			} else if n != 0 {
+				obs.dIn[csDKey{label: ln, rel: rn}] = n
+			}
+			for bn, bid := range labelIDs {
+				if n, exact := read(lid, rid, bid); !exact {
+					obs.dirtyTA[ln] = struct{}{}
+					obs.dirtyTB[bn] = struct{}{}
+				} else if n != 0 {
+					obs.t[csTKey{a: ln, rel: rn, b: bn}] = n
+				}
 			}
 		}
 	}
-	readD(snap.DOut, obs.dOut, "DOut")
-	readD(snap.DIn, obs.dIn, "DIn")
-	for k, v := range snap.T {
-		a, ok1 := csResolve(reg, k[0], "T.labelA", &obs.unresolved)
-		rel, ok2 := csResolve(reg, k[1], "T.relType", &obs.unresolved)
-		b, ok3 := csResolve(reg, k[2], "T.labelB", &obs.unresolved)
-		if ok1 && ok2 && ok3 {
-			obs.t[csTKey{a: a, rel: rel, b: b}] = v
-		}
-	}
+	obs.cells = len(obs.e) + len(obs.dOut) + len(obs.dIn) + len(obs.t)
 	sort.Strings(obs.unresolved)
 	obs.classifyNegatives()
 	return obs
@@ -660,19 +703,6 @@ func (obs *csObserved) classifyNegatives() {
 	}
 	sort.Strings(obs.negatives)
 	sort.Strings(obs.negativeUncovered)
-}
-
-// csDirtySet resolves a dirty label-id slice into a name set. The slices come
-// back in UNSPECIFIED order, so nothing downstream may depend on their sequence;
-// a set is the shape every consumer here wants anyway.
-func csDirtySet(reg *lpg.LabelRegistry, ids []uint32) map[string]struct{} {
-	out := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		if name, ok := reg.Resolve(lpg.LabelID(id)); ok && name != "" {
-			out[name] = struct{}{}
-		}
-	}
-	return out
 }
 
 // dOutDirty / dInDirty / tDirty report whether a cell is covered by a dirty
@@ -1404,27 +1434,12 @@ func (e *CountStoreEvidence) Finish(tick int64) []Violation {
 		add("relabels", "the run emitted no SET/REMOVE label op, so countRelabel never ran and no "+
 			"dirty marking could exist: every dirty clause below was structurally unreachable")
 	}
-	if e.DirtyLiveChecks == 0 {
-		add("dirty-observed", "no live observation ever found a dirty marking (relabels=%d), so "+
-			"\"the reopen clears every dirty flag\" was satisfied by there being nothing to clear",
-			e.Relabels)
-	}
-	if e.NegativeLiveChecks == 0 {
-		add("negative-observed", "no live observation ever held a negative cell, so the "+
-			"negative-uncovered clause never had a negative to classify. The prologue constructs one "+
-			"deliberately (SET a:Vip, SET b:Vip, REMOVE a:Vip over an a->b edge), so a zero here means "+
-			"that construction stopped working, not that the draws were unlucky")
-	}
-	if e.HealedFromDirty == 0 {
-		add("healed-dirty", "no recovery was ever preceded by a DIRTY live observation, so the run "+
-			"never witnessed the transition the self-heal claim is about (dirtyLive=%d recovered=%d)",
-			e.DirtyLiveChecks, e.RecoveredChecks)
-	}
-	if e.HealedNegative == 0 {
-		add("healed-negative", "no recovery was ever preceded by a live observation holding a NEGATIVE "+
-			"cell, so the reopen was never shown to remove one (negLive=%d negArms=%d recovered=%d)",
-			e.NegativeLiveChecks, e.NegativeArms, e.RecoveredChecks)
-	}
+	// The dirty-observed, negative-observed, healed-dirty and healed-negative
+	// gates of the in-memory count store are retired (sprint 382 task 3476):
+	// the paged store's durable counters are exact or declined (D24) and are
+	// never left negative or dirty for a reopen to heal, so those states are
+	// unreachable and a gate demanding them would fail every correct run. The
+	// counters are still recorded (DirtyLiveChecks counts declined counters).
 	// Arm accounting: one arm in the prologue, plus one after every MID-LOOP
 	// recovery. The terminal forced recovery is deliberately not re-armed — the run
 	// ends there, so a fresh fixture would be constructed and never observed — and
@@ -1547,9 +1562,14 @@ func (p *CountStoreProbes) observe(sm *Simulator) (csModel, csObserved, int) {
 	for r := range m.rels {
 		p.relsSeen[r] = struct{}{}
 	}
-	snap := sm.engine.CountSnapshot()
-	obs := csObserve(sm.graph().Registry(), &snap, sm.engine.CountStoreCells())
-	return m, obs, csCellsBound(len(p.labelsSeen), len(p.relsSeen))
+	// The paged store keeps the counters itself (storage format §12.7): read
+	// them at one snapshot for every name the run has seen. The in-memory
+	// mode's graph runs on the same engine.
+	pg, _ := sm.graph().Backend().(*paged.Graph[string, float64])
+	if sm.store != nil {
+		pg = sm.store.Paged()
+	}
+	return m, csObservePaged(pg, p.labelsSeen, p.relsSeen), csCellsBound(len(p.labelsSeen), len(p.relsSeen))
 }
 
 // Parity takes one parity observation in the given phase, records the evidence
@@ -2110,7 +2130,7 @@ func countStoreLoop(
 
 		// Checkpoint BEFORE the crash decision, matching [Simulator.Run]: a
 		// checkpoint that lands just before a crash is the realistic ordering the
-		// snapshot+WAL recovery path must survive.
+		// checkpoint + redo recovery path must survive.
 		if err := sm.maybeCheckpoint(tick); err != nil {
 			return nil, err
 		}

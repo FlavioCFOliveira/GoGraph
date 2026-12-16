@@ -15,8 +15,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runEscaped runs q in a transaction and returns its rows, each as the values
@@ -67,7 +66,7 @@ func stringsOf(t *testing.T, v expr.Value) []string {
 }
 
 func TestEscapedBacktickEngineRoundTrip(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	runEscaped(t, eng, "CREATE (:`L``1` {`k``1`: 1})-[:`T``1` {`p``1`: 2}]->(:M)")
 

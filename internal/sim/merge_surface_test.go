@@ -1001,9 +1001,9 @@ func TestMergeHandleCollision_FixtureIsConstructed(t *testing.T) {
 	}
 	// The handle must come from the ENGINE's own durable identity for the edge,
 	// not from the counter the bootstrap seeded.
-	handle, ok := g.FirstEdgeHandle(f.srcKey, f.dstKey)
+	handle, ok := mergeHandleOf(g, sm.engine, f.srcKey, f.dstKey)
 	if !ok || handle != f.handle {
-		t.Fatalf("FirstEdgeHandle(%q,%q) = (%d,%v), want (%d,true)", f.srcKey, f.dstKey, handle, ok, f.handle)
+		t.Fatalf("mergeHandleOf(%q,%q) = (%d,%v), want (%d,true)", f.srcKey, f.dstKey, handle, ok, f.handle)
 	}
 	if v := CheckMergeHandleCollision(0, f, g, sm.oracle, sm.engine); len(v) > 0 {
 		t.Fatalf("the freshly-built fixture must be clean: %v", v)
@@ -1223,8 +1223,9 @@ func TestMergeHandleCollision_SurvivesRecovery(t *testing.T) {
 	}
 	// HOST crash ([SimDisk.Crash] is [SimDisk.CrashHost]), exactly as
 	// [Simulator.maybeCrash] performs it.
-	sm.disk.Crash()
-	store, err := OpenSimStore(sm.disk, sm.store.Config())
+	storeCfg := sm.store.Config()
+	sm.store.CrashHost()
+	store, err := OpenSimStore(sm.disk, storeCfg)
 	if err != nil {
 		t.Fatalf("crash recovery: %v", err)
 	}

@@ -272,7 +272,7 @@ func runWireMode(seed uint64, verbose bool, stdout, stderr *errWriter) int {
 // runConcurrentMode runs the concurrent (non-bit-reproducible) Bolt-wire mode and
 // reports the eventual-consistency oracle at quiescence.
 func runConcurrentMode(seed uint64, conns, opsPerConn int, stdout, stderr *errWriter) int {
-	srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+	srv, err := sim.NewSimServer(nil, clock.Real())
 	if err != nil {
 		stderr.printf("sim: concurrent mode: %v\n", err)
 		return 1
@@ -302,7 +302,7 @@ func runConcurrentMode(seed uint64, conns, opsPerConn int, stdout, stderr *errWr
 // convergence, or the liveness failure report (with seed + pending dump) on a
 // non-converging run.
 func runLivenessMode(seed uint64, conns, opsPerConn int, stdout, stderr *errWriter) int {
-	srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+	srv, err := sim.NewSimServer(nil, clock.Real())
 	if err != nil {
 		stderr.printf("sim: liveness mode: %v\n", err)
 		return 1

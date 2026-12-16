@@ -134,6 +134,18 @@ type explainInputs struct {
 	anchorSwaps  map[*ir.Expand]string
 	seekHints    map[*ir.Selection]bool
 	prefixSeek   bool
+	// release ends the read snapshot graph is bound to on a store-backed engine
+	// ([Engine.liveEstimateView]); nil when nothing is held.
+	release func()
+}
+
+// close releases the snapshot the inputs read through. It is idempotent per
+// value and safe on the zero value.
+func (in *explainInputs) close() {
+	if in.release != nil {
+		in.release()
+		in.release = nil
+	}
 }
 
 // walk drives the shared logical-plan walk into emit.
@@ -230,6 +242,7 @@ func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[s
 	if err != nil {
 		return "", err
 	}
+	defer in.close()
 
 	var rows []explain.PlanRow
 	in.walk(func(l planLine) {

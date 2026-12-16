@@ -8,7 +8,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
-	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
 // TestReader_TruncatedFile writes a valid csrfile, then attempts to
@@ -18,15 +17,8 @@ import (
 func TestReader_TruncatedFile(t *testing.T) {
 	t.Parallel()
 
-	// Build Grid(20, 20, false): 400 nodes, enough to produce a file
-	// with a meaningful data section.
-	g, err := shapegen.Grid(20, 20, false).Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("Grid.Build: %v", err)
-	}
 	a := adjlist.New[int, struct{}](adjlist.Config{})
 	// Re-build as unweighted so WriteToFile[struct{}] accepts it.
-	_ = g // use the adjlist from the shape directly
 	// Actually use BuildFixture for simplicity: same node count approach.
 	// Use a plain adjlist path graph instead so we control exact edge count.
 	a2 := adjlist.New[int, struct{}](adjlist.Config{})

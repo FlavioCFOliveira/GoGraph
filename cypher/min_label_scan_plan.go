@@ -248,7 +248,12 @@ func buildMinLabelScanIfEnabled(
 	// free schema slot — identical to what the default NodeByLabelScan build
 	// leaves — BEFORE newRowPredicate snapshots the schema.
 	schema[nodeVar] = schemaWidth(schema)
-	scanOp := exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
+	var scanOp exec.Operator
+	if ps := pagedOf(lw.g); ps != nil {
+		scanOp = exec.NewPagedLabelScan(ps, []string{chosen}) // task 3451
+	} else {
+		scanOp = exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
+	}
 	claimMinLabelLeaf(bopts, scanOp, chosen)
 
 	// Residual LabelPredicate covers exactly the labels NOT scanned, so the row

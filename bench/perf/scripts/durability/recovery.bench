@@ -1,5 +1,6 @@
-# Durability family (rmp #3252): recovery replay of a WAL of M committed
-# transactions (store/recovery), and store open. CPU and allocation script:
+# Durability family (rmp #3252, paged engine #3484): recovery of a crash image
+# whose WAL tail holds M committed transactions no checkpoint covers (the
+# paged open runs store/recovery), and store open. CPU and allocation script:
 # fsync latency off. RAM-drive medium: no production durability conclusion.
 seed = 20261207
 scale = small

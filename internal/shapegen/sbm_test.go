@@ -8,8 +8,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -86,6 +86,7 @@ func TestRandom_SBM_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (variadic blockSizes/probPercent)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -94,13 +95,13 @@ func TestRandom_SBM_Invariants(t *testing.T) {
 				total += sz
 			}
 			assertOrder(t, g, uint64(total))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 			// Every node carries its zero-based block index as a
 			// "block_id" Int64Value property.
@@ -203,14 +204,16 @@ func TestRandom_SBM_Determinism(t *testing.T) {
 	blockSizes := []int{4, 4, 4}
 	probPercent := [][]int{{60, 5, 5}, {5, 60, 5}, {5, 5, 60}}
 	g1, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -230,10 +233,11 @@ func TestRandom_SBM_DefensiveCopy(t *testing.T) {
 	probPercent[0][1] = -50
 	probPercent[1][0] = 200
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 4 {
+	if got := mustOrder(t, g); got != 4 {
 		t.Fatalf("Order = %d, want 4 (caller mutation must not leak)", got)
 	}
 }
@@ -247,6 +251,7 @@ func TestRandom_SBM_ZeroProbDisconnected(t *testing.T) {
 	blockSizes := []int{3, 3, 3}
 	probPercent := [][]int{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}
 	g, err := SBM(blockSizes, probPercent, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -262,6 +267,7 @@ func TestRandom_SBM_FullProbComplete(t *testing.T) {
 	blockSizes := []int{3, 3, 3}
 	probPercent := [][]int{{100, 100, 100}, {100, 100, 100}, {100, 100, 100}}
 	g, err := SBM(blockSizes, probPercent, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -276,43 +282,23 @@ func TestRandom_SBM_FullProbComplete(t *testing.T) {
 func TestRandom_SBM_Golden_Blocks33Pin50Pout5(t *testing.T) {
 	t.Parallel()
 	g, err := SBM([]int{3, 3}, [][]int{{50, 5}, {5, 50}}, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "sbm-blocks-3-3-pin-50-pout-5-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "sbm-blocks-3-3-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_SBM_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_SBM_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_SBM_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_SBM_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := SBM([]int{2, 2}, [][]int{{50, 5}, {5, 50}}, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_SBM_ShardFullPropagates exercises both AddNode and
-// AddEdge error paths of buildSBM. With MaxShardCapacity=1 a 300-node
-// graph is well past the 256-shard threshold; at pIn=pOut=100 every
-// pair emits an edge attempt, so at least one downstream operation
-// (either the block-label SetNodeProperty or the AddEdge sweep) must
-// surface adjlist.ErrShardFull. The harness invokes the production
-// helper directly, mirroring the Watts-Strogatz / Barabási-Albert /
-// Erdős-Rényi / RGG shard-full tests.
-func TestRandom_SBM_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
+	g := closedGraph(t)
 	blockSizes := []int{150, 150}
 	probPercent := [][]int{{100, 100}, {100, 100}}
-	if err := buildSBM(g, blockSizes, probPercent, 1); err == nil {
-		t.Fatal("buildSBM(300 nodes, p=100, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+	if err := buildSBM(g, blockSizes, probPercent, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildSBM(300 nodes, p=100) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -348,6 +334,7 @@ func TestRandom_SBM_Properties_RapidSweep(t *testing.T) {
 		}
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("blockSizes=%v probPercent=%v: Build: %v", blockSizes, probPercent, err)
 		}
@@ -355,20 +342,20 @@ func TestRandom_SBM_Properties_RapidSweep(t *testing.T) {
 		for _, sz := range blockSizes {
 			total += sz
 		}
-		if got := g.AdjList().Order(); got != uint64(total) {
+		if got := mustOrder(t, g); got != uint64(total) {
 			t.Fatalf("Order = %d, want %d", got, total)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		pairs := uniqueUndirectedPairs(g)
-		if uint64(len(pairs)) != g.AdjList().Size() {
+		pairs := uniqueUndirectedPairs(t, g)
+		if uint64(len(pairs)) != mustSize(t, g) {
 			t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-				len(pairs), g.AdjList().Size())
+				len(pairs), mustSize(t, g))
 		}
 		maxPairs := uint64(total*(total-1)) / 2
-		if g.AdjList().Size() > maxPairs {
-			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", g.AdjList().Size(), maxPairs)
+		if mustSize(t, g) > maxPairs {
+			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", mustSize(t, g), maxPairs)
 		}
 		// Every node carries a "block_id" Int64Value in [0, k).
 		offsets, _ := sbmBlockOffsets(blockSizes)
@@ -430,17 +417,18 @@ func TestRandom_PlantedPartition_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want k:[1,20]/4, blockSize:[0,500]/25, pIn:[0,100]/50, pOut:[0,100]/1", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.k*c.blockSize))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 			// Every node carries a block_id in [0, k).
 			for b := 0; b < c.k; b++ {
@@ -501,14 +489,16 @@ func TestRandom_PlantedPartition_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := PlantedPartition(4, 5, 50, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := PlantedPartition(4, 5, 50, 5, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -528,16 +518,18 @@ func TestRandom_PlantedPartition_MatchesSBM(t *testing.T) {
 		seed      = uint64(42)
 	)
 	gPP, err := PlantedPartition(k, blockSize, pIn, pOut, seed).Build(defaultCfg)
+	lpgtest.Own(t, gPP)
 	if err != nil {
 		t.Fatalf("PlantedPartition Build: %v", err)
 	}
 	blockSizes := []int{blockSize, blockSize, blockSize}
 	probPercent := [][]int{{pIn, pOut, pOut}, {pOut, pIn, pOut}, {pOut, pOut, pIn}}
 	gSBM, err := SBM(blockSizes, probPercent, seed).Build(defaultCfg)
+	lpgtest.Own(t, gSBM)
 	if err != nil {
 		t.Fatalf("SBM Build: %v", err)
 	}
-	if got, want := formatAdjacency(gPP), formatAdjacency(gSBM); got != want {
+	if got, want := formatAdjacency(t, gPP), formatAdjacency(t, gSBM); got != want {
 		t.Fatalf("PlantedPartition deviates from equivalent SBM:\n--- planted-partition ---\n%s\n--- sbm ---\n%s", got, want)
 	}
 }
@@ -548,24 +540,11 @@ func TestRandom_PlantedPartition_MatchesSBM(t *testing.T) {
 func TestRandom_PlantedPartition_Golden_K3Bs4Pin50Pout5(t *testing.T) {
 	t.Parallel()
 	g, err := PlantedPartition(3, 4, 50, 5, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "planted-k3-bs4-pin-50-pout-5-seed42.txt", formatAdjacency(g))
-}
-
-// TestRandom_PlantedPartition_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim.
-func TestRandom_PlantedPartition_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := PlantedPartition(3, 4, 50, 5, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
+	randomGolden(t, "planted-k3-bs4-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -621,7 +600,8 @@ func TestRandom_SBM_BlockEdgeSums_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		intra0, intra1, inter := countSBMBlockEdges(g, blockSizes)
+		intra0, intra1, inter := countSBMBlockEdges(t, g, blockSizes)
+		lpgtest.Close(t, g)
 		sumIntra0 += intra0
 		sumIntra1 += intra1
 		sumInter += inter
@@ -707,7 +687,8 @@ func TestRandom_PlantedPartition_Recoverability_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		intra, inter := countPlantedPartitionBlockEdges(g, blockSizes)
+		intra, inter := countPlantedPartitionBlockEdges(t, g, blockSizes)
+		lpgtest.Close(t, g)
 		for _, got := range intra {
 			sumIntraTotal += float64(got)
 		}
@@ -763,10 +744,10 @@ func bernoulliMeanSigma(m int, p float64) (mean, sigma float64) {
 // and inter-block (between blocks 0 and 1). The helper assumes
 // blockSizes has exactly two entries and is used by the soak-layer
 // two-block test.
-func countSBMBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra0, intra1, inter int) {
+func countSBMBlockEdges(t fataler, g *lpg.Graph[int, int64], blockSizes []int) (intra0, intra1, inter int) {
 	offsets, total := sbmBlockOffsets(blockSizes)
 	blocks := sbmNodeBlocks(blockSizes, offsets, total)
-	pairs := uniqueUndirectedPairs(g)
+	pairs := uniqueUndirectedPairs(t, g)
 	for p := range pairs {
 		bu, bv := blocks[p[0]], blocks[p[1]]
 		switch {
@@ -786,12 +767,12 @@ func countSBMBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra0, int
 // the count of edges with both endpoints in block b; inter[(b1, b2)]
 // (with b1 < b2) is the count of edges with one endpoint in each of
 // b1 and b2. The helper is used by the soak-layer recoverability test.
-func countPlantedPartitionBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra map[int]int, inter map[[2]int]int) {
+func countPlantedPartitionBlockEdges(t fataler, g *lpg.Graph[int, int64], blockSizes []int) (intra map[int]int, inter map[[2]int]int) {
 	offsets, total := sbmBlockOffsets(blockSizes)
 	blocks := sbmNodeBlocks(blockSizes, offsets, total)
 	intra = make(map[int]int, len(blockSizes))
 	inter = make(map[[2]int]int)
-	pairs := uniqueUndirectedPairs(g)
+	pairs := uniqueUndirectedPairs(t, g)
 	for p := range pairs {
 		bu, bv := blocks[p[0]], blocks[p[1]]
 		if bu == bv {

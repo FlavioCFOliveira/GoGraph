@@ -34,8 +34,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -54,7 +54,7 @@ func heapAfterGC() uint64 {
 // ONE dominant type family, the shape on which the retired filter map was Θ(E).
 func buildTypedFixture(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -68,11 +68,8 @@ func buildTypedFixture(tb testing.TB, n int) *lpg.Graph[string, float64] {
 		src := fmt.Sprintf("n%d", i)
 		for j, typ := range []string{"K", "M"} {
 			dst := fmt.Sprintf("n%d", (i+j+1)%n)
-			if err := g.AddEdge(src, dst, 1); err != nil {
+			if err := g.AddEdgeLabeled(src, dst, 1, typ); err != nil {
 				tb.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(src, dst, typ); err != nil {
-				tb.Fatal(err)
 			}
 		}
 	}

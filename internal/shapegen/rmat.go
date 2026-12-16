@@ -82,7 +82,7 @@ import (
 // across families.
 type rmatBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -95,7 +95,18 @@ func (s rmatBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s rmatBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [rmatBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s rmatBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s rmatBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // RMAT returns a Shape that builds a Graph500-style R-MAT graph with
@@ -210,8 +221,11 @@ func RMAT(scale, edgeFactor int, a, b, c, d, seed uint64) Shape[int, int64] {
 			{Name: "scale", Min: 1, Max: 30, Default: 10},
 			{Name: "edgeFactor", Min: 1, Max: 64, Default: 16},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildRMAT(g, scale, edgeFactor, int(a), int(b), int(c), seed)
 		},
 	}
@@ -233,7 +247,7 @@ func RMAT(scale, edgeFactor int, a, b, c, d, seed uint64) Shape[int, int64] {
 // redundant.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see RMAT godoc.
-func buildRMAT(g *lpg.Graph[int, int64], scale, edgeFactor, a, b, c int, seed uint64) error {
+func buildRMAT(g *recorder[int, int64], scale, edgeFactor, a, b, c int, seed uint64) error {
 	n := uint64(1) << scale
 	err := addNodesRange(g, int(n))
 	r := rand.New(rand.NewPCG(seed, ^seed))

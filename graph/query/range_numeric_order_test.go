@@ -26,15 +26,19 @@ package query_test
 // broken arms agreeing.
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 const (
@@ -57,7 +61,7 @@ const (
 // string, a bool, and a node with no `v` at all.
 func buildMixedValueGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[int64]) {
 	tb.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(tb)
 	values := []struct {
 		key string
 		v   lpg.PropertyValue
@@ -86,67 +90,22 @@ func buildMixedValueGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[in
 	if err := g.SetNodeLabel("bare", rnLabel); err != nil {
 		tb.Fatalf("SetNodeLabel bare: %v", err)
 	}
-	return g, csr.BuildFromAdjList(g.AdjList())
+	return g, lpgtest.CSR(tb, g)
 }
 
-// projNumericUnified mirrors cypher/index_binding.go projectNumericPropValue:
-// BOTH integer and float values are keyed under one float64 order, and NaN is
-// never indexed. It is the projection the numeric arm's coverage contract
-// requires (see index_seek.go btreeRanger).
-func projNumericUnified(pv lpg.PropertyValue) (float64, bool) {
-	switch pv.Kind() {
-	case lpg.PropInt64:
-		i, ok := pv.Int64()
-		if !ok {
-			return 0, false
-		}
-		return float64(i), true
-	case lpg.PropFloat64:
-		f, ok := pv.Float64()
-		if !ok || math.IsNaN(f) {
-			return 0, false
-		}
-		return f, true
-	}
-	return 0, false
-}
-
-// projInt64Only keys ONLY integer values — the shape whose range arm #2600
-// removed, because it cannot hold the float-valued nodes a numeric range must
-// also match.
-func projInt64Only(pv lpg.PropertyValue) (int64, bool) {
-	if pv.Kind() != lpg.PropInt64 {
-		return 0, false
-	}
-	return pv.Int64()
-}
-
-// projStringOnly keys only string values, as a Cypher btree CREATE INDEX does.
-func projStringOnly(pv lpg.PropertyValue) (string, bool) {
-	if pv.Kind() != lpg.PropString {
-		return "", false
-	}
-	return pv.String()
-}
-
-// rnIndexShapes are the four index configurations every case is run against.
+// rnIndexShapes are the index configurations every case is run against: no index
+// (the per-node comparison alone) and a paged property index on (rnLabel, rnProp),
+// which [query.StorePattern] seeks to narrow the working set before the
+// same per-node comparison. Both must give the identical answer. The retired
+// in-memory engine's hash and btree shapes (exact versus superset seeks) have
+// no paged counterpart: one ordered tree serves every kind (D10a).
 var rnIndexShapes = []struct {
 	name   string
 	attach func(testing.TB, *lpg.Graph[string, int64])
 }{
 	{name: "no-index", attach: nil},
-	{name: "numeric-companion-float64", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_num", projNumericUnified)
-	}},
-	{name: "int64-keyed-btree", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_int", projInt64Only)
-	}},
-	{name: "string-keyed-btree", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_str", projStringOnly)
-	}},
-	{name: "string-and-numeric-btrees", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_str", projStringOnly)
-		attachBTreeIndex(tb, g, rnLabel, rnProp, "sensor_v_btree_num", projNumericUnified)
+	{name: "paged-property-index", attach: func(tb testing.TB, g *lpg.Graph[string, int64]) {
+		attachPagedIndex(tb, g, rnLabel, rnProp)
 	}},
 }
 
@@ -227,16 +186,15 @@ func TestWithRange_UnifiedNumericOrder(t *testing.T) {
 				if shape.attach != nil {
 					shape.attach(t, g)
 				}
-				eng := query.New(g, c)
+				eng := query.New(t, g, c)
 				label := query.WithLabel[string, int64](rnLabel)
 				pred := query.WithRange[string, int64](rnProp, tc.lo, tc.hi)
 
 				// Arm 1: the predicate sits in the SAME Vertex call as the label,
 				// so a covering index may serve it.
 				seek := collectSorted(eng.Match().Vertex(label, pred))
-				// Arm 2: a SECOND Vertex call, so labelsInPreds is empty and both
-				// trySeekProperty and trySeekRange refuse — the per-node comparison
-				// is the only path.
+				// Arm 2: a SECOND Vertex call that constrains no label, so no index
+				// can serve it — the per-node comparison is the only path.
 				scan := collectSorted(eng.Match().Vertex(label).Vertex(pred))
 
 				want := append([]string(nil), tc.want...)
@@ -262,12 +220,12 @@ func TestWithRange_UnifiedNumericOrder(t *testing.T) {
 func TestWithRange_AbsentPropertyNeverMatches(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.SetNodeLabel("bare", rnLabel); err != nil {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
-	eng := query.New(g, c)
+	c := lpgtest.CSR(t, g)
+	eng := query.New(t, g, c)
 	label := query.WithLabel[string, int64](rnLabel)
 
 	// The label alone must find it, or the negative result below is vacuous.
@@ -279,3 +237,30 @@ func TestWithRange_AbsentPropertyNeverMatches(t *testing.T) {
 		t.Fatalf("a node with no %q property matched the widest possible range: %v", rnProp, got)
 	}
 }
+
+// attachPagedIndex creates an ONLINE paged property index on (label, prop)
+// over g's store.
+func attachPagedIndex(tb testing.TB, g *lpg.Graph[string, int64], label, prop string) {
+	tb.Helper()
+	pg, ok := g.Backend().(*paged.Graph[string, int64])
+	if !ok {
+		tb.Fatalf("backend %T is not the paged engine", g.Backend())
+	}
+	_, err := pg.CreateIndex(context.Background(), paged.IndexSpec{
+		Name: label + "_" + prop, Token: label, PropKey: prop, Entity: record.SchemaNodes, Kind: 2,
+	})
+	if err != nil {
+		tb.Fatalf("CreateIndex(%s, %s): %v", label, prop, err)
+	}
+}
+
+// collectSorted returns p's keys, sorted.
+func collectSorted(p *query.Pattern[string, int64]) []string {
+	got := p.Collect()
+	sort.Strings(got)
+	return got
+}
+
+// equalStrings reports whether a and b hold the same strings in the same
+// order.
+func equalStrings(a, b []string) bool { return slices.Equal(a, b) }

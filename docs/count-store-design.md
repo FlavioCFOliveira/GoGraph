@@ -1,5 +1,7 @@
 # Exact Relationship Count-Store — Design (F5a)
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records the design of the derived, non-durable count store of the in-memory engine. It was not re-verified against the current code. Since sprint 382 the counts are durable: stored in the COUNTS tree of index.bin, carried as deltas in COMMIT records, folded by the checkpoint and exact at a snapshot ([`storage-format-v1.md`](storage-format-v1.md) §12.7, §15.3, §15.9).
+
 Sprint 306, task **#2081** (design SPIKE, design-only — no production code changes).
 Foundation for **P3** count-store-gated join reordering.
 

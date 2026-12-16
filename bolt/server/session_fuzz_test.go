@@ -55,9 +55,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/fuzzconsume"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // fzMaxMessages bounds one sequence. Sixteen messages reach every state from
@@ -461,7 +460,7 @@ func FuzzSessionSequence(f *testing.F) {
 		leakOpts := []goleak.Option{goleak.IgnoreCurrent()}
 		c := fuzzconsume.New(data)
 
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		sess := newSession(eng, auth, "127.0.0.1:7687")
 		sess.setLogger(logger)
 		sess.setBoltVersion(fzVersions[c.Intn(len(fzVersions))])

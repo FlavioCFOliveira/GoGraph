@@ -77,7 +77,7 @@ func TestStatsMetrics_FireOnWiringPaths(t *testing.T) {
 
 	const n = 2000
 	eng, heavyCount, _ := seedPersonGraph(t, n, 0.40)
-	src := statsTestSource(eng)
+	src := statsTestSource(t, eng)
 
 	// A provider call BEFORE any refresh must be zero-cost: the lazy collector is
 	// unallocated, so the stats-free gate returns estFallback and emits NOTHING

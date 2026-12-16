@@ -14,8 +14,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // coldShape is one cold-start case: the setup statements of its graph, its
@@ -88,7 +87,7 @@ RETURN c.name AS name, c.age AS age, c.score AS score`,
 // fixed -benchtime (for example 300x): each iteration pays a full GC untimed.
 func BenchmarkColdFirstExecution(b *testing.B) {
 	for _, s := range coldShapes() {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(b)
 		warm := cypher.NewEngine(g)
 		for _, q := range s.setup {
 			coldDrain(b, warm, q, nil)

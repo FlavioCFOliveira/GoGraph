@@ -1,125 +1,59 @@
-# Tier 2 — Out-of-core CSR
+# Tier 2 — csrfile analytic export
 
-Tier 2 stores the CSR view on disk in an mmap-friendly binary file
-and runs algorithms over the mapped region without first loading
-the graph into the Go heap. It is the substrate for graphs that
-exceed RAM.
+Tier 2 is a read-only, memory-mapped CSR file (`store/csrfile`). Its role is analytic export: a snapshot of a store's adjacency, written once and read by semi-external algorithms without loading the graph into the Go heap. It is not storage: a store larger than RAM is served by the paged engine ([`persistence.md`](persistence.md)), and a csrfile is never updated in place.
 
 ## Packages
 
-| Package              | Role                                                |
-|----------------------|-----------------------------------------------------|
-| `store/csrfile`      | On-disk format, writer, mmap-backed reader.         |
-| `store/csrfile`      | `Reinterpret[T]` zero-copy helper.                  |
-| `store/csrfile`      | `BuildFixture` deterministic test generator.        |
-| `graph/generation`   | Atomic pointer swap for snapshot rotation.          |
-| `search/extern`      | Semi-external BFS and PageRank.                     |
+| Package | Role |
+|---|---|
+| `store/csrfile` | On-disk format, writer (`WriteToFile`), store export (`ExportFromStore`), mmap reader (`Open`), `Reinterpret[T]`, `BuildFixture` test generator |
+| `store/bulk` | `bulk.Loader`: adjacency-only bulk load from an edge stream to a csrfile |
+| `search/extern` | Semi-external `BFS` / `BFSCtx` and `PageRank` / `PageRankCtx` over a `*csrfile.Reader` |
+| `graph/generation` | `Publisher[W]`: atomic swap of CSR generations; `PublishWithDrain` waits until the previous generation is released |
 
 ## File format
 
-The full on-disk layout is documented in
-[`docs/csrfile-v1.md`](csrfile-v1.md). At a glance:
+[`csrfile-v1.md`](csrfile-v1.md) specifies the layout: a 64-byte header (magic `GGCS`), 64-byte-aligned vertices, edges and optional weights sections, and a trailing CRC32C.
 
-- 64-byte header: magic `GGCS`, version, alignment, nVertices,
-  nEdges, weightKind, section offsets, tail-CRC offset.
-- 64-byte-aligned sections: vertices, edges, optional weights.
-- Trailing uint32 CRC32C (Castagnoli) over the entire body.
+## Producing a file
 
-`store/csrfile.WriteToFile` writes the file atomically: data lands
-in `<path>.tmp`, the file is fsynced, then `os.Rename` publishes
-it. Concurrent readers see either the old file or the new file,
-never a partial write.
+| Source | Function |
+|---|---|
+| A paged store | `csrfile.ExportFromStore(ctx, path, &csrfile.StoreExport[W]{…})`: the directed out-adjacency of one snapshot, optionally filtered by label and relationship-type token ids. It streams the store in up to four passes; its memory does not depend on the graph's size (a 256 KiB staging buffer, a 4 096-weight buffer, the 1 MiB write buffer, and one node's exported relationships, chargeable to a `memtrack.Account`). The file is byte-identical to `WriteToFile` of the `graph/csr/storecsr.Build` projection of the same snapshot and filter. |
+| A `*csr.CSR[W]` in RAM | `csrfile.WriteToFile(path, c)` |
+| An edge stream | `bulk.Loader` (`Add`, `AddBatch`, `Drain`, `Finalise`): no labels, no properties |
 
-## Reading via mmap
+Publication is atomic: the file is written to `<path>.tmp` (mode 0600), fsynced, renamed onto `path`, and the parent directory fsynced. An error other than one wrapping `csrfile.ErrPublishedNotDurable` means nothing was published and the temporary file was removed.
+
+## Reading
 
 ```go
 r, err := csrfile.Open("/data/graph.csr")
-if err != nil { return err }
-defer r.Close()
-
-verts := r.Vertices()
-edges := r.Edges()
-w, ok := r.WeightsUint64()
-```
-
-`Vertices`, `Edges`, and the typed weight slices alias the
-read-only mmap region — they must not be mutated, and they remain
-valid only while the `Reader` is open.
-
-## madvise hints
-
-`Reader.SetHint(pattern)` issues `madvise` on Linux / Darwin / BSDs
-to inform the kernel about the expected access pattern:
-
-| Pattern              | Meaning                                                  |
-|----------------------|----------------------------------------------------------|
-| `AccessSequential`   | Pages will be read in order; aggressive read-ahead.      |
-| `AccessRandom`       | No read-ahead; pages may be paged out aggressively.      |
-| `AccessWillNeed`     | Prefault the entire range into RAM.                      |
-| `AccessDontNeed`     | Hint the kernel can evict the range.                     |
-| `AccessDefault`      | Reset to the kernel default.                             |
-
-On platforms without madvise (Windows, Plan 9, …) `SetHint` is a
-build-tag-gated no-op so cross-platform code compiles unchanged.
-
-## Semi-external algorithms
-
-Semi-external algorithms keep vertex-sized state (visited bitset,
-rank arrays) in RAM and stream adjacency from the mmap region.
-
-- `search/extern.BFS(reader, src, visit)` — wavefront BFS with a
-  packed uint64 visited bitset; the per-level frontier is sorted
-  before expansion to keep edge access sequential.
-- `search/extern.PageRank(reader, opts)` — power-iteration
-  PageRank. Rank arrays are allocated up-front; each iteration
-  is one sequential pass over the edges section.
-
-Both algorithms benefit from `SetHint(AccessSequential)` on the
-reader before they run.
-
-## Generation rotation
-
-`graph/generation.Publisher[W]` holds the current CSR snapshot
-under an `atomic.Pointer[Generation[W]]`. Readers `Acquire` the
-current generation (with retry-on-swap to avoid leaking refcounts
-on a stale generation) and `Release` when done. A publisher prepares
-the next generation in a fresh allocation and `Publish` swaps the
-pointer; `PublishWithDrain(c, timeout)` additionally blocks until
-the previous generation's refcount drops to zero, which is the
-right primitive for unmapping the old Tier 2 file.
-
-## Producing a Tier 2 file
-
-```go
-g := lpg.New[string, int64](adjlist.Config{})
-// ... populate ...
-c := csr.BuildFromAdjList(g.AdjList())
-if _, err := csrfile.WriteToFile("/data/graph.csr", c); err != nil {
-    return err
+if err != nil {
+	return err
 }
-```
-
-## Reading and querying a Tier 2 file
-
-```go
-r, err := csrfile.Open("/data/graph.csr")
-if err != nil { return err }
 defer r.Close()
 _ = r.SetHint(csrfile.AccessSequential)
 
 ranks, iters, err := extern.PageRank(r, extern.DefaultPageRankOptions())
-if err != nil { return err }
-fmt.Printf("PageRank converged in %d iterations\n", iters)
-_ = ranks
 ```
 
-## Limitations of v1
+`Vertices`, `Edges` and the typed weight slices (`WeightsUint64`, …) alias the read-only mapping: they must not be mutated and are valid only while the `Reader` is open.
 
-- The Tier 2 file carries only the CSR adjacency; labels and
-  properties remain in the in-memory LPG (a future revision will
-  extend the format).
-- `Reinterpret` requires the source byte slice to be naturally
-  aligned for the destination type; the writer guarantees this for
-  every section.
-- `madvise` is a hint; on platforms without it, performance falls
-  back to the kernel default. This is documented and intentional.
+`Reader.SetHint` issues `madvise` on Linux, Darwin and the BSDs; elsewhere it is a no-op.
+
+| Pattern | Meaning |
+|---|---|
+| `AccessDefault` | kernel default |
+| `AccessSequential` | read in order; aggressive read-ahead |
+| `AccessRandom` | no read-ahead |
+| `AccessWillNeed` | prefault the range |
+| `AccessDontNeed` | the kernel may evict the range |
+
+Semi-external algorithms keep vertex-sized state (visited bitset, rank arrays) in RAM and stream the edges from the mapping. `search/extern.BFS` sorts each level's frontier before expanding it, so edge access stays sequential; `search/extern.PageRank` makes one sequential pass over the edges per iteration.
+
+## Limits
+
+* Adjacency and weights only: no labels, no properties, no relationship types.
+* A snapshot: later writes to the store are not reflected.
+* `Reinterpret` requires the source slice to be aligned for the destination type; the writer aligns every section.

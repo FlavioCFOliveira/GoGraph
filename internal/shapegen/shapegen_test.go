@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestNilShape_BuildRoundTrip checks the canonical placeholder Shape
@@ -28,16 +29,17 @@ func TestNilShape_BuildRoundTrip(t *testing.T) {
 
 	cfg := adjlist.Config{}
 	g, err := s.Build(cfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("NilShape.Build returned error: %v", err)
 	}
 	if g == nil {
 		t.Fatal("NilShape.Build returned nil graph")
 	}
-	if got := g.AdjList().Order(); got != 0 {
+	if got := mustOrder(t, g); got != 0 {
 		t.Fatalf("fresh NilShape graph Order() = %d, want 0", got)
 	}
-	if got := g.AdjList().Size(); got != 0 {
+	if got := mustSize(t, g); got != 0 {
 		t.Fatalf("fresh NilShape graph Size() = %d, want 0", got)
 	}
 }
@@ -166,7 +168,7 @@ func (s stubShape) Build(cfg adjlist.Config) (*lpg.Graph[uint64, float64], error
 	if s.name == "" {
 		return nil, errors.New("stubShape has no name")
 	}
-	return lpg.New[uint64, float64](cfg), nil
+	return newGraph[uint64, float64](cfg)
 }
 
 func (s stubShape) Knobs() []Knob { return nil }

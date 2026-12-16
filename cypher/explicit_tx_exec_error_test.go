@@ -115,7 +115,7 @@ func TestExplicitTx_Exec_RuntimeError_TxRollbackUnwindsAll(t *testing.T) {
 	}
 
 	// Only the seeded Seed node should remain; the Tmp node must be gone.
-	if n := liveNodeCount(g); n != 1 {
+	if n := liveNodeCount(t, g); n != 1 {
 		t.Errorf("post-rollback live node count = %d, want 1 (only seed survives)", n)
 	}
 }

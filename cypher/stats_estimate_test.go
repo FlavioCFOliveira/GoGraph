@@ -7,15 +7,20 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // statsTestSource wires a resolver over the engine's graph exactly as the
-// read-path build does, so the (inert) providers can be exercised.
-func statsTestSource(e *Engine) *lpgLabelResolver {
-	return &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
+// read-path build does, so the (inert) providers can be exercised. The paged
+// engine serves reads only through a registered snapshot, so the resolver's
+// view is pinned at a snapshot begun now and ended when tb ends.
+func statsTestSource(tb testing.TB, e *Engine) *lpgLabelResolver {
+	tb.Helper()
+	snap := e.g.BeginRead()
+	tb.Cleanup(func() { e.g.EndRead(snap) })
+	return &lpgLabelResolver{g: e.g.ReadAt(snap), eng: e}
 }
 
 // seedPersonGraph builds a directed multigraph of n :Person nodes. age is skewed:
@@ -24,7 +29,7 @@ func statsTestSource(e *Engine) *lpgLabelResolver {
 // the engine and the exact ground-truth counts.
 func seedPersonGraph(t *testing.T, n int, heavyFrac float64) (e *Engine, heavyCount, ltHeavy int64) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -54,7 +59,7 @@ func seedPersonGraph(t *testing.T, n int, heavyFrac float64) (e *Engine, heavyCo
 	}
 	e = NewEngine(g)
 	// Sanity: the label index (the exact N denominator) must reflect the seed.
-	if got, _ := statsTestSource(e).ResolveLabelCount("Person"); got != int64(n) {
+	if got, _ := statsTestSource(t, e).ResolveLabelCount("Person"); got != int64(n) {
 		t.Fatalf("ResolveLabelCount(Person) = %d, want %d — direct seed did not populate the label index", got, n)
 	}
 	return e, heavyCount, ltHeavy
@@ -63,7 +68,7 @@ func seedPersonGraph(t *testing.T, n int, heavyFrac float64) (e *Engine, heavyCo
 func TestStats_MCVExactAndNDVHeuristic(t *testing.T) {
 	const n = 3000
 	e, heavyCount, _ := seedPersonGraph(t, n, 0.40)
-	src := statsTestSource(e)
+	src := statsTestSource(t, e)
 
 	// Absence before a rebuild → estFallback (the safe default).
 	if est := statsEqualityEstimate(src, "Person", "age", expr.IntegerValue(30)); est.source != estFallback {
@@ -109,7 +114,7 @@ func TestStats_MCVExactAndNDVHeuristic(t *testing.T) {
 func TestStats_RangeEstimateAndCertifiedError(t *testing.T) {
 	const n = 5000
 	e, _, ltHeavy := seedPersonGraph(t, n, 0.30)
-	src := statsTestSource(e)
+	src := statsTestSource(t, e)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
 		t.Fatalf("RefreshStatistics: %v", err)
 	}
@@ -165,7 +170,7 @@ func TestStats_RangeEstimateAndCertifiedError(t *testing.T) {
 // but round to the same float64, and the histogram boundary comparison must honour
 // the exact order.
 func TestStats_IntFloatLargeMagnitudeBoundary(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const big = int64(1) << 53
 	// 200 nodes at 2^53, 200 at 2^53+1.
 	for i := 0; i < 400; i++ {
@@ -185,7 +190,7 @@ func TestStats_IntFloatLargeMagnitudeBoundary(t *testing.T) {
 		}
 	}
 	e := NewEngine(g)
-	src := statsTestSource(e)
+	src := statsTestSource(t, e)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +211,7 @@ func TestStats_IntFloatLargeMagnitudeBoundary(t *testing.T) {
 // histogram's in-domain total, so a range estimate is a fraction of the non-NaN
 // rows (a range predicate yields null on NaN).
 func TestStats_NaNExcludedFromNumerator(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	// 100 finite values in [0,100), plus 50 NaN.
 	for i := 0; i < 150; i++ {
 		key := fmt.Sprintf("m%d", i)
@@ -225,7 +230,7 @@ func TestStats_NaNExcludedFromNumerator(t *testing.T) {
 		}
 	}
 	e := NewEngine(g)
-	src := statsTestSource(e)
+	src := statsTestSource(t, e)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +258,7 @@ func TestStats_NaNExcludedFromNumerator(t *testing.T) {
 func TestStats_StalenessDemotionEndToEnd(t *testing.T) {
 	const n = 400
 	e, _, _ := seedPersonGraph(t, n, 0.30)
-	src := statsTestSource(e)
+	src := statsTestSource(t, e)
 	ctx := context.Background()
 	if err := e.RefreshStatistics(ctx); err != nil {
 		t.Fatalf("RefreshStatistics: %v", err)

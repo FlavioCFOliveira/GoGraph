@@ -26,10 +26,11 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -37,7 +38,7 @@ import (
 // creates an index on age. The returned engine is ready to query.
 func seedIndexedPeople(t *testing.T, n int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("p%06d", i)
 		if err := g.AddNode(k); err != nil {
@@ -114,7 +115,7 @@ func TestColumnarYieldsToIndexSeek_ScalarProjection(t *testing.T) {
 
 	// The same predicate WITHOUT an index must still take the columnar path, so the
 	// assertion above is about the index and not about the shape being rejected outright.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < seekGatePopulation; i++ {
 		k := fmt.Sprintf("q%06d", i)
 		if err := g.AddNode(k); err != nil {
@@ -158,7 +159,7 @@ func TestColumnarYieldsToIndexSeek_ResultsIdentical(t *testing.T) {
 	const n = seekGatePopulation
 	indexed := seedIndexedPeople(t, n)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("p%06d", i)
 		if err := g.AddNode(k); err != nil {
@@ -202,8 +203,12 @@ func TestColumnarYieldsToIndexSeek_ResultsIdentical(t *testing.T) {
 		`MATCH (p:Person {age: 500}) RETURN p.tag`,
 	} {
 		t.Run(q, func(t *testing.T) {
+			// An index seek and a label scan emit in different orders and
+			// RETURN has no ORDER BY: compare the rows as multisets.
 			withIdx := drain(indexed, q)
 			without := drain(unindexed, q)
+			slices.Sort(withIdx)
+			slices.Sort(without)
 			if len(withIdx) != len(without) {
 				t.Fatalf("row count differs: indexed=%d unindexed=%d", len(withIdx), len(without))
 			}

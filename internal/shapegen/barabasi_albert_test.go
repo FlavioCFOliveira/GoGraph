@@ -1,6 +1,7 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -8,8 +9,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -53,6 +54,7 @@ func TestRandom_BarabasiAlbert_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[2,100000]/50, m0:[1,50]/3", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -62,10 +64,10 @@ func TestRandom_BarabasiAlbert_Invariants(t *testing.T) {
 			// Simple-graph invariants: no self-loops, no parallel
 			// edges. uniqueUndirectedPairs is defined in
 			// erdos_renyi_test.go and shared across the random family.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != wantSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), wantSize)
 			}
@@ -108,14 +110,16 @@ func TestRandom_BarabasiAlbert_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := BarabasiAlbert(50, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := BarabasiAlbert(50, 3, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -124,50 +128,32 @@ func TestRandom_BarabasiAlbert_Determinism(t *testing.T) {
 func TestRandom_BarabasiAlbert_Golden_N10(t *testing.T) {
 	t.Parallel()
 	g, err := BarabasiAlbert(10, 2, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "barabasi-albert-n10-m0-2-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "barabasi-albert-n10-m0-2-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_BarabasiAlbert_Golden_N20 pins BarabasiAlbert(20, 3, 42).
 func TestRandom_BarabasiAlbert_Golden_N20(t *testing.T) {
 	t.Parallel()
 	g, err := BarabasiAlbert(20, 3, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "barabasi-albert-n20-m0-3-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "barabasi-albert-n20-m0-3-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_BarabasiAlbert_PreservesMaxShardCapacity confirms the
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestRandom_BarabasiAlbert_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_BarabasiAlbert_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_BarabasiAlbert_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := BarabasiAlbert(10, 2, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_BarabasiAlbert_ShardFullPropagates exercises the
-// AddEdge error path of buildBarabasiAlbert. The public constructor
-// caps n at 100_000, but with MaxShardCapacity=1 a 300-node graph
-// is well past the 256-shard threshold; at least one AddEdge from a
-// source with intraIdx >= 1 must surface adjlist.ErrShardFull. The
-// harness invokes the production helper directly, mirroring the
-// dags / Erdős-Rényi shard-full tests.
-func TestRandom_BarabasiAlbert_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildBarabasiAlbert(g, 300, 3, 1); err == nil {
-		t.Fatal("buildBarabasiAlbert(g, 300, 3, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildBarabasiAlbert(g, 300, 3, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildBarabasiAlbert(g, 300, 3, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -182,19 +168,20 @@ func TestRandom_BarabasiAlbert_M0Equals1Path(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := BarabasiAlbert(n, 1, 0xABCD).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(n))
 			// Edge count = 0*(0-1)/2 + (n-1)*1 = n - 1.
 			assertSize(t, g, uint64(n-1))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
 			// At step 1 (n >= 2) the only admissible target is node
 			// 0; the catalogue contract on m0 == 1 therefore pins
 			// (0, 1) as an edge.
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if _, ok := pairs[[2]int{0, 1}]; !ok {
 				t.Fatalf("BarabasiAlbert(%d, 1, ...) must include edge (0, 1), got pairs=%v", n, pairs)
 			}
@@ -217,20 +204,21 @@ func TestRandom_BarabasiAlbert_Properties_RapidSweep(t *testing.T) {
 		n := rapid.IntRange(m0, 40).Draw(r, "n")
 		seed := rapid.Uint64().Draw(r, "seed")
 		g, err := BarabasiAlbert(n, m0, seed).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("n=%d m0=%d: Build: %v", n, m0, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
 		wantSize := uint64(m0*(m0-1)/2 + (n-m0)*m0)
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("Size = %d, want %d", got, wantSize)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+		if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 			t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 		}
 	})
@@ -251,20 +239,21 @@ func TestRandom_BarabasiAlbert_Soak(t *testing.T) {
 		m0 = 3
 	)
 	g, err := BarabasiAlbert(n, m0, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
 	wantSize := uint64(m0*(m0-1)/2 + (n-m0)*m0)
-	if got := g.AdjList().Size(); got != wantSize {
+	if got := mustSize(t, g); got != wantSize {
 		t.Fatalf("Size = %d, want %d", got, wantSize)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
-	if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+	if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 		t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 	}
 }
@@ -335,7 +324,8 @@ func TestRandom_BarabasiAlbert_PowerLawExponent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", s, err)
 		}
-		degHist := degreeHistogram(g)
+		degHist := degreeHistogram(t, g)
+		lpgtest.Close(t, g)
 		gamma, ok := fitPowerLawExponentCCDF(degHist, n, kMin)
 		if !ok {
 			t.Logf("seed=%d: CCDF power-law fit skipped (insufficient tail bins)", s)
@@ -356,15 +346,23 @@ func TestRandom_BarabasiAlbert_PowerLawExponent(t *testing.T) {
 // is package-local because the random family is the only one that
 // reasons about empirical degree distributions; other families pin
 // closed-form invariants on Order/Size.
-func degreeHistogram(g *lpg.Graph[int, int64]) map[int]int {
-	adj := g.AdjList()
+//
+// The random family generates undirected simple graphs, and the store keeps
+// each realised pair as one directed relationship (every stored graph is a
+// directed multigraph, fec95062), so a node's undirected degree is its
+// out-degree plus its in-degree: every unique undirected pair counts once at
+// each endpoint. Counting out-neighbours alone kept only one end of each pair
+// — the neighbours with a larger id for LFR, the earlier targets for
+// Barabási–Albert — and broke both soak fits (sprint 382 task 3505).
+func degreeHistogram(t fataler, g *lpg.Graph[int, int64]) map[int]int {
+	deg := make([]int, len(nodeKeys(t, g, 0)))
+	for p := range uniqueUndirectedPairs(t, g) {
+		deg[p[0]]++
+		deg[p[1]]++
+	}
 	hist := make(map[int]int)
-	for u := 0; u < int(adj.MaxNodeID()); u++ {
-		deg := 0
-		for range adj.Neighbours(u) {
-			deg++
-		}
-		hist[deg]++
+	for _, k := range deg {
+		hist[k]++
 	}
 	return hist
 }

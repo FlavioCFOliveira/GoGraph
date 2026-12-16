@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	graphml "github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // validThenBadWeight is a structurally valid GraphML document whose nodes
@@ -49,6 +50,7 @@ func TestReadWithProps_NilGraphOnParseError(t *testing.T) {
 	t.Parallel()
 
 	g, _, err := graphml.ReadWithProps(strings.NewReader(validThenBadWeight))
+	lpgtest.Own(t, g)
 	if err == nil {
 		t.Fatal("expected a parse error, got nil")
 	}
@@ -82,6 +84,7 @@ func TestReadWithProps_NilGraphOnCancel(t *testing.T) {
 	cancel()
 
 	g, _, err := graphml.ReadWithPropsCtx(ctx, strings.NewReader(edgeDoc))
+	lpgtest.Own(t, g)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}

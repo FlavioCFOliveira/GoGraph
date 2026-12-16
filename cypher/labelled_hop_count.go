@@ -35,9 +35,8 @@ package cypher
 // through the same registry and bitmap). The count and a plan that scanned the
 // label therefore cannot disagree about which nodes carry it.
 //
-// Liveness is NOT tested here. It belongs to
-// [lpg.Graph.OutDegreeMatchingBoundedByID], which applies the same tombstone gate
-// as every other degree walker, so this path cannot drift from them.
+// Liveness is NOT tested here: it belongs to the degree walker this path
+// feeds.
 
 import (
 	"sync/atomic"
@@ -45,7 +44,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -70,16 +68,10 @@ type labelledHopShape struct {
 
 	typeName string
 	typed    bool
-	relType  lpg.LabelID
-	haveRel  bool
 
 	// farLabels are the labels the far node must carry, ALL of them — a
 	// multi-label pattern node is a conjunction.
 	farLabels []string
-	// farIDs is farLabels resolved to interned ids, populated only once every
-	// one of them resolves. A label that has never been interned is carried by
-	// no node, which makes the count zero rather than unresolvable.
-	farIDs []uint32
 }
 
 // recogniseLabelledHopPattern reports whether pat is a single labelled hop that
@@ -187,80 +179,19 @@ func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], row expr.RowC
 	if !present {
 		return 0, false
 	}
-	// Stay in id space: resolving the anchor to a node key and back would cost a
-	// string hash per outer row, which is the cost this path exists to remove.
-	id, resolved := nodeIDFromValue(v, g.AdjList().Mapper())
+	ps := pagedOf(g)
+	// Paged engine (task 3456): one traversal cursor over the anchor's
+	// outgoing relationships of the type, each far node's labels read
+	// through a node cursor, stopping at the cap.
+	id, resolved := pagedValueNodeID(ps, v)
 	if !resolved {
 		return 0, false
 	}
-
-	if s.typed && !s.resolveRelType(g) {
-		// The type is not interned, so no edge carries it.
-		return 0, true
-	}
-	if !s.resolveFarLabels(g) {
-		// A required label is not interned, so no node carries it.
-		return 0, true
-	}
-
 	ceiling := maxDegreeLimit
 	if limit >= 0 {
-		if limit == 0 {
-			return 0, true
-		}
-		ceiling = int(limit)
+		ceiling = degreeCeiling(limit)
 	}
-
-	idx := g.NodeIndex()
-	if idx == nil {
-		return 0, false
-	}
-	n, found := g.OutDegreeMatchingBoundedByID(id, s.relType, s.typed, ceiling, func(dst graph.NodeID) bool {
-		for _, lid := range s.farIDs {
-			if !idx.Has(lid, dst) {
-				return false
-			}
-		}
-		return true
-	})
-	if !found {
-		return 0, false
-	}
-	return int64(n), true
-}
-
-// resolveRelType caches the interned id of the relationship type, reporting
-// false while the registry does not hold it.
-func (s *labelledHopShape) resolveRelType(g *lpg.ReadView[string, float64]) bool {
-	if s.haveRel {
-		return true
-	}
-	id, ok := g.Registry().Lookup(s.typeName)
-	if !ok {
-		return false
-	}
-	s.relType, s.haveRel = id, true
-	return true
-}
-
-// resolveFarLabels caches the interned ids of every required far-node label,
-// reporting false while any one of them is missing. It is all-or-nothing because
-// a partially resolved conjunction would silently drop a predicate.
-func (s *labelledHopShape) resolveFarLabels(g *lpg.ReadView[string, float64]) bool {
-	if s.farIDs != nil {
-		return true
-	}
-	ids := make([]uint32, 0, len(s.farLabels))
-	reg := g.Registry()
-	for _, name := range s.farLabels {
-		id, ok := reg.Lookup(name)
-		if !ok {
-			return false
-		}
-		ids = append(ids, uint32(id))
-	}
-	s.farIDs = ids
-	return true
+	return pagedOutDegree(ps, id, s.typeName, s.typed, s.farLabels, ceiling)
 }
 
 // labelledHopShapeFor memoises the recogniser's verdict per subquery occurrence,

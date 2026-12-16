@@ -14,8 +14,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newUnionGraph creates a directed graph with 2 Person nodes (alice, bob) and
@@ -23,7 +22,7 @@ import (
 // engine's CREATE path is exercised identically to the other suites.
 func newUnionGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	setup := []string{
@@ -97,7 +96,7 @@ func TestUnionAll_TwoBranches_NoDedup(t *testing.T) {
 // Expected: alice (deduped), bob, charlie, matrix, inception → 5 rows.
 func TestUnion_DedupAcrossLabels(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Persons: alice, bob. Actors: alice (duplicate), charlie.
@@ -144,7 +143,7 @@ func TestUnion_DedupAcrossLabels(t *testing.T) {
 //   - Total UNION ALL: 4 rows (alice appears twice).
 func TestUnionAll_PreservesDuplicates(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	for _, q := range []string{

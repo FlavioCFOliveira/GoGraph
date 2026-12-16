@@ -35,8 +35,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // rbFixture is one graph over (:N {k:'a'}), (:N {k:'b'}), (:N {k:'c'}).
@@ -67,7 +66,7 @@ var rbParams = map[string]expr.Value{"w": expr.IntegerValue(2), "nw": expr.Null,
 
 func rbEngine(t *testing.T, fx rbFixture) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	qs := make([]string, 0, 1+len(fx.edges))
 	qs = append(qs, `CREATE (:N {k:'a'}), (:N {k:'b'}), (:N {k:'c'})`)

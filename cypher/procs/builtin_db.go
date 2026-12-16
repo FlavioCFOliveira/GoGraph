@@ -56,6 +56,13 @@ type BuiltinSources struct {
 	// PropertyKeys is invoked by db.propertyKeys() to obtain the distinct
 	// property keys in use, one per returned name.
 	PropertyKeys func() []string
+	// LabelsCtx, RelationshipTypesCtx and PropertyKeysCtx are the fallible,
+	// context-bounded forms of Labels, RelationshipTypes and PropertyKeys, for
+	// a source that reads storage (the paged engine, task 3458). When set,
+	// each takes precedence over its plain form; its error fails the call.
+	LabelsCtx            func(context.Context) ([]string, error)
+	RelationshipTypesCtx func(context.Context) ([]string, error)
+	PropertyKeysCtx      func(context.Context) ([]string, error)
 	// RefreshStatistics rebuilds the planner statistics and publishes a fresh
 	// snapshot, backing db.stats.refresh(). It is the engine's own
 	// Engine.RefreshStatistics, threaded here so the maintenance entry point is
@@ -78,11 +85,24 @@ type BuiltinSources struct {
 func RegisterBuiltins(reg *Registry, mgr *index.Manager, src BuiltinSources) {
 	mustRegister(reg, dbIndexes(mgr))
 	mustRegister(reg, dbConstraints(src.ListConstraints))
-	mustRegister(reg, dbLabels(src.Labels))
-	mustRegister(reg, dbRelationshipTypes(src.RelationshipTypes))
-	mustRegister(reg, dbPropertyKeys(src.PropertyKeys))
+	mustRegister(reg, dbLabels(nameLister(src.LabelsCtx, src.Labels)))
+	mustRegister(reg, dbRelationshipTypes(nameLister(src.RelationshipTypesCtx, src.RelationshipTypes)))
+	mustRegister(reg, dbPropertyKeys(nameLister(src.PropertyKeysCtx, src.PropertyKeys)))
 	mustRegister(reg, dbSchemaVisualization())
 	mustRegister(reg, dbStatsRefresh(src.RefreshStatistics, &statsRefreshLimiter{}))
+}
+
+// nameLister returns the lister a db.* name procedure reads: fallible when
+// set, else plain wrapped as infallible, else nil (an empty result).
+func nameLister(fallible func(context.Context) ([]string, error), plain func() []string) func(context.Context) ([]string, error) {
+	switch {
+	case fallible != nil:
+		return fallible
+	case plain != nil:
+		return func(context.Context) ([]string, error) { return plain(), nil }
+	default:
+		return nil
+	}
 }
 
 // statsRefreshMinInterval bounds how often db.stats.refresh() will actually rebuild.
@@ -304,7 +324,7 @@ func dbConstraints(listConstraints func() [][]expr.Value) ProcEntry {
 // regardless of whether an index exists for it, and is dropped once the last
 // node bearing it is deleted. The db.* introspection procedures are not covered
 // by the openCypher TCK, so this is a deliberate, TCK-neutral behaviour.
-func dbLabels(listLabels func() []string) ProcEntry {
+func dbLabels(listLabels func(context.Context) ([]string, error)) ProcEntry {
 	return ProcEntry{
 		Sig: Signature{
 			Namespace: []string{"db"},
@@ -314,11 +334,14 @@ func dbLabels(listLabels func() []string) ProcEntry {
 				{Name: "label", Kind: expr.KindString},
 			},
 		},
-		Impl: func(_ context.Context, _ []expr.Value) ([][]expr.Value, error) {
+		Impl: func(ctx context.Context, _ []expr.Value) ([][]expr.Value, error) {
 			if listLabels == nil {
 				return nil, nil
 			}
-			names := listLabels()
+			names, err := listLabels(ctx)
+			if err != nil {
+				return nil, err
+			}
 			rows := make([][]expr.Value, 0, len(names))
 			for _, name := range names {
 				rows = append(rows, []expr.Value{expr.StringValue(name)})
@@ -332,7 +355,7 @@ func dbLabels(listLabels func() []string) ProcEntry {
 // db.relationshipTypes()
 // ─────────────────────────────────────────────────────────────────────────────
 
-func dbRelationshipTypes(listTypes func() []string) ProcEntry {
+func dbRelationshipTypes(listTypes func(context.Context) ([]string, error)) ProcEntry {
 	return ProcEntry{
 		Sig: Signature{
 			Namespace: []string{"db"},
@@ -342,11 +365,14 @@ func dbRelationshipTypes(listTypes func() []string) ProcEntry {
 				{Name: "relationshipType", Kind: expr.KindString},
 			},
 		},
-		Impl: func(_ context.Context, _ []expr.Value) ([][]expr.Value, error) {
+		Impl: func(ctx context.Context, _ []expr.Value) ([][]expr.Value, error) {
 			if listTypes == nil {
 				return nil, nil
 			}
-			names := listTypes()
+			names, err := listTypes(ctx)
+			if err != nil {
+				return nil, err
+			}
 			rows := make([][]expr.Value, 0, len(names))
 			for _, name := range names {
 				rows = append(rows, []expr.Value{expr.StringValue(name)})
@@ -376,7 +402,7 @@ func dbRelationshipTypes(listTypes func() []string) ProcEntry {
 // tombstone-filtered property keys. This difference is observable but is not an
 // openCypher-conformance violation: the db.* introspection procedures are not
 // covered by the openCypher TCK.
-func dbPropertyKeys(listKeys func() []string) ProcEntry {
+func dbPropertyKeys(listKeys func(context.Context) ([]string, error)) ProcEntry {
 	return ProcEntry{
 		Sig: Signature{
 			Namespace: []string{"db"},
@@ -386,11 +412,14 @@ func dbPropertyKeys(listKeys func() []string) ProcEntry {
 				{Name: "propertyKey", Kind: expr.KindString},
 			},
 		},
-		Impl: func(_ context.Context, _ []expr.Value) ([][]expr.Value, error) {
+		Impl: func(ctx context.Context, _ []expr.Value) ([][]expr.Value, error) {
 			if listKeys == nil {
 				return nil, nil
 			}
-			names := listKeys()
+			names, err := listKeys(ctx)
+			if err != nil {
+				return nil, err
+			}
 			rows := make([][]expr.Value, 0, len(names))
 			for _, name := range names {
 				rows = append(rows, []expr.Value{expr.StringValue(name)})

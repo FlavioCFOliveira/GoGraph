@@ -73,16 +73,25 @@ package cypher
 //     sites. The label count is deliberately NOT propagated: it is the cardinality
 //     of the scan the leaf replaced, not of the leaf's output.
 //
-// # Shapes that are claimed and still render "-", on purpose
+// # The morsel-parallel leaves
 //
-// The MORSEL-PARALLEL leaves ([exec.ParallelScanProject], [exec.ParallelAggregateScan],
-// [exec.ParallelCountScan]) are returned through the funnel and claimed by the
-// [ir.Projection] or [ir.EagerAggregation] they replace. Neither node type carries an
-// estimate, so the claim is empty, and the logical table renders "-" on the same
-// node. Attributing the scan's or the Selection's figure to the leaf would print a
-// number its own logical node never produced. The serial plan such a leaf wraps
-// (rmp #2125) is built lazily, at run time, by per-worker build options that clear
-// this collector, and is never rendered.
+// An [exec.ParallelScanProject] that fuses an [ir.Selection] is claimed for that
+// Selection at its build site, through [claimFused], before the funnel can claim it
+// for the [ir.Projection] it replaces (rmp #3526, user decision D622). That is
+// sound because the fused Projection is scalar-only and has no DISTINCT, SKIP or
+// LIMIT, so the leaf emits exactly the Selection's rows. Without the claim no
+// operator carried the Selection's estimate, so EXPLAIN and PROFILE showed none
+// and PROFILE scored no q-error for any filtered query over a label above the
+// parallel-scan threshold.
+//
+// The remaining parallel leaves still render "-", on purpose: a
+// [exec.ParallelScanProject] with no fused Selection (no WHERE, or one the
+// intersected label bitmap subsumes), [exec.ParallelAggregateScan] and
+// [exec.ParallelCountScan] are claimed by the [ir.Projection] or
+// [ir.EagerAggregation] they replace, which carry no estimate; an aggregation's
+// output is not its scan's or its Selection's row count. The serial plan a
+// parallel leaf wraps (rmp #2125) is built lazily, at run time, by per-worker
+// build options that clear this collector, and is never rendered.
 //
 // A wrong correspondence between an estimate and an operator would read as a
 // planner error that never happened, which is worse than no correspondence at all.

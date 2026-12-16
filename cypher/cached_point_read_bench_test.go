@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // BenchmarkCachedPointRead measures one plan-cache-hit execution of the indexed
@@ -16,7 +16,7 @@ import (
 // answer is checked.
 func BenchmarkCachedPointRead(b *testing.B) {
 	const n = 3000
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(id); err != nil {

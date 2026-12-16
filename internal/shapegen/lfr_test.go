@@ -1,13 +1,14 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -48,17 +49,18 @@ func TestRandom_LFR_Invariants(t *testing.T) {
 			}
 			assertLFRKnobs(t, knobs)
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.n))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 			// Every node carries a "community_id" property; the set of
 			// labels must be a contiguous block {0, 1, ..., numCom-1}.
@@ -163,14 +165,16 @@ func TestRandom_LFR_Determinism(t *testing.T) {
 	const seed uint64 = 0xC0FFEE
 	args := []int{120, 300, 150, 6, 20, 5, 20, 30}
 	g1, err := LFR(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := LFR(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -181,38 +185,19 @@ func TestRandom_LFR_Determinism(t *testing.T) {
 func TestRandom_LFR_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := LFR(50, 300, 150, 5, 15, 5, 15, 30, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "lfr-n50-gamma300-beta150-avg5-max15-comin5-comax15-mu30-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "lfr-n50-gamma300-beta150-avg5-max15-comin5-comax15-mu30-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_LFR_PreservesMaxShardCapacity confirms the generator
-// preserves cfg.MaxShardCapacity verbatim, mirroring the other-family
-// contracts.
-func TestRandom_LFR_PreservesMaxShardCapacity(t *testing.T) {
+// TestRandom_LFR_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_LFR_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	g, err := LFR(60, 300, 150, 5, 15, 5, 15, 30, 42).Build(cfg)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	if g == nil {
-		t.Fatal("Build returned nil graph")
-	}
-}
-
-// TestRandom_LFR_ShardFullPropagates drives buildLFR with
-// MaxShardCapacity=1 and a node count well past the 256-shard
-// threshold; at the canonical knobs the per-node SetNodeProperty
-// loop will surface adjlist.ErrShardFull, exercising the err-thread.
-// The harness invokes the production helper directly, mirroring the
-// SBM / Watts-Strogatz / Barabási-Albert / Erdős-Rényi / RGG shard-
-// full tests.
-func TestRandom_LFR_ShardFullPropagates(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
+	g := closedGraph(t)
 	const (
 		n            = 300
 		gammaPercent = 300
@@ -223,8 +208,8 @@ func TestRandom_LFR_ShardFullPropagates(t *testing.T) {
 		maxCom       = 20
 		muPercent    = 30
 	)
-	if err := buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 1); err == nil {
-		t.Fatal("buildLFR(300 nodes, MaxShardCapacity=1) returned nil error, want adjlist.ErrShardFull")
+	if err := buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildLFR(300 nodes) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -307,7 +292,7 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		degHist := degreeHistogram(g)
+		degHist := degreeHistogram(t, g)
 		gamma, ok := fitTruncatedPowerLawMLE(degHist, degKMin, maxDeg)
 		if ok {
 			t.Logf("seed=%d: gamma_hat = %.3f (target %.3f, |diff| = %.3f)", s, gamma, gammaTarget, math.Abs(gamma-gammaTarget))
@@ -317,7 +302,8 @@ func TestRandom_LFR_PowerLawFits_Soak(t *testing.T) {
 		} else {
 			t.Logf("seed=%d: MLE gamma fit skipped (insufficient tail samples)", s)
 		}
-		comSizeHist, _ := lfrCommunitySizeHistogram(g)
+		comSizeHist, _ := lfrCommunitySizeHistogram(t, g)
+		lpgtest.Close(t, g)
 		beta, ok := fitTruncatedPowerLawMLE(comSizeHist, minCom, maxCom)
 		if ok {
 			t.Logf("seed=%d: beta_hat = %.3f (target %.3f, |diff| = %.3f)", s, beta, betaTarget, math.Abs(beta-betaTarget))
@@ -450,7 +436,8 @@ func TestRandom_LFR_MixingFraction_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		edges, inter := lfrCountInterEdges(g, n)
+		edges, inter := lfrCountInterEdges(t, g, n)
+		lpgtest.Close(t, g)
 		totalEdges += edges
 		totalInter += inter
 		t.Logf("seed=%d: edges=%d inter=%d frac=%.4f", s, edges, inter, float64(inter)/float64(edges))
@@ -497,10 +484,10 @@ func collectLFRCommunityLabels(t *testing.T, g *lpg.Graph[int, int64], n int) []
 // size together with the total number of distinct communities. The
 // histogram is suitable for the truncated-power-law MLE performed by
 // [fitTruncatedPowerLawMLE].
-func lfrCommunitySizeHistogram(g *lpg.Graph[int, int64]) (sizeHist map[int]int, totalCom int) {
-	adj := g.AdjList()
+func lfrCommunitySizeHistogram(t fataler, g *lpg.Graph[int, int64]) (sizeHist map[int]int, totalCom int) {
+	maxID := len(nodeKeys(t, g, 0))
 	memberCount := make(map[int64]int, 32)
-	for u := uint64(0); u < uint64(adj.MaxNodeID()); u++ {
+	for u := uint64(0); u < uint64(maxID); u++ {
 		v, ok := g.GetNodeProperty(int(u), "community_id")
 		if !ok {
 			continue
@@ -523,7 +510,7 @@ func lfrCommunitySizeHistogram(g *lpg.Graph[int, int64]) (sizeHist map[int]int, 
 // endpoints belong to different communities (as recorded by the
 // "community_id" property). The helper is used by the soak-layer
 // mixing-fraction test.
-func lfrCountInterEdges(g *lpg.Graph[int, int64], n int) (edges, inter int) {
+func lfrCountInterEdges(t fataler, g *lpg.Graph[int, int64], n int) (edges, inter int) {
 	labels := make([]int64, n)
 	for i := 0; i < n; i++ {
 		v, ok := g.GetNodeProperty(i, "community_id")
@@ -536,7 +523,7 @@ func lfrCountInterEdges(g *lpg.Graph[int, int64], n int) (edges, inter int) {
 		}
 		labels[i] = c
 	}
-	pairs := uniqueUndirectedPairs(g)
+	pairs := uniqueUndirectedPairs(t, g)
 	for p := range pairs {
 		edges++
 		if labels[p[0]] != labels[p[1]] {
@@ -554,8 +541,8 @@ func lfrCountInterEdges(g *lpg.Graph[int, int64], n int) (edges, inter int) {
 // The function is intentionally exported as a helper so future
 // soak-layer extensions (P50, P95 degree, etc.) can reuse the
 // degree-sorted slice without rebuilding it from scratch.
-func lfrDegreeSliceSummary(g *lpg.Graph[int, int64]) (minDeg, maxDeg, count int) {
-	hist := degreeHistogram(g)
+func lfrDegreeSliceSummary(t fataler, g *lpg.Graph[int, int64]) (minDeg, maxDeg, count int) {
+	hist := degreeHistogram(t, g)
 	if len(hist) == 0 {
 		return 0, 0, 0
 	}

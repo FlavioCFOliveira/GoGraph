@@ -32,8 +32,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -45,7 +45,7 @@ import (
 func coverageGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	const coverageNodes = 2000
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, coverageNodes)
 	for i := 0; i < coverageNodes; i++ {
 		k := coverageKey(i)
@@ -67,11 +67,8 @@ func coverageGraph(t *testing.T) *lpg.Graph[string, float64] {
 		}
 	}
 	for i := 0; i+1 < coverageNodes; i++ {
-		if err := g.AddEdge(keys[i], keys[i+1], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[i], keys[i+1], 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[i+1], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

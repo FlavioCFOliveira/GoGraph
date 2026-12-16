@@ -16,67 +16,48 @@ package server_test
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 )
 
-// walEngineAt builds a WAL-backed engine over the WAL file at walPath. On the
-// FIRST open the file is created empty; on a REOPEN it is recovered via
-// recovery.Open (snapshot-less WAL replay) so the graph reflects every durably
-// committed transaction. The returned closer flushes+fsyncs and releases the WAL
-// writer (a graceful close == every prior ack is durable).
-func walEngineAt(t *testing.T, walPath string) (*cypher.Engine, func()) {
+// walEngineAt builds an engine over the paged store in dir. On the FIRST open
+// the store is created; on a REOPEN store.OpenCtx recovers it from its data
+// files and WAL, so the graph reflects every durably committed transaction. The
+// returned closer closes the engine and the store (a graceful close == every
+// prior ack is durable); it is idempotent and also runs on test cleanup.
+func walEngineAt(t *testing.T, dir string) (*cypher.Engine, func()) {
 	t.Helper()
-
-	// Recover any prior committed state from the WAL image (no-op on first open).
-	g := lpg.New[string, float64](adjlist.Config{})
-	if fileExists(walPath) {
-		res, err := recovery.Open[string, float64](filepath.Dir(walPath), recovery.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		if err != nil {
-			t.Fatalf("recovery.Open: %v", err)
-		}
-		if !res.IsClean() {
-			t.Fatalf("recovery found corruption: %v", res.TailErr)
-		}
-		g = res.Graph
-	}
-
-	w, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("wal.Open(%s): %v", walPath, err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
+	o, err := store.OpenCtx(context.Background(), dir, store.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
 	})
-	eng := cypher.NewEngineWithStore(store)
-	return eng, func() { _ = w.Close() }
-}
-
-func fileExists(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && !fi.IsDir()
+	if err != nil {
+		t.Fatalf("store.OpenCtx(%s): %v", dir, err)
+	}
+	if rec := o.PagedRecovery(); rec != nil && !rec.IsClean() {
+		t.Fatalf("recovery found corruption: %v", rec.TailErr)
+	}
+	eng := cypher.NewEngineWithOpened(o)
+	var once sync.Once
+	closer := func() {
+		once.Do(func() {
+			if err := errors.Join(eng.Close(), o.Close()); err != nil {
+				t.Errorf("close store %s: %v", dir, err)
+			}
+		})
+	}
+	t.Cleanup(closer) // close before the directory is removed (rmp #3095)
+	return eng, closer
 }
 
 // TestRound6_BoltWireDurabilityAcrossCrash commits a realistic mixed workload
@@ -86,11 +67,10 @@ func fileExists(p string) bool {
 // committed nodes/edges survived.
 func TestRound6_BoltWireDurabilityAcrossCrash(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
+	dir := filepath.Join(t.TempDir(), "store")
 
 	// ---- Session 1: write through the Bolt wire, then close (durable ack) ----
-	eng1, close1 := walEngineAt(t, walPath)
+	eng1, close1 := walEngineAt(t, dir)
 	addr1 := startTestServerWithEngine(t, eng1, server.Options{ConnTimeout: 10 * time.Second})
 	drv1 := dialDriver(t, addr1)
 
@@ -117,7 +97,7 @@ func TestRound6_BoltWireDurabilityAcrossCrash(t *testing.T) {
 	close1()
 
 	// ---- Session 2: fresh server over a RECOVERED engine; verify via wire ----
-	eng2, close2 := walEngineAt(t, walPath)
+	eng2, close2 := walEngineAt(t, dir)
 	defer close2()
 	addr2 := startTestServerWithEngine(t, eng2, server.Options{ConnTimeout: 10 * time.Second})
 	drv2 := dialDriver(t, addr2)

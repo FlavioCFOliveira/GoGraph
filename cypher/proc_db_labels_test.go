@@ -58,7 +58,7 @@ func labelsInUse(t *testing.T, eng *cypher.Engine) map[string]struct{} {
 // labels) exist.
 func TestProcDbLabels_EmptyGraph(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	rows := labelsInUse(t, eng)
@@ -73,7 +73,7 @@ func TestProcDbLabels_EmptyGraph(t *testing.T) {
 // and db.labels() must still report every distinct label in use.
 func TestProcDbLabels_AfterCreatingNodes(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g) // installs the index.Manager and wires Labels
 
 	for _, n := range []string{"alice", "bob", "inception"} {
@@ -109,7 +109,7 @@ func TestProcDbLabels_AfterCreatingNodes(t *testing.T) {
 // ("Person") remains listed.
 func TestProcDbLabels_DroppedAfterDelete(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	for _, n := range []string{"alice", "bob"} {

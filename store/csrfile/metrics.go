@@ -10,6 +10,8 @@ package csrfile
 //	store.csrfile.WriteToFile                 histogram  one publish, entry to return
 //	store.csrfile.WriteToFile.errors          counter    publishes that returned an error
 //	store.csrfile.WriteToFile.failures{step}  counter    the step a failed publish stopped at
+//	store.csrfile.ExportFromStore             histogram  one store export, entry to return
+//	store.csrfile.ExportFromStore.errors      counter    store exports that returned an error
 //	store.csrfile.Open                        histogram  one open, entry to return
 //	store.csrfile.Open.errors                 counter    opens that returned an error
 //	store.csrfile.Open.rejected{class}        counter    images refused by validation, by sentinel class
@@ -19,7 +21,9 @@ package csrfile
 //	store.csrfile.SetHint.errors              counter    hints that returned an error
 //
 // WriteToFile and WriteToFileWith record under the one name WriteToFile: they
-// are the same publish over a different filesystem seam. OpenWith records under
+// are the same publish over a different filesystem seam. ExportFromStore has
+// its own latency and error series; the publish steps it fails at are counted
+// under WriteToFile.failures, the one publish protocol both share. OpenWith records under
 // Open for the same reason; its OS path delegates to Open, which records once.
 //
 // Nothing is counted on the read path. Header, Vertices, Edges, WeightsRaw,
@@ -38,6 +42,8 @@ const (
 	metricWrite         = "store.csrfile.WriteToFile"
 	metricWriteErrors   = "store.csrfile.WriteToFile.errors"
 	metricWriteFailures = "store.csrfile.WriteToFile.failures"
+	metricExport        = "store.csrfile.ExportFromStore"
+	metricExportErrors  = "store.csrfile.ExportFromStore.errors"
 	metricOpen          = "store.csrfile.Open"
 	metricOpenErrors    = "store.csrfile.Open.errors"
 	metricOpenRejected  = "store.csrfile.Open.rejected"

@@ -60,7 +60,7 @@ package exec
 // query's PINNED SNAPSHOT together with the resolver honouring it.
 //
 // The distinction is not academic. rmp #2688 was exactly a count that did NOT
-// honour the snapshot — lpg.Graph.LabelCountExact sampled its staleness gate
+// honour the snapshot — the in-memory engine's exact label count sampled its staleness gate
 // before reading the cardinality and never re-checked, so a write landing across
 // the two was reported as exact for a snapshot that predated it. A reader
 // reasoning from the deleted sentence would have concluded this operator was

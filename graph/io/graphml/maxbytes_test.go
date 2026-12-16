@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	graphml "github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hugeDoc builds a GraphML document padded with an oversized comment so
@@ -44,6 +45,7 @@ func TestReadWithPropsCappedCtx_Exceeded(t *testing.T) {
 	const capBytes = 1024
 	g, _, err := graphml.ReadWithPropsCappedCtx(context.Background(),
 		strings.NewReader(hugeDoc(capBytes*8)), capBytes)
+	lpgtest.Own(t, g)
 	if !errors.Is(err, graphml.ErrInputTooLarge) {
 		t.Fatalf("err = %v, want ErrInputTooLarge", err)
 	}
@@ -82,6 +84,7 @@ func TestReadWithProps_DefaultCapAllowsSmallInput(t *testing.T) {
 		`<edge source="a" target="b"/>` +
 		`</graph></graphml>`
 	g, n, err := graphml.ReadWithProps(strings.NewReader(doc))
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -136,6 +139,7 @@ func TestReadWithPropsCappedCtx_AtCap(t *testing.T) {
 	capBytes := int64(len(exactGraphMLDoc))
 	g, _, err := graphml.ReadWithPropsCappedCtx(context.Background(),
 		strings.NewReader(exactGraphMLDoc), capBytes)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("at-cap document rejected: err=%v, want nil", err)
 	}

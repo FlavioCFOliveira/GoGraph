@@ -8,7 +8,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -69,7 +70,7 @@ func loadOnce(b *testing.B, n int, rs *residentSampler) growthResult {
 	b.Helper()
 	b.StopTimer()
 	base := settle()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(b)
 	var peak uint64
 	b.StartTimer()
 	for i := range n {

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestGraphML_TypedPropsRoundtrip verifies that all six PropertyKinds
@@ -17,7 +17,7 @@ func TestGraphML_TypedPropsRoundtrip(t *testing.T) {
 	t.Parallel()
 
 	// Build an lpg.Graph with one node carrying one property of each kind.
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 
 	const nodeName = "n0"
 	props := map[string]lpg.PropertyValue{
@@ -46,6 +46,7 @@ func TestGraphML_TypedPropsRoundtrip(t *testing.T) {
 	}
 
 	got, edgesAdded, err := ReadWithProps(bytes.NewReader(buf.Bytes()))
+	lpgtest.Own(t, got)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -54,11 +55,11 @@ func TestGraphML_TypedPropsRoundtrip(t *testing.T) {
 	}
 
 	// Verify structure.
-	if got.AdjList().Order() != g.AdjList().Order() {
-		t.Errorf("Order: got %d, want %d", got.AdjList().Order(), g.AdjList().Order())
+	if lpgtest.Order(t, got) != lpgtest.Order(t, g) {
+		t.Errorf("Order: got %d, want %d", lpgtest.Order(t, got), lpgtest.Order(t, g))
 	}
-	if got.AdjList().Size() != g.AdjList().Size() {
-		t.Errorf("Size: got %d, want %d", got.AdjList().Size(), g.AdjList().Size())
+	if lpgtest.Size(t, got) != lpgtest.Size(t, g) {
+		t.Errorf("Size: got %d, want %d", lpgtest.Size(t, got), lpgtest.Size(t, g))
 	}
 
 	// Verify each property.
@@ -137,7 +138,7 @@ func TestGraphML_TypedPropsRoundtrip_NaNInf(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			g := lpg.New[string, int64](adjlist.Config{})
+			g := lpgtest.StringInt64(t)
 			if err := g.SetNodeProperty("n", "f", lpg.Float64Value(tc.val)); err != nil {
 				t.Fatalf("SetNodeProperty: %v", err)
 			}
@@ -148,6 +149,7 @@ func TestGraphML_TypedPropsRoundtrip_NaNInf(t *testing.T) {
 			}
 
 			got, _, err := ReadWithProps(bytes.NewReader(buf.Bytes()))
+			lpgtest.Own(t, got)
 			if err != nil {
 				t.Fatalf("ReadWithProps: %v", err)
 			}

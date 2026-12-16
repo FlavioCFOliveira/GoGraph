@@ -53,22 +53,17 @@ const indexDiversityBulk = 9000
 // function of engine lifetime).
 //
 // Checkpointing is enabled (rmp #2464) so the three index DEFINITIONS cross the
-// snapshot boundary: a checkpoint truncates the WAL prefix that declared them,
-// after which they can only be recovered from the snapshot's indexdefs.bin and
-// indexes/ components. Before that this scenario ran WAL-only, so every
-// post-recovery index-consistency and introspection check was validating a
-// REPLAYED CREATE INDEX rather than a snapshot-loaded definition. A terminal
+// checkpoint boundary: a checkpoint moves the redo position past the records
+// that declared them, after which they can only be recovered from the data
+// files. Without it every post-recovery index-consistency and introspection
+// check would validate a REDONE CREATE INDEX. A terminal
 // gate ([Simulator.checkCheckpointsFired]) requires the checkpoints to have
 // actually fired, because a [CheckpointConfig] is inert unless the custom run
 // loop calls [Simulator.maybeCheckpoint].
 //
-// On top of the definitions it now covers the index CONTENTS across that
-// boundary (rmp #2490). A recovered index is populated either by DESERIALIZING
-// the snapshot's indexes/<name>.bin payload or by rebuilding from the recovered
-// graph, decided per index against three preconditions; the two constructed arms
-// of [indexHydrationArms] drive one reopen down each branch and assert the
-// engine-scoped population counters in BOTH directions, because a hydrated index
-// and a rebuilt one are — by contract — indistinguishable in their answers.
+// On top of the definitions it covers the index CONTENTS across that boundary:
+// the paged engine's indexes are durable B+trees, so a recovered index must
+// answer every probe exactly as before the crash.
 // It also carries the intersect-planner probes ([IndexIntersectProbes]): a
 // two-predicate conjunction over the two BTREE-indexed properties, which is the
 // only shape that reaches the planner's bitmap composition and its budgeted
@@ -82,7 +77,7 @@ func indexDiversityScenario() Scenario {
 		MaxTicks:    260,
 		Crash:       CrashConfig{Enabled: true, CrashProb: 1.0 / 60.0, StabilityWindow: 20},
 		// Well inside the crash stability window, so most crashes follow at least
-		// one snapshot+WAL-truncate and recover through [recovery.OpenFS].
+		// one checkpoint and recover through checkpoint + redo.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 40},
 		run:        runIndexDiversity,
 	}
@@ -128,9 +123,6 @@ func runIndexDiversity(ctx context.Context, seed uint64) (*SimReport, error) {
 // checkers themselves ARE the record, so a test reads the very counters the
 // terminal non-vacuity gates read and cannot drift from them.
 type indexDiversityEvidence struct {
-	// arms is the deserialize-not-rebuild arm pair with the population counters
-	// each of its reopens measured. Nil until the loop has constructed it.
-	arms *indexHydrationArms
 	// intersect is the intersect-planner probe set with its composed / rows /
 	// solo-control tallies. Nil until the loop has constructed it.
 	intersect *IndexIntersectProbes
@@ -194,41 +186,11 @@ func indexDiversityLoop(
 	// two BTREE-indexed properties, which is the shape that reaches the planner's
 	// bitmap composition and its budgeted RangeCount / RangeCountFrom gate. Drawn
 	// from the checker's OWN sub-seed so the workload, crash, parity, seek-result
-	// and statistics streams stay byte-identical. Constructed before the hydration
-	// arms so the arms' post-recovery battery can include it.
+	// and statistics streams stay byte-identical.
 	intersect := NewIndexIntersectProbes(NewSeed(seed^intersectSeedMix), bulk)
 	ev.intersect = intersect
 	if v := intersect.Check(0, sm.engine); len(v) > 0 {
 		return sm.report(0, Op{Kind: OpMatch, Cypher: "<post-backfill intersect probe>"}, v), nil
-	}
-
-	// The two CONSTRUCTED recovery arms (rmp #2490). They run here — before the
-	// parity probe set, the plan baseline and the statistics regime are primed —
-	// so everything downstream is captured on the engine and graph the churn loop
-	// will actually drive, and so the arms cannot perturb a baseline that was
-	// taken before them. Each arm replaces sm.store and sm.engine with a reopened
-	// pair, and each re-runs the scenario's own post-recovery battery: a hydrated
-	// index must answer exactly as a rebuilt one does.
-	arms := &indexHydrationArms{}
-	ev.arms = arms
-	armVerify := func(tick int64) []Violation {
-		if v := CheckIndexConsistency(tick, nil, sm.engine, indexDiversitySpecs...); len(v) > 0 {
-			return v
-		}
-		if v := CheckSchemaIntrospection(tick, model, sm.engine); len(v) > 0 {
-			return v
-		}
-		return intersect.Check(tick, sm.engine)
-	}
-	if v, err := arms.runHydrateArm(sm, 0, armVerify); err != nil {
-		return nil, err
-	} else if len(v) > 0 {
-		return sm.report(0, Op{Kind: OpMatch, Cypher: "<hydrate arm>"}, v), nil
-	}
-	if v, err := arms.runStaleArm(ctx, sm, 0, armVerify); err != nil {
-		return nil, err
-	} else if len(v) > 0 {
-		return sm.report(0, Op{Kind: OpMatch, Cypher: "<stale arm>"}, v), nil
 	}
 
 	// Access-path parity probes (rmp #2447): drawn from their own sub-seed so
@@ -270,7 +232,7 @@ func indexDiversityLoop(
 	// The oracle set, bundled so the post-recovery battery is spelled once.
 	checks := &indexDiversityChecks{
 		sm: sm, model: model, probes: probes, planBase: planBase,
-		seek: seekResults, stats: statsRegime, intersect: intersect, arms: arms,
+		seek: seekResults, stats: statsRegime, intersect: intersect,
 	}
 	if v := statsRegime.CheckRefresh(0, sm.engine, ExpectRebuild); len(v) > 0 {
 		return sm.report(0, Op{Kind: OpMatch, Cypher: "<post-backfill stats refresh>"}, v), nil
@@ -294,29 +256,20 @@ func indexDiversityLoop(
 
 		// Checkpoint BEFORE the crash decision, matching [Simulator.Run]: a
 		// checkpoint that lands just before a crash is the realistic ordering the
-		// full snapshot+WAL recovery path must survive, and it is what makes the
-		// index DEFINITIONS cross the snapshot boundary (rmp #2464) — the
-		// truncated WAL prefix no longer holds the CREATE INDEX frames, so the
-		// post-recovery checks below validate a snapshot-loaded schema.
+		// checkpoint + redo recovery path must survive, and it is what makes the
+		// index DEFINITIONS cross the checkpoint boundary (rmp #2464) — redo no
+		// longer covers the CREATE INDEX records, so the post-recovery checks
+		// below validate a schema read from the data files.
 		if err := sm.maybeCheckpoint(tick); err != nil {
 			return nil, err
 		}
 
-		// Manual crash (no oracle durability check — see the doc comment). On
-		// recovery the indexes are re-registered and then populated — hydrated
-		// from the snapshot payload when all three preconditions hold, otherwise
-		// rebuilt from the recovered graph (rmp #2490). Under this loop's churn
-		// the WAL suffix almost always carries a :Person write, so almost every
-		// crash here legitimately takes the REBUILD branch; which branch each
-		// cycle took is recorded below rather than assumed, and the two branches
-		// are driven deliberately by [indexHydrationArms] before the loop starts.
-		// Either way the consistency check must still hold against the recovered
-		// graph.
+		// Manual crash (no oracle durability check — see the doc comment). The
+		// paged engine's indexes are durable B+trees recovered with the data
+		// files, so the consistency check must hold against the recovered graph
+		// with no rebuild.
 		if sm.crash.ShouldCrash(tick) {
-			// Reopen with the SAME durable layout the crashed store used: under
-			// checkpointing that is the full-stack layout (WAL at <dir>/wal beside
-			// the snapshot), and reopening with the default WAL-only config would
-			// point recovery at an empty root-level WAL and drop every committed op.
+			// Reopen with the SAME configuration the crashed store used.
 			storeCfg := sm.store.Config()
 			sm.store.Crash()
 			store, oerr := OpenSimStore(sm.disk, storeCfg)
@@ -325,13 +278,10 @@ func indexDiversityLoop(
 			}
 			sm.store = store
 			sm.engine = NewEngineAdapter(store.Engine())
-			// Record what recovery actually replayed, as [Simulator.maybeCrash]
-			// does for the loops that use it: with checkpointing on, a crash that
-			// follows a snapshot replays only the WAL suffix, so this is the
-			// measured evidence of which recovery path each cycle took.
+			// Record what recovery scanned, as [Simulator.maybeCrash] does.
 			sm.replayedOps += store.WALOps()
 			sm.crashCount++
-			if r := checks.postRecovery(tick, store); r != nil {
+			if r := checks.postRecovery(tick); r != nil {
 				return r, nil
 			}
 		}
@@ -416,13 +366,6 @@ func indexDiversityLoop(
 	if v := statsRegime.Finish(int64(cfg.MaxTicks)); len(v) > 0 {
 		return sm.report(int64(cfg.MaxTicks), Op{Kind: OpMatch, Cypher: "<stats regime vacuity check>"}, v), nil
 	}
-	// Hydration-arm non-vacuity (rmp #2490): both sides of the per-index
-	// deserialize-or-rebuild decision must have been driven. It is silent on a
-	// WAL-only configuration, which has no snapshot to hydrate from — a coverage
-	// clause may only fail a run whose precondition was constructed.
-	if v := arms.finish(int64(cfg.MaxTicks)); len(v) > 0 {
-		return sm.report(int64(cfg.MaxTicks), Op{Kind: OpMatch, Cypher: "<hydration arm vacuity check>"}, v), nil
-	}
 	// Checkpoint non-vacuity (rmp #2464): without at least one published
 	// snapshot the index definitions never crossed the snapshot boundary and
 	// every post-recovery check above merely re-validated a WAL replay.
@@ -443,17 +386,11 @@ type indexDiversityChecks struct {
 	seek      *IndexSeekResults
 	stats     *StatsRegime
 	intersect *IndexIntersectProbes
-	arms      *indexHydrationArms
 }
 
 // postRecovery runs the whole battery a crash recovery must survive, in order,
 // and returns the report of the first violation it finds (nil when all hold).
-//
-// store is the store the reopen produced, needed for the population counters the
-// branch recorder observes. The order and the op labels are exactly what the run
-// loop spelled inline before rmp #2490 split them out, so a report from this
-// scenario reads identically.
-func (c *indexDiversityChecks) postRecovery(tick int64, store *SimStore) *SimReport {
+func (c *indexDiversityChecks) postRecovery(tick int64) *SimReport {
 	if v := CheckIndexConsistency(tick, nil, c.sm.engine, indexDiversitySpecs...); len(v) > 0 {
 		return c.sm.report(tick, Op{Kind: OpMatch, Cypher: "<post-recovery index check>"}, v)
 	}
@@ -482,18 +419,14 @@ func (c *indexDiversityChecks) postRecovery(tick int64, store *SimStore) *SimRep
 	if v := c.intersect.Check(tick, c.sm.engine); len(v) > 0 {
 		return c.sm.report(tick, Op{Kind: OpMatch, Cypher: "<post-recovery intersect probe>"}, v)
 	}
-	// Which branch this cycle's reopen took, MEASURED. Under churn the
-	// WAL suffix normally carries a :Person write and the rebuild branch
-	// is the correct one; the counters are recorded so the report states
-	// what happened instead of implying it.
-	c.arms.record(store.RecoveredIndexPopulation())
-	// Post-crash statistics regime (rmp #2456): the collector is
-	// in-memory and never rebuilt by recovery, so the recovered engine
-	// must report zero tracked pairs; its fresh rate limiter must then
+	// Post-crash statistics regime (rmp #2456): the paged store persists
+	// planner statistics (D545), so the recovered engine may report the
+	// persisted pairs but never more than were ever tracked; its fresh rate
+	// limiter must then
 	// allow an immediate rebuild, across which every seek answer must
 	// hold (the seek-result check above is the immediately-before
 	// battery, the one below the immediately-after battery).
-	if v := c.stats.CheckRecovered(tick, c.sm.engine); len(v) > 0 {
+	if v := c.stats.CheckRecoveredDurable(tick, c.sm.engine); len(v) > 0 {
 		return c.sm.report(tick, Op{Kind: OpMatch, Cypher: "<post-recovery stats regime>"}, v)
 	}
 	if v := c.stats.CheckRefresh(tick, c.sm.engine, ExpectRebuild); len(v) > 0 {

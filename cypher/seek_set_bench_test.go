@@ -6,8 +6,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // BenchmarkSeekSet_Lookup runs a three-key set against a hash index, for keys all
@@ -20,7 +19,7 @@ func BenchmarkSeekSet_Lookup(b *testing.B) {
 		{"absent", "['x1','x2','x3']"},
 	}
 	for _, n := range []int{64, 2000, 20000} {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(b)
 		eng := cypher.NewEngine(g)
 		ctx := context.Background()
 		for _, q := range []string{

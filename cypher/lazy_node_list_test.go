@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -255,6 +256,14 @@ RETURN d.key AS k, reduce(t = 0.0, y IN cs | t + y.price) AS before, after[0] AS
 			t.Fatal(err)
 		}
 		_ = res.Close()
+	}
+	// The two engines run over twin graphs, and the paged engine assigns node
+	// ids in no fixed order (FINDING 5763): compare the rows without node ids.
+	nodeID := regexp.MustCompile(`N\(\d+`)
+	for i := range outs {
+		for j := range outs[i] {
+			outs[i][j] = nodeID.ReplaceAllString(outs[i][j], "N(")
+		}
 	}
 	if len(outs[1]) == 0 || !slices.Equal(outs[0], outs[1]) {
 		t.Fatalf("write statement:\n lazy %v\nwhole %v", outs[0], outs[1])

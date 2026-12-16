@@ -1,0 +1,545 @@
+package cypher
+
+// pattern_eval_paged.go — the paged-engine reads of the pattern evaluator's
+// fixed hops, start and end nodes, and of the adjacency-answered counts
+// (sprint 382 task 3456, catalogue need N73).
+//
+// # Responsibility
+//
+// When the evaluator's read view implements [exec.PagedSource], the fixed hops
+// of a pattern predicate or comprehension read relationships through kernel
+// relationship-traversal cursors at the reader's current snapshot, both
+// directions and type-filtered in the cursor; node labels and properties are
+// read through node and property cursors. The matching algorithm, the
+// relationship-isomorphism rule and the openCypher semantics are those of
+// pattern_eval.go; this file supplies only the reads that differ.
+//
+// # Identity on the paged path
+//
+// A candidate's handle and slot are the relationship-record id and its
+// srcID/dstID the stored endpoints (D6b), exactly as the variable-length hop
+// builds them (pattern_eval_varlen_paged.go), so the [relInstance] the
+// isomorphism rule tracks — (stored source, record id) — is the same for a
+// relationship crossed by a fixed hop and by a variable-length hop of one
+// pattern.
+//
+// # Read failures
+//
+// The end-node and start-node tests return a bool and are shared with the
+// variable-length search, so a read failure there is recorded on the view
+// ([exec.PagedSource.PagedReadFailed]), which fails the statement and forbids
+// its transaction's commit, and the node is rejected. Traversal reads return
+// their error.
+//
+// # NodeID-keyed memos
+//
+// The verdict memo (pattern_verdict_memo.go) lives for one statement at one
+// snapshot, which keeps every id it holds from being purged and reused (D5b),
+// so it needs no id epoch.
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// pagedValueNodeID is [nodeIDFromValue] on the paged engine: a node value names
+// its id; an integer or a lazy node names a node only when that node exists at
+// the reader's snapshot. A read failure is recorded on the view.
+func pagedValueNodeID(ps exec.PagedSource, v expr.Value) (graph.NodeID, bool) {
+	var id int64
+	switch t := v.(type) {
+	case expr.NodeValue:
+		return graph.NodeID(t.ID), true
+	case expr.IntegerValue:
+		id = int64(t)
+	case *expr.LazyNodeValue:
+		return graph.NodeID(t.ID()), pagedNodeExists(ps, graph.NodeID(t.ID()))
+	default:
+		return 0, false
+	}
+	if id < 0 {
+		return 0, false
+	}
+	return graph.NodeID(id), pagedNodeExists(ps, graph.NodeID(id))
+}
+
+// valueNodeID resolves v to the node it names on either engine.
+func (pe *patternEvaluator) valueNodeID(v expr.Value) (graph.NodeID, bool) {
+	return pagedValueNodeID(pe.paged, v)
+}
+
+// pagedNodePatternOK is [patternEvaluator.checkNodePattern] on the paged engine:
+// the node exists at the snapshot, carries every label of np and holds every
+// property of props with an equal value (openCypher equality).
+func (pe *patternEvaluator) pagedNodePatternOK(np *ast.NodePattern, props *nodePropValues, id graph.NodeID) bool {
+	ok, err := pagedNodeMatches(context.Background(), pe.paged, uint64(id), np.Labels, props)
+	if err != nil {
+		pe.paged.PagedReadFailed(err)
+		return false
+	}
+	return ok
+}
+
+// pagedNodeMatches reports whether node id exists at ps's snapshot, carries
+// every label of labels and holds every property of props with an equal
+// value. A label or property key that was never created is carried by no
+// node.
+func pagedNodeMatches(ctx context.Context, ps exec.PagedSource, id uint64, labels []string, props *nodePropValues) (bool, error) {
+	k := ps.PagedKernel()
+	nc := k.NodeCursor()
+	defer nc.Close()
+	exists, err := nc.Single(ctx, ps.PagedSnapshot(), id)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	ts := ps.PagedTokens()
+	for _, name := range labels {
+		tok, ok, lerr := ts.Lookup(ctx, record.TokenLabel, name)
+		if lerr != nil {
+			return false, fmt.Errorf("cypher: resolve label %q: %w", name, lerr)
+		}
+		if !ok {
+			return false, nil
+		}
+		has, herr := nc.HasLabel(tok)
+		if herr != nil {
+			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, herr)
+		}
+		if !has {
+			return false, nil
+		}
+	}
+	if props == nil {
+		return true, nil
+	}
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	if err := nc.Properties(pc); err != nil {
+		return false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
+	}
+	for i, want := range props.vals {
+		key := props.keys[i]
+		tok, ok, lerr := ts.Lookup(ctx, record.TokenPropKey, key)
+		if lerr != nil {
+			return false, fmt.Errorf("cypher: resolve property key %q: %w", key, lerr)
+		}
+		if !ok {
+			return false, nil
+		}
+		found, ferr := pc.Find(tok)
+		if ferr != nil {
+			return false, fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, ferr)
+		}
+		if !found {
+			return false, nil
+		}
+		pv, verr := pc.Value()
+		if verr != nil {
+			return false, fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, verr)
+		}
+		if !expr.IsTruthy(lpgPropToExpr(pv).Equal(want)) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// pagedForEachNodeID calls fn with every node visible at ps's snapshot, in
+// ascending id order, until fn reports stop or returns an error. It streams one
+// kernel node scan, so no id list is built. A scan failure is returned.
+func pagedForEachNodeID(ctx context.Context, ps exec.PagedSource, fn func(graph.NodeID) (stop bool, err error)) error {
+	nc := ps.PagedKernel().NodeCursor()
+	defer nc.Close()
+	nc.Scan(ctx, ps.PagedSnapshot(), 0, 0)
+	for nc.Next() {
+		stop, err := fn(graph.NodeID(nc.ID()))
+		if err != nil || stop {
+			return err
+		}
+	}
+	if err := nc.Err(); err != nil {
+		return fmt.Errorf("cypher: paged node scan: %w", err)
+	}
+	return nil
+}
+
+// pagedForEachStart calls fn with every start node of a pattern whose head is
+// startNode, against row: the bound node when the head's variable is bound
+// (none when the binding names no node), otherwise every node at the snapshot.
+func (pe *patternEvaluator) pagedForEachStart(ctx context.Context, startNode *ast.NodePattern, row expr.RowContext, fn func(graph.NodeID) (stop bool, err error)) error {
+	if startNode != nil && startNode.Variable != nil {
+		if v, ok := row.Get(*startNode.Variable); ok {
+			id, resolved := pe.valueNodeID(v)
+			if !resolved {
+				return nil
+			}
+			_, err := fn(id)
+			return err
+		}
+	}
+	return pagedForEachNodeID(ctx, pe.paged, fn)
+}
+
+// pagedFixedCandidates returns the relationships the fixed hop s may cross from
+// cur in direction dir at the reader's snapshot: of an accepted type (the
+// cursor's type filter, OR semantics) and satisfying the hop's property map
+// when it declares one. With into set, only relationships whose other
+// endpoint is nbr are read (ExpandInto). Each candidate carries the stored
+// endpoints and the relationship-record id (D6b). An undirected hop reads a
+// self-loop once; an incoming hop includes the node's self-loops.
+//
+// The candidates are collected before the caller recurses, so no cursor is
+// held across a nested traversal.
+func (pe *patternEvaluator) pagedFixedCandidates(ctx context.Context, cur graph.NodeID, s step, dir ast.RelDirection, into bool, nbr graph.NodeID) ([]candidateHop, error) {
+	ps := pe.paged
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	if err != nil || !fillable {
+		return nil, err
+	}
+	tc := ps.PagedKernel().RelTraversalCursor()
+	defer tc.Close()
+	snap := ps.PagedSnapshot()
+	if into {
+		tc.InitInto(ctx, snap, uint64(cur), pagedHopDirection(dir), types, uint64(nbr))
+	} else {
+		tc.Init(ctx, snap, uint64(cur), pagedHopDirection(dir), types)
+	}
+	var out []candidateHop
+	for tc.Next() {
+		pe.relTypeChecks++
+		rel := tc.RelID()
+		if s.props != nil {
+			ok, perr := pagedRelPropsMatch(ctx, ps, rel, s.props)
+			if perr != nil {
+				return nil, perr
+			}
+			if !ok {
+				continue
+			}
+		}
+		out = append(out, candidateHop{
+			srcID:   graph.NodeID(tc.Source()),
+			dstID:   graph.NodeID(tc.Target()),
+			handle:  rel,
+			slot:    int(rel),
+			forward: tc.Dir() != record.DirIn,
+		})
+	}
+	if err := tc.Err(); err != nil {
+		return nil, fmt.Errorf("cypher: paged traversal of node %d: %w", cur, err)
+	}
+	return out, nil
+}
+
+// pagedMatchHop is [patternEvaluator.matchUnboundHop] on the paged engine: it
+// tries every relationship the fixed hop s may cross from srcID and recurses
+// into the remaining steps from the node it reaches, stopping at the first
+// complete match. A bound end node restricts the read to the relationships
+// into that node. With a non-nil used a relationship already on the path is
+// skipped (relationship isomorphism, rmp #2895).
+func (pe *patternEvaluator) pagedMatchHop(ctx context.Context, srcID graph.NodeID, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
+	endID, endBound, endOK := pe.boundEndID(s.node, row)
+	if endBound && !endOK {
+		return false, nil
+	}
+	cands, err := pe.pagedFixedCandidates(ctx, srcID, s, hopDirection(s.rel), endBound, endID)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cands {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		inst := c.instance()
+		if relUsed(used, inst) {
+			continue
+		}
+		dst := c.traversalDst()
+		if !pe.endNodePatternOK(s, dst) {
+			continue
+		}
+		found, merr := pe.matchSteps(ctx, dst, remaining, row, pushRel(used, inst))
+		if merr != nil || found {
+			return found, merr
+		}
+	}
+	return false, nil
+}
+
+// pagedMatchPattern is [patternEvaluator.matchPattern] on the paged engine.
+func (pe *patternEvaluator) pagedMatchPattern(ctx context.Context, pp *ast.PathPattern, row expr.RowContext) (bool, error) {
+	startNode := pp.Head.Node
+	steps := collectSteps(pp.Head)
+	if len(steps) == 0 {
+		// Single-node pattern: some start node exists.
+		seen := false
+		err := pe.pagedForEachStart(ctx, startNode, row, func(graph.NodeID) (bool, error) {
+			seen = true
+			return true, nil
+		})
+		if err != nil || !seen {
+			return false, err
+		}
+		return startNode == nil || pe.nodePatternFilter(startNode, row), nil
+	}
+	startProps, ok, err := pe.resolveNodeProps(ctx, startNode, row)
+	if err != nil || !ok {
+		return false, err
+	}
+	for i := range steps {
+		if !steps[i].hasProps() {
+			continue
+		}
+		s, ok, err := pe.resolveStep(ctx, steps[i], row)
+		if err != nil || !ok {
+			return false, err
+		}
+		steps[i] = s
+	}
+	used := newRelPath(steps)
+	found := false
+	err = pe.pagedForEachStart(ctx, startNode, row, func(sid graph.NodeID) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		if !pe.checkStartNode(startNode, startProps, sid, row) {
+			return false, nil
+		}
+		ok, merr := pe.matchSteps(ctx, sid, steps, row, used)
+		if merr != nil {
+			return true, merr
+		}
+		found = ok
+		return ok, nil
+	})
+	return found, err
+}
+
+// pagedEnumeratePatternMatches is [patternEvaluator.enumeratePatternMatches] on
+// the paged engine.
+func (pe *patternEvaluator) pagedEnumeratePatternMatches(ctx context.Context, pp *ast.PathPattern, row expr.RowContext, cb func(expr.RowContext) error) error {
+	startNode := pp.Head.Node
+	refs := pe.sameHopRefsOf(pp)
+	lateStart := refs != nil && refs.start
+	var startProps *nodePropValues
+	if !lateStart {
+		var ok bool
+		var err error
+		if startProps, ok, err = pe.resolveNodeProps(ctx, startNode, row); err != nil || !ok {
+			return err
+		}
+	}
+	steps := collectSteps(pp.Head)
+	var late []bool
+	if refs != nil {
+		late = refs.hops
+	}
+	used := newRelPath(steps)
+	return pe.pagedForEachStart(ctx, startNode, row, func(sid graph.NodeID) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		base := cloneRow(row)
+		if lateStart {
+			// The start node's map reads the start node itself: bind it first
+			// (rmp #2916).
+			base.Set(*startNode.Variable, pe.varLenNodeValue(sid))
+			props, ok, err := pe.resolveNodeProps(ctx, startNode, base)
+			if err != nil {
+				return true, err
+			}
+			if !ok || !pe.checkStartNode(startNode, props, sid, row) {
+				return false, nil
+			}
+			return false, pe.enumerateSteps(ctx, sid, steps, late, base, used, cb)
+		}
+		if !pe.checkStartNode(startNode, startProps, sid, row) {
+			return false, nil
+		}
+		if startNode != nil && startNode.Variable != nil {
+			base.Set(*startNode.Variable, pe.varLenNodeValue(sid))
+		}
+		return false, pe.enumerateSteps(ctx, sid, steps, late, base, used, cb)
+	})
+}
+
+// pagedBoundRel completes [patternEvaluator.boundRelHop] on the paged engine
+// for the relationship value bound on the row: its id is the record id (D6b),
+// start and end its stored endpoints. The relationship fills the hop when its
+// record exists at the snapshot with those endpoints, an accepted type and
+// the hop's properties. A read failure is recorded on the view and fills no
+// hop.
+func (pe *patternEvaluator) pagedBoundRel(c candidateHop, id uint64, start, end graph.NodeID, s step) (candidateHop, bool) {
+	ok, err := pe.pagedRelFillsHop(context.Background(), id, start, end, s)
+	if err != nil {
+		pe.paged.PagedReadFailed(err)
+		return c, false
+	}
+	if !ok {
+		return c, false
+	}
+	c.srcID, c.dstID, c.handle, c.slot = start, end, id, int(id)
+	return c, true
+}
+
+// pagedRelFillsHop reports whether relationship id exists at the snapshot as
+// start → end, carries one of the hop's types and satisfies its property map.
+func (pe *patternEvaluator) pagedRelFillsHop(ctx context.Context, id uint64, start, end graph.NodeID, s step) (bool, error) {
+	ps := pe.paged
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	if err != nil || !fillable {
+		return false, err
+	}
+	rc := ps.PagedKernel().RelCursor()
+	defer rc.Close()
+	exists, err := rc.Single(ctx, ps.PagedSnapshot(), id)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of relationship %d: %w", id, err)
+	}
+	if !exists || rc.Source() != uint64(start) || rc.Target() != uint64(end) {
+		return false, nil
+	}
+	pe.relTypeChecks++
+	if len(types) > 0 && !containsToken(types, rc.Type()) {
+		return false, nil
+	}
+	if s.props == nil {
+		return true, nil
+	}
+	return pagedRelPropsMatch(ctx, ps, id, s.props)
+}
+
+// containsToken reports whether toks holds t. A pattern names a handful of
+// types, so a linear scan beats any set.
+func containsToken(toks []uint32, t uint32) bool {
+	for _, x := range toks {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
+
+// pagedAnchorExists reports whether node id exists at ps's snapshot; a read
+// failure is recorded on the view and reports false, which sends an
+// adjacency-answered count back to its inner plan.
+func pagedAnchorExists(ctx context.Context, ps exec.PagedSource, id graph.NodeID) bool {
+	nc := ps.PagedKernel().NodeCursor()
+	defer nc.Close()
+	ok, err := nc.Single(ctx, ps.PagedSnapshot(), uint64(id))
+	if err != nil {
+		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err))
+		return false
+	}
+	return ok
+}
+
+// pagedOutDegree counts the outgoing relationships of anchor (self-loops once)
+// of relType when typed, whose far endpoint carries every label of farLabels,
+// at ps's snapshot, stopping at ceiling. It reads through a relationship
+// traversal cursor: the durable per-node DEGREE counter exists only for a
+// dense node and the seam exposes no density test, so an absent counter
+// cannot be told from a zero degree, and the cursor is the exact path (D24).
+//
+// ok is false when the anchor does not exist at the snapshot or a read fails
+// (recorded on the view); the caller then drives its inner plan. A type or
+// label that was never created yields an exact zero.
+func pagedOutDegree(ps exec.PagedSource, anchor graph.NodeID, relType string, typed bool, farLabels []string, ceiling int) (int64, bool) {
+	ctx := context.Background()
+	if !pagedAnchorExists(ctx, ps, anchor) {
+		return 0, false
+	}
+	ts := ps.PagedTokens()
+	var typeBuf [1]uint32
+	var types []uint32
+	if typed {
+		tok, ok, err := ts.Lookup(ctx, record.TokenRelType, relType)
+		if err != nil {
+			ps.PagedReadFailed(fmt.Errorf("cypher: resolve relationship type %q: %w", relType, err))
+			return 0, false
+		}
+		if !ok {
+			return 0, true
+		}
+		typeBuf[0] = tok
+		types = typeBuf[:]
+	}
+	var labelBuf [4]uint32
+	labels := labelBuf[:0]
+	for _, name := range farLabels {
+		tok, ok, err := ts.Lookup(ctx, record.TokenLabel, name)
+		if err != nil {
+			ps.PagedReadFailed(fmt.Errorf("cypher: resolve label %q: %w", name, err))
+			return 0, false
+		}
+		if !ok {
+			return 0, true
+		}
+		labels = append(labels, tok)
+	}
+	if ceiling <= 0 {
+		return 0, true
+	}
+	k := ps.PagedKernel()
+	snap := ps.PagedSnapshot()
+	tc := k.RelTraversalCursor()
+	defer tc.Close()
+	var nc *kernel.NodeCursor
+	if len(labels) > 0 {
+		nc = k.NodeCursor()
+		defer nc.Close()
+	}
+	tc.Init(ctx, snap, uint64(anchor), record.Outgoing, types)
+	n := 0
+	for n < ceiling && tc.Next() {
+		if nc != nil {
+			ok, err := pagedNodeHasLabels(ctx, nc, snap, tc.Other(), labels)
+			if err != nil {
+				ps.PagedReadFailed(err)
+				return 0, false
+			}
+			if !ok {
+				continue
+			}
+		}
+		n++
+	}
+	if err := tc.Err(); err != nil {
+		ps.PagedReadFailed(fmt.Errorf("cypher: paged traversal of node %d: %w", anchor, err))
+		return 0, false
+	}
+	return int64(n), true
+}
+
+// pagedNodeHasLabels positions nc on node id at snap and reports whether it
+// exists and carries every label token of labels.
+func pagedNodeHasLabels(ctx context.Context, nc *kernel.NodeCursor, snap mvcc.Snapshot, id uint64, labels []uint32) (bool, error) {
+	exists, err := nc.Single(ctx, snap, id)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	for _, t := range labels {
+		has, herr := nc.HasLabel(t)
+		if herr != nil {
+			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, herr)
+		}
+		if !has {
+			return false, nil
+		}
+	}
+	return true, nil
+}

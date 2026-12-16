@@ -19,10 +19,10 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // audit reported, whose linear-scan column was ~6.5x too fast and in fact faster
 // than a Go scan can physically run. A per-source "is ordered" bit would buy a
 // branch at every probe site, a correctness obligation that every site consult
-// it, and a promotion rule that is incompatible with recovery determinism
-// (store/snapshot.ApplyCSRToGraph replays in bulk csr.bin order, a different
-// degree trajectory from the original interleaved writes, so a history-dependent
-// representation lets a snapshot drift). Ordering every run removes all three:
+// it, and a promotion rule that was incompatible with the previous engine's
+// recovery determinism (its snapshot restore replayed edges in bulk csr.bin
+// order, a different degree trajectory from the original interleaved writes).
+// Ordering every run removes all three:
 // "runs are ordered" is a flat invariant of every CSR this package builds.
 //
 // # Why the key is (destination, handle) and why the sort must be STABLE
@@ -91,8 +91,16 @@ const runOrderInsertionCutoff = 32
 // when the longest run exceeds [radixSortCutoff]; a CSR whose longest run is
 // within [runOrderInsertionCutoff] allocates nothing at all.
 func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64) {
+	_ = orderRuns(vertices, edges, weights, handles, nil) // a nil reservation never refuses, so the error is always nil
+}
+
+// orderRuns is the body of [OrderRuns]. The scratch buffers are charged to r
+// before they are allocated and released when the ordering returns; a nil r
+// charges nothing and never fails. On a refused reservation no run has been
+// touched and the error is returned.
+func orderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64, r *Reservation) error {
 	if len(vertices) < 2 {
-		return
+		return nil
 	}
 
 	// Size the scratch from the LONGEST run, in one cheap pass over the offsets
@@ -112,7 +120,17 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		}
 	}
 	if longest < 2 {
-		return // every source has at most one neighbour: nothing to order
+		return nil // every source has at most one neighbour: nothing to order
+	}
+	if r != nil {
+		scratch, err := orderScratchBytes(longest, weights != nil, handles != nil, sizeOf[W]())
+		if err != nil {
+			return err
+		}
+		if err := r.Reserve(scratch); err != nil {
+			return err
+		}
+		defer r.Release(scratch)
 	}
 	var scratchD []graph.NodeID
 	var scratchW []W
@@ -182,6 +200,7 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		}
 		mergeSortRun(e, w, h, scratchD, scratchW, scratchH)
 	}
+	return nil
 }
 
 // RunsOrdered reports whether every source's neighbour run is ordered by the

@@ -15,8 +15,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -61,7 +61,7 @@ ORDER BY district`
 // otherwise; municipality m is part of district m % lazyListDistricts.
 func lazyListGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	tb.Cleanup(func() { _ = g.Close() })
 	must := func(err error) {
 		tb.Helper()

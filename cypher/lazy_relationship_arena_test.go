@@ -15,10 +15,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestPooledRowCtxFitsOneCacheLine pins the size constraint that made the #2388
@@ -28,102 +26,6 @@ import (
 func TestPooledRowCtxFitsOneCacheLine(t *testing.T) {
 	if got := unsafe.Sizeof(pooledRowCtx{}); got > 64 {
 		t.Fatalf("pooledRowCtx is %d bytes, want <= 64: the relationship arena must not grow the pooled unit past one cache line", got)
-	}
-}
-
-// TestBorrowLazyRelDistinctSlotsAndFullRebind pins the two arena invariants: two
-// borrows within one row return distinct slots, and a slot reused for a later
-// row is rebound field-for-field to what the constructor builds, with nothing of
-// the previous row left behind.
-func TestBorrowLazyRelDistinctSlotsAndFullRebind(t *testing.T) {
-	p := acquireRowCtx(2)
-	defer releaseRowCtx(p)
-
-	res := lazyRelResolver{}
-	srcA := expr.RelSource{StartKey: "a", EndKey: "b", Handle: 7, ByHandle: true}
-	srcB := expr.RelSource{StartKey: "b", EndKey: "c"}
-	v1 := p.borrowLazyRel(7, "R1", srcA, res)
-	v2 := p.borrowLazyRel(8, "R2", srcB, res)
-	if v1 == v2 {
-		t.Fatal("two bindings of one row share one arena slot")
-	}
-	if want := expr.NewLazyRelationshipValue(7, "R1", srcA, res); !reflect.DeepEqual(*v1, *want) {
-		t.Fatalf("first slot = %+v, want %+v", *v1, *want)
-	}
-	if want := expr.NewLazyRelationshipValue(8, "R2", srcB, res); !reflect.DeepEqual(*v2, *want) {
-		t.Fatalf("second slot = %+v, want %+v", *v2, *want)
-	}
-
-	// The next row: the cursor resets and the first slot is rebound with values
-	// that differ in every field, including a nil resolver and a zero source.
-	p.used, p.relUsed = 0, 0
-	v3 := p.borrowLazyRel(9, "R3", expr.RelSource{}, nil)
-	// v1 may point into a backing array the second borrow's append outgrew; it
-	// stays a valid, unmodified value (checked above, after that append), but the
-	// slot reused from now on is the arena's current first element.
-	if v3 != &p.rels[0] {
-		t.Fatal("the cursor reset did not reuse the first slot; the arena is not being reused")
-	}
-	if want := expr.NewLazyRelationshipValue(9, "R3", expr.RelSource{}, nil); !reflect.DeepEqual(*v3, *want) {
-		t.Fatalf("rebound slot = %+v, want %+v: a field of the previous row survived", *v3, *want)
-	}
-	if got := v3.Property("w"); !expr.IsNull(got) {
-		t.Fatalf("rebound slot with a nil resolver read %v, want null", got)
-	}
-}
-
-// TestBuildRelationshipValueFromRowUsesTheArena is the reachability oracle: with
-// an arena, the production materialiser returns a pointer INTO the arena for a
-// scalar-only use, and that value answers every property exactly as the
-// arena-less (freshly allocated) value does. Without it, every Cypher-level
-// equivalence below could pass while the arena is never engaged.
-func TestBuildRelationshipValueFromRowUsesTheArena(t *testing.T) {
-	for _, route := range []struct {
-		name  string
-		build func(*testing.T) *lpg.Graph[string, float64]
-	}{
-		{"per_pair", buildLazyRelPerPairGraph},
-		{"by_handle", buildLazyRelByHandleGraph},
-	} {
-		t.Run(route.name, func(t *testing.T) {
-			g := route.build(t)
-			c := lazyRelEdgeCoords(t, g)
-			uses := relUsesFromMemo(t, g, `MATCH (a:P)-[r:R]->(b:P) WHERE r.p_int < 0 RETURN count(*) AS n`, "r")
-			if len(uses) == 0 {
-				t.Fatal("no memoised analysis binds r, so this shape proves nothing")
-			}
-			row := exec.Row{expr.IntegerValue(c.srcID), expr.IntegerValue(c.handle), expr.IntegerValue(c.dstID)}
-			meta := edgeVarInfo{edgeType: "R", acceptedTypes: []string{"R"}, srcCol: 0, edgeCol: 1, dstCol: 2}
-			p := acquireRowCtx(3)
-			defer releaseRowCtx(p)
-			for _, use := range uses {
-				p.used, p.relUsed = 0, 0
-				got, ok := buildRelationshipValueFromRow(row, &meta, c.view, nil, use, p)
-				if !ok {
-					t.Fatal("buildRelationshipValueFromRow refused the synthesised row")
-				}
-				lazy, isLazy := got.(*expr.LazyRelationshipValue)
-				if !isLazy {
-					t.Fatalf("expected a lazy relationship, got %T", got)
-				}
-				if len(p.rels) == 0 || lazy != &p.rels[0] {
-					t.Fatal("the lazy relationship was not drawn from the arena")
-				}
-				fresh, _ := buildRelationshipValueFromRow(row, &meta, c.view, nil, use, nil)
-				fl := fresh.(*expr.LazyRelationshipValue)
-				if fl == lazy {
-					t.Fatal("the arena-less call returned the arena slot")
-				}
-				for _, k := range []string{"p_str", "p_int", "p_bigint", "p_float", "p_bool", "p_list", "p_bytes", "absent"} {
-					if a, b := lazy.Property(k), fl.Property(k); !reflect.DeepEqual(a, b) {
-						t.Fatalf("r.%s: arena value %v, fresh value %v", k, a, b)
-					}
-				}
-				if lazy.ID() != fl.ID() || lazy.RelType() != fl.RelType() {
-					t.Fatalf("identity differs: arena %+v, fresh %+v", *lazy, *fl)
-				}
-			}
-		})
 	}
 }
 
@@ -156,7 +58,7 @@ var arenaEquivQueries = [][2]string{
 // goAPI adds a Go-API (per-pair route) chain beside it.
 func buildArenaEquivGraph(t *testing.T, goAPI bool) (*lpg.Graph[string, float64], *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:N {k:'a'}), (b:N {k:'b'}), (c:N {k:'c'}), (d:N {k:'d'})`)
 	runWrite(t, e, `MATCH (a:N {k:'a'}), (b:N {k:'b'}) CREATE (a)-[:T1 {w:1, q:'x'}]->(b), (a)-[:T2 {w:5}]->(b), (a)-[:T1]->(b)`)
@@ -173,10 +75,7 @@ func buildArenaEquivGraph(t *testing.T, goAPI bool) (*lpg.Graph[string, float64]
 			s, d string
 			w    int64
 		}{{"x", "y", 6}, {"y", "z", 7}, {"z", "x", 1}} {
-			if err := g.AddEdge(ed.s, ed.d, 1); err != nil {
-				t.Fatal(err)
-			}
-			if err := g.SetEdgeLabel(ed.s, ed.d, "T1"); err != nil {
+			if err := g.AddEdgeLabeled(ed.s, ed.d, 1, "T1"); err != nil {
 				t.Fatal(err)
 			}
 			if err := g.SetEdgeProperty(ed.s, ed.d, "w", lpg.Int64Value(ed.w)); err != nil {

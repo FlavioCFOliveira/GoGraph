@@ -33,7 +33,7 @@ func TestSet_MapValueInWholeEntityMap_IsInvalidPropertyType(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			eng := setEngine()
+			eng := setEngine(t)
 			setMustExec(t, eng, `CREATE (:L {keep: 1})`)
 			err := setExec(t, eng, tc.q, nil)
 			if err == nil {
@@ -54,7 +54,7 @@ func TestSet_MapValueInWholeEntityMap_IsInvalidPropertyType(t *testing.T) {
 // Normal SET maps with primitive / list-of-primitive values stay unaffected.
 func TestSet_WholeEntityMap_PrimitiveValues_Unaffected(t *testing.T) {
 	t.Parallel()
-	eng := setEngine()
+	eng := setEngine(t)
 	setMustExec(t, eng, `CREATE (:L)`)
 	setMustExec(t, eng, `MATCH (n:L) SET n = {a: 1, b: 'x', c: true, d: [1, 2, 3]}`)
 	if k := setNodeKeys(t, eng, "(n:L)"); !setStrsEqual(k, "a", "b", "c", "d") {
@@ -80,7 +80,7 @@ func TestSet_NonMapParamSource_IsTypeError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			eng := setEngine()
+			eng := setEngine(t)
 			setMustExec(t, eng, `CREATE (:L {a: 1, b: 2})`)
 			err := setExec(t, eng, tc.q, tc.params)
 			if err == nil {
@@ -103,7 +103,7 @@ func TestSet_MapParamSource_Works(t *testing.T) {
 
 	t.Run("merge", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1})`)
 		if err := setExec(t, eng, `MATCH (n:L) SET n += $p`,
 			map[string]any{"p": map[string]any{"b": 2, "c": 3}}); err != nil {
@@ -116,7 +116,7 @@ func TestSet_MapParamSource_Works(t *testing.T) {
 
 	t.Run("replace", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1, old: 9})`)
 		if err := setExec(t, eng, `MATCH (n:L) SET n = $p`,
 			map[string]any{"p": map[string]any{"b": 2}}); err != nil {
@@ -131,7 +131,7 @@ func TestSet_MapParamSource_Works(t *testing.T) {
 	// silently dropped) when it arrives as a parameter-map entry.
 	t.Run("list_of_primitives_value_kept", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L)`)
 		if err := setExec(t, eng, `MATCH (n:L) SET n += $p`,
 			map[string]any{"p": map[string]any{"tags": []any{"a", "b", "c"}}}); err != nil {
@@ -153,7 +153,7 @@ func TestSet_NullParamSource(t *testing.T) {
 
 	t.Run("replace_null_clears", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1, b: 2})`)
 		if err := setExec(t, eng, `MATCH (n:L) SET n = $p`, map[string]any{"p": nil}); err != nil {
 			t.Fatalf("SET n = $nullParam: %v", err)
@@ -165,7 +165,7 @@ func TestSet_NullParamSource(t *testing.T) {
 
 	t.Run("merge_null_noop", func(t *testing.T) {
 		t.Parallel()
-		eng := setEngine()
+		eng := setEngine(t)
 		setMustExec(t, eng, `CREATE (:L {a: 1, b: 2})`)
 		if err := setExec(t, eng, `MATCH (n:L) SET n += $p`, map[string]any{"p": nil}); err != nil {
 			t.Fatalf("SET n += $nullParam: %v", err)

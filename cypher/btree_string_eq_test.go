@@ -9,9 +9,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newBtreeStringEngine seeds n :K nodes carrying the string key sk, plus any
@@ -23,8 +21,7 @@ import (
 // range predicates (rmp #2231).
 func newBtreeStringEngine(t testing.TB, n int, extra ...map[string]any) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -60,8 +57,7 @@ func newBtreeStringEngine(t testing.TB, n int, extra ...map[string]any) *cypher.
 // for it rather than by a limitation that happened to be there.
 func newBtreeStringScanEngine(t *testing.T, n int, extra ...map[string]any) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableRangeIndexSeek: true})
 	ctx := context.Background()
 	run := func(cy string, params map[string]any) {
@@ -273,8 +269,7 @@ func TestBTreeStringEq_SeekAndScanAgree(t *testing.T) {
 func TestBTreeStringEq_TemporalIsNotSeekMatchable(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -15,15 +15,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestRemove_NonExistentProperty verifies that REMOVE n.age on a node that
 // has no "age" property succeeds silently (no error, existing props intact).
 func TestRemove_NonExistentProperty(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (n:Person {name: "Alice"})`)
@@ -50,14 +49,14 @@ func TestRemove_NonExistentProperty(t *testing.T) {
 // carries two properties and verifies the other property is not disturbed.
 func TestRemove_OneOfMultipleProperties(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (n:Person {name: "Bob", score: 42})`)
 	drainRunInTx(t, eng, `MATCH (n:Person) REMOVE n.score`)
 
 	// "score" must be gone.
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		if _, ok := props["score"]; ok {
 			t.Errorf("score property still present after REMOVE n.score")
@@ -85,7 +84,7 @@ func TestRemove_OneOfMultipleProperties(t *testing.T) {
 // in a single query and verifies that the returned score value is intact.
 func TestRemove_ReturnSurvivingProperty(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (n:Player {age: 30, score: 99})`)

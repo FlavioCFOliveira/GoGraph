@@ -30,8 +30,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // memoQueries covers the three call sites that consult the memo and the gates
@@ -76,7 +76,7 @@ func planCacheKeyFor(q string) string {
 
 func buildMemoGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	runWrite(t, seed, `CREATE (a:Person {name:'a', age: 41, nick:'ax'}),
 	                         (b:Person {name:'b', age: 22}),

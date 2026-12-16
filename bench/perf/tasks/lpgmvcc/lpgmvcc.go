@@ -1,8 +1,11 @@
-// Package lpgmvcc is the benchmark task family of the in-memory labelled
-// property graph (graph/lpg) and its MVCC machinery (graph/mvcc): versioned
-// write transactions, snapshot reads, schema-validated writes and the vacuum.
+// Package lpgmvcc is the benchmark task family of the labelled property graph
+// (graph/lpg) on the paged engine (graph/lpg/paged, sprint 382) and its MVCC
+// machinery (graph/mvcc, undo-based versions): versioned write transactions,
+// snapshot reads and constraint-checked writes. Old versions are purged in the
+// background by the store's purger; the in-memory engine's synchronous vacuum
+// task was retired with that engine's version chains (rmp #3484).
 //
-// Responsibility: measure graph/lpg, graph/lpg/schema and graph/mvcc at the
+// Responsibility: measure graph/lpg, graph/lpg/paged and graph/mvcc at the
 // published concurrency levels, separating mechanism cost (keys "disjoint":
 // every worker writes its own nodes) from data contention (keys "hot": every
 // worker writes the same few nodes). Under hot keys a serialization conflict is
@@ -13,7 +16,7 @@
 // Every write runs in Graph.ApplyVersionedCtx through Graph.Writer; a failed
 // closure abandons its transaction so a partial write is never published. The
 // run state counts the commits and aborts the tasks caused, and MVCCVerify
-// checks them against the engine's own counters (MVCCStats().Write), so a lost
+// checks them against the engine's own counters (paged.Graph.WriteCounts), so a lost
 // or phantom commit fails the run. Inputs are a pure function of (round,
 // Worker.Index, Worker.Iter), never of scheduling (Lucene §11 #13, #14).
 //
@@ -33,10 +36,13 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // Properties registered by Register.
@@ -69,6 +75,7 @@ const (
 	labelTag     = "Tag"
 	relLink      = "LINK"
 	propV        = "v"
+	propW        = "w" // the property EdgeCreate creates its relationship with
 )
 
 // scaleNodes maps a scale name to the base node count.
@@ -136,19 +143,26 @@ func (s *state) Close() error {
 }
 
 // node returns the base node a worker targets in its k-th slot: under disjoint
-// keys worker w of width W owns the nodes j ≡ w (mod W); under hot keys every
-// worker shares the first hot nodes.
+// keys worker w owns the nodes j ≡ w (mod maxWorkers) at every sweep level, so
+// the relationships it creates join only its own nodes and no two workers ever
+// write adjacent nodes, whatever the width (sprint 382 decision D598: with
+// ownership j ≡ w (mod width), relationships made at one level joined nodes
+// that two workers relabelled concurrently at the next, a real write skew on
+// the label-pair counters). Under hot keys every worker shares the first hot
+// nodes.
 func (s *state) node(keys string, w perf.Worker, k int64) (string, error) {
 	n := int64(len(s.keys))
 	if keys == keysHot {
 		return s.keys[k%int64(s.hot)], nil
 	}
-	width := int64(max(w.Width, 1))
-	per := n / width
-	if per < 1 {
-		return "", fmt.Errorf("lpgmvcc: %d base nodes cannot give each of %d workers its own node; raise %s", n, width, perf.PropScale)
+	if w.Index >= maxWorkers {
+		return "", fmt.Errorf("lpgmvcc: worker %d beyond the %d disjoint node sets", w.Index, maxWorkers)
 	}
-	return s.keys[int64(w.Index)+(k%per)*width], nil
+	per := n / maxWorkers
+	if per < 1 {
+		return "", fmt.Errorf("lpgmvcc: %d base nodes cannot give each of %d workers its own node; raise %s", n, maxWorkers, perf.PropScale)
+	}
+	return s.keys[int64(w.Index)+(k%per)*maxWorkers], nil
 }
 
 // value returns a property value unique to (round, worker, iteration,
@@ -169,6 +183,16 @@ func value(round int, w perf.Worker, variant int64) int64 {
 func (s *state) write(ctx context.Context, sess *lpg.Session[string, float64], keys string, abandon bool, fn func(lpg.WriteView[string, float64]) error) error {
 	var o txOutcome
 	err := sess.ApplyVersionedCtx(ctx, o.body(s.g, abandon, fn))
+	// On the paged engine the transaction is one paged.Tx (D565): a body that
+	// succeeded commits when ApplyVersionedCtx returns nil, and a commit-time
+	// refusal (a write-write conflict found at commit) is an abort.
+	if errors.Is(err, mvcc.ErrNoUndoStream) {
+		o.ran = false // no transaction began: neither a commit nor an abort
+	}
+	o.committed = o.ran && o.ferr == nil && !abandon && err == nil
+	if o.ran && o.ferr == nil && !abandon && err != nil {
+		o.ferr = err
+	}
 	s.account(&o, abandon)
 	return classify(keys, err)
 }
@@ -194,8 +218,6 @@ func (o *txOutcome) body(g *lpg.Graph[string, float64], abandon bool, fn func(lp
 			tx.Abandon()
 			return o.ferr
 		}
-		n, ok := tx.Versions()
-		o.committed = ok && n > 0
 		return nil
 	}
 }
@@ -215,7 +237,7 @@ func (s *state) account(o *txOutcome, abandon bool) {
 // fails the run.
 func classify(keys string, err error) error {
 	if err != nil && keys == keysDisjoint &&
-		(errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, lpg.ErrDirectWriteConflict)) {
+		(errors.Is(err, mvcc.ErrSerializationConflict)) {
 		return fmt.Errorf("lpgmvcc: conflict under disjoint keys: %v", err) //nolint:errorlint // deliberately not wrapped: a disjoint-key conflict must not match TaskType.Expected
 	}
 	return err
@@ -224,7 +246,11 @@ func classify(keys string, err error) error {
 // verifyNodes checks that the graph gained exactly the nodes the committed
 // NodeCreate executions counted.
 func (s *state) verifyNodes() error {
-	if got, want := s.g.LiveOrder(), s.nodes0+uint64(s.created.Load()); got != want { //nolint:gosec // G115: counter >= 0
+	got, err := s.g.Order(context.Background())
+	if err != nil {
+		return err
+	}
+	if want := s.nodes0 + uint64(s.created.Load()); got != want { //nolint:gosec // G115: counter >= 0
 		return fmt.Errorf("%w: the graph holds %d live nodes; open left %d and NodeCreate counted %d created", ErrVerify, got, s.nodes0, s.created.Load())
 	}
 	return nil
@@ -353,7 +379,12 @@ func injected(rc *perf.RunContext) error {
 func Register(reg *perf.Registry) error {
 	f := &family{key: perf.NewStateKey[*state]("lpgmvcc.graph")}
 	pkgs := []string{"graph/lpg", "graph/mvcc"}
-	expected := []error{mvcc.ErrSerializationConflict, lpg.ErrDirectWriteConflict}
+	// mvcc.ErrNoUndoStream is the paged engine's typed backpressure when more
+	// transactions write at once than it has undo streams (paged.Options.
+	// Streams, default 256; sprint decision D560: retryable): at 1024 workers
+	// it is an expected, counted outcome under either key mode, never a
+	// hidden one.
+	expected := []error{mvcc.ErrSerializationConflict, mvcc.ErrNoUndoStream}
 	keysParam := perf.ParamSpec{Name: "keys", Kind: perf.KindString, Default: keysDisjoint, Doc: "disjoint (per-worker nodes) or hot (shared nodes)"}
 	nParam := perf.ParamSpec{Name: "n", Kind: perf.KindInt, Default: "256", Doc: "base nodes scanned"}
 
@@ -361,10 +392,10 @@ func Register(reg *perf.Registry) error {
 	errs = append(errs,
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailRound, Kind: perf.KindInt, Default: "-1", Doc: "round in which write tasks fail (-1: never)"}),
 		reg.Register(&perf.TaskType{
-			Name: "MVCCOpen", Unit: "node", Fixture: true, Packages: []string{"graph/lpg", "graph/lpg/schema"},
+			Name: "MVCCOpen", Unit: "node", Fixture: true, Packages: []string{"graph/lpg", "graph/lpg/paged", "store/index"},
 			Params: []perf.ParamSpec{
 				{Name: "hot", Kind: perf.KindInt, Default: "4", Doc: "nodes shared by every worker under hot keys"},
-				{Name: "schema", Kind: perf.KindBool, Default: "false", Doc: "install a schema validator (Item.v: int, required)"},
+				{Name: "schema", Kind: perf.KindBool, Default: "false", Doc: "declare Item.v as required INTEGER (store constraints)"},
 			},
 			New: f.newOpen,
 		}),
@@ -381,7 +412,7 @@ func Register(reg *perf.Registry) error {
 		{"PropSet", "write", pkgs, 0, nil, f.propSet},
 		{"LabelAddRemove", "write", pkgs, 0, nil, f.labelAddRemove},
 		{"CommitAbortMix", "tx", pkgs, 0, nil, f.commitAbort},
-		{"SchemaValidatedWrite", "write", []string{"graph/lpg", "graph/lpg/schema", "graph/mvcc"}, 0, nil, f.schemaWrite},
+		{"SchemaValidatedWrite", "write", []string{"graph/lpg", "graph/lpg/paged", "store/index", "graph/mvcc"}, 0, nil, f.schemaWrite},
 	} {
 		errs = append(errs, reg.Register(&perf.TaskType{
 			Name: w.name, Unit: w.unit, Packages: w.pkgs, Expected: expected,
@@ -403,7 +434,6 @@ func Register(reg *perf.Registry) error {
 			New:    f.newSnapshotCheck,
 		}),
 		reg.Register(&perf.TaskType{Name: "SnapshotRelease", Unit: "node", Packages: pkgs, New: f.newSnapshotRelease}),
-		reg.Register(&perf.TaskType{Name: "Vacuum", Unit: "pass", Packages: pkgs, New: f.newVacuum}),
 		reg.Register(&perf.TaskType{Name: "MVCCVerify", Unit: "check", Packages: pkgs, New: f.newVerify}),
 	)
 	return errors.Join(errs...)
@@ -438,10 +468,23 @@ func (f *family) newOpen(p perf.Params) (perf.Task, error) {
 	}}, nil
 }
 
-// open builds the base graph: n nodes "b<i>" labelled Item with v = i, written
-// in batched versioned transactions, then optionally installs the schema.
+// maxWorkers is the largest published concurrency level (1, 8, 64, 256, 1024).
+const maxWorkers = 1024
+
+// open builds the base graph on the paged engine's in-memory mode
+// (fixture.NewStringGraph): n nodes "b<i>" labelled Item with v = i, written
+// in batched versioned transactions (one paged transaction each), then
+// optionally declares the schema as store constraints: Item.v IS NOT NULL and
+// Item.v IS :: INTEGER, enforced by the paged write path at every commit.
 func open(ctx context.Context, n, hot int, withSchema bool) (*state, error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	// Streams = 1024: one undo stream per writer at the largest published
+	// level, so a run measures 1024 concurrent writers rather than the
+	// engine's backpressure at 256 (paged.DefaultStreams), which would make
+	// the work of a run depend on scheduling.
+	g, err := fixture.NewGraph[string, float64](ctx, txn.NewStringCodec(), txn.NewFloat64WeightCodec(), &paged.Options{Streams: maxWorkers})
+	if err != nil {
+		return nil, err
+	}
 	s := &state{g: g, keys: make([]string, n), hot: min(hot, n), schema: withSchema}
 	for i := range n {
 		s.keys[i] = "b" + strconv.Itoa(i)
@@ -464,18 +507,20 @@ func open(ctx context.Context, n, hot int, withSchema bool) (*state, error) {
 			return nil, errors.Join(fmt.Errorf("lpgmvcc: seed: %w", err), g.Close())
 		}
 	}
+	pg := fixture.PagedOf(g)
 	if withSchema {
-		sc := schema.New(g.Registry(), g.PropertyKeys())
-		_, err1 := sc.RegisterLabel(labelItem)
-		_, err2 := sc.RegisterProperty(propV, lpg.PropInt64)
+		_, err1 := pg.CreateConstraint(ctx, paged.ConstraintSpec{Name: "item_v_required", Token: labelItem, PropKey: propV,
+			Entity: record.SchemaNodes, Kind: index.ConstraintNotNull})
+		_, err2 := pg.CreateConstraint(ctx, paged.ConstraintSpec{Name: "item_v_integer", Token: labelItem, PropKey: propV,
+			TypeText: "INTEGER", Entity: record.SchemaNodes, Kind: index.ConstraintPropertyType})
 		if err := errors.Join(err1, err2); err != nil {
 			return nil, errors.Join(err, g.Close())
 		}
-		sc.RequireProperty(labelItem, propV)
-		g.SetValidator(sc)
 	}
-	s.base = g.MVCCStats().Write
-	s.nodes0 = g.LiveOrder()
+	s.base = pg.WriteCounts()
+	if s.nodes0, err = g.Order(ctx); err != nil {
+		return nil, errors.Join(err, g.Close())
+	}
 	return s, nil
 }
 
@@ -580,8 +625,6 @@ func (t *writeTask) prepare(s *state, sess *lpg.Session[string, float64], w perf
 				tx.Abandon()
 				return t.o.ferr
 			}
-			n, ok := tx.Versions()
-			t.o.committed = ok && n > 0
 			return nil
 		}
 	}
@@ -592,7 +635,17 @@ func (t *writeTask) do(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (
 	if t.fail {
 		return perf.Result{}, ErrInjected
 	}
-	if err := t.sess.ApplyVersionedCtx(ctx, t.tx); err != nil {
+	err := t.sess.ApplyVersionedCtx(ctx, t.tx)
+	// One paged transaction (D565): a body that succeeded commits when
+	// ApplyVersionedCtx returns nil; a commit-time refusal is an abort.
+	if errors.Is(err, mvcc.ErrNoUndoStream) {
+		t.o.ran = false // no transaction began: neither a commit nor an abort
+	}
+	t.o.committed = t.o.ran && t.o.ferr == nil && !t.abandon && err == nil
+	if t.o.ran && t.o.ferr == nil && !t.abandon && err != nil {
+		t.o.ferr = err
+	}
+	if err != nil {
 		return perf.Result{}, classify(t.keys, err)
 	}
 	return perf.Result{Count: 1}, nil
@@ -638,12 +691,11 @@ func (f *family) edgeCreate(s *state, w perf.Worker, _ int, keys string) (func(l
 	if err := errors.Join(err1, err2); err != nil {
 		return nil, 0, false, err
 	}
+	// The relationship is typed at creation: a stored relationship's type is
+	// immutable on the paged engine (D565), and the write view's typed create
+	// carries one property, here w = 1.
 	return func(wv lpg.WriteView[string, float64]) error {
-		h, err := wv.AddEdgeH(src, dst, 1)
-		if err != nil {
-			return err
-		}
-		return wv.SetEdgeLabelByHandle(src, dst, h, relLink)
+		return wv.AddEdgeLabeledWithProperty(src, dst, 1, relLink, propW, lpg.Int64Value(1))
 	}, mix(strHash(src)*31 ^ strHash(dst)), false, nil
 }
 
@@ -687,8 +739,9 @@ func (f *family) commitAbort(s *state, w perf.Worker, round int, keys string) (f
 	}, mix(strHash(k) ^ uint64(v) ^ uint64(w.Iter&1)), abort, nil //nolint:gosec // G115: bit pattern
 }
 
-// schemaWrite is PropSet on a graph with a schema validator, plus the
-// whole-node check at finalisation.
+// schemaWrite is PropSet on a graph whose schema is declared as store
+// constraints (MVCCOpen(schema: true)): the paged commit checks Item.v's
+// existence and type.
 func (f *family) schemaWrite(s *state, w perf.Worker, round int, keys string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error) {
 	if !s.schema {
 		return nil, 0, false, errors.New("lpgmvcc: SchemaValidatedWrite needs MVCCOpen(schema: true)")
@@ -699,10 +752,7 @@ func (f *family) schemaWrite(s *state, w perf.Worker, round int, keys string) (f
 	}
 	v := value(round, w, 3)
 	return func(wv lpg.WriteView[string, float64]) error {
-		if err := wv.SetNodeProperty(k, propV, lpg.Int64Value(v)); err != nil {
-			return err
-		}
-		return s.g.ValidateNode(k)
+		return wv.SetNodeProperty(k, propV, lpg.Int64Value(v))
 	}, mix(strHash(k) ^ uint64(v)), false, nil //nolint:gosec // G115: bit pattern
 }
 
@@ -966,22 +1016,6 @@ func awaitChurn(ctx context.Context, s *state, churn0 int64, wait time.Duration)
 	return nil
 }
 
-// newVacuum settles the reclamation debt with one synchronous sweep and checks
-// the substrate's two must-be-zero detectors.
-func (f *family) newVacuum(perf.Params) (perf.Task, error) {
-	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-		s, err := f.get(rc)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		s.g.ReclaimNow()
-		if st := s.g.MVCCStats(); st.WatermarkRegressions != 0 || st.HorizonStaleLeaves != 0 {
-			return perf.Result{}, fmt.Errorf("%w: watermark regressions %d, stale horizon leaves %d", ErrVerify, st.WatermarkRegressions, st.HorizonStaleLeaves)
-		}
-		return perf.Result{Count: 1}, nil
-	}}, nil
-}
-
 // newVerify checks that the engine committed and aborted exactly the
 // transactions the tasks accounted for since MVCCOpen.
 func (f *family) newVerify(perf.Params) (perf.Task, error) {
@@ -990,7 +1024,7 @@ func (f *family) newVerify(perf.Params) (perf.Task, error) {
 		if err != nil {
 			return perf.Result{}, err
 		}
-		wc := s.g.MVCCStats().Write
+		wc := fixture.PagedOf(s.g).WriteCounts()
 		commits, aborts := wc.Commits-s.base.Commits, wc.Aborts-s.base.Aborts
 		wantC, wantA := uint64(s.commits.Load()), uint64(s.aborts.Load()) //nolint:gosec // G115: counters >= 0
 		if commits != wantC || aborts != wantA {

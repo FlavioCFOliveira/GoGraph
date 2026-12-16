@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -246,4 +247,120 @@ func reconstructPathInto(parent []graph.NodeID, src, dst graph.NodeID, path *[]g
 		cur = parent[uint64(cur)]
 	}
 	(*path)[0] = src
+}
+
+// AStarSource is [AStarCtx] over an [AdjacencySource]: a shortest path from
+// src to dst over s's out-arcs guided by the heuristic h, under the same
+// admissibility and consistency contracts. It returns the path (both
+// endpoints included) and its cost, or [ErrNoPath] when either endpoint is
+// absent from s or dst is unreachable.
+//
+// Weights are checked as they are relaxed: the first NaN or ±Inf weight met
+// returns [ErrInvalidInput], the first negative one [ErrNegativeWeight]; a NaN
+// or ±Inf heuristic value returns [ErrInvalidInput]. The integer-overflow
+// precondition of [AStar] applies unchanged.
+//
+// The g-score map and the heap are charged to budget before they grow; a
+// refusal returns an error wrapping memtrack.ErrPoolExhausted. Everything
+// charged is released on return. A nil budget returns [ErrNoBudget]. ctx is
+// checked every 4096 heap pops and bounds the reads.
+//
+// Concurrency: AStarSource owns s for its duration.
+func AStarSource[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID,
+	h func(graph.NodeID) W, budget *memtrack.Account) ([]graph.NodeID, W, error) {
+	defer metrics.Time("search.AStarSource").Stop()
+	var zero W
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, zero, err
+	}
+	defer sb.release()
+	path, cost, err := aStarSourceCore(ctx, s, src, dst, h, &sb)
+	if err != nil {
+		metrics.IncCounter("search.AStarSource.errors", 1)
+		return nil, zero, err
+	}
+	return path, cost, nil
+}
+
+// aStarSourceCore is the body of [AStarSource]; srcEntry.dist is the g-score.
+func aStarSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID,
+	h func(graph.NodeID) W, sb *stateBudget) ([]graph.NodeID, W, error) {
+	var zero W
+	for _, n := range [2]graph.NodeID{src, dst} {
+		ok, err := s.Has(ctx, n)
+		if err != nil {
+			return nil, zero, err
+		}
+		if !ok {
+			return nil, zero, ErrNoPath
+		}
+	}
+	if src == dst {
+		return []graph.NodeID{src}, zero, nil
+	}
+	hSrc := h(src)
+	if floatInvalid(hSrc) {
+		return nil, zero, ErrInvalidInput
+	}
+	unitM, unitH := mapUnit[srcEntry[W]](), sliceUnit[dijkItem[W]]()
+	var peakM, peakH int
+	if err := sb.admit(1, &peakM, unitM); err != nil {
+		return nil, zero, err
+	}
+	if err := sb.admit(1, &peakH, unitH); err != nil {
+		return nil, zero, err
+	}
+	m := map[graph.NodeID]srcEntry[W]{src: {parent: src}}
+	var heap dijkHeap[W]
+	heap.push(hSrc, src)
+	for pops := 0; heap.len() > 0; pops++ {
+		if pops&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, zero, err
+			}
+		}
+		top := heap.pop()
+		if top.node == dst {
+			parent := func(e srcEntry[W]) graph.NodeID { return e.parent }
+			return pathFromParents(m, parent, src, dst), m[dst].dist, nil
+		}
+		g := m[top.node].dist
+		if top.dist != g+h(top.node) {
+			continue
+		}
+		var err error
+		for a := range s.Out(ctx, top.node) {
+			if err = checkArcWeight(a.Weight); err != nil {
+				break
+			}
+			cand := g + a.Weight
+			e, known := m[a.To]
+			if known && cand >= e.dist {
+				continue
+			}
+			hNb := h(a.To)
+			if floatInvalid(hNb) {
+				err = ErrInvalidInput
+				break
+			}
+			if !known {
+				if err = sb.admit(len(m)+1, &peakM, unitM); err != nil {
+					break
+				}
+			}
+			if err = sb.admit(heap.len()+1, &peakH, unitH); err != nil {
+				break
+			}
+			m[a.To] = srcEntry[W]{dist: cand, parent: top.node}
+			heap.push(cand+hNb, a.To)
+		}
+		if err == nil {
+			err = s.Err()
+		}
+		if err != nil {
+			return nil, zero, err
+		}
+	}
+	return nil, zero, ErrNoPath
 }

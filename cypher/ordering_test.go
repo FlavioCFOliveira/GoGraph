@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,7 +25,7 @@ import (
 // because lpg.Graph[string,float64] treats the label as the node key.
 func newNNodeGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(fmt.Sprintf("node%d", i)); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -59,7 +59,7 @@ func TestLimit_Basic(t *testing.T) {
 }
 
 func TestLimit_Zero(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestLimit_Zero(t *testing.T) {
 }
 
 func TestLimit_LargerThanResult(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestSkip_Basic(t *testing.T) {
 }
 
 func TestSkip_AllRows(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestSkipLimit_Combined(t *testing.T) {
 func TestDistinct_Basic(t *testing.T) {
 	// Build a graph whose node IDs are distinct (DISTINCT on node values should
 	// preserve all rows, since node IDs are unique per-graph).
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestDistinct_Basic(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestSort_OrderBy(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

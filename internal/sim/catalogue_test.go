@@ -19,14 +19,13 @@ func TestDefaultRegistry_ListsAllScenarios(t *testing.T) {
 		t.Fatalf("DefaultRegistry: %v", err)
 	}
 	want := []string{
-		ScenarioBadActors, ScenarioBoltAuth, ScenarioBoltCertRotation, ScenarioBoltShutdownDrain, ScenarioBoltShutdownFleet, ScenarioBoltTxQuota, ScenarioBoltTxRegistry, ScenarioBulkImportParity, ScenarioBulkLoadOracle, ScenarioBulkVsOnline, ScenarioCPUStarvation, ScenarioCheckpointCrashStorm, ScenarioCheckpointDirFsyncFault, ScenarioCheckpointTeardown, ScenarioConstraintEnforce, ScenarioConstraintExistence,
-		ScenarioCrashStorm, ScenarioCSRFilePublishFault, ScenarioCypherPaths, ScenarioCypherSurface, ScenarioDDLCheckpointCrash, ScenarioDiskFull, ScenarioDurableCommitCrash, ScenarioEdgeProperties, ScenarioIndexDiversity, ScenarioIORoundTripFault, ScenarioLongRunning, ScenarioMemPressure, ScenarioMergeRel, ScenarioNullSemantics, ScenarioOverload,
-		ScenarioPatternShapes, ScenarioProductionProfile, ScenarioReadHeavy, ScenarioReadTxIsolation, ScenarioSchemaChaos, ScenarioSchemaMutation, ScenarioSearch, ScenarioSearchCrash, ScenarioSnapshotCorruptionFailStop, ScenarioTypeCoverage,
+		ScenarioBadActors, ScenarioBoltAuth, ScenarioBoltCertRotation, ScenarioBoltShutdownDrain, ScenarioBoltShutdownFleet, ScenarioBoltTxQuota, ScenarioBoltTxRegistry, ScenarioBulkLoadOracle, ScenarioBulkVsOnline, ScenarioCPUStarvation, ScenarioCheckpointTeardown, ScenarioConstraintEnforce, ScenarioConstraintExistence,
+		ScenarioCrashStorm, ScenarioCypherPaths, ScenarioCypherSurface, ScenarioDDLCheckpointCrash, ScenarioDiskFull, ScenarioDurableCommitCrash, ScenarioEdgeProperties, ScenarioIndexDiversity, ScenarioLongRunning, ScenarioMemPressure, ScenarioMergeRel, ScenarioNullSemantics, ScenarioOverload,
+		ScenarioPatternShapes, ScenarioProductionProfile, ScenarioReadHeavy, ScenarioReadTxIsolation, ScenarioSchemaChaos, ScenarioSchemaMutation, ScenarioSearch, ScenarioSearchCrash, ScenarioTypeCoverage,
 		ScenarioBoltStreaming, ScenarioBoltStreamingStall, ScenarioBoltBeginExtras, ScenarioBoltVersionMatrix,
 		ScenarioBoltDecodePressure, ScenarioBoltDecodeSwarm,
-		ScenarioWALCorruptionFailStop, ScenarioWriteHeavy,
+		ScenarioWriteHeavy,
 		ScenarioGenerationSwap,
-		ScenarioFluentQuery,
 		ScenarioTypedSchema,
 		ScenarioCountStore,
 		ScenarioPageRankRanker,

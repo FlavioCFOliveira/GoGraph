@@ -53,8 +53,8 @@ func TestTypeCoverage_DefaultSeed(t *testing.T) {
 	t.Run("ScenarioPasses", func(t *testing.T) { assertTypeCoverageScenarioPasses(t, report) })
 	t.Run("NonVacuous", func(t *testing.T) { assertTypeCoverageNonVacuous(t, sm, report) })
 	t.Run("ListPredicatesNonVacuous", func(t *testing.T) { assertTypeCoverageListPredicatesNonVacuous(t, sm, report) })
-	t.Run("SnapshotSourcedRecoveryMeasured", func(t *testing.T) {
-		assertTypeCoverageSnapshotSourcedRecoveryMeasured(t, sm, report)
+	t.Run("CheckpointSourcedRecoveryMeasured", func(t *testing.T) {
+		assertTypeCoverageCheckpointSourcedRecoveryMeasured(t, sm, report)
 	})
 }
 

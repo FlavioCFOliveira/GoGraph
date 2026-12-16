@@ -6,8 +6,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -88,7 +87,7 @@ func TestIndexDiversity_CheckpointGateWired(t *testing.T) {
 // scan/seek path the index-diversity scenario relies on without the cost of the
 // 9000-node parallel backfill.
 func TestIndexConsistency_NumericBranch(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngineAdapter(cypher.NewEngine(g))
 	ctx := context.Background()
 	for i := 0; i < 40; i++ {
@@ -155,74 +154,6 @@ func TestIndexDiversity_HydrationAndIntersectShort(t *testing.T) {
 		}
 	})
 
-	// The deserialize-not-rebuild decision, asserted in BOTH directions. The two
-	// outcomes are indistinguishable in every answer the engine gives — a
-	// hydrated index must behave exactly as a rebuilt one — so the answers alone
-	// can never tell which happened, and the engine-scoped population counter is
-	// the only sound instrument. It is anchored to the number of indexes the
-	// reopen registered rather than to a constant, so the assertion survives the
-	// engine adding or removing an internal numeric companion.
-	t.Run("hydration-arms", func(t *testing.T) {
-		if ev.arms == nil {
-			t.Fatal("the loop never constructed the hydration arms")
-		}
-		a := ev.arms
-		t.Log(a.summary())
-
-		if !a.applicable {
-			t.Fatal("the arms reported themselves inapplicable although checkpointing is enabled:" +
-				" the store was not opened full-stack")
-		}
-		// HYDRATE side: every registered index loaded from its snapshot payload,
-		// and not one node reference backfilled.
-		if !a.hydrateRan {
-			t.Fatal("the hydrate arm never ran")
-		}
-		if a.hydrateRegistered == 0 {
-			t.Fatal("the hydrate arm's reopen registered no index: its assertion would be vacuous")
-		}
-		if a.hydrateHydrated != a.hydrateRegistered || a.hydrateRebuilt != 0 {
-			t.Fatalf("hydrate arm: hydrated=%d rebuilt=%d, want hydrated=%d rebuilt=0",
-				a.hydrateHydrated, a.hydrateRebuilt, a.hydrateRegistered)
-		}
-		if a.hydrateBackfillled != 0 {
-			t.Fatalf("hydrate arm backfilled %d node references although every index hydrated",
-				a.hydrateBackfillled)
-		}
-		// The forced crossing's own measurement, which is the substrate-level
-		// reason hydration was permitted: the checkpoint emptied the WAL and the
-		// recovery replayed nothing out of it.
-		if a.boundary.walAfter != 0 || a.boundary.walOpsReplayed != 0 {
-			t.Fatalf("hydrate arm's crossing left WAL work behind (%s): the hydration precondition"+
-				" was not actually established", a.boundary.summary())
-		}
-		// REFUSE side: a write to an indexed property after the checkpoint, so
-		// every index must be rebuilt and the write must be reachable through them.
-		if !a.staleRan {
-			t.Fatal("the stale arm never ran")
-		}
-		if a.staleWALOps == 0 {
-			t.Fatal("the stale arm's reopen replayed 0 WAL ops: the suffix was empty, so the" +
-				" staleness gate was not the thing under test")
-		}
-		if a.staleRebuilt != a.staleRegistered || a.staleHydrated != 0 {
-			t.Fatalf("stale arm: hydrated=%d rebuilt=%d, want hydrated=0 rebuilt=%d",
-				a.staleHydrated, a.staleRebuilt, a.staleRegistered)
-		}
-		if a.staleBackfilled == 0 {
-			t.Fatal("the stale arm reported every index rebuilt yet backfilled no node reference")
-		}
-		if !a.staleProbeSeen {
-			t.Fatal("the stale arm never confirmed the post-checkpoint write was reachable through" +
-				" the rebuilt indexes")
-		}
-		// Both sides must differ, or the pair proves nothing.
-		if a.hydrateHydrated == a.staleHydrated {
-			t.Fatalf("both arms reported the same hydrated count (%d): the two branches were not"+
-				" distinguished", a.hydrateHydrated)
-		}
-	})
-
 	// The intersect planner's bitmap composition — and with it its budgeted
 	// RangeCount / RangeCountFrom gate — must really have been driven, and the
 	// composed-plan marker must have been shown to discriminate a composition
@@ -257,7 +188,7 @@ func TestIndexDiversity_HydrationAndIntersectShort(t *testing.T) {
 // outside the planner's per-conjunct ceiling would stop composing here.
 func TestIndexIntersectProbes_MarkerDiscriminatesComposition(t *testing.T) {
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngineAdapter(cypher.NewEngine(g))
 	// Above the planner's 1024-node label-population floor, with the same value
 	// cycles the scenario's bulk load uses.

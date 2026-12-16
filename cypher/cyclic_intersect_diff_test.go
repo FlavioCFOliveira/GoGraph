@@ -35,8 +35,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // diffCase is one query compared across the flag, with whether it must engage.
@@ -52,7 +52,7 @@ type diffCase struct {
 // pendant legs, an isolated node, and typed/untyped and labelled/unlabelled nodes.
 func richGraph(t testing.TB) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(k, label string, x int64) {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode(%s): %v", k, err)
@@ -68,11 +68,8 @@ func richGraph(t testing.TB) *lpg.Graph[string, float64] {
 		add(k, "P", int64(i))
 	}
 	edge := func(u, v, typ string) {
-		if err := g.AddEdge(u, v, 1.0); err != nil {
+		if err := g.AddEdgeLabeled(u, v, 1.0, typ); err != nil {
 			t.Fatalf("AddEdge(%s->%s): %v", u, v, err)
-		}
-		if err := g.SetEdgeLabel(u, v, typ); err != nil {
-			t.Fatal(err)
 		}
 	}
 	// Triangle a→b→c→a, with a parallel edge on b→c and a reciprocal b→a.
@@ -306,7 +303,7 @@ func TestCyclicDiff_Rapid(t *testing.T) {
 		n := rapid.IntRange(3, 7).Draw(rt, "nodes")
 		nEdges := rapid.IntRange(2, 14).Draw(rt, "edges")
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		keys := make([]string, n)
 		for i := 0; i < n; i++ {
 			keys[i] = fmt.Sprintf("n%d", i)
@@ -325,11 +322,8 @@ func TestCyclicDiff_Rapid(t *testing.T) {
 		for e := 0; e < nEdges; e++ {
 			u := rapid.IntRange(0, n-1).Draw(rt, fmt.Sprintf("u%d", e))
 			v := rapid.IntRange(0, n-1).Draw(rt, fmt.Sprintf("v%d", e))
-			if err := g.AddEdge(keys[u], keys[v], 1.0); err != nil {
+			if err := g.AddEdgeLabeled(keys[u], keys[v], 1.0, "K"); err != nil {
 				rt.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(keys[u], keys[v], "K"); err != nil {
-				t.Fatal(err)
 			}
 		}
 

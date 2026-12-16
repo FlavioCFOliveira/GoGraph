@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // Regression tests for rmp #2740.
@@ -228,7 +227,7 @@ func TestPlanBuildGroupPanickingLeaderReleasesWaiters(t *testing.T) {
 func TestBuildPlanCacheEntryRoutesThroughTheGroup(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"
@@ -256,7 +255,7 @@ func TestBuildPlanCacheEntryRoutesThroughTheGroup(t *testing.T) {
 func TestConcurrentFirstExecutionsAgree(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 20 {
 		id := string(rune('a' + i))
 		if err := g.AddNode(id); err != nil {
@@ -338,7 +337,7 @@ func (e errSentinel) Error() string { return string(e) }
 func TestBuildPlanCacheEntryDoesNotAdoptABuildFromBeforeAClear(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"

@@ -1,5 +1,7 @@
 # Restoring the MVCC clock on recovery — specification
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records a design of the in-memory engine and the snapshot + WAL recovery (`lpg.Graph.RestoreMVCCClock`, `store/recovery/recovery.go`), which sprint 382 removed (D642). It does not describe the current code. The paged engine restores its clock from the CHECKPOINT record's `maxCommitTS` and the WAL tail: [`storage-format-v1.md`](storage-format-v1.md) §14.6 and §15.7.
+
 rmp #2309 (MVCC C3). Status: **implemented.** This document began as the Specify
 step; it records what was verified against the code rather than assumed, settles the
 on-disk compatibility question, and subdivides the work.

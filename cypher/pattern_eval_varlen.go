@@ -71,12 +71,14 @@ package cypher
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // varLenCtxStride is how many charged slots pass between two cancellation
@@ -108,6 +110,14 @@ type varLenSearch struct {
 	// zero.
 	late          bool
 	remainingLate []bool
+
+	// The paged engine's seam and the search's statement memory account (task
+	// 3454, pattern_eval_varlen_paged.go) are passed beside the search, never
+	// held by it: both leak to the heap (an interface seam, and an account that
+	// Bind points at the statement tracker), and Go's escape analysis does not
+	// tell fields apart, so a search holding either drags its steps and its row
+	// along — the pattern matcher's step slice then allocated on every
+	// evaluation, on the old engine too (rmp #3341 gate, found by rmp #3483).
 }
 
 // accepts reports whether the hop may end on id. It is a function of the node
@@ -158,15 +168,12 @@ func hopDirection(rel *ast.RelationshipPattern) ast.RelDirection {
 	return rel.Direction
 }
 
-// beginEval opens a top-level evaluation: the per-row traversal budget and the
-// incoming-slot cache belong to one evaluation of one row. A nested evaluation —
+// beginEval opens a top-level evaluation: the per-row traversal budget belongs
+// to one evaluation of one row. A nested evaluation —
 // a pattern inside a comprehension's WHERE or projection — shares its caller's.
 func (pe *patternEvaluator) beginEval() {
 	if pe.evalNesting == 0 {
 		pe.varLenRowTraversals = 0
-		if pe.incomingCache != nil {
-			clear(pe.incomingCache)
-		}
 	}
 	pe.evalNesting++
 }
@@ -201,83 +208,6 @@ func (pe *patternEvaluator) frameBuffer() []candidateHop {
 	return pe.varLenBufs[pe.varLenFrame][:0]
 }
 
-// incomingSlotsOf returns every adjacency slot pointing at id, self-loops
-// included, memoised for the current top-level evaluation. The slots into a node
-// are a function of the snapshot and the node alone, so the cache is exact; it is
-// what keeps an incoming search from re-reading a node's sources at every visit.
-func (pe *patternEvaluator) incomingSlotsOf(ctx context.Context, id graph.NodeID) ([]incomingSlot, error) {
-	if hits, ok := pe.incomingCache[id]; ok {
-		return hits, nil
-	}
-	hits, err := pe.scanIncoming(ctx, id, true, true, nil)
-	if err != nil {
-		return nil, err
-	}
-	if pe.incomingCache == nil {
-		pe.incomingCache = make(map[graph.NodeID][]incomingSlot)
-	}
-	pe.incomingCache[id] = hits
-	return hits, nil
-}
-
-// varLenCandidates appends to buf every relationship slot the hop s may cross
-// from cur in direction dir: of an accepted type, per slot as well as per pair,
-// carrying the hop's relationship property map (rmp #2908), and not already on
-// used. An undirected hop reads a self-loop once, from the outgoing
-// leg, as [patternEvaluator.enumerateSteps] does. Every slot read is charged.
-func (pe *patternEvaluator) varLenCandidates(ctx context.Context, cur graph.NodeID, s step, dir ast.RelDirection, used relPath, buf []candidateHop) ([]candidateHop, error) {
-	rel := s.rel
-	mapper := pe.g.AdjList().Mapper()
-	curKey, ok := mapper.Resolve(cur)
-	if !ok {
-		return buf, nil
-	}
-	if dir != ast.RelDirectionIncoming {
-		view := pe.g.EntryView(cur)
-		if err := pe.chargeVarLen(ctx, len(view.Neighbours)); err != nil {
-			return buf, err
-		}
-		for i, dstID := range view.Neighbours {
-			inst := relInstance{src: cur, slot: i}
-			if relUsed(used, inst) {
-				continue
-			}
-			dstKey, ok := mapper.Resolve(dstID)
-			if !ok {
-				continue
-			}
-			handle := handleAt(view.Handles, i)
-			if !pe.edgeMatchesRel(cur, dstID, curKey, dstKey, handle, cellAt(view.Labels, i), rel) || !pe.slotQualifies(cur, dstID, curKey, dstKey, handle, s) {
-				continue
-			}
-			buf = append(buf, candidateHop{srcID: cur, dstID: dstID, srcKey: curKey, dstKey: dstKey, handle: handle, slot: i, forward: true})
-		}
-	}
-	if dir != ast.RelDirectionOutgoing {
-		hits, err := pe.incomingSlotsOf(ctx, cur)
-		if err != nil {
-			return buf, err
-		}
-		if err := pe.chargeVarLen(ctx, len(hits)); err != nil {
-			return buf, err
-		}
-		for _, h := range hits {
-			if h.id == cur && dir != ast.RelDirectionIncoming {
-				continue // an undirected hop has read this self-loop outgoing
-			}
-			inst := relInstance{src: h.id, slot: h.slot}
-			if relUsed(used, inst) {
-				continue
-			}
-			if !pe.edgeMatchesRel(h.id, cur, h.key, curKey, h.handle, h.cell, rel) || !pe.slotQualifies(h.id, cur, h.key, curKey, h.handle, s) {
-				continue
-			}
-			buf = append(buf, candidateHop{srcID: h.id, dstID: cur, srcKey: h.key, dstKey: curKey, handle: h.handle, slot: h.slot, forward: false})
-		}
-	}
-	return buf, nil
-}
-
 // matchVarLen evaluates the variable-length hop s from srcID and, on each path
 // that satisfies it, the remaining steps; it reports whether any complete match
 // exists. used carries the relationships of the hops before it and receives the
@@ -292,6 +222,11 @@ func (pe *patternEvaluator) matchVarLen(ctx context.Context, srcID graph.NodeID,
 		return pe.matchSteps(ctx, end, remaining, row, next)
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID}
+	var mem memtrack.Local
+	ps := pe.bindVarLenMemory(ctx, &mem)
+	if ps != nil {
+		defer mem.Close()
+	}
 	target, bound, ok := pe.boundEndID(s.node, row)
 	if bound && !ok {
 		return false, nil
@@ -312,18 +247,18 @@ func (pe *patternEvaluator) matchVarLen(ctx context.Context, srcID graph.NodeID,
 			// an undirected one is not (a — b — a crosses one relationship twice).
 			cycle := minDepth == 1 && vs.accepts(pe, from)
 			directed := vs.dir == ast.RelDirectionOutgoing || vs.dir == ast.RelDirectionIncoming
-			found, err := pe.varLenReach(ctx, &vs, from, cycle && directed)
+			found, err := pe.varLenReach(ctx, &vs, ps, &mem, from, cycle && directed)
 			if err != nil || found || !cycle || directed {
 				return found, err
 			}
 			vs.onlyStart = true
 		}
 	}
-	return pe.varLenExists(ctx, &vs, from, 0, ensureRelPath(used))
+	return pe.varLenExists(ctx, &vs, &mem, from, 0, ensureRelPath(used))
 }
 
 // varLenExists is the exact existential search from cur at depth hops.
-func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, cur graph.NodeID, depth int64, used relPath) (bool, error) {
+func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, mem *memtrack.Local, cur graph.NodeID, depth int64, used relPath) (bool, error) {
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		if ok, err := pe.matchSteps(ctx, cur, vs.remaining, vs.row, used); err != nil || ok {
 			return ok, err
@@ -332,15 +267,15 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 	if depth >= vs.maxDepth {
 		return false, nil
 	}
-	cands, err := pe.varLenCandidates(ctx, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return false, err
 	}
 	pe.varLenFrame++
-	defer func() { pe.varLenFrame-- }()
+	defer pe.leaveVarLenFrame(mem, len(cands))
 	for _, c := range cands {
-		found, err := pe.varLenExists(ctx, vs, c.traversalDst(), depth+1, pushRel(used, c.instance()))
+		found, err := pe.varLenExists(ctx, vs, mem, c.traversalDst(), depth+1, pushRel(used, c.instance()))
 		if err != nil || found {
 			return found, err
 		}
@@ -348,75 +283,79 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 	return false, nil
 }
 
-// varLenReach is the reachability fast path (see the file comment): a
-// node-visited breadth-first search from `from`, exact for every end node other
-// than from when the hop is the whole pattern and min ≤ 1. from itself is
-// accepted at depth 0, that is when min is 0, and — when cycle is set, which the
-// caller does only for a DIRECTED hop — at depth d + 1 when a node dequeued at
-// depth d < max carries a qualifying relationship back to from: the shortest path
-// from → … → u followed by u → from is a simple cycle, which repeats no
-// relationship, and its length d + 1 ≥ 1 ≥ min.
-func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, from graph.NodeID, cycle bool) (bool, error) {
-	frontier := []patBFSNode{{id: from, depth: 0}}
+// varLenReach is the reachability fast path: the
+// node-visited BFS from from, exact under the conditions the file comment of
+// pattern_eval_varlen.go states. With cycle set (a directed hop), from is also
+// accepted when a node dequeued at depth d < max carries a qualifying
+// relationship back to it.
+func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
+	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel)
+	if err != nil {
+		return false, err
+	}
+	charge := func(n int64) error {
+		if err := mem.Grow(n); err != nil {
+			return fmt.Errorf("cypher: variable-length pattern memory: %w", err)
+		}
+		return nil
+	}
+	if err := charge(patBFSNodeBytes + visitedEntryBytes); err != nil {
+		return false, err
+	}
+	queue := []patBFSNode{{id: from, depth: 0}}
 	visited := map[graph.NodeID]struct{}{from: {}}
-	mapper := pe.g.AdjList().Mapper()
-	fromKey, fromOK := mapper.Resolve(from)
-	for len(frontier) > 0 {
+	tc := ps.PagedKernel().RelTraversalCursor()
+	defer tc.Close()
+	snap := ps.PagedSnapshot()
+	hopDir := pagedHopDirection(vs.dir)
+	for head := 0; head < len(queue); head++ {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		cur := frontier[0]
-		frontier = frontier[1:]
+		cur := queue[head]
 		if cur.depth >= vs.minDepth && vs.accepts(pe, cur.id) {
 			return true, nil
 		}
-		if cur.depth >= vs.maxDepth {
+		if cur.depth >= vs.maxDepth || !fillable {
 			continue
 		}
-		curKey, resolved := mapper.Resolve(cur.id)
-		if !resolved {
-			continue
+		tc.Init(ctx, snap, uint64(cur.id), hopDir, types)
+		for tc.Next() {
+			nb := graph.NodeID(tc.Other())
+			if !cycle || nb != from {
+				if _, seen := visited[nb]; seen {
+					continue
+				}
+			}
+			if vs.s.props != nil {
+				ok, err := pagedRelPropsMatch(ctx, ps, tc.RelID(), vs.s.props)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					continue
+				}
+			}
+			if cycle && nb == from {
+				return true, nil // the shortest from → cur path closed by this arc is a simple cycle
+			}
+			if err := charge(patBFSNodeBytes + visitedEntryBytes); err != nil {
+				return false, err
+			}
+			visited[nb] = struct{}{}
+			queue = append(queue, patBFSNode{id: nb, depth: cur.depth + 1})
 		}
-		if cycle && fromOK && pe.closesCycle(cur.id, from, curKey, fromKey, vs) {
-			return true, nil
-		}
-		if err := pe.bfsExpandStep(ctx, mapper, cur.id, curKey, vs.s, vs.dir, visited, &frontier, cur.depth); err != nil {
-			return false, err
+		if err := tc.Err(); err != nil {
+			return false, fmt.Errorf("cypher: paged traversal of node %d: %w", cur.id, err)
 		}
 	}
 	return false, nil
 }
 
-// closesCycle reports whether the node cur (keyed curKey) carries a relationship
-// the hop may cross back to the start node from (keyed fromKey), in the hop's
-// direction.
-func (pe *patternEvaluator) closesCycle(cur, from graph.NodeID, curKey, fromKey string, vs *varLenSearch) bool {
-	if vs.dir == ast.RelDirectionIncoming {
-		return pe.pairQualifies(from, cur, fromKey, curKey, vs.s)
-	}
-	return pe.pairQualifies(cur, from, curKey, fromKey, vs.s)
-}
-
-// pairQualifies reports whether the stored pair srcID → dstID carries at least
-// one relationship the hop s may cross: a slot whose own type
-// ([patternEvaluator.edgeMatchesRel], rmp #3310) and, when the hop declares one,
-// whose own properties (rmp #2908) qualify, because parallel relationships may
-// differ in both.
-func (pe *patternEvaluator) pairQualifies(srcID, dstID graph.NodeID, srcKey, dstKey string, s step) bool {
-	view := pe.g.EntryView(srcID)
-	for i, nb := range view.Neighbours {
-		if nb != dstID {
-			continue
-		}
-		handle := handleAt(view.Handles, i)
-		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) {
-			continue
-		}
-		if s.props == nil || pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
-			return true
-		}
-	}
-	return false
+// patBFSNode is a frontier element of the reachability BFS.
+type patBFSNode struct {
+	id    graph.NodeID
+	depth int64
 }
 
 // enumerateVarLen is [patternEvaluator.enumerateSteps] for a variable-length hop:
@@ -435,7 +374,7 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 		}
 		out := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			out.Set(*s.node.Variable, nodeValueForID(pe.g, end))
+			out.Set(*s.node.Variable, pe.varLenNodeValue(end))
 		}
 		if late {
 			// The maps read the end node the walk has just found (the list itself
@@ -453,7 +392,11 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID,
 		late: late, remainingLate: remainingLate}
-	return pe.varLenEnum(ctx, &vs, s, srcID, 0, ensureRelPath(used), nil, cb)
+	var mem memtrack.Local
+	if pe.bindVarLenMemory(ctx, &mem) != nil {
+		defer mem.Close()
+	}
+	return pe.varLenEnum(ctx, &vs, &mem, s, srcID, 0, ensureRelPath(used), nil, cb)
 }
 
 // varLenEnum is the exact enumerating search from cur at depth hops; hops is the
@@ -465,16 +408,16 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 // leaks its pattern pointers, and a pointer loaded from *vs leaking would make
 // escape analysis — which does not tell struct fields apart — leak vs.remaining,
 // and with it move every caller's step slice to the heap.
-func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s step, cur graph.NodeID, depth int64, used relPath, hops []candidateHop, cb func(expr.RowContext) error) error {
+func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, mem *memtrack.Local, s step, cur graph.NodeID, depth int64, used relPath, hops []candidateHop, cb func(expr.RowContext) error) error {
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		next := cloneRow(vs.row)
 		if n := vs.s.node; n != nil && n.Variable != nil {
-			next.Set(*n.Variable, nodeValueForID(pe.g, cur))
+			next.Set(*n.Variable, pe.varLenNodeValue(cur))
 		}
 		if r := vs.s.rel; r.Variable != nil {
 			rels := make(expr.ListValue, len(hops))
 			for i, h := range hops {
-				rels[i] = relValueFromHop(pe.g, h, r)
+				rels[i] = pe.varLenRelValue(h, r)
 			}
 			next.Set(*r.Variable, rels)
 		}
@@ -494,15 +437,15 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s 
 	if depth >= vs.maxDepth {
 		return nil
 	}
-	cands, err := pe.varLenCandidates(ctx, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return err
 	}
 	pe.varLenFrame++
-	defer func() { pe.varLenFrame-- }()
+	defer pe.leaveVarLenFrame(mem, len(cands))
 	for _, c := range cands {
-		if err := pe.varLenEnum(ctx, vs, s, c.traversalDst(), depth+1, pushRel(used, c.instance()), append(hops, c), cb); err != nil {
+		if err := pe.varLenEnum(ctx, vs, mem, s, c.traversalDst(), depth+1, pushRel(used, c.instance()), append(hops, c), cb); err != nil {
 			return err
 		}
 	}
@@ -522,8 +465,9 @@ func (pe *patternEvaluator) lateVarLenQualifies(ctx context.Context, s step, cur
 	}
 	if rs.props != nil {
 		for _, h := range hops {
-			if !pe.slotPropsMatch(h.srcID, h.dstID, h.srcKey, h.dstKey, h.handle, rs.props) {
-				return false, nil
+			ok, err := pe.varLenPropsMatch(ctx, h, rs.props)
+			if err != nil || !ok {
+				return false, err
 			}
 		}
 	}
@@ -556,12 +500,16 @@ func (pe *patternEvaluator) walkBoundRelList(ctx context.Context, srcID graph.No
 	dir := hopDirection(s.rel)
 	cur := srcID
 	used = ensureRelPath(used)
+	var mem memtrack.Local
+	if pe.bindVarLenMemory(ctx, &mem) != nil {
+		defer mem.Close()
+	}
 	for _, item := range list {
 		rv, ok := item.(expr.RelationshipValue)
 		if !ok {
 			return 0, used, false, nil
 		}
-		cands, err := pe.varLenCandidates(ctx, cur, s, dir, used, pe.frameBuffer())
+		cands, err := pe.hopCandidates(ctx, &mem, cur, s, dir, used, pe.frameBuffer())
 		pe.varLenBufs[pe.varLenFrame] = cands
 		if err != nil {
 			return 0, used, false, err
@@ -575,6 +523,7 @@ func (pe *patternEvaluator) walkBoundRelList(ctx context.Context, srcID graph.No
 				break
 			}
 		}
+		pe.releaseVarLenCandidates(&mem, len(cands))
 		if !matched {
 			return 0, used, false, nil
 		}
@@ -583,81 +532,4 @@ func (pe *patternEvaluator) walkBoundRelList(ctx context.Context, srcID graph.No
 		return 0, used, false, nil
 	}
 	return cur, used, true, nil
-}
-
-// bfsExpandStep appends unvisited neighbours reachable in direction dir from
-// (curID, curKey) to frontier, respecting the hop's type filter and relationship
-// property map. The node-visited search stays exact under a property map: it
-// explores the subgraph of the relationships the hop may cross, and the
-// shortest-walk argument of the file comment holds in any subgraph.
-func (pe *patternEvaluator) bfsExpandStep(ctx context.Context, mapper *graph.Mapper[string], curID graph.NodeID, curKey string, s step, dir ast.RelDirection, visited map[graph.NodeID]struct{}, frontier *[]patBFSNode, depth int64) error {
-	switch dir {
-	case ast.RelDirectionOutgoing:
-		pe.bfsExpandOutgoing(mapper, curID, curKey, s, visited, frontier, depth)
-		return nil
-	case ast.RelDirectionIncoming:
-		return pe.bfsExpandIncoming(ctx, curID, curKey, s, visited, frontier, depth)
-	default: // undirected
-		pe.bfsExpandOutgoing(mapper, curID, curKey, s, visited, frontier, depth)
-		return pe.bfsExpandIncoming(ctx, curID, curKey, s, visited, frontier, depth)
-	}
-}
-
-// bfsExpandOutgoing appends unvisited forward neighbours of curID to frontier.
-// With a relationship property map each slot is tested on its own, and a
-// neighbour is reached through the first slot that qualifies (rmp #2908).
-func (pe *patternEvaluator) bfsExpandOutgoing(mapper *graph.Mapper[string], curID graph.NodeID, curKey string, s step, visited map[graph.NodeID]struct{}, frontier *[]patBFSNode, depth int64) {
-	view := pe.g.EntryView(curID)
-	for i, nbID := range view.Neighbours {
-		if _, seen := visited[nbID]; seen {
-			continue
-		}
-		nbKey, nbOK := mapper.Resolve(nbID)
-		if !nbOK {
-			continue
-		}
-		handle := handleAt(view.Handles, i)
-		if !pe.edgeMatchesRel(curID, nbID, curKey, nbKey, handle, cellAt(view.Labels, i), s.rel) {
-			continue
-		}
-		if s.props != nil && !pe.slotQualifies(curID, nbID, curKey, nbKey, handle, s) {
-			continue
-		}
-		visited[nbID] = struct{}{}
-		*frontier = append(*frontier, patBFSNode{id: nbID, depth: depth + 1})
-	}
-}
-
-// patBFSNode is a frontier element for the variable-length pattern BFS.
-type patBFSNode struct {
-	id    graph.NodeID
-	depth int64
-}
-
-// bfsExpandIncoming appends reverse-direction neighbours to frontier for BFS.
-// The sources are found by [patternEvaluator.scanIncoming], which skips visited
-// nodes, and their edge type is tested only after it has returned. An untyped hop without a relationship property map reads only
-// the first slot of each source, which decides; a typed hop, or one with a
-// property map, reads every slot and tests each on its own, because parallel
-// relationships may differ in type (rmp #3310) and in properties (rmp #2908).
-func (pe *patternEvaluator) bfsExpandIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, visited map[graph.NodeID]struct{}, frontier *[]patBFSNode, depth int64) error {
-	everySlot := s.props != nil || (s.rel != nil && len(s.rel.Types) > 0)
-	hits, err := pe.scanIncoming(ctx, dstID, true, everySlot, visited)
-	if err != nil {
-		return err
-	}
-	for _, hit := range hits {
-		if _, seen := visited[hit.id]; seen {
-			continue // an earlier slot of the same source already qualified
-		}
-		if !pe.edgeMatchesRel(hit.id, dstID, hit.key, dstKey, hit.handle, hit.cell, s.rel) {
-			continue
-		}
-		if s.props != nil && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {
-			continue
-		}
-		visited[hit.id] = struct{}{}
-		*frontier = append(*frontier, patBFSNode{id: hit.id, depth: depth + 1})
-	}
-	return nil
 }

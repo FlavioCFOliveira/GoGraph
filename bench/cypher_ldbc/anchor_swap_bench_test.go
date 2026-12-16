@@ -31,9 +31,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -56,8 +56,8 @@ const anchorSwapBenchQuery = "MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b
 
 // buildAnchorSwapBenchGraph seeds the adversarial hub graph via the lpg API. The
 // engine recomputes an exact count-store from it at construction.
-func buildAnchorSwapBenchGraph() *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func buildAnchorSwapBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	_ = g.AddNode("hub")
 	_ = g.SetNodeLabel("hub", "Hub")
 	_ = g.SetNodeProperty("hub", "tag", lpg.Int64Value(0))
@@ -78,7 +78,6 @@ func buildAnchorSwapBenchGraph() *lpg.Graph[string, float64] {
 		_ = g.SetNodeProperty(k, "i", lpg.Int64Value(int64(i)))
 	}
 	_ = g.AddEdgeLabeled("leaf0", "hub", 1.0, "R")
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 
@@ -86,7 +85,7 @@ func buildAnchorSwapBenchGraph() *lpg.Graph[string, float64] {
 // or disabled, on a freshly-seeded graph.
 func benchAnchorSwap(b *testing.B, enabled bool) {
 	b.Helper()
-	g := buildAnchorSwapBenchGraph()
+	g := buildAnchorSwapBenchGraph(b)
 	engine := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 		DisableAnchorSwap: !enabled,
 		MaxResultRows:     cypher.MaxResultRowsUnlimited,
@@ -127,7 +126,7 @@ func BenchmarkAnchorSwapHub_Written(b *testing.B) {
 // layer: it confirms the benchmark query returns the identical (single) row under
 // both plans, so the benchmark compares like with like.
 func TestAnchorSwapBench_ResultsMatch(t *testing.T) {
-	g := buildAnchorSwapBenchGraph()
+	g := buildAnchorSwapBenchGraph(t)
 	on := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cypher.MaxResultRowsUnlimited})
 	off := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true, MaxResultRows: cypher.MaxResultRowsUnlimited})
 	count := func(e *cypher.Engine) int {

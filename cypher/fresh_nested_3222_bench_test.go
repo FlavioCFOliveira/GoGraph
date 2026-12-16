@@ -10,13 +10,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func BenchmarkWriteOverCollectedList_3222(b *testing.B) {
 	const nodes = 2000
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	ctx := context.Background()
 	setup, err := eng.RunInTxAny(ctx, "UNWIND range(1, $n) AS i CREATE (:B {i: i})", map[string]any{"n": nodes})
 	if err != nil {

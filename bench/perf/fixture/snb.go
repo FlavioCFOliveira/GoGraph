@@ -5,7 +5,6 @@ import (
 	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
 )
 
 // The ldbc-snb generator (GenLDBCSNB) extends the ldbc fixture with the
@@ -83,7 +82,7 @@ var (
 
 // snbRecords generates an ldbc-snb fixture: the ldbc records of s, extended
 // as the generator's documentation states.
-func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
+func snbRecords(s Spec) ([]Node, []Edge) {
 	nodes, edges := ldbcRecords(s)
 	r := rand.New(rand.NewPCG(s.Seed, 0x534E420000000000)) //nolint:gosec // G404: pinned PRNG for benchmark determinism
 	persons, cities, companies := s.Nodes, ldbcCities(s.Nodes), max(1, s.Nodes/20)
@@ -91,8 +90,8 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 	str, i64 := lpg.StringValue, lpg.Int64Value
 	itoa := strconv.Itoa
 	person := func(i int) string { return "person:" + itoa(i) }
-	edge := func(src, dst, typ string, props map[string]lpg.PropertyValue) bulkimport.Edge[float64] {
-		return bulkimport.Edge[float64]{Src: src, Dst: dst, Type: typ, Properties: props}
+	edge := func(src, dst, typ string, props map[string]lpg.PropertyValue) Edge {
+		return Edge{Src: src, Dst: dst, Type: typ, Properties: props}
 	}
 
 	// Person attributes. ldbcRecords appends cities, companies, then persons.
@@ -107,7 +106,7 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 	}
 
 	for i := range sh.Countries {
-		nodes = append(nodes, bulkimport.Node{Key: "country:" + itoa(i), Labels: []string{"Country"},
+		nodes = append(nodes, Node{Key: "country:" + itoa(i), Labels: []string{"Country"},
 			Properties: map[string]lpg.PropertyValue{"id": i64(int64(i)), "name": str("country-" + itoa(i))}})
 	}
 	for i := range cities {
@@ -118,13 +117,13 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 	}
 	for i := range sh.Universities {
 		u := "university:" + itoa(i)
-		nodes = append(nodes, bulkimport.Node{Key: u, Labels: []string{"University"},
+		nodes = append(nodes, Node{Key: u, Labels: []string{"University"},
 			Properties: map[string]lpg.PropertyValue{"id": i64(int64(i)), "name": str("university-" + itoa(i))}})
 		edges = append(edges, edge(u, "city:"+itoa(i%cities), "IS_LOCATED_IN", nil))
 	}
 	for i := range sh.TagClasses {
 		tc := "tagclass:" + itoa(i)
-		nodes = append(nodes, bulkimport.Node{Key: tc, Labels: []string{"TagClass"},
+		nodes = append(nodes, Node{Key: tc, Labels: []string{"TagClass"},
 			Properties: map[string]lpg.PropertyValue{"id": i64(int64(i)), "name": str("tagclass-" + itoa(i))}})
 		if i > 0 {
 			edges = append(edges, edge(tc, "tagclass:"+itoa((i-1)/2), "IS_SUBCLASS_OF", nil))
@@ -132,7 +131,7 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 	}
 	tag := func(i int) string { return "tag:" + itoa(i) }
 	for i := range sh.Tags {
-		nodes = append(nodes, bulkimport.Node{Key: tag(i), Labels: []string{"Tag"},
+		nodes = append(nodes, Node{Key: tag(i), Labels: []string{"Tag"},
 			Properties: map[string]lpg.PropertyValue{"id": i64(int64(i)), "name": str("tag-" + itoa(i))}})
 		edges = append(edges, edge(tag(i), "tagclass:"+itoa(i%sh.TagClasses), "HAS_TYPE", nil))
 	}
@@ -165,7 +164,7 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 	// Forums and memberships.
 	forum := func(i int) string { return "forum:" + itoa(i) }
 	for i := range sh.Forums {
-		nodes = append(nodes, bulkimport.Node{Key: forum(i), Labels: []string{"Forum"},
+		nodes = append(nodes, Node{Key: forum(i), Labels: []string{"Forum"},
 			Properties: map[string]lpg.PropertyValue{"id": i64(int64(i)), "title": str("forum-" + itoa(i)),
 				"creationDate": i64(SNBStartMillis + int64(r.IntN(30))*dayMillis)}})
 	}
@@ -190,7 +189,7 @@ func snbRecords(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64]) {
 		props["id"] = i64(nextID)
 		props["creationDate"] = i64(created)
 		nextID++
-		nodes = append(nodes, bulkimport.Node{Key: key, Labels: []string{label, "Message"}, Properties: props})
+		nodes = append(nodes, Node{Key: key, Labels: []string{label, "Message"}, Properties: props})
 		edges = append(edges,
 			edge(key, creator, "HAS_CREATOR", nil),
 			edge(key, "country:"+itoa(r.IntN(sh.Countries)), "IS_LOCATED_IN", nil))

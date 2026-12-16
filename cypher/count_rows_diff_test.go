@@ -20,8 +20,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildCountRowsGraph makes a small graph with typed relationships and one node
@@ -29,7 +29,7 @@ import (
 // a genuine null-bearing row.
 func buildCountRowsGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const n = 12
 	for i := 0; i < n; i++ {
 		if err := g.AddNode(fmt.Sprintf("u%d", i)); err != nil {
@@ -226,7 +226,7 @@ func TestCountRows_PlanShowsItsChild(t *testing.T) {
 // query aliased AS c was correct throughout. Both forms are asserted so a
 // regression cannot hide behind the non-colliding one.
 func TestCountRows_AliasShadowingAPatternVariable(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ctx := context.Background()
 	for _, w := range []string{

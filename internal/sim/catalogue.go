@@ -157,16 +157,9 @@ func DefaultRegistry() (*Registry, error) {
 		durableCommitCrashScenario(),
 		checkpointTeardownScenario(),
 		readTxIsolationScenario(),
-		csrfilePublishFaultScenario(),
-		walCorruptionFailStopScenario(),
-		checkpointDirFsyncFaultScenario(),
-		ioRoundTripFaultScenario(),
 		productionProfileScenario(),
 		ddlCheckpointCrashScenario(),
-		checkpointCrashStormScenario(),
-		bulkImportParityScenario(),
 		bulkLoadOracleScenario(),
-		snapshotCorruptionFailStopScenario(),
 		boltAuthSurfaceScenario(),
 		boltCertRotationScenario(),
 		boltTxRegistryScenario(),
@@ -180,7 +173,6 @@ func DefaultRegistry() (*Registry, error) {
 		boltDecodePressureScenario(),
 		boltDecodeSwarmScenario(),
 		generationSwapScenario(),
-		fluentQueryScenario(),
 		typedSchemaScenario(),
 		countStoreScenario(),
 		pageRankRankerScenario(),
@@ -293,18 +285,17 @@ func diskFullScenario() Scenario {
 	}
 }
 
-// crashStormScenario crashes and recovers frequently via the FULL snapshot+WAL
-// path on the SimDisk, stressing the durability/recovery loop. In-loop
-// checkpointing is enabled (#1740): the loop periodically publishes a real
-// self-sufficient snapshot and truncates the WAL prefix, so a crash that follows
-// a checkpoint recovers by reconstructing the graph from the snapshot and
-// replaying only the WAL suffix — exercising [recovery.OpenFS], not just
-// WAL-only replay. The ACID-D durability oracle is asserted after every recovery
-// regardless of which path ran. It is deterministic and replayable.
+// crashStormScenario crashes and recovers the paged store frequently on the
+// SimDisk, stressing the durability/recovery loop. In-loop checkpointing is
+// enabled (#1740): the loop periodically checkpoints, so a crash that follows a
+// checkpoint recovers from the data files plus the redo of the WAL after it,
+// not only by redoing the whole WAL. The ACID-D durability oracle is asserted
+// after every recovery regardless of which path ran. It is deterministic and
+// replayable.
 func crashStormScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioCrashStorm,
-		Description: "frequent crash+recovery via the full snapshot+WAL path with in-loop checkpoints (durability stress)",
+		Description: "frequent crash+recovery via checkpoint + redo with in-loop checkpoints (durability stress)",
 		Mode:        ModeDeterministic,
 		DefaultSeed: 0xC4A5,
 		MaxTicks:    600,
@@ -313,8 +304,8 @@ func crashStormScenario() Scenario {
 		// crash/recovery cycles into the budget.
 		Crash: CrashConfig{Enabled: true, CrashProb: 1.0 / 60.0, StabilityWindow: 25},
 		// Checkpoint frequently (well inside the crash stability window) so most
-		// crashes are preceded by at least one snapshot+WAL-truncate, driving the
-		// full snapshot+WAL recovery path on the in-memory disk.
+		// crashes are preceded by at least one checkpoint, driving the checkpoint
+		// + redo recovery path on the in-memory disk.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 30},
 	}
 }

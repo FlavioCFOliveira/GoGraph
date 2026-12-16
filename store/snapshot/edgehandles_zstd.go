@@ -34,7 +34,7 @@ const edgeHandlesMaxPayload uint64 = 1 << 40
 // (24 bytes), a label count and a property count (4 bytes each).
 const edgeHandlesMinRecordLen = 32
 
-// edgeHandlesEncoders pools zstd encoders for [WriteEdgeHandles]. An encoder
+// edgeHandlesEncoders pools zstd encoders for the deleted WriteEdgeHandles. An encoder
 // is used by one goroutine between a get and a put; the pool itself is safe for
 // concurrent use. Encoder concurrency 1 disables asynchronous compression, so a
 // pooled encoder owns no goroutine and dropping it from the pool leaks nothing.
@@ -219,17 +219,4 @@ func (p *edgeHandlesPayload) release() {
 		p.dec = nil
 	}
 	p.r, p.groups, p.labels, p.keys, p.scratch = nil, nil, nil, nil, nil
-}
-
-// byteCountWriter counts the bytes written through it to w.
-type byteCountWriter struct {
-	w io.Writer
-	n int64
-}
-
-// Write writes p to w and counts what w accepted.
-func (c *byteCountWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
 }

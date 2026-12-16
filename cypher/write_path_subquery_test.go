@@ -52,8 +52,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // wpsBaseSID is the first sid handed to the fixture's :P nodes. Large and
@@ -69,7 +68,7 @@ const wpsNodes = 4
 // under test or by an explicit setup — never by the fixture.
 func newWPSFixture(t *testing.T, n int) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	for i := range n {
 		if _, err := e.RunAny(context.Background(), fmt.Sprintf(`CREATE (:P {sid:%d})`, wpsBaseSID+i), nil); err != nil {
@@ -479,7 +478,7 @@ func TestWritePathSubquery_AdjacencyRewriteAgrees(t *testing.T) {
 	}
 	arm := func(t *testing.T, disable bool, setup, q string) []string {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		e := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAdjacencyCountRewrites: disable})
 		for i := range wpsNodes {
 			if _, err := e.RunAny(context.Background(), fmt.Sprintf(`CREATE (:P {sid:%d})`, wpsBaseSID+i), nil); err != nil {

@@ -407,7 +407,13 @@ func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, label
 		e := labelCardinalityEstimate(labelSrc, n.Label)
 		return componentCost{drain: e, rows: e}, true, nil
 	case *ir.AllNodesScan:
+		// A negative total is an unknown count (a declined paged counter,
+		// [liveNodeTotal]): the fallback tag makes the trustworthiness veto keep
+		// the written order.
 		e := estimate{rows: float64(totalNodes), source: estExact}
+		if totalNodes < 0 {
+			e = estimate{source: estFallback}
+		}
 		return componentCost{drain: e, rows: e}, true, nil
 	case *ir.Selection:
 		scan, ok := reorderFilteredScan(n)
@@ -626,6 +632,7 @@ func reorderStatsFreshness(src statsSource, label, prop string, pop labelPopulat
 	if !ok {
 		return estimate{rows: e.rows, source: estFallback}
 	}
+	pop.durable = durableStats(src)
 	if !statsSnapshotFresh(st, pop) {
 		return estimate{rows: e.rows, source: estFallback}
 	}

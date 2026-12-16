@@ -13,8 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runQuery is a one-line helper that funnels Run(ctx, query, nil) for tests
@@ -40,7 +39,7 @@ func runQuery(t *testing.T, eng *cypher.Engine, query string) error {
 // undefined variable returns a *sema.SemanticError tagged
 // SyntaxError.UndefinedVariable, BEFORE plan execution begins.
 func TestEngine_SemaUndefinedVariable(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "RETURN x")
 	if err == nil {
@@ -62,7 +61,7 @@ func TestEngine_SemaUndefinedVariable(t *testing.T) {
 // RETURN n` — the undefined variable appears in a WHERE expression rather
 // than the projection list.
 func TestEngine_SemaUndefinedVariableInWhere(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (n) WHERE m.k = 1 RETURN n")
 	if err == nil {
@@ -84,7 +83,7 @@ func TestEngine_SemaUndefinedVariableInWhere(t *testing.T) {
 // TestEngine_SemaVariableTypeConflict_NodeFromRel covers the TCK Match1 §7
 // pattern: a relationship variable is reused as a node in a later MATCH.
 func TestEngine_SemaVariableTypeConflict_NodeFromRel(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (a)-[r]-(b) MATCH (r) RETURN r")
 	if err == nil {
@@ -102,7 +101,7 @@ func TestEngine_SemaVariableTypeConflict_NodeFromRel(t *testing.T) {
 // TestEngine_SemaVariableTypeConflict_RelFromNode covers the inverse: a
 // node variable is reused as a relationship.
 func TestEngine_SemaVariableTypeConflict_RelFromNode(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (r) MATCH (a)-[r]-(b) RETURN a")
 	if err == nil {
@@ -127,7 +126,7 @@ func TestEngine_SemaVariableTypeConflict_RelFromNode(t *testing.T) {
 // pipeline always wraps its errors with "cypher: build plan:" so any
 // occurrence of that string indicates the fast-path was bypassed.
 func TestEngine_SemaFastPath_SkipsPlanBuild(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "RETURN nonexistent")
 	if err == nil {
@@ -151,7 +150,7 @@ func TestEngine_SemaFastPath_SkipsPlanBuild(t *testing.T) {
 // semantically-invalid query returns an error identical in type and code
 // to the first — proving the sema verdict is cached alongside the plan.
 func TestEngine_SemaCached(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	const query = "RETURN missing"
 
 	first := runQuery(t, eng, query)
@@ -204,7 +203,7 @@ func TestEngine_SemaCleanValidQueries(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			err := runQuery(t, eng, tc.query)
 			var se *sema.SemanticError
 			if errors.As(err, &se) {
@@ -219,7 +218,7 @@ func TestEngine_SemaCleanValidQueries(t *testing.T) {
 // TestEngine_SemaRedeclarationPathConflict covers re-using a node
 // variable as a path-pattern path variable.
 func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (p) MATCH p = (a)-[r]-(b) RETURN p")
 	if err == nil {
@@ -238,7 +237,7 @@ func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
 // the engine's sema error so external callers (Bolt server, REPL) can
 // parse the (Category, SubType) pair from the string.
 func TestEngine_SemaErrorMessagePrefix(t *testing.T) {
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	err := runQuery(t, eng, "RETURN ghost")
 	if err == nil {
 		t.Fatal("expected error, got nil")
