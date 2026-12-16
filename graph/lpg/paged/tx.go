@@ -379,11 +379,35 @@ func (t *Tx[N, W]) MarkCommitting() error {
 // returned with the timestamp, because the commit stands.
 //
 // The transaction ends whatever CommitTS returns.
+//
+// A panic raised while CommitTS runs — the store's metrics backend is called
+// inside the commit path — is recovered, settled as the error at the same
+// step would be, and then re-raised to the caller (sprint 382 D653, the paged
+// analogue of rmp #2727): before the commit timestamp is allocated the
+// transaction is rolled back; once its COMMIT record is durable the commit is
+// published exactly as on success, so it stays visible with its index and
+// count effects and the writer is released; while the record's durability is
+// unknown the store fail-stops, as on a failed group commit. No panic leaves
+// the timestamp unfinished, which would park every later commit and Close.
 func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if t.done {
 		return 0, ErrTxDone
 	}
 	defer t.finish()
+	var (
+		stage = commitChecking
+		ts    uint64
+		lsn   int64
+	)
+	defer func() {
+		if stage == commitPublished {
+			return // nothing left to settle; a panic propagates unchanged
+		}
+		if r := recover(); r != nil {
+			t.settlePanickedCommit(ctx, stage, ts, lsn)
+			panic(r)
+		}
+	}()
 	if err := t.ReadFailure(); err != nil {
 		return 0, errors.Join(fmt.Errorf("%w: %w", ErrReadFailed, err), t.rollback(context.WithoutCancel(ctx)))
 	}
@@ -410,24 +434,63 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if err := g.c.Status.AwaitCommitSlot(ctx, g.c.Clock); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
-	ts := g.c.Clock.AllocateFor(t.info, false)
+	ts = g.c.Clock.AllocateFor(t.info, false)
+	stage = commitLogging
 	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
-	lsn, err := t.utx.LogCommit(ctx, ts, t.walDeltas)
+	var err error
+	lsn, err = t.utx.LogCommit(ctx, ts, t.walDeltas)
 	if err != nil {
+		stage = commitPublished // settled here; a later panic has nothing to settle
 		g.c.Clock.AbandonCommit(t.info, ts)
 		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
 	}
+	stage = commitSyncing
 	if err := g.c.WAL.SyncGroup(lsn); err != nil {
-		g.c.Clock.AbandonCommit(t.info, ts)
-		g.c.Counts.Abandon(&t.deltas)
-		t.prepared = false
+		stage = commitPublished
+		t.abandonUndurable(ts)
 		return 0, g.failStop(fmt.Errorf("commit record not durable: %w", err))
 	}
+	stage = commitDurable
 	if h := g.c.commitHooks; h != nil && h.AfterDurable != nil {
 		h.AfterDurable(txid, ts) // test seam (D591); nil in production
 	}
+	stage = commitPublishing
+	if err := t.publishCommit(txid, ts); err != nil {
+		stage = commitPublished
+		return 0, err
+	}
+	stage = commitPublished
+	return ts, t.applySchema(ctx, ts)
+}
+
+// Stages of [Tx.CommitTS], for settling a panic raised inside it (D653).
+const (
+	commitChecking   = iota // before the commit timestamp: nothing logged
+	commitLogging           // timestamp allocated, COMMIT record being logged
+	commitSyncing           // COMMIT record logged, group commit running
+	commitDurable           // COMMIT record durable, not yet published
+	commitPublishing        // publication under way
+	commitPublished         // published, or settled by an error return
+)
+
+// abandonUndurable finishes the commit timestamp ts unpublished and releases
+// the reserved count deltas: the commit's COMMIT record was logged but its
+// durability failed or is unknown, so the commit is neither published nor
+// rolled back and the caller fail-stops the store.
+func (t *Tx[N, W]) abandonUndurable(ts uint64) {
+	t.g.c.Clock.AbandonCommit(t.info, ts)
+	t.g.c.Counts.Abandon(&t.deltas)
+	t.prepared = false
+}
+
+// publishCommit publishes the durable commit of transaction txid at ts
+// (format §15.4): COMMITTED in the commit-status table, the count deltas in
+// the count store, the clock's frontier; then it releases the undo stream,
+// the waiters it blocked and the writer. A failure fail-stops the store.
+func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
+	g := t.g
 	if err := g.c.Status.Commit(txid, ts); err != nil {
-		return 0, g.failStop(fmt.Errorf("publish commit: %w", err))
+		return g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
 	g.c.Counts.Apply(t.utx.Stream(), ts, &t.deltas)
 	t.prepared = false
@@ -440,9 +503,41 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	g.counters.EndWriter(txid)
 	g.c.Purger.Notify()
 	if rerr != nil {
-		return 0, g.failStop(fmt.Errorf("release stream: %w", rerr))
+		return g.failStop(fmt.Errorf("release stream: %w", rerr))
 	}
-	return ts, t.applySchema(ctx, ts)
+	return nil
+}
+
+// settlePanickedCommit settles a commit that a panic interrupted at stage
+// (D653), as the error return at that step would: the caller re-raises the
+// panic. Before the timestamp, the transaction rolls back. While the COMMIT
+// record is being logged, or while the group commit runs and the record is not
+// yet durable, its fate is unknown — it may become durable with a later round
+// — so the commit is neither published nor rolled back and the store
+// fail-stops, as on a failed group commit. A durable record (the panic struck
+// after the fsync, as a metrics backend called by the group commit's leader
+// can) is published exactly as on success, with its schema changes. A panic
+// inside the publication itself breaks an internal invariant: the store
+// fail-stops.
+func (t *Tx[N, W]) settlePanickedCommit(ctx context.Context, stage int, ts uint64, lsn int64) {
+	g := t.g
+	ctx = context.WithoutCancel(ctx)
+	if stage == commitSyncing && lsn <= g.c.WAL.DurablePos() {
+		stage = commitDurable
+	}
+	switch stage {
+	case commitChecking:
+		_ = t.rollback(ctx) // the panic is re-raised; a fatal rollback error fail-stopped the store
+	case commitLogging, commitSyncing:
+		t.abandonUndurable(ts)
+		_ = g.failStop(errors.New("paged: panic while the COMMIT record's durability was unknown")) // recorded as the store's fail-stop cause
+	case commitDurable:
+		if err := t.publishCommit(t.txid.Load(), ts); err == nil {
+			_ = t.applySchema(ctx, ts) // the panic is re-raised; the commit stands as on an applySchema error
+		}
+	case commitPublishing:
+		_ = g.failStop(errors.New("paged: panic while publishing a durable commit")) // recorded as the store's fail-stop cause
+	}
 }
 
 // InsertUnique inserts (v, id) into the backing index of UNIQUE constraint k
