@@ -1,6 +1,10 @@
 package adjlist
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+)
 
 // mustAddEdge wraps [AdjList.AddEdge] for tests that expect the call
 // to succeed. It fails the test on any error rather than letting a
@@ -19,4 +23,14 @@ func mustAddNode[N comparable, W any](tb testing.TB, a *AdjList[N, W], n N) {
 	if err := a.AddNode(n); err != nil {
 		tb.Fatalf("AddNode(%v): %v", n, err)
 	}
+}
+
+// LoadEntryHandles is a test convenience over the handle column of key's entry.
+func (a *AdjList[N, W]) LoadEntryHandles(key N) ([]graph.NodeID, []uint64) {
+	id, ok := a.Mapper().Lookup(key)
+	if !ok {
+		return nil, nil
+	}
+	nbs, _, hs := a.LoadEntryH(id)
+	return nbs, hs
 }

@@ -20,8 +20,8 @@ This folder records the architecture decisions in force for GoGraph's disk-prima
 | ADR | Decision | Status |
 |---|---|---|
 | [ADR-001](adr-001-uncommitted-data-in-pages.md) | Uncommitted data in pages (steal) | Implemented |
-| [ADR-002](adr-002-fallible-read-api.md) | Fallible reads in the public API | Partly implemented |
-| [ADR-003](adr-003-one-engine-in-memory-mode.md) | One engine; in-memory mode over a temporary store | Partly implemented |
+| [ADR-002](adr-002-fallible-read-api.md) | Fallible reads in the public API | Implemented |
+| [ADR-003](adr-003-one-engine-in-memory-mode.md) | One engine; in-memory mode over a temporary store | Implemented |
 | [ADR-004](adr-004-aries-lite-recovery.md) | ARIES-lite recovery | Implemented |
 | [ADR-005](adr-005-dense-node-ids.md) | Dense node and relationship ids with deferred reuse | Implemented |
 | [ADR-006](adr-006-relationship-records-by-id.md) | Id-addressed relationship records | Implemented |
@@ -34,7 +34,7 @@ This folder records the architecture decisions in force for GoGraph's disk-prima
 | [ADR-013](adr-013-full-page-images.md) | Full-page images in the WAL against torn pages | Implemented |
 | [ADR-014](adr-014-pipeline-breaker-memory.md) | Pipeline-breaker memory: typed error, no spilling | Implemented |
 | [ADR-015](adr-015-page-size.md) | Data-file page size of 16 KiB | Implemented |
-| [ADR-016](adr-016-build-beside-then-switch.md) | Build the paged engine beside the current one, then switch and retire | In progress |
+| [ADR-016](adr-016-build-beside-then-switch.md) | Build the paged engine beside the current one, then switch and retire | Implemented |
 | [ADR-017](adr-017-one-memory-budget.md) | One memory budget | Implemented |
 | [ADR-018](adr-018-weight-copy-in-adjacency.md) | Copy fixed-width edge weights into adjacency entries | Implemented |
 | [ADR-019](adr-019-adjacency-conflict-granularity.md) | Node-level conflict granularity for inline adjacency | Implemented |
@@ -48,4 +48,4 @@ This folder records the architecture decisions in force for GoGraph's disk-prima
 | [ADR-027](adr-027-checkpoint-rate-option.md) | Checkpoint rate option | Implemented |
 | [ADR-028](adr-028-larger-than-ram-test-package.md) | The larger-than-RAM acceptance test in internal/largerthanram | Implemented |
 | [ADR-029](adr-029-open-time-threshold.md) | Opening a store reads fewer than 1 % of its pages | Implemented |
-| [ADR-030](adr-030-storage-neutral-lpg-config.md) | lpg.New kept, with a storage-neutral lpg.Config | Not yet implemented in `lpg.New` |
+| [ADR-030](adr-030-storage-neutral-lpg-config.md) | lpg.New kept, with a storage-neutral lpg.Config | Implemented |

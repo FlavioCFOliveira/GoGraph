@@ -58,9 +58,7 @@ import (
 // calls [WriteTx.Abandon] inside fn. A caller that needs all-or-nothing on its
 // own failure must therefore abandon the transaction, use [Graph.ApplyDurable]
 // (which abandons it when apply or durable fails), or undo its own writes
-// inside fn from an undo log, as the Cypher engine does. For an abandoned
-// transaction that kept no undo log, the adjacency entries it wrote are
-// restored by [adjlist.AdjList.WithdrawTx].
+// inside fn from an undo log, as the Cypher engine does.
 //
 // fn must not call [Graph.ApplyAtomically] or ApplyVersioned: the
 // hold is shared, and Go's [sync.RWMutex] prefers a queued writer, so a nested
@@ -91,7 +89,7 @@ func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 // A version a transaction has written and not committed is its CLAIM on what it
 // wrote: every other writer's conflict test refuses it, and every reader steps
 // back over it — a snapshot read, and every direct present-state accessor
-// ([Graph.GetNodeProperty], [Graph.HasNodeLabel], [adjlist.AdjList.HasEdge] and
+// ([Graph.GetNodeProperty], [Graph.HasNodeLabel], [Graph.HasEdge] and
 // the rest; see [Graph.latestCommitted]) except the eagerly maintained
 // tombstone, label-index and count readers. Running apply first therefore takes
 // the transaction's claims on every object it will write before durable logs
@@ -377,10 +375,9 @@ func (g *Graph[N, W]) ValidateNode(n N) error {
 
 }
 
-// AddNode inserts n if not already present. The error contract
-// matches the underlying [adjlist.AdjList.AddNode]: callers must
-// propagate [adjlist.ErrShardFull] when the responsible shard is at
-// [adjlist.Config.MaxShardCapacity].
+// AddNode inserts n if not already present. It returns the storage
+// backend's error when the write fails or is refused; callers must propagate
+// it.
 //
 // AddNode also clears any tombstone on n: re-creating a node that was
 // previously removed via [Graph.RemoveNode] brings it back to life under
@@ -437,10 +434,9 @@ func (g *Graph[N, W]) Revive(n N) error {
 
 }
 
-// AddEdge inserts a directed edge from src to dst with weight w. The error
-// contract matches the underlying [adjlist.AdjList.AddEdge]: callers must
-// propagate [adjlist.ErrShardFull] when the responsible shard is at
-// [adjlist.Config.MaxShardCapacity].
+// AddEdge inserts a directed edge from src to dst with weight w. It returns
+// the storage backend's error when the write fails or is refused; callers must
+// propagate it.
 //
 // AddEdge does NOT revive a tombstoned endpoint: only [Graph.AddNode]
 // clears a tombstone. The contract is that callers materialise node
@@ -479,7 +475,7 @@ func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
 // SetEdgeLabel updates it, so index-driven candidate enumeration is unaffected.
 //
 // AddEdgeLabeled honours the same error and revival contract as [Graph.AddEdge]:
-// it propagates [adjlist.ErrShardFull] and does NOT revive a tombstoned
+// it propagates the storage backend's error and does NOT revive a tombstoned
 // endpoint. A repeated (src, dst) appends a parallel edge carrying the supplied
 // type; callers that re-label an existing edge use SetEdgeLabel.
 //
@@ -524,8 +520,8 @@ func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
 // and the error is returned (validation runs before any mutation), so the
 // fused write keeps the same all-or-nothing contract as a validated
 // SetEdgeProperty. AddEdgeLabeledWithProperty otherwise honours the same error
-// and revival contract as [Graph.AddEdge]: it propagates [adjlist.ErrShardFull]
-// and does NOT revive a tombstoned endpoint. A repeated (src, dst) appends a
+// and revival contract as [Graph.AddEdge]: it propagates the storage backend's
+// error and does NOT revive a tombstoned endpoint. A repeated (src, dst) appends a
 // parallel edge carrying its own type and property.
 //
 // A date-shaped string value (a Cypher Date delivered as a SOH-tagged canonical
@@ -547,7 +543,7 @@ func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key s
 
 // AddEdgeH inserts a directed edge exactly like [Graph.AddEdge] but first
 // allocates a stable per-edge handle for it and stamps that handle onto
-// the adjacency slot (via [adjlist.AdjList.AddEdgeH]). It returns the
+// the relationship. It returns the
 // handle so the caller can key per-instance edge metadata
 // (SetEdgeLabelByHandle / SetEdgePropertyByHandle) by an identity that
 // survives sibling-edge deletion, instead of the positional CREATE index
@@ -585,9 +581,6 @@ func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
 //
 // RemoveEdge is the edge-deletion entry point used by the Cypher executor
 // and WAL replay, so the in-memory state and the recovered state agree.
-// Callers that operate purely on adjacency (e.g. search algorithms) may keep
-// using [adjlist.AdjList.RemoveEdge] directly; that path does not touch
-// labels or properties.
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
@@ -601,8 +594,8 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 }
 
 // RemoveEdgeByHandle removes the single parallel edge instance identified by
-// the stable handle on the (src, dst) pair — its adjacency slot (via
-// [adjlist.AdjList.RemoveEdgeByHandle]) AND its per-handle label/property
+// the stable handle on the (src, dst) pair — its adjacency slot AND its
+// per-handle label/property
 // metadata (via [Graph.RemoveEdgeInstanceByHandle]) — leaving every sibling
 // instance's slot, handle, and metadata intact. It returns true when a slot
 // carrying handle was removed and false when none matched (already removed,
@@ -668,9 +661,8 @@ func (g *Graph[N, W]) RemoveAllEdgesFrom(src N) error {
 
 }
 
-// SetNodeLabel attaches label to n, inserting n if needed. Returns
-// the error from the underlying [adjlist.AdjList.AddNode] when the responsible
-// shard is at [adjlist.Config.MaxShardCapacity], or [ErrIndexedRawWrite].
+// SetNodeLabel attaches label to n, inserting n if needed. Returns the storage
+// backend's error, or [ErrIndexedRawWrite].
 //
 // Index maintenance: SetNodeLabel writes the graph directly and delivers no
 // change to the secondary indexes, which only the engine's write path maintains.

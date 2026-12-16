@@ -40,8 +40,7 @@ import (
 // Id 0 is never allocated, in either id space ([FirstID]; sprint 382 user
 // decision "reserve id 0", format §5.4): 0 always means "no node" or "no
 // relationship". The first extent of a fresh store starts at id 1 (slot 0 of
-// record page 2 stays unused), Preserve refuses id 0 and returns no hole
-// below 1, and the free-id trees never hold it.
+// record page 2 stays unused), and the free-id trees never hold it.
 //
 // # Invariant
 //
@@ -134,16 +133,16 @@ type IDLog interface {
 	// every record that writes an id of the extent is appended after it.
 	RaiseHighWater(ctx context.Context, kind IDKind, hw uint64) error
 	// TakeFree finds the first free-id tree entry at or above fromEntry
-	// (an id >> 6) whose bitset is non-zero, clears at most max of its set
+	// (an id >> 6) whose bitset is non-zero, clears at most maxIDs of its set
 	// bits, lowest first, in one redo-only SYS ID_TAKE record under the
 	// leaf's exclusive latch (an entry whose bitset becomes zero is deleted),
 	// and appends the taken ids to dst in ascending order. next is the entry
 	// the next scan starts at (the taken entry while it keeps set bits, else
 	// the one after it). found is false, with dst unchanged, when no entry at
 	// or above fromEntry has a set bit; the scan never wraps.
-	TakeFree(ctx context.Context, kind IDKind, fromEntry uint64, max int, dst []uint64) (ids []uint64, next uint64, found bool, err error)
+	TakeFree(ctx context.Context, kind IDKind, fromEntry uint64, maxIDs int, dst []uint64) (ids []uint64, next uint64, found bool, err error)
 	// ReturnFree sets the free bits of ids, given in ascending order, that
-	// were never live — unused extent ids at Close, holes left by migration —
+	// were never live — unused extent ids at Close —
 	// in redo-only SYS records, at most one record per free-id tree entry.
 	// Such ids need no horizon gate: no record and no snapshot ever saw
 	// them.
@@ -158,14 +157,6 @@ var (
 	// ErrIDsExhausted reports an id space with no id left: the next extent
 	// would exceed [IDKind.MaxID].
 	ErrIDsExhausted = errors.New("pagefile: id space exhausted")
-	// ErrIDOrder reports a [IDAllocator.Preserve] call with an id at or below
-	// one already preserved.
-	ErrIDOrder = errors.New("pagefile: preserved ids out of ascending order")
-	// ErrIDPreserve reports a [IDAllocator.Preserve] or
-	// [IDAllocator.FinishPreserve] call on an allocator that is not in its
-	// migration phase: the store already had ids, or ids were handed out or
-	// the phase was finished.
-	ErrIDPreserve = errors.New("pagefile: id preservation outside the migration phase")
 	// ErrIDAllocatorClosed reports a call after [IDAllocator.Close].
 	ErrIDAllocatorClosed = errors.New("pagefile: id allocator closed")
 	// ErrInvalidStream reports a stream index outside the allocator's range.
@@ -230,8 +221,7 @@ type IDStats struct {
 	Takes, EmptyScans uint64
 	// Releases counts purge notifications ([IDAllocator.Release]).
 	Releases uint64
-	// Returned counts ids given back with ReturnFree (Close, migration
-	// holes).
+	// Returned counts ids given back with ReturnFree (Close).
 	Returned uint64
 }
 
@@ -243,10 +233,8 @@ type IDStats struct {
 // undo stream has its own extent and reuse cache behind its own mutex, so
 // creators on different streams share no lock; the high-water is advanced
 // with a compare-and-swap once per extent, and the free-id cursor and the
-// counters are atomics. [IDAllocator.Preserve] and
-// [IDAllocator.FinishPreserve] belong to the migration phase and are
-// serialised by their own mutex; [IDAllocator.Close] must not run
-// concurrently with Allocate.
+// counters are atomics. [IDAllocator.Close] must not run concurrently with
+// Allocate.
 type IDAllocator struct {
 	kind   IDKind
 	log    IDLog
@@ -256,7 +244,6 @@ type IDAllocator struct {
 
 	hw      atomic.Uint64 // RAM high-water; >= the durable one
 	cursor  atomic.Uint64 // rotating free-id tree entry cursor (§12.9)
-	served  atomic.Bool   // an id was handed out: the migration phase is over
 	closed  atomic.Bool
 	streams []idStream
 
@@ -266,13 +253,6 @@ type IDAllocator struct {
 	// the first allocation after open scans once.
 	releases atomic.Uint64
 	emptyAt  atomic.Uint64
-
-	pmu      sync.Mutex // migration phase
-	pnext    uint64     // guarded by pmu: next id Preserve expects at least
-	pdone    bool       // guarded by pmu
-	pfresh   bool       // the store had no id at open
-	pbuf     []uint64   // guarded by pmu: hole ids awaiting ReturnFree
-	pbufBack [idReturnBatch]uint64
 
 	fresh, reused, extents, takes, empty, returned atomic.Uint64
 }
@@ -303,13 +283,10 @@ func NewIDAllocator(cfg IDAllocatorConfig) (*IDAllocator, error) {
 		maxID:   cfg.Kind.MaxID(),
 		cache:   cacheIDs,
 		streams: make([]idStream, cfg.Streams),
-		pfresh:  cfg.HighWater == 0,
 	}
 	// Id 0 is reserved: the first extent of a fresh store starts at FirstID.
 	a.hw.Store(max(cfg.HighWater, FirstID))
-	a.pnext = FirstID
 	a.releases.Store(1)
-	a.pbuf = a.pbufBack[:0]
 	return a, nil
 }
 
@@ -342,7 +319,6 @@ func (a *IDAllocator) Allocate(ctx context.Context, stream int) (uint64, error) 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	a.served.Store(true)
 	st := &a.streams[stream]
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -450,107 +426,6 @@ func (a *IDAllocator) Release(id uint64) {
 		return
 	}
 	a.releases.Add(1)
-}
-
-// Preserve accepts an id carried over by migration (gap analysis §13.3 step
-// 4: old idx<<8|shard node ids and edge handles keep their value). Ids must be
-// preserved in strictly ascending order, from [FirstID] (id 0 is reserved and
-// refused with [ErrIDOrder]), on a store that had no id at open and before any
-// [IDAllocator.Allocate]. Preserve raises the durable high-water past id (to
-// the end of id's extent) and returns every id between the previous preserved
-// id (or FirstID) and id — a hole — to the free-id tree.
-//
-// Preserve is serialised with FinishPreserve; it must not run concurrently
-// with Allocate. It fails with [ErrIDPreserve], [ErrIDOrder],
-// [ErrIDsExhausted], ctx's error and the log's errors.
-func (a *IDAllocator) Preserve(ctx context.Context, id uint64) error {
-	a.pmu.Lock()
-	defer a.pmu.Unlock()
-	if err := a.preserveOpen(); err != nil {
-		return err
-	}
-	if id > a.maxID {
-		return fmt.Errorf("%w: preserved %s id %d", ErrIDsExhausted, a.kind, id)
-	}
-	if id < FirstID {
-		return fmt.Errorf("%w: %s id 0 is reserved", ErrIDOrder, a.kind)
-	}
-	if id < a.pnext {
-		return fmt.Errorf("%w: %s id %d after %d", ErrIDOrder, a.kind, id, a.pnext-1)
-	}
-	if hw := a.hw.Load(); id >= hw {
-		end := min((id/a.extent+1)*a.extent, a.maxID+1)
-		if err := a.log.RaiseHighWater(ctx, a.kind, end); err != nil {
-			return fmt.Errorf("pagefile: raise %s high-water to %d: %w", a.kind, end, err)
-		}
-		a.hw.Store(end)
-		a.extents.Add(1)
-	}
-	if err := a.returnRange(ctx, a.pnext, id); err != nil {
-		return err
-	}
-	a.pnext = id + 1
-	return nil
-}
-
-// FinishPreserve ends the migration phase: the ids between the last preserved
-// id and the high-water are returned to the free-id tree, so every id below
-// the high-water is either preserved or free. Allocation may start afterwards.
-// It fails with [ErrIDPreserve] outside the phase and with the log's errors.
-func (a *IDAllocator) FinishPreserve(ctx context.Context) error {
-	a.pmu.Lock()
-	defer a.pmu.Unlock()
-	if err := a.preserveOpen(); err != nil {
-		return err
-	}
-	if err := a.returnRange(ctx, a.pnext, a.hw.Load()); err != nil {
-		return err
-	}
-	if err := a.flushReturns(ctx); err != nil {
-		return err
-	}
-	a.pdone = true
-	return nil
-}
-
-// preserveOpen reports whether the migration phase is open. Called with pmu
-// held.
-func (a *IDAllocator) preserveOpen() error {
-	switch {
-	case a.closed.Load():
-		return ErrIDAllocatorClosed
-	case !a.pfresh || a.pdone || a.served.Load():
-		return ErrIDPreserve
-	}
-	return nil
-}
-
-// returnRange queues the ids [lo, hi) for ReturnFree, flushing full batches.
-// Called with pmu held.
-func (a *IDAllocator) returnRange(ctx context.Context, lo, hi uint64) error {
-	for id := lo; id < hi; id++ {
-		a.pbuf = append(a.pbuf, id)
-		if len(a.pbuf) == cap(a.pbuf) {
-			if err := a.flushReturns(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// flushReturns hands the queued hole ids to ReturnFree. Called with pmu held.
-func (a *IDAllocator) flushReturns(ctx context.Context) error {
-	if len(a.pbuf) == 0 {
-		return nil
-	}
-	if err := a.log.ReturnFree(ctx, a.kind, a.pbuf); err != nil {
-		return fmt.Errorf("pagefile: return %d free %s ids: %w", len(a.pbuf), a.kind, err)
-	}
-	a.returned.Add(uint64(len(a.pbuf)))
-	a.releases.Add(1)
-	a.pbuf = a.pbuf[:0]
-	return nil
 }
 
 // Close returns every id the allocator still holds — the unused part of each

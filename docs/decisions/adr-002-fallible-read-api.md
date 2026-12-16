@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (D2b, 2026-12-11). Partly implemented: the fallible contract exists as an additive interface; the existing `graph.Graph` and `*lpg.Graph` read methods are unchanged until the old engine is retired (ADR-016, ADR-020).
+Accepted (D2b, 2026-12-11). Implemented. `*lpg.Graph` reads through the paged engine only (old engine deleted in `821f116a`, task 3532); its point reads `Order`, `Size` and `HasEdge` take a `context.Context` and return an error. The error-less label and property readers remain beside their `Ctx` forms and are lossy on a storage failure (D564). `graph.Graph` (v1) is unchanged.
 
 ## Context
 
@@ -25,11 +25,11 @@ b), implemented additively:
 
 ## Consequences
 
-* `graph.Graph` (v1) and its callers are unchanged; the in-place conversion of the `*lpg.Graph`/`ReadView` read methods is deferred to the switch and retirement (task 3432 DECISION 4759).
-* Until then, a caller of an error-less reader on a paged graph cannot distinguish "absent" from "read failed".
+* `graph.Graph` (v1) and its callers are unchanged.
+* A caller of an error-less label or property reader (`NodeLabels`, `GetNodeProperty`, `EdgeProperties`) cannot distinguish "absent" from "read failed"; the `Ctx` forms report the failure.
 
 ## References
 
-* `graph/graph_v2.go`; `graph/lpg/readview_v2.go`; `graph/lpg/backend.go`.
+* `graph/graph_v2.go`; `graph/lpg/readview_v2.go`; `graph/lpg/backend_data.go`.
 * Task 3432 DECISION 4759; task 3433 DECISIONs 4773, 4788.
 * Sprint 382 DECISION comments 499 (D2), 565 (D564).

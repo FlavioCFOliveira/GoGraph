@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
@@ -396,18 +395,6 @@ func (v *ReadView[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, han
 func (v *ReadView[N, W]) AnyEdgeHandlePropertyEverWritten() bool {
 
 	return true // the store may hold relationship properties; never skip the read
-
-}
-
-// EntryView returns every column of id's adjacency entry at this view's
-// instant, resolved from ONE entry so the columns are mutually consistent.
-//
-// On a graph with a storage backend it returns the zero EntryView: the store
-// keeps no adjacency entry of that shape ([ErrBackendUnsupported] class, D567);
-// read relationships through the backend reader ([ReadView.Paged]).
-func (v *ReadView[N, W]) EntryView(_ graph.NodeID) adjlist.EntryView[W] {
-
-	return adjlist.EntryView[W]{}
 
 }
 

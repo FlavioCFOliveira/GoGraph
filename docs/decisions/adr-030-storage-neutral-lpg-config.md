@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (D30, 2026-12-11). Not yet implemented in `lpg.New`: `lpg.Config` exists, but `lpg.New` still takes `adjlist.Config` and builds the old engine. The switch is task 3497 (ADR-020).
+Accepted (D30, 2026-12-11). Implemented: `lpg.New(cfg lpg.Config, keys codec.Codec[N], weights codec.WeightCodec[W])` (`graph/lpg/graph.go:84`) builds the paged engine (task 3532, D638), and no exported `lpg` identifier names an `adjlist` type (task 3470).
 
 ## Context
 
@@ -16,14 +16,13 @@ Accepted (D30, 2026-12-11). Not yet implemented in `lpg.New`: `lpg.Config` exist
 
 ## Decision
 
-a). `lpg.Config` (`graph/lpg/config.go`) carries `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`; no field names a storage-package type. `paged.OptionsFromConfig` maps it to the paged engine's options and validates at open.
+a). `lpg.Config` (`graph/lpg/config.go`) carries `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`; no field names a storage-package type. `pagedOptions` (`graph/lpg/graph.go:112`) maps it to the paged engine's options, which `paged.OpenInMemory` validates at open.
 
 ## Consequences
 
-* Current state: `lpg.New(cfg adjlist.Config)` (`graph/lpg/lpg.go:2396`) returns the old engine on `adjlist`; `lpg.Config` is consumed only by `paged.OptionsFromConfig` (`graph/lpg/paged/options.go:177`). The `lpg.Config` godoc names task 3497 as the switch.
-* After the switch, every `lpg.New` caller changes its argument type.
+* Every `lpg.New` caller passes an `lpg.Config` and the key and weight codecs (D638), and handles the returned error.
 
 ## References
 
-* `graph/lpg/config.go`; `graph/lpg/lpg.go:2396`; `graph/lpg/paged/options.go:177`.
-* rmp tasks 3497, 3470; sprint 382 DECISION comment 529 (D30).
+* `graph/lpg/config.go`; `graph/lpg/graph.go:84` (`New`), `:112` (`pagedOptions`); `graph/lpg/paged/options.go`.
+* rmp tasks 3497, 3532, 3470; sprint 382 DECISION comments 529 (D30), 655 (D638).

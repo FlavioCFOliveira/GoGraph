@@ -12,8 +12,8 @@ import (
 // already present the call is a no-op and returns (false, nil): the edge
 // was loaded by the snapshot or applied by an earlier WAL frame, so
 // re-inserting it would create a spurious parallel duplicate. When the
-// handle is absent the edge is inserted via the explicit-handle adjacency
-// path ([adjlist.AdjList.AddEdgeH]) and the call returns (true, nil).
+// handle is absent the call fails with [ErrBackendUnsupported]: the store
+// assigns relationship ids, so a caller cannot choose one.
 //
 // AddEdgeHIfAbsent is the replay primitive that makes snapshot + full-WAL
 // recovery idempotent without a second live-handle index. It does NOT

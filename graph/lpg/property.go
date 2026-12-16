@@ -7,9 +7,9 @@ import (
 )
 
 // SetNodeProperty records the named property on n with the given
-// value, inserting n into the graph if necessary. Returns the error
-// from the underlying [adjlist.AdjList.AddNode] when present, any
-// error returned by the installed [SchemaValidator], or [ErrIndexedRawWrite].
+// value, inserting n into the graph if necessary. Returns the storage
+// backend's error, any error returned by the installed [SchemaValidator], or
+// [ErrIndexedRawWrite].
 //
 // Index maintenance: SetNodeProperty writes the graph directly and delivers no
 // change to the secondary indexes, which only the engine's write path maintains

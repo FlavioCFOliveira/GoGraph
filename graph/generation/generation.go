@@ -24,20 +24,23 @@
 // when it was built.
 //
 // The two are related by exactly one rule: A GENERATION IS ONLY MEANINGFUL AS OF THE
-// INSTANT IT WAS BUILT AT. Build it with [csr.BuildFromAdjListAsOf] from a snapshot,
-// and it describes that snapshot's graph for as long as it is held. Build it from the
-// present while writers commit and it describes no instant at all — which is the
-// defect class rmp #2293 recorded for the CSR pair cache, and rmp #2310 for the
-// checkpoint capture.
+// INSTANT IT WAS BUILT AT. Build it from a source no writer changes while the build
+// runs — for example an [github.com/FlavioCFOliveira/GoGraph/graph/adjlist.AdjList]
+// built and then left alone — and it describes that graph for as long as it is
+// held. Build it from a source writers change during the build and it describes no
+// instant at all.
 //
-// # This package is NOT a second snapshot mechanism in the engine
+// # Projection-only role
 //
-// Nothing in the module uses it: the engine's analytics reads go through the versioned
-// accessors like every other read, and the only caller is examples/33_generation_swap,
-// which demonstrates the publish-and-refcount pattern itself. It is a utility a
-// consumer may use to cache a derived structure, and the paragraph above is the
-// contract for doing so safely. It is not a competing notion of "a consistent view",
-// because it never decides what is visible.
+// This package holds analytics projections only: immutable structures derived from
+// a graph, typically a CSR. It is not storage and not a snapshot mechanism of the
+// engine. The graph of record is the paged store behind
+// [github.com/FlavioCFOliveira/GoGraph/graph/lpg.Graph], whose reads resolve
+// against MVCC snapshots and never go through a generation. Nothing in the engine
+// uses this package; its callers are internal/sim (the generation-swap scenario)
+// and the benchmarks under bench/. It is a utility a consumer may use to cache a
+// derived structure, and the rule above is the contract for doing so safely. It
+// never decides what is visible.
 //
 // # Generations over a store that reuses ids (sprint 382 task 3436, D5b)
 //

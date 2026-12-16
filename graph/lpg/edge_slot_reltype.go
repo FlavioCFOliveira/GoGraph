@@ -63,7 +63,7 @@ func (g *Graph[N, W]) SetEdgeRelTypeAtSlotByID(_, _ graph.NodeID, _ int, _ strin
 //
 // Unlike [Graph.SetEdgeLabel] it does NOT require the edge to exist: an overflow
 // entry for an absent pair is inert, and the apply path has already checked
-// [adjlist.AdjList.HasEdge] before calling.
+// [Graph.HasEdge] before calling.
 //
 // AddEdgeRelTypeOverflowByID is safe for concurrent use.
 //

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (D5b, 2026-12-11). Implemented.
+Accepted (D5b, 2026-12-11). Implemented. The unused id-preservation phase (`IDAllocator.Preserve`, `FinishPreserve`, `ErrIDOrder`, `ErrIDPreserve`) was deleted by task 3470.
 
 ## Context
 
@@ -28,7 +28,7 @@ b), implemented in `store/pagefile/ids.go`:
 ## Consequences
 
 * Migration does not preserve old ids (D549); every reference is translated.
-* `IDAllocator.Preserve` and `FinishPreserve` (`store/pagefile/ids.go:466`, `:500`) have no caller since D549.
+* The allocator has no id-preservation phase: migration translates ids instead (D549).
 
 ## References
 
