@@ -32,7 +32,7 @@ Set through `store.Options` / `paged.Options` ([`persistence.md`](persistence.md
 
 | Option | Default | Bound |
 |---|---|---|
-| `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames |
+| `PageCacheBytes` | `store.OpenCtx` / `OpenPagedCtx`: 1.2 × the data files at open, at least 64 MiB, at most a ceiling — (`MemoryBudgetBytes` − `WALBufferBytes`) / 2 with a budget, else half of min(physical RAM, cgroup limit), or 64 MiB when neither is readable ([`persistence.md`](persistence.md) §3.2). `lpg.New` and `paged.Options` used directly: 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames; fixed while the store is open |
 | `EvictionReserve` (free frames kept; wake level) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
 | `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 |
 | `PrefetchWorkers` | 4 | ≤ 8 |

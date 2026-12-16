@@ -482,8 +482,8 @@ type OpenOptions struct {
 	// (store.Options.SyncLatency).
 	SyncLatency *wal.SyncLatency
 	// PageCacheBytes is the opened store's page-cache arena
-	// (store.Options.PageCacheBytes); zero selects the paged engine's
-	// default (64 MiB).
+	// (store.Options.PageCacheBytes); zero selects the store-sized default
+	// that field documents.
 	PageCacheBytes int64
 }
 

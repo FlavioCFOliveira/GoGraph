@@ -47,10 +47,11 @@ const (
 	PropDecoders = "portalbase.decoders"
 	// PropPageCache is the page-cache arena, in bytes, of the store
 	// PortalBaseOpen opens (store.Options.PageCacheBytes): 0 (the default)
-	// selects the paged engine's default, paged.DefaultPageCacheBytes;
-	// otherwise at least paged.MinPageCacheBytes, rounded down to whole
-	// pages by the engine. The memory budget stays 0 (tracked, never
-	// refused), so no other limit applies.
+	// selects the store-sized default of store.Options.PageCacheBytes
+	// (1.2 × the data files, at least 64 MiB, at most half the host
+	// memory); otherwise at least paged.MinPageCacheBytes, rounded down to
+	// whole pages by the engine. The memory budget stays 0 (tracked, never
+	// refused), so no budget ceiling applies.
 	PropPageCache = "portalbase.pagecache"
 	// DefaultCache is PropCache's default.
 	DefaultCache = "/Volumes/DataAUX/datasets/portalbase/raw"
@@ -207,7 +208,7 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 			Doc: "goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load)"}),
 		reg.RegisterProperty(perf.ParamSpec{Name: PropPageCache, Kind: perf.KindInt, Default: "0", NoSweep: true,
 			RequiresTask: "PortalBaseOpen", Check: checkPageCache,
-			Doc: "page-cache bytes of the store PortalBaseOpen opens (0: the engine default, 64 MiB)"}))
+			Doc: "page-cache bytes of the store PortalBaseOpen opens (0: the store-sized default of store.Options.PageCacheBytes)"}))
 	for _, tt := range types {
 		errs = append(errs, reg.Register(tt))
 	}

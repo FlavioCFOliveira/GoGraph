@@ -824,7 +824,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `paths.iters` | int | 1 | per-worker repetitions of the paths kernels, written ': ${paths.iters}' |
 | `portalbase.cache` | string | /Volumes/DataAUX/datasets/portalbase/raw | download cache of the real Portal BASE snapshot (outside the repository) |
 | `portalbase.decoders` | int | 4 | goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load) |
-| `portalbase.pagecache` | int | 0 | page-cache bytes of the store PortalBaseOpen opens (0: the engine default, 64 MiB) |
+| `portalbase.pagecache` | int | 0 | page-cache bytes of the store PortalBaseOpen opens (0: the store-sized default of store.Options.PageCacheBytes) |
 | `portalbase.years` | string |  | years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025 |
 | `records.max` | int | 1000000 | maximum records between ClearStats controls |
 | `scale` | string | small | workload size: tiny, small or large |

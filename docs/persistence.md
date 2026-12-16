@@ -80,7 +80,7 @@ A WAL whose scan stops at a frame that fails its checksum, cannot be decoded, or
 
 | Option | Zero selects | Bound |
 |---|---|---|
-| `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 pages, rounded down to whole pages |
+| `PageCacheBytes` | sized to the store at open (§3.2); `paged.Options` alone: 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 pages, rounded down to whole pages |
 | `MemoryBudgetBytes` | 0: track, never refuse | otherwise > `PageCacheBytes` + `WALBufferBytes` |
 | `IOMode` (pointer) | `pagefile.DefaultIOMode`: `NoCache` on Darwin, `Buffered` elsewhere | `Buffered`, `NoCache`, `DirectIO` |
 | `PageSize` | 16 384 | only 16 384 |
@@ -98,9 +98,27 @@ A WAL whose scan stops at a frame that fails its checksum, cannot be decoded, or
 
 `paged.Options` adds `Streams` (undo streams, default 256, 1 to 4 096), which bounds the write transactions alive at once (§4.1).
 
+### 3.2 Default page-cache size
+
+When `PageCacheBytes` is 0 in both `store.Options` and the `paged.Options` of `OpenPagedCtx`, the open sizes the page cache to the store (task 3602), after the format gate and before the engine is assembled:
+
+```
+size = min(max(1.2 × data-file bytes, 64 MiB), ceiling), rounded down to whole pages, at least 64 pages
+```
+
+* **data-file bytes**: the total size of the six files under `pages/` (`nodes.bin` … `undo.bin`) at open; a store created by the same open counts its new, almost empty files.
+* **ceiling** with `MemoryBudgetBytes` > 0: (`MemoryBudgetBytes` − `WALBufferBytes`) / 2, so the shared remainder keeps at least as much for query memory and RAM metadata as the cache takes.
+* **ceiling** with `MemoryBudgetBytes` = 0: half of the host memory, the smaller of physical RAM (`sysinfo(2)` on Linux, `sysctl hw.memsize` on macOS) and the cgroup memory limit (v2 `/sys/fs/cgroup/memory.max`, else v1 `/sys/fs/cgroup/memory/memory.limit_in_bytes`; `max` and the v1 sentinel mean no limit) (`internal/memlimit.Host`). `GOMEMLIMIT` is not read: it bounds the Go heap, and the arena is off-heap.
+* **fallback**: when neither physical RAM nor a cgroup limit can be read (platforms other than Linux and macOS without a cgroup file), the ceiling is 64 MiB, the former fixed default.
+* a ceiling below 64 MiB wins over the 64 MiB floor. The options are validated again with the computed size, so a budget too small for 64 pages plus the WAL buffer is still refused.
+
+The size is fixed for the life of the open: a store that grows keeps its cache until it is reopened. The arena is an anonymous mapping whose frames become resident only as pages are read into them, so an unused part of the cache costs no resident memory. `lpg.New` (§4) keeps the fixed 64 MiB default: its store always starts empty, where the policy also yields 64 MiB.
+
+Measured on the 2025 Portal BASE store (2.31 GB of data pages, RAM drive, task 3585): the sum of 95 questions was 466.2 s with 64 MiB, 158.3 s with 512 MiB and 111.2 s with 2 GiB, with identical result digests. Sizing advice in Neo4j is the same shape: store plus native indexes plus about 20 % (`MemoryRecommendationsCommand`).
+
 ## 4. In-memory graphs
 
-`lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. `lpg.Config` sets `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
+`lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. `lpg.Config` sets `Weightless`, `PageCacheBytes` (0: 64 MiB, not store-sized), `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
 
 ## 5. Write transactions
 
