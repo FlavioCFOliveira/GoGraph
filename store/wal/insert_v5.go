@@ -504,7 +504,7 @@ func (p *pagedLog) copyIn(off int64, b []byte) {
 // appended, nothing consumed) when the FPI horizon is no longer horizon.
 func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, check bool, horizon int64) (lsn int64, ok bool, err error) {
 	if len(payload) > maxFrameSize {
-		metrics.IncCounter("store.wal.Encode.errors", 1)
+		p.w.count(ctrEncodeErrors)
 		return 0, false, ErrFrameTooLarge
 	}
 	if err := p.usable(); err != nil {
@@ -578,7 +578,7 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, n int64, check bool,
 		return 0, false, p.poison(err)
 	}
 	p.written = r.start + n
-	metrics.IncCounter("store.wal.paged.directFrames", 1)
+	p.w.count(ctrDirectFrames)
 	return r.start + n, true, nil
 }
 
@@ -675,7 +675,7 @@ func (p *pagedLog) switchSegment(b segBoundary) error {
 	w.segMu.Lock()
 	w.segs = append(w.segs, segMeta{no: w.segNo, start: b.pos, prevFramePos: b.prevFramePos})
 	w.segMu.Unlock()
-	metrics.IncCounter("store.wal.segment.rollover", 1)
+	p.w.count(ctrRollover)
 	crashpoint.Breakpoint("wal.rollover.switched-pre-first-frame")
 	w.startPreparer(w.segNo + 1)
 	return nil

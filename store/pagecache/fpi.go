@@ -75,6 +75,13 @@ type PageLogger struct {
 
 	images, imageBytes stripedCounter
 
+	// stopPager is the Pager a panic inside LogWith fail-stops
+	// ([PageLogger.StopPagerOnPanic]); nil leaves the Pager running.
+	stopPager atomic.Pointer[Pager]
+	// logFault, when set, runs inside the WAL append of every record,
+	// before the record is assembled. Test-only seam (sprint 382 D658).
+	logFault atomic.Pointer[func()]
+
 	pubMu sync.Mutex
 	last  FPIStats // guarded by pubMu: the counts published last
 }
@@ -185,10 +192,20 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 			return 0, fmt.Errorf("%w: frame %d (change %d)", ErrFrameUnbound, r.Changes[i].Frame, i)
 		}
 	}
+	done := false
+	defer func() {
+		if !done {
+			l.panicked()
+		}
+	}()
 	lsn, err := l.log.AppendRecordFPIWith(c, func(horizon int64) ([]byte, error) {
+		if f := l.logFault.Load(); f != nil {
+			(*f)() // test seam (D658); nil in production
+		}
 		return l.assemble(buf, r, horizon)
 	})
 	if err != nil {
+		done = true
 		return 0, err
 	}
 	for i := range r.Changes {
@@ -203,8 +220,29 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 			l.imageBytes.add(uint64(wal.PageSize - int(b.HoleBytes))) //nolint:gosec // G115: HoleBytes < PageSize
 		}
 	}
+	done = true
 	return lsn, nil
 }
+
+// StopPagerOnPanic makes a panic inside [PageLogger.LogWith] fail-stop p
+// (sprint 382 D658). The record's frames then hold a change the log may lack,
+// under latches the panicking caller may never release: a stopped Pager
+// writes no page back ([Pager.WriteBack] refuses at once, so the checkpoint
+// and Close neither wait on those latches nor write the change), and every
+// later operation is refused with an error wrapping [ErrFailed]. The panic
+// propagates. Call it once, before the logger is shared.
+func (l *PageLogger) StopPagerOnPanic(p *Pager) { l.stopPager.Store(p) }
+
+// panicked is LogWith's settlement of a panic raised before the record's
+// LSN was stamped.
+func (l *PageLogger) panicked() {
+	if p := l.stopPager.Load(); p != nil {
+		_ = p.fail(errLogPanic) // recorded as the Pager's fail-stop cause; the panic propagates
+	}
+}
+
+// errLogPanic is the fail-stop cause of a panic inside [PageLogger.LogWith].
+var errLogPanic = errors.New("pagecache: panic while logging a page change; its frames may hold an unlogged change")
 
 // Stats returns the full-page-image counters. It takes no lock.
 func (l *PageLogger) Stats() FPIStats {

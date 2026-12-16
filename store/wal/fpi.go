@@ -160,7 +160,7 @@ func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]by
 		if ok {
 			return lsn, nil
 		}
-		metrics.IncCounter("store.wal.AppendRecordFPI.reassembled", 1)
+		w.count(ctrReassembled)
 	}
 }
 

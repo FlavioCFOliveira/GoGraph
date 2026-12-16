@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -350,20 +350,15 @@ func hasEdge(t *testing.T, pg *paged.Graph[int, int64], src, dst int) bool {
 	return ok
 }
 
-// TestCommitPanicBeforeDurableFailStops is the D653 gate for a panic inside
-// the group commit before the COMMIT record is durable (FINDING 5847 open
-// item 1): the record's fate is unknown — a later fsync may still make it
-// durable — so the commit is neither published nor rolled back, the store
-// fail-stops with its sentinel error, the panic reaches the caller and Close
-// completes.
-//
-// The injection is the WAL's segment-rollover counter, emitted by the group
-// commit's leader once the full segment was fsynced and the next one opened,
-// before the frames past the boundary are written and fsynced. Commits of
-// 256 KiB values fill the 16 MiB segment; the rollover the gate needs is the
-// one that happens inside a commit. Not parallel: it installs the
+// TestCommitRolloverCallsNoMetricsBackend is the store-level gate of sprint
+// 382 D658, which replaced the D653 gate that injected a panic through the
+// WAL's segment-rollover counter inside a commit: that counter is no longer
+// emitted on the append path, so a metrics backend that panics there is
+// never called. Commits of 256 KiB values fill the 16 MiB segment; every
+// commit must succeed, and the rollover must still be reported, by
+// wal.Writer.PublishAppendCounters. Not parallel: it installs the
 // process-wide metrics backend.
-func TestCommitPanicBeforeDurableFailStops(t *testing.T) {
+func TestCommitRolloverCallsNoMetricsBackend(t *testing.T) {
 	ctx := context.Background()
 	p := &panicOnce{}
 	installPanicBackend(t, panicBackend{p: p, frame: ").CommitTS(", names: []string{"store.wal.segment.rollover"}})
@@ -380,12 +375,10 @@ func TestCommitPanicBeforeDurableFailStops(t *testing.T) {
 	commitKeyed(t, pg, 1)
 	id, _ := nodeIDOf(t, pg, 1)
 	big := value.StringValue(strings.Repeat("x", 256<<10))
-	// At most three segments' worth of commits; the first rollover inside a
-	// commit fires.
-	const maxCommits = 3 * (wal.DefaultSegmentSize / (256 << 10))
-	var recovered any
+	// Two segments' worth of commits: at least one rollover.
+	const commits = 2 * (wal.DefaultSegmentSize / (256 << 10))
 	p.armed.Store(true)
-	for i := int64(0); i < maxCommits && !p.fired.Load(); i++ {
+	for i := int64(0); i < commits; i++ {
 		tx, err := pg.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -393,28 +386,42 @@ func TestCommitPanicBeforeDurableFailStops(t *testing.T) {
 		if err := tx.SetNodeProperty(ctx, id, "v", big); err != nil {
 			t.Fatal(err)
 		}
-		recovered = commitRecovering(ctx, tx)
+		if r := commitRecovering(ctx, tx); r != nil {
+			t.Fatalf("commit %d raised %v: the metrics backend was called on the commit's WAL path", i, r)
+		}
 	}
 	p.armed.Store(false)
-
-	if !p.fired.Load() {
-		t.Fatalf("no segment rollover happened inside a commit in %d commits", maxCommits)
-	}
-	if recovered != commitPanicValue {
-		t.Fatalf("Commit raised %v, want the injected panic re-raised to the caller", recovered)
-	}
-	// The store fail-stopped: a new write is refused with its sentinel.
-	uerr := updateBounded(pg, func(tx *paged.Tx[int, int64]) error {
-		_, _, err := tx.CreateKeyedNode(ctx, 3, nil, nil)
-		return err
-	})
-	if !errors.Is(uerr, pagefile.ErrStoreUnavailable) {
-		t.Fatalf("write after the panicked commit: %v, want an error wrapping pagefile.ErrStoreUnavailable", uerr)
+	rec := &countingBackend{counts: map[string]uint64{}}
+	metrics.SetBackend(rec)
+	pg.Components().WAL.PublishAppendCounters()
+	if n := rec.count("store.wal.segment.rollover"); n == 0 {
+		t.Fatal("no segment rollover reported after two segments' worth of commits")
 	}
 	closed = true
-	if err := closeBounded(pg); errors.Is(err, errCloseWedged) {
-		t.Fatal(err)
+	if err := closeBounded(pg); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
+}
+
+// countingBackend is a metrics backend that records counters.
+type countingBackend struct {
+	mu     sync.Mutex
+	counts map[string]uint64
+}
+
+func (b *countingBackend) IncCounter(name string, delta uint64) {
+	b.mu.Lock()
+	b.counts[name] += delta
+	b.mu.Unlock()
+}
+
+func (*countingBackend) ObserveLatency(string, time.Duration) {}
+func (*countingBackend) SetGauge(string, float64)             {}
+
+func (b *countingBackend) count(name string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.counts[name]
 }
 
 // TestRollbackPanicReleasesTheWriter is the D653 gate for a panic inside the

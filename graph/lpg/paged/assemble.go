@@ -703,11 +703,12 @@ func (c *Components) assembleMetrics(o *Options) error {
 		return fmt.Errorf("paged: page-cache metrics: %w", err)
 	}
 	c.Writes = new(mvcc.WriteCounters)
-	exp, logger, budget, writes, admit := c.Exporter, c.Logger, c.Budget, c.Writes, c.admit
+	exp, logger, budget, writes, admit, wlog := c.Exporter, c.Logger, c.Budget, c.Writes, c.admit, c.WAL
 	if c.Publisher, err = metrics.NewPublisher(&metrics.PublisherConfig{
 		Sources: []func(){
 			func() { exp.Publish() },
 			func() { logger.Publish() },
+			wlog.PublishAppendCounters, // the WAL append path's counters (D658)
 			budget.Publish,
 			func() {
 				w := writes.Load()
@@ -856,6 +857,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Logger, err = pagecache.NewPageLogger(c.Arena, c.Frames, cfg.WAL); err != nil {
 		return fmt.Errorf("paged: page logger: %w", err)
 	}
+	c.Logger.StopPagerOnPanic(c.Pager) // D658: no unlogged change is ever written back
 	for _, k := range kinds {
 		if !k.HasSpaceMap() {
 			continue

@@ -372,6 +372,9 @@ type Writer struct {
 	// pl is the insertion state of a [PagedVersion] writer; nil otherwise. Set
 	// once at open, before the writer is shared.
 	pl *pagedLog
+
+	// appendCtr counts the paged append path's events (append_counters.go).
+	appendCtr appendCounters
 	// fpiHorizon is the full-page-image horizon of a [PagedVersion] writer
 	// (storage format §15.2): P0 of the latest begun checkpoint, or the
 	// control file's checkpoint redo position at open. Stored only under mu
@@ -904,7 +907,7 @@ func (w *Writer) createSegment(no uint64) (WALFile, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("wal: fsync segment directory: %w", err)
 	}
-	metrics.IncCounter("store.wal.segment.created", 1)
+	w.count(ctrSegmentCreated)
 	return f, nil
 }
 
@@ -956,7 +959,7 @@ func (w *Writer) takeSpare(no uint64) (WALFile, error) {
 		_ = f.Close()
 	}
 	if w.asyncPrepare {
-		metrics.IncCounter("store.wal.segment.syncPrepared", 1)
+		w.count(ctrSyncPrepared)
 	}
 	return w.createSegment(no)
 }
@@ -1995,6 +1998,9 @@ func (w *Writer) truncateSingleFile() (int64, error) {
 func (w *Writer) Close() error {
 	defer metrics.Time("store.wal.Close").Stop()
 	if p := w.pl; p != nil {
+		// The counts of the last appends, made after the store's metrics
+		// publisher stopped or on a writer without one, are reported here.
+		defer w.PublishAppendCounters()
 		return p.close()
 	}
 	if !w.closed.CompareAndSwap(false, true) {

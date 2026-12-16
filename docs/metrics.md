@@ -330,6 +330,23 @@ a call records a single sample regardless of entry point (rmp #1524).
 | `store.wal.Encode`                  | Encode one frame to a writer.                                      |
 | `store.wal.Decode`                  | Decode one frame from a reader.                                    |
 
+Counters of the paged writer's append path (sprint 382 D658). The append path
+runs under the callers' page latches, so it calls no metrics backend: each event
+is counted in an atomic and reported by `wal.Writer.PublishAppendCounters`, which
+the store's metrics publisher runs on every tick and once at Close, and which
+`wal.Writer.Close` runs once more. A series therefore lags its events by up to
+one publication interval (`metrics.DefaultPublishInterval` unless configured).
+A writer of an older frame version still reports them at once.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `store.wal.AppendRecordFPI.reassembled` | counter | Page-change records assembled again because a checkpoint moved the full-page-image horizon before their reservation. |
+| `store.wal.paged.directFrames` | counter | Frames larger than half of the WAL buffer, written directly instead of through the buffer. |
+| `store.wal.Encode.errors` | counter | Frames refused because their payload exceeds the frame size limit. |
+| `store.wal.segment.rollover` | counter | Switches to a new WAL segment. |
+| `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
+| `store.wal.segment.created` | counter | WAL segment files created. |
+
 ### `store/csrfile`
 
 Source: `store/csrfile/metrics.go` (rmp #2532). `WriteToFileWith` records under
