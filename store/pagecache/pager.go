@@ -125,8 +125,18 @@ type PagerConfig struct {
 // alignment holds for write-back copies.
 //
 // Pager is safe for concurrent use by any number of goroutines. The hit path
-// of Fault is lock-free (a page-table lookup and two atomic loads). Close
+// of Fault is lock-free (a page-table lookup, two atomic loads, the CLOCK
+// touch and the striped hit counter) and does not check its context. Close
 // must not run concurrently with any other method.
+//
+// Cancellation: a fault checks ctx before it takes a frame to read a page and
+// before it waits for a page being filled; [Pager.LatchExclusive] and
+// [Pager.ReadPage] check it once per call; every latch, frame and I/O-slot
+// wait honours it. A [Pager.Fault] or [Ring.Fault] that finds its page
+// resident returns without checking ctx (task 3607: the check was 2.6% of the
+// query CPU). A loop that faults many resident pages therefore observes
+// cancellation through its own check, once per row, page or step, as every
+// scan, cursor and chain walk of the store does (docs/page-cache.md §2).
 type Pager struct {
 	arena  *Arena
 	frames *FrameTable
@@ -336,6 +346,22 @@ func (p *Pager) touch(f uint32, r *Ring) {
 	p.frames.touchOnce(f)
 }
 
+// touchFrom is touch for a hit whose state word st was just loaded: a frame
+// whose usage the access would not raise (saturated, or nonzero under a
+// ring) is not loaded again, so a hit on a hot frame reads its state word
+// once (task 3607).
+func (p *Pager) touchFrom(f uint32, st State, r *Ring) {
+	if r == nil {
+		if st.Usage() < UsageMax {
+			p.frames.Touch(f)
+		}
+		return
+	}
+	if st.Usage() == 0 {
+		p.frames.touchOnce(f)
+	}
+}
+
 // Fault makes page of data file k resident and returns its frame, recording
 // the access in the frame's CLOCK usage counter ([FrameTable.Touch]). The frame
 // index is a hint, exactly as a page-table lookup: the caller confirms it with
@@ -345,7 +371,9 @@ func (p *Pager) touch(f uint32, r *Ring) {
 //
 // A page at or beyond the end of the file reads as an all-zero page (§1.8).
 // Fault honours ctx while it waits for a frame, for an I/O slot, or for a
-// concurrent fault of the same page. It fails with ctx's error, the frame
+// concurrent fault of the same page, and checks it before it reads; a hit on a
+// resident page does not check ctx, so a cancelled ctx still returns a
+// resident page. It fails with ctx's error, the frame
 // source's error, an error wrapping [ErrPageOutOfRange] for an unregistered
 // file or a page above [MaxPageNo], the read error of the file wrapped with
 // [pagefile.ErrIOFailure] (the Pager stays healthy), or [ErrFailed] when the
@@ -362,6 +390,12 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 // 382 task 3436, FINDING 4651). Under a [TryOnly] context a held latch fails
 // with [ErrWouldBlock]. Errors are those of [Pager.Fault] and ctx's.
 func (p *Pager) LatchExclusive(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
+	// Checked once per call: the fault below does not check ctx on a hit, and
+	// write loops (chain writes, tree retirement, page reclamation) observe
+	// cancellation here.
+	if err := ctx.Err(); err != nil {
+		return UnmappedFrame, err
+	}
 	b := MakeBinding(uint8(k), page)
 	for {
 		f, err := p.fault(ctx, k, page, nil)
@@ -391,14 +425,16 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 		if err := p.Err(); err != nil {
 			return UnmappedFrame, err
 		}
-		if err := ctx.Err(); err != nil {
-			return UnmappedFrame, err
-		}
 		if f, ok := p.pages.Lookup(fileIdx, page); ok {
-			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
-				p.touch(f, r)
+			if st := p.frames.State(f); p.frames.Binding(f) == b && st.FrameState() == FrameBound {
+				p.touchFrom(f, st, r)
 				p.hits.inc()
 				return f, nil
+			}
+			// ctx is checked before every wait and every read, never on a
+			// hit: a resident page costs no context check (task 3607).
+			if err := ctx.Err(); err != nil {
+				return UnmappedFrame, err
 			}
 			// Another goroutine is filling the frame (or eviction is detaching
 			// it): wait for its exclusive latch, then look again. The wait
@@ -412,6 +448,9 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 				runtime.Gosched()
 			}
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return UnmappedFrame, err
 		}
 		f, slot, err := p.acquire(ctx, r)
 		if err != nil {
@@ -695,8 +734,13 @@ func (p *Pager) SyncFile(k pagefile.FileKind) error {
 // exclusive latch between attempts, and after a bounded number of attempts
 // copies under the shared latch (3390 C4). It satisfies
 // [pagefile.PageReader]; the page allocator reads SPACE_MAP pages through it.
-// Errors are those of [Pager.Fault] and ctx's.
+// Errors are those of [Pager.Fault] and ctx's; unlike Fault, ReadPage checks
+// ctx on every call, so a chain walk that reads page after page observes
+// cancellation even when every page is resident.
 func (p *Pager) ReadPage(ctx context.Context, k pagefile.FileKind, page uint64, dst *[pagefile.PageSize / 8]uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b := MakeBinding(uint8(k), page)
 	for attempt := 0; ; attempt++ {
 		f, err := p.Fault(ctx, k, page)
