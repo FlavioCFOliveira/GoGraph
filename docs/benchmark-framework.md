@@ -439,11 +439,68 @@ Task families annotate the header with run facts: fixture fingerprints
 (`cypher/plan_cache`, `cypher/csr_pair_cache`), and durability notices and
 disk usage (`durability.*`).
 
+### 6.1 Profiling a run
+
+`run -prof <dir>` profiles the run; without it nothing below happens and the
+run is unchanged. `<dir>` must be absent or empty, outside `-data`, and on
+another mount than `-data`. The run is cut into slices at every record
+emission: slice `i` ends when record `i` is emitted, so for a serial item it
+holds the previous execution's Teardown and this execution's Setup, Do and
+Verify. Parallel workers and background items emit their records after their
+block or item ends, so their slices are not per execution. The last slice,
+`(end)`, runs from the last record to the end of the run. Per slice `i`
+(four digits, zero-padded):
+
+| File | Content |
+|---|---|
+| `cpu_<i>.pb.gz` | CPU profile of the slice alone |
+| `allocs_<i>.pb.gz`, `mutex_<i>.pb.gz`, `block_<i>.pb.gz` | the process profiles at the end of the slice, **cumulative** since the process started: diff two slices with `go tool pprof -base <earlier> <later>` |
+| `slices.tsv` | one row per slice, after a header row |
+| `trace_<i>.out` | with `-trace`: a `runtime/trace` of one execution of the target, started in slice `i` |
+
+`slices.tsv` columns: `slice`, `end_s` (seconds since profiling started),
+`slice_s` (the slice's wall time), `path`, `task`, `round`, `worker`,
+`elapsed_ms` (the record's `ElapsedNs`; 0 when untimed), `untimed`, `count`,
+then the cumulative `runtime.MemStats` and goroutine count at the end of the
+slice: `heap_inuse`, `heap_sys`, `sys`, `num_gc`, `pause_total_ns`,
+`gc_cpu_fraction`, `total_alloc`, `mallocs`, `goroutines`.
+
+| Flag | Effect |
+|---|---|
+| `-blockrate <ns>` | `runtime.SetBlockProfileRate`; 0 (default) leaves the block profile empty |
+| `-mutexfrac <n>` | `runtime.SetMutexProfileFraction`; 0 (default) leaves the mutex profile empty |
+| `-trace '<Task(key: value, …)>'` | traces every execution of that task invocation, written as in the record's `task` column (for example `PortalBaseQuestion(id: "Q076")`), from the end of its Setup to the end of its Teardown; the given parameters must match, others are ignored. A run in which no execution matched exits 1. Executions that overlap an active trace are not traced separately |
+
+The three flags are refused without `-prof`. The header gains a `profile`
+annotation (directory, rates, trace target, notice).
+
+**Cost.** Each slice costs about 0.2 s of wall time on the engine goroutine:
+`pprof.StopCPUProfile` waits for the runtime's profile writer, which polls
+every 100 ms. The cost is outside every record's measured Do, but inside the
+measured span of every enclosing sequence; with the profilers running, a
+profiled run's timings are diagnostic, never results. The CPU, block and
+mutex profilers and the tracer are process-wide: one process profiles one
+run at a time. On macOS, pprof overstates `pthread_cond_*`; judge shares
+against the remaining samples.
+
+Example, the 2025 Portal BASE questions with a 1 GiB page cache:
+
+```sh
+go run ./cmd/gograph-bench run -data $R -out $O/q -prof $O/q-prof -mutexfrac 1 -blockrate 10000 \
+  -trace 'PortalBaseQuestion(id: "Q076")' -set portalbase.years=2025 -set portalbase.pagecache=1073741824 \
+  bench/perf/scripts/portalbase/questions.bench
+```
+
+`portalbase.pagecache` is the page-cache arena in bytes of the store
+`PortalBaseOpen` opens: 0 (default) is the engine's 64 MiB; any other value
+must be at least `paged.MinPageCacheBytes` (64 pages, 1 MiB) and is rounded down to
+whole pages by the engine.
+
 ## 7. Commands and exit codes
 
 | Command | Does | Writes into `-out` |
 |---|---|---|
-| `run -data <dir> -out <dir> [-set k=v]… <script>` | runs one script in this process | `records.jsonl`, `bench.txt`, `report.txt`, `header.json` |
+| `run -data <dir> -out <dir> [-set k=v]… [-prof <dir> [-blockrate ns] [-mutexfrac n] [-trace <task>]] <script>` | runs one script in this process; `-prof` profiles it (§ 6.1) | `records.jsonl`, `bench.txt`, `report.txt`, `header.json`; profiles into `-prof` |
 | `parse [-set k=v]… <script>` | prints the effective properties and the canonical script | nothing |
 | `list [-markdown]` | prints every task type and property | nothing |
 | `sample [-n K] -data -out [-set]… [-proc-set i:k=v]… [-gomaxprocs N] [-gogc V] [-gomemlimit V] [-benchstat bin] <script>` | runs K `run` children one after another and checks they did identical work | `p<i>/`, `samples.txt`, `summary.txt`, `warmup.tsv`, `processes.tsv` |
@@ -767,6 +824,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `paths.iters` | int | 1 | per-worker repetitions of the paths kernels, written ': ${paths.iters}' |
 | `portalbase.cache` | string | /Volumes/DataAUX/datasets/portalbase/raw | download cache of the real Portal BASE snapshot (outside the repository) |
 | `portalbase.decoders` | int | 4 | goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load) |
+| `portalbase.pagecache` | int | 0 | page-cache bytes of the store PortalBaseOpen opens (0: the engine default, 64 MiB) |
 | `portalbase.years` | string |  | years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025 |
 | `records.max` | int | 1000000 | maximum records between ClearStats controls |
 | `scale` | string | small | workload size: tiny, small or large |
