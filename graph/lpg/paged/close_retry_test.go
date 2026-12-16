@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,9 +96,11 @@ func TestCloseHonoursCtx(t *testing.T) {
 
 // TestImplicitWritesRetryCommittedConflicts proves that concurrent implicit
 // single writes on one hub node — each creating relationships to and from
-// it, and removing some — never surface a serialization conflict with a
-// version committed after their snapshot: every call succeeds and the hub's
-// relationships are exactly the model's.
+// it, and removing some — never surface a serialization conflict a fresh
+// snapshot cures: every call either succeeds or, when the hub stays
+// saturated for the whole wait budget, fails with
+// mvcc.ErrWaitBudgetExceeded having written nothing (task 3550). The hub's
+// relationships are exactly the model built from the outcomes.
 func TestImplicitWritesRetryCommittedConflicts(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	const (
@@ -115,22 +118,34 @@ func TestImplicitWritesRetryCommittedConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := g.WriteCounts()
+	// outcome records, per leaf, which of its three writes committed.
+	type outcome struct{ out, in, removed bool }
+	outcomes := make([]outcome, writers*edges)
 	var wg sync.WaitGroup
 	errs := make(chan error, writers*edges*3)
+	var saturated atomic.Int64
+	// ok reports whether a write committed; a budget refusal is counted, any
+	// other error is reported.
+	ok := func(err error) bool {
+		switch {
+		case err == nil:
+			return true
+		case errors.Is(err, mvcc.ErrWaitBudgetExceeded):
+			saturated.Add(1)
+		default:
+			errs <- err
+		}
+		return false
+	}
 	for w := range writers {
 		wg.Go(func() {
 			for i := range edges {
 				leaf := 1 + w*edges + i
-				if err := g.AddEdge(hub, leaf, int64(leaf)); err != nil {
-					errs <- err
-				}
-				if err := g.AddEdge(leaf, hub, int64(leaf)); err != nil {
-					errs <- err
-				}
+				o := &outcomes[leaf-1]
+				o.out = ok(g.AddEdge(hub, leaf, int64(leaf)))
+				o.in = ok(g.AddEdge(leaf, hub, int64(leaf)))
 				if i%3 == 0 {
-					if err := g.RemoveEdge(hub, leaf); err != nil {
-						errs <- err
-					}
+					o.removed = ok(g.RemoveEdge(hub, leaf))
 				}
 			}
 		})
@@ -138,31 +153,37 @@ func TestImplicitWritesRetryCommittedConflicts(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Errorf("implicit write refused: %v (serialization conflict: %v)", err, errors.Is(err, mvcc.ErrSerializationConflict))
+		t.Errorf("implicit write failed with neither success nor mvcc.ErrWaitBudgetExceeded: %v (serialization conflict: %v)", err, errors.Is(err, mvcc.ErrSerializationConflict))
 	}
 	ctx := context.Background()
-	for w := range writers {
-		for i := range edges {
-			leaf := 1 + w*edges + i
-			out, err := g.HasEdge(ctx, hub, leaf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			in, err := g.HasEdge(ctx, leaf, hub)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if out != (i%3 != 0) || !in {
-				t.Fatalf("leaf %d: out %v in %v, want out %v in true", leaf, out, in, i%3 != 0)
-			}
+	want := uint64(0)
+	for leaf := 1; leaf <= writers*edges; leaf++ {
+		o := outcomes[leaf-1]
+		wantOut := o.out && !o.removed
+		out, err := g.HasEdge(ctx, hub, leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := g.HasEdge(ctx, leaf, hub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out != wantOut || in != o.in {
+			t.Fatalf("leaf %d: out %v in %v, want out %v in %v (outcomes %+v)", leaf, out, in, wantOut, o.in, o)
+		}
+		if wantOut {
+			want++
+		}
+		if o.in {
+			want++
 		}
 	}
-	if size, err := g.Size(ctx); err != nil || size != uint64(writers*edges*2-writers*((edges+2)/3)) {
-		t.Fatalf("Size = %d, %v", size, err)
+	if size, err := g.Size(ctx); err != nil || size != want {
+		t.Fatalf("Size = %d, %v, want %d", size, err, want)
 	}
 	after := g.WriteCounts()
 	if after.Conflicts == before.Conflicts {
 		t.Log("no attempt was refused: the run did not exercise the retry")
 	}
-	t.Logf("write counters before %+v after %+v", before, after)
+	t.Logf("write counters before %+v after %+v; %d writes refused for the whole wait budget", before, after, saturated.Load())
 }

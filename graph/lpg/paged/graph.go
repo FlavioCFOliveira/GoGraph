@@ -534,7 +534,10 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 // refused with an [mvcc.Conflict] naming that writer, as any other
 // in-flight conflict. It stops when fn commits or fails otherwise, when
 // ctx ends, or once [mvcc.DefaultWaitBudget] has passed since the first
-// attempt, returning the last refusal. A refusal by an explicit transaction
+// attempt, returning the last refusal wrapped in [mvcc.ErrWaitBudgetExceeded]
+// (task 3550: the store is saturated on the objects fn writes; a caller
+// asserting on outcomes must expect it under contention). A woken writer
+// keeps its place inside Update ([Graph.UpdateTS]). A refusal by an explicit transaction
 // still in flight (an mvcc.Conflict Update neither waited out nor re-ran) is
 // returned at once. The graph.GraphV2 writes use it: like the old engine's
 // direct writes, a single write the caller cannot re-run itself does not
@@ -544,8 +547,11 @@ func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) e
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	for attempt := 0; ; attempt++ {
 		err := g.Update(ctx, fn)
-		if err == nil || !errors.Is(err, mvcc.ErrSerializationConflict) || !time.Now().Before(deadline) {
+		if err == nil || !errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, mvcc.ErrWaitBudgetExceeded) {
 			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
 		}
 		if c := (*mvcc.Conflict)(nil); errors.As(err, &c) && c.ConcurrentWriter() {
 			return err
@@ -635,17 +641,44 @@ func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) e
 // UpdateTS is [Graph.Update] returning the commit timestamp of the attempt
 // that committed ([Tx.CommitTS]): 0 when that attempt wrote nothing or when
 // an error is returned before any commit was published.
+//
+// A writer that a hand-off woke ([mvcc.WaitTable.HandOff]) keeps its place
+// ahead of the writers it inherited until it commits or gives up (task 3550):
+// when its attempt is refused by a version committed after its snapshot — a
+// newcomer that outlasted [mvcc.BargeDeferLimit] committed first — it runs
+// again at once, keeping its hand-off token and its queue; when it is refused
+// by a writer still in flight it waits at the head of that writer's queue
+// ([mvcc.WaitTable.WaitAhead]). Once mvcc.DefaultWaitBudget has passed, a
+// refusal is returned wrapped in [mvcc.ErrWaitBudgetExceeded].
 func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error) (uint64, error) {
 	g.c.Waits.YieldToHandoffs()
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	var (
-		inherited mvcc.WaitQueue
-		woken     bool
+		queue mvcc.WaitQueue // the writers queued behind this one, owned by it
+		owed  bool           // it holds a hand-off token (mvcc.WaitTable.HandoffDone)
+		ahead bool           // a hand-off woke it: it keeps its place (task 3550)
 	)
+	// On every return, panic included (a commit path calls the store's
+	// metrics backend, D653): the queue is handed on and the token retired,
+	// so no waiter is stranded and no later writer yields to a hand-off that
+	// never comes.
+	defer func() {
+		g.c.Waits.HandOff(queue)
+		if owed {
+			g.c.Waits.HandoffDone()
+		}
+	}()
 	for attempt := 0; ; attempt++ {
-		// The attempt consumes the inherited queue (WaitTable.Enter or
-		// HandOff); a woken waiter owes its hand-off token once it has run.
-		ts, err := g.attemptOwing(ctx, fn, inherited, woken)
+		// The attempt consumes the queue: it enters its bounded transaction
+		// with it, which hands it on when it ends; an attempt of a writer
+		// that keeps its place returns what it held into queue instead.
+		in := queue
+		queue = mvcc.WaitQueue{}
+		var keep *mvcc.WaitQueue
+		if ahead {
+			keep = &queue
+		}
+		ts, err := g.attempt(ctx, fn, in, keep)
 		if err == nil || ts != 0 {
 			// Committed: a schema-apply error after the publish is returned
 			// with the timestamp, never re-run. The commit is returned only
@@ -658,55 +691,85 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 			return ts, err
 		}
 		var c *mvcc.Conflict
-		if !errors.As(err, &c) || !g.c.Status.MayWait(c.HeadTS) {
+		if !errors.As(err, &c) {
 			return 0, err
 		}
-		var retry bool
-		var werr error
-		inherited, retry, woken, werr = g.c.Waits.Wait(ctx, g.c.Status, c.HeadTS, deadline)
+		if !time.Now().Before(deadline) {
+			return 0, fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
+		}
+		if !g.c.Status.MayWait(c.HeadTS) {
+			if ahead && g.ended(c.HeadTS) {
+				// A version committed after this attempt's snapshot: a woken
+				// writer runs again at once, keeping its token and its
+				// queue (task 3550).
+				continue
+			}
+			return 0, err
+		}
+		// Parked, the writer runs nothing: later writers need not defer to
+		// it until a hand-off wakes it again.
+		if owed {
+			g.c.Waits.HandoffDone()
+			owed = false
+		}
+		var (
+			inherited   mvcc.WaitQueue
+			retry, woke bool
+			werr        error
+		)
+		if ahead {
+			inherited, retry, woke, werr = g.c.Waits.WaitAhead(ctx, g.c.Status, c.HeadTS, deadline)
+		} else {
+			inherited, retry, woke, werr = g.c.Waits.Wait(ctx, g.c.Status, c.HeadTS, deadline)
+		}
+		queue = queue.Concat(inherited)
+		if woke {
+			owed, ahead = true, true
+		}
 		if werr != nil {
 			return 0, werr
 		}
 		if !retry {
-			if woken {
-				g.c.Waits.HandoffDone()
+			if !time.Now().Before(deadline) {
+				return 0, fmt.Errorf("%w: %w", mvcc.ErrWaitBudgetExceeded, err)
 			}
-			g.c.Waits.HandOff(inherited)
-			return 0, err
+			return 0, err // an explicit transaction still in flight
 		}
 		if c.HeadTS == mvcc.AbortedTS {
 			if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
-				g.c.Waits.HandOff(inherited)
-				if woken {
-					g.c.Waits.HandoffDone()
-				}
 				return 0, berr
 			}
 		}
 	}
 }
 
-// attemptOwing is [Graph.attempt] for a waiter woken with a hand-off token
-// (woken): the token is retired once the attempt has run, from a defer, so
-// an attempt that panics — the commit path calls the store's metrics
-// backend (sprint 382 D653) — does not leave it owed, which would make every
-// later Update yield to a hand-off that never comes.
-func (g *Graph[N, W]) attemptOwing(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue, woken bool) (uint64, error) {
-	if woken {
-		defer g.c.Waits.HandoffDone()
+// ended reports whether the writer of stamp head has ended — a commit
+// timestamp, or a transaction committed or aborted — so a refusal by its
+// version is cured by a fresh snapshot rather than by a wait.
+func (g *Graph[N, W]) ended(head uint64) bool {
+	if head < mvcc.TxIDBase {
+		return true
 	}
-	return g.attempt(ctx, fn, inherited)
+	st, _ := g.c.Status.Resolve(head)
+	return st == mvcc.StatusCommitted || st == mvcc.StatusAborted
 }
 
 // attempt runs fn once in a fresh bounded transaction and commits it, or
 // rolls it back on fn's error. It returns the commit timestamp
-// ([Tx.CommitTS]).
-func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue) (uint64, error) {
+// ([Tx.CommitTS]). The transaction consumes inherited: it hands it on when
+// it ends, or, with keep non-nil (a writer keeping its place, task 3550),
+// moves into *keep the queue it holds when it does not commit.
+func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue, keep *mvcc.WaitQueue) (uint64, error) {
 	tx, err := g.begin(ctx, mvcc.ImplicitTxBit|mvcc.BoundedTxBit, inherited)
 	if err != nil {
-		g.c.Waits.HandOff(inherited)
+		if keep != nil {
+			*keep = keep.Concat(inherited)
+		} else {
+			g.c.Waits.HandOff(inherited)
+		}
 		return 0, err
 	}
+	tx.keepQ = keep
 	if err := fn(tx); err != nil {
 		return 0, g.stopIfFatal(errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))))
 	}

@@ -46,9 +46,13 @@ type Tx[N comparable, W any] struct {
 	flags     uint64
 	inherited mvcc.WaitQueue
 	entered   bool
-	slot      int
-	startTS   uint64
-	done      bool
+	// keepQ, when set ([Graph.UpdateTS] for a writer woken by a hand-off),
+	// receives the wait queue the transaction holds if it does not commit,
+	// instead of handing it on (task 3550): the writer keeps its place.
+	keepQ   *mvcc.WaitQueue
+	slot    int
+	startTS uint64
+	done    bool
 
 	txid atomic.Uint64
 	cid  atomic.Uint32
@@ -94,7 +98,7 @@ func newTx[N comparable, W any](g *Graph[N, W]) *Tx[N, W] {
 // start begins the transaction: register the snapshot (register before
 // reading the clock, mvcc.Horizon.EnterHolding), reset the claim state, cid 1.
 func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
-	t.flags, t.inherited, t.entered, t.done = flags, inherited, false, false
+	t.flags, t.inherited, t.entered, t.done, t.keepQ = flags, inherited, false, false, nil
 	t.slot = t.g.c.Horizon.EnterHolding()
 	t.startTS = t.g.c.Clock.ReadTS()
 	t.g.c.Horizon.Publish(t.slot, t.startTS)
@@ -248,7 +252,7 @@ func (t *Tx[N, W]) abortEmpty(txid uint64) error {
 	g := t.g
 	aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
 	g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
-	t.leaveWaits(txid)
+	t.leaveRefused(txid)
 	return aerr
 }
 
@@ -348,12 +352,26 @@ func (t *Tx[N, W]) spiller(owner uint64, keeps []byte) *record.ChainTx {
 }
 
 // leaveWaits removes a bounded transaction from the wait table, after its
-// commit-status entry was published.
+// commit-status entry was published, and wakes the first writer waiting for
+// it.
 func (t *Tx[N, W]) leaveWaits(txid uint64) {
 	if t.entered {
 		t.g.c.Waits.Leave(txid)
 		t.entered = false
 	}
+}
+
+// leaveRefused is [Tx.leaveWaits] for a transaction that ends without
+// committing. With keepQ set (a writer woken by a hand-off, task 3550) the
+// entry's queue — the writers queued behind this one — is taken back into
+// keepQ rather than woken: the writer runs again ahead of them.
+func (t *Tx[N, W]) leaveRefused(txid uint64) {
+	if t.keepQ == nil || !t.entered {
+		t.leaveWaits(txid)
+		return
+	}
+	*t.keepQ = t.keepQ.Concat(t.g.c.Waits.Take(txid))
+	t.entered = false
 }
 
 // Commit commits the transaction (format §15.4): refuse when a read failed or
@@ -617,7 +635,7 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 	// the store's metrics backend) still releases the waiters and the
 	// writer; the undo pool finishes that rollback (sprint 382 D653).
 	defer func() {
-		t.leaveWaits(txid)
+		t.leaveRefused(txid)
 		g.counters.Abort(txid)
 		g.counters.EndWriter(txid)
 		g.c.Purger.Notify()
@@ -651,11 +669,18 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 	return err
 }
 
-// finish releases the snapshot, hands an unused inherited wait queue on,
-// returns the admission slot and returns the transaction to the pool.
+// finish releases the snapshot, hands an unused inherited wait queue on —
+// or moves it into keepQ, whose owner hands it on or enters its next attempt
+// with it — returns the admission slot and returns the transaction to the
+// pool.
 func (t *Tx[N, W]) finish() {
 	t.done = true
-	t.g.c.Waits.HandOff(t.inherited)
+	if t.keepQ != nil {
+		*t.keepQ = t.keepQ.Concat(t.inherited)
+		t.keepQ = nil
+	} else {
+		t.g.c.Waits.HandOff(t.inherited)
+	}
 	t.inherited = mvcc.WaitQueue{}
 	t.g.unpin(t.slot)
 	if t.admitted {

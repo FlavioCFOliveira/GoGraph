@@ -33,6 +33,16 @@ package mvcc
 //   - A fresh writer defers to a woken waiter for at most [BargeDeferLimit]
 //     ([WaitTable.YieldToHandoffs]), so the waiter the queue chose takes its
 //     claims first.
+//   - A woken waiter keeps its place (task 3550): when its attempt is refused
+//     again — a newcomer that outlasted the deferral committed first, or
+//     claimed first and is in flight — it does not hand its queue on. Its
+//     attempt's entry is taken back with the queue ([WaitTable.Take]); it
+//     re-runs at once against a committed refusal, keeping its hand-off
+//     token, or waits for an in-flight one at the head of that writer's
+//     queue ([WaitTable.WaitAhead]), and enters its next attempt with every
+//     waiter it held ([WaitQueue.Concat]). Without it, a writer woken by the
+//     FIFO lost to every barging newcomer and went to the back, and could
+//     lose for its whole wait budget (task 3550, rmp 3532 FINDINGs 5907, 5913).
 //   - Every wait is bounded by the writer's deadline and by its context; a
 //     timed-out wait reports no retry and the caller returns its refusal, a
 //     cancelled one returns the context's error.
@@ -67,6 +77,7 @@ package mvcc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -78,10 +89,19 @@ import (
 )
 
 // DefaultWaitBudget bounds how long one writer keeps waiting out blockers
-// before it returns its refusal; [WaitTable.Wait] applies it to a zero
-// deadline. It is the current engine's direct-write budget (graph/lpg
-// directWaitBudget, measured there).
+// and re-running before it gives up with an error wrapping
+// [ErrWaitBudgetExceeded] and its last refusal; [WaitTable.Wait] applies it
+// to a zero deadline. It is the current engine's direct-write budget
+// (graph/lpg directWaitBudget, measured there).
 const DefaultWaitBudget = time.Second
+
+// ErrWaitBudgetExceeded reports a writer that kept being refused by other
+// writers of the same objects for its whole wait budget ([DefaultWaitBudget]):
+// the store is saturated on those objects (task 3550). The error wraps the
+// last refusal, so errors.Is(err, [ErrSerializationConflict]) also holds and
+// errors.As recovers its [Conflict]. Nothing of the refused attempts was
+// committed; the caller may run its operation again later.
+var ErrWaitBudgetExceeded = errors.New("mvcc: wait budget exceeded: the writer kept being refused by concurrent writers")
 
 // BargeDeferLimit bounds how long a fresh writer defers to woken waiters
 // ([WaitTable.YieldToHandoffs]). It is a priority hint, not an exclusion.
@@ -132,6 +152,28 @@ type WaitQueue struct{ head, tail *txWaiter }
 
 // Empty reports whether q holds no waiter.
 func (q WaitQueue) Empty() bool { return q.head == nil }
+
+// Concat returns q followed by r, as one queue owned by the caller. q and r
+// are consumed: neither may be used afterwards.
+func (q WaitQueue) Concat(r WaitQueue) WaitQueue {
+	switch {
+	case q.head == nil:
+		return r
+	case r.head == nil:
+		return q
+	}
+	q.tail.next = r.head
+	return WaitQueue{head: q.head, tail: r.tail}
+}
+
+// pushFront puts w at the head of the queue.
+func (q *WaitQueue) pushFront(w *txWaiter) {
+	w.next = q.head
+	q.head = w
+	if q.tail == nil {
+		q.tail = w
+	}
+}
 
 // push appends w to the queue.
 func (q *WaitQueue) push(w *txWaiter) {
@@ -219,6 +261,23 @@ func (t *WaitTable) Leave(txID uint64) {
 	t.HandOff(q)
 }
 
+// Take removes txID's entry, as [WaitTable.Leave] does, but wakes no waiter:
+// it returns the entry's queue to the caller, which owns it from then on and
+// enters its next bounded attempt with it or hands it on. A writer woken by a
+// hand-off whose attempt was refused takes its queue back this way, to keep
+// its place ahead of the writers behind it (task 3550). It runs after the
+// attempt's commit-status entry is published ABORTED, as Leave does; an
+// absent entry yields an empty queue.
+func (t *WaitTable) Take(txID uint64) WaitQueue {
+	key := txKey(txID)
+	sh := t.shard(key)
+	sh.mu.Lock()
+	q := sh.m[key]
+	delete(sh.m, key)
+	sh.mu.Unlock()
+	return q
+}
+
 // HandOff wakes the first waiter of q that has not given up and hands it the
 // waiters behind it; abandoned waiters are dropped. The woken waiter owes one
 // [WaitTable.HandoffDone]. A writer that inherited q and will not enter a
@@ -268,6 +327,19 @@ func (t *WaitTable) HandOff(q WaitQueue) {
 // queue on itself. A stamp naming a txid never minted returns an error
 // wrapping [ErrInvalidStamp].
 func (t *WaitTable) Wait(ctx context.Context, status *CommitStatus, head uint64, deadline time.Time) (inherited WaitQueue, retry, woken bool, err error) {
+	return t.wait(ctx, status, head, deadline, false)
+}
+
+// WaitAhead is [WaitTable.Wait] for a writer that holds its place ahead of
+// a queue — one woken by a hand-off whose attempt was refused by an
+// in-flight writer (task 3550): it parks at the HEAD of head's queue rather
+// than at its tail, so it is the next writer head's end wakes.
+func (t *WaitTable) WaitAhead(ctx context.Context, status *CommitStatus, head uint64, deadline time.Time) (inherited WaitQueue, retry, woken bool, err error) {
+	return t.wait(ctx, status, head, deadline, true)
+}
+
+// wait is [WaitTable.Wait] (ahead false) and [WaitTable.WaitAhead].
+func (t *WaitTable) wait(ctx context.Context, status *CommitStatus, head uint64, deadline time.Time, ahead bool) (inherited WaitQueue, retry, woken bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return WaitQueue{}, false, false, err
 	}
@@ -287,7 +359,11 @@ func (t *WaitTable) Wait(ctx context.Context, status *CommitStatus, head uint64,
 		return WaitQueue{}, retry, false, err
 	}
 	w := &txWaiter{ch: make(chan struct{}, 1)}
-	q.push(w)
+	if ahead {
+		q.pushFront(w)
+	} else {
+		q.push(w)
+	}
 	sh.m[key] = q
 	sh.mu.Unlock()
 	metrics.IncCounter("lpg.mvcc.commit_waits", 1)

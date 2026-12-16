@@ -212,3 +212,57 @@ func TestWaitTable_PollWithoutEntry(t *testing.T) {
 		}
 	})
 }
+
+// TestWaitTable_TakeAndWaitAhead (task 3550): a writer that keeps its place
+// parks at the HEAD of a holder's queue (WaitAhead); Take removes the
+// holder's entry and returns its queue without waking anyone; handing that
+// queue on wakes the writer that waited ahead first, which inherits the
+// rest. Concat keeps the order of both queues.
+func TestWaitTable_TakeAndWaitAhead(t *testing.T) {
+	t.Parallel()
+	cs := newStatus(t, 2)
+	var wt WaitTable
+	holder := begin(t, cs, BoundedTxBit)
+	wt.Enter(holder, WaitQueue{})
+
+	results := make(chan waitResult, 2)
+	park := func(id int, ahead bool) {
+		go func() {
+			wait := wt.Wait
+			if ahead {
+				wait = wt.WaitAhead
+			}
+			q, retry, woken, err := wait(context.Background(), cs, holder, time.Now().Add(10*time.Second))
+			r := waitResult{id: id, q: q, retry: retry, woken: woken, err: err, release: make(chan struct{})}
+			results <- r
+			if woken {
+				<-r.release
+				wt.HandoffDone()
+				wt.HandOff(q)
+			}
+		}()
+	}
+	park(0, false)
+	awaitQueued(t, &wt, holder, 1)
+	park(1, true) // arrives second, parks first
+	awaitQueued(t, &wt, holder, 2)
+
+	q := wt.Take(holder)
+	if n := wt.queued(holder); n != 0 {
+		t.Fatalf("%d waiters still listed after Take, want 0", n)
+	}
+	select {
+	case r := <-results:
+		t.Fatalf("Take woke waiter %d", r.id)
+	case <-time.After(5 * time.Millisecond):
+	}
+	commit(t, cs, holder, 1)
+	wt.HandOff(WaitQueue{}.Concat(q).Concat(WaitQueue{}))
+	for _, want := range []int{1, 0} {
+		r := <-results
+		if r.id != want || !r.retry || !r.woken || r.err != nil {
+			t.Fatalf("woke %+v, want waiter %d woken with retry", r, want)
+		}
+		close(r.release)
+	}
+}
