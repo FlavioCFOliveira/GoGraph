@@ -106,16 +106,20 @@ func buildRaceScanCounts(t *testing.T, eng *Engine) map[string]int64 {
 // An index build holds commits in flight long enough to open that window.
 func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
 	t.Parallel()
+	// rounds: 30 at 8 writers (rmp #3158, was 40) — 15 builds of each DDL
+	// kind, each racing the same 3 ms of committing writers; 30 is the most
+	// rounds that halves the test's CPU together with the one-scan-per-round
+	// oracle. The writers' MERGE scans every :L node and the nodes earlier
+	// rounds left stay, so a round costs more the later it runs. At 64 writers
+	// the 30 rounds grew the graph past 32 000 ids, spent 69 % of the CPU in
+	// MERGE scans and took 68 s without -race, past the test timeout with it
+	// (rmp #3562): that arm runs 6 rounds, 3 builds of each kind.
 	for _, arm := range []struct {
-		writers int
-	}{{8}, {64}} {
+		writers, rounds int
+	}{{8, 30}, {64, 6}} {
 		t.Run(fmt.Sprintf("writers=%d", arm.writers), func(t *testing.T) {
-			// 30 rounds (rmp #3158, was 40): 15 builds of each DDL kind, each
-			// racing the same 3 ms of committing writers. The writers' MERGE
-			// scans grow with the nodes earlier rounds left, so the cost of a
-			// round rises with its index; 30 is the most rounds that halves the
-			// test's CPU together with the one-scan-per-round oracle.
-			const rounds, mergeKeys = 30, 8
+			rounds := arm.rounds
+			const mergeKeys = 8
 			ctx := context.Background()
 			eng := buildRaceEngine(t)
 			var mu sync.Mutex

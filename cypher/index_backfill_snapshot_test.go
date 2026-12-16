@@ -45,22 +45,49 @@ const backfillSnapshotSeedSize = 20_000
 func backfillSnapshotSeed(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
 	g := lpgtest.StringFloat64(tb)
-	for i := 0; i < backfillSnapshotSeedSize; i++ {
+	backfillSeedBatched(tb, g, backfillSnapshotSeedSize, func(w lpg.WriteView[string, float64], i int) error {
 		key := fmt.Sprintf("k%d", i)
-		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			tb.Fatalf("seed label %d: %v", i, err)
+		if err := w.SetNodeLabel(key, "Person"); err != nil {
+			return fmt.Errorf("label: %w", err)
 		}
-		if err := g.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
-			tb.Fatalf("seed name %d: %v", i, err)
+		if err := w.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
+			return fmt.Errorf("name: %w", err)
 		}
-		if err := g.SetNodeProperty(key, "tag", lpg.StringValue(key)); err != nil {
-			tb.Fatalf("seed tag %d: %v", i, err)
+		if err := w.SetNodeProperty(key, "tag", lpg.StringValue(key)); err != nil {
+			return fmt.Errorf("tag: %w", err)
 		}
-		if err := g.SetNodeProperty(key, "age", lpg.Int64Value(int64(i*2))); err != nil {
-			tb.Fatalf("seed age %d: %v", i, err)
+		if err := w.SetNodeProperty(key, "age", lpg.Int64Value(int64(i*2))); err != nil {
+			return fmt.Errorf("age: %w", err)
+		}
+		return nil
+	})
+	return g
+}
+
+// backfillSeedBatchSize is the number of seed nodes backfillSeedBatched writes
+// per storage transaction.
+const backfillSeedBatchSize = 1000
+
+// backfillSeedBatched calls fn for i in [0, n), backfillSeedBatchSize calls per
+// storage transaction ([lpg.Graph.ApplyVersioned]). The committed graph is the
+// one an implicit transaction per write would leave; one transaction per write
+// made a 20 000-node seed cost minutes under -race (rmp #3562).
+func backfillSeedBatched(tb testing.TB, g *lpg.Graph[string, float64], n int, fn func(w lpg.WriteView[string, float64], i int) error) {
+	tb.Helper()
+	for from := 0; from < n; from += backfillSeedBatchSize {
+		to := min(from+backfillSeedBatchSize, n)
+		if err := g.ApplyVersioned(func(tx lpg.WriteTx) error {
+			w := g.Writer(tx)
+			for i := from; i < to; i++ {
+				if err := fn(w, i); err != nil {
+					return fmt.Errorf("seed node %d: %w", i, err)
+				}
+			}
+			return nil
+		}); err != nil {
+			tb.Fatalf("seed nodes [%d, %d): %v", from, to, err)
 		}
 	}
-	return g
 }
 
 // backfillSnapshotRows runs query and returns its single column, sorted, so two

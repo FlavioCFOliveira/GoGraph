@@ -64,15 +64,16 @@ import (
 func schemaGateSeed(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
 	g := lpgtest.StringFloat64(tb)
-	for i := 0; i < n; i++ {
+	backfillSeedBatched(tb, g, n, func(w lpg.WriteView[string, float64], i int) error {
 		key := fmt.Sprintf("k%d", i)
-		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			tb.Fatalf("seed label %d: %v", i, err)
+		if err := w.SetNodeLabel(key, "Person"); err != nil {
+			return fmt.Errorf("label: %w", err)
 		}
-		if err := g.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
-			tb.Fatalf("seed prop %d: %v", i, err)
+		if err := w.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
+			return fmt.Errorf("name: %w", err)
 		}
-	}
+		return nil
+	})
 	return g
 }
 
