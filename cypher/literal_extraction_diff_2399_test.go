@@ -57,8 +57,8 @@ func diffErrClass(err error) string {
 }
 
 // diffObserve is litRun with a per-statement deadline, reduced to what must be
-// identical: columns, rows (sorted when the statement imposes no order), and
-// the error class.
+// identical: columns, rows (entity ids renumbered by [diffNormaliseIDs], sorted
+// when the statement imposes no order), and the error class.
 func diffObserve(e *Engine, q string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -66,12 +66,37 @@ func diffObserve(e *Engine, q string) (string, bool) {
 	if ctx.Err() != nil {
 		return "", false // inconclusive: the host, not the engine, decided it
 	}
-	rows := o.rows
+	rows := make([]string, len(o.rows))
+	for i, r := range o.rows {
+		rows[i] = diffNormaliseIDs(r)
+	}
 	if !strings.Contains(strings.ToUpper(q), "ORDER BY") {
-		rows = slices.Clone(rows)
 		slices.Sort(rows)
 	}
 	return fmt.Sprintf("cols=%q rows=%q err=%s", o.cols, rows, diffErrClass(o.err)), true
+}
+
+// diffEntityID matches a rendered node or relationship id.
+var diffEntityID = regexp.MustCompile(`\b(node|rel)#(\d+)`)
+
+// diffNormaliseIDs renumbers the node and relationship ids of one rendered row
+// by order of first appearance within the row, per kind. Paged ids are opaque
+// (allocated per page block), so two engines that run identical statements may
+// assign different ids to the same entity; the renumbering removes that while
+// keeping which positions in the row name the same entity.
+func diffNormaliseIDs(row string) string {
+	seen := map[string]int{}
+	next := map[string]int{}
+	return diffEntityID.ReplaceAllStringFunc(row, func(m string) string {
+		sub := diffEntityID.FindStringSubmatch(m)
+		n, ok := seen[m]
+		if !ok {
+			n = next[sub[1]]
+			next[sub[1]] = n + 1
+			seen[m] = n
+		}
+		return fmt.Sprintf("%s#%d", sub[1], n)
+	})
 }
 
 // diffWrites matches a statement that may change the graph. openCypher has no
