@@ -17,9 +17,8 @@ type WeightCodec[W any] = codec.WeightCodec[W]
 
 // ErrNoWeightCodec is returned by [Tx.AddEdge] when the caller passes
 // a non-zero weight to a store that was constructed without a typed
-// [WeightCodec] (i.e. via [NewStore] or [NewStoreWithCodec]). Zero-
-// weight calls remain accepted on those constructors and buffer an
-// [OpAddEdge] (unweighted) record.
+// [WeightCodec] (Options.WeightCodec is nil). Zero-weight calls are still
+// accepted by such a store.
 var ErrNoWeightCodec = errors.New("txn: store has no WeightCodec; cannot persist non-zero edge weight")
 
 // NewInt64WeightCodec returns [codec.Int64Weight].

@@ -42,7 +42,7 @@ const coalesceFloor = 1.60
 // The coalescing itself was never missing: wal.Writer.SyncGroup has been
 // leader/follower since it was written, and store/txn has carried the apply-ordering
 // gate since #1507. What blocked it was structural — the engine called
-// Tx.CommitWALOnly from inside the EXCLUSIVE visibility barrier, so there was never
+// the WAL-only commit (since deleted) from inside the EXCLUSIVE visibility barrier, so there was never
 // a second committer in flight for a leader to coalesce with, and the mechanism was
 // present but unreachable. Retiring the single-writer semaphore (#2296) and moving
 // version ownership onto the transaction left the commit finalisation running under

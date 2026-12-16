@@ -514,8 +514,8 @@ The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (th
 #### Second pass, and the examples leave the per-push gate (rmp #2618, #3172)
 
 Historical record: the 38 packages named here were removed with `examples/`
-(`678ffd0e`). The Makefile still carries the `test-examples` target and the
-`./examples/...` filter of `test-short`; see the target table.
+(`678ffd0e`), and the `test-examples` target and the `./examples/...` filter of
+`test-short` were removed from the Makefile with them (rmp #3561).
 
 **Packages that left the per-push gate.** All 38 packages under `./examples/`.
 `test-short` (and therefore `make ci`) now tests every package except
@@ -754,8 +754,7 @@ discipline is enforced by tooling, not folklore.
 
 | Target | Layer | Equivalent command |
 |---|---|---|
-| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package; the Makefile's ./examples/... filter now excludes nothing> \| bash scripts/pkg_time_budget.sh` |
-| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci`; `examples/` was removed, so the target has no packages to run (`go list ./examples/...` fails with `lstat ./examples/: no such file or directory`) |
+| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package> \| bash scripts/pkg_time_budget.sh` |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
@@ -896,7 +895,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 7 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
 | 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** (until `examples/` was removed it excluded `./examples/...`, which ran in `make test-examples`, rmp #2618) |
+| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -1245,7 +1244,6 @@ by developer discipline before pushing or tagging:
 | Layer | When to run | Command |
 |---|---|---|
 | **short** | before every push (also folded into `make ci`) | `make test-short` |
-| **short, examples** | none: `examples/` was removed from the module, and `make test-examples` has no packages to run | `make test-examples` |
 | **soak** | periodically and before a major release | dedicated soak harness / `SOAK_FULL=1 make soak` |
 | **nightly** | periodically | `make test-nightly` |
 

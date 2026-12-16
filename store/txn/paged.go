@@ -27,9 +27,8 @@ import (
 )
 
 // ErrNotSupportedByPagedStore reports an operation a paged-engine store
-// refuses: [Tx.CommitWALOnly] (the paged engine has no WAL-only commit), and
-// the ops a [PagedBackend] cannot express on the paged record model. Nothing is
-// written when it is returned.
+// refuses: an op a [PagedBackend] cannot express on the paged record model.
+// Nothing is written when it is returned.
 var ErrNotSupportedByPagedStore = errors.New("txn: operation not supported by a paged-engine store")
 
 // errNilPagedBackend reports a [NewPagedStore] call without a backend.
@@ -72,7 +71,7 @@ type PagedBackend[N comparable, W any] interface {
 // values with; it may be nil. opts.Codec is required; opts.WeightCodec may be
 // nil (then [Tx.AddEdge] refuses a non-zero weight with [ErrNoWeightCodec]);
 // opts.ResumeTxnSeq is ignored, because a paged store mints no transaction
-// sequence. maxTxnOps follows the convention of [NewStoreWithOptionsCapped].
+// sequence. maxTxnOps: 0 selects [DefaultMaxTxnOps] and [MaxTxnOpsUnlimited] disables the cap.
 //
 // A paged store has no WAL writer of its own and no node-id reservation
 // annex: ids come from the paged engine's dense allocators, and durability is
@@ -94,7 +93,6 @@ func NewPagedStore[N comparable, W any](g *lpg.Graph[N, W], backend PagedBackend
 		maxTxnOps: resolveMaxTxnOps(maxTxnOps),
 		paged:     backend,
 	}
-	s.applyWaiters = make(map[uint64]chan struct{})
 	s.inflightCond = sync.NewCond(&s.inflightMu)
 	return s, nil
 }
@@ -106,9 +104,8 @@ func (s *Store[N, W]) IsPaged() bool { return s.paged != nil }
 // commitPaged is the commit of a paged store: refuse an over-cap buffer, then
 // hand the buffer to the backend, which applies and commits it as one storage
 // transaction. The caller has marked nothing; the transaction ends here
-// whatever the outcome, and the caller's deferred finishCommit releases the
-// writer registration (no sequence is minted, so the apply gate owes
-// nothing).
+// whatever the outcome, and the caller's deferred [Tx.releaseWriter] releases
+// the writer registration.
 func (t *Tx[N, W]) commitPaged(ctx context.Context) error {
 	t.markFinished()
 	if len(t.ops) == 0 {

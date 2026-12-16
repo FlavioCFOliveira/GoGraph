@@ -756,7 +756,6 @@ left the pool and were not returned.
 | `store.pool.edge_handles_encoders` | `store/snapshot` `edgeHandlesEncoders` | zstd encoder of an edge-handles snapshot file. |
 | `store.pool.edge_handles_decoders` | `store/snapshot` `edgeHandlesDecoders` | zstd decoder of an edge-handles snapshot file. |
 | `store.pool.encode_scratch` | `store/txn` `encodeScratchPool` | WAL frame encode scratch of a commit. |
-| `store.pool.apply_slot` | `store/txn` `applySlotPool` | Apply-gate parking slot of a committer that waits its turn. |
 
 `search.JohnsonAPSP` has no pool of its own: it borrows from the Dijkstra pool
 and is counted by `search.pool.dijkstra.*`.
