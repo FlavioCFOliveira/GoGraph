@@ -160,7 +160,10 @@ func runChild(ctx context.Context, f *flags, pw string, stdout io.Writer) error 
 		return err
 	}
 	defer func() { _ = ref.Close(ctx) }() // closing the driver carries no result
-	gg := target.NewGoGraph()
+	gg, err := target.NewGoGraph()
+	if err != nil {
+		return err
+	}
 	defer func() { _ = gg.Close() }() // in-memory engine; nothing to report
 	cfg := f.config()
 	cfg.BeforeGoGraph = func(seq, index int, prefix []string, stmt string, ro target.Outcome) {

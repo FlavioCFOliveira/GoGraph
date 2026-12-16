@@ -6,18 +6,16 @@
 // Storage is a directed multigraph, as openCypher's data model requires: every
 // relationship has a stored direction, and a CREATE always adds a relationship,
 // including a parallel edge between an existing node pair. An undirected
-// pattern is resolved by traversing both directions. Weightless is the right
-// choice because Cypher has no
-// edge-weight concept: the engine records the zero weight for every
-// relationship, and the one path that reads a weight back (transaction undo)
-// only ever reads that same zero, so the per-node weight column carries no
-// information. Leave Weightless unset on a graph that is also queried with a
-// weight-consuming search algorithm (Dijkstra, A*, Bellman-Ford); see
-// adjlist.Config.Weightless for that contract.
+// pattern is resolved by traversing both directions. The graph is built with
+// [lpg.New], which takes a [lpg.Config], a key codec and a weight codec.
+// Cypher has no edge-weight concept, so a weight column carries no information
+// for it; [lpg.Config].Weightless drops that column, and requires a nil weight
+// codec. Leave Weightless unset, with a weight codec, on a graph that is also
+// queried with a weight-consuming search algorithm (Dijkstra, A*,
+// Bellman-Ford). [NewEngine] takes a *lpg.Graph[string, float64].
 //
-//	g := lpg.New[string, float64](adjlist.Config{
-//		Weightless: true,
-//	})
+//	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+//	if err != nil { ... }
 //	// ... populate graph ...
 //
 //	engine := cypher.NewEngine(g)
