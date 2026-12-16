@@ -173,8 +173,12 @@ func (s *syncBuffer) String() string {
 }
 
 // bigValue returns a string property value stored out of line (its encoding
-// exceeds pagefile.BigValueBytes).
-func bigValue(c byte) string { return strings.Repeat(string(c), 2*pagefile.BigValueBytes) }
+// exceeds pagefile.BigValueBytes). It spans more than one page so that its
+// chain owns whole props.bin pages: a value smaller than a page may be packed
+// into a page shared with another node's value (storage format §10.5), and
+// then faulting one node's pages cannot be told apart from the other's
+// (rmp #3552).
+func bigValue(c byte) string { return strings.Repeat(string(c), 2*pagefile.PageSize) }
 
 // seedPagedStore creates a paged store in a fresh directory holding
 // (:First {k:1, big}) and then (:Second {k:2, big}), and closes it, so every
@@ -440,6 +444,15 @@ func TestPagedPropertyReadFailure_HasMorePeek_3490(t *testing.T) {
 	first := coldReads(t, dir, "MATCH (n:First) RETURN n")
 	withFirst := maps.Clone(base)
 	maps.Copy(withFirst, first)
+	// The PULL cases fault the peek only if the second node's value needs a
+	// page the first node's read did not (rmp #3552: two packed values once
+	// shared their only page, and the peek then succeeded).
+	second := coldReads(t, dir, "MATCH (n:Second) RETURN n")
+	if !slices.ContainsFunc(slices.Collect(maps.Keys(second)), func(off int64) bool { return !withFirst[off] }) {
+		t.Fatalf("precondition: every props.bin page the Second node reads (%v) is also read for the First node (%v); "+
+			"the peek of the second row cannot be faulted alone",
+			slices.Sorted(maps.Keys(second)), slices.Sorted(maps.Keys(withFirst)))
+	}
 
 	for _, tc := range pagedFaultCases {
 		t.Run("PULL/"+tc.name, func(t *testing.T) {
