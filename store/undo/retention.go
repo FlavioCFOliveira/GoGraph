@@ -18,7 +18,9 @@ import (
 // The current engine estimates retained bytes from version-record counts
 // weighted by measured Go sizes. The paged engine counts what undo actually
 // holds: live undo pages × PageSize ([Store.LiveUndoBytes]), maintained exactly
-// by the undo append path and by purge. The revocation policy is the current
+// by the undo append path and by purge, without the one page each idle stream
+// keeps, which holds no history and which no revocation could reclaim (D652,
+// space.go). The revocation policy is the current
 // engine's, unchanged: when the live bytes exceed the budget after a purge
 // pass — so everything the horizon allows is already purged — the OLDEST
 // reader that opted in to revocation is revoked through
@@ -54,7 +56,8 @@ type RetentionConfig struct {
 // plain value.
 type RetentionStats struct {
 	// Budget is the budget in force (negative when disabled); LiveBytes the
-	// live undo bytes it is enforced against.
+	// live undo bytes it is enforced against ([Store.LiveUndoBytes]: idle
+	// streams' pages excluded, D652).
 	Budget, LiveBytes int64
 	// Revoked counts revocations; HeldByPlain and Suspended count the
 	// enforcement attempts that could revoke nobody because the oldest

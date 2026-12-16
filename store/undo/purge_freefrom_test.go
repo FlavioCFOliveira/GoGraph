@@ -266,7 +266,7 @@ func ffCheckBaseline(t *testing.T, g *ffGraph, legacy bool) {
 			t.Fatalf("stream %d: free-from page %d, head page %d", i, e.FreeFrom, e.Head.Page())
 		}
 	}
-	live := uint64(c.Undo.LiveUndoBytes() / pagefile.PageSize)
+	live := uint64(c.Undo.HeldUndoBytes() / pagefile.PageSize)
 	if st.allocated != st.chained || live != st.chained {
 		t.Fatalf("undo pages: %d allocated in the space map, %d in the streams, %d counted live", st.allocated, st.chained, live)
 	}

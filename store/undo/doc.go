@@ -79,7 +79,8 @@
 //
 //   - undo.pages.allocated (counter): undo pages linked into a stream.
 //   - undo.space.live_bytes (gauge, once per purge pass): live undo bytes,
-//     [Store.LiveUndoBytes].
+//     [Store.LiveUndoBytes] (idle streams' pages excluded, D652; the bytes
+//     undo.bin holds are [Store.HeldUndoBytes]).
 //   - undo.purge.pass (latency): one purge pass.
 //   - undo.purge.transactions, undo.purge.records, undo.purge.actions,
 //     undo.purge.ids_released, undo.purge.pages_freed (counters):

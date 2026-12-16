@@ -14,14 +14,29 @@ import (
 //
 // # What is counted
 //
-// Live undo space is counted exactly, in pages: an undo page is live from the
+// Held undo space is counted exactly, in pages: an undo page is held from the
 // UNDO_PAGE_INIT that links it into a stream ([Tx] growth) until the PURGE
 // ADVANCE that frees it (purge.go). The store adds one page per link; purge
 // subtracts the pages it frees and, at open, adds the pages that survived the
 // restart ([Purger.Start] walks every stream's directory entry before any
-// writer runs). Live bytes are live pages × PageSize — the space undo.bin
-// cannot give back — not an estimate from record counts (the current engine's
-// graph/lpg/mvcc_retention.go weights record counts by measured Go sizes).
+// writer runs). Held bytes ([Store.HeldUndoBytes]) are held pages × PageSize —
+// the space undo.bin cannot give back — not an estimate from record counts
+// (the current engine's graph/lpg/mvcc_retention.go weights record counts by
+// measured Go sizes).
+//
+// Live bytes ([Store.LiveUndoBytes]), which admission and the retention budget
+// bound, are the held bytes minus one page per idle stream (D652). A stream
+// whose transactions are all purged, as purge last saw it, keeps the page its
+// next transaction appends to — its tail page, or the full page a deferred head
+// advance waits on (purge.go) — and purge never frees that page: it holds no
+// history, so no revocation and no wait for purge can reclaim it. Counting it
+// made the floor of live space one page per stream ever used (up to Streams ×
+// PageSize), which writers spread over more streams whenever purge lagged, so
+// a budget or limit below that floor revoked readers needlessly and refused
+// every writer for ever (task 3532 FINDING 5822). Purge sees a stream's state
+// change at the stream's next COMMIT or END, so a writer that begins on an
+// idle stream has its first page uncounted until then: the live count is low
+// by at most one page per stream, the same bound as the soft limit below.
 //
 // # The ladder when live space reaches the limit (undo design §7)
 //
@@ -47,11 +62,21 @@ const (
 	admitSleep  = 100 * time.Microsecond
 )
 
-// LiveUndoBytes returns the live undo space: the undo pages linked into streams
-// and not yet freed by purge, × PageSize. It is exact for every page linked or
-// freed since [New]; pages that survived a restart are included once
-// [Purger.Start] has walked the streams. One atomic load.
-func (s *Store) LiveUndoBytes() int64 { return s.livePages.Load() * pagefile.PageSize }
+// LiveUndoBytes returns the live undo space, the space admission and the
+// retention budget bound: the undo pages that hold history not yet purged, ×
+// PageSize — [Store.HeldUndoBytes] minus the one page each idle stream keeps
+// (see space.go, D652). It is not the space undo.bin holds. Two atomic loads;
+// never negative.
+func (s *Store) LiveUndoBytes() int64 {
+	return max(s.livePages.Load()-s.floorPages.Load(), 0) * pagefile.PageSize
+}
+
+// HeldUndoBytes returns the undo space undo.bin holds: the undo pages linked
+// into streams and not yet freed by purge, × PageSize, idle streams' pages
+// included. It is exact for every page linked or freed since [New]; pages that
+// survived a restart are included once [Purger.Start] has walked the streams.
+// One atomic load.
+func (s *Store) HeldUndoBytes() int64 { return s.livePages.Load() * pagefile.PageSize }
 
 // UndoSpaceLimit returns the live undo space bound in force, in bytes.
 func (s *Store) UndoSpaceLimit() int64 { return s.spaceLimit }
@@ -59,7 +84,7 @@ func (s *Store) UndoSpaceLimit() int64 { return s.spaceLimit }
 // overSpace reports whether live undo space has reached the limit.
 func (s *Store) overSpace() bool { return s.LiveUndoBytes() >= s.spaceLimit }
 
-// addLivePages adjusts the live page count by n (negative when purge frees).
+// addLivePages adjusts the held page count by n (negative when purge frees).
 func (s *Store) addLivePages(n int64) { s.livePages.Add(n) }
 
 // wakePurge signals the store's purge, if any. It never blocks.
@@ -107,8 +132,9 @@ func (s *Store) admit(ctx context.Context) error {
 // SpaceStats is a point-in-time view of the live undo space. It is a plain
 // value.
 type SpaceStats struct {
-	// LiveBytes is [Store.LiveUndoBytes]; Limit is [Store.UndoSpaceLimit].
-	LiveBytes, Limit int64
+	// LiveBytes is [Store.LiveUndoBytes]; HeldBytes is [Store.HeldUndoBytes];
+	// Limit is [Store.UndoSpaceLimit].
+	LiveBytes, HeldBytes, Limit int64
 	// AdmitWaits counts new writers that found the space at its limit and
 	// waited; AdmitFailures those that gave up with [ErrUndoSpace].
 	AdmitWaits, AdmitFailures uint64
@@ -119,6 +145,7 @@ type SpaceStats struct {
 func (s *Store) SpaceStats() SpaceStats {
 	return SpaceStats{
 		LiveBytes:     s.LiveUndoBytes(),
+		HeldBytes:     s.HeldUndoBytes(),
 		Limit:         s.spaceLimit,
 		AdmitWaits:    s.admitWait.Load(),
 		AdmitFailures: s.admitFail.Load(),

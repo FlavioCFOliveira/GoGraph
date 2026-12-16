@@ -335,6 +335,7 @@ type purgeStream struct {
 	txFlags  uint8
 	absent   bool // the entry is absent from the commit-status table
 	done     bool // data-side work and Forget completed
+	floor    bool // counted in Store.floorPages: no unpurged transaction (D652)
 	class    uint8
 	hpos     int32
 }
@@ -346,6 +347,26 @@ func (ps *purgeStream) freeLimit() (page, seq uint64) {
 		return ps.deferPage, ps.deferSeq
 	}
 	return ps.head.Page(), ps.headSeq
+}
+
+// syncFloor counts stream i in the store's idle-stream pages exactly while
+// purge's view of it holds no unpurged transaction — no transaction at or
+// after the head, or the head transaction purged (an advance pending or
+// deferred) — and the stream has a page (space.go, D652). An unknown state (a
+// failed refresh) is not counted: live space is then over-, never
+// under-estimated.
+func (p *Purger) syncFloor(i int, known bool) {
+	ps := &p.streams[i]
+	want := known && ps.head != 0 && (ps.tx == 0 || ps.done)
+	if want == ps.floor {
+		return
+	}
+	ps.floor = want
+	if want {
+		p.s.floorPages.Add(1)
+	} else {
+		p.s.floorPages.Add(-1)
+	}
 }
 
 // headFreed reports whether frees under a deferred advance passed the head's
@@ -592,6 +613,14 @@ func (p *Purger) Close() {
 		<-done
 	}
 	p.ring.Close()
+	// The worker has exited: nothing else touches the streams' state. With
+	// no purge the idle-stream pages are counted live again.
+	for i := range p.streams {
+		if p.streams[i].floor {
+			p.streams[i].floor = false
+			p.s.floorPages.Add(-1)
+		}
+	}
 	p.s.purger.CompareAndSwap(p, nil)
 	if p.acct != nil && p.acctB > 0 {
 		p.acct.Release(p.acctB)
@@ -1247,6 +1276,7 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 		if err != nil {
 			ps.class = classPending
 		}
+		p.syncFloor(i, err == nil)
 	}()
 	if ps.hpos >= 0 {
 		p.heapRemove(i)
@@ -1389,6 +1419,7 @@ func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin, worked
 			}
 		}
 		ps.done = true
+		p.syncFloor(i, true)
 	}
 	if !ps.end.shapeOK() {
 		// The stream ends at the end of a full page: the head has no valid

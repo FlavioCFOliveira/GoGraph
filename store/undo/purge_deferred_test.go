@@ -105,8 +105,8 @@ func dfFill(t *testing.T, g *ffGraph) {
 	if !errors.Is(err, undo.ErrUndoSpace) {
 		t.Fatalf("filling transaction = %v, want %v", err, undo.ErrUndoSpace)
 	}
-	if live := g.Components().Undo.LiveUndoBytes(); live != dfPages*pagefile.PageSize {
-		t.Fatalf("live undo after the filling transaction = %d bytes, want %d", live, dfPages*pagefile.PageSize)
+	if live := g.Components().Undo.HeldUndoBytes(); live != dfPages*pagefile.PageSize {
+		t.Fatalf("held undo after the filling transaction = %d bytes, want %d", live, dfPages*pagefile.PageSize)
 	}
 }
 
@@ -119,7 +119,7 @@ func dfAwait(t *testing.T, g *ffGraph, what string, cond func() bool) {
 			t.Fatalf("purge failed: %v", err)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s: purge %+v, live undo %d bytes", what, c.Purger.Stats(), c.Undo.LiveUndoBytes())
+			t.Fatalf("timed out waiting for %s: purge %+v, held undo %d bytes", what, c.Purger.Stats(), c.Undo.HeldUndoBytes())
 		}
 	}
 }
@@ -197,8 +197,8 @@ func TestPurge_DeferredHeadDoesNotSpin(t *testing.T) {
 	if err := p.Err(); err != nil {
 		t.Fatalf("purge failed: %v", err)
 	}
-	if live := g.Components().Undo.LiveUndoBytes(); live != pagefile.PageSize {
-		t.Fatalf("live undo under the deferred head = %d bytes, want the one page the advance waits for (%d)", live, pagefile.PageSize)
+	if live := g.Components().Undo.HeldUndoBytes(); live != pagefile.PageSize {
+		t.Fatalf("held undo under the deferred head = %d bytes, want the one page the advance waits for (%d)", live, pagefile.PageSize)
 	}
 	ffCloseClean(t, g)
 }
@@ -232,7 +232,7 @@ func TestPurge_CrashAfterDeferredFrees(t *testing.T) {
 				hold.Store(false)
 				c.Purger.Notify()
 				dfAwait(t, g, "the frees before the deferred end", func() bool {
-					return c.Undo.LiveUndoBytes() == pagefile.PageSize
+					return c.Undo.HeldUndoBytes() == pagefile.PageSize
 				})
 				switch durable {
 				case "wal":
@@ -254,8 +254,8 @@ func TestPurge_CrashAfterDeferredFrees(t *testing.T) {
 
 				g = dfOpen(t, d, nil)
 				c = g.Components()
-				if live := c.Undo.LiveUndoBytes(); live != pagefile.PageSize {
-					t.Fatalf("reopen counts %d live undo bytes, want one page (%d)", live, pagefile.PageSize)
+				if live := c.Undo.HeldUndoBytes(); live != pagefile.PageSize {
+					t.Fatalf("reopen counts %d held undo bytes, want one page (%d)", live, pagefile.PageSize)
 				}
 				st := ffRead(t, g, false)
 				if st.allocated != 1 || st.chained != 1 || st.heads != dfPages {

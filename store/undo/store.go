@@ -143,12 +143,14 @@ type Store struct {
 	spaceLimit int64
 
 	// livePages counts the undo pages linked into streams and not yet freed
-	// by purge (space.go); purger is the store's purge, woken under space
-	// pressure, nil until NewPurger.
-	livePages atomic.Int64
-	purger    atomic.Pointer[Purger]
-	admitWait atomic.Uint64
-	admitFail atomic.Uint64
+	// by purge (space.go); floorPages the idle-stream pages among them that
+	// hold no unpurged history, set by purge (D652); purger is the store's
+	// purge, woken under space pressure, nil until NewPurger.
+	livePages  atomic.Int64
+	floorPages atomic.Int64
+	purger     atomic.Pointer[Purger]
+	admitWait  atomic.Uint64
+	admitFail  atomic.Uint64
 
 	txPool   sync.Pool // *Tx
 	pagePool sync.Pool // *[pagefile.PageSize / 8]uint64, stream loading
