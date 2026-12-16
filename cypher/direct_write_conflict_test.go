@@ -284,8 +284,8 @@ func edgeFixture(t *testing.T) (*directGraph, *cypher.Engine) {
 		g.AddNode("n2"),
 		g.SetNodeProperty("n1", "id", lpg.StringValue("1")),
 		g.SetNodeProperty("n2", "id", lpg.StringValue("2")),
-		g.AddEdge("n1", "n2", 1),
-		g.SetEdgeLabel("n1", "n2", "R"),
+		// The type is fixed at creation (lpg.ErrRelTypeImmutable).
+		g.AddEdgeLabeled("n1", "n2", 1, "R"),
 		g.SetEdgeProperty("n1", "n2", "k", lpg.StringValue("v")),
 	} {
 		if err != nil {
