@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime/debug"
 	"runtime/pprof"
 	"sync"
 	"sync/atomic"
@@ -479,43 +478,35 @@ func (p *RollbackPool) work(ctx context.Context) {
 // goroutine ([RollbackPool.driveContained]).
 var errRollbackPanic = errors.New("undo: panic in a background rollback")
 
-// maxPanicStack bounds the goroutine stack a contained panic records.
-const maxPanicStack = 8 << 10
-
 // driveContained runs [RollbackPool.drive] on a pool goroutine, which the
 // library owns, and reports whether it returned normally. A panic (a
 // rollback step calls the store's metrics backend) is recovered only to be
 // reported, as CLAUDE.md allows for a library-owned goroutine (sprint 382
-// D653): the panic value and its stack go into the fail-stop error
-// [RollbackPool.Err] and the undo store report, the job is failed — its Tx
-// released, the store fail-stopped, the transaction left ABORTING for the
-// next Open — the undo.rollback.panics counter is incremented, and the
-// goroutine exits. The process does not crash.
+// D653): it is logged and counted ([metrics.Contained], counter
+// undo.rollback.panics), the panic value and its stack go into the fail-stop
+// error [RollbackPool.Err] and the undo store report, the job is failed — its
+// Tx released, the store fail-stopped, the transaction left ABORTING for the
+// next Open — and the goroutine exits. The process does not crash.
 func (p *RollbackPool) driveContained(ctx context.Context, j *rollbackJob, b *rollbackBuffers) (ok bool) {
 	defer func() {
 		r := recover()
 		if r == nil {
 			return
 		}
-		stack := debug.Stack()
-		if len(stack) > maxPanicStack {
-			stack = stack[:maxPanicStack]
-		}
-		err := fmt.Errorf("%w: %v\n%s", errRollbackPanic, r, stack)
-		// failJob and the counter report through the metrics backend, the
-		// likely source of the panic: a second panic there is discarded
-		// (containPanic), because the job's state is settled before
-		// failJob's report and this goroutine must not crash the process.
+		err := metrics.Contained(r, "undo.rollback.panics", errRollbackPanic)
+		// failJob reports through the metrics backend, the likely source of
+		// the panic: a second panic there is discarded (containPanic),
+		// because the job's state is settled before failJob's report and
+		// this goroutine must not crash the process.
 		containPanic(func() { p.failJob(j, err) })
-		containPanic(func() { metrics.IncCounter("undo.rollback.panics", 1) })
 	}()
 	p.drive(ctx, j, b)
 	return true
 }
 
 // containPanic runs fn and discards a panic it raises. It is used only by
-// [RollbackPool.driveContained], for the reports of a panic already being
-// contained.
+// the undo store's contained goroutines ([RollbackPool.driveContained],
+// [Purger.runContained]), for the reports of a panic already being contained.
 func containPanic(fn func()) {
 	defer func() { _ = recover() }() // see the doc comment: a report of an already-contained panic
 	fn()

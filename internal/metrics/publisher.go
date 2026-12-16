@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/pprof"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
@@ -28,6 +29,10 @@ const MaxPublisherSources = 64
 
 // ErrPublisherClosed is returned by [Publisher.Start] after [Publisher.Close].
 var ErrPublisherClosed = errors.New("metrics: publisher closed")
+
+// ErrPublisherPanicked is the cause [Publisher.Err] wraps once a publication
+// panicked (a source or the metrics backend raised it).
+var ErrPublisherPanicked = errors.New("metrics: a publication panicked; the publisher has stopped")
 
 // ErrInvalidPublisher reports a [PublisherConfig] that [NewPublisher] rejects.
 var ErrInvalidPublisher = errors.New("metrics: invalid publisher configuration")
@@ -68,6 +73,10 @@ type Publisher struct {
 	closed  bool
 	cancel  context.CancelFunc
 	done    chan struct{}
+
+	// failed holds the error of the first publication that panicked; from
+	// then on the publisher publishes nothing (publishContained).
+	failed atomic.Pointer[error]
 }
 
 // NewPublisher returns a stopped Publisher of cfg. It fails with an error
@@ -154,7 +163,41 @@ func (p *Publisher) Close() {
 		cancel()
 		<-done
 	}
+	p.publishContained()
+}
+
+// Err returns nil while the publisher is healthy, and an error wrapping
+// [ErrPublisherPanicked] with the panic and its stack once a publication
+// panicked. Safe for concurrent use.
+func (p *Publisher) Err() error {
+	if e := p.failed.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// publishContained is the publication of the publisher's goroutine and of
+// Close. A panic — a source's or the metrics backend's — is contained as
+// CLAUDE.md "Failure handling" allows for a goroutine the library owns
+// (sprint 382 D653): it is logged and counted ([Contained], counter
+// metrics.publisher.panics), recorded in [Publisher.Err], and the publisher
+// stops: it reports false, its goroutine exits, and no later publication
+// runs, Close's final one included, so Close never re-enters a backend that
+// panicked. Publishing nothing more after a panic is a loss of metrics only;
+// the store's data paths are unaffected.
+func (p *Publisher) publishContained() (ok bool) {
+	if p.failed.Load() != nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err := Contained(r, "metrics.publisher.panics", ErrPublisherPanicked)
+			p.failed.CompareAndSwap(nil, &err)
+			ok = false
+		}
+	}()
 	p.PublishNow()
+	return true
 }
 
 // loop publishes on every tick until ctx is cancelled.
@@ -166,7 +209,9 @@ func (p *Publisher) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C():
-			p.PublishNow()
+			if !p.publishContained() {
+				return
+			}
 		}
 	}
 }

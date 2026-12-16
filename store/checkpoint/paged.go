@@ -399,9 +399,36 @@ func (c *Paged) Start(ctx context.Context) error {
 	labels := pprof.Labels("gograph", "checkpoint-paged", "store", c.label)
 	go pprof.Do(lctx, labels, func(ctx context.Context) {
 		defer close(done)
-		c.loop(ctx)
+		c.loopContained(ctx)
 	})
 	return nil
+}
+
+// errCheckpointPanic is the cause of the fail-stop a panic on the trigger
+// loop raises ([Paged.loopContained]).
+var errCheckpointPanic = errors.New("checkpoint: panic in the paged checkpointer")
+
+// loopContained runs [Paged.loop] on the checkpointer's goroutine, which the
+// library owns. A panic (a checkpoint calls the store's metrics backend) is
+// recovered only to be reported, as CLAUDE.md allows (sprint 382 D653): it is
+// logged and counted ([metrics.Contained], counter
+// store.checkpoint.paged.panics), recorded as a failed checkpoint
+// ([PagedStats] Failures, LastError), and the store fail-stops through its
+// Pager — the interrupted checkpoint is abandoned, which is harmless (file
+// comment), but no background checkpoint runs any more, so the WAL would grow
+// without bound. The goroutine exits; pending and later triggers receive
+// [ErrCheckpointerStopped]. The process does not crash.
+func (c *Paged) loopContained(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := metrics.Contained(r, "store.checkpoint.paged.panics", errCheckpointPanic)
+			c.failures.Add(1)
+			msg := err.Error()
+			c.lastErr.Store(&msg)
+			_ = c.pager.Fail(err) // the store's fail-stop error is reported by every later Pager call
+		}
+	}()
+	c.loop(ctx)
 }
 
 // Stop stops the trigger loop and waits for its goroutine to exit, cancelling

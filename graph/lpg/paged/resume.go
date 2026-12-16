@@ -93,9 +93,30 @@ func (g *Graph[N, W]) startResume() {
 		defer close(g.resumeDone)
 		defer cancel() // releases the context once the work is done; Close may call it again
 		pprof.Do(ctx, pprof.Labels("gograph.goroutine", "paged.schema-resume"), func(ctx context.Context) {
-			g.resumeSchema(ctx, defs)
+			g.resumeContained(ctx, defs)
 		})
 	}()
+}
+
+// errResumePanic is the cause of the fail-stop a panic on the schema resumer
+// raises ([Graph.resumeContained]).
+var errResumePanic = errors.New("paged: panic in the schema resumer")
+
+// resumeContained runs [Graph.resumeSchema] on the resumer goroutine, which
+// the library owns. A panic (a resumption calls the store's metrics backend)
+// is recovered only to be reported, as CLAUDE.md allows (sprint 382 D653): it
+// is logged and counted ([cmetrics.Contained], counter
+// paged.schema.resume.panics), and the store fail-stops with the panic in its
+// error — an index or constraint build it interrupted may be half done — and
+// the goroutine exits. The definitions left POPULATING resume at the next
+// open. The process does not crash.
+func (g *Graph[N, W]) resumeContained(ctx context.Context, defs []populatingDef) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = g.failStop(cmetrics.Contained(r, "paged.schema.resume.panics", errResumePanic)) // the store's fail-stop error is reported by every later operation
+		}
+	}()
+	g.resumeSchema(ctx, defs)
 }
 
 // stopResume stops the resumer and waits for it to return.

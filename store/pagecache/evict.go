@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // CLOCK eviction (sprint 382 task 3402, catalogue need N19; 3390 C1, C8, C13;
@@ -817,9 +818,37 @@ func (e *Evictor) writeBackLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case f := <-e.queue:
-			e.writeBack(ctx, f)
+			if !e.writeBackContained(ctx, f) {
+				return
+			}
 		}
 	}
+}
+
+// errWriteBackPanic is the cause of the fail-stop a panic on a write-back
+// goroutine raises ([Evictor.writeBackContained]).
+var errWriteBackPanic = errors.New("pagecache: panic in a write-back worker")
+
+// writeBackContained is [Evictor.writeBack] on a write-back goroutine, which
+// the library owns, and reports whether it returned normally. A panic (the
+// WAL force of a write-back calls the store's metrics backend) is recovered
+// only to be reported, as CLAUDE.md allows (sprint 382 D653): it is logged and
+// counted ([metrics.Contained], counter pagecache.writeback.panics), the Pager
+// fail-stops with the panic in its error, frame f leaves the write-back queue
+// dirty and waiting faulters are signalled, so they see the fail-stop, and the
+// goroutine exits. The process does not crash.
+func (e *Evictor) writeBackContained(ctx context.Context, f uint32) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := metrics.Contained(r, "pagecache.writeback.panics", errWriteBackPanic)
+			_ = e.pager.fail(err) // reported by every later Pager call
+			e.queued[f>>6].And(^(uint64(1) << (f & 63)))
+			e.inflight.Add(-1)
+			e.signalProgress()
+		}
+	}()
+	e.writeBack(ctx, f)
+	return true
 }
 
 // writeBack writes dirty frame f through [Pager.WriteBack] (WAL before data,

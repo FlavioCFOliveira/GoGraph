@@ -589,9 +589,32 @@ func (p *Purger) Start(ctx context.Context) error {
 			p.exits.Add(1)
 			close(done)
 		}()
-		p.run(ctx)
+		p.runContained(ctx)
 	})
 	return nil
+}
+
+// errPurgePanic is the cause of a fail-stop raised by a panic on the purge
+// goroutine ([Purger.runContained]).
+var errPurgePanic = errors.New("undo: panic in the purge worker")
+
+// runContained runs [Purger.run] on the purge goroutine, which the library
+// owns. A panic (a pass calls the store's metrics backend) is recovered only
+// to be reported, as CLAUDE.md allows (sprint 382 D653): it is logged and
+// counted ([metrics.Contained], counter undo.purge.panics), the undo store
+// fail-stops with the panic in its error — as a failed rollback job does —
+// purge records the same cause in [Purger.Err], and the goroutine exits. The
+// process does not crash; the next Open resumes purge from the TXHDRs.
+func (p *Purger) runContained(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := metrics.Contained(r, "undo.purge.panics", errPurgePanic)
+			_ = p.s.fail(err) // the store's fail-stop error is reported by every later call
+			e := fmt.Errorf("%w: %w", ErrPurgeFailed, err)
+			p.failed.CompareAndSwap(nil, &e)
+		}
+	}()
+	p.run(ctx)
 }
 
 // Close stops the worker and waits for it to exit (format §15.8: purge stops

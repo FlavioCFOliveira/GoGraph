@@ -716,6 +716,7 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 		if err != nil {
 			return err
 		}
+		w.count(ctrSegmentCreated)
 		w.f, w.segNo, w.segStart = f, 1, end
 		w.segs = []segMeta{{no: 1, start: end, prevFramePos: w.lastFramePos}}
 		return nil
@@ -907,7 +908,6 @@ func (w *Writer) createSegment(no uint64) (WALFile, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("wal: fsync segment directory: %w", err)
 	}
-	w.count(ctrSegmentCreated)
 	return f, nil
 }
 
@@ -929,6 +929,19 @@ func (w *Writer) startPreparer(no uint64) {
 	w.spareMu.Unlock()
 	go pprof.Do(context.Background(), pprof.Labels("gograph", "wal-segment-preparer"), func(context.Context) {
 		defer w.prepWG.Done()
+		defer func() {
+			// The preparer is a goroutine the library owns: a panic (its
+			// error path calls the metrics backend) is logged and counted
+			// only, as CLAUDE.md allows (sprint 382 D653), and it exits with
+			// no spare prepared; the rollover then creates the segment
+			// synchronously (takeSpare). The process does not crash.
+			if r := recover(); r != nil {
+				_ = metrics.Contained(r, "store.wal.segment.preparer.panics", errPreparerPanic) // logged and counted; no store state to fail
+				w.spareMu.Lock()
+				w.prepRunning = false
+				w.spareMu.Unlock()
+			}
+		}()
 		f, err := w.createSegment(no)
 		w.spareMu.Lock()
 		defer w.spareMu.Unlock()
@@ -940,8 +953,15 @@ func (w *Writer) startPreparer(no uint64) {
 			return
 		}
 		w.spare, w.spareNo = f, no
+		// Counted once the spare is recorded: a panic raised by the metrics
+		// backend then loses no segment file (sprint 382 D653).
+		w.count(ctrSegmentCreated)
 	})
 }
+
+// errPreparerPanic is the cause [metrics.Contained] reports for a panic on
+// the segment preparer.
+var errPreparerPanic = errors.New("wal: panic in the segment preparer")
 
 // takeSpare returns segment no ready for appending: the prepared spare, or one
 // created synchronously (the slow path). The caller holds mu; the preparer
@@ -961,7 +981,11 @@ func (w *Writer) takeSpare(no uint64) (WALFile, error) {
 	if w.asyncPrepare {
 		w.count(ctrSyncPrepared)
 	}
-	return w.createSegment(no)
+	f, err := w.createSegment(no)
+	if err == nil {
+		w.count(ctrSegmentCreated)
+	}
+	return f, err
 }
 
 // OpenWith builds a single-file test [Writer] over an already-open file handle.

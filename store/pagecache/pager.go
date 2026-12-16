@@ -238,6 +238,13 @@ func (p *Pager) Err() error {
 	return nil
 }
 
+// Fail fail-stops the Pager with cause, as a page I/O failure does: from then
+// on no page is written back and every later call returns an error wrapping
+// [ErrFailed] and the first cause. It returns the Pager's fail-stop error. A
+// component whose own goroutine panicked uses it to stop the store (sprint
+// 382 D653). Safe for concurrent use.
+func (p *Pager) Fail(cause error) error { return p.fail(cause) }
+
 // fail records the first fail-stop cause and returns the Pager's error.
 func (p *Pager) fail(cause error) error {
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
