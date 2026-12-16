@@ -228,19 +228,47 @@ func (s *NodeStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, b
 //
 // It fails with [ErrInvalidNode] for an id above [MaxNodeID], an error
 // wrapping [ErrCorrupt] for a slot that fails [DecodeNodeSlot], ctx's error,
-// and the page cache's errors.
+// and the page cache's errors. ctx is checked by the page fault, before any
+// page is read.
 func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]uint64) (NodeSlot, error) {
+	var sl NodeSlot
+	if err := s.readSlotTo(ctx, id, w, &sl); err != nil {
+		return NodeSlot{}, err
+	}
+	return sl, nil
+}
+
+// readSlotTo is [NodeStore.ReadSlot] decoding into *sl
+// ([decodeNodeSlotTo]). It has no ctx.Err check of its own: the page fault
+// checks ctx before it reads (task 3604).
+func (s *NodeStore) readSlotTo(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) error {
+	_, err := s.readSlotSection(ctx, id, w, sl)
+	return err
+}
+
+// readSlotSection is [NodeStore.readSlotTo] returning the optimistic section
+// of the copy, for [NodeStore.slotUnchangedSince].
+func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
-		return NodeSlot{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
+		return copySection{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	if err := ctx.Err(); err != nil {
-		return NodeSlot{}, err
+	sc, err := s.io.copyWordsSection(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
+	if err != nil {
+		return copySection{}, err
 	}
-	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:]); err != nil {
-		return NodeSlot{}, err
+	return sc, decodeNodeSlotTo(w, sl)
+}
+
+// slotUnchangedSince reports whether the slot of node id still holds the
+// words w copied in section sc: without a copy when the node page has not
+// changed since sc ([frameIO.unchangedSince]), else by [NodeStore.slotUnchanged]
+// (another slot of the page may have changed, or the copy had no section).
+func (s *NodeStore) slotUnchangedSince(ctx context.Context, id uint64, sc copySection, w, check *[NodeSlotWords]uint64) (bool, error) {
+	if s.io.unchangedSince(sc) {
+		return true, nil
 	}
-	return DecodeNodeSlot(w)
+	return s.slotUnchanged(ctx, id, w, check)
 }
 
 // slotUnchanged reports whether the slot of node id still holds the words w:

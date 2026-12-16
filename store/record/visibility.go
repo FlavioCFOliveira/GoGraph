@@ -438,9 +438,12 @@ func (v *Visibility) NodeExists(ctx context.Context, id uint64, s mvcc.Snapshot,
 	if v.nodes == nil {
 		return false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
-	sl, err := v.nodes.ReadSlot(ctx, id, &b.slot)
-	if err != nil {
+	var sl NodeSlot
+	if err := v.nodes.readSlotTo(ctx, id, &b.slot, &sl); err != nil {
 		return false, err
+	}
+	if exists, decided := v.newestVisibility(sl.Header, s); decided {
+		return exists, nil
 	}
 	ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
 	if err != nil || !ver.Exists {
@@ -452,6 +455,48 @@ func (v *Visibility) NodeExists(ctx context.Context, id uint64, s mvcc.Snapshot,
 		}
 	}
 	return true, nil
+}
+
+// NodeExistsNewest is the part of [Visibility.NodeExists] that needs no
+// version walk: it copies the newest slot of node id into w
+// ([NodeStore.ReadSlot]) and decides from its header alone when it can — a
+// free slot does not exist; a version visible to s exists unless its delete
+// stamp is set — with exactly the outcome NodeExists returns for that slot.
+// decided is false when the newest version is invisible to s or its stamp does
+// not resolve: only [Visibility.Resolve] can answer then, and the caller asks
+// NodeExists, which reads the slot again and walks the chain with its buffer.
+// It needs no [VisBuffer], so a caller can probe with a stack-allocated w.
+//
+// It fails as NodeExists does when reading the slot.
+func (v *Visibility) NodeExistsNewest(ctx context.Context, id uint64, s mvcc.Snapshot, w *[NodeSlotWords]uint64) (exists, decided bool, err error) {
+	if v.nodes == nil {
+		return false, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	var sl NodeSlot
+	if err := v.nodes.readSlotTo(ctx, id, w, &sl); err != nil {
+		return false, false, err
+	}
+	exists, decided = v.newestVisibility(sl.Header, s)
+	return exists, decided, nil
+}
+
+// newestVisibility decides, from the header h of a record's newest version
+// alone, what [Visibility.Resolve] returns for it when its first step decides:
+// a free slot is absent; a version visible to s (by [mvcc.Snapshot.SeesTS] on
+// its resolved stamp) is the visible version, existing unless [FlagDeleted]
+// is set. decided is false otherwise — the version is invisible to s, or its
+// stamp does not resolve — and the caller runs Resolve, which then returns the
+// same result, error or revoked-reader translation it always has: this step
+// adds no rule of its own (task 3604).
+func (v *Visibility) newestVisibility(h Header, s mvcc.Snapshot) (exists, decided bool) {
+	if !h.InUse() {
+		return false, true
+	}
+	ts, err := v.status.StampTS(h.Stamp, s.TxID)
+	if err != nil || !s.SeesTS(ts, h.CID) {
+		return false, false
+	}
+	return !h.Has(FlagDeleted), true
 }
 
 // NodeLabels returns the label list of the version of node id visible to s
@@ -466,8 +511,9 @@ func (v *Visibility) NodeExists(ctx context.Context, id uint64, s mvcc.Snapshot,
 //     descriptor alone;
 //   - newest version, inline body: from the slot words just copied;
 //   - newest version, body in a dynamic run: the run's label prefix, then the
-//     slot is copied again and the read restarts when it changed (the rule
-//     that ties a run to its slot version in [NodeStore.Read]);
+//     slot is checked again and the read restarts when it changed (the rule
+//     that ties a run to its slot version in [NodeStore.Read]); the check
+//     copies nothing when the node page's optimistic version still validates;
 //   - older version: the undo image's body copy, else the label prefix of the
 //     run its dynRef names, which a write that moved the body leaves
 //     untouched until purge ([NodeStore.VersionBody]).
@@ -486,25 +532,31 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 		return NodeLabels{}, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
 	buf := b.nodeBuf()
+	var sl NodeSlot
 	for {
-		sl, err := v.nodes.ReadSlot(ctx, id, &b.slot)
+		sc, err := v.nodes.readSlotSection(ctx, id, &b.slot, &sl)
 		if err != nil {
 			return NodeLabels{}, false, err
 		}
-		ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
-		if err != nil || !ver.Exists {
-			return NodeLabels{}, false, err
-		}
-		if ver.Older {
-			img, err := DecodeNodeImage(ver.Header, ver.Image)
-			if err != nil {
+		exists, decided := v.newestVisibility(sl.Header, s)
+		if !decided {
+			ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
+			if err != nil || !ver.Exists {
 				return NodeLabels{}, false, err
 			}
-			l, err := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
-			if err != nil {
-				return NodeLabels{}, false, err
+			if ver.Older {
+				img, err := DecodeNodeImage(ver.Header, ver.Image)
+				if err != nil {
+					return NodeLabels{}, false, err
+				}
+				l, err := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
+				if err != nil {
+					return NodeLabels{}, false, err
+				}
+				return l, true, nil
 			}
-			return l, true, nil
+		} else if !exists {
+			return NodeLabels{}, false, nil
 		}
 		if noLabels(sl.Desc) {
 			return NodeLabels{}, true, nil // an empty inline list: the slot says so
@@ -521,7 +573,7 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
 			return NodeLabels{}, false, rerr
 		}
-		same, err := v.nodes.slotUnchanged(ctx, id, &b.slot, &buf.check)
+		same, err := v.nodes.slotUnchangedSince(ctx, id, sc, &b.slot, &buf.check)
 		if err != nil {
 			return NodeLabels{}, false, err
 		}

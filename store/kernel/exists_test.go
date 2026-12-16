@@ -1,8 +1,8 @@
 package kernel_test
 
-// exists_test.go — NodeCursor.Exists answers node existence exactly as
-// NodeCursor.Single does, from the slot and its version chain alone, without
-// reading the node body (task 3580).
+// exists_test.go — NodeCursor.Exists and Kernel.NodeExists answer node
+// existence exactly as NodeCursor.Single does, from the slot and its version
+// chain alone, without reading the node body (tasks 3580, 3604).
 
 import (
 	"context"
@@ -29,9 +29,17 @@ func bigBody(tag string) []paged.Property {
 	return props
 }
 
-// probeBoth asserts that Exists and Single agree on id at s and equal want.
+// probeBoth asserts that Exists, Kernel.NodeExists (task 3604) and Single
+// agree on id at s and equal want.
 func probeBoth(t *testing.T, g *pGraph, s mvcc.Snapshot, id uint64, want bool, what string) {
 	t.Helper()
+	kexists, err := g.Kernel().NodeExists(t.Context(), s, id)
+	if err != nil {
+		t.Fatalf("%s: Kernel.NodeExists(%d): %v", what, id, err)
+	}
+	if kexists != want {
+		t.Fatalf("%s: node %d: Kernel.NodeExists %v, want %v", what, id, kexists, want)
+	}
 	nc := g.Kernel().NodeCursor()
 	defer nc.Close()
 	got, err := nc.Exists(t.Context(), s, id)
@@ -205,6 +213,9 @@ func TestNodeCursor_ExistsReadsNoBody(t *testing.T) {
 	exists := accesses(func() (bool, error) { return nc.Exists(ctx, s, id) })
 	if exists != 1 || single <= exists {
 		t.Fatalf("page accesses: Exists %d (want 1), Single %d (want more than Exists)", exists, single)
+	}
+	if kexists := accesses(func() (bool, error) { return g.Kernel().NodeExists(ctx, s, id) }); kexists != 1 {
+		t.Fatalf("page accesses: Kernel.NodeExists %d, want 1", kexists)
 	}
 }
 

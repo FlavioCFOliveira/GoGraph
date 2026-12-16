@@ -1,5 +1,7 @@
 package record
 
+import "context"
+
 // SetBeforeUndoRead installs f as v's chain-step hook: [Visibility.Resolve]
 // calls it with the step's target after it resolved the version's stamp and
 // before it reads the undo record. A nil f removes it. Test-only seam (task
@@ -10,4 +12,23 @@ func SetBeforeUndoRead(v *Visibility, f func(Target)) {
 		return
 	}
 	v.beforeUndoRead.Store(&f)
+}
+
+// SlotCheck copies the slot of node id from s in an optimistic section and
+// returns a check of that copy: same reports whether the slot still holds the
+// copied words ([NodeStore.slotUnchangedSince]), and byVersion whether the
+// page's optimistic version answered without a new copy. Test-only seam (task
+// 3604).
+func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVersion bool, err error), error) {
+	var w, check [NodeSlotWords]uint64
+	var sl NodeSlot
+	sc, err := s.readSlotSection(ctx, id, &w, &sl)
+	if err != nil {
+		return nil, err
+	}
+	return func() (bool, bool, error) {
+		byVersion := s.io.unchangedSince(sc)
+		same, err := s.slotUnchangedSince(ctx, id, sc, &w, &check)
+		return same, byVersion, err
+	}, nil
 }

@@ -89,6 +89,31 @@ func (c *NodeCursor) Exists(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 	return found, nil
 }
 
+// NodeExists reports whether node id exists at snapshot s, exactly as
+// [NodeCursor.Exists] reports it, without taking a cursor from the pool: it
+// copies the node's slot into a stack buffer and decides from the newest
+// version's header when that version is free or visible to s
+// ([record.Visibility.NodeExistsNewest]), the case of every committed node a
+// reader sees. Otherwise — the newest version is invisible to s, so the
+// version chain must be walked — it takes a pooled cursor and asks
+// [NodeCursor.Exists], which reads the slot again. An id outside the node id
+// space does not exist. It is safe for concurrent use and allocates nothing;
+// it waits only on latches and page I/O, honouring ctx; errors are those of
+// NodeCursor.Exists.
+func (k *Kernel) NodeExists(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, nil
+	}
+	var w [record.NodeSlotWords]uint64
+	exists, decided, err := k.vis.NodeExistsNewest(ctx, id, s, &w)
+	if err != nil || decided {
+		return exists, err
+	}
+	c := k.NodeCursor()
+	defer c.Close()
+	return c.Exists(ctx, s, id)
+}
+
 // ExistsWithLabel reports whether node id exists at snapshot s, as
 // [NodeCursor.Single] would report it, and whether that version carries
 // label, as [NodeCursor.HasLabel] would report it after Single: one slot read

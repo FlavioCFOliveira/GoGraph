@@ -128,41 +128,55 @@ type NodeSlot struct {
 // named by a well-formed dynRef (zero beyond it). A failed check returns an
 // error wrapping [ErrCorrupt].
 func DecodeNodeSlot(w *[NodeSlotWords]uint64) (NodeSlot, error) {
-	h := HeaderFromWords([RecordHeaderWords]uint64(w[:RecordHeaderWords]))
-	if err := h.Validate(); err != nil {
+	var s NodeSlot
+	if err := decodeNodeSlotTo(w, &s); err != nil {
 		return NodeSlot{}, err
 	}
+	return s, nil
+}
+
+// decodeNodeSlotTo is [DecodeNodeSlot] writing the decoded slot into *s,
+// which holds a partial value when it fails. The probes call it with a
+// caller-owned NodeSlot: a 48-byte result returned by value through the stack
+// is written in pieces and read back 16 bytes at a time, which stalls on store
+// forwarding at every probe (task 3604).
+func decodeNodeSlotTo(w *[NodeSlotWords]uint64, s *NodeSlot) error {
+	h := HeaderFromWords([RecordHeaderWords]uint64(w[:RecordHeaderWords]))
+	if err := h.Validate(); err != nil {
+		return err
+	}
+	s.Header, s.Desc, s.DynRef = h, NodeDescriptor{}, 0
 	if !h.InUse() {
 		for _, v := range w[nodeDescWord:] {
 			if v != 0 {
-				return NodeSlot{}, corrupt("free node slot is not zero")
+				return corrupt("free node slot is not zero")
 			}
 		}
-		return NodeSlot{Header: h}, nil
+		return nil
 	}
 	d, err := descriptorFromWord(w[nodeDescWord])
 	if err != nil {
-		return NodeSlot{}, err
+		return err
 	}
 	n := int(d.BodyBytes)
 	if n < NodeBodyHeaderBytes || n > MaxNodeBodyBytes {
-		return NodeSlot{}, corrupt("node body length out of range")
+		return corrupt("node body length out of range")
 	}
-	s := NodeSlot{Header: h, Desc: d}
+	s.Desc = d
 	tail := w[nodeBodyWord+1:]
 	if h.Flags&FlagHasDyn != 0 {
 		s.DynRef = PagePtr(w[nodeBodyWord])
 		if _, _, ok := runLocation(s.DynRef); !ok {
-			return NodeSlot{}, corrupt("node dynRef malformed")
+			return corrupt("node dynRef malformed")
 		}
 	} else {
 		if n > NodeInlineBodyBytes {
-			return NodeSlot{}, corrupt("inline node body exceeds the slot")
+			return corrupt("inline node body exceeds the slot")
 		}
 		full := n / 8
 		if rem := n % 8; rem != 0 {
 			if w[nodeBodyWord+full]>>(8*rem) != 0 {
-				return NodeSlot{}, corrupt("inline node body padding not zero")
+				return corrupt("inline node body padding not zero")
 			}
 			full++
 		}
@@ -170,10 +184,10 @@ func DecodeNodeSlot(w *[NodeSlotWords]uint64) (NodeSlot, error) {
 	}
 	for _, v := range tail {
 		if v != 0 {
-			return NodeSlot{}, corrupt("node slot padding not zero")
+			return corrupt("node slot padding not zero")
 		}
 	}
-	return s, nil
+	return nil
 }
 
 // encodeNodeSlot builds the slot words of an in-use node: header, descriptor,

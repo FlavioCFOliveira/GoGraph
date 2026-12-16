@@ -156,12 +156,20 @@ func (b *dynBitmap) freeUnits() int {
 func (b *dynBitmap) used(u int) bool { return b[u/64]>>(u%64)&1 != 0 }
 
 // spanIs reports whether every unit of [first, first+n) is used (want true)
-// or free (want false). The span must lie inside the page.
+// or free (want false). The span must lie inside the page. It tests one mask
+// per bitmap word the span covers, not one bit per unit: every run read
+// checks its span (task 3604).
 func (b *dynBitmap) spanIs(first, n int, want bool) bool {
-	for u := first; u < first+n; u++ {
-		if b.used(u) != want {
+	for n > 0 {
+		w, off := first/64, first%64
+		k := min(n, 64-off)
+		mask := ^uint64(0) >> (64 - k) << off
+		got := b[w] & mask
+		if want && got != mask || !want && got != 0 {
 			return false
 		}
+		first += k
+		n -= k
 	}
 	return true
 }
@@ -213,17 +221,29 @@ func decodeDynHead(w *[dynHeadWords]uint64, page uint64, zeroOK bool) (dynHead, 
 		}
 		return h, nil
 	}
-	switch {
-	case h.hdr.Type != pagefile.PageTypeDynamic || h.hdr.FormatVersion != pagefile.PageFormatVersion:
-		return dynHead{}, dynCorrupt(page, "run reference to a page that is not a dynamic page")
-	case h.hdr.Lower != 0 || h.hdr.Upper != 0 || h.hdr.Owner != 0 || h.hdr.ItemCount > DynUnitsPerPage:
-		return dynHead{}, dynCorrupt(page, "dynamic page header fields out of range")
-	case h.bm.retired() && h.hdr.ItemCount == 0:
-		return dynHead{}, dynCorrupt(page, "dynamic page is retired")
-	case !h.bm.valid():
-		return dynHead{}, dynCorrupt(page, "dynamic page bitmap bit 255 set")
+	if err := checkDynHead(w, page); err != nil {
+		return dynHead{}, err
 	}
 	return h, nil
+}
+
+// checkDynHead validates the eight head words of an initialised dynamic page
+// in place: the checks [decodeDynHead] makes when the page must be
+// initialised, without building the decoded head.
+func checkDynHead(w *[dynHeadWords]uint64, page uint64) error {
+	hdr := pagefile.HeaderFromWords([4]uint64(w[:4]))
+	bm := (*dynBitmap)(w[dynBitmapWord:])
+	switch {
+	case hdr.Type != pagefile.PageTypeDynamic || hdr.FormatVersion != pagefile.PageFormatVersion:
+		return dynCorrupt(page, "run reference to a page that is not a dynamic page")
+	case hdr.Lower != 0 || hdr.Upper != 0 || hdr.Owner != 0 || hdr.ItemCount > DynUnitsPerPage:
+		return dynCorrupt(page, "dynamic page header fields out of range")
+	case bm.retired() && hdr.ItemCount == 0:
+		return dynCorrupt(page, "dynamic page is retired")
+	case !bm.valid():
+		return dynCorrupt(page, "dynamic page bitmap bit 255 set")
+	}
+	return nil
 }
 
 // dynHeaderWords returns the common header of an empty dynamic page.
