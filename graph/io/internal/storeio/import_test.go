@@ -510,17 +510,25 @@ func TestBuildStore_FailureLeavesNothing(t *testing.T) {
 // store is unchanged and accepts an import afterwards. Both limits are
 // exercised: the per-transaction undo bound (undo.ErrTxUndoLimit), which a
 // lone import reaches first under the default ratio, and the live undo
-// space (undo.ErrUndoSpace) when the transaction bound equals it.
+// space (undo.ErrUndoSpace).
+//
+// The live undo space is a soft limit: a transaction that begins on an idle
+// stream has its first page uncounted (store/undo/space.go). A lone import
+// whose bound equals the space limit therefore reaches its own bound first
+// when it shares the fixture load's stream. The undo-space case keeps a
+// second import open, holding about three undo pages on another stream, so
+// live space reaches the limit while the big import is well below its bound.
 func TestImportStore_UndoSpaceRollsBack(t *testing.T) {
 	t.Parallel()
 	const space = 4 * pagefile.PageSize
 	cases := []struct {
 		name string
 		opts paged.Options
+		hold int // rows an open concurrent import holds during the import
 		want error
 	}{
 		{name: "tx-limit", opts: paged.Options{UndoSpaceLimit: space}, want: undo.ErrTxUndoLimit},
-		{name: "undo-space", opts: paged.Options{UndoSpaceLimit: space, MaxTxUndoBytes: space}, want: undo.ErrUndoSpace},
+		{name: "undo-space", opts: paged.Options{UndoSpaceLimit: space, MaxTxUndoBytes: space}, hold: 150, want: undo.ErrUndoSpace},
 	}
 	var in strings.Builder
 	for i := range 4000 {
@@ -534,7 +542,24 @@ func TestImportStore_UndoSpaceRollsBack(t *testing.T) {
 			g := openMem(t, varintMode, &opts)
 			load(t, g, varintMode, standardFixture())
 			before := canonical(t, g)
+			var holder *storeio.Importer
+			if c.hold > 0 {
+				var err error
+				if holder, err = storeio.NewImporter(g); err != nil {
+					t.Fatalf("NewImporter: %v", err)
+				}
+				for i := range c.hold {
+					if err := holder.AddEdge(ctx, fmt.Sprintf("h%d", i), fmt.Sprintf("h%d", i+1), int64(i)); err != nil {
+						t.Fatalf("holder row %d: %v", i, err)
+					}
+				}
+			}
 			n, err := csv.ImportStore(ctx, strings.NewReader(in.String()), g, csv.DefaultOptions())
+			if holder != nil {
+				if rerr := holder.Rollback(ctx); rerr != nil {
+					t.Fatalf("holder Rollback: %v", rerr)
+				}
+			}
 			if !errors.Is(err, c.want) {
 				t.Fatalf("err = %v, want %v", err, c.want)
 			}
