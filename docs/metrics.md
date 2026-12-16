@@ -346,6 +346,7 @@ A writer of an older frame version still reports them at once.
 | `store.wal.segment.rollover` | counter | Switches to a new WAL segment. |
 | `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
 | `store.wal.segment.created` | counter | WAL segment files created. |
+| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
 
 ### `store/csrfile`
 
@@ -412,6 +413,32 @@ consumer's traversal loop.
 | `store.checkpoint.TriggerCtx`                | Request a checkpoint with context.                                       |
 | `store.checkpoint.wal_truncated_bytes`       | Counter: bytes reclaimed from the WAL prefix on each successful checkpoint. Emitted post-snapshot, post-truncate; the lifetime aggregate is also surfaced as `Stats.WALTruncBytes`. |
 | `store.checkpoint.snapshot_unreadable`       | Counter: published snapshots that `VerifySnapshotReadable` rejected. The checkpoint then fails stop and **retains** the WAL rather than truncating it (`store/checkpoint/checkpoint.go:1111`). |
+| `store.checkpoint.paged.panics`              | Counter: metrics-backend panics contained in the paged checkpointer's trigger-loop goroutine (`store/checkpoint/paged.go`). Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
+
+### `store/undo`
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `undo.purge.panics` | counter | Source: `store/undo/purge.go`. A metrics-backend panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
+| `undo.rollback.panics` | counter | Source: `store/undo/rollback.go`. A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
+
+### `store/pagecache`
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A metrics-backend panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
+
+### `graph/lpg/paged`
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
+
+### `internal/metrics`
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A metrics-backend panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
 
 ### `store/recovery`
 
