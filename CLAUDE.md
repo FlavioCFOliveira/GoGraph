@@ -679,6 +679,11 @@ Task execution is the natural continuation of planning. A **unit of work** is a 
 **The `rmp` comment log is the tracking record of every task and every sprint while the work runs.** Each entry is written, through the `roadmap-manager` skill, **at the exact moment its event happens** — never batched, deferred to a report, or reconstructed at the close — and **in the correct place**: on the task the event belongs to, or on the sprint when it governs the sprint as a whole. The log serves two purposes: to report the work, and to let any later reader discover, from what was reported, what was done in each sprint and in each task.
 
 - **The specialist sub-agent executing a task writes that task's comments itself, as the work happens** — every hypothesis, test, finding, and decision at the moment it occurs. Its brief must authorise and require this. Sub-agents write comments only; status transitions, sprint comments, and closing records stay with the coordinator (see [What the coordinator still owns](#every-task-is-developed-under-a-specialist-sub-agent)).
+- **Every brief that launches an agent or sub-agent instructs it to report its progress through `rmp` comments** — for every launch: development, investigation, audit, evaluation, and documentation alike. The brief states:
+  - the task id and the roadmap the agent reports on;
+  - the command: `rmp task comment-add <id> -r <roadmap> --type <TYPE>`, with the body on stdin;
+  - that each entry is written when its event happens, with the type whose meaning fits it, from the table below;
+  - that the agent writes comments only: no status transition, no task creation, no sprint comment.
 - **The coordinator writes its own entries at the moment of its own events**: a user decision, a verification it ran, a gate result, a batch or sequencing choice.
 
 - **Sprint comments are high-level sprint management.** They record what governs the sprint as a whole: scope and sequencing decisions, batching, user decisions, carry-over, gate results, and the sprint's progress. They never carry a task's technical detail.
