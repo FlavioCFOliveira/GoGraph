@@ -243,6 +243,53 @@ func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]u
 	return DecodeNodeSlot(w)
 }
 
+// slotUnchanged reports whether the slot of node id still holds the words w:
+// one optimistic copy into check compared with w, the re-copy [NodeStore.Read]
+// makes to tie a run to its slot version.
+func (s *NodeStore) slotUnchanged(ctx context.Context, id uint64, w, check *[NodeSlotWords]uint64) (bool, error) {
+	page, slot, ok := NodeLocation(id)
+	if !ok {
+		return false, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
+	}
+	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), check[:]); err != nil {
+		return false, err
+	}
+	return *check == *w, nil
+}
+
+// noLabels reports whether a body of descriptor d has an empty inline label
+// list, which the descriptor alone establishes (§8.2 labelCount).
+func noLabels(d NodeDescriptor) bool {
+	return d.LabelCount == 0 && d.Flags&BodyLabelsChain == 0
+}
+
+// versionLabels returns the label list of the version of node id whose slot is
+// sl. When inRun is false, body is the version's whole body (an inline body, an
+// undo image's copy); when inRun is true the body is in the run sl.DynRef
+// names, and only its label prefix — the body header and the label section,
+// never the dense types, properties or adjacency — is copied into buf, with
+// the run validated as [NodeStore.Read] validates it. The labels alias body or
+// buf. A version without labels reads nothing beyond its slot or image.
+func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, error) {
+	n, err := labelPrefixBytes(sl.Desc)
+	if err != nil {
+		return NodeLabels{}, err
+	}
+	if noLabels(sl.Desc) {
+		return NodeLabels{}, nil // an empty inline list: nothing to read
+	}
+	if inRun {
+		if _, err := s.dyn.readRunPrefix(ctx, nil, sl.DynRef, id, OwnerNode, int(sl.Desc.BodyBytes), n, &buf.head, buf.run[:]); err != nil {
+			return NodeLabels{}, err
+		}
+		body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
+	} else if len(body) != int(sl.Desc.BodyBytes) {
+		return NodeLabels{}, corrupt("node body length does not match its descriptor")
+	}
+	l, _, err := labelSection(sl.Desc, body[:n])
+	return l, err
+}
+
 // VersionBody returns the body of the older node version described by the
 // before-image img (an UPDATE record's image decoded with [DecodeNodeImage])
 // of node id: the image's own copy when it carries one, else the run its

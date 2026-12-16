@@ -173,6 +173,30 @@ type RelBuffer struct {
 	body  [MaxRelBodyBytes]byte
 }
 
+// ReadSlot copies the newest slot of relationship id into w and returns it
+// decoded, without its body: one optimistic copy of the slot words validated
+// against the frame's version (§1.3), the first step of [RelStore.Read]. A
+// body in a dynamic run is neither read nor validated, so ReadSlot faults only
+// the relationship page. It is the read of a test that needs the slot alone,
+// such as the relationship type ([Visibility.RelType]).
+//
+// It fails with [ErrInvalidRel] for an id above [MaxRelID], an error wrapping
+// [ErrCorrupt] for a slot that fails [DecodeRelSlot], ctx's error, and the
+// page cache's errors.
+func (s *RelStore) ReadSlot(ctx context.Context, id uint64, w *[RelSlotWords]uint64) (RelSlot, error) {
+	page, slot, ok := RelLocation(id)
+	if !ok {
+		return RelSlot{}, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
+	}
+	if err := ctx.Err(); err != nil {
+		return RelSlot{}, err
+	}
+	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindRels, page, nil, relSlotWord(slot), w[:]); err != nil {
+		return RelSlot{}, err
+	}
+	return DecodeRelSlot(w, s.weight)
+}
+
 // Read copies the newest version of relationship id into buf and returns it.
 // The slot is copied in an optimistic section (shared latch after bounded
 // retries, §1.3, 3390 C4); a body in a dynamic run is copied the same way from

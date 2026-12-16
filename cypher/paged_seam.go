@@ -263,7 +263,8 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 	return pv, true, true, nil
 }
 
-// nodeHasLabel reports whether node id exists and carries label.
+// nodeHasLabel reports whether node id exists and carries label. It reads the
+// node's slot and the label section of its body only (task 3600).
 func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenLabel, label)
 	if err != nil {
@@ -274,14 +275,13 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	}
 	nc := r.ps.PagedKernel().NodeCursor()
 	defer nc.Close()
-	exists, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil || !exists {
-		if err != nil {
-			err = fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-		}
-		return false, err
+	// One slot read answers existence and the label; only the label section
+	// of the body is read, never its properties or adjacency (task 3600).
+	exists, has, err := nc.ExistsWithLabel(r.ctx, r.ps.PagedSnapshot(), id, tok)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
-	return nc.HasLabel(tok)
+	return exists && has, nil
 }
 
 // rel reads relationship relID: its stored endpoints and type, and its

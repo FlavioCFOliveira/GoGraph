@@ -474,7 +474,8 @@ func (c *Constraints) stamp(h record.Header, me mvcc.Snapshot) (uint64, bool, er
 // and holds a value equal to the inserted one (sc.enc, its twins included).
 func (c *Constraints) nodeHolds(ctx context.Context, k *Constraint, sc *uniqueScratch, body *record.NodeBody, id uint64) (bool, error) {
 	x, l := c.x, &sc.lk
-	has, err := nodeHasLabel(ctx, x.chains, body, id, k.Token, &l.chain)
+	labels := body.Labels()
+	has, err := nodeHasLabel(ctx, x.chains, &labels, id, k.Token, &l.chain)
 	if err != nil || !has {
 		return false, err
 	}
