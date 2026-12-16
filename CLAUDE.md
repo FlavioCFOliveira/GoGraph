@@ -622,7 +622,15 @@ If, while executing, you find that the cheap route you chose is not producing th
 
 ### Single source of truth
 
-Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose. **The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
+Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose.
+
+**`rmp` is always used to plan, control, and manage the work, and all work is reflected in it.** It holds three records, organised in sprints and tasks:
+
+- **History** — what was done, kept so it can be consulted.
+- **Current work** — what is in progress, controlled and managed there.
+- **Plan** — what is planned for the project's future.
+
+**The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
 
 
 ### Planning
