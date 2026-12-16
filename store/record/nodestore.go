@@ -219,6 +219,30 @@ func (s *NodeStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, b
 	}
 }
 
+// ReadSlot copies the newest slot of node id into w and returns it decoded,
+// without its body: one optimistic copy of the slot words validated against
+// the frame's version (§1.3), the first step of [NodeStore.Read]. The body,
+// inline or in a dynamic run, is neither read nor validated, so ReadSlot
+// faults only the node page. It is the read of a test that needs the header
+// alone, such as node existence ([Visibility.NodeExists]).
+//
+// It fails with [ErrInvalidNode] for an id above [MaxNodeID], an error
+// wrapping [ErrCorrupt] for a slot that fails [DecodeNodeSlot], ctx's error,
+// and the page cache's errors.
+func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]uint64) (NodeSlot, error) {
+	page, slot, ok := NodeLocation(id)
+	if !ok {
+		return NodeSlot{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
+	}
+	if err := ctx.Err(); err != nil {
+		return NodeSlot{}, err
+	}
+	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:]); err != nil {
+		return NodeSlot{}, err
+	}
+	return DecodeNodeSlot(w)
+}
+
 // VersionBody returns the body of the older node version described by the
 // before-image img (an UPDATE record's image decoded with [DecodeNodeImage])
 // of node id: the image's own copy when it carries one, else the run its

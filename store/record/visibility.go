@@ -163,6 +163,7 @@ type VisBuffer struct {
 	rel   *RelBuffer
 	view  NodeView
 	props []byte
+	slot  [NodeSlotWords]uint64 // the slot copy of [Visibility.NodeExists]
 }
 
 // nodeBuf returns b's node buffer, allocating it on first use.
@@ -418,6 +419,37 @@ func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Sn
 	}
 	*view = NodeView{Body: body, ID: rec.ID, Slot: img.Slot}
 	return view, true, nil
+}
+
+// NodeExists reports whether node id exists at s: whether [Visibility.Node]
+// would return true, decided from the header chain alone. It copies the newest
+// slot ([NodeStore.ReadSlot]) and walks its chain ([Visibility.Resolve]) with
+// the same rules as [Visibility.NodeVersion] — own versions by cid, a visible
+// delete stamp as absence, a revoked reader as mvcc.ErrSnapshotTooOld — and
+// validates an older version's undo image ([DecodeNodeImage]), but reads no
+// body: neither the newest version's dynamic run nor an older version's. A
+// corrupt body is therefore reported by the node's first body read, not here.
+//
+// It fails as NodeVersion does, and with [ErrInvalidNode] for an id above
+// [MaxNodeID].
+func (v *Visibility) NodeExists(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (bool, error) {
+	if v.nodes == nil {
+		return false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	sl, err := v.nodes.ReadSlot(ctx, id, &b.slot)
+	if err != nil {
+		return false, err
+	}
+	ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
+	if err != nil || !ver.Exists {
+		return false, err
+	}
+	if ver.Older {
+		if _, err := DecodeNodeImage(ver.Header, ver.Image); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Rel returns the version of relationship id visible to s and true, or false

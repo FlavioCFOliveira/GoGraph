@@ -103,10 +103,11 @@ const (
 )
 
 // nodeExists reports whether node id exists at the reader's current snapshot.
+// It reads the node's slot and version chain only, never its body (task 3580).
 func (r pagedRead) nodeExists(id uint64) (bool, error) {
 	nc := r.ps.PagedKernel().NodeCursor()
 	defer nc.Close()
-	ok, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
+	ok, err := nc.Exists(r.ctx, r.ps.PagedSnapshot(), id)
 	if err != nil {
 		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}

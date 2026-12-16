@@ -67,6 +67,28 @@ func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 	return found, nil
 }
 
+// Exists reports whether node id exists at snapshot s, as [NodeCursor.Single]
+// would report it, without positioning the cursor: it reads only the node's
+// slot and walks its version chain ([record.Visibility.NodeExists]), never the
+// node body, so it costs one node-page access instead of the slot, the body's
+// dynamic run and a second slot copy. An id outside the node id space does not
+// exist. After Exists the cursor is not positioned and a later Next returns
+// false. Exists waits only on latches and page I/O, honouring ctx; errors are
+// the record stores' (slot or undo corruption, I/O, ctx). A corrupt body of an
+// existing node is not detected here but by its first label or property read.
+func (c *NodeCursor) Exists(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.reset(ctx, s)
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, nil
+	}
+	found, err := c.k.vis.NodeExists(ctx, id, s, &c.vb)
+	if err != nil {
+		c.err = err
+		return false, err
+	}
+	return found, nil
+}
+
 // Scan starts an iteration over the nodes with ids in [from, to) that exist
 // at snapshot s, in ascending id order; to = 0 means no upper bound. Ids are
 // bounded by the node allocator's high-water when Scan is called. The id
