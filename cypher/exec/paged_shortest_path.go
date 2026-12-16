@@ -12,7 +12,9 @@ package exec
 // documents:
 //
 //   - src != dst: level-synchronous BFS; a single predecessor per node for
-//     shortestPath, every shortest predecessor for allShortestPaths;
+//     shortestPath, every shortest predecessor for allShortestPaths. Without a
+//     predicate, shortestPath keeps the BFS of the last source across input
+//     rows (rmp #3584, see [pagedSourceTree]);
 //   - src == dst with MinHops >= 1, directed: the closing-arc BFS (#1779);
 //   - src == dst with MinHops >= 1, undirected: the Itai–Rodeh branch-collision
 //     search (#1785), and its multi-predecessor form for allShortestPaths;
@@ -135,6 +137,9 @@ type pagedPathSearch struct {
 	pathPred         func(Row) (bool, error)
 	elem             *elemFilter
 
+	// tree is the single-source BFS that answers predicate-free rows.
+	tree pagedSourceTree
+
 	// Reusable search structures, charged at their high-water marks.
 	pred      map[uint64]pagedPred
 	levels    map[uint64]pagedLevelNode
@@ -187,6 +192,8 @@ func (s *pagedPathSearch) begin(ctx context.Context) error {
 	if rebound {
 		s.drop()
 	}
+	// The tree was built at the previous Init's snapshot.
+	s.tree.valid = false
 	return nil
 }
 
@@ -196,6 +203,7 @@ func (s *pagedPathSearch) drop() {
 	s.links, s.frontier, s.next, s.chain, s.chainFr, s.chainNext, s.hops, s.frames = nil, nil, nil, nil, nil, nil, nil, nil
 	s.predN, s.levelsN, s.branchesN, s.linksN, s.frontierN, s.nextN = 0, 0, 0, 0, 0, 0
 	s.chainN, s.chainFrN, s.chainNxN, s.hopsN, s.framesN = 0, 0, 0, 0, 0
+	s.tree = pagedSourceTree{}
 }
 
 // end is the search part of the operator's Close.
@@ -295,9 +303,9 @@ func writeHop(lv expr.ListValue, i int, h hop) {
 // pathListBytes is the estimated heap of the flat list of an n-hop path.
 func pathListBytes(n int) int64 { return int64(1+VLEHopStride*n) * pagedValueBytes }
 
-// predList builds the path src → … → node from the single-predecessor map,
-// followed by tail when tail is set (the closing hop of a cycle).
-func (s *pagedPathSearch) predList(src, node uint64, tail *hop) (expr.ListValue, error) {
+// predList builds the path src → … → node from the single-predecessor map
+// pred, followed by tail when tail is set (the closing hop of a cycle).
+func (s *pagedPathSearch) predList(pred map[uint64]pagedPred, src, node uint64, tail *hop) (expr.ListValue, error) {
 	s.hops = s.hops[:0]
 	if tail != nil {
 		if err := s.t.charge(&s.hopsN, 1, pagedHopBytes); err != nil {
@@ -306,7 +314,7 @@ func (s *pagedPathSearch) predList(src, node uint64, tail *hop) (expr.ListValue,
 		s.hops = append(s.hops, *tail)
 	}
 	for cur := node; cur != src; {
-		p := s.pred[cur]
+		p := pred[cur]
 		if err := s.t.charge(&s.hopsN, len(s.hops)+1, pagedHopBytes); err != nil {
 			return nil, err
 		}
@@ -349,7 +357,7 @@ func (s *pagedPathSearch) bfsPair(src, dst uint64, admit bool) (expr.Value, bool
 				if level < s.minHops {
 					return expr.Null, false, nil
 				}
-				lv, err := s.predList(src, dst, nil)
+				lv, err := s.predList(s.pred, src, dst, nil)
 				if err != nil {
 					return nil, false, err
 				}
@@ -396,6 +404,179 @@ func (s *pagedPathSearch) bfsPairNode(u, dst uint64, admit bool) (bool, error) {
 	return false, s.t.err()
 }
 
+// ── shortestPath: src != dst, source tree kept across rows (rmp #3584) ──────
+
+// pagedSourceTree is the single-predecessor BFS from one source that
+// [PagedShortestPath] keeps across input rows when no predicate applies, so a
+// run of rows sharing a source costs one BFS instead of one per row (portalbase
+// Q087: one buyer against every Entity).
+//
+// It is [pagedPathSearch.bfsPair] made resumable. bfsPair is deterministic at a
+// fixed snapshot: the frontier order and each node's relationship order are
+// fixed, so pred[v] is set by v's first discoverer in one global discovery
+// order and is never overwritten. A search that stops when it discovers dst has
+// run a prefix of that order, so a row answered from a tree that has run a
+// longer prefix, or that resumes where the previous row stopped, gets the same
+// predecessor chain — the same path — as a fresh bfsPair. The expansion stops
+// inside a node when it discovers dst, exactly as bfsPair does; the next row
+// continues that node's cursor when nothing has moved it since, and otherwise
+// restarts the node, whose arcs already crossed lead to nodes already in pred
+// and are skipped, so the restart reproduces the same assignments.
+//
+// The tree is valid for one source within one Init (one snapshot); begin and a
+// source change rebuild it. Its pred map and level slices are charged at their
+// high-water marks, like bfsPair's, and hold at most the nodes within maxHops
+// of the source — what one bfsPair row with an unreachable dst holds.
+type pagedSourceTree struct {
+	valid bool
+	src   uint64
+	// level is the BFS distance of the nodes the frontier's expansion
+	// discovers; pos is the frontier index of the next node to expand.
+	level int
+	pos   int
+	// done is set once no further node can be discovered: the frontier is
+	// empty or level exceeds maxHops.
+	done bool
+	// parked is set when the expansion stopped inside frontier[pos] right
+	// after the cursor read the arc numbered parkedReads (pagedTraversal.reads).
+	parked      bool
+	parkedReads int64
+
+	pred      map[uint64]pagedPred
+	frontier  []uint64
+	next      []uint64
+	predN     chargedLen
+	frontierN chargedLen
+	nextN     chargedLen
+}
+
+// treePair answers the predicate-free row (src, dst), src != dst, from the
+// source tree of src, growing it until dst is discovered or the BFS ends. The
+// result is the one [pagedPathSearch.bfsPair] returns for the row.
+func (s *pagedPathSearch) treePair(src, dst uint64) (expr.Value, bool, error) {
+	tr := &s.tree
+	if !tr.valid || tr.src != src {
+		if err := s.treeReset(src); err != nil {
+			tr.valid = false
+			return nil, false, err
+		}
+	}
+	if _, seen := tr.pred[dst]; !seen {
+		found, err := s.treeGrow(dst)
+		if err != nil {
+			tr.valid = false
+			return nil, false, err
+		}
+		if !found {
+			return expr.Null, false, nil
+		}
+	}
+	lv, err := s.predList(tr.pred, src, dst, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if n := (len(lv) - 1) / VLEHopStride; n < s.minHops {
+		return expr.Null, false, nil
+	}
+	return lv, true, nil
+}
+
+// treeReset makes the tree the empty BFS of src: src discovered, frontier
+// [src], level 1.
+func (s *pagedPathSearch) treeReset(src uint64) error {
+	tr := &s.tree
+	tr.valid, tr.src, tr.level, tr.pos, tr.done, tr.parked = true, src, 1, 0, false, false
+	if tr.pred == nil {
+		tr.pred = make(map[uint64]pagedPred)
+	}
+	clear(tr.pred)
+	if err := s.t.charge(&tr.predN, 1, pagedMapEntryBytes(pagedPredBytes)); err != nil {
+		return err
+	}
+	tr.pred[src] = pagedPred{parent: src}
+	if err := s.t.charge(&tr.frontierN, 1, pagedU64Bytes); err != nil {
+		return err
+	}
+	tr.frontier = append(tr.frontier[:0], src)
+	tr.next = tr.next[:0]
+	return s.treeEnterLevel()
+}
+
+// treeEnterLevel checks cancellation and the hop bound as a level starts, as
+// bfsPair does at the top of each level.
+func (s *pagedPathSearch) treeEnterLevel() error {
+	if err := s.t.ctx.Err(); err != nil {
+		return err
+	}
+	tr := &s.tree
+	if len(tr.frontier) == 0 || s.beyond(tr.level) {
+		tr.done = true
+	}
+	return nil
+}
+
+// treeGrow continues the source tree's BFS until it discovers dst, and reports
+// whether it did; false means dst is not within the hop bound.
+func (s *pagedPathSearch) treeGrow(dst uint64) (bool, error) {
+	tr := &s.tree
+	for !tr.done {
+		for tr.pos < len(tr.frontier) {
+			found, err := s.treeExpand(tr.frontier[tr.pos], dst)
+			if err != nil {
+				return false, err
+			}
+			if found {
+				return true, nil // frontier[pos] stays current: it may hold more arcs
+			}
+			tr.pos++
+		}
+		tr.frontier, tr.next = tr.next, tr.frontier[:0]
+		tr.frontierN, tr.nextN = tr.nextN, tr.frontierN
+		tr.pos = 0
+		tr.level++
+		if err := s.treeEnterLevel(); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// treeExpand expands u, the tree's current frontier node, from where the
+// previous row stopped, and reports whether dst was discovered. Every node it
+// discovers, dst included, joins the next level, so a later row can continue
+// past it.
+func (s *pagedPathSearch) treeExpand(u, dst uint64) (bool, error) {
+	tr := &s.tree
+	// Continue the parked cursor only when nothing has moved it since it read
+	// dst's arc; otherwise restart u, whose arcs already crossed are skipped.
+	if !tr.parked || !s.t.open || s.t.node != u || s.t.reads != tr.parkedReads {
+		s.t.start(u, s.dir)
+	}
+	tr.parked = false
+	for {
+		arc, ok := s.t.next()
+		if !ok {
+			break
+		}
+		if _, seen := tr.pred[arc.nbr]; seen {
+			continue
+		}
+		if err := s.t.charge(&tr.predN, len(tr.pred)+1, pagedMapEntryBytes(pagedPredBytes)); err != nil {
+			return false, err
+		}
+		tr.pred[arc.nbr] = pagedPred{parent: u, rel: arc.rel, in: arc.in}
+		if err := s.t.charge(&tr.nextN, len(tr.next)+1, pagedU64Bytes); err != nil {
+			return false, err
+		}
+		tr.next = append(tr.next, arc.nbr)
+		if arc.nbr == dst {
+			tr.parked, tr.parkedReads = true, s.t.reads
+			return true, nil
+		}
+	}
+	return false, s.t.err()
+}
+
 // ── shortestPath: directed cycle ────────────────────────────────────────────
 
 // cycleDirected is the directed shortest-cycle search through src (#1779): the
@@ -427,7 +608,7 @@ func (s *pagedPathSearch) cycleDirected(src uint64) (expr.Value, bool, error) {
 					return expr.Null, false, nil
 				}
 				tail := closing.hop()
-				lv, err := s.predList(src, u, &tail)
+				lv, err := s.predList(s.pred, src, u, &tail)
 				if err != nil {
 					return nil, false, err
 				}
@@ -1609,7 +1790,7 @@ func (op *PagedShortestPath) search(row Row) (expr.Value, bool, error) {
 func (op *PagedShortestPath) plain(src, dst uint64) (expr.Value, bool, error) {
 	s := &op.s
 	if src != dst {
-		return s.bfsPair(src, dst, false)
+		return s.treePair(src, dst)
 	}
 	if s.minHops == 0 {
 		return expr.ListValue{expr.IntegerValue(int64(src))}, true, nil
