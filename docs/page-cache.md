@@ -24,6 +24,7 @@ Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page
 * **Write**: under the exclusive latch the change is applied and logged (format §15.1); no wait happens inside an exclusive latch, and no metrics call is made while a page latch is held (D658).
 * **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
 * **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor at most 16 times before it returns `ErrCacheExhausted`.
+* **Background eviction**: the evictor goroutine is woken when the total number of free frames falls below `EvictionReserve` (or the free list is empty), and a pass refills the free list to min(`EvictionReserve` + 64, max(`EvictionReserve`, frames/2)) frames. `EvictionReserve` is the floor; the 64-frame gap above it lets one wake serve a batch of faults instead of one.
 
 ## 3. Configuration
 
@@ -32,7 +33,7 @@ Set through `store.Options` / `paged.Options` ([`persistence.md`](persistence.md
 | Option | Default | Bound |
 |---|---|---|
 | `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames |
-| `EvictionReserve` (free frames kept) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
+| `EvictionReserve` (free frames kept; wake level) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
 | `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 |
 | `PrefetchWorkers` | 4 | ≤ 8 |
 | `PrefetchQueueLen` | 256 | ≤ 65 536 |
