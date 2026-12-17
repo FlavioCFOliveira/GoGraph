@@ -252,26 +252,37 @@ func TestIndexSnapshotRead_ProofHoldsServesTheIndex(t *testing.T) {
 // snapStressKeys is the value domain the stress writers move their nodes across.
 const snapStressKeys = 8
 
-// snapStressWindow bounds each stress run. With the proof off it still detects
-// the defect in every run measured: 10 of 10 per subtest at 30 ms (66 or more
-// mismatches each) and, under -race, 10 of 10 at 100 ms (34 or more), against a
-// 500 ms window before (rmp #3163).
-const snapStressWindow = 100 * time.Millisecond
+// snapStressMinCompared is the number of seek-versus-scan comparisons each
+// stress run makes before it stops: two reader passes of the 12 comparisons a
+// pass makes. A count, not a window, so a loaded host slows the run instead of
+// leaving it with no comparison (rmp #3598). With the seek made to read the
+// newest state instead of the snapshot, 68 % or more of the comparisons
+// mismatched in every run measured under -race (90 to 125 of 120 to 144), so
+// 24 comparisons still detect it.
+const snapStressMinCompared = 24
+
+// snapStressDeadline only bounds a run that cannot reach its comparisons; a
+// loaded host at GOMAXPROCS 1 under -race needs about a minute per 100
+// comparisons at 64 writers.
+const snapStressDeadline = 10 * time.Minute
 
 // runSnapReadStress drives writers autocommit writers, each moving its own two
 // :L nodes across snapStressKeys string keys and 64 integer values, against four
 // readers that each hold a read snapshot across at least one commit and compare,
 // in that snapshot, every equality seek and a set of range seeks with the label
 // scan the index replaces. It returns the comparisons made and the mismatches.
-// The run lasts d, or ends at the first mismatch when stopOnMismatch is set: a
-// negative control has its answer then.
-func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration, stopOnMismatch bool) (compared, mismatched int64) {
+// The run ends once minCompared comparisons are made, or at the first mismatch
+// when stopOnMismatch is set: a negative control has its answer then. It fails
+// t when snapStressDeadline passes first.
+func runSnapReadStress(t *testing.T, eng *Engine, writers int, minCompared int64, stopOnMismatch bool) (compared, mismatched int64) {
 	t.Helper()
 	ctx := context.Background()
 	var commits atomic.Int64
 	stop := make(chan struct{})
 	found := make(chan struct{})
 	var foundOnce sync.Once
+	enough := make(chan struct{})
+	var enoughOnce sync.Once
 	mismatch := func(mis *atomic.Int64) {
 		mis.Add(1)
 		if stopOnMismatch {
@@ -280,7 +291,12 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration, 
 	}
 	var wg sync.WaitGroup
 	var firstErr atomic.Pointer[error]
-	fail := func(err error) { firstErr.CompareAndSwap(nil, &err) }
+	failed := make(chan struct{})
+	fail := func(err error) {
+		if firstErr.CompareAndSwap(nil, &err) {
+			close(failed)
+		}
+	}
 	for w := 0; w < writers; w++ {
 		wg.Add(1)
 		go func(w int) {
@@ -374,17 +390,27 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration, 
 					}
 				}
 				_ = tx.Rollback()
+				if cmp.Load() >= minCompared {
+					enoughOnce.Do(func() { close(enough) })
+				}
 			}
 		}()
 	}
+	timedOut := false
 	select {
-	case <-time.After(d):
+	case <-enough:
 	case <-found:
+	case <-failed:
+	case <-time.After(snapStressDeadline):
+		timedOut = true
 	}
 	close(stop)
 	wg.Wait()
 	if p := firstErr.Load(); p != nil {
 		t.Fatalf("stress: %v", *p)
+	}
+	if timedOut {
+		t.Fatalf("stress: %d of %d comparisons in %v", cmp.Load(), minCompared, snapStressDeadline)
 	}
 	return cmp.Load(), mis.Load()
 }
@@ -417,11 +443,8 @@ func TestIndexSnapshotRead_SeekVsScanStress(t *testing.T) {
 		for _, writers := range []int{8, 64} {
 			t.Run(fmt.Sprintf("%s/writers=%d", w.name, writers), func(t *testing.T) {
 				eng := newSnapReadEngine(t, snapStressSeed(t, writers), snapStressDDL...)
-				compared, mismatched := runSnapReadStress(t, eng, writers, snapStressWindow, false)
+				compared, mismatched := runSnapReadStress(t, eng, writers, snapStressMinCompared, false)
 				t.Logf("compared %d, mismatched %d", compared, mismatched)
-				if compared == 0 {
-					t.Fatal("no comparison was made")
-				}
 				if mismatched != 0 {
 					t.Errorf("%d of %d seeks disagreed with the label scan in the same snapshot", mismatched, compared)
 				}
