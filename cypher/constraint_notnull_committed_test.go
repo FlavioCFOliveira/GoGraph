@@ -62,8 +62,10 @@ package cypher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -147,6 +149,60 @@ func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered b
 	err = straddleDDLVerdict(tb, ddl)
 	registered = e.constraintReg.HasNotNull("Person", "email")
 	return registered, err
+}
+
+// notNullDDLInForce starts the NOT NULL DDL ddl on its own goroutine, returns
+// once its constraint is in force, and then requires the DDL not to complete
+// within straddleWaitProbe, because an older transaction is still open.
+//
+// The DDL puts the constraint in force at its creating commit and validates
+// the pre-existing data afterwards ([paged.Graph.CreateConstraint]). A test
+// that commits an older transaction before that point is testing a different
+// interleaving — the commit meets no constraint, its null is committed, and
+// the DDL's validation then refuses the constraint — so straddleDDLWaits, which
+// only bounds a wall-clock window, is not enough here (rmp #3619).
+func notNullDDLInForce(tb testing.TB, e *Engine, ddl string) <-chan error {
+	tb.Helper()
+	done := straddleDDLStart(e, ddl)
+	if err := awaitNotNullInForce(e, ddl, done); err != nil {
+		tb.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		tb.Fatalf("%s completed (%v) while an older transaction was still open", ddl, err)
+	case <-time.After(straddleWaitProbe):
+	}
+	return done
+}
+
+// awaitNotNullInForce waits until a NOT NULL or PROPERTY TYPE constraint is in
+// force in e's store — the engines of these tests start with none, so it is the
+// one ddl creates — and fails when ddl's verdict arrives on done first or
+// straddleDDLDeadline passes. It touches no testing.TB, so a test may run it on
+// its own goroutine.
+func awaitNotNullInForce(e *Engine, ddl string, done <-chan error) error {
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return errors.New("the engine is not store-backed")
+	}
+	c := pg.Constraints()
+	deadline := time.NewTimer(straddleDDLDeadline)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !c.AnyChecked() {
+		select {
+		case err := <-done:
+			if err == nil {
+				return fmt.Errorf("%s succeeded before its constraint was observed in force", ddl)
+			}
+			return fmt.Errorf("%s failed before its constraint was in force: %w", ddl, err)
+		case <-deadline.C:
+			return fmt.Errorf("%s did not put its constraint in force within %v", ddl, straddleDDLDeadline)
+		case <-tick.C:
+		}
+	}
+	return nil
 }
 
 // committedEmailPresent reports whether the COMMITTED graph holds an email on
@@ -298,7 +354,9 @@ func TestCreateConstraint_NotNull_EagerNullIsRefusedAtItsCommit(t *testing.T) {
 			drainConstraintStmt(t, sres, serr)
 			// The paged engine's DDL waits for the transaction that began before
 			// it: the transaction commits first, and the DDL's verdict is read after.
-			ddl := straddleDDLWaits(t, e, notNullDDL)
+			// The commit must follow the constraint's entry into force, or it
+			// meets no constraint and the DDL is rightly refused instead (rmp #3619).
+			ddl := notNullDDLInForce(t, e, notNullDDL)
 			cerr := tx.Commit()
 			if err := straddleDDLVerdict(t, ddl); err != nil {
 				t.Errorf("CREATE CONSTRAINT ... IS NOT NULL was REFUSED over compliant committed "+
