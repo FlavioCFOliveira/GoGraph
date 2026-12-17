@@ -382,6 +382,44 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 	return p.fault(ctx, k, page, nil)
 }
 
+// ReadResident is the hit path of [Pager.Fault] fused with one optimistic
+// section ([FrameTable.OptimisticBegin], [Arena.CopyWords],
+// [FrameTable.Validate]): when page of data file k is resident, bound and not
+// exclusively latched, it records the access as Fault does (CLOCK usage, hit
+// count), copies words [0, len(head)) into head and words [first,
+// first+len(dst)) into dst, and returns the frame and the version the copy
+// validated against, with ok true. One load of the frame's state and binding
+// serves both the hit test and the section's start (task 3610).
+//
+// ok is false, with head and dst undefined, when the page is not resident,
+// is being filled or evicted, is exclusively latched, changed during the copy,
+// or the Pager has failed: the caller then takes its fault, optimistic and
+// shared-latch path, which reports any error. It never waits, does no I/O and,
+// like a hit of Fault, does not check a context. first+len(dst) must not
+// exceed the page. Safe for concurrent use; allocates nothing.
+func (p *Pager) ReadResident(k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) (frame uint32, v Version, ok bool) {
+	if page > MaxPageNo || p.failed.Load() != nil {
+		return UnmappedFrame, 0, false
+	}
+	f, ok := p.pages.Lookup(uint8(k), page)
+	if !ok {
+		return UnmappedFrame, 0, false
+	}
+	s := p.frames.state[f].Load()
+	if s&bitX != 0 || s&frameStateMask != uint64(FrameBound)<<frameStateShift ||
+		p.frames.binding[f].Load() != uint64(MakeBinding(uint8(k), page)) {
+		return UnmappedFrame, 0, false
+	}
+	p.touchFrom(f, State(s), nil)
+	p.hits.inc()
+	p.arena.CopyWords(f, 0, head)
+	p.arena.CopyWords(f, first, dst)
+	if !p.frames.Validate(f, Version(s&validateMask)) {
+		return UnmappedFrame, 0, false
+	}
+	return f, Version(s & validateMask), true
+}
+
 // LatchExclusive makes page of data file k resident and returns its frame with
 // the exclusive latch held and the binding checked: the fault, then
 // [FrameTable.ExclusiveAcquireBound], faulting again whenever the frame was

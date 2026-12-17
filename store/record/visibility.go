@@ -473,7 +473,7 @@ func (v *Visibility) NodeExistsNewest(ctx context.Context, id uint64, s mvcc.Sna
 		return false, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
 	var sl NodeSlot
-	if err := v.nodes.readSlotTo(ctx, id, w, &sl); err != nil {
+	if _, err := v.nodes.readSlotSection(ctx, id, w, &sl); err != nil {
 		return false, false, err
 	}
 	exists, decided = v.newestVisibility(sl.Header, s)

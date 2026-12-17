@@ -51,7 +51,16 @@ type copySection struct {
 // copyWordsSection is [frameIO.copyWordsVia] that also returns the section
 // the copy was validated in, so that the caller can later learn, with
 // [frameIO.unchangedSince], that the page has not changed since the copy.
+//
+// Without a ring, the first attempt is [pagecache.Pager.ReadResident]: a
+// resident, unlatched page is copied with one load of the frame's state and
+// binding (task 3610); any other case takes the loop below.
 func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) (copySection, error) {
+	if r == nil {
+		if f, v, ok := io.pager.ReadResident(k, page, head, first, dst); ok {
+			return copySection{frame: f, version: v, ok: true}, nil
+		}
+	}
 	b := pagecache.MakeBinding(uint8(k), page)
 	for attempt := 0; ; attempt++ {
 		f, err := io.fault(ctx, r, k, page)

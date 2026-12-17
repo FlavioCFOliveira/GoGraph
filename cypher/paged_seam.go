@@ -102,17 +102,6 @@ const (
 	propsKeyNames
 )
 
-// nodeExists reports whether node id exists at the reader's current snapshot.
-// It reads the node's slot and version chain only, never its body (task 3580),
-// and takes no pooled cursor when the newest version decides (task 3604).
-func (r pagedRead) nodeExists(id uint64) (bool, error) {
-	ok, err := r.ps.PagedKernel().NodeExists(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil {
-		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-	}
-	return ok, nil
-}
-
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
 func (r pagedRead) node(id uint64, labels bool, mode propMode, keys map[string]struct{}) (expr.NodeValue, bool, error) {
@@ -432,13 +421,16 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 	return nv, exists
 }
 
-// pagedNodeExists reports whether id names a node at the snapshot, recording a
-// read failure on the view.
+// pagedNodeExists reports whether id names a node at the view's current
+// snapshot, recording a read failure on the view. It reads the node's slot and
+// version chain only, never its body (task 3580), takes no pooled cursor when
+// the newest version decides (task 3604), and calls the kernel directly, under
+// a context that is never cancelled as every [pagedRead] does: it runs once
+// per row and bound node (task 3610).
 func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
-	r := pagedReader(ps)
-	ok, err := r.nodeExists(uint64(id))
+	ok, err := ps.PagedKernel().NodeExists(context.Background(), ps.PagedSnapshot(), uint64(id))
 	if err != nil {
-		_ = r.fail(err) // recorded on the view, which fails the statement
+		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err)) // fails the statement
 		return false
 	}
 	return ok

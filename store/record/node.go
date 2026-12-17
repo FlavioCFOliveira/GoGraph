@@ -163,32 +163,39 @@ func decodeNodeSlotTo(w *[NodeSlotWords]uint64, s *NodeSlot) error {
 		return corrupt("node body length out of range")
 	}
 	s.Desc = d
-	tail := w[nodeBodyWord+1:]
 	if h.Flags&FlagHasDyn != 0 {
 		s.DynRef = PagePtr(w[nodeBodyWord])
 		if _, _, ok := runLocation(s.DynRef); !ok {
 			return corrupt("node dynRef malformed")
 		}
-	} else {
-		if n > NodeInlineBodyBytes {
-			return corrupt("inline node body exceeds the slot")
+		// The 11 words after the dynRef OR-ed with no branch per word: every
+		// existence probe decodes a slot (task 3610; layout pinned below).
+		if w[5]|w[6]|w[7]|w[8]|w[9]|w[10]|w[11]|w[12]|w[13]|w[14]|w[15] != 0 {
+			return corrupt("node slot padding not zero")
 		}
-		full := n / 8
-		if rem := n % 8; rem != 0 {
-			if w[nodeBodyWord+full]>>(8*rem) != 0 {
-				return corrupt("inline node body padding not zero")
-			}
-			full++
-		}
-		tail = w[nodeBodyWord+full:]
+		return nil
 	}
-	for _, v := range tail {
+	if n > NodeInlineBodyBytes {
+		return corrupt("inline node body exceeds the slot")
+	}
+	full := n / 8
+	if rem := n % 8; rem != 0 {
+		if w[nodeBodyWord+full]>>(8*rem) != 0 {
+			return corrupt("inline node body padding not zero")
+		}
+		full++
+	}
+	for _, v := range w[nodeBodyWord+full:] {
 		if v != 0 {
 			return corrupt("node slot padding not zero")
 		}
 	}
 	return nil
 }
+
+// The padding check of a dynamic-run slot in decodeNodeSlotTo spells out the
+// words after the dynRef: it is word 4 of 16, or this fails to compile.
+var _ = [1]struct{}{}[(nodeBodyWord-4)|(NodeSlotWords-16)]
 
 // encodeNodeSlot builds the slot words of an in-use node: header, descriptor,
 // and either the inline body (len(body) <= NodeInlineBodyBytes, HasDyn clear)
