@@ -71,6 +71,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // notNullDDL is the statement under test on every arm below.
@@ -163,8 +164,16 @@ func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered b
 // only bounds a wall-clock window, is not enough here (rmp #3619).
 func notNullDDLInForce(tb testing.TB, e *Engine, ddl string) <-chan error {
 	tb.Helper()
+	return constraintDDLInForce(tb, e, ddl, (*pagedindex.Constraints).AnyChecked)
+}
+
+// constraintDDLInForce is notNullDDLInForce for any constraint kind: it returns
+// once inForce reports the constraint ddl creates in force, and then requires
+// the DDL not to complete within straddleWaitProbe.
+func constraintDDLInForce(tb testing.TB, e *Engine, ddl string, inForce func(*pagedindex.Constraints) bool) <-chan error {
+	tb.Helper()
 	done := straddleDDLStart(e, ddl)
-	if err := awaitNotNullInForce(e, ddl, done); err != nil {
+	if err := awaitConstraintInForce(e, ddl, done, inForce); err != nil {
 		tb.Fatal(err)
 	}
 	select {
@@ -181,6 +190,15 @@ func notNullDDLInForce(tb testing.TB, e *Engine, ddl string) <-chan error {
 // straddleDDLDeadline passes. It touches no testing.TB, so a test may run it on
 // its own goroutine.
 func awaitNotNullInForce(e *Engine, ddl string, done <-chan error) error {
+	return awaitConstraintInForce(e, ddl, done, (*pagedindex.Constraints).AnyChecked)
+}
+
+// awaitConstraintInForce waits until inForce reports a constraint in force in
+// e's store, and fails when ddl's verdict arrives on done first or
+// straddleDDLDeadline passes. Reaching the creating commit costs the same
+// whatever the seed, so the fixed bound guards a hang only. It touches no
+// testing.TB, so a test may run it on its own goroutine.
+func awaitConstraintInForce(e *Engine, ddl string, done <-chan error, inForce func(*pagedindex.Constraints) bool) error {
 	pg := pagedGraphOf(e.g)
 	if pg == nil {
 		return errors.New("the engine is not store-backed")
@@ -190,7 +208,7 @@ func awaitNotNullInForce(e *Engine, ddl string, done <-chan error) error {
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	for !c.AnyChecked() {
+	for !inForce(c) {
 		select {
 		case err := <-done:
 			if err == nil {

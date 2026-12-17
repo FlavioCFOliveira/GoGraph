@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -128,23 +129,62 @@ func straddleDDLWaits(tb testing.TB, eng *Engine, ddl string) <-chan error {
 }
 
 // straddleWaitProbe is how long straddleDDLWaits requires the DDL to stay
-// blocked; straddleDDLDeadline bounds the wait for its verdict once the older
-// transactions have ended.
+// blocked; straddleDDLDeadline bounds the waits for steps of constant cost
+// (awaitNotNullInForce). straddleHangMargin is how long before the test
+// binary's -timeout straddleDDLVerdict reports a hang.
 const (
 	straddleWaitProbe   = 200 * time.Millisecond
 	straddleDDLDeadline = 30 * time.Second
+	straddleHangMargin  = 30 * time.Second
 )
 
 // straddleDDLVerdict returns the verdict of a DDL started by straddleDDLWaits.
+//
+// Once the older transactions have ended the DDL still validates or backfills
+// the pre-existing data, whose cost grows with the seed and with the load on
+// the host, so no fixed wall-clock bound is correct (rmp #3621). The wait ends
+// on the verdict; straddleHangGuard only reports a DDL that never completes,
+// with every goroutine's stack.
 func straddleDDLVerdict(tb testing.TB, done <-chan error) error {
 	tb.Helper()
+	var guard <-chan time.Time
+	if d := straddleHangGuard(tb); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		guard = timer.C
+	}
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(straddleDDLDeadline):
-		tb.Fatalf("the DDL did not complete within %v after every older transaction ended", straddleDDLDeadline)
+	case <-guard:
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		tb.Fatalf("the DDL did not complete before the test binary's timeout after every older "+
+			"transaction ended; goroutines:\n%s", buf)
 		return nil
 	}
+}
+
+// straddleHangGuard returns how long a straddle wait may last before it is
+// reported as a hang: until straddleHangMargin before the test binary's
+// -timeout (half the remaining time when less than twice the margin is left),
+// so that the failure names the wait instead of the binary's timeout panic. It
+// returns 0, meaning no guard, when the binary has no timeout (-timeout 0) or
+// tb reports no deadline.
+func straddleHangGuard(tb testing.TB) time.Duration {
+	dt, ok := tb.(interface{ Deadline() (time.Time, bool) })
+	if !ok {
+		return 0
+	}
+	deadline, ok := dt.Deadline()
+	if !ok {
+		return 0
+	}
+	left := time.Until(deadline)
+	if left < 2*straddleHangMargin {
+		return max(left/2, time.Millisecond)
+	}
+	return left - straddleHangMargin
 }
 
 // TestConstraintStraddle_UniqueValidValueCommitsAndIsReserved: CREATE
