@@ -565,6 +565,14 @@ func stackHas(frames ...string) bool {
 // inserter then deletes its key: an insert that returned nil must still be
 // there (Delete finds it), so a drop that swallowed a concurrent insert is
 // caught; the tree keeps emptying, so the dropper keeps dropping.
+//
+// Whether a drop lands while inserters run is up to the scheduler, so the
+// test runs in rounds. Each round starts on an empty sub-tree (or none) and
+// releases the dropper together with the writers; the dropper calls
+// DropEmpty until the round's writers are done, then waits for the next
+// round. Rounds repeat until minRacing drops have succeeded while writers
+// ran; maxRounds and the context deadline only bound a run that never gets
+// there.
 func TestDropEmptyRacesInserters(t *testing.T) {
 	ctx := testCtx(t, time.Minute)
 	h := newHarness(t, harnessOpts{frames: 2048, sub: deepFixed, latency: true})
@@ -572,72 +580,146 @@ func TestDropEmptyRacesInserters(t *testing.T) {
 	emptiedMultiLevel(ctx, t, h, node, multiLevelSeeds[0])
 	st := h.forest.Subtree(node)
 	const writers, per = 8, 16
-	var drops atomic.Int32
-	stop := make(chan struct{})
+	const minRacing, maxRounds = 2, 64
+	// active counts the round's writers still running; racing counts the
+	// drops that succeeded with active non-zero when they started.
+	var racing, active atomic.Int32
+	start := make(chan struct{})
 	dropDone := make(chan error, 1)
 	go func() {
-		for {
-			select {
-			case <-stop:
-				dropDone <- nil
-				return
-			default:
-			}
-			ok, err := h.forest.DropEmpty(ctx, node)
-			if err != nil {
-				dropDone <- err
-				return
-			}
-			if ok {
-				drops.Add(1)
-			}
-		}
-	}()
-	errs := make(chan error, writers)
-	for w := range writers {
-		go func() {
-			lg := h.leafLogger()
-			for i := range per {
-				k := fixedKey(deepFixed, uint64(1000+w*per+i))
-				for {
-					err := st.Insert(ctx, Entry{Key: k, Value: make([]byte, 8)}, lg)
-					if errors.Is(err, ErrTreeNotFound) {
-						if cerr := h.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, ErrTreeExists) {
-							errs <- cerr
-							return
-						}
-						continue
-					}
-					if err != nil {
-						errs <- err
-						return
-					}
-					break
-				}
-				found, err := st.Delete(ctx, k, lg)
-				if err != nil || !found {
-					errs <- fmt.Errorf("key %d inserted, then delete: found %v, %w (a drop lost the insert)", 1000+w*per+i, found, err)
+		for range start {
+			for active.Load() > 0 {
+				ok, err := h.forest.DropEmpty(ctx, node)
+				if err != nil {
+					dropDone <- err
 					return
 				}
+				if ok {
+					racing.Add(1)
+				}
 			}
-			errs <- nil
-		}()
+			dropDone <- nil
+		}
+	}()
+	writer := func(w int) error {
+		lg := h.leafLogger()
+		for i := range per {
+			k := fixedKey(deepFixed, uint64(1000+w*per+i))
+			for {
+				err := st.Insert(ctx, Entry{Key: k, Value: make([]byte, 8)}, lg)
+				if errors.Is(err, ErrTreeNotFound) {
+					if cerr := h.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, ErrTreeExists) {
+						return cerr
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				break
+			}
+			found, err := st.Delete(ctx, k, lg)
+			if err != nil || !found {
+				return fmt.Errorf("key %d inserted, then delete: found %v, %w (a drop lost the insert)", 1000+w*per+i, found, err)
+			}
+		}
+		return nil
 	}
 	var failed error
-	for range writers {
-		if err := <-errs; err != nil && failed == nil {
-			failed = err
+	rounds := 0
+	for ; rounds < maxRounds && racing.Load() < minRacing && failed == nil; rounds++ {
+		errs := make(chan error, writers)
+		active.Store(writers)
+		start <- struct{}{}
+		for w := range writers {
+			go func() {
+				err := writer(w)
+				active.Add(-1)
+				errs <- err
+			}()
+		}
+		for range writers {
+			if err := <-errs; err != nil && failed == nil {
+				failed = err
+			}
+		}
+		if err := <-dropDone; err != nil {
+			close(start)
+			t.Fatal(err)
 		}
 	}
-	close(stop)
-	if err := <-dropDone; err != nil {
-		t.Fatal(err)
-	}
+	close(start)
 	if failed != nil {
 		t.Fatal(failed)
 	}
-	if drops.Load() < 2 {
-		t.Fatalf("%d drops ran: the race is not exercised", drops.Load())
+	if n := racing.Load(); n < minRacing {
+		t.Fatalf("%d drops ran beside inserters in %d rounds: the race is not exercised", n, rounds)
+	}
+	if _, _, err := checkForest(h.liveSource(ctx), h.forest, h.allocs[pagefile.FileKindDense].Extent()); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.reclaim.duplicates(); len(d) > 0 {
+		t.Fatalf("pages retired twice: %v", d)
+	}
+}
+
+// dropOnYield is a leaf logger whose HeldCredits runs drop once. Tree.Delete
+// calls HeldCredits after its leaf change, holding no latch, right before the
+// merge of an underfull leaf: drop runs exactly in that window.
+type dropOnYield struct {
+	*RecordLogger
+	drop func()
+}
+
+// HeldCredits implements [CreditHolder]: it runs drop the first time and
+// yields no credits.
+func (l *dropOnYield) HeldCredits() *wal.Credits {
+	if l.drop != nil {
+		l.drop()
+		l.drop = nil
+	}
+	return nil
+}
+
+// TestDeleteMergeAfterConcurrentDrop is the regression of task 3608: a
+// Delete that empties a multi-level sub-tree, which a concurrent DropEmpty
+// drops between the leaf change and the merge, reports the delete with no
+// error — the merge finds nothing left to merge.
+func TestDeleteMergeAfterConcurrentDrop(t *testing.T) {
+	ctx := testCtx(t, time.Minute)
+	h := newHarness(t, harnessOpts{frames: 1024, sub: deepFixed})
+	const node = 5
+	tr := h.subtree(ctx, node)
+	lg := h.leafLogger()
+	// The key set and insert order of emptiedMultiLevel's first seed, whose
+	// emptied tree keeps levels: every leaf is a non-root leaf.
+	rng := rand.New(rand.NewPCG(multiLevelSeeds[0], 1)) //nolint:gosec // G404: a reproducible tree shape, not a secret
+	n := 1 + rng.IntN(80)
+	v := make([]byte, 8)
+	for _, k := range rng.Perm(n) {
+		if err := tr.Insert(ctx, Entry{Key: fixedKey(deepFixed, uint64(k)), Value: v}, lg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range n - 1 {
+		if found, err := tr.Delete(ctx, fixedKey(deepFixed, uint64(i)), lg); !found || err != nil {
+			t.Fatalf("delete %d: %v, %v", i, found, err)
+		}
+	}
+	var dropped bool
+	var derr error
+	hook := &dropOnYield{RecordLogger: h.leafLogger(), drop: func() {
+		dropped, derr = h.forest.DropEmpty(ctx, node)
+	}}
+	found, err := tr.Delete(ctx, fixedKey(deepFixed, uint64(n-1)), hook)
+	if derr != nil {
+		t.Fatal(derr)
+	}
+	if !dropped {
+		t.Fatal("no drop between the leaf change and the merge: the scenario was not reached")
+	}
+	if !found || err != nil {
+		t.Fatalf("Delete of the last key = %v, %v; want true, nil", found, err)
 	}
 	if _, _, err := checkForest(h.liveSource(ctx), h.forest, h.allocs[pagefile.FileKindDense].Extent()); err != nil {
 		t.Fatal(err)

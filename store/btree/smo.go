@@ -618,7 +618,10 @@ func (t *Tree) childAt(img *[PageSize]byte, n *node, i int) (uint64, bool) {
 // merge merges the page of level lvl covering key with a sibling when it is
 // underfull, then continues upward while the parent is left underfull, and
 // shrinks the root when it is an internal page without separator. Merging is
-// maintenance: after optimisticAttempts restarts it gives up silently.
+// maintenance: after optimisticAttempts restarts it gives up silently, and a
+// tree dropped or released since the caller's change (ErrTreeNotFound,
+// ErrTreeDropped: a concurrent Forest.DropEmpty of the sub-tree the caller
+// emptied, task 3608) leaves nothing to merge.
 func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
 	for lvl < MaxTreeHeight {
 		var up bool
@@ -636,7 +639,7 @@ func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, errDone) {
+			if errors.Is(err, errDone) || errors.Is(err, ErrTreeNotFound) || errors.Is(err, ErrTreeDropped) {
 				return nil
 			}
 			return err
