@@ -373,7 +373,11 @@ func (e *env) editNew(r fref) *pageEdit {
 }
 
 // done returns pe to the pool. It does not release the latch.
-func (e *env) done(pe *pageEdit) { e.edits.Put(pe) }
+func (e *env) done(pe *pageEdit) {
+	// Drop the frame reference: a pooled edit outlives the store (rmp #3620).
+	pe.r = fref{}
+	e.edits.Put(pe)
+}
 
 // note records a changed range or returns the op's error.
 func (pe *pageEdit) note(s span, err error) error {

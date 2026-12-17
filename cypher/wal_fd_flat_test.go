@@ -16,8 +16,10 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // openFDs reports how many file descriptors the process holds, or -1 where the
@@ -39,8 +41,13 @@ func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
 	// route opens the paged store at path (recovering it when it was written
 	// before), writes through an engine, and closes the store.
 	route := func(t *testing.T, path string) {
+		// The smallest page cache and WAL buffer: the subject is descriptors,
+		// and the collector is off for 250 cycles, so a default-sized store
+		// (64 MiB arena + 16 MiB ring, Go heap under -race) would grow the
+		// heap by ~20 GiB per subtest (rmp #3620).
 		o, err := store.OpenPaged(path,
-			store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{NoSync: true})
+			store.Options[string, float64]{Codec: txn.NewStringCodec()},
+			&paged.Options{NoSync: true, PageCacheBytes: lpgtest.PageCacheBytes, WALBufferBytes: wal.MinBufferBytes})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -855,12 +855,20 @@ func (p *pagedLog) close() error {
 	p.writeMu.Lock()
 	defer p.unlockWrite()
 	p.shut = true
+	// Drain unconditionally: closing (set above) admits no new frame, and
+	// after drain no appender is still copying into the ring.
+	upto := p.drain()
 	err := p.err()
 	if err == nil {
-		if err = p.writeLocked(p.drain()); err == nil {
+		if err = p.writeLocked(upto); err == nil {
 			err = p.syncLocked()
 		}
 	}
+	// Every reserved frame is written (or the log is poisoned), so nothing
+	// reads the ring again. Drop it: a closed Writer can stay reachable for
+	// two collections through the sync.Pools of the store objects that
+	// reference it (rmp #3620), and the ring must not stay with it.
+	p.ring = nil
 	if err != nil {
 		// Second-chance truncation of the non-durable suffix, as Writer.Close.
 		_ = w.f.Truncate(w.activeOffset(w.durableAt.Load()))
