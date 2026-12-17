@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,7 +26,8 @@ import (
 )
 
 // bsiRun runs a read query and returns its rows as strings in result order, or
-// the error it failed with.
+// the error it failed with. A float with an integral value is written with a
+// ".0" suffix, so a float cell never reads as an integer cell.
 func bsiRun(t *testing.T, eng *Engine, q string, params map[string]expr.Value) ([]string, error) {
 	t.Helper()
 	r, err := eng.Run(context.Background(), q, params)
@@ -38,7 +40,13 @@ func bsiRun(t *testing.T, eng *Engine, q string, params map[string]expr.Value) (
 	for r.Next() {
 		var b strings.Builder
 		for i := 0; i < n; i++ {
-			fmt.Fprintf(&b, "%v|", r.ValueAt(i))
+			cell := r.ValueAt(i)
+			v := cell.String()
+			if _, ok := cell.(expr.FloatValue); ok && !strings.ContainsAny(v, ".eEIN") {
+				v += ".0"
+			}
+			b.WriteString(v)
+			b.WriteByte('|')
 		}
 		out = append(out, b.String())
 	}
@@ -137,19 +145,119 @@ func bsiPlanHas(t *testing.T, eng *Engine, q string, params map[string]expr.Valu
 }
 
 // bsiSameOutcome runs q on every engine and requires identical rows, or
-// identical error text.
+// identical error text, except that a sum or avg of n.p may differ within
+// [bsiSumBounds]: the engines add the same values in different row orders.
 func bsiSameOutcome(t *testing.T, tag string, q bsiQuery, ref *Engine, others ...*Engine) {
 	t.Helper()
 	want, werr := bsiRun(t, ref, q.q, q.params)
+	var tols [][]float64 // computed on the first difference
 	for i, e := range others {
 		got, gerr := bsiRun(t, e, q.q, q.params)
 		if (werr == nil) != (gerr == nil) || (werr != nil && werr.Error() != gerr.Error()) {
 			t.Fatalf("%s engine %d %s: error %v, want %v", tag, i, q.q, gerr, werr)
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("%s engine %d %s:\ngot  %v\nwant %v", tag, i, q.q, got, want)
+		if slices.Equal(got, want) {
+			continue
+		}
+		if tols == nil {
+			tols = bsiSumBounds(t, ref, q)
+		}
+		if !bsiRowsClose(got, want, tols) {
+			t.Fatalf("%s engine %d %s:\ngot  %v\nwant %v\nsum/avg tolerance %v", tag, i, q.q, got, want, tols)
 		}
 	}
+}
+
+// bsiSumBounds returns, per row and column of q's result, how far two
+// evaluations of that cell may differ when they add the same values in
+// different orders: for a sum(n.p) or avg(n.p) column 2·γ(n+1)·Σ|x| (Σ|x|/c
+// for avg over c values), with γ(k) = k·u/(1−k·u) and u = 2⁻⁵³; 0 (exact) for
+// every other column (rmp #3611).
+//
+// The order of an aggregation's candidate values is unspecified ("Generally
+// the order of candidate values is unspecified", openCypher CIP2016-06-14,
+// Aggregation), and the engine adds a float sum left to right in row order.
+// The three engines' row orders differ: the node ids a create reuses depend on
+// when the background purge released them. Recursive summation of n terms,
+// each integer term rounded once to float64, errs by at most γ(n+1)·Σ|x|
+// (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed., §4.2), so
+// two orders differ by at most twice that; an avg divides the difference by
+// its count. Σ|x| (or Σ|x|/c) is q itself with each sum(n.p) / avg(n.p)
+// replaced by sum / avg of abs(toFloat(n.p)); n is the count of every node's
+// numeric p, a bound on any query's term count. γ(n+2) adds avg's division to
+// the n+1 roundings, and the factor 1+γ covers the rounding of the computed
+// Σ|x|. The bound is the float arithmetic's own resolution for the values the
+// cell adds.
+func bsiSumBounds(t *testing.T, eng *Engine, q bsiQuery) [][]float64 {
+	t.Helper()
+	ret := q.q[strings.LastIndex(q.q, "RETURN ")+len("RETURN "):]
+	if i := strings.Index(ret, " ORDER BY "); i >= 0 {
+		ret = ret[:i]
+	}
+	items := strings.Split(ret, ", ")
+	cols := make([]bool, 0, len(items))
+	for _, it := range items {
+		cols = append(cols, strings.HasPrefix(it, "sum(n.p)") || strings.HasPrefix(it, "avg(n.p)"))
+	}
+	abs := strings.NewReplacer("sum(n.p)", "sum(abs(toFloat(n.p)))", "avg(n.p)", "avg(abs(toFloat(n.p)))").Replace(q.q)
+	sums, err := bsiRun(t, eng, abs, q.params)
+	if err != nil {
+		t.Fatalf("tolerance query %s: %v", abs, err)
+	}
+	cnt, err := bsiRun(t, eng, "MATCH (n) RETURN count(toFloat(n.p))", nil)
+	if err != nil || len(cnt) != 1 {
+		t.Fatalf("tolerance count: %v, %v", cnt, err)
+	}
+	n, err := strconv.ParseFloat(strings.TrimSuffix(cnt[0], "|"), 64)
+	if err != nil {
+		t.Fatalf("tolerance count row %q", cnt[0])
+	}
+	k := (n + 2) * 0x1p-53
+	gamma := k / (1 - k)
+	out := make([][]float64, len(sums))
+	for r, row := range sums {
+		cells := strings.Split(row, "|")
+		out[r] = make([]float64, len(cols))
+		for c, isSum := range cols {
+			if !isSum || c >= len(cells) {
+				continue
+			}
+			if v, err := strconv.ParseFloat(cells[c], 64); err == nil {
+				out[r][c] = 2 * gamma * (1 + gamma) * v
+			}
+		}
+	}
+	return out
+}
+
+// bsiRowsClose reports whether got and want hold the same cells, except that
+// two float cells ([bsiRun] writes every float with '.', an exponent, NaN or
+// Inf) may differ by tols[row][col]. Every other cell — integers, strings,
+// NULL, min, max, count, an integer against a float — must be identical.
+func bsiRowsClose(got, want []string, tols [][]float64) bool {
+	if len(got) != len(want) || len(want) != len(tols) {
+		return false
+	}
+	for r := range got {
+		g, w := strings.Split(got[r], "|"), strings.Split(want[r], "|")
+		if len(g) != len(w) {
+			return false
+		}
+		for c := range g {
+			if g[c] == w[c] {
+				continue
+			}
+			if c >= len(tols[r]) || tols[r][c] == 0 || !strings.ContainsAny(g[c], ".eEIN") || !strings.ContainsAny(w[c], ".eEIN") {
+				return false
+			}
+			a, aerr := strconv.ParseFloat(g[c], 64)
+			b, berr := strconv.ParseFloat(w[c], 64)
+			if aerr != nil || berr != nil || math.Abs(a-b) > tols[r][c] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // TestBSIIndex_DifferentialAgainstBTreeAndScan runs every routed query on three
