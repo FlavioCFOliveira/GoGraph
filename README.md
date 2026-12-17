@@ -109,7 +109,7 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/search/centrality` — Brandes betweenness, PageRank
   (parallel pull-formulation over a reverse-CSR on large graphs,
   bit-identical to the serial path), personalised PageRank.
-- `github.com/FlavioCFOliveira/GoGraph/search/community` — Leiden, label propagation.
+- `github.com/FlavioCFOliveira/GoGraph/search/community` — Leiden, weighted Leiden, label propagation.
 - `github.com/FlavioCFOliveira/GoGraph/search/flow` — Dinic, Edmonds-Karp, push-relabel,
   Stoer-Wagner, min-cost max-flow.
 - `github.com/FlavioCFOliveira/GoGraph/search/extern` — semi-external BFS and PageRank over
@@ -458,7 +458,7 @@ graph/io/jsonl            — JSON Lines reader and writer
 search/                   — traversal and path-finding over CSR (BFS, DFS, Dijkstra,
                             Bellman-Ford, A*, BiBFS, Yen, APSP, BCC, Eulerian, ...)
 search/centrality         — Brandes betweenness, PageRank, personalised PageRank
-search/community          — Leiden, label propagation
+search/community          — Leiden, weighted Leiden, label propagation
 search/extern             — semi-external BFS/PageRank over a Tier 2 reader
 search/flow               — Dinic, Edmonds-Karp, push-relabel, Stoer-Wagner, MCMF
 
