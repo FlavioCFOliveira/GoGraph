@@ -1,7 +1,9 @@
 package btree
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -335,16 +337,28 @@ func (e *env) failOrRestart(r *fref, failed *uint32, reason string) error {
 //
 // A pageEdit is owned by one goroutine.
 type pageEdit struct {
-	img      [PageSize]byte
-	orig     [PageSize]byte
-	ops      wal.OpBuffer
-	dirty    span
-	r        fref
+	img   [PageSize]byte
+	orig  [PageSize]byte
+	ops   wal.OpBuffer
+	dirty span
+	r     fref
+	// frame is the frame of r as bytes on a little-endian host (nil
+	// otherwise): the exclusive-latch holder's plain view of its page, read by
+	// edit and storeFrom ([pagecache.Arena.Frame]'s rule).
+	frame    []byte
 	willInit bool
 	isNew    bool
 }
 
 // edit returns a pageEdit of the X-latched reference r, its image loaded.
+//
+// The image is loaded with plain reads ([pagecache.Arena.Frame]'s rule): the
+// holder of the exclusive latch of a BOUND frame is its only writer, shared
+// holders are excluded, and optimistic readers only load, so a plain read
+// cannot race. On a little-endian host the frame bytes are the little-endian
+// encoding of its words, so one copy yields exactly the image the per-word
+// atomic loads produced; it is a single range access for the race detector
+// instead of 2,048 atomic calls and 2,048 instrumented stores (rmp #3597).
 func (e *env) edit(r fref) *pageEdit {
 	pe, _ := e.edits.Get().(*pageEdit)
 	if pe == nil {
@@ -352,12 +366,23 @@ func (e *env) edit(r fref) *pageEdit {
 	}
 	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, false
 	pe.ops.Reset()
-	for i := range pageWords {
-		le.PutUint64(pe.img[8*i:], r.load(i))
+	pe.frame = nil
+	if hostLittleEndian {
+		pe.frame = e.arena.Frame(r.f)
+		copy(pe.img[:], pe.frame)
+	} else {
+		for i := range pageWords {
+			le.PutUint64(pe.img[8*i:], r.load(i))
+		}
 	}
 	pe.orig = pe.img
 	return pe
 }
+
+// hostLittleEndian reports whether the host stores a uint64 as its
+// little-endian bytes, so that a frame's bytes are the page image. It is set
+// once at package initialisation and never written again.
+var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 
 // editNew returns a pageEdit of a frame NewPage just zeroed and latched.
 func (e *env) editNew(r fref) *pageEdit {
@@ -367,6 +392,10 @@ func (e *env) editNew(r fref) *pageEdit {
 	}
 	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, true
 	pe.ops.Reset()
+	pe.frame = nil
+	if hostLittleEndian {
+		pe.frame = e.arena.Frame(r.f)
+	}
 	clear(pe.img[:])
 	clear(pe.orig[:])
 	return pe
@@ -374,8 +403,8 @@ func (e *env) editNew(r fref) *pageEdit {
 
 // done returns pe to the pool. It does not release the latch.
 func (e *env) done(pe *pageEdit) {
-	// Drop the frame reference: a pooled edit outlives the store (rmp #3620).
-	pe.r = fref{}
+	// Drop the frame references: a pooled edit outlives the store (rmp #3620).
+	pe.r, pe.frame = fref{}, nil
 	e.edits.Put(pe)
 }
 
@@ -395,14 +424,41 @@ func (pe *pageEdit) publish() { pe.storeFrom(&pe.img) }
 // restore stores the original words of the changed range back.
 func (pe *pageEdit) restore() { pe.storeFrom(&pe.orig) }
 
+// storeFrom makes the dirty range of the frame equal to img, with atomic
+// stores (§1.3).
+//
+// With a plain frame view (pe.frame, little-endian host) it stores only the
+// blocks of storeBlockWords words in which the frame differs from img: a
+// word already equal needs no store, and a dirty range mostly covers bytes no
+// op changed (an insert into a SLOTTED page spans the free gap between the
+// slot array and the entries: measured 631 dirty words per call against 11.5
+// changed, rmp #3597). Comparing against the frame, not orig, keeps it exact
+// whatever was stored before. Without the view it stores every dirty word.
 func (pe *pageEdit) storeFrom(img *[PageSize]byte) {
 	if pe.dirty.lo >= pe.dirty.hi {
 		return
 	}
-	for i := pe.dirty.lo / 8; i < (pe.dirty.hi+7)/8 && i < pageWords; i++ {
-		atomic.StoreUint64(&pe.r.w[i], le.Uint64(img[8*i:]))
+	lo, hi := pe.dirty.lo/8, min((pe.dirty.hi+7)/8, pageWords)
+	if pe.frame == nil {
+		for i := lo; i < hi; i++ {
+			atomic.StoreUint64(&pe.r.w[i], le.Uint64(img[8*i:]))
+		}
+		return
+	}
+	for b := lo; b < hi; b += storeBlockWords {
+		end := min(b+storeBlockWords, hi)
+		if bytes.Equal(img[8*b:8*end], pe.frame[8*b:8*end]) {
+			continue
+		}
+		for i := b; i < end; i++ {
+			atomic.StoreUint64(&pe.r.w[i], le.Uint64(img[8*i:]))
+		}
 	}
 }
+
+// storeBlockWords is the granularity at which storeFrom compares the image
+// with the frame: one 64-byte cache line.
+const storeBlockWords = 8
 
 // change returns the PageChange of pe for a record.
 func (pe *pageEdit) change() (pagecache.PageChange, error) {
