@@ -87,9 +87,11 @@
 // durable-then-visible transaction. [Engine.BeginTx] opens an explicit,
 // multi-statement transaction ([ExplicitTx]) whose statements commit or roll
 // back together — the engine substrate for the Bolt BEGIN/RUN/COMMIT/ROLLBACK
-// protocol. Both apply writes eagerly to the in-memory graph and roll back via
-// the in-memory undo log on error; a concurrent reader can therefore observe an
-// open transaction's not-yet-committed writes (read-uncommitted for readers).
+// protocol. Both write through one storage transaction of the paged engine,
+// which a rollback undoes through its undo records. Readers have snapshot
+// isolation: a concurrent [Engine.Run] reads as of its start timestamp and
+// never sees an open transaction's uncommitted writes; an explicit
+// transaction's own later statements do see them.
 // See [ExplicitTx] (exectx.go) for the full transaction and isolation contract.
 package cypher
 
