@@ -38,10 +38,10 @@ a host or container limit must leave `PageCacheBytes` out of it.
 
 | Option | Default | Bounds | Notes |
 |---|---|---|---|
-| `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 1 MiB (`paged.MinPageCacheBytes`, 64 pages); rounded down to whole 16 KiB pages | Fixed at open. |
+| `PageCacheBytes` | `store.Open*`: sized to the store at open, min(max(1.2 × data-page bytes, 64 MiB), ceiling), where the ceiling is half of the host memory or (`MemoryBudgetBytes` − `WALBufferBytes`)/2 with a budget ([persistence §3.2](persistence.md#32-default-page-cache-size)). `lpg.New`: 64 MiB (`paged.DefaultPageCacheBytes`). | ≥ 1 MiB (`paged.MinPageCacheBytes`, 64 pages); rounded down to whole 16 KiB pages | Fixed at open; a store that grows keeps its cache until reopened. |
 | `PageSize` | 16 KiB (`pagefile.PageSize`) | only 0 or 16 384 | Fixed by the format. |
 | `IOMode` | `pagefile.DefaultIOMode`: `NoCache` on Darwin, `Buffered` on Linux and elsewhere | `Buffered`, `NoCache`, `DirectIO` | `DirectIO` is `O_DIRECT` on Linux (falls back to buffered, logged, when the file system cannot align), `F_NOCACHE` on Darwin. With `Buffered`, the OS page cache holds data pages in addition to the arena. |
-| `EvictionReserve` | `pagecache.DefaultEvictionReserve`: max(min(frames/2, 30), min(5 % of frames, 100 000)), at least 1 | ≤ max(1, frames/2) | Free frames the background evictor keeps. |
+| `EvictionReserve` | `pagecache.DefaultEvictionReserve`: max(min(frames/2, 30), min(5 % of frames, 100 000)), at least 1 | ≤ max(1, frames/2) | Free frames the background evictor keeps: it is woken when the total free count falls below this value and refills to min(value + 64, max(value, frames/2)). |
 | `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 (`pagecache.MaxWriteBackWorkers`) | Background write-back goroutines. |
 | `PrefetchWorkers` | 4 (`pagecache.DefaultPrefetchWorkers`) | ≤ 8 (`pagecache.MaxPrefetchWorkers`) | |
 | `PrefetchQueueLen` | 256 (`pagecache.DefaultPrefetchQueue`) | ≤ 65 536 (`pagecache.MaxPrefetchQueue`) | Requests beyond it are dropped (`store.pagecache.prefetch.dropped_pages{reason="queue_full"}`). |

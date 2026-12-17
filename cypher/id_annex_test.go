@@ -103,7 +103,7 @@ func TestAnnex_CypherCreateIDSurvivesRestart(t *testing.T) {
 }
 
 // TestAnnex_CypherStatementUndoKeepsIDs: a statement that fails after creating a
-// node is undone by the statement-level undo log — in an autocommit statement, and
+// node is undone by the storage transaction's rollback — in an autocommit statement, and
 // inside an explicit transaction that is then rolled back. The committed CREATEs
 // around them keep their ids across a restart and no undone node is present.
 func TestAnnex_CypherStatementUndoKeepsIDs(t *testing.T) {

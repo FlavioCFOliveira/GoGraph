@@ -147,8 +147,29 @@ func scalarDateDays(p PropertyScalar) (days int64, ok bool) {
 	return int64(p.num), true
 }
 
-// init registers the Date read of a PropertyScalar with internal/scalarseam.
-func init() { scalarseam.RegisterDateDays(scalarDateDays) }
+// makeScalar builds the PropertyScalar of a stored value of kind k from its
+// unboxed parts, exactly as [ScalarOf] builds it from the boxed value: num is
+// an int64's or a float64's bits, 1 or 0 for a bool, or a Date's day count
+// when k is PropTemporal; str is a string. Any other kind yields the kind
+// alone. It is the implementation behind internal/scalarseam.MakeScalar.
+func makeScalar(k PropertyKind, num uint64, str string) PropertyScalar {
+	switch k {
+	case PropString:
+		return PropertyScalar{kind: PropString, str: str}
+	case PropInt64, PropFloat64, PropBool:
+		return PropertyScalar{kind: k, num: num}
+	case PropTemporal:
+		return PropertyScalar{kind: PropTemporal, num: num, temporal: TemporalDate}
+	}
+	return PropertyScalar{kind: k}
+}
+
+// init registers the Date read and the constructor of a PropertyScalar with
+// internal/scalarseam.
+func init() {
+	scalarseam.RegisterDateDays(scalarDateDays)
+	scalarseam.RegisterMakeScalar(makeScalar)
+}
 
 // Kind returns the underlying type tag.
 func (p PropertyScalar) Kind() PropertyKind { return p.kind }

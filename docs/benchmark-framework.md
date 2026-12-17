@@ -439,11 +439,68 @@ Task families annotate the header with run facts: fixture fingerprints
 (`cypher/plan_cache`, `cypher/csr_pair_cache`), and durability notices and
 disk usage (`durability.*`).
 
+### 6.1 Profiling a run
+
+`run -prof <dir>` profiles the run; without it nothing below happens and the
+run is unchanged. `<dir>` must be absent or empty, outside `-data`, and on
+another mount than `-data`. The run is cut into slices at every record
+emission: slice `i` ends when record `i` is emitted, so for a serial item it
+holds the previous execution's Teardown and this execution's Setup, Do and
+Verify. Parallel workers and background items emit their records after their
+block or item ends, so their slices are not per execution. The last slice,
+`(end)`, runs from the last record to the end of the run. Per slice `i`
+(four digits, zero-padded):
+
+| File | Content |
+|---|---|
+| `cpu_<i>.pb.gz` | CPU profile of the slice alone |
+| `allocs_<i>.pb.gz`, `mutex_<i>.pb.gz`, `block_<i>.pb.gz` | the process profiles at the end of the slice, **cumulative** since the process started: diff two slices with `go tool pprof -base <earlier> <later>` |
+| `slices.tsv` | one row per slice, after a header row |
+| `trace_<i>.out` | with `-trace`: a `runtime/trace` of one execution of the target, started in slice `i` |
+
+`slices.tsv` columns: `slice`, `end_s` (seconds since profiling started),
+`slice_s` (the slice's wall time), `path`, `task`, `round`, `worker`,
+`elapsed_ms` (the record's `ElapsedNs`; 0 when untimed), `untimed`, `count`,
+then the cumulative `runtime.MemStats` and goroutine count at the end of the
+slice: `heap_inuse`, `heap_sys`, `sys`, `num_gc`, `pause_total_ns`,
+`gc_cpu_fraction`, `total_alloc`, `mallocs`, `goroutines`.
+
+| Flag | Effect |
+|---|---|
+| `-blockrate <ns>` | `runtime.SetBlockProfileRate`; 0 (default) leaves the block profile empty |
+| `-mutexfrac <n>` | `runtime.SetMutexProfileFraction`; 0 (default) leaves the mutex profile empty |
+| `-trace '<Task(key: value, …)>'` | traces every execution of that task invocation, written as in the record's `task` column (for example `PortalBaseQuestion(id: "Q076")`), from the end of its Setup to the end of its Teardown; the given parameters must match, others are ignored. A run in which no execution matched exits 1. Executions that overlap an active trace are not traced separately |
+
+The three flags are refused without `-prof`. The header gains a `profile`
+annotation (directory, rates, trace target, notice).
+
+**Cost.** Each slice costs about 0.2 s of wall time on the engine goroutine:
+`pprof.StopCPUProfile` waits for the runtime's profile writer, which polls
+every 100 ms. The cost is outside every record's measured Do, but inside the
+measured span of every enclosing sequence; with the profilers running, a
+profiled run's timings are diagnostic, never results. The CPU, block and
+mutex profilers and the tracer are process-wide: one process profiles one
+run at a time. On macOS, pprof overstates `pthread_cond_*`; judge shares
+against the remaining samples.
+
+Example, the 2025 Portal BASE questions with a 1 GiB page cache:
+
+```sh
+go run ./cmd/gograph-bench run -data $R -out $O/q -prof $O/q-prof -mutexfrac 1 -blockrate 10000 \
+  -trace 'PortalBaseQuestion(id: "Q076")' -set portalbase.years=2025 -set portalbase.pagecache=1073741824 \
+  bench/perf/scripts/portalbase/questions.bench
+```
+
+`portalbase.pagecache` is the page-cache arena in bytes of the store
+`PortalBaseOpen` opens: 0 (default) is the engine's 64 MiB; any other value
+must be at least `paged.MinPageCacheBytes` (64 pages, 1 MiB) and is rounded down to
+whole pages by the engine.
+
 ## 7. Commands and exit codes
 
 | Command | Does | Writes into `-out` |
 |---|---|---|
-| `run -data <dir> -out <dir> [-set k=v]… <script>` | runs one script in this process | `records.jsonl`, `bench.txt`, `report.txt`, `header.json` |
+| `run -data <dir> -out <dir> [-set k=v]… [-prof <dir> [-blockrate ns] [-mutexfrac n] [-trace <task>]] <script>` | runs one script in this process; `-prof` profiles it (§ 6.1) | `records.jsonl`, `bench.txt`, `report.txt`, `header.json`; profiles into `-prof` |
 | `parse [-set k=v]… <script>` | prints the effective properties and the canonical script | nothing |
 | `list [-markdown]` | prints every task type and property | nothing |
 | `sample [-n K] -data -out [-set]… [-proc-set i:k=v]… [-gomaxprocs N] [-gogc V] [-gomemlimit V] [-benchstat bin] <script>` | runs K `run` children one after another and checks they did identical work | `p<i>/`, `samples.txt`, `summary.txt`, `warmup.tsv`, `processes.tsv` |
@@ -611,11 +668,11 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `CSRBuildSymmetric` | arc | onepass: bool = true | graph/adjlist, graph/csr |
 | `CSRFileOpen` | open | keep: bool = false | store/csrfile |
 | `CSRFileScan` | edge |  | store/csrfile |
-| `CSVRead` | record |  | graph/io/csv, store/bulk |
-| `CSVWrite` | record |  | graph/io/csv, store/kernel |
+| `CSVRead` | record |  | graph/io/csv, store/bulk, graph/io/internal/storeio, graph/codec |
+| `CSVWrite` | record |  | graph/io/csv, store/kernel, graph/io/internal/storeio, graph/codec, store/record |
 | `Checkpoint` | checkpoint |  | store/checkpoint, store/pagecache, store/wal |
 | `Closeness` | node | graph: string = rmat | search/centrality, graph/csr |
-| `CommitAbortMix` | tx | keys: string = disjoint | graph/lpg, graph/mvcc |
+| `CommitAbortMix` | tx | keys: string = disjoint | graph/lpg, graph/mvcc, store/record, store/undo |
 | `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/checkpoint, store/pagecache, store/txn, store/wal |
 | `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/pagecache, store/txn, store/wal |
 | `CoreEdges` | arc (fixture build) | degree: int = 8, width: int = 0 | graph, bench/perf/feed, graph/adjlist |
@@ -631,17 +688,17 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `CypherProcedure` | rows | proc: string (required), golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/procs |
 | `CypherProfile` | plan | golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/exec |
 | `CypherQueries` | query (fixture build) | dir: string = bench/perf/scripts/execution/ldbc, files: string = ic1,ic2,ic3,ic4,ic5,ic6,ic7,ic8,ic9,ic10,ic11,ic12,ic13,ic14, golden: string = bench/perf/scripts/execution/ldbc-read.golden, reps: int = 10, width: int = 0 | bench/perf/feed |
-| `CypherQuery` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index |
-| `CypherQueryCold` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index |
+| `CypherQuery` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/index/stats, graph/lpg/value, store/record, store/pagefile |
+| `CypherQueryCold` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/index/stats, graph/lpg/value, store/record, store/pagefile |
 | `CypherVerifyWrites` | check |  | cypher |
 | `CypherWrite` | stmt | stmt: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc |
 | `DFS` | node | graph: string = rmat | search, graph/csr |
-| `DOTWrite` | record |  | graph/io/dot |
+| `DOTWrite` | record |  | graph/io/dot, graph/io/internal/storeio, graph/codec, store/record |
 | `Diameter` | node | graph: string = rmat | search, graph/csr |
 | `Dijkstra` | node | graph: string = rmat | search, graph/csr |
 | `DiskBytes` | byte |  |  |
 | `DiskUsage` | probe |  |  |
-| `EdgeCreate` | edge | keys: string = disjoint | graph/lpg, graph/mvcc |
+| `EdgeCreate` | edge | keys: string = disjoint | graph/lpg, graph/mvcc, store/record |
 | `EdmondsKarp` | query | graph: string = flow | search/flow |
 | `Eigenvector` | node | tolerance: float = 1e-6, graph: string = simple | search/centrality, graph/csr |
 | `ExternBFS` | node |  | search/extern, store/csrfile |
@@ -651,11 +708,11 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `GenerationAcquire` | acquire | wait: bool = false | graph/generation |
 | `GenerationOpen` | csr (fixture build) |  | graph/csr, graph/generation |
 | `GenerationPublish` | publish | count: int = 0, interval: duration = 100us | graph/generation |
-| `GraphMLRead` | record |  | graph/io/graphml, store/bulk |
-| `GraphMLWrite` | record |  | graph/io/graphml, store/kernel |
+| `GraphMLRead` | record |  | graph/io/graphml, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value |
+| `GraphMLWrite` | record |  | graph/io/graphml, store/kernel, graph/io/internal/storeio, graph/codec, store/record, graph/lpg/value |
 | `GraphalyticsCheck` | node | algorithm: string (required), graph: string (required) | search, search/centrality, search/community, graph/csr |
 | `GraphalyticsGraph` | arc (fixture build) | dataset: string (required), name: string | internal/shapegen, graph/csr |
-| `GroupCommit` | tx | ops: int = 2 | store/txn, store/wal |
+| `GroupCommit` | tx | ops: int = 2 | store/txn, store/wal, store/txn/pagedcommit, store/record, store/undo, store/pagefile |
 | `Harmonic` | node | graph: string = rmat | search/centrality, graph/csr |
 | `Hierholzer` | arc | graph: string = euler | search, graph/csr |
 | `HierholzerUndirected` | edge | graph: string = euler | search, graph/csr |
@@ -665,11 +722,11 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `IndexVerify` | check |  | store/index, store/btree, graph/lpg/paged, store/kernel |
 | `IndexedWrite` | write | indexes: bool = true | graph/lpg/paged, store/index |
 | `InterchangeOpen` | record (fixture build) | degree: int = 4 | bench/perf/fixture, store/bulk, graph/io/csv, graph/io/graphml, graph/io/jsonl |
-| `JSONLRead` | record |  | graph/io/jsonl, store/bulk |
-| `JSONLWrite` | record |  | graph/io/jsonl, store/kernel |
+| `JSONLRead` | record |  | graph/io/jsonl, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value |
+| `JSONLWrite` | record |  | graph/io/jsonl, store/kernel, graph/io/internal/storeio, graph/codec, store/record, graph/lpg/value |
 | `KCore` | node | graph: string = simple | search, graph/csr |
 | `Katz` | node | tolerance: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |
-| `LabelAddRemove` | write | keys: string = disjoint | graph/lpg, graph/mvcc |
+| `LabelAddRemove` | write | keys: string = disjoint | graph/lpg, graph/mvcc, store/record, store/undo |
 | `LabelPropagation` | node | graph: string = simple | search/community, graph/csr |
 | `LabelScan` | node |  | store/kernel, store/index |
 | `Leiden` | node | graph: string = simple | search/community, graph/csr |
@@ -685,7 +742,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `MetricsScrape` | scrape |  | internal/metrics/prometheus |
 | `MinCostMaxFlow` | query | graph: string = flow | search/flow |
 | `Modularity` | node | algorithm: string = leiden, graph: string = cliques | search/community, graph/csr |
-| `NodeCreate` | node | keys: string = disjoint | graph/lpg, graph/mvcc |
+| `NodeCreate` | node | keys: string = disjoint | graph/lpg, graph/mvcc, store/record |
 | `PackStreamDecode` | value | values: int = 0 | bolt/packstream |
 | `PackStreamEncode` | value | values: int = 0 | bolt/packstream |
 | `PageRank` | node | tolerance: float = 1e-6, damping: float = 0.85, graph: string = rmat | search/centrality, graph/csr |
@@ -694,20 +751,20 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `PathsGraph` | arc (fixture build) | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
 | `PathsSources` | feed (fixture build) | width: int = 0 |  |
 | `PersonalisedPushPageRank` | query | epsilon: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |
-| `PlannerQError` | query | dir: string = bench/perf/scripts/quality/qerror, queries: string = qe1,qe2,qe3,qe4,qe5,qe6,qe7,qe8,qe9,qe10 | cypher, cypher/explain |
+| `PlannerQError` | query | dir: string = bench/perf/scripts/quality/qerror, queries: string = qe1,qe2,qe3,qe4,qe5,qe6,qe7,qe8,qe9,qe10 | cypher, cypher/explain, graph/index/stats |
 | `PortalBaseFetch` | byte (fixture build) |  | bench/perf/tasks/portalbase |
 | `PortalBaseIngest` | element (fixture build) | path: string = bulk, batch: int = 200000 | store/bulk, store, store/txn, store/checkpoint, graph/lpg/paged |
 | `PortalBaseOpen` | element (fixture build) |  | store, store/recovery, graph/lpg/paged, cypher |
 | `PortalBaseParse` | record |  | bench/perf/tasks/portalbase |
 | `PortalBaseQuestion` | question | id: string (required) | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/csr, search, search/centrality, search/community |
 | `PortalBaseQuestions` | row (fixture build) |  | cypher, graph/adjlist, graph/csr |
-| `PortalBaseSchema` | object |  | cypher, cypher/exec, graph/index |
+| `PortalBaseSchema` | object |  | cypher, cypher/exec, graph/index, graph/index/relprop |
 | `PortalBaseWrite` | question | id: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal |
 | `PrepareCold` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `PrepareWarm` | stmt |  | cypher, cypher/parser, cypher/ir |
 | `PrimMST` | node | graph: string = simple | search, graph/csr |
-| `PropGet` | read | keys: string = disjoint | graph/lpg, graph/mvcc |
-| `PropSet` | write | keys: string = disjoint | graph/lpg, graph/mvcc |
+| `PropGet` | read | keys: string = disjoint | graph/lpg, graph/mvcc, store/record |
+| `PropSet` | write | keys: string = disjoint | graph/lpg, graph/mvcc, store/record |
 | `ProtoChunk` | message | values: int = 0, big: int = 1 | bolt/proto |
 | `ProtoDechunk` | message | values: int = 0, big: int = 1 | bolt/proto |
 | `PushRelabelMaxFlow` | query | graph: string = flow | search/flow |
@@ -734,13 +791,13 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `SnapshotRead` | node | n: int = 256, pinned: bool = false | graph/lpg, graph/mvcc |
 | `SnapshotRelease` | node |  | graph/lpg, graph/mvcc |
 | `StoreDB` | node (fixture build) | nodes: int = 0, degree: int = 0 | store, bench/perf/fixture |
-| `StoreOpen` | open |  | store, store/recovery, graph/lpg/paged, store/wal |
+| `StoreOpen` | open |  | store, store/recovery, graph/lpg/paged, store/wal, store/pagefile, store/record, store/undo, graph/codec |
 | `StructureGraph` | arc (fixture build) | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
 | `StructureSources` | feed (fixture build) | width: int = 0 |  |
 | `TarjanSCC` | node | graph: string = rmat | search, graph/csr |
 | `Tier2Sources` | feed (fixture build) | width: int = 0 |  |
 | `TopologicalSort` | node | graph: string = dag | search, graph/csr |
-| `TxCommit` | tx | ops: int = 8 | store/txn, store/wal |
+| `TxCommit` | tx | ops: int = 8 | store/txn, store/wal, store/txn/pagedcommit, store/record, store/undo, store/pagefile |
 | `UnionFind` | arc | impl: string = slice | ds |
 | `WALAppend` | frame | bytes: int = 256, sync: bool = true | store/wal |
 | `WALOpen` | log (fixture build) |  | store/wal |
@@ -767,6 +824,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `paths.iters` | int | 1 | per-worker repetitions of the paths kernels, written ': ${paths.iters}' |
 | `portalbase.cache` | string | /Volumes/DataAUX/datasets/portalbase/raw | download cache of the real Portal BASE snapshot (outside the repository) |
 | `portalbase.decoders` | int | 4 | goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load) |
+| `portalbase.pagecache` | int | 0 | page-cache bytes of the store PortalBaseOpen opens (0: the store-sized default of store.Options.PageCacheBytes) |
 | `portalbase.years` | string |  | years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025 |
 | `records.max` | int | 1000000 | maximum records between ClearStats controls |
 | `scale` | string | small | workload size: tiny, small or large |

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -163,6 +164,8 @@ type VisBuffer struct {
 	rel   *RelBuffer
 	view  NodeView
 	props []byte
+	slot  [NodeSlotWords]uint64 // the slot copy of [Visibility.NodeExists] and [Visibility.NodeLabels]
+	rslot [RelSlotWords]uint64  // the slot copy of [Visibility.RelType]
 }
 
 // nodeBuf returns b's node buffer, allocating it on first use.
@@ -418,6 +421,202 @@ func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Sn
 	}
 	*view = NodeView{Body: body, ID: rec.ID, Slot: img.Slot}
 	return view, true, nil
+}
+
+// NodeExists reports whether node id exists at s: whether [Visibility.Node]
+// would return true, decided from the header chain alone. It copies the newest
+// slot ([NodeStore.ReadSlot]) and walks its chain ([Visibility.Resolve]) with
+// the same rules as [Visibility.NodeVersion] — own versions by cid, a visible
+// delete stamp as absence, a revoked reader as mvcc.ErrSnapshotTooOld — and
+// validates an older version's undo image ([DecodeNodeImage]), but reads no
+// body: neither the newest version's dynamic run nor an older version's. A
+// corrupt body is therefore reported by the node's first body read, not here.
+//
+// It fails as NodeVersion does, and with [ErrInvalidNode] for an id above
+// [MaxNodeID].
+func (v *Visibility) NodeExists(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (bool, error) {
+	if v.nodes == nil {
+		return false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	var sl NodeSlot
+	if err := v.nodes.readSlotTo(ctx, id, &b.slot, &sl); err != nil {
+		return false, err
+	}
+	if exists, decided := v.newestVisibility(sl.Header, s); decided {
+		return exists, nil
+	}
+	ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
+	if err != nil || !ver.Exists {
+		return false, err
+	}
+	if ver.Older {
+		if _, err := DecodeNodeImage(ver.Header, ver.Image); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// NodeExistsNewest is the part of [Visibility.NodeExists] that needs no
+// version walk: it copies the newest slot of node id into w
+// ([NodeStore.ReadSlot]) and decides from its header alone when it can — a
+// free slot does not exist; a version visible to s exists unless its delete
+// stamp is set — with exactly the outcome NodeExists returns for that slot.
+// decided is false when the newest version is invisible to s or its stamp does
+// not resolve: only [Visibility.Resolve] can answer then, and the caller asks
+// NodeExists, which reads the slot again and walks the chain with its buffer.
+// It needs no [VisBuffer], so a caller can probe with a stack-allocated w.
+//
+// It fails as NodeExists does when reading the slot.
+func (v *Visibility) NodeExistsNewest(ctx context.Context, id uint64, s mvcc.Snapshot, w *[NodeSlotWords]uint64) (exists, decided bool, err error) {
+	if v.nodes == nil {
+		return false, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	var sl NodeSlot
+	if _, err := v.nodes.readSlotSection(ctx, id, w, &sl); err != nil {
+		return false, false, err
+	}
+	exists, decided = v.newestVisibility(sl.Header, s)
+	return exists, decided, nil
+}
+
+// newestVisibility decides, from the header h of a record's newest version
+// alone, what [Visibility.Resolve] returns for it when its first step decides:
+// a free slot is absent; a version visible to s (by [mvcc.Snapshot.SeesTS] on
+// its resolved stamp) is the visible version, existing unless [FlagDeleted]
+// is set. decided is false otherwise — the version is invisible to s, or its
+// stamp does not resolve — and the caller runs Resolve, which then returns the
+// same result, error or revoked-reader translation it always has: this step
+// adds no rule of its own (task 3604).
+func (v *Visibility) newestVisibility(h Header, s mvcc.Snapshot) (exists, decided bool) {
+	if !h.InUse() {
+		return false, true
+	}
+	ts, err := v.status.StampTS(h.Stamp, s.TxID)
+	if err != nil || !s.SeesTS(ts, h.CID) {
+		return false, false
+	}
+	return !h.Has(FlagDeleted), true
+}
+
+// NodeLabels returns the label list of the version of node id visible to s
+// and true, or false when the node does not exist at s: the labels
+// [Visibility.Node] followed by [NodeView.Parse] would yield, without reading
+// the rest of the body. It copies the newest slot ([NodeStore.ReadSlot]) and
+// walks its chain ([Visibility.Resolve]) with the rules of
+// [Visibility.NodeVersion]; the labels are then read from the version's body
+// prefix only:
+//
+//   - newest version without labels (labelCount 0, no chain): from the
+//     descriptor alone;
+//   - newest version, inline body: from the slot words just copied;
+//   - newest version, body in a dynamic run: the run's label prefix, then the
+//     slot is checked again and the read restarts when it changed (the rule
+//     that ties a run to its slot version in [NodeStore.Read]); the check
+//     copies nothing when the node page's optimistic version still validates;
+//   - older version: the undo image's body copy, else the label prefix of the
+//     run its dynRef names, which a write that moved the body leaves
+//     untouched until purge ([NodeStore.VersionBody]).
+//
+// The slot and the label section are validated as [ParseNodeBody] validates
+// them; the dense types, properties and adjacency are neither read nor
+// validated, so a corrupt later section is reported by the node's first read
+// of it, not here. A chained label list (LABELS_CHAIN) is returned as its
+// reference: the caller reads the chain. The labels alias b and stay valid
+// until b's next use.
+//
+// It fails as NodeVersion does, and with [ErrInvalidNode] for an id above
+// [MaxNodeID].
+func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (NodeLabels, bool, error) {
+	if v.nodes == nil {
+		return NodeLabels{}, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	buf := b.nodeBuf()
+	var sl NodeSlot
+	for {
+		sc, err := v.nodes.readSlotSection(ctx, id, &b.slot, &sl)
+		if err != nil {
+			return NodeLabels{}, false, err
+		}
+		exists, decided := v.newestVisibility(sl.Header, s)
+		if !decided {
+			ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
+			if err != nil || !ver.Exists {
+				return NodeLabels{}, false, err
+			}
+			if ver.Older {
+				img, err := DecodeNodeImage(ver.Header, ver.Image)
+				if err != nil {
+					return NodeLabels{}, false, err
+				}
+				l, err := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
+				if err != nil {
+					return NodeLabels{}, false, err
+				}
+				return l, true, nil
+			}
+		} else if !exists {
+			return NodeLabels{}, false, nil
+		}
+		if noLabels(sl.Desc) {
+			return NodeLabels{}, true, nil // an empty inline list: the slot says so
+		}
+		if sl.Header.Flags&FlagHasDyn == 0 {
+			body := wordsToBytes(buf.body[:0], b.slot[nodeBodyWord:], int(sl.Desc.BodyBytes))
+			l, err := v.nodes.versionLabels(ctx, id, sl, body, false, buf)
+			if err != nil {
+				return NodeLabels{}, false, err
+			}
+			return l, true, nil
+		}
+		l, rerr := v.nodes.versionLabels(ctx, id, sl, nil, true, buf)
+		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
+			return NodeLabels{}, false, rerr
+		}
+		same, err := v.nodes.slotUnchangedSince(ctx, id, sc, &b.slot, &buf.check)
+		if err != nil {
+			return NodeLabels{}, false, err
+		}
+		if !same {
+			continue // the node changed while its run was read
+		}
+		if rerr != nil {
+			return NodeLabels{}, false, rerr
+		}
+		return l, true, nil
+	}
+}
+
+// RelType returns the type of the version of relationship id visible to s and
+// true, or false when the relationship does not exist at s: the type
+// [Visibility.Rel] would return, from the slot alone. It copies the newest
+// slot ([RelStore.ReadSlot]) and walks its chain ([Visibility.Resolve]) with
+// the rules of [Visibility.RelVersion]; an older version's type is decoded
+// from its undo image ([DecodeRelImage], in memory). The body — weight and
+// properties in a dynamic run — is neither read nor validated.
+//
+// It fails as RelVersion does, and with [ErrInvalidRel] for an id above
+// [MaxRelID].
+func (v *Visibility) RelType(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (uint32, bool, error) {
+	if v.rels == nil {
+		return 0, false, fmt.Errorf("%w: visibility has no relationship store", ErrInvalidConfig)
+	}
+	sl, err := v.rels.ReadSlot(ctx, id, &b.rslot)
+	if err != nil {
+		return 0, false, err
+	}
+	ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetRel, ID: id}, s, b)
+	if err != nil || !ver.Exists {
+		return 0, false, err
+	}
+	if !ver.Older {
+		return sl.Type, true, nil
+	}
+	im, err := DecodeRelImage(ver.Header, ver.Image, v.rels.weight)
+	if err != nil {
+		return 0, false, err
+	}
+	return im.Slot.Type, true, nil
 }
 
 // Rel returns the version of relationship id visible to s and true, or false

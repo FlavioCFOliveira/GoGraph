@@ -59,27 +59,23 @@
 // returned pointer without further synchronisation; the two memos lazily
 // filled on it afterwards (scalarUse, countVarRewrite) carry their own.
 //
-// Write queries DO NOT serialise. Concurrency control is MVCC and nothing else
-// (rmp #2306): independent writers run concurrently on both wirings, and a
-// write-write conflict between them is DETECTED at commit — surfaced as a
-// serialization conflict — rather than prevented by holding a lock. The two locks
-// that used to serialise them, the engine's own writer mutex and the backing
-// [txn.Store]'s capacity-one semaphore, are gone.
+// Write queries DO NOT serialise. Concurrency control is MVCC (rmp #2306):
+// independent writers run concurrently, and a write-write conflict between them
+// is REFUSED by first-updater-wins detection — surfaced as a serialization
+// conflict — rather than prevented by holding a lock.
 //
 // What remains, and what each excludes:
 //
-//   - Engine.schemaMu — an RWMutex a DDL statement (CREATE/DROP INDEX or
-//     CONSTRAINT) takes EXCLUSIVELY and an ordinary write takes SHARED. It makes
-//     a DDL's validate-then-register sequence atomic against concurrent writes,
-//     which is what keeps a constraint from being registered over data that
-//     violates it. It does not order two ordinary writers against each other.
-//   - the graph schema barrier (visMu) — taken SHARED inside
-//     [lpg.Graph.ApplyVersioned] by every ordinary write since rmp #2320, and
-//     exclusively only by DDL and an explicit transaction.
+//   - the engine's schema gate (an [mvcc.Gate]) — every writing statement takes it
+//     weakly for its own duration, and a DDL statement (CREATE/DROP INDEX or
+//     CONSTRAINT) takes it strongly for its catalogue change. It keeps a
+//     statement's plan and writes on one catalogue. It does not order two
+//     ordinary writers against each other.
+//   - the store's write admission — one slot per writing transaction
+//     (docs/persistence.md §5.2). A writer past the bound waits in arrival order,
+//     bounded by its context.
 //
-// Reads ([Engine.Run]) take neither. The lock order is schemaMu (outermost) →
-// the store's writer admission → visMu; both wirings share it, so no deadlock is
-// possible across them.
+// Reads ([Engine.Run]) take neither.
 //
 // # Transactions
 //
@@ -87,9 +83,11 @@
 // durable-then-visible transaction. [Engine.BeginTx] opens an explicit,
 // multi-statement transaction ([ExplicitTx]) whose statements commit or roll
 // back together — the engine substrate for the Bolt BEGIN/RUN/COMMIT/ROLLBACK
-// protocol. Both apply writes eagerly to the in-memory graph and roll back via
-// the in-memory undo log on error; a concurrent reader can therefore observe an
-// open transaction's not-yet-committed writes (read-uncommitted for readers).
+// protocol. Both write through one storage transaction of the paged engine,
+// which a rollback undoes through its undo records. Readers have snapshot
+// isolation: a concurrent [Engine.Run] reads as of its start timestamp and
+// never sees an open transaction's uncommitted writes; an explicit
+// transaction's own later statements do see them.
 // See [ExplicitTx] (exectx.go) for the full transaction and isolation contract.
 package cypher
 
@@ -866,8 +864,8 @@ type EngineOptions struct {
 	//
 	//   - Zero (the default) selects [DefaultMaxResultRows], a finite cap that
 	//     prevents an unintentional whole-graph scan or Cartesian-product query
-	//     from materialising an unbounded number of rows — and holding the
-	//     graph's visibility barrier — until memory is exhausted.
+	//     from materialising an unbounded number of rows until memory is
+	//     exhausted.
 	//   - A positive value overrides the default. Set it to a value appropriate
 	//     for the operational environment (e.g. 1_000_000 for a shared
 	//     multi-tenant server).
@@ -879,7 +877,7 @@ type EngineOptions struct {
 	// or [Engine.RunInTx] result, complementing [MaxResultRows]. The row cap
 	// bounds the number of rows; a small number of rows carrying very large
 	// values (a node with megabyte-scale string properties) can still consume
-	// large memory inside the visibility barrier under that cap. When the
+	// large memory under that cap. When the
 	// cumulative *estimated* encoded size of the materialised rows exceeds this
 	// budget, [Result.Err] reports [ErrResultBytesExceeded].
 	//
@@ -941,21 +939,21 @@ type EngineOptions struct {
 	// retains in one group. A grouping-key-free aggregate such as
 	// `RETURN collect(n)` forms exactly one group, so the group-count cap never
 	// fires; without this per-aggregator budget, `MATCH (n) RETURN collect(n)`
-	// would build an unbounded list inside the graph's visibility barrier.
+	// would build an unbounded list.
 	//
 	// The value is interpreted as follows:
 	//
 	//   - Zero (the default) selects [funcs.DefaultMaxCollectItems], a finite cap
 	//     that prevents an unbounded collect/percentile buffer from exhausting
-	//     memory and holding the visibility barrier.
+	//     memory.
 	//   - A positive value overrides the default.
 	//   - [MaxCollectItemsUnlimited] (-1) disables the cap entirely; use it only
 	//     when memory is bounded by another means.
 	//
 	// When the budget is exceeded the aggregator returns
 	// [funcs.ErrCollectItemsExceeded], which the executor surfaces through
-	// [Result.Err] (the aggregation buffers during materialisation inside the
-	// barrier, so the cap trips before the whole list is built).
+	// [Result.Err] (the aggregation buffers during materialisation, so the cap
+	// trips before the whole list is built).
 	MaxCollectItems int
 
 	// MemoryBudget is the engine-wide bound, in bytes, on the memory concurrently
@@ -1384,34 +1382,27 @@ const (
 // Engine is safe for concurrent use. A single Engine may serve any number of
 // concurrent [Engine.Run] readers together with concurrent [Engine.RunInTx]
 // writers: each call builds its own operator tree, the plan cache is
-// internally synchronised, and the physical-plan build and execution of a WRITE
-// run under [lpg.Graph.ApplyVersioned], which holds the schema barrier shared
-// (rmp #2320). A reader takes a snapshot and no lock at all (rmp #2290). A writer
-// that grows the node space can therefore never tear a concurrent reader's plan
-// build, and readers never observe a partially-applied write transaction — the
-// second guarantee now coming from the transaction's shared commit record rather
-// than from exclusion (#1077, audit gap F3).
+// internally synchronised, and a WRITE statement holds the engine's schema gate
+// weakly for its duration and runs in its own storage transaction of the paged
+// engine. A reader takes a snapshot and no lock at all (rmp #2290), so readers
+// never observe a partially-applied write transaction: its writes are published
+// together at its commit (#1077, audit gap F3).
 //
-// Write queries remain subject to the underlying store's writer-admission
-// constraint: when the Engine is backed by a [txn.Store], concurrent
-// [Engine.RunInTx] calls serialise on the store's writer mutex.
+// Write queries remain subject to the store's write admission (one slot per
+// writing transaction, docs/persistence.md §5.2): a writer past the bound waits
+// in arrival order, bounded by its context; concurrent [Engine.RunInTx] calls do
+// not serialise.
 //
 // # Write-path contract (secondary indexes)
 //
-// Secondary indexes the Engine maintains (via CREATE INDEX, and the backing
-// indexes of UNIQUE constraints) are updated ONLY by writes that go through the
-// Engine — [Engine.RunInTx] / [Engine.RunAny]. When an Engine maintains such
-// indexes over a [txn.Store], DO NOT also issue raw writes directly against the
-// same store (txn.Tx AddNode / SetNodeLabel / SetNodeProperty / …): those bypass
-// the Engine's index maintenance, so the secondary indexes go stale relative to
-// the graph (an index-accelerated MATCH may miss nodes a label scan still finds)
-// until the next restart, which rebuilds them. This is an intentional layering
-// boundary — [txn.Store] is deliberately agnostic of Engine-maintained indexes.
-// Pick one write path per graph: either drive all writes through the Engine, or
-// use the raw txn.Store API on a graph without Engine-maintained indexes. The
-// desync is never durable corruption (recovery rebuilds indexes from the
-// WAL-correct graph), and it cannot occur for constraints/indexes declared
-// through the store-direct DDL path (audit 2026-07-13 #1980).
+// The paged engine maintains every secondary index — those of CREATE INDEX and
+// the backing index of a UNIQUE constraint — inside the storage transaction of
+// each write (graph/lpg/paged/txnode.go). A write through the Engine
+// ([Engine.RunInTx] / [Engine.RunAny]) and a raw write through a [txn.Tx] of the
+// same store (applied by store/txn/pagedcommit through the same engine) maintain
+// them alike, so the indexes do not go stale relative to the graph. The Engine's
+// own index descriptors are catalogue entries only and are never populated on
+// the paged engine ([Engine.registerPagedIndexCatalogue]).
 type Engine struct {
 	g             *lpg.Graph[string, float64]
 	reg           expr.FunctionRegistry
@@ -1496,85 +1487,18 @@ type Engine struct {
 	// the constructor.
 	parallelScanThreshold int
 
-	// schemaMu keeps a SCHEMA change exclusive of every concurrent write and of every
-	// other schema change: CREATE/DROP INDEX and CREATE/DROP CONSTRAINT take it
-	// exclusively, an autocommit write takes it shared.
+	// schemaGate keeps the planner catalogue stable under every writing statement.
+	// A writing statement takes it weakly for its own duration, and a DDL
+	// (CREATE/DROP INDEX or CONSTRAINT) takes it strongly ([Engine.lockSchemaForDDL])
+	// while it changes the catalogue. On the paged engine the store creates and
+	// validates the index or constraint before the strong hold is taken, so the hold
+	// covers the catalogue change only. Weak holders do not exclude each other, so
+	// ordinary writers never serialise on it: write-write conflicts are detected by
+	// MVCC (rmp #2300, rmp #2306). Readers do not take it.
 	//
-	// # What it used to be, and why that had to go (rmp #2306)
-	//
-	// It was `writeMu`, the engine's DDL exclusion, and it was held for
-	// the whole duration of every autocommit statement and — worse — from BEGIN to
-	// COMMIT of every explicit transaction. That made the engine single-writer by
-	// construction on a store-less wiring, exactly as the store semaphore did on a
-	// WAL-backed one, and it survived rmp #2320's removal of the visibility barrier:
-	// the barrier stopped serialising writers and this took over.
-	//
-	// It was also the source of an unbounded stall. [Engine.lockWriter] took it with
-	// a plain Lock and was NOT context-aware, so an autocommit write blocked for the
-	// entire tenure of an open explicit transaction with the caller's deadline
-	// IGNORED — measured at ten minutes against a 200 ms deadline, the unfixed
-	// sibling of the defect rmp #2174 closed for BeginTx. Retiring the lock removes
-	// the wait rather than bounding it.
-	//
-	// Concurrency control is now MVCC and only MVCC: two writers overlap, and a
-	// genuine collision is REFUSED by per-object first-updater-wins detection
-	// (rmp #2300) instead of being prevented by exclusion.
-	//
-	// # Why DDL still needs it, and why it now covers both wirings
-	//
-	// A schema change is not one atomic step: it scans, validates, then registers,
-	// and the registration alone runs as one storage transaction. Two concurrent DDLs could therefore both scan,
-	// both validate against a state neither will still see, and both register. The
-	// barrier cannot prevent that — it is held only for the last phase — so the whole
-	// sequence needs one lock, and this is it.
-	//
-	// It is taken in BOTH wirings now. The WAL-backed DDL paths used to lean on
-	// [txn.Store.BeginCtx]'s semaphore for the same mutual exclusion; that semaphore
-	// is ceasing to be a serialiser, so DDL must not depend on it.
-	//
-	// # Why ordinary writes take it SHARED, and why that is not a step backwards
-	//
-	// A DDL must also exclude ordinary WRITES, not merely other DDLs, and the first
-	// draft of this change missed that: with the lock taken by DDL alone, a write landing
-	// between an index's backfill scan and its registration was seen by NEITHER — the
-	// scan had already passed it and the index was not yet live to catch it
-	// incrementally. `TestCreateIndexBackfill_ConcurrentWrites` caught it under -race
-	// (`w3_22: want 1 row, got []`); `backfillNodeHashIndex` walks the mapper
-	// lock-free, so the old writeMu hold was the only thing excluding the writer.
-	//
-	// So it is an RWMutex: a DDL takes it EXCLUSIVELY for its whole scan-and-register
-	// sequence, an autocommit write takes it SHARED for its statement. That keeps the
-	// property writeMu gave — DDL excludes writes — while removing the one that made
-	// the engine single-writer, because two writes holding it shared do not exclude
-	// each other.
-	//
-	// # Can this collapse into the graph's own visibility gate? The obstacle is gone,
-	// and the answer is still NO (rmp #2344 AC5)
-	//
-	// This used to read: "visMu cannot do this job on its own even though it has the
-	// same shape: the DDL's exclusive hold covers only the registration, and extending
-	// it over the backfill would mean the scan could no longer use lpg.Graph.View
-	// (visMu is not re-entrant)."
-	//
-	// THAT OBSTACLE NO LONGER EXISTS. rmp #2344 removed Graph.View outright, and the
-	// DDL scan takes no barrier at all. So the two gates COULD now be collapsed.
-	//
-	// They are not, and the reason is that the payoff was measured and is nil. An
-	// ordinary write currently takes two weak acquisitions; rmp #2337 measured a weak
-	// acquisition at 0.434 ns at ten cores, so collapsing saves ~0.4 ns of a 2892 ns
-	// commit — 0.014%, which is below the noise of any benchmark this module has. And
-	// rmp #2338 established that the write ceiling is set by the commit's ALLOCATION
-	// RATE (56 objects, 4.2 KB) and not by lock acquisitions at all: a lock-free
-	// workload allocating at that rate ceilings at ~2.6x on this host and the engine
-	// already reaches 86% of it.
-	//
-	// Against nil gain, collapsing would make a DDL hold the GRAPH's visibility gate
-	// strongly across its whole backfill scan rather than only across registration —
-	// widening a correctness-sensitive exclusion window to buy nothing. Keeping the
-	// two levels separate keeps the DDL's long phase out of the graph's gate.
-	//
-	// Lock order: schemaGate (outermost) → the store's writer admission → visMu.
-	// Readers take none of them.
+	// It replaced `writeMu`, which was held for every autocommit statement and from
+	// BEGIN to COMMIT of every explicit transaction, and so made the engine
+	// single-writer (rmp #2306).
 	//
 	// # Why this is an mvcc.Gate and not a sync.RWMutex (rmp #2337)
 	//
@@ -1592,7 +1516,7 @@ type Engine struct {
 	// (it DEGRADES 23.9×). See docs/benchmarks/mvcc-weak-strong-gate-2026-08-07.md.
 	//
 	// The semantics are unchanged and that is deliberate: this is an implementation
-	// substitution, not a contract change. MVCC cannot subsume this barrier, because
+	// substitution, not a contract change. MVCC cannot subsume this gate, because
 	// what it guards is the CATALOG, which is not versioned; Memgraph and PostgreSQL
 	// both keep the identical weak/strong split for the same reason.
 	schemaGate mvcc.Gate
@@ -1871,28 +1795,20 @@ func NewEngineWithRegistry(g *lpg.Graph[string, float64], reg expr.FunctionRegis
 	return NewEngineWithOptions(g, EngineOptions{Registry: reg})
 }
 
-// NewEngineWithStore creates an Engine backed by a WAL-enabled [txn.Store]
-// using the default plan cache capacity.
+// NewEngineWithStore creates an Engine over store.Graph(), the paged graph of
+// store, with the default plan cache capacity. It is
+// NewEngineWithOptions(store.Graph(), EngineOptions{Store: store}): store itself
+// is read only for its per-transaction op cap ([txn.Store.MaxTxnOps]).
 //
-// All write queries routed through [Engine.RunInTx] use a single [txn.Tx] for
-// atomicity and WAL durability: mutations are applied eagerly to the in-memory
-// graph (so reads within the same transaction see the writes) and the WAL is
-// fsynced on [Result.Close] when no pipeline error occurred.
+// Every write runs on the paged engine: [Engine.RunInTx] runs each statement in
+// one storage transaction, which publishes its writes only after its COMMIT
+// record is durable (docs/persistence.md §5.4) and is rolled back through its
+// undo records on failure.
 //
-// The underlying graph is taken from store.Graph(). If the graph has no
-// [index.Manager] attached yet, a new empty one is installed.
-//
-// Recovered constraints: when store was produced by opening a persisted database
-// that had UNIQUE / NOT NULL constraints, this constructor AUTO-REGISTERS them
-// from the graph's durable store-direct set so they are enforced (a duplicate or
-// null is rejected) — enforcement is never silently disabled (#1981). Because the
-// store-direct set does not retain the original user-defined constraint names,
-// the auto-registered names are synthesised deterministically. For the ORIGINAL
-// names, and to also re-register secondary INDEX definitions (which the
-// store-direct set cannot reconstruct and which otherwise repopulate only from
-// live-WAL index events), no other constructor exists: the paged store keeps
-// its schema in the store. The engine logs a warning at construction when it
-// auto-registers.
+// If the graph has no [index.Manager] attached yet, a new empty one is
+// installed. The planner catalogue is loaded from the schema definitions the
+// store keeps, with their names; construction reads no graph data, re-registers
+// no constraint from recovery and backfills no index.
 func NewEngineWithStore(store *txn.Store[string, float64]) *Engine {
 	return NewEngineWithOptions(store.Graph(), EngineOptions{Store: store})
 }
@@ -1906,10 +1822,10 @@ func NewEngineWithStore(store *txn.Store[string, float64]) *Engine {
 //   - any positive value        → that value, verbatim
 //
 // Centralising the policy here means every constructor that routes through
-// [NewEngineWithOptions] — [NewEngine], [NewEngineWithRegistry], and the
-// WAL-backed [NewEngineWithStore] — inherits the finite default, closing the
+// [NewEngineWithOptions] — [NewEngine], [NewEngineWithRegistry], and
+// [NewEngineWithStore] — inherits the finite default, closing the
 // previously-unbounded default that let a whole-graph MATCH materialise every
-// row inside the visibility barrier.
+// row.
 func resolveMaxResultRows(opt int64) int64 {
 	switch opt {
 	case 0:
@@ -1962,9 +1878,9 @@ func resolveMaxResultBytes(opt int64) int64 {
 }
 
 // NewEngineWithOptions creates an Engine backed by g with explicit options.
-// Zero-valued fields are filled with their documented defaults. When
-// opts.Store is non-nil, the Engine is bound to that WAL-enabled
-// [txn.Store] in addition to g.
+// Zero-valued fields are filled with their documented defaults. opts.Store,
+// when non-nil, is read only for its per-transaction op cap; every write goes
+// through g's paged engine (see [EngineOptions], "Paged engine").
 //
 // If g has no [index.Manager] attached yet, a new empty one is installed.
 //
@@ -2040,11 +1956,11 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// call is reachable by any client; Engine.RefreshStatistics is not, because an
 		// embedded caller is already inside the trust boundary.
 		//
-		// It binds the LOCKED variant, which acquires nothing and scans the present
-		// stored state (see [Engine.scanStatsLocked]). The split dates from when query
-		// execution ran inside Graph.View, a non-re-entrant read barrier that a nested
-		// acquisition would have deadlocked; rmp #2344 removed Graph.View, and neither
-		// refresh entry point takes a barrier now.
+		// It binds the LOCKED variant, which acquires nothing and samples the store at
+		// one pinned snapshot (see [Engine.refreshPagedStatistics]). The split dates
+		// from when query execution ran inside Graph.View, a non-re-entrant read
+		// barrier that a nested acquisition would have deadlocked; rmp #2344 removed
+		// Graph.View, and neither refresh entry point takes a barrier now.
 		RefreshStatistics: func(ctx context.Context) error { return e.RefreshStatisticsLocked(ctx) },
 	})
 	if pg != nil {
@@ -2075,7 +1991,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 //
 //   - A positive value is the active cap. A single [Engine.Run] or
 //     [Engine.RunInTx] call materialising more than this many rows trips
-//     [ErrResultRowsExceeded] during the in-barrier drain, before the surplus
+//     [ErrResultRowsExceeded] during the result drain, before the surplus
 //     rows are ever handed to the caller.
 //   - Zero means the cap is disabled (the engine was built with
 //     [MaxResultRowsUnlimited]). Such an engine offers no upper bound on the
@@ -2518,8 +2434,8 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	plan := entry.plan
 
 	// ── 1a-2. Reject a write/DDL query up front, with a clear, actionable
-	// error. Run has no writer lock, no visibility barrier, and no WAL
-	// transaction to record into (buildPlanWithMutatorFull, which wires the
+	// error. Run opens no storage transaction to record into
+	// (buildPlanWithMutatorFull, which wires the
 	// write-capable operator builder, is only invoked by RunInTx), so
 	// without this check a write clause reached the physical builder and
 	// failed several calls deeper with an opaque "unsupported IR node"
@@ -2600,12 +2516,14 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// CANDIDATE SET (P4c), and the horizon keeps reclamation from freeing what
 	// it can still reach.
 	//
-	// WRITES STILL TAKE THE BARRIER EXCLUSIVELY. Moving the fsync out from
-	// under it, so several committers can be in flight at once, is P5 (#2193).
-	// Neither incumbent takes a global exclusive latch for an ordinary write —
-	// Memgraph takes `main_lock_` SHARED and reserves UNIQUE for global
-	// operations such as index creation — but a writer blocking writers is not
-	// what starved anybody.
+	// WRITES TAKE NO BARRIER EITHER (rmp #2306). A writing statement holds the
+	// schema gate weakly ([Engine.schemaGate]), which excludes only a DDL, and
+	// one slot of the store's write admission, and runs in its own storage
+	// transaction; writers run concurrently, and a write-write conflict is
+	// refused by first-updater-wins detection (see the package documentation).
+	// Memgraph makes the same split: it takes `main_lock_` SHARED for an
+	// ordinary write and reserves UNIQUE for global operations such as index
+	// creation.
 	//
 	// AN EXPLICIT READ TRANSACTION SUPPLIES ITS OWN (rmp #2307). When at is
 	// non-nil the statement executes at the transaction's instant instead of
@@ -3395,8 +3313,9 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	// same Engine flags — so an anchor-swap/reorder-ENABLED engine and a -DISABLED
 	// engine render different trees. That is the plan-diff example 24 surfaces
 	// (task #2119) and the EXPLAIN requirement of task #2095. The counts are read
-	// live (no View barrier), matching the min-label EXPLAIN path: EXPLAIN is a
-	// diagnostic, so a consistent snapshot is not required for its rendering.
+	// through [Engine.liveEstimateView], a fresh read snapshot, matching the
+	// min-label EXPLAIN path: EXPLAIN is a diagnostic, so the snapshot of a later
+	// execution is not required for its rendering.
 	view, release := e.liveEstimateView()
 	labelSrc := &lpgLabelResolver{g: view, eng: e}
 	var reorderSwaps map[*ir.Apply]bool
@@ -3913,9 +3832,10 @@ func dropIndexCounter(existed bool) func(*exec.QueryCounters) {
 // wraps ctx's error (matchable with [errors.Is] against [context.Canceled] or
 // [context.DeadlineExceeded]).
 //
-// Every DDL path calls it BEFORE it opens a store transaction, appends to the WAL
-// or touches the index manager or the constraint registry, so a refused
-// acquisition leaves no schema state behind.
+// Every DDL path calls it before it touches the index manager or the constraint
+// registry. On the paged CREATE paths the store has already created the
+// definition, and a refused acquisition drops it again (undoPagedCreate), so a
+// refused acquisition leaves no schema state behind.
 //
 // An autocommit write holds the gate shared for its whole statement, so a DDL
 // can wait behind an in-flight statement for as long as that statement runs
@@ -3937,7 +3857,7 @@ func (e *Engine) lockSchemaForDDL(ctx context.Context) error {
 // AFTER the DDL's outcome is already settled — either the real work (the
 // backfill scan, the WAL append and fsync) has unconditionally completed and
 // committed, or the statement resolved to a no-op (an IF NOT EXISTS/IF EXISTS
-// absorption, or a barrier race loss) that never had any work pending in the
+// absorption) that never had any work pending in the
 // first place. Either way nothing remains to interrupt. The single-row
 // exec.NewArgument operator this wraps can never block, so there is no
 // liveness reason to honour cancellation here either.
@@ -4152,7 +4072,7 @@ var ErrResultRowsExceeded = errors.New("cypher: result row limit exceeded")
 // [Engine.Run] or [Engine.RunInTx] call materialises when [EngineOptions.MaxResultRows]
 // is left at its zero value. It bounds the worst case — an unintentional
 // whole-graph scan or Cartesian product — so the engine never materialises an
-// unbounded number of rows into memory inside the visibility barrier. It matches
+// unbounded number of rows into memory. It matches
 // the sibling pipeline-breaker caps ([exec.DefaultMaxSortRows], [exec.DefaultMaxDistinct])
 // and is set high enough that ordinary queries, the openCypher TCK, and all
 // examples stay well below it; callers that genuinely need an unbounded result
@@ -4164,8 +4084,7 @@ const DefaultMaxResultRows int64 = 10_000_000
 // row cap entirely and allow an unbounded result. It is distinct from the zero
 // value, which selects [DefaultMaxResultRows]. Use it only when the caller can
 // bound memory by another means (e.g. streaming the result and closing it
-// promptly), because an unbounded MATCH then materialises every row under the
-// graph's visibility barrier.
+// promptly), because an unbounded MATCH then materialises every row.
 const MaxResultRowsUnlimited int64 = -1
 
 // ErrResultBytesExceeded is returned by [Result.Err] when the cumulative
@@ -4174,7 +4093,7 @@ const MaxResultRowsUnlimited int64 = -1
 // row cap bounds the *number* of rows, but a handful of rows carrying very large
 // values (a node with megabyte-scale string properties) can dwarf a high row
 // count, so the byte budget bounds that residual case. Like the row cap it is a
-// permanent error tripped inside the visibility barrier during materialisation,
+// permanent error tripped during materialisation,
 // before the surplus reaches the caller.
 var ErrResultBytesExceeded = errors.New("cypher: result byte budget exceeded")
 
@@ -4183,7 +4102,7 @@ var ErrResultBytesExceeded = errors.New("cypher: result byte budget exceeded")
 // materialises when [EngineOptions.MaxResultBytes] is left at its zero value.
 // It is a coarse budget against the worst case the row cap alone cannot catch —
 // a result that stays under [DefaultMaxResultRows] yet carries enough bytes per
-// row to exhaust memory inside the visibility barrier. The default (1 GiB) is
+// row to exhaust memory. The default (1 GiB) is
 // set high enough that ordinary queries, the openCypher TCK, and all examples
 // stay well below it; callers that genuinely need an unbounded result size must
 // opt out explicitly with [MaxResultBytesUnlimited].
@@ -4193,8 +4112,7 @@ const DefaultMaxResultBytes int64 = 1 << 30 // 1 GiB
 // [EngineOptions.MaxResultBytes]: set the field to this value to disable the
 // aggregate-byte budget entirely. It is distinct from the zero value, which
 // selects [DefaultMaxResultBytes]. Use it only when memory is bounded by another
-// means, because an unbounded wide-row result then materialises every byte under
-// the graph's visibility barrier.
+// means, because an unbounded wide-row result then materialises every byte.
 const MaxResultBytesUnlimited int64 = -1
 
 // ErrGlobalMemoryExceeded is returned by [Result.Err] when materialising this
@@ -4373,7 +4291,7 @@ const DefaultGlobalMaxResultBytes int64 = 4 << 30 // 4 GiB
 // (collect / percentile). It is distinct from the zero value, which selects
 // [funcs.DefaultMaxCollectItems]. Use it only when memory is bounded by another
 // means, because an unbounded `collect(n)` over a whole-graph scan then
-// materialises every value into one list under the graph's visibility barrier.
+// materialises every value into one list.
 const MaxCollectItemsUnlimited = -1
 
 // RunInTxAny executes a write query with params expressed as map[string]any,
@@ -5359,11 +5277,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 // The finalizer is a fail-stop diagnostic, NOT a substitute for an explicit
 // Close. In particular, the finalizer runs at an unpredictable time after
 // the leak (it depends on the GC schedule) and CANNOT report errors back to
-// the caller. For a write [Result] from [Engine.RunInTx] the WAL transaction
-// is already committed (fsynced) or rolled back under the barrier before
-// RunInTx returns (#1281), so the store's writer registration is cleared at
-// that point — a leaked, unclosed Result leaks only the ResultSet, not the
-// write lock. Callers that need predictable resource release MUST still call
+// the caller. For a write [Result] from [Engine.RunInTx] the statement's
+// storage transaction is already committed (fsynced) or rolled back before
+// RunInTx returns (#1281), so its write-admission slot and its schema-gate
+// hold are released at that point — a leaked, unclosed Result leaks only the
+// ResultSet, not any write resource. Callers that need predictable resource release MUST still call
 // Close themselves.
 //
 // Result is NOT safe for concurrent use.
@@ -5373,9 +5291,9 @@ type Result struct {
 
 	// matRows holds the rows drained at creation (audit gap F3,
 	// docs/isolation-design.md). A read drains through one MVCC snapshot and takes
-	// no barrier; a write drains inside its bracket, which holds the schema
-	// barrier SHARED, and its writes stay invisible to other readers until the
-	// transaction's commit record is published. Once materialised the Result
+	// no barrier; a write drains inside its bracket, which holds the schema gate
+	// weakly, and its writes stay invisible to other readers until its storage
+	// transaction commits. Once materialised the Result
 	// serves these buffered rows and holds NO lock while the caller iterates, so a
 	// long-open Result can never hold a writer's bracket open. matOn
 	// distinguishes a materialised Result (serve matRows) from a raw streaming
@@ -5430,7 +5348,7 @@ type Result struct {
 	// materialised rows (EngineOptions.MaxResultBytes). It complements maxRows:
 	// the row cap bounds the row count, the byte budget bounds the residual
 	// wide-row case a high row cap cannot catch. Both are enforced in
-	// materialize() under the visibility barrier. rowsErr is shared by both caps
+	// materialize(). rowsErr is shared by both caps
 	// (set to ErrResultBytesExceeded when the byte budget trips) because it is the
 	// "result was truncated by a bounded-resource guard" signal Next/Err already
 	// honour.
@@ -5591,7 +5509,7 @@ func (r *Result) Record() exec.Record {
 // whose indices correspond to [Result.Columns]. The returned slice aliases the
 // Result's backing store and must not be mutated or retained beyond the
 // Result's lifetime. It is only valid for a materialised result (every read
-// query and every RunInTx result is materialised under the visibility barrier);
+// query and every RunInTx result is materialised);
 // it panics if i is out of range. This is the allocation-free row accessor: it
 // never builds the per-row map that [Result.Record] returns.
 func (r *Result) RowAt(i int) []expr.Value {
@@ -5685,11 +5603,11 @@ func (r *Result) rowSlice(i int) []expr.Value {
 // that re-hashing every column into a new map would cost — the alloc count is
 // unchanged (one map per retained row either way) but the per-row copy loop is
 // removed. A read query calls it with its reads bound to one MVCC snapshot and no
-// barrier held; a write query calls it inside its write bracket (the schema
-// barrier held SHARED), where every eager write is stamped with the
-// transaction's commit record. A concurrent reader therefore observes the
-// query's writes all at once, when that record is published, and the query
-// itself observes one consistent instant. After materialize
+// barrier held; a write query calls it inside its write bracket (the schema gate
+// held weakly), where every eager write belongs to the statement's storage
+// transaction. A concurrent reader therefore observes the query's writes all at
+// once, when that transaction commits, and the query itself observes one
+// consistent instant. After materialize
 // returns, the Result holds no lock; iteration is served from matRows. Errors
 // encountered during the drain are recorded on the ResultSet and surfaced via
 // Result.Err(); Close still commits/rolls back.
@@ -5703,8 +5621,8 @@ func (r *Result) materialize() {
 	// allocation-free typed estimate, so every bounded-resource guard still holds.
 	// The typed scalars copied into the chunk are value copies (int64/float64/bool
 	// and immutable string headers) or freshly built boxed temporals, so they alias
-	// no graph-internal state and the whole drain still runs under the visibility
-	// barrier exactly as the row drain does.
+	// no graph-internal state and the whole drain reads the statement's one
+	// snapshot exactly as the row drain does.
 	if r.matRowLen > 0 {
 		if cp, ok := r.rs.ColumnarProducer(); ok {
 			r.materializeColumnar(cp)
@@ -5958,7 +5876,7 @@ const perValueOverhead int64 = 16
 // estimateRecordSize returns a coarse, allocation-free estimate of the encoded
 // size of one result row, summing estimateValueSize over the row's column
 // values. It is the per-row term of the aggregate-byte budget (#1328) and is
-// called once per materialised row inside the visibility barrier, so cheapness
+// called once per materialised row, so cheapness
 // is load-bearing.
 //
 // It iterates the ordered column list (a slice) and indexes the record map by
@@ -6123,7 +6041,7 @@ func applyWorkerAggRowBudget(p *exec.Project, bopts *buildOpts) *exec.Project {
 // The estimate is deliberately cheap: a fixed per-value overhead plus the
 // lengths of variable-size payloads (string bytes, list and map element counts,
 // node/relationship/path element counts). It NEVER fully encodes or serialises
-// the value — String() would allocate, defeating the point of a barrier-held
+// the value — String() would allocate, defeating the point of a per-row
 // budget. The structural types (node/relationship/path) are unfolded inline
 // rather than recursing through the any boundary so iterating their by-value
 // element slices ([]NodeValue, []RelationshipValue) does not box each element.
@@ -6198,10 +6116,10 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 // ([EngineOptions.MaxResultRows]) was hit, or [ErrResultBytesExceeded] when the
 // aggregate-byte budget ([EngineOptions.MaxResultBytes]) was hit. Either is
 // matchable with [errors.Is]. For an autocommit write statement a tripped guard
-// is a failed statement: its eager mutations were rolled back atomically inside
-// the barrier and nothing was made durable (#1338).
+// is a failed statement: its eager mutations were rolled back atomically by its
+// storage transaction and nothing was made durable (#1338).
 //
-// When the in-barrier WAL fsync failed (#1281), Err returns that error. RunInTx
+// When the commit's WAL fsync failed (#1281), Err returns that error. RunInTx
 // already surfaces it directly and does not hand such a Result back, so this is
 // a defensive backstop for any caller that nonetheless holds the Result: it
 // reports that the write did not become durable (and was therefore rolled back).
@@ -6234,7 +6152,7 @@ func (r *Result) IsClosed() bool { return r.closed.Load() }
 // ResultSet for such a result — the durability and visibility decision is made
 // and finalised before RunInTx returns, never deferred to Close. The
 // commit/rollback branches below survive only as a fallback for a Result that
-// reached Close without that in-barrier finalisation (e.g. one that was never
+// reached Close without that finalisation (e.g. one that was never
 // materialised), preserving the historical contract for that path.
 //
 // Close is idempotent: a second invocation returns nil without re-entering
@@ -6462,8 +6380,8 @@ func (w *lpgNodeWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
 //
 // No tombstone filter is applied, and none is needed: the label index strips deleted
 // nodes at delete time (see [lpgLabelResolver.ResolveLabelCount]), so the bitmap is
-// already live-only, and the whole build observes one stable snapshot under the
-// visibility barrier. This is what makes the row set bit-identical to the serial scan
+// already live-only, and the whole build observes one stable snapshot. This is
+// what makes the row set bit-identical to the serial scan
 // rather than merely equivalent.
 type lpgLabelWalker struct {
 	bm   *roaring64.Bitmap
@@ -6542,9 +6460,10 @@ type lpgLabelResolver struct {
 	// statistics collector (#2097/#2098) WITHOUT carrying a separate pointer for
 	// each: folding both into this single back-pointer keeps the per-query
 	// resolver at its pre-statistics two-word footprint (task #2101). It is nil
-	// for resolver instances built without an engine (the write-path build at
-	// execUnderBarrier, and some tests), in which case both Counts and Statistics
-	// report absence and every estimate provider falls back to estFallback.
+	// for resolver instances built without an engine (the write-path build of
+	// [Engine.execPagedStatement], and some tests), in which case both Counts and
+	// Statistics report absence and every estimate provider falls back to
+	// estFallback.
 	// Absence is harmless because estFallback is untrustworthy by construction, so
 	// the veto ([planStaysDefault]) keeps today's default plan. Since rmp #2766 the
 	// query path DOES gate on these estimates — the join reorder consumes them —
@@ -15175,7 +15094,7 @@ func (u *nodeScalarUse) identityOnly() bool {
 // needsWholeNode, so either one materialised every property of the row's nodes.
 //
 // The analysis must only be applied to a single read-only expression evaluated
-// inside the query's pinned visibility barrier (the WHERE predicate and the
+// at the query's pinned snapshot (the WHERE predicate and the
 // SET/DELETE value/target evaluators). It must never gate the materialisation
 // of a value that escapes into a result row, because a partially-filled node
 // value would serialise a truncated property map to the caller.
@@ -15741,8 +15660,8 @@ func newLazyNodeResolver(g *lpg.ReadView[string, float64]) expr.NodeResolver {
 // per-row property-map allocation and shrinks the boxed value to a single small
 // struct.
 //
-// It is only sound for a value that does not escape the query's pinned
-// visibility barrier — see [analyseNodeScalarUse]. When use.needsWholeNode is
+// It is only sound for a value that does not escape the evaluation at the
+// query's pinned snapshot — see [analyseNodeScalarUse]. When use.needsWholeNode is
 // set the call degrades to the full eager upgrade so constructs such as
 // properties(n)/keys(n)/labels(n) and node identity always observe the complete
 // node. v is returned unchanged when it is not a resolved NodeID, matching the
@@ -16041,7 +15960,7 @@ func buildRowCtx(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // node-bound column is eagerly upgraded to a full [expr.NodeValue]. When
 // scalarUse is non-nil (the WHERE-predicate and SET/DELETE evaluator callers)
 // it applies two optimisations that are only sound for a RowContext consumed
-// and discarded inside the query's pinned visibility barrier:
+// and discarded within one evaluation at the query's pinned snapshot:
 //
 //   - columns whose variable the expression never references are skipped
 //     entirely (no upgrade), and
@@ -16066,7 +15985,7 @@ func buildRowCtx(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // whose needsWholeNode check is the ONLY thing standing between collect(r) and a
 // partially-materialised relationship in a result row. Such a value would not
 // merely serialise a truncated property map: it also carries a reference to the
-// pinned ReadView past the query's visibility barrier.
+// pinned ReadView past the end of the query.
 func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
 	slots := make([]expr.Value, bp.rs.width)
 	// arena nil: this path allocates fresh slots (escaping/eager callers) and so
@@ -19205,8 +19124,8 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 // reads a stable column layout.
 //
 // Lazy node materialisation (#1500): the predicate is a single read-only expression
-// whose RowContext is evaluated and discarded inside the query's pinned visibility
-// barrier and never escapes into a result row, so a node referenced only through
+// whose RowContext is evaluated and discarded at the query's pinned snapshot
+// and never escapes into a result row, so a node referenced only through
 // scalar accesses (n.key, n["key"], n:Label) is materialised partially.
 // analyseNodeScalarUse runs once at build time; a bailout (complex expression kind)
 // disables the lazy path and restores full eager materialisation.
@@ -19674,15 +19593,12 @@ func readSlot(specs *[]readGroupSpec, col int, key string) (gi, ki int) {
 func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], ps exec.PagedSource, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
 	if ps != nil {
 		rd := pagedReader(ps)
-		pv, found, _, err := rd.nodeProperty(uint64(id), tp.prop)
+		sv, found, _, err := rd.nodePropertyScalar(uint64(id), tp.prop)
 		if err != nil {
 			_ = rd.fail(err) // recorded on the view, which fails the statement
 			return lpg.PropertyScalar{}, false
 		}
-		if !found {
-			return lpg.PropertyScalar{}, false
-		}
-		return lpg.ScalarOf(pv), true
+		return sv, found
 	}
 	if r == nil {
 		return g.NodePropertyScalarByID(id, tp.prop)
@@ -20672,17 +20588,14 @@ func (a *execLabelAdapter) ResolveLabelCountAsOf(name string) (int64, bool) {
 // operators; when any write operator is present it builds a mutator adapter so
 // that write operators can modify the graph.
 //
-// RunInTx is atomic: mutations apply eagerly to the live graph as the pipeline
-// runs, with the inverse of each recorded into an in-memory undo log (see
-// exectx.go's "Atomicity and the undo log" section for the shared mechanism).
-// If the pipeline drain returns an error, a commit-time NOT NULL constraint is
-// violated, the WAL fsync fails, or the pipeline panics, the whole statement
-// rolls back: the undo log replays in reverse inside the write visibility
-// barrier, restoring the graph to its pre-statement state, before the barrier
-// is ever released — so a concurrent snapshot reader can never
-// observe a partially-applied write. Only once every check passes does the
-// WAL fsync (durability before visibility), after which the undo log is
-// discarded.
+// RunInTx is atomic: the statement runs in one storage transaction of the paged
+// engine, committed by `paged.Graph.Update` (see exectx.go's "Atomicity and
+// rollback" section for the shared mechanism). If the pipeline returns an
+// error, a commit-time constraint check fails, or the storage commit fails, the
+// transaction rolls back through its undo records; its writes never become
+// visible, so a concurrent snapshot reader can never observe a
+// partially-applied write. A successful commit publishes the writes only after
+// its COMMIT record is durable (docs/persistence.md §5.4).
 //
 // RunInTx is safe for concurrent use (each call creates an independent
 // operator tree), subject to the per-operator-tree single-goroutine constraint on write queries.
@@ -20849,11 +20762,11 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 
 	// SHARED hold on the schema lock for the whole statement (rmp #2306). It does not
 	// exclude another writer — that is the point — but it does exclude a DDL, whose
-	// backfill scan and registration must not have a write land between them. See
-	// [Engine.schemaMu] for the index-backfill race that measured.
+	// catalogue change must not land between the statement's plan and its writes.
+	// See [Engine.schemaGate].
 	//
 	// The wait is bounded by ctx (rmp #2984): a DDL holds the gate exclusively for
-	// its whole backfill, and a write arriving behind it used to wait past its own
+	// its catalogue change, and a write arriving behind it used to wait past its own
 	// deadline. A refused acquisition returns here, before the store transaction is
 	// opened and before any mutator exists, so it applies nothing and holds nothing.
 	schemaTok, err := e.schemaGate.WeakLockCtxAuto(ctx)
@@ -20863,7 +20776,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	defer e.schemaGate.WeakUnlock(schemaTok)
 
 	// The paged engine runs the statement in its own storage transaction,
-	// committed or rolled back as a whole, with no undo log (task 3450).
+	// committed or rolled back as a whole through its undo records (task 3450).
 	pg := pagedGraphOf(e.g)
 	if pg == nil {
 		return nil, errNotPagedEngine
@@ -20896,7 +20809,7 @@ func attachWriteProfile(r *Result, op exec.Operator, prof *exec.Profiler) {
 	r.planMode = parser.PlanModeProfile
 }
 
-// buildScratch is the plan-build state [Engine.execUnderBarrier] needs once per
+// buildScratch is the plan-build state [Engine.execPagedStatement] needs once per
 // statement: the node walker and the label resolver the physical builder reads
 // the graph through. Both are two-word values whose only per-statement content
 // is the writer view, so allocating them fresh inside the bracket cost two
@@ -20921,9 +20834,6 @@ func (s *buildScratch) bind(wv *lpg.ReadView[string, float64]) (nodeWalkerIface,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// walMutatorAdapter — exec.GraphMutator backed by txn.Tx + *lpg.Graph
-// ─────────────────────────────────────────────────────────────────────────────
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CSR helpers for expand operators
 // ─────────────────────────────────────────────────────────────────────────────

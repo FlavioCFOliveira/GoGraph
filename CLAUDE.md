@@ -622,7 +622,15 @@ If, while executing, you find that the cheap route you chose is not producing th
 
 ### Single source of truth
 
-Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose. **The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
+Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose.
+
+**`rmp` is always used to plan, control, and manage the work, and all work is reflected in it.** It holds three records, organised in sprints and tasks:
+
+- **History** — what was done, kept so it can be consulted.
+- **Current work** — what is in progress, controlled and managed there.
+- **Plan** — what is planned for the project's future.
+
+**The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
 
 
 ### Planning
@@ -671,6 +679,11 @@ Task execution is the natural continuation of planning. A **unit of work** is a 
 **The `rmp` comment log is the tracking record of every task and every sprint while the work runs.** Each entry is written, through the `roadmap-manager` skill, **at the exact moment its event happens** — never batched, deferred to a report, or reconstructed at the close — and **in the correct place**: on the task the event belongs to, or on the sprint when it governs the sprint as a whole. The log serves two purposes: to report the work, and to let any later reader discover, from what was reported, what was done in each sprint and in each task.
 
 - **The specialist sub-agent executing a task writes that task's comments itself, as the work happens** — every hypothesis, test, finding, and decision at the moment it occurs. Its brief must authorise and require this. Sub-agents write comments only; status transitions, sprint comments, and closing records stay with the coordinator (see [What the coordinator still owns](#every-task-is-developed-under-a-specialist-sub-agent)).
+- **Every brief that launches an agent or sub-agent instructs it to report its progress through `rmp` comments** — for every launch: development, investigation, audit, evaluation, and documentation alike. The brief states:
+  - the task id and the roadmap the agent reports on;
+  - the command: `rmp task comment-add <id> -r <roadmap> --type <TYPE>`, with the body on stdin;
+  - that each entry is written when its event happens, with the type whose meaning fits it, from the table below;
+  - that the agent writes comments only: no status transition, no task creation, no sprint comment.
 - **The coordinator writes its own entries at the moment of its own events**: a user decision, a verification it ran, a gate result, a batch or sequencing choice.
 
 - **Sprint comments are high-level sprint management.** They record what governs the sprint as a whole: scope and sequencing decisions, batching, user decisions, carry-over, gate results, and the sprint's progress. They never carry a task's technical detail.
@@ -726,6 +739,16 @@ GoGraph is not built in a vacuum. At every moment of analysis, exploration, and 
 ### Do not reinvent
 
 When analysing an existing problem, a new feature, or the refactoring of an existing feature, do not invent a solution entirely from scratch. Build primarily on the knowledge already held about the subject and, wherever possible, on the knowledge, engineering, architecture, and approach of an open-source project that already solves the problem, as a whole or in part. Copying and studying those projects is authorised. They are only the starting point: GoGraph is never bound to the source code, and it is GoGraph that must benefit from the code of other projects.
+
+### When to consult the references
+
+**Whenever the work needs it, consult the reference projects listed below and either copy their solution directly or study it and implement it directly in GoGraph.** This is mandatory, not optional, in at least these situations:
+
+- **Fixing a bug** — check how the reference projects handle the same case, and whether they already fixed the same defect; read their fix and their regression test.
+- **Validating behaviour** — when the correct behaviour is in doubt, compare with what the reference implementations actually do in their source code. The openCypher specification and the TCK still decide Cypher semantics (see [Primary references](#primary-references)).
+- **Designing an algorithm or data structure** — start from the implementations in the reference projects, never from a blank page.
+
+Copy directly when the licence allows it (see [Copying open-source code](#copying-open-source-code)); otherwise take the insight and implement it in Go. Record which project, version or commit, and file you consulted, as [How prior art feeds decisions](#how-prior-art-feeds-decisions) requires.
 
 ### Primary references
 

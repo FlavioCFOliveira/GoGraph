@@ -154,7 +154,7 @@ type ckeyval struct {
 // a statement under a schema with no UNIQUE constraint costs nothing at all.
 //
 // Not safe for concurrent use: it belongs to one transaction, which is driven by
-// one goroutine at a time, exactly like the undo log it travels beside.
+// one goroutine at a time.
 type ConstraintTxn struct {
 	// inline holds the first few releases without allocating, and n is how many of
 	// its slots are in use. spill takes the rest, and is nil for every transaction
@@ -173,8 +173,7 @@ type ConstraintTxn struct {
 	// every statement has. A statement releases one or two constrained values — a SET
 	// replaces one value on one node, and a node carries one or two constrained labels —
 	// so four slots cover it, and a linear scan over four entries beats a map lookup
-	// outright. It is the same trade [undoLog.inline] and NodeByIndexSeek's id buffer
-	// already make.
+	// outright. It is the same trade NodeByIndexSeek's id buffer already makes.
 	inline [4]ckeyval
 	n      int
 	spill  map[ckeyval]struct{}
@@ -403,7 +402,7 @@ func (t *ConstraintTxn) empty() bool { return t == nil || (t.n == 0 && len(t.spi
 //
 // The inline slots are zeroed rather than merely counted out, so a released value's
 // string does not stay reachable through a recycled adapter; the spill map is kept for
-// reuse, exactly as the undo log keeps its slice.
+// reuse.
 func (t *ConstraintTxn) Reset() {
 	if t == nil {
 		return
@@ -1139,7 +1138,7 @@ func (r *ConstraintRegistry) UniqueProperties(label string) []string {
 // and reach the same conclusion. Two writers then both insert and the UNIQUE
 // constraint is violated with both statements reporting success.
 //
-// That is unreachable while the engine serialises whole write statements on the
+// That was unreachable while the engine serialised whole write statements on an
 // exclusive visibility barrier, which is why this shape survived. It is NOT
 // reachable-but-rare: with the concurrent write path enabled it was measured at 14
 // of 15 runs (rmp #2321). A writer that can overlap another must therefore call

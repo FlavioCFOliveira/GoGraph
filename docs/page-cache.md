@@ -21,9 +21,11 @@ Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page
 
 * **Optimistic read** (format §1.3): copy the needed words with atomic loads, validate the frame version, decode from the copy. `Pager.ReadPage` makes 4 optimistic attempts, then copies under the shared latch.
 * **Fault**: a page not resident is read once, however many goroutines fault on it; its CRC and structure are verified under the frame's exclusive latch (format §4.3, §4.4). A failure fail-stops the Pager.
+* **Cancellation**: a fault checks the caller's context before it takes a frame to read a page and before it waits for a page being filled; `Pager.ReadPage` and `Pager.LatchExclusive` check it once per call; every latch, frame and I/O-slot wait honours it. A `Pager.Fault` or `Ring.Fault` that finds its page resident does not check it, nor does `Pager.ReadResident`, the hit-and-copy the record stores try first on every read without a ring. Loops that read many resident pages check the context themselves: once per id page in node and relationship scans, once per step in B+tree cursors and undo version walks, once per page in B+tree sibling and level walks (`btree` `copyPage`) and in page-chain walks (`Pager.ReadPage`), and once per row in the Cypher operators. The undo supersede walk of record purge has no check of its own; it is bounded by `record.MaxSupersedeWalk` records.
 * **Write**: under the exclusive latch the change is applied and logged (format §15.1); no wait happens inside an exclusive latch, and no metrics call is made while a page latch is held (D658).
 * **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
 * **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor at most 16 times before it returns `ErrCacheExhausted`.
+* **Background eviction**: the evictor goroutine is woken when the total number of free frames falls below `EvictionReserve` (or the free list is empty), and a pass refills the free list to min(`EvictionReserve` + 64, max(`EvictionReserve`, frames/2)) frames. `EvictionReserve` is the floor; the 64-frame gap above it lets one wake serve a batch of faults instead of one.
 
 ## 3. Configuration
 
@@ -31,8 +33,8 @@ Set through `store.Options` / `paged.Options` ([`persistence.md`](persistence.md
 
 | Option | Default | Bound |
 |---|---|---|
-| `PageCacheBytes` | 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames |
-| `EvictionReserve` (free frames kept) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
+| `PageCacheBytes` | `store.OpenCtx` / `OpenPagedCtx`: 1.2 × the data files at open, at least 64 MiB, at most a ceiling — (`MemoryBudgetBytes` − `WALBufferBytes`) / 2 with a budget, else half of min(physical RAM, cgroup limit), or 64 MiB when neither is readable ([`persistence.md`](persistence.md) §3.2). `lpg.New` and `paged.Options` used directly: 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames; fixed while the store is open |
+| `EvictionReserve` (free frames kept; wake level) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
 | `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 |
 | `PrefetchWorkers` | 4 | ≤ 8 |
 | `PrefetchQueueLen` | 256 | ≤ 65 536 |

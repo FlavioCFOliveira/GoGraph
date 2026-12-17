@@ -42,17 +42,21 @@ package cypher_test
 // has drawn minIssued ids, so the gate costs the same on a fast host and under
 // -race and never passes for want of work.
 //
+// The two heap gates (TestCutCartesianCreateLeavesNoMemory_3119,
+// TestExplicitTxRollbackLeavesNoMemory_3119) and their helpers live in
+// abort_release_3119_heap_test.go, which builds without the race detector only
+// (rmp #3597). The tests below stay in the race build: they are the race
+// detector's view of the release path.
+//
 // Layer: short.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -61,28 +65,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 )
-
-const (
-	// minIssued is how many ids the cut statement must draw before the gate
-	// judges it: enough that the defect's retention (≥ 100 B per id) is far above
-	// heapSlack.
-	minIssued = 50_000
-	// bytesPerIssuedID is the heap the gate tolerates per id the cut statement
-	// drew; see the file comment.
-	bytesPerIssuedID = 8
-	// heapSlack is the fixed heap the gate tolerates; see the file comment.
-	heapSlack = 2 << 20
-)
-
-// liveHeap returns the live heap after two full collections, so objects freed
-// by the first (finalizers, sync.Pool victims) are gone too.
-func liveHeap() uint64 {
-	runtime.GC()
-	runtime.GC()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return ms.HeapAlloc
-}
 
 // issuedIDs is the number of node ids g's store has ever handed out, fresh
 // or reused from the free-id tree.
@@ -155,64 +137,6 @@ func countNodes3119(t *testing.T, eng *cypher.Engine) int64 {
 		t.Fatalf("count: %v", err)
 	}
 	return c
-}
-
-// cutUntilIssued runs cut — a statement that must end on its context's deadline
-// — under deadlines doubling from 50 ms until the statements have drawn at least
-// atLeast node ids from g's store, and returns how many they drew.
-func cutUntilIssued(t *testing.T, g *lpg.Graph[string, float64], atLeast uint64, cut func(context.Context) error) uint64 {
-	t.Helper()
-	issued0 := issuedIDs(t, g)
-	for d := 50 * time.Millisecond; ; d *= 2 {
-		ctx, cancel := context.WithTimeout(context.Background(), d)
-		err := cut(ctx)
-		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("the cut statement ended with %v, want the deadline", err)
-		}
-		issued := issuedIDs(t, g) - issued0
-		if issued >= atLeast {
-			return issued
-		}
-		if d > 30*time.Second {
-			t.Fatalf("only %d ids drawn within %v; the gate needs %d", issued, d, atLeast)
-		}
-	}
-}
-
-// assertReleased checks the two invariants every gate in this file shares: the
-// graph holds exactly the committed nodes, and the live heap grew by no more
-// than bound since before.
-func assertReleased(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], committed int, before, after, bound, issued uint64) {
-	t.Helper()
-	if got := keyedNodes(t, g); got != committed {
-		t.Errorf("graph holds %d keyed nodes, want the %d committed nodes", got, committed)
-	}
-	if got := countNodes3119(t, eng); got != int64(committed) {
-		t.Errorf("count(n) = %d, want %d", got, committed)
-	}
-	grew := int64(after) - int64(before)
-	t.Logf("issued %d ids; live heap %d -> %d bytes (%+d), bound %d", issued, before, after, grew, bound)
-	if grew > int64(bound) {
-		t.Errorf("live heap grew by %d bytes over %d issued ids (%.2f B/id), bound %d", grew, issued, float64(grew)/float64(issued), bound)
-	}
-}
-
-// TestCutCartesianCreateLeavesNoMemory_3119 is the reporter's reproduction at
-// minimum cost; see the file comment for the bound.
-func TestCutCartesianCreateLeavesNoMemory_3119(t *testing.T) {
-	// Not parallel: the gate reads the process heap.
-	g := lpgtest.StringFloat64(t)
-	eng := cypher.NewEngine(g)
-	const committed = 600
-	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-
-	before := liveHeap()
-	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
-		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
-	})
-	after := liveHeap()
-	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*issued, issued)
 }
 
 // abortReleaseWirings runs f over the in-memory engine and the engine over a
@@ -402,49 +326,4 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	if got := countNodes3119(t, eng2); got != 3 {
 		t.Fatalf("count(n) = %d after a CREATE following the reopen, want 3", got)
 	}
-}
-
-// TestExplicitTxRollbackLeavesNoMemory_3119 is the gate for an EXPLICIT
-// transaction: the Cartesian CREATE runs inside a transaction opened with a
-// deadline, the deadline cuts it, and the transaction is rolled back as a
-// whole. The same two invariants and bound as the autocommit gate apply. A
-// second transaction that creates nodes successfully and is then rolled back
-// must release them too.
-func TestExplicitTxRollbackLeavesNoMemory_3119(t *testing.T) {
-	// Not parallel: the gate reads the process heap.
-	g := lpgtest.StringFloat64(t)
-	eng := cypher.NewEngine(g)
-	const committed = 600
-	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-
-	before := liveHeap()
-	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
-		tx, err := eng.BeginTx(ctx)
-		if err != nil {
-			return err
-		}
-		res, err := tx.Exec(`MATCH (a), (b), (c) CREATE ()`, nil)
-		if err == nil {
-			err = res.Err()
-			_ = res.Close()
-		}
-		if rerr := tx.Rollback(); rerr != nil {
-			t.Fatalf("Rollback: %v", rerr)
-		}
-		return err
-	})
-	tx, err := eng.BeginTx(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := tx.Exec(`UNWIND range(1, 2000) AS i CREATE (:Gone {i: i})`, nil)
-	if err != nil {
-		t.Fatalf("Exec: %v", err)
-	}
-	_ = res.Close()
-	if err := tx.Rollback(); err != nil {
-		t.Fatalf("Rollback: %v", err)
-	}
-	after := liveHeap()
-	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*(issued+2000), issued+2000)
 }

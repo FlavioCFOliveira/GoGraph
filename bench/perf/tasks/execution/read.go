@@ -135,7 +135,7 @@ func paramTuples(seed uint64, persons int64, n int) ([][]int64, error) {
 }
 
 // Packages exercised by the read family.
-var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg", "graph/index"}
+var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg", "graph/index", "graph/index/stats", "graph/lpg/value", "store/record", "store/pagefile"}
 
 // queryState is the CypherQueries run state: the query feed, the parameter
 // feed drawn in lockstep with it (same length, same stride, so query item i

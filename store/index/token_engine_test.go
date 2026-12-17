@@ -31,7 +31,7 @@ func TestMain(m *testing.M) {
 type graphT = paged.Graph[int, float64]
 
 // openGraph opens an in-memory weightless store and closes it with t.
-func openGraph(t *testing.T) *graphT {
+func openGraph(t testing.TB) *graphT {
 	t.Helper()
 	cfg := paged.Config[int, float64]{Codec: txn.NewIntCodec(), Weightless: true}
 	g, err := paged.OpenInMemory(context.Background(), cfg, &paged.Options{PageCacheBytes: 8 << 20})
@@ -47,7 +47,7 @@ func openGraph(t *testing.T) *graphT {
 }
 
 // labelToken returns the token id of label name.
-func labelToken(ctx context.Context, t *testing.T, g *graphT, name string) uint32 {
+func labelToken(ctx context.Context, t testing.TB, g *graphT, name string) uint32 {
 	t.Helper()
 	id, ok, err := g.TokenIDs().Label(ctx, name)
 	if err != nil || !ok {
@@ -57,7 +57,7 @@ func labelToken(ctx context.Context, t *testing.T, g *graphT, name string) uint3
 }
 
 // view opens a read view; its snapshot is what scans recheck against.
-func view(ctx context.Context, t *testing.T, g *graphT) *paged.ReadView[int, float64] {
+func view(ctx context.Context, t testing.TB, g *graphT) *paged.ReadView[int, float64] {
 	t.Helper()
 	v, err := g.View(ctx)
 	if err != nil {

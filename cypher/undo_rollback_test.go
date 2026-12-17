@@ -2,8 +2,8 @@ package cypher_test
 
 // undo_rollback_test.go — regression tests for task #1282: a Cypher write query
 // that errors or panics mid-pipeline must leave NO partial mutation visible in
-// the live in-memory graph, because rows already applied before the failure are
-// eagerly written under the visibility barrier. Before the fix, only the WAL
+// the live graph: the rows applied before the failure are writes of the
+// statement's storage transaction, which the failure rolls back. Before the fix, only the WAL
 // transaction and the secondary-index buffer rolled back; the in-memory graph
 // stayed dirty (in-memory-vs-durable divergence) until the process restarted —
 // an Atomicity violation observable by concurrent readers and the next
@@ -36,8 +36,8 @@ import (
 // mid-pipeline failure seam the AC requires: installed after seeding, it lets a
 // 5-row `SET n.x = …` apply rows 1..2 and fail on row 3.
 //
-// It is safe for concurrent use (the count is atomic), though the engine drives
-// SET serially under the write barrier.
+// It is safe for concurrent use (the count is atomic), though one statement
+// drives its SET rows serially.
 type nthSetRejector struct {
 	key   string
 	rejN  int64
@@ -85,7 +85,7 @@ func runWrite(t *testing.T, eng *cypher.Engine, query string) error {
 
 // TestRunInTx_ErrorRollsBackInMemoryMutations is the acceptance-criteria test
 // for #1282. A SchemaValidator rejects the 3rd SET; `MATCH (n) SET n.x=1` over 5
-// nodes must error AND leave x unset on ALL 5 nodes in the live in-memory graph,
+// nodes must error AND leave x unset on ALL 5 nodes in the live graph,
 // while a reopen of the store (recovery) observes none.
 func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
 	eng, g, s := walEngineWithGraph(t)
@@ -108,11 +108,11 @@ func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
 		t.Fatal("expected the write to error on the 3rd SET, got nil")
 	}
 
-	// (1) The live in-memory graph must show x UNSET on all five nodes: the two
-	// rows applied before the rejection were rolled back inside the barrier.
+	// (1) The live graph must show x UNSET on all five nodes: the storage
+	// transaction's rollback undid the two rows applied before the rejection.
 	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "x"); ok {
-			t.Errorf("node %q still has x set after rollback (in-memory divergence)", key)
+			t.Errorf("node %q still has x set after rollback (live graph not rolled back)", key)
 		}
 		return true
 	})
@@ -141,11 +141,11 @@ func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
 // TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter is the panic
 // variant. A write that panics mid-pipeline (after applying earlier rows) must
 //
-//	(a) leave NO partial in-memory mutation, and
-//	(b) release the store's single-writer mutex (proven by a subsequent write
-//	    completing under a watchdog).
+//	(a) leave NO partial mutation in the live graph, and
+//	(b) end its storage transaction (proven by a subsequent write completing
+//	    under a watchdog).
 //
-// Run under -race to confirm the in-barrier undo replay does not race a reader.
+// Run under -race to confirm the panic-path rollback does not race a reader.
 func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) {
 	quietLogs(t)
 	eng, g, _ := walEngineWithGraph(t)
@@ -172,7 +172,7 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 	}
 
 	// (a) No node may carry `touched` or `bad`: the panic mid-statement rolled
-	// the eager writes back inside the barrier.
+	// back the statement's storage transaction.
 	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if _, ok := g.GetNodeProperty(key, "touched"); ok {
 			t.Errorf("node %q still has touched set after panic rollback", key)
@@ -183,9 +183,8 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 		return true
 	})
 
-	// (b) The single-writer mutex must have been released on the panic path. A
-	// subsequent ordinary write must complete; a leaked mutex would deadlock
-	// RunInTx's Begin, so the watchdog fails deterministically.
+	// (b) The panic path must have ended the storage transaction: a subsequent
+	// ordinary write must complete within the watchdog.
 	done := make(chan error, 1)
 	go func() { done <- runWrite(t, eng, "CREATE (:N {name:'c'})") }()
 	select {
@@ -194,7 +193,7 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 			t.Fatalf("subsequent write failed: %v", e)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("subsequent write deadlocked: single-writer mutex leaked on panic path")
+		t.Fatal("subsequent write did not complete within 10 s after the panic")
 	}
 }
 
@@ -463,13 +462,12 @@ func findEdgeBetweenKeys(t *testing.T, g *lpg.Graph[string, float64], srcVal, ds
 	return srcKey, dstKey, lpgtest.HasEdge(t, g, srcKey, dstKey)
 }
 
-// TestRunInTx_FailedStatementPreservesPreexistingState guards the idempotent-
-// set undo path: a statement that re-asserts a label / property the target
+// TestRunInTx_FailedStatementPreservesPreexistingState guards the rollback of
+// an idempotent set: a statement that re-asserts a label / property the target
 // ALREADY carried (`SET n:Tag` on a node that already has :Tag — an idempotent
 // no-op) and then fails on a later row must NOT strip that pre-existing label on
-// rollback. The undo only reverts what the statement actually changed, so a
-// no-op re-set records nothing. Without the hadLabel guard the rollback would
-// wrongly detach the pre-existing :Tag (over-revert).
+// rollback. The rollback restores the version the node had before the
+// statement, which carries :Tag; stripping it would be an over-revert.
 func TestRunInTx_FailedStatementPreservesPreexistingState(t *testing.T) {
 	eng, g, _ := walEngineWithGraph(t)
 

@@ -25,8 +25,8 @@ package exec
 //
 // Each per-worker partial for a min/max reducer carries (extremum value, global
 // scan index of that value). Morsels are CONTIGUOUS slices of the deterministically
-// collected node-ID list (the [nodeWalker].WalkNodeIDs order, stable under the
-// graph's visibility barrier), and each morsel carries its base offset, so the
+// collected node-ID list (the [nodeWalker].WalkNodeIDs order, stable at the
+// query's pinned snapshot), and each morsel carries its base offset, so the
 // global scan index of a row is base+localOffset — exactly the serial scan order.
 // The per-worker update, and the cross-worker combine, both break a Compare-tie
 // first by the canonical representation and then, between identical
@@ -342,8 +342,7 @@ func (op *ParallelAggregateScan) WithByteBudget(maxBytes int64, estimateRow func
 // touches graph state), partitions them into contiguous morsels tagged with their
 // base offset, and launches the workers. Each worker accumulates private
 // count/min/max partials over the morsels it dequeues. The join and combine are
-// deferred to the first Next so every worker is joined on the Next goroutine,
-// inside the engine's visibility barrier.
+// deferred to the first Next so every worker is joined on the Next goroutine.
 func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	op.ctx = ctx
 	// A re-Init drops the previous buffer rather than pooling it: workers of

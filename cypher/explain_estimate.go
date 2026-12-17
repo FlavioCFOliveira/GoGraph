@@ -23,14 +23,14 @@ package cypher
 // # Snapshot consistency
 //
 // The estimate reads follow the established EXPLAIN precedent (the reorder /
-// anchor-swap / min-label peepholes in [Engine.Explain]): they read live, not
-// under a View barrier, because EXPLAIN is a diagnostic that executes nothing —
-// there is no query the numbers must be consistent WITH, and a consistent
-// snapshot is not required for a rendering (see the comment in [Engine.Explain]).
+// anchor-swap / min-label peepholes in [Engine.Explain]): they read through
+// [Engine.liveEstimateView], a fresh read snapshot, because EXPLAIN is a
+// diagnostic that executes nothing — there is no query the numbers must be
+// consistent WITH (see the comment in [Engine.Explain]).
 // Each provider read is individually lock-free and tear-free (the count store's
 // atomics, the statistics Collector's atomic-pointer snapshot, the label index
-// cardinality, and the count store's node counter). The Run path still consults these same
-// providers under its View, exactly as their design mandates.
+// cardinality, and the count store's node counter). The Run path consults the same
+// providers through its statement's read view ([Engine.buildReadPhysicalNotes]).
 
 import (
 	"context"

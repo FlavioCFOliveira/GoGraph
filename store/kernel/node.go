@@ -67,6 +67,101 @@ func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 	return found, nil
 }
 
+// Exists reports whether node id exists at snapshot s, as [NodeCursor.Single]
+// would report it, without positioning the cursor: it reads only the node's
+// slot and walks its version chain ([record.Visibility.NodeExists]), never the
+// node body, so it costs one node-page access instead of the slot, the body's
+// dynamic run and a second slot copy. An id outside the node id space does not
+// exist. After Exists the cursor is not positioned and a later Next returns
+// false. Exists waits only on latches and page I/O, honouring ctx; errors are
+// the record stores' (slot or undo corruption, I/O, ctx). A corrupt body of an
+// existing node is not detected here but by its first label or property read.
+func (c *NodeCursor) Exists(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.reset(ctx, s)
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, nil
+	}
+	found, err := c.k.vis.NodeExists(ctx, id, s, &c.vb)
+	if err != nil {
+		c.err = err
+		return false, err
+	}
+	return found, nil
+}
+
+// NodeExists reports whether node id exists at snapshot s, exactly as
+// [NodeCursor.Exists] reports it, without taking a cursor from the pool: it
+// copies the node's slot into a stack buffer and decides from the newest
+// version's header when that version is free or visible to s
+// ([record.Visibility.NodeExistsNewest]), the case of every committed node a
+// reader sees. Otherwise — the newest version is invisible to s, so the
+// version chain must be walked — it takes a pooled cursor and asks
+// [NodeCursor.Exists], which reads the slot again. An id outside the node id
+// space does not exist. It is safe for concurrent use and allocates nothing;
+// it waits only on latches and page I/O, honouring ctx; errors are those of
+// NodeCursor.Exists.
+func (k *Kernel) NodeExists(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, nil
+	}
+	var w [record.NodeSlotWords]uint64
+	exists, decided, err := k.vis.NodeExistsNewest(ctx, id, s, &w)
+	if err != nil || decided {
+		return exists, err
+	}
+	c := k.NodeCursor()
+	defer c.Close()
+	return c.Exists(ctx, s, id)
+}
+
+// ExistsWithLabel reports whether node id exists at snapshot s, as
+// [NodeCursor.Single] would report it, and whether that version carries
+// label, as [NodeCursor.HasLabel] would report it after Single: one slot read
+// serves both. It reads the slot, walks its version chain and reads the label
+// section of the visible version only ([record.Visibility.NodeLabels]): from
+// the slot for an inline body, else the label prefix of the body's dynamic
+// run, never the properties or adjacency. A chained label list is read through
+// the chain store. An id outside the node id space does not exist. After
+// ExistsWithLabel the cursor is not positioned and a later Next returns false.
+// It waits only on latches and page I/O, honouring ctx; errors are the record
+// stores' (slot, label-section, chain or undo corruption, I/O, ctx). A corrupt
+// later body section of an existing node is not detected here but by its
+// first property or adjacency read.
+func (c *NodeCursor) ExistsWithLabel(ctx context.Context, s mvcc.Snapshot, id uint64, label uint32) (exists, has bool, err error) {
+	c.reset(ctx, s)
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, false, nil
+	}
+	labels, found, err := c.k.vis.NodeLabels(ctx, id, s, &c.vb)
+	if err != nil {
+		c.err = err
+		return false, false, err
+	}
+	if !found {
+		return false, false, nil
+	}
+	has, chained := labels.Has(label)
+	if !chained {
+		return true, has, nil
+	}
+	ref, _ := labels.Chain()
+	b, err := c.k.chains.ReadChain(ctx, ref, id, c.chain[:0])
+	c.chain = b
+	if err == nil && (len(b)%4 != 0 || len(b)/4 != labels.Count()) {
+		err = fmt.Errorf("%w: chained label list of node %d does not match its label count", record.ErrCorrupt, id)
+	}
+	if err != nil {
+		c.err = err
+		return false, false, err
+	}
+	for i := 0; i < len(b); i += 4 {
+		if binary.LittleEndian.Uint32(b[i:]) == label {
+			return true, true, nil
+		}
+	}
+	return true, false, nil
+}
+
 // Scan starts an iteration over the nodes with ids in [from, to) that exist
 // at snapshot s, in ascending id order; to = 0 means no upper bound. Ids are
 // bounded by the node allocator's high-water when Scan is called. The id

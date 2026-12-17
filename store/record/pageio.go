@@ -35,37 +35,73 @@ func (io *frameIO) copyWords(ctx context.Context, k pagefile.FileKind, page uint
 // hit raises the frame's usage to 1 at most), else through the pager's
 // default strategy. r must be a ring over io.pager.
 func (io *frameIO) copyWordsVia(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) error {
+	_, err := io.copyWordsSection(ctx, r, k, page, head, first, dst)
+	return err
+}
+
+// copySection identifies the optimistic section a copy was validated in: its
+// frame and version. ok is false when the copy was taken under the shared
+// latch, which leaves no version to validate later.
+type copySection struct {
+	frame   uint32
+	version pagecache.Version
+	ok      bool
+}
+
+// copyWordsSection is [frameIO.copyWordsVia] that also returns the section
+// the copy was validated in, so that the caller can later learn, with
+// [frameIO.unchangedSince], that the page has not changed since the copy.
+//
+// Without a ring, the first attempt is [pagecache.Pager.ReadResident]: a
+// resident, unlatched page is copied with one load of the frame's state and
+// binding (task 3610); any other case takes the loop below.
+func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) (copySection, error) {
+	if r == nil {
+		if f, v, ok := io.pager.ReadResident(k, page, head, first, dst); ok {
+			return copySection{frame: f, version: v, ok: true}, nil
+		}
+	}
 	b := pagecache.MakeBinding(uint8(k), page)
 	for attempt := 0; ; attempt++ {
 		f, err := io.fault(ctx, r, k, page)
 		if err != nil {
-			return err
+			return copySection{}, err
 		}
 		if attempt < optimisticAttempts {
 			if v, ok := io.frames.OptimisticBegin(f, b); ok {
 				io.arena.CopyWords(f, 0, head)
 				io.arena.CopyWords(f, first, dst)
 				if io.frames.Validate(f, v) {
-					return nil
+					return copySection{frame: f, version: v, ok: true}, nil
 				}
 			}
 			if err := io.frames.WaitUnlockedBound(ctx, f, b); err != nil {
-				return err
+				return copySection{}, err
 			}
 			continue
 		}
 		ok, err := io.frames.SharedAcquireBound(ctx, f, b)
 		if err != nil {
-			return err
+			return copySection{}, err
 		}
 		if ok {
 			io.arena.CopyWords(f, 0, head)
 			io.arena.CopyWords(f, first, dst)
 			io.frames.SharedRelease(f)
-			return nil
+			return copySection{}, nil
 		}
 		attempt = -1 // rebound: fault again, optimistically first
 	}
+}
+
+// unchangedSince reports whether the page copied in section sc is still bound
+// to its frame with every word as copied: the section's version still
+// validates ([pagecache.FrameTable.Validate]), and every exclusive latch
+// release bumps the version, a rebinding included. False is not a change: the
+// caller then compares a new copy. A section without a version (ok false) is
+// never reported unchanged.
+func (io *frameIO) unchangedSince(sc copySection) bool {
+	return sc.ok && io.frames.Validate(sc.frame, sc.version)
 }
 
 // fault makes page of file k resident through ring r, or through the pager's

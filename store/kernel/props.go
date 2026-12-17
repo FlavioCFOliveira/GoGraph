@@ -195,6 +195,10 @@ func (c *PropertyCursor) Bool() (val, ok bool) { return c.ent.Bool() }
 // re-positioned.
 func (c *PropertyCursor) Text() ([]byte, bool) { return c.ent.Text() }
 
+// DateDays returns the day count of the current value when it is an inline
+// Date.
+func (c *PropertyCursor) DateDays() (int64, bool) { return c.ent.DateDays() }
+
 // Value builds the current property value; an out-of-line value is read from
 // its overflow chain. Strings and byte arrays are copied, so the value never
 // aliases the cursor.

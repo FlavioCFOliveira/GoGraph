@@ -128,53 +128,74 @@ type NodeSlot struct {
 // named by a well-formed dynRef (zero beyond it). A failed check returns an
 // error wrapping [ErrCorrupt].
 func DecodeNodeSlot(w *[NodeSlotWords]uint64) (NodeSlot, error) {
-	h := HeaderFromWords([RecordHeaderWords]uint64(w[:RecordHeaderWords]))
-	if err := h.Validate(); err != nil {
+	var s NodeSlot
+	if err := decodeNodeSlotTo(w, &s); err != nil {
 		return NodeSlot{}, err
-	}
-	if !h.InUse() {
-		for _, v := range w[nodeDescWord:] {
-			if v != 0 {
-				return NodeSlot{}, corrupt("free node slot is not zero")
-			}
-		}
-		return NodeSlot{Header: h}, nil
-	}
-	d, err := descriptorFromWord(w[nodeDescWord])
-	if err != nil {
-		return NodeSlot{}, err
-	}
-	n := int(d.BodyBytes)
-	if n < NodeBodyHeaderBytes || n > MaxNodeBodyBytes {
-		return NodeSlot{}, corrupt("node body length out of range")
-	}
-	s := NodeSlot{Header: h, Desc: d}
-	tail := w[nodeBodyWord+1:]
-	if h.Flags&FlagHasDyn != 0 {
-		s.DynRef = PagePtr(w[nodeBodyWord])
-		if _, _, ok := runLocation(s.DynRef); !ok {
-			return NodeSlot{}, corrupt("node dynRef malformed")
-		}
-	} else {
-		if n > NodeInlineBodyBytes {
-			return NodeSlot{}, corrupt("inline node body exceeds the slot")
-		}
-		full := n / 8
-		if rem := n % 8; rem != 0 {
-			if w[nodeBodyWord+full]>>(8*rem) != 0 {
-				return NodeSlot{}, corrupt("inline node body padding not zero")
-			}
-			full++
-		}
-		tail = w[nodeBodyWord+full:]
-	}
-	for _, v := range tail {
-		if v != 0 {
-			return NodeSlot{}, corrupt("node slot padding not zero")
-		}
 	}
 	return s, nil
 }
+
+// decodeNodeSlotTo is [DecodeNodeSlot] writing the decoded slot into *s,
+// which holds a partial value when it fails. The probes call it with a
+// caller-owned NodeSlot: a 48-byte result returned by value through the stack
+// is written in pieces and read back 16 bytes at a time, which stalls on store
+// forwarding at every probe (task 3604).
+func decodeNodeSlotTo(w *[NodeSlotWords]uint64, s *NodeSlot) error {
+	h := HeaderFromWords([RecordHeaderWords]uint64(w[:RecordHeaderWords]))
+	if err := h.Validate(); err != nil {
+		return err
+	}
+	s.Header, s.Desc, s.DynRef = h, NodeDescriptor{}, 0
+	if !h.InUse() {
+		for _, v := range w[nodeDescWord:] {
+			if v != 0 {
+				return corrupt("free node slot is not zero")
+			}
+		}
+		return nil
+	}
+	d, err := descriptorFromWord(w[nodeDescWord])
+	if err != nil {
+		return err
+	}
+	n := int(d.BodyBytes)
+	if n < NodeBodyHeaderBytes || n > MaxNodeBodyBytes {
+		return corrupt("node body length out of range")
+	}
+	s.Desc = d
+	if h.Flags&FlagHasDyn != 0 {
+		s.DynRef = PagePtr(w[nodeBodyWord])
+		if _, _, ok := runLocation(s.DynRef); !ok {
+			return corrupt("node dynRef malformed")
+		}
+		// The 11 words after the dynRef OR-ed with no branch per word: every
+		// existence probe decodes a slot (task 3610; layout pinned below).
+		if w[5]|w[6]|w[7]|w[8]|w[9]|w[10]|w[11]|w[12]|w[13]|w[14]|w[15] != 0 {
+			return corrupt("node slot padding not zero")
+		}
+		return nil
+	}
+	if n > NodeInlineBodyBytes {
+		return corrupt("inline node body exceeds the slot")
+	}
+	full := n / 8
+	if rem := n % 8; rem != 0 {
+		if w[nodeBodyWord+full]>>(8*rem) != 0 {
+			return corrupt("inline node body padding not zero")
+		}
+		full++
+	}
+	for _, v := range w[nodeBodyWord+full:] {
+		if v != 0 {
+			return corrupt("node slot padding not zero")
+		}
+	}
+	return nil
+}
+
+// The padding check of a dynamic-run slot in decodeNodeSlotTo spells out the
+// words after the dynRef: it is word 4 of 16, or this fails to compile.
+var _ = [1]struct{}{}[(nodeBodyWord-4)|(NodeSlotWords-16)]
 
 // encodeNodeSlot builds the slot words of an in-use node: header, descriptor,
 // and either the inline body (len(body) <= NodeInlineBodyBytes, HasDyn clear)
@@ -422,29 +443,11 @@ func ParseNodeBody(d NodeDescriptor, body []byte, entryBytes int, owner uint64) 
 	propBytes := int(binary.LittleEndian.Uint32(body))
 	groups := int(binary.LittleEndian.Uint16(body[4:]))
 	denseCount := int(binary.LittleEndian.Uint16(body[6:]))
-	v := NodeBody{flags: d.Flags, labelCount: int(d.LabelCount)}
-	off := NodeBodyHeaderBytes
-
-	if d.Flags&BodyLabelsChain != 0 {
-		ref, err := DecodeChainRef(body[off:])
-		if err != nil {
-			return NodeBody{}, err
-		}
-		if !NeedsLabelChain(v.labelCount) || ref.Total != uint64(v.labelCount)*4 { //nolint:gosec // G115: labelCount is a u16
-			return NodeBody{}, corrupt("label chain does not match the label count")
-		}
-		v.labelChain = ref
-		off += ChainRefBytes
-	} else {
-		if v.labelCount > MaxInlineLabels {
-			return NodeBody{}, corrupt("inline label count above the cap")
-		}
-		sec, next, err := idSection(body, off, v.labelCount)
-		if err != nil {
-			return NodeBody{}, err
-		}
-		v.labels, off = sec, next
+	labels, off, err := labelSection(d, body)
+	if err != nil {
+		return NodeBody{}, err
 	}
+	v := NodeBody{flags: d.Flags, labelCount: labels.count, labels: labels.ids, labelChain: labels.chain}
 
 	if d.Flags&BodyDenseAll != 0 {
 		if denseCount != 0 {
@@ -498,6 +501,92 @@ func ParseNodeBody(d NodeDescriptor, body []byte, entryBytes int, owner uint64) 
 	}
 	v.adj = adj
 	return v, nil
+}
+
+// labelSection validates the label section of body, a node body of
+// descriptor d or a prefix of one (§8.3: it follows the body header), and
+// returns its view and the offset after it. The checks are the ones
+// [ParseNodeBody] applies to the section: a chained list's reference matches
+// the label count and the count needs a chain; an inline list is within
+// [MaxInlineLabels], strictly ascending and zero-padded.
+func labelSection(d NodeDescriptor, body []byte) (NodeLabels, int, error) {
+	l := NodeLabels{count: int(d.LabelCount), chained: d.Flags&BodyLabelsChain != 0}
+	off := NodeBodyHeaderBytes
+	if l.chained {
+		if len(body)-off < ChainRefBytes {
+			return NodeLabels{}, 0, corrupt("label chain reference beyond the body")
+		}
+		ref, err := DecodeChainRef(body[off:])
+		if err != nil {
+			return NodeLabels{}, 0, err
+		}
+		if !NeedsLabelChain(l.count) || ref.Total != uint64(l.count)*4 { //nolint:gosec // G115: labelCount is a u16
+			return NodeLabels{}, 0, corrupt("label chain does not match the label count")
+		}
+		l.chain = ref
+		return l, off + ChainRefBytes, nil
+	}
+	if l.count > MaxInlineLabels {
+		return NodeLabels{}, 0, corrupt("inline label count above the cap")
+	}
+	sec, next, err := idSection(body, off, l.count)
+	if err != nil {
+		return NodeLabels{}, 0, err
+	}
+	l.ids = sec
+	return l, next, nil
+}
+
+// labelPrefixBytes returns the length of the body prefix that holds the label
+// section of a body of descriptor d: the body header and the inline label ids
+// with their padding, or the chain reference. It fails with an error wrapping
+// [ErrCorrupt] when that prefix does not fit the body length d declares.
+func labelPrefixBytes(d NodeDescriptor) (int, error) {
+	n := NodeBodyHeaderBytes + ChainRefBytes
+	if d.Flags&BodyLabelsChain == 0 {
+		if int(d.LabelCount) > MaxInlineLabels {
+			return 0, corrupt("inline label count above the cap")
+		}
+		n = NodeBodyHeaderBytes + pad8(4*int(d.LabelCount))
+	}
+	if n > int(d.BodyBytes) {
+		return 0, corrupt("label section beyond the body")
+	}
+	return n, nil
+}
+
+// NodeLabels is the label list of a node version (§8.3): the inline label ids,
+// or the reference of the overflow chain that holds them (LABELS_CHAIN).
+// [Visibility.NodeLabels] reads it without the rest of the body;
+// [NodeBody.Labels] returns it from a parsed body.
+//
+// A NodeLabels is a read-only view; it is safe for concurrent reads while the
+// bytes it aliases are not modified.
+type NodeLabels struct {
+	ids     []byte
+	chain   ChainRef
+	count   int
+	chained bool
+}
+
+// Count returns the number of labels, inline or chained.
+func (l *NodeLabels) Count() int { return l.count }
+
+// Chain returns the label chain reference when the labels are chained.
+func (l *NodeLabels) Chain() (ChainRef, bool) { return l.chain, l.chained }
+
+// Has reports whether label is among the inline labels (binary search). For
+// chained labels it reports false and chained true: the caller reads the chain.
+func (l *NodeLabels) Has(label uint32) (has, chained bool) {
+	if l.chained {
+		return false, true
+	}
+	return searchIDs(l.ids, label), false
+}
+
+// Labels returns the label list of b.
+func (b *NodeBody) Labels() NodeLabels {
+	return NodeLabels{ids: b.labels, chain: b.labelChain, count: b.labelCount, chained: b.flags&BodyLabelsChain != 0}
 }
 
 // idSection validates n strictly ascending u32 ids at off of body, padded to

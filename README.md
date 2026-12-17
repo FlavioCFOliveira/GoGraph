@@ -1,8 +1,10 @@
 # GoGraph
 
-A Go module for graph persistence, manipulation, and fast search. Its
-storage engine keeps the graph in 16 KiB pages on disk behind a page cache
-of fixed size, so a store can be larger than RAM. Single-source and
+A Go module for graph persistence, manipulation, and fast search. Its paged
+storage engine — opened by `store.OpenCtx`, and run by `lpg.New` in a
+temporary directory — keeps nodes, relationships, labels, properties and
+indexes in 16 KiB pages on disk, behind a page cache whose size is fixed at
+open, so a store can be larger than RAM. Single-source and
 point-to-point searches can read the store through its cursors; whole-graph
 algorithms run over a CSR projection of the store held in RAM, or, for the
 semi-external BFS and PageRank of `search/extern`, over a memory-mapped
@@ -116,15 +118,20 @@ release does **not** establish.
 ### Storage and persistence (`store/`)
 
 - `github.com/FlavioCFOliveira/GoGraph/store/wal` — Write-Ahead Log with CRC32C framing.
-- `github.com/FlavioCFOliveira/GoGraph/store/snapshot` — atomic on-disk snapshot directories.
+- `github.com/FlavioCFOliveira/GoGraph/store/snapshot` — atomic on-disk snapshot directories of
+  the legacy format; the storage engine does not use them, the migration
+  (`cmd/gograph-migrate`) reads them.
 - `github.com/FlavioCFOliveira/GoGraph/store/txn` — transactional API
   (Begin/Commit/Rollback). **Independent write transactions run concurrently**:
   the single-writer semaphore was retired in `v0.11.0`, so a write-write
   collision is *detected* by MVCC first-updater-wins and returned as a retriable
   error wrapping `mvcc.ErrSerializationConflict`, rather than prevented by
   exclusion.
-- `github.com/FlavioCFOliveira/GoGraph/store/checkpoint` — background WAL → snapshot folder.
-- `github.com/FlavioCFOliveira/GoGraph/store/recovery` — snapshot + WAL replay on open.
+- `github.com/FlavioCFOliveira/GoGraph/store/checkpoint` — fuzzy checkpoints: writes back the dirty
+  pages the WAL describes and moves the redo position forward.
+- `github.com/FlavioCFOliveira/GoGraph/store/recovery` — on open, redoes the WAL from the last
+  checkpoint into the data pages and queues unfinished transactions for rollback
+  through their undo records.
 - `github.com/FlavioCFOliveira/GoGraph/store/csrfile` — mmap-backed Tier 2 CSR file format,
   writer, reader, `Reinterpret` zero-copy helper, deterministic
   fixture generator.
@@ -171,7 +178,7 @@ release does **not** establish.
   from a container's cap where one exists.
 
 Subsystem references: [docs/persistence.md](docs/persistence.md)
-(WAL, snapshots, recovery) · [docs/tier2.md](docs/tier2.md) (csrfile)
+(WAL, checkpoints, recovery) · [docs/tier2.md](docs/tier2.md) (csrfile)
 · [docs/io.md](docs/io.md) (interchange formats)
 · [docs/algorithms.md](docs/algorithms.md) (algorithms catalogue)
 · [docs/cypher.md](docs/cypher.md) (Cypher engine)
@@ -456,11 +463,12 @@ search/extern             — semi-external BFS/PageRank over a Tier 2 reader
 search/flow               — Dinic, Edmonds-Karp, push-relabel, Stoer-Wagner, MCMF
 
 store/wal                 — versioned, CRC32C-checksummed Write-Ahead Log
-store/snapshot            — atomic snapshot directories with manifest and per-file CRC
+store/snapshot            — legacy-format snapshot directories, read by the migration only
 store/txn                 — transactions (Begin/Commit/Rollback); writers run CONCURRENTLY,
                             collisions detected by MVCC rather than prevented
-store/checkpoint          — background WAL → snapshot folder goroutine
-store/recovery            — snapshot + WAL replay on open
+store/checkpoint          — fuzzy checkpoints: dirty-page write-back, redo position advance
+store/recovery            — WAL redo from the last checkpoint on open; unfinished
+                            transactions rolled back through their undo records
 store/csrfile             — mmap'd Tier 2 CSR file format (versioned, 64-byte aligned)
 store/bulk                — bulk loading: bulk.Build → paged store; bulk.Loader → Tier 2 csrfile
 

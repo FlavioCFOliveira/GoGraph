@@ -729,8 +729,13 @@ func (t *Tree) checkRun(ctx context.Context, first *pageEdit, n *node, idx int, 
 }
 
 // copyPage copies a consistent image of page into img: optimistic copies,
-// then under the shared latch after retries (3390 C4).
+// then under the shared latch after retries (3390 C4). It checks ctx first:
+// a page-cache hit does not, and the sibling and level walks that call it
+// once per page (checkRun, walkPages, retireLevel) observe cancellation here.
 func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e := t.env
 	failed := pagecache.UnmappedFrame
 	for attempt := 0; ; attempt++ {

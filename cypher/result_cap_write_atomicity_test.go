@@ -13,11 +13,11 @@ package cypher_test
 // dropped. The caller received ErrResultRowsExceeded for a half-applied,
 // durably-committed statement — an Atomicity violation.
 //
-// These tests drive the PUBLIC engine on both wirings the AC names:
-//   - store-less (in-memory only): after the cap trips, the live graph must
-//     hold ZERO nodes (the eager mutations were undone inside the barrier);
-//   - WAL-backed: additionally, a fresh recovery.Open of the WAL directory must
-//     find ZERO nodes (nothing was fsynced for the rolled-back statement).
+// These tests drive the PUBLIC engine on both kinds of graph the AC names:
+//   - lpg.New graph (no fsync): after the cap trips, the live graph must hold
+//     ZERO nodes (the statement's storage transaction was rolled back);
+//   - durable store: additionally, a reopen of the store must find ZERO nodes
+//     (nothing of the rolled-back statement was committed).
 //
 // Each test FAILS on the pre-fix code (nodes survive, and for the WAL wiring
 // they recover from disk) and PASSES after commitUnderBarrier treats a non-nil
@@ -62,8 +62,8 @@ func runCappedWrite(t *testing.T, eng *cypher.Engine, query string, wantErr erro
 
 // TestRunInTx_RowCapTrip_RollsBackAtomically_Storeless is the store-less half
 // of the #1338 gate: a CREATE producing more RETURN rows than MaxResultRows
-// must leave ZERO nodes in the live in-memory graph — the rows applied before
-// the trip are undone inside the visibility barrier, not kept.
+// must leave ZERO nodes in the live graph — the rows applied before the trip
+// are undone by the storage transaction's rollback, not kept.
 func TestRunInTx_RowCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 3})

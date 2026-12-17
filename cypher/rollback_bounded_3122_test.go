@@ -1,3 +1,5 @@
+//go:build !race
+
 package cypher_test
 
 // rollback_bounded_3122_test.go — regression gates for rmp #3122 and #3123: a
@@ -48,7 +50,14 @@ package cypher_test
 // 1.90 times the heap at the deadline before the fix, and 1.01 to 1.19 times
 // after it; the factor of 1.5 leaves a margin of about 1.25 on either side.
 //
-// Layer: short.
+// Layer: short, uninstrumented build only (`//go:build !race`). Both gates
+// measure wall-clock time and the heap, which the race detector distorts: under
+// -race the cut statement drew about 1,200 ids a second on the paged engine, so
+// reaching minIssued3122 took about six minutes a gate against about four
+// seconds without it (rmp #3597). The Makefile's test-uninstrumented phase runs
+// this package without the race detector on every `make ci`, so both gates
+// still gate every push. The race detector's view of the rollback path is kept
+// by TestAbortReleaseLeavesConcurrentCommitsIntact_3119.
 
 import (
 	"context"

@@ -77,9 +77,9 @@ package exec
 //
 // # Atomicity
 //
-// MergePattern performs no transaction/undo-log bookkeeping of its own — it
-// only calls plain [GraphMutator] methods, each of which records its own
-// inverse on the caller's undo log. Atomicity across the whole created
+// MergePattern performs no transaction or undo bookkeeping of its own — it
+// only calls plain [GraphMutator] methods, each a write of the caller's
+// storage transaction. Atomicity across the whole created
 // pattern (all nodes and relationships appearing together, or not at all)
 // is provided entirely by the statement's storage transaction
 // (Engine.RunInTx), exactly as for [MergeRelationship] and

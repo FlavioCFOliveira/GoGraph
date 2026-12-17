@@ -82,6 +82,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // constraintSnapshotDDL is the statement under test on every arm. The seed's
@@ -128,11 +129,13 @@ func constraintSnapshotMutations() []constraintSnapshotMutation {
 // answers come from a label scan.
 //
 // On the paged engine the DDL waits for the open transaction, so it runs on its
-// own goroutine and completes after the rollback; it still starts while the
-// eager mutation is in place.
+// own goroutine and completes after the rollback. The rollback runs only once
+// the DDL has put its constraint in force (constraintDDLInForce), so the DDL is
+// waiting while the eager mutation is in place on every run, however loaded the
+// host (rmp #3621).
 func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string) *Engine {
 	tb.Helper()
-	e := NewEngine(backfillSnapshotSeed(tb))
+	e := NewEngine(constraintSnapshotSeed(tb))
 	ctx := context.Background()
 
 	tx, err := e.BeginTx(ctx)
@@ -143,11 +146,12 @@ func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string) *Engine {
 	drainConstraintStmt(tb, sres, serr)
 
 	// The DDL starts while the transaction is still open. On the paged engine it
-	// waits for that transaction (straddleDDLWaits), so it runs on its own
-	// goroutine and is joined after the rollback.
+	// waits for that transaction, so it runs on its own goroutine and is joined
+	// after the rollback. The seeded engine starts with no constraint, so the
+	// first UNIQUE constraint in force is the one ddl creates.
 	var done <-chan error
 	if ddl != "" {
-		done = straddleDDLWaits(tb, e, ddl)
+		done = constraintDDLInForce(tb, e, ddl, (*pagedindex.Constraints).AnyUnique)
 	}
 
 	if err := tx.Rollback(); err != nil {
@@ -159,6 +163,37 @@ func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string) *Engine {
 		}
 	}
 	return e
+}
+
+// constraintSnapshotSeedSize is the number of Person nodes the two gates over
+// newConstraintEngineAfterRollback start from. It covers the tags the arms
+// touch (k7, k11, k12). It is not a race window: constraintDDLInForce
+// establishes the interleaving by event. The 20 000 nodes of
+// backfillSnapshotSeed made each engine cost ~19 s under -race and gave the DDL
+// a backfill of the same order, which a fixed deadline then failed under load
+// (rmp #3621).
+const constraintSnapshotSeedSize = 16
+
+// constraintSnapshotSeed builds the graph of backfillSnapshotSeed with
+// constraintSnapshotSeedSize nodes: Person nodes with a distinct name
+// "seed-<i>" and a tag that is the node's own key "k<i>".
+func constraintSnapshotSeed(tb testing.TB) *lpg.Graph[string, float64] {
+	tb.Helper()
+	g := lpgtest.StringFloat64(tb)
+	backfillSeedBatched(tb, g, constraintSnapshotSeedSize, func(w lpg.WriteView[string, float64], i int) error {
+		key := fmt.Sprintf("k%d", i)
+		if err := w.SetNodeLabel(key, "Person"); err != nil {
+			return fmt.Errorf("label: %w", err)
+		}
+		if err := w.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
+			return fmt.Errorf("name: %w", err)
+		}
+		if err := w.SetNodeProperty(key, "tag", lpg.StringValue(key)); err != nil {
+			return fmt.Errorf("tag: %w", err)
+		}
+		return nil
+	})
+	return g
 }
 
 // drainConstraintStmt drains a statement result that must have succeeded.

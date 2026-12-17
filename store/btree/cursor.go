@@ -485,6 +485,6 @@ func (c *Cursor) Close() {
 		return
 	}
 	e := c.t.env
-	c.t, c.ctx, c.key, c.val, c.err = nil, nil, nil, nil, nil
+	c.t, c.ctx, c.key, c.val, c.err, c.lw = nil, nil, nil, nil, nil, nil
 	e.scans.Put(c)
 }

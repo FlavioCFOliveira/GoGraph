@@ -10,10 +10,12 @@ import (
 var _ graph.GraphV2[string, float64] = (*Graph[string, float64])(nil)
 
 // Order returns the number of nodes that exist at the newest committed state.
-// It implements [graph.GraphV2]; the only error is ctx's.
+// It implements [graph.GraphV2]; it returns ctx's error or the store's read
+// error.
 //
-// O(1) when no node creation or removal is pending reclamation, otherwise one
-// pass over the interned ids.
+// The cost is the backend's. The paged engine ([paged.ReadView.Order]) answers
+// from its count store when the count is exact at that snapshot, otherwise by
+// one scan of the nodes.
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) Order(ctx context.Context) (uint64, error) {
@@ -24,10 +26,11 @@ func (g *Graph[N, W]) Order(ctx context.Context) (uint64, error) {
 
 // Size returns the number of edges at the newest committed state whose two
 // endpoints exist; parallel edges count separately. It implements
-// [graph.GraphV2]; the only error is ctx's.
+// [graph.GraphV2]; it returns ctx's error or the store's read error.
 //
-// O(V + E) unless versioning is disarmed and no node is tombstoned, in which
-// case it is O(1).
+// The cost is the backend's. The paged engine ([paged.ReadView.Size]) answers
+// from its count store when the count is exact at that snapshot, otherwise by
+// one scan of the relationships.
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) Size(ctx context.Context) (uint64, error) {

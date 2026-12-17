@@ -137,7 +137,9 @@ func (s Spec) validate() error {
 }
 
 // Node is one node record of a fixture: its user key, labels and
-// properties. A Node is a plain value.
+// properties. A Node is a plain value. Concurrency: concurrent reads are
+// safe; a copy shares Labels and Properties with the original, so neither
+// may be mutated while another goroutine reads either.
 type Node struct {
 	Key        string
 	Labels     []string
@@ -145,7 +147,9 @@ type Node struct {
 }
 
 // Edge is one relationship record of a fixture, between two node keys. An
-// Edge is a plain value.
+// Edge is a plain value. Concurrency: concurrent reads are safe; a copy
+// shares Properties with the original, so neither may be mutated while
+// another goroutine reads either.
 type Edge struct {
 	Src, Dst   string
 	Type       string
@@ -482,8 +486,8 @@ type OpenOptions struct {
 	// (store.Options.SyncLatency).
 	SyncLatency *wal.SyncLatency
 	// PageCacheBytes is the opened store's page-cache arena
-	// (store.Options.PageCacheBytes); zero selects the paged engine's
-	// default (64 MiB).
+	// (store.Options.PageCacheBytes); zero selects the store-sized default
+	// that field documents.
 	PageCacheBytes int64
 }
 

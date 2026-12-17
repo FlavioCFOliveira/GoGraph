@@ -40,14 +40,14 @@ func (l *lookup) trim() {
 	}
 }
 
-// nodeHasLabel reports whether body, the body of a version of node id, has
-// label. A chained label list is read into chain.
-func nodeHasLabel(ctx context.Context, chains *record.ChainStore, body *record.NodeBody, id uint64, label uint32, chain *[]byte) (bool, error) {
-	has, chained := body.HasLabel(label)
+// nodeHasLabel reports whether labels, the label list of a version of node
+// id, has label. A chained label list is read into chain.
+func nodeHasLabel(ctx context.Context, chains *record.ChainStore, labels *record.NodeLabels, id uint64, label uint32, chain *[]byte) (bool, error) {
+	has, chained := labels.Has(label)
 	if !chained {
 		return has, nil
 	}
-	ref, _ := body.LabelChain()
+	ref, _ := labels.Chain()
 	b, err := chains.ReadChain(ctx, ref, id, (*chain)[:0])
 	*chain = b
 	if err != nil {
@@ -127,44 +127,47 @@ func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.
 }
 
 // hasToken reports whether the version of entity id of kind e visible to s
-// exists and carries token (a label, or the relationship type).
+// exists and carries token (a label, or the relationship type). It reads only
+// what that needs (task 3601): the slot, the version chain and, for a node,
+// the label section of the visible version ([record.Visibility.NodeLabels]);
+// for a relationship the type in the slot ([record.Visibility.RelType]).
 func (l *lookup) hasToken(ctx context.Context, x *Indexes, e Entity, id uint64, token uint32, s mvcc.Snapshot) (bool, error) {
 	if e == EntityRel {
-		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
+		typ, ok, err := x.vis.RelType(ctx, id, s, &l.vb)
 		if err != nil || !ok {
 			return false, err
 		}
-		return rec.Slot.Type == token, nil
+		return typ == token, nil
 	}
-	body, ok, err := l.visibleNode(ctx, x, id, s)
+	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}
-	return nodeHasLabel(ctx, x.chains, &body, id, token, &l.chain)
+	return nodeHasLabel(ctx, x.chains, &labels, id, token, &l.chain)
 }
 
 // hasTokens reports whether the version of entity id of kind e visible to s
-// exists and carries every token of tokens: one visibility read, then one
-// test per token.
+// exists and carries every token of tokens: one visibility read of the slot
+// and the label section (as [lookup.hasToken]), then one test per token.
 func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64, tokens []uint32, s mvcc.Snapshot) (bool, error) {
 	if e == EntityRel {
-		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
+		typ, ok, err := x.vis.RelType(ctx, id, s, &l.vb)
 		if err != nil || !ok {
 			return false, err
 		}
 		for _, t := range tokens {
-			if rec.Slot.Type != t {
+			if typ != t {
 				return false, nil
 			}
 		}
 		return true, nil
 	}
-	body, ok, err := l.visibleNode(ctx, x, id, s)
+	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}
 	for _, t := range tokens {
-		has, err := nodeHasLabel(ctx, x.chains, &body, id, t, &l.chain)
+		has, err := nodeHasLabel(ctx, x.chains, &labels, id, t, &l.chain)
 		if err != nil || !has {
 			return false, err
 		}
@@ -191,7 +194,8 @@ func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64,
 	if err != nil || !ok {
 		return false, err
 	}
-	has, err := nodeHasLabel(ctx, x.chains, &body, id, def.Token, &l.chain)
+	labels := body.Labels()
+	has, err := nodeHasLabel(ctx, x.chains, &labels, id, def.Token, &l.chain)
 	if err != nil || !has {
 		return false, err
 	}

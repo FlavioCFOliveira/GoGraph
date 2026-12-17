@@ -350,13 +350,26 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 	}
 	const q = `UNWIND $rows AS r MATCH (b:P) WHERE b.age = r.a RETURN count(*) AS n`
 
+	// One indexed graph per population, shared by the cases that use it: the two
+	// 20 000-node cases differ only in B, and each fixture node costs about 1.2 ms
+	// to write under -race (rmp #3597). Each case still gets a FRESH Engine, so no
+	// plan or statistics cache of an earlier case can decide its plan.
+	graphs := make(map[int]*lpg.Graph[string, float64], len(cases))
+	for _, tc := range cases {
+		if _, ok := graphs[tc.n]; !ok {
+			g := inljFixtureGraph(t, tc.n, mod)
+			mustCreateIndex(t, NewEngine(g))
+			graphs[tc.n] = g
+		}
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			keys := make([]any, tc.b)
 			for i := range keys {
 				keys[i] = int64(i % mod)
 			}
-			eng := inljFixture(t, tc.n, mod)
+			eng := NewEngine(graphs[tc.n])
 
 			beforeINLJ := indexNestedLoopBuildCount.Load()
 			beforeHJ := hashJoinBuildCount.Load()

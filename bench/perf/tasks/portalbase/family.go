@@ -21,6 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -44,6 +45,14 @@ const (
 	// the whole load on one goroutine. The value never changes what is
 	// loaded: emissions, counts and digest are those of the sequential load.
 	PropDecoders = "portalbase.decoders"
+	// PropPageCache is the page-cache arena, in bytes, of the store
+	// PortalBaseOpen opens (store.Options.PageCacheBytes): 0 (the default)
+	// selects the store-sized default of store.Options.PageCacheBytes
+	// (1.2 × the data files, at least 64 MiB, at most half the host
+	// memory); otherwise at least paged.MinPageCacheBytes, rounded down to
+	// whole pages by the engine. The memory budget stays 0 (tracked, never
+	// refused), so no budget ceiling applies.
+	PropPageCache = "portalbase.pagecache"
 	// DefaultCache is PropCache's default.
 	DefaultCache = "/Volumes/DataAUX/datasets/portalbase/raw"
 )
@@ -187,7 +196,7 @@ func Register(reg *perf.Registry) error { return RegisterWith(reg, NewKeys()) }
 func RegisterWith(reg *perf.Registry, k Keys) error {
 	f := &family{k: k}
 	types := f.types()
-	errs := make([]error, 0, 3+len(types))
+	errs := make([]error, 0, 4+len(types))
 	errs = append(errs,
 		reg.RegisterProperty(perf.ParamSpec{Name: PropCache, Kind: perf.KindString, Default: DefaultCache, NoSweep: true,
 			RequiresTask: "PortalBaseFetch", Doc: "download cache of the real Portal BASE snapshot (outside the repository)"}),
@@ -196,7 +205,10 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 			Doc: "years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025"}),
 		reg.RegisterProperty(perf.ParamSpec{Name: PropDecoders, Kind: perf.KindInt, Default: strconv.Itoa(DefaultDecoders), NoSweep: true,
 			RequiresTask: "PortalBaseFetch", Check: checkDecoders,
-			Doc: "goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load)"}))
+			Doc: "goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load)"}),
+		reg.RegisterProperty(perf.ParamSpec{Name: PropPageCache, Kind: perf.KindInt, Default: "0", NoSweep: true,
+			RequiresTask: "PortalBaseOpen", Check: checkPageCache,
+			Doc: "page-cache bytes of the store PortalBaseOpen opens (0: the store-sized default of store.Options.PageCacheBytes)"}))
 	for _, tt := range types {
 		errs = append(errs, reg.Register(tt))
 	}
@@ -239,7 +251,7 @@ var (
 	fetchPackages  = []string{"bench/perf/tasks/portalbase"}
 	ingestPackages = []string{"store/bulk", "store", "store/txn", "store/checkpoint", "graph/lpg/paged"}
 	openPackages   = []string{"store", "store/recovery", "graph/lpg/paged", "cypher"}
-	schemaPackages = []string{"cypher", "cypher/exec", "graph/index"}
+	schemaPackages = []string{"cypher", "cypher/exec", "graph/index", "graph/index/relprop"}
 )
 
 func (f *family) types() []*perf.TaskType {
@@ -653,6 +665,19 @@ func (f *family) newIngest(p perf.Params) (perf.Task, error) {
 	return t, nil
 }
 
+// checkPageCache accepts a PropPageCache value: 0, or at least
+// paged.MinPageCacheBytes.
+func checkPageCache(text string) error {
+	n, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %q is not an integer", perf.ErrInvalidValue, PropPageCache, text)
+	}
+	if n != 0 && n < paged.MinPageCacheBytes {
+		return fmt.Errorf("%w: %s: %d bytes; 0 (the engine default) or at least %d", perf.ErrInvalidValue, PropPageCache, n, paged.MinPageCacheBytes)
+	}
+	return nil
+}
+
 // propDecoders reads PropDecoders.
 func propDecoders(rc *perf.RunContext) (int, error) {
 	n, err := rc.PropInt(PropDecoders)
@@ -722,14 +747,18 @@ func ingestTxn(ctx context.Context, ds Dataset, dir string, batch, decoders int)
 // Cypher and requires exactly the ingested volumes.
 func (f *family) newOpen(perf.Params) (perf.Task, error) {
 	var (
-		st  *Store
-		dir string
-		res LoadResult
+		st    *Store
+		dir   string
+		res   LoadResult
+		cache int64
 	)
 	t := &task{}
 	t.setup = func(_ context.Context, rc *perf.RunContext) error {
 		var err error
 		if st, err = f.located(rc); err != nil {
+			return err
+		}
+		if cache, err = rc.PropInt(PropPageCache); err != nil {
 			return err
 		}
 		st.mu.Lock()
@@ -741,7 +770,9 @@ func (f *family) newOpen(perf.Params) (perf.Task, error) {
 		return st.closeOpened()
 	}
 	t.do = func(ctx context.Context, _ *perf.RunContext) (perf.Result, error) {
-		o, err := store.OpenCtx(ctx, dir, fixture.StoreOptions(nil))
+		opts := fixture.StoreOptions(nil)
+		opts.PageCacheBytes = cache
+		o, err := store.OpenCtx(ctx, dir, opts)
 		if err != nil {
 			return perf.Result{}, err
 		}

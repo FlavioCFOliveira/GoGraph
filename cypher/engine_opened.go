@@ -16,7 +16,7 @@ import "github.com/FlavioCFOliveira/GoGraph/store"
 //
 // The engine is built over the store-backed graph of the paged store: the
 // schema, the counts and the statistics are read from the store (see
-// [EngineOptions], "Store-backed engine").
+// [EngineOptions], "Paged engine").
 //
 // o must not be nil. The Engine does not own o: closing the store remains the
 // caller's job, through o.Close.

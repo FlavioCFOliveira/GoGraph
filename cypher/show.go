@@ -12,8 +12,8 @@ package cypher
 // # Read-only
 //
 // SHOW mutates nothing. Both handlers take only concurrent-safe reads on the
-// constraint registry and the index manager: no writer serialisation, no WAL,
-// no visibility barrier. They therefore run on the concurrent read path and are
+// constraint registry and the index manager: no storage transaction and no
+// lock. They therefore run on the concurrent read path and are
 // permitted on a read-only transaction (see ir.IsShow and Engine.BeginReadTx).
 //
 // # Non-divergence from db.constraints() / db.indexes()

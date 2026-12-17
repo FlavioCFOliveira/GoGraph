@@ -219,6 +219,105 @@ func (s *NodeStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, b
 	}
 }
 
+// ReadSlot copies the newest slot of node id into w and returns it decoded,
+// without its body: one optimistic copy of the slot words validated against
+// the frame's version (§1.3), the first step of [NodeStore.Read]. The body,
+// inline or in a dynamic run, is neither read nor validated, so ReadSlot
+// faults only the node page. It is the read of a test that needs the header
+// alone, such as node existence ([Visibility.NodeExists]).
+//
+// It fails with [ErrInvalidNode] for an id above [MaxNodeID], an error
+// wrapping [ErrCorrupt] for a slot that fails [DecodeNodeSlot], ctx's error,
+// and the page cache's errors. ctx is checked by the page fault, before any
+// page is read.
+func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]uint64) (NodeSlot, error) {
+	var sl NodeSlot
+	if err := s.readSlotTo(ctx, id, w, &sl); err != nil {
+		return NodeSlot{}, err
+	}
+	return sl, nil
+}
+
+// readSlotTo is [NodeStore.ReadSlot] decoding into *sl
+// ([decodeNodeSlotTo]). It has no ctx.Err check of its own: the page fault
+// checks ctx before it reads (task 3604).
+func (s *NodeStore) readSlotTo(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) error {
+	_, err := s.readSlotSection(ctx, id, w, sl)
+	return err
+}
+
+// readSlotSection is [NodeStore.readSlotTo] returning the optimistic section
+// of the copy, for [NodeStore.slotUnchangedSince].
+func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
+	page, slot, ok := NodeLocation(id)
+	if !ok {
+		return copySection{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
+	}
+	sc, err := s.io.copyWordsSection(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
+	if err != nil {
+		return copySection{}, err
+	}
+	return sc, decodeNodeSlotTo(w, sl)
+}
+
+// slotUnchangedSince reports whether the slot of node id still holds the
+// words w copied in section sc: without a copy when the node page has not
+// changed since sc ([frameIO.unchangedSince]), else by [NodeStore.slotUnchanged]
+// (another slot of the page may have changed, or the copy had no section).
+func (s *NodeStore) slotUnchangedSince(ctx context.Context, id uint64, sc copySection, w, check *[NodeSlotWords]uint64) (bool, error) {
+	if s.io.unchangedSince(sc) {
+		return true, nil
+	}
+	return s.slotUnchanged(ctx, id, w, check)
+}
+
+// slotUnchanged reports whether the slot of node id still holds the words w:
+// one optimistic copy into check compared with w, the re-copy [NodeStore.Read]
+// makes to tie a run to its slot version.
+func (s *NodeStore) slotUnchanged(ctx context.Context, id uint64, w, check *[NodeSlotWords]uint64) (bool, error) {
+	page, slot, ok := NodeLocation(id)
+	if !ok {
+		return false, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
+	}
+	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), check[:]); err != nil {
+		return false, err
+	}
+	return *check == *w, nil
+}
+
+// noLabels reports whether a body of descriptor d has an empty inline label
+// list, which the descriptor alone establishes (§8.2 labelCount).
+func noLabels(d NodeDescriptor) bool {
+	return d.LabelCount == 0 && d.Flags&BodyLabelsChain == 0
+}
+
+// versionLabels returns the label list of the version of node id whose slot is
+// sl. When inRun is false, body is the version's whole body (an inline body, an
+// undo image's copy); when inRun is true the body is in the run sl.DynRef
+// names, and only its label prefix — the body header and the label section,
+// never the dense types, properties or adjacency — is copied into buf, with
+// the run validated as [NodeStore.Read] validates it. The labels alias body or
+// buf. A version without labels reads nothing beyond its slot or image.
+func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, error) {
+	n, err := labelPrefixBytes(sl.Desc)
+	if err != nil {
+		return NodeLabels{}, err
+	}
+	if noLabels(sl.Desc) {
+		return NodeLabels{}, nil // an empty inline list: nothing to read
+	}
+	if inRun {
+		if _, err := s.dyn.readRunPrefix(ctx, nil, sl.DynRef, id, OwnerNode, int(sl.Desc.BodyBytes), n, &buf.head, buf.run[:]); err != nil {
+			return NodeLabels{}, err
+		}
+		body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
+	} else if len(body) != int(sl.Desc.BodyBytes) {
+		return NodeLabels{}, corrupt("node body length does not match its descriptor")
+	}
+	l, _, err := labelSection(sl.Desc, body[:n])
+	return l, err
+}
+
 // VersionBody returns the body of the older node version described by the
 // before-image img (an UPDATE record's image decoded with [DecodeNodeImage])
 // of node id: the image's own copy when it carries one, else the run its

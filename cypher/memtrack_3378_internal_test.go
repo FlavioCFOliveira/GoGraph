@@ -6,21 +6,20 @@ package cypher
 // admission and while executing, and the point lookup that never touches the
 // pool.
 //
-// Layer: short. The calibration and the oversubscription test are not parallel:
-// one reads the live heap, the other samples the pool.
+// Layer: short. The oversubscription test is not parallel: it samples the
+// pool. The Q073 calibration, which reads the live heap, is in
+// memtrack_3378_calibration_test.go and builds without the race detector only
+// (rmp #3597).
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
-	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -62,78 +61,6 @@ const (
 	mem3378Sort   = `MATCH (n:R) RETURN n.s AS s ORDER BY s DESC`
 	mem3378Lookup = `MATCH (n:R {k: $k}) RETURN n.k AS k, n.s AS s`
 )
-
-func liveHeap3378() int64 {
-	runtime.GC()
-	runtime.GC()
-	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
-	metrics.Read(s)
-	return int64(s[0].Value.Uint64())
-}
-
-// TestMemtrackCalibrationQ073 measures the statement's tracked bytes against the
-// live heap while the Q073 shape holds its whole aggregation: one group per
-// name variant, each with a DISTINCT collect of tax numbers (DECISION 3942 S1,
-// target band [0.5, 1.5]).
-func TestMemtrackCalibrationQ073(t *testing.T) {
-	const entities = 100_000
-	eng := mem3378Engine(t, &EngineOptions{},
-		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:Entity {nif: 'PT' + toString(500000000 + i),
-		   names: ['Name ' + toString(i %% 40000), ' NAME ' + toString((i * 7) %% 40000), 'name ' + toString((i * 13) %% 40000) + ' ']})`, entities))
-	const q = `MATCH (e:Entity)
-WHERE e.nif IS NOT NULL
-UNWIND e.names AS variant
-WITH toLower(trim(variant)) AS name, collect(DISTINCT e.nif) AS nifs
-WHERE size(nifs) >= 2
-RETURN name, nifs, size(nifs) AS holders
-ORDER BY holders DESC, name
-LIMIT $limit`
-	params := map[string]expr.Value{"limit": expr.IntegerValue(200)}
-	entry, autoParams, err := eng.parseAndAnalyse(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	params = mergeAutoParams(params, autoParams)
-	if !entry.memRetains {
-		t.Fatal("the Q073 shape is not recognised as retaining memory")
-	}
-	// Warm every cache the statement builds, so none moves the live heap while
-	// it is measured.
-	if _, err := mem3378Drain(eng.Run(context.Background(), q, params)); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, st, err := eng.memPool.Begin(context.Background(), 0, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	snap := eng.g.BeginRead()
-	defer eng.g.EndRead(snap)
-	op, _, err := eng.buildReadPhysical(ctx, entry, entry.plan, params, newNowAwareRegistry(eng.reg, time.Now()), nil, snap, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := liveHeap3378()
-	if err := op.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var row exec.Row
-	if ok, err := op.Next(&row); !ok || err != nil {
-		t.Fatalf("first row: %v, %v", ok, err)
-	}
-	live := liveHeap3378() - base
-	tracked := st.Used()
-	runtime.KeepAlive(op)
-	ratio := float64(tracked) / float64(live)
-	t.Logf("Q073 shape over %d entities: tracked %d B (grants, chunk-rounded), live %d B, ratio %.3f", entities, tracked, live, ratio)
-	if ratio < 0.5 || ratio > 1.5 {
-		t.Errorf("Q073 tracked/live = %.3f, outside [0.5, 1.5]", ratio)
-	}
-	if err := op.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // TestMemoryOversubscription_3378 runs 64 goroutines of a ~4 MB sort against a
 // 64 MiB pool: the pool never exceeds its limit, every refusal is the typed

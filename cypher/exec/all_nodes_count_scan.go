@@ -52,9 +52,9 @@ package exec
 //
 // AllNodesCountScan is NOT safe for concurrent use (the caller drives
 // Init/Next/Close from a single goroutine). The parallel walk's workers are
-// private to one Init and joined before it returns. Init reads the live-order counter,
-// which the read-path driver observes under the graph's visibility barrier, so the
-// count reflects a consistent snapshot.
+// private to one Init and joined before it returns. Init reads the count through
+// the statement's graph view, which resolves at the query's pinned snapshot, so
+// the count reflects a consistent snapshot.
 
 import (
 	"context"

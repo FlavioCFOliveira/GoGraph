@@ -2,9 +2,9 @@ package cypher
 
 // stats_build.go — the off-write-path statistics rebuild scan (tasks #2097 /
 // #2098, design docs/statistics-design.md §2). [Engine.RefreshStatistics] is the
-// single, explicit entry point: it performs one consistent O(V·labels·props) read
-// scan under the graph's read barrier, builds fresh NDV / MCV / equi-depth-
-// histogram estimators per (label, property), stamps each with the current
+// single, explicit entry point: it reads a bounded block sample of the store at
+// one pinned snapshot ([Engine.refreshPagedStatistics]), builds fresh NDV / MCV /
+// equi-depth-histogram estimators per (label, property), stamps each with the current
 // generation and the exact live label count (g0, N0), and publishes them in one
 // atomic snapshot swap. It spawns no goroutine — absence or staleness of a
 // statistic is harmless (a consumer falls back to its exact-count plan), so a
@@ -23,10 +23,9 @@ import (
 //
 // It exists because query execution used to run inside Graph.View, a non-re-entrant
 // read barrier, so the in-query caller needed an entry point that took no barrier. rmp
-// #2344 removed Graph.View, and neither entry point takes a barrier now: both scan the
-// PRESENT stored state through [Engine.scanStatsLocked], which states why an
-// approximate statistic tolerates that. It also publishes the result and resets the
-// misestimate set, as RefreshStatistics does.
+// #2344 removed Graph.View, and neither entry point takes a barrier now: both sample
+// the store at one pinned snapshot through [Engine.refreshPagedStatistics]. It also
+// publishes the result and resets the misestimate set, as RefreshStatistics does.
 func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -44,11 +43,9 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 // maintained by a background goroutine, so a caller (a maintenance task, a
 // scheduled job, or a test) drives the rebuild.
 //
-// The scan takes no barrier and pins no snapshot: it reads the PRESENT stored state
-// while writers may be mid-apply, and does not block them — see
-// [Engine.scanStatsLocked] for why an approximate statistic tolerates that, and the
-// note on the internal builder below for why wrapping it in the old lpg.Graph.View
-// would not have given the property it claimed.
+// The refresh takes no barrier and does not block writers: it reads a bounded
+// block sample of the store at one pinned snapshot, persisted before it is
+// published ([Engine.refreshPagedStatistics]).
 //
 // Statistics built here DO change plans, as of rmp #2766. The disjoint-component
 // reorder ([computeReorderSwaps]) reads them to estimate how many rows a filtered

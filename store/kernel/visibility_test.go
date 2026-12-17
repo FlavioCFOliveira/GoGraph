@@ -55,7 +55,7 @@ var (
 // sub-tree while every other group stays inline.
 const hubRels = 300
 
-func openGraph(t *testing.T) *pGraph {
+func openGraph(t testing.TB) *pGraph {
 	t.Helper()
 	g, err := paged.OpenInMemory[string, int64](t.Context(), paged.Config[string, int64]{
 		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
@@ -284,6 +284,13 @@ func observe(t *testing.T, g *pGraph, ti *tokenIDs, snap mvcc.Snapshot, universe
 		ok, err := nc.Single(ctx, snap, id)
 		if err != nil {
 			t.Fatalf("Single(%d): %v", id, err)
+		}
+		eok, err := nc.Exists(ctx, snap, id)
+		if err != nil {
+			t.Fatalf("Exists(%d): %v", id, err)
+		}
+		if eok != nodes[id] {
+			t.Fatalf("node %d: Exists %v, scan %v", id, eok, nodes[id])
 		}
 		pok, err := pc.InitNode(ctx, snap, id)
 		if err != nil {

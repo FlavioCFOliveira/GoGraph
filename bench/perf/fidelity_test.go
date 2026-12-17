@@ -239,13 +239,18 @@ func TestAutomaticNamesAreUniqueAndDisabledNamesKeepTheirMark(t *testing.T) {
 // stopped before the end of its last slot closes its virtual timeline at the
 // stop, so neither it nor its enclosing sequence reports time after it ran
 // (found by the shipped mixed/loadtest.bench: Level reported 23.63 s in a
-// 23.38 s window, one 250 ms Checkpoint slot too many).
+// 23.38 s window, one 250 ms Checkpoint slot too many). The foreground ends
+// as soon as the item's first operation has run, and the item is paced at one
+// slot a minute, so the stop lands inside its first slot however the
+// scheduler or a process stall delays either side (rmp #3593: with a 20 ms
+// Sleep at 4/s, a stall past 250 ms started a second slot, and a stall before
+// the item's first operation left no record of it).
 func TestStoppedPacedBackgroundItemEndsAtItsStop(t *testing.T) {
 	t.Parallel()
-	recs := oracleRun(t, "{ \"B\" { \"P\" Nop > : 10m : 4/s & Sleep(v: 20000) }\n")
+	recs := oracleRun(t, "{ \"B\" { \"P\" Signal > : 10m : 1/min & AwaitSignal }\n")
 	for _, name := range []string{"P", "B"} {
 		r := single(t, recs, name)
-		if r.ElapsedNs > r.WindowNs || r.ElapsedNs >= (250*time.Millisecond).Nanoseconds() {
+		if r.ElapsedNs > r.WindowNs || r.ElapsedNs >= time.Minute.Nanoseconds() {
 			t.Fatalf("%s elapsed %v window %v: the paced timeline ran past the stop", name, time.Duration(r.ElapsedNs), time.Duration(r.WindowNs))
 		}
 	}
@@ -253,12 +258,13 @@ func TestStoppedPacedBackgroundItemEndsAtItsStop(t *testing.T) {
 
 // TestPaceStartsCountOnlyOperationsThatRan is the regression test of rmp
 // #3286 (final output audit: pace_starts = count+1 in every round): a paced
-// background item whose wait for its second slot (250 ms at 4/s) is cut off
-// by the stop after the 20 ms foreground ran one operation, and records one
-// paced start, never two.
+// background item whose wait for its second slot (60 s at 1/min) is cut off
+// by the stop after it ran one operation (the foreground awaits that
+// operation, so no scheduling delay changes the count; rmp #3593), and
+// records one paced start, never two.
 func TestPaceStartsCountOnlyOperationsThatRan(t *testing.T) {
 	t.Parallel()
-	recs := oracleRun(t, "{ \"B\" { \"P\" Nop > : 10m : 4/s & Sleep(v: 20000) }\n")
+	recs := oracleRun(t, "{ \"B\" { \"P\" Signal > : 10m : 1/min & AwaitSignal }\n")
 	if p := single(t, recs, "P"); p.Count != 1 || p.PaceStarts != p.Count {
 		t.Fatalf("P count %d, pace starts %d: a slot cut off by the stop counted as a start", p.Count, p.PaceStarts)
 	}

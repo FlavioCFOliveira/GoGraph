@@ -576,7 +576,7 @@ type NodeResolver interface {
 // LazyNodeValue is an on-demand-resolving node value used exclusively on the
 // engine's non-escaping evaluation fast path (a WHERE predicate or a scalar
 // projection whose RowContext is built, evaluated once, and discarded inside
-// the query's pinned visibility barrier). Instead of eagerly copying the node's
+// one evaluation at the query's pinned snapshot). Instead of eagerly copying the node's
 // properties into a [MapValue] and boxing a full [NodeValue] per row, it carries
 // only the node ID plus a [NodeResolver] and reads each touched scalar
 // (`n.prop`, `n["lit"]`, `n:Label`) directly from storage when the evaluator
@@ -904,7 +904,7 @@ type RelationshipResolver interface {
 // relationship counterpart of [LazyNodeValue] and used on exactly the same
 // engine fast path: a WHERE predicate, a scalar projection, or an aggregation
 // pre-projection whose RowContext is built, evaluated once, and discarded
-// inside the query's pinned visibility barrier. Instead of copying the
+// within one evaluation at the query's pinned snapshot. Instead of copying the
 // relationship's properties into a [MapValue] and boxing a full
 // [RelationshipValue] per row, it carries the identity fields the engine has
 // already computed cheaply (ID, type) plus a [RelSource] and a

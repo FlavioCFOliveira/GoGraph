@@ -126,6 +126,12 @@ func auditIndexMatchesScan(t *testing.T, eng, plain *Engine, round int) {
 // kinds while the writers run, stops the writers, and requires the index to
 // equal a scan exactly; then drops them. A missed or a stale catch-up entry
 // fails the comparison.
+//
+// Commit counts, not wall-clock windows, sequence a round (rmp #3598): the
+// builds start once the writers have committed, a build pair during which no
+// write committed is dropped and run again (at most auditBuildAttempts
+// times), and the writers stop once they have committed after the builds.
+// auditDeadline only bounds a round that cannot get there.
 func TestAudit2166_CatchUpUnderConcurrentWriters(t *testing.T) {
 	t.Parallel()
 	var auditWrites atomic.Int64
@@ -190,22 +196,52 @@ func TestAudit2166_CatchUpUnderConcurrentWriters(t *testing.T) {
 				}
 			}(w)
 		}
-		time.Sleep(2 * time.Millisecond)
-		before := auditWrites.Load()
-		portAMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
-		portAMust(t, eng, "CREATE LOOKUP INDEX lk FOR ()-[r]-() ON EACH type(r)")
-		during := auditWrites.Load() - before
-		if during == 0 {
-			t.Fatalf("round %d: no write committed while the two builds ran; the catch-up was not exercised", round)
+		// A failing round stops its writers before the graph closes (the
+		// graph's cleanup was registered first, so it runs after this one).
+		stopWriters := sync.OnceFunc(func() { close(stop); wg.Wait() })
+		t.Cleanup(stopWriters)
+		auditAwaitWrites(t, &auditWrites, auditWrites.Load()+1, round, "before the builds")
+		during := int64(0)
+		for attempt := 0; during == 0; attempt++ {
+			if attempt == auditBuildAttempts {
+				t.Fatalf("round %d: no write committed while the two builds ran in %d attempts; the catch-up was not exercised", round, attempt)
+			}
+			if attempt > 0 {
+				portAMust(t, eng, "DROP INDEX tw")
+				portAMust(t, eng, "DROP INDEX lk")
+			}
+			before := auditWrites.Load()
+			portAMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
+			portAMust(t, eng, "CREATE LOOKUP INDEX lk FOR ()-[r]-() ON EACH type(r)")
+			during = auditWrites.Load() - before
 		}
 		t.Logf("round %d: %d autocommit writes committed during the two CREATE INDEX statements", round, during)
-		time.Sleep(5 * time.Millisecond)
-		close(stop)
-		wg.Wait()
+		auditAwaitWrites(t, &auditWrites, auditWrites.Load()+1, round, "after the builds")
+		stopWriters()
 
 		auditIndexMatchesScan(t, eng, plain, round)
 		portAMust(t, eng, "DROP INDEX tw")
 		portAMust(t, eng, "DROP INDEX lk")
+	}
+}
+
+// auditBuildAttempts bounds the build pairs a round runs before one has a
+// write committed during it.
+const auditBuildAttempts = 20
+
+// auditDeadline bounds each wait for the writers' commits.
+const auditDeadline = time.Minute
+
+// auditAwaitWrites waits until writes reaches want, failing t after
+// auditDeadline.
+func auditAwaitWrites(t *testing.T, writes *atomic.Int64, want int64, round int, when string) {
+	t.Helper()
+	deadline := time.Now().Add(auditDeadline)
+	for writes.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("round %d: %d of %d autocommit writes %s in %v", round, writes.Load(), want, when, auditDeadline)
+		}
+		time.Sleep(100 * time.Microsecond)
 	}
 }
 

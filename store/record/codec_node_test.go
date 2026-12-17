@@ -331,3 +331,25 @@ func TestNodeImageForms(t *testing.T) {
 		t.Fatalf("non-empty image of a free slot: %v", err)
 	}
 }
+
+// TestNodeSlotDynPaddingEveryWord checks that a dynamic-run slot with any one
+// nonzero word after its dynRef is corrupt: decodeNodeSlotTo checks those
+// words as one OR (task 3610), which must miss none of them.
+func TestNodeSlotDynPaddingEveryWord(t *testing.T) {
+	var base [NodeSlotWords]uint64
+	if err := EncodeNodeSlot(&base, Header{Stamp: 5, Flags: FlagInUse | FlagHasDyn}, NodeDescriptor{BodyBytes: 500}, nil, makeRunRef(40, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeNodeSlot(&base); err != nil {
+		t.Fatalf("valid dynamic-run slot: %v", err)
+	}
+	for i := nodeBodyWord + 1; i < NodeSlotWords; i++ {
+		for _, bit := range []uint{0, 63} {
+			w := base
+			w[i] = 1 << bit
+			if _, err := DecodeNodeSlot(&w); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("word %d bit %d set: DecodeNodeSlot = %v, want ErrCorrupt", i, bit, err)
+			}
+		}
+	}
+}

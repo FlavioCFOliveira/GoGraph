@@ -332,9 +332,9 @@ func (op *CreateNode) Next(out *Row) (bool, error) {
 	// (rmp #2358). The labels are attached BEFORE any property is written
 	// ([addNodeWith]), so the property write sees the node's full label set and
 	// reserves under exactly the constraints the new node is subject to. A
-	// violation aborts the statement and the undo log (the storage abort on the
-	// paged engine, which writes the node, its labels and its properties as one
-	// record version) removes the partially built node, so the CREATE is still
+	// violation aborts the statement, and the storage abort (the paged engine
+	// writes the node, its labels and its properties as one record version)
+	// removes the partially built node, so the CREATE is still
 	// all-or-nothing.
 	nodeKey := op.freshNodeKey()
 	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)

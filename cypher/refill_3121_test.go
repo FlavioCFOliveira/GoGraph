@@ -1,3 +1,5 @@
+//go:build !race
+
 package cypher_test
 
 // refill_3121_test.go — regression gate for rmp #3121: after a large rolled-back
@@ -23,7 +25,10 @@ package cypher_test
 // refillBytesPerNode is generous for what a committed node keeps (its key, its
 // forward and reverse entries, its label and property).
 //
-// Layer: short.
+// Layer: short, uninstrumented build only (`//go:build !race`): the gate reads
+// the live heap and draws refillMinIssued ids, about 100 s under -race on the
+// paged engine against about 1.5 s without it (rmp #3597). The Makefile's
+// test-uninstrumented phase runs it on every `make ci`.
 
 import (
 	"context"

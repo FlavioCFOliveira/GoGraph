@@ -33,14 +33,18 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"math"
+	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -101,17 +105,6 @@ const (
 	// propsKeyNames reads every key under a non-null placeholder value (keys()).
 	propsKeyNames
 )
-
-// nodeExists reports whether node id exists at the reader's current snapshot.
-func (r pagedRead) nodeExists(id uint64) (bool, error) {
-	nc := r.ps.PagedKernel().NodeCursor()
-	defer nc.Close()
-	ok, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil {
-		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-	}
-	return ok, nil
-}
 
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
@@ -235,25 +228,10 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys map[st
 // nodeProperty reads property key of node id. exists reports whether the node
 // exists at the snapshot, found whether it holds the property.
 func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, found, exists bool, err error) {
-	k := r.ps.PagedKernel()
-	pc := k.PropertyCursor()
+	pc := r.ps.PagedKernel().PropertyCursor()
 	defer pc.Close()
-	exists, err = pc.InitNode(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil || !exists {
-		if err != nil {
-			err = fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-		}
+	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
 		return pv, false, exists, err
-	}
-	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
-	if err != nil {
-		return pv, false, true, fmt.Errorf("cypher: resolve property key %q: %w", key, err)
-	}
-	if !ok {
-		return pv, false, true, nil
-	}
-	if found, err = pc.Find(tok); err != nil || !found {
-		return pv, false, true, err
 	}
 	pv, err = pc.Value()
 	if err != nil {
@@ -262,7 +240,84 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 	return pv, true, true, nil
 }
 
-// nodeHasLabel reports whether node id exists and carries label.
+// nodePropertyScalar is [pagedRead.nodeProperty] returning what
+// [lpg.ScalarOf] makes of the value. An inline int64, float64, bool, string or
+// Date is decoded in place, without the boxed [lpg.PropertyValue] that
+// heap-allocates it (rmp #3596); every other value is read boxed.
+func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
+	pc := r.ps.PagedKernel().PropertyCursor()
+	defer pc.Close()
+	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
+		return sv, false, exists, err
+	}
+	if sv, ok := inlineScalar(pc); ok {
+		return sv, true, true, nil
+	}
+	pv, err := pc.Value()
+	if err != nil {
+		return sv, false, true, fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, err)
+	}
+	return lpg.ScalarOf(pv), true, true, nil
+}
+
+// findNodeProperty positions pc on property key of node id. exists reports
+// whether the node exists at the snapshot, found whether it holds the
+// property; pc is positioned on it only when found.
+func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, id uint64, key string) (found, exists bool, err error) {
+	exists, err = pc.InitNode(r.ctx, r.ps.PagedSnapshot(), id)
+	if err != nil || !exists {
+		if err != nil {
+			err = fmt.Errorf("cypher: paged read of node %d: %w", id, err)
+		}
+		return false, exists, err
+	}
+	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
+	if err != nil {
+		return false, true, fmt.Errorf("cypher: resolve property key %q: %w", key, err)
+	}
+	if !ok {
+		return false, true, nil
+	}
+	found, err = pc.Find(tok)
+	return found, true, err
+}
+
+// inlineScalar returns what [lpg.ScalarOf] makes of the value pc is positioned
+// on, decoded in place, when it is an inline int64, float64, bool, string or
+// Date; ok is false for every other value, which the caller reads boxed. Only
+// a string allocates: its bytes alias the cursor and are copied.
+func inlineScalar(pc *kernel.PropertyCursor) (sv lpg.PropertyScalar, ok bool) {
+	switch pc.Kind() {
+	case record.KindInt64:
+		if i, isInt := pc.Int64(); isInt {
+			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropInt64, uint64(i), ""), true
+		}
+	case record.KindFloat64:
+		if f, isFloat := pc.Float64(); isFloat {
+			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropFloat64, math.Float64bits(f), ""), true
+		}
+	case record.KindBool:
+		if b, isBool := pc.Bool(); isBool {
+			var n uint64
+			if b {
+				n = 1
+			}
+			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropBool, n, ""), true
+		}
+	case record.KindString:
+		if text, isText := pc.Text(); isText {
+			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropString, 0, string(text)), true
+		}
+	case record.KindTemporal:
+		if days, isDate := pc.DateDays(); isDate {
+			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropTemporal, uint64(days), ""), true
+		}
+	}
+	return sv, false
+}
+
+// nodeHasLabel reports whether node id exists and carries label. It reads the
+// node's slot and the label section of its body only (task 3600).
 func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenLabel, label)
 	if err != nil {
@@ -273,14 +328,13 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	}
 	nc := r.ps.PagedKernel().NodeCursor()
 	defer nc.Close()
-	exists, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil || !exists {
-		if err != nil {
-			err = fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-		}
-		return false, err
+	// One slot read answers existence and the label; only the label section
+	// of the body is read, never its properties or adjacency (task 3600).
+	exists, has, err := nc.ExistsWithLabel(r.ctx, r.ps.PagedSnapshot(), id, tok)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
-	return nc.HasLabel(tok)
+	return exists && has, nil
 }
 
 // rel reads relationship relID: its stored endpoints and type, and its
@@ -432,13 +486,16 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 	return nv, exists
 }
 
-// pagedNodeExists reports whether id names a node at the snapshot, recording a
-// read failure on the view.
+// pagedNodeExists reports whether id names a node at the view's current
+// snapshot, recording a read failure on the view. It reads the node's slot and
+// version chain only, never its body (task 3580), takes no pooled cursor when
+// the newest version decides (task 3604), and calls the kernel directly, under
+// a context that is never cancelled as every [pagedRead] does: it runs once
+// per row and bound node (task 3610).
 func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
-	r := pagedReader(ps)
-	ok, err := r.nodeExists(uint64(id))
+	ok, err := ps.PagedKernel().NodeExists(context.Background(), ps.PagedSnapshot(), uint64(id))
 	if err != nil {
-		_ = r.fail(err) // recorded on the view, which fails the statement
+		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err)) // fails the statement
 		return false
 	}
 	return ok
@@ -449,7 +506,9 @@ func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
 // snapshot, and the caller then takes its row-at-a-time fallback.
 func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
 	r := pagedReader(ps)
-	pv, found, exists, err := r.nodeProperty(uint64(id), propName)
+	pc := ps.PagedKernel().PropertyCursor()
+	defer pc.Close()
+	found, exists, err := r.findNodeProperty(pc, uint64(id), propName)
 	if err != nil {
 		return false, r.fail(err)
 	}
@@ -460,30 +519,52 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 		dst.PutNull(col)
 		return true, nil
 	}
-	switch pv.Kind() {
-	case lpg.PropInt64:
-		if v, ok := pv.Int64(); ok {
-			dst.PutInt64(col, v)
-			return true, nil
-		}
-	case lpg.PropFloat64:
-		if v, ok := pv.Float64(); ok {
-			dst.PutFloat64(col, v)
-			return true, nil
-		}
-	case lpg.PropBool:
-		if v, ok := pv.Bool(); ok {
-			dst.PutBool(col, v)
-			return true, nil
-		}
-	case lpg.PropString:
-		if s, ok := pv.String(); ok {
-			dst.PutString(col, s)
-			return true, nil
-		}
+	// An inline scalar or Date is decoded in place, unboxed (rmp #3596).
+	if sv, ok := inlineScalar(pc); ok {
+		putScalar(dst, col, sv)
+		return true, nil
+	}
+	pv, err := pc.Value()
+	if err != nil {
+		return false, r.fail(fmt.Errorf("cypher: paged property %q of node %d: %w", propName, id, err))
+	}
+	if putPlainScalar(dst, col, lpg.ScalarOf(pv)) {
+		return true, nil
 	}
 	dst.PutValue(col, lpgPropToExpr(pv))
 	return true, nil
+}
+
+// putScalar writes sv, a value [inlineScalar] decoded, into dst's column col:
+// a plain scalar unboxed, a Date as the value [lpgPropToExpr] makes of it.
+func putScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) {
+	if putPlainScalar(dst, col, sv) {
+		return
+	}
+	v, _ := scalarToExpr(sv) // a Date: inlineScalar decodes no other kind
+	dst.PutValue(col, v)
+}
+
+// putPlainScalar writes sv into dst's column col unboxed and reports true when
+// sv is an int64, float64, bool or string; it writes nothing otherwise.
+func putPlainScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) bool {
+	switch sv.Kind() {
+	case lpg.PropInt64:
+		v, _ := sv.Int64()
+		dst.PutInt64(col, v)
+	case lpg.PropFloat64:
+		v, _ := sv.Float64()
+		dst.PutFloat64(col, v)
+	case lpg.PropBool:
+		v, _ := sv.Bool()
+		dst.PutBool(col, v)
+	case lpg.PropString:
+		v, _ := sv.String()
+		dst.PutString(col, v)
+	default:
+		return false
+	}
+	return true
 }
 
 // pagedRelValue is the paged buildRelationshipValueFromRow for relationship
@@ -751,14 +832,72 @@ func columnarExpandOf(op exec.Operator) (setDstAdmit func(exec.DstAdmit), col ex
 }
 
 // pagedStatementRegistry returns reg overlaid with the graph-aware startNode
-// and endNode bound to the statement's view v when v reads the paged engine,
-// and reg unchanged otherwise. The engine-wide overlay ([newGraphAwareRegistry])
-// reads a view with no snapshot, which on a store-backed graph has no paged
-// seam: it read the empty in-memory skeleton, so startNode(r).name was null
-// (FINDING 5342). Bound to the statement's view, the endpoint is materialised
-// through the paged seam at the statement's snapshot and command id, so it sees
-// the statement's own earlier writes. It costs one allocation per paged
-// statement and nothing on the in-memory engine.
+// and endNode bound to the statement's view v. The engine-wide overlay
+// ([newGraphAwareRegistry]) reads a view with no snapshot, which has no paged
+// seam, so startNode(r).name was null (FINDING 5342). Bound to the statement's
+// view, the endpoint is materialised through the paged seam at the statement's
+// snapshot and command id, so it sees the statement's own earlier writes. It
+// costs one allocation per statement build.
+//
+// When reg is the statement's [nowAwareRegistry], which hosts the statement's
+// call-site table, the overlay forwards that capability
+// ([statementGraphAwareRegistry]); without it the evaluator finds no table
+// behind the overlay and resolves, and re-evaluates, every call on every row,
+// statement constants such as date($ref) included (rmp #3596).
 func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
+	if host, ok := reg.(*nowAwareRegistry); ok {
+		return &statementGraphAwareRegistry{graphAwareRegistry: graphAwareRegistry{delegate: reg, g: v}, host: host}
+	}
 	return newGraphAwareRegistry(reg, v)
+}
+
+// statementGraphAwareRegistry is the [graphAwareRegistry] overlay of one
+// statement build over the statement's [nowAwareRegistry], forwarding the
+// evaluator's call-site host capability (see cypher/expr/callsite.go) to it.
+//
+// startNode and endNode are never memoised: the function the overlay
+// resolves for them is bound to this build's view, while the host's table
+// serves every build of the statement, and a build of a later batch reads
+// through another view. Every other function resolves through the host's
+// delegate, as it does without the overlay.
+//
+// # Concurrency
+//
+// Safe for concurrent use by the goroutines evaluating one statement, as its
+// host is: every field is written once, before the build runs.
+type statementGraphAwareRegistry struct {
+	graphAwareRegistry
+	host *nowAwareRegistry
+}
+
+// isViewBoundCall reports whether n calls a function the overlay binds to its
+// build's view: startNode or endNode, matched as [graphAwareRegistry.Resolve]
+// matches them.
+func isViewBoundCall(n *ast.FunctionInvocation) bool {
+	return len(n.Namespace) == 0 && (strings.EqualFold(n.Name, "startnode") || strings.EqualFold(n.Name, "endnode"))
+}
+
+// LoadCallSite implements the evaluator's call-site host capability.
+func (r *statementGraphAwareRegistry) LoadCallSite(key *ast.FunctionInvocation) (any, bool) {
+	if isViewBoundCall(key) {
+		return nil, false
+	}
+	return r.host.LoadCallSite(key)
+}
+
+// StoreCallSite implements the evaluator's call-site host capability. It
+// stores nothing for a view-bound call, which the evaluator then evaluates
+// unmemoised.
+func (r *statementGraphAwareRegistry) StoreCallSite(key *ast.FunctionInvocation, site any) any {
+	if isViewBoundCall(key) {
+		return nil
+	}
+	return r.host.StoreCallSite(key, site)
+}
+
+// FoldsStatementConstants implements the evaluator's call-site host capability:
+// the host's answer, as the overlay's overrides are not statement-constant
+// functions.
+func (r *statementGraphAwareRegistry) FoldsStatementConstants() bool {
+	return r.host.FoldsStatementConstants()
 }

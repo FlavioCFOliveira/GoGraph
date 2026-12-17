@@ -236,7 +236,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 			if rr.err != nil {
 				t.Fatalf("concurrent Engine.Run: %v", rr.err)
 			}
-			// After rollback the undo log removes the write; reader must see 0.
+			// After rollback the write was never published; reader must see 0.
 			if rr.count != 0 {
 				t.Errorf("reader observed %d nodes after Rollback; want 0", rr.count)
 			}

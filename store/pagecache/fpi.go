@@ -206,6 +206,7 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 	})
 	if err != nil {
 		done = true
+		buf.dropBlocks()
 		return 0, err
 	}
 	for i := range r.Changes {
@@ -220,8 +221,20 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 			l.imageBytes.add(uint64(wal.PageSize - int(b.HoleBytes))) //nolint:gosec // G115: HoleBytes < PageSize
 		}
 	}
+	buf.dropBlocks()
 	done = true
 	return lsn, nil
+}
+
+// dropBlocks clears the references the last assembly left in buf: an image
+// block aliases its arena frame and an op block the caller's op stream, and a
+// LogBuffer lives on in the pooled objects of the store that owns it. Kept,
+// they hold the arena (a Go-heap allocation in the race build) and the op
+// buffers reachable after the store is closed, for as long as the pool keeps
+// the buffer (rmp #3620). The backing array is kept for reuse.
+func (buf *LogBuffer) dropBlocks() {
+	clear(buf.blocks)
+	buf.blocks = buf.blocks[:0]
 }
 
 // StopPagerOnPanic makes a panic inside [PageLogger.LogWith] fail-stop p

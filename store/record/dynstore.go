@@ -139,6 +139,19 @@ func (s *DynStore) isRunPage(page uint64) bool {
 func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes int,
 	head *[dynHeadWords]uint64, dst []uint64,
 ) (int, error) {
+	return s.readRunPrefix(ctx, r, ref, owner, kind, payloadBytes, payloadBytes, head, dst)
+}
+
+// readRunPrefix is [DynStore.readRun] copying only the first prefixBytes
+// bytes of the payload (0 <= prefixBytes <= payloadBytes): dst must hold
+// (DynRunHeaderBytes+prefixBytes+7)/8 words. The page, the run header — owner,
+// kind and the whole payload length — and the bitmap span are validated as
+// readRun validates them; the payload beyond the prefix is neither copied nor
+// checked. It is the read of a test that needs one leading section of a body,
+// such as a node's labels ([Visibility.NodeLabels]).
+func (s *DynStore) readRunPrefix(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes, prefixBytes int,
+	head *[dynHeadWords]uint64, dst []uint64,
+) (int, error) {
 	page, unit, ok := runLocation(ref)
 	if !ok {
 		return 0, corrupt("run reference malformed")
@@ -146,7 +159,10 @@ func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, 
 	if payloadBytes > MaxRunPayloadBytes || unit+RunUnits(payloadBytes) > DynUnitsPerPage {
 		return 0, dynCorrupt(page, "run does not fit its page")
 	}
-	n := (DynRunHeaderBytes + payloadBytes + 7) / 8
+	if prefixBytes < 0 || prefixBytes > payloadBytes {
+		return 0, fmt.Errorf("%w: run prefix of %d bytes for a payload of %d", ErrInvalidConfig, prefixBytes, payloadBytes)
+	}
+	n := (DynRunHeaderBytes + prefixBytes + 7) / 8
 	if len(dst) < n {
 		return 0, fmt.Errorf("%w: run buffer of %d words for %d", ErrInvalidConfig, len(dst), n)
 	}
@@ -156,7 +172,7 @@ func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, 
 	if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindProps, page, head[:], runWord(unit), dst[:n]); err != nil {
 		return 0, err
 	}
-	_, h, err := checkRun(head, page, unit, dst[0], dst[1])
+	h, err := checkRunHeader(head, page, unit, dst[0], dst[1])
 	if err != nil {
 		return 0, err
 	}
@@ -169,18 +185,29 @@ func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, 
 // checkRun validates the page head and the run header at unit of page and
 // returns both decoded.
 func checkRun(head *[dynHeadWords]uint64, page uint64, unit int, w0, w1 uint64) (dynHead, runHeader, error) {
-	dh, err := decodeDynHead(head, page, false)
+	h, err := checkRunHeader(head, page, unit, w0, w1)
 	if err != nil {
 		return dynHead{}, runHeader{}, err
+	}
+	return dynHead{hdr: pagefile.HeaderFromWords([4]uint64(head[:4])), bm: dynBitmap(head[dynBitmapWord:])}, h, nil
+}
+
+// checkRunHeader is [checkRun] returning only the run header: the page head
+// is validated in place ([checkDynHead]), then the run header, then its unit
+// span in the bitmap, in that order. A run read that discards the decoded
+// head calls it and copies no head out (task 3604).
+func checkRunHeader(head *[dynHeadWords]uint64, page uint64, unit int, w0, w1 uint64) (runHeader, error) {
+	if err := checkDynHead(head, page); err != nil {
+		return runHeader{}, err
 	}
 	h, err := decodeRunHeader(w0, w1, unit)
 	if err != nil {
-		return dynHead{}, runHeader{}, err
+		return runHeader{}, err
 	}
-	if !dh.bm.spanIs(unit, h.units, true) {
-		return dynHead{}, runHeader{}, dynCorrupt(page, "run units not marked used")
+	if !(*dynBitmap)(head[dynBitmapWord:]).spanIs(unit, h.units, true) {
+		return runHeader{}, dynCorrupt(page, "run units not marked used")
 	}
-	return dh, h, nil
+	return h, nil
 }
 
 // runSpace is the place chosen for a new run, holding no latch: an existing

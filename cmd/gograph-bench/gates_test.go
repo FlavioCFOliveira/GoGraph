@@ -102,13 +102,29 @@ func TestCatalogueFresh(t *testing.T) {
 	}
 }
 
+// uncoveredComponent lists the component packages that no task type can
+// name truthfully, each with the reason. A coverage build of gograph-bench
+// over every shipped task family executes none of them (rmp #3592); an entry
+// leaves this list when a task type drives the package.
+var uncoveredComponent = map[string]string{
+	"graph/csr/storecsr":        "measurement gap: only the store-backed (…Store) search entry points project the paged store into a CSR, and no task type calls them; needs a workload",
+	"search/internal/storeproj": "measurement gap: runs only behind the store-backed (…Store) search entry points, which no task type calls; needs a workload",
+	"graph/index/bsi":           "measurement gap: built only by CREATE INDEX … OPTIONS {indexType: 'bsi'}, which no task type issues; needs a workload",
+	"graph/lpg/schema":          "no bench-reachable path: its only module caller is cypher/sema.CheckSchema, which no non-test code calls, and internal/sim",
+	"store/snapshot":            "legacy snapshot format, read only by internal/migrate and tooling; the paged engine never opens it and gograph-bench does not link it",
+}
+
 // excludedComponent reports whether a module-relative package path is outside
 // the coverage requirement: the doc-only root package, cypher/tck (the
-// openCypher conformance harness), and everything under internal/, cmd/,
-// bench/ and examples/. Directories holding only test files (graph/io) are
-// not packages with code and are dropped by componentPackages.
+// openCypher conformance harness), everything under internal/, cmd/, bench/
+// and examples/, and the packages of uncoveredComponent. Directories holding
+// only test files (graph/io) are not packages with code and are dropped by
+// componentPackages.
 func excludedComponent(rel string) bool {
 	if rel == "" || rel == "cypher/tck" {
+		return true
+	}
+	if _, ok := uncoveredComponent[rel]; ok {
 		return true
 	}
 	top, _, _ := strings.Cut(rel, "/")

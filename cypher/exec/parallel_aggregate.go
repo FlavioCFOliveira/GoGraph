@@ -135,8 +135,7 @@ func NewParallelCountScan(g nodeWalker, morselSize int, gov *ParallelGovernor) *
 
 // Init collects all node IDs, partitions them into morsels, and launches worker
 // goroutines that each accumulate a private count. The combine is deferred to
-// the first Next call so every worker is joined on the Next goroutine, inside
-// the engine's visibility barrier.
+// the first Next call so every worker is joined on the Next goroutine.
 func (op *ParallelCountScan) Init(ctx context.Context) error {
 	op.ctx = ctx
 	// A re-Init drops the previous buffer rather than pooling it: workers of

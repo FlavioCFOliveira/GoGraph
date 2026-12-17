@@ -301,8 +301,7 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 		}
 		// Bound the result list with the same element budget as collect()
 		// (#1294): an anchor with a very high degree would otherwise grow this
-		// list without limit, exhausting memory while the visibility barrier is
-		// held. A zero budget is the explicit opt-out (no cap).
+		// list without limit, exhausting memory. A zero budget is the explicit opt-out (no cap).
 		if pe.maxCollectItems > 0 && appended >= pe.maxCollectItems {
 			return funcs.ErrCollectItemsExceeded
 		}

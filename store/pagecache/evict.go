@@ -74,6 +74,16 @@ const (
 	// MaxWriteBackWorkers is the largest accepted write-back pool (3390 C13).
 	MaxWriteBackWorkers = 8
 
+	// refillGap is how far above the reserve a background pass refills the
+	// free list (task 3581): the evictor is woken when the free count falls
+	// below the reserve (low watermark) and refills to the reserve plus
+	// refillGap (high watermark), so one wake serves about refillGap faults
+	// instead of one (Linux kswapd low/high watermarks, mm/page_alloc.c
+	// __setup_per_zone_wmarks; PostgreSQL bgwriter, which a backend wakes only
+	// from hibernation, StrategyGetBuffer in freelist.c). One sweep batch keeps
+	// a wake below 1/32 of the faults while idling at most 64 frames.
+	refillGap = sweepBatch
+
 	// keepFreePercent, keepFreeFloor and keepFreeCap derive the default
 	// eviction reserve (Neo4j keepFree insight, MuninnPageCache.java:538-546).
 	keepFreePercent = 5
@@ -119,7 +129,9 @@ type EvictorConfig struct {
 	Pages *PageTable
 	// Reserve is the number of free frames the background evictor keeps
 	// (EvictionReserve); 0 selects [DefaultEvictionReserve]. It must not
-	// exceed max(1, NumFrames/2).
+	// exceed max(1, NumFrames/2). The evictor is woken when the free count
+	// falls below Reserve and refills to Reserve plus one sweep batch (64
+	// frames), at most max(Reserve, NumFrames/2).
 	Reserve int
 	// WriteBackWorkers is the number of background write-back goroutines; 0
 	// selects [DefaultWriteBackWorkers]. At most [MaxWriteBackWorkers].
@@ -222,7 +234,8 @@ func (p *progress) signal() {
 
 // Evictor is the page cache's CLOCK evictor and its [FrameSource] (sprint 382
 // task 3402): a striped lock-free free list of FREE frames; one background
-// evictor goroutine that keeps Reserve frames free; a bounded pool of
+// evictor goroutine that keeps Reserve frames free, woken below Reserve and
+// refilling to a high watermark above it (task 3581); a bounded pool of
 // write-back goroutines that write dirty victims through [Pager.WriteBack]
 // (WAL-before-data); and cooperative eviction of clean frames by faulting
 // goroutines, ending in [ErrCacheExhausted] after bounded laps and waits.
@@ -262,10 +275,12 @@ type Evictor struct {
 	n      uint64 // frame count
 	batch  uint64 // frames per hand claim
 
-	reserve  int64
-	lowWater int64 // per-stripe level below which a pop wakes the evictor
-	writers  int
-	label    string // pprof "store" label
+	reserve   int64
+	lowWater  int64 // free count below which the evictor is woken: the reserve
+	highWater int64 // free count a background pass refills to (task 3581)
+	stripeLow int64 // per-stripe pre-filter: ceil(lowWater/stripes)
+	writers   int
+	label     string // pprof "store" label
 
 	free freeList
 	hand paddedHand
@@ -342,7 +357,9 @@ func NewEvictor(cfg *EvictorConfig) (*Evictor, error) {
 		n:         uint64(n),
 		batch:     min(sweepBatch, uint64(n)),
 		reserve:   int64(reserve),
-		lowWater:  (int64(reserve) + int64(stripes) - 1) / int64(stripes),
+		lowWater:  int64(reserve),
+		highWater: min(int64(reserve)+refillGap, max(int64(reserve), int64(n)/2)),
+		stripeLow: (int64(reserve) + int64(stripes) - 1) / int64(stripes),
 		writers:   writers,
 		label:     storeLabel(cfg.Label),
 		wake:      make(chan struct{}, 1),
@@ -407,7 +424,7 @@ func (e *Evictor) Start(p *Pager) error {
 		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-writeback", "worker", strconv.Itoa(i), "store", e.label), e.writeBackLoop)
 	}
 	e.started.Store(true)
-	if e.free.len() < e.reserve {
+	if e.free.len() < e.lowWater {
 		e.wakeEvictor()
 	}
 	return nil
@@ -521,9 +538,7 @@ func (e *Evictor) TryAcquireFree() (uint32, bool) {
 			e.wakeEvictor()
 			return UnmappedFrame, false
 		}
-		if left < e.lowWater {
-			e.wakeEvictor()
-		}
+		e.wakeIfLow(left)
 		if !e.frames.ExclusiveTryAcquire(f) {
 			e.free.push(start, f)
 			return UnmappedFrame, false
@@ -577,9 +592,7 @@ func (e *Evictor) popLatched(ctx context.Context) (uint32, bool, error) {
 		if !ok {
 			return UnmappedFrame, false, nil
 		}
-		if left < e.lowWater {
-			e.wakeEvictor()
-		}
+		e.wakeIfLow(left)
 		if err := e.frames.ExclusiveAcquire(ctx, f); err != nil {
 			e.free.push(start, f)
 			return UnmappedFrame, false, err
@@ -598,6 +611,20 @@ func (e *Evictor) popLatched(ctx context.Context) (uint32, bool, error) {
 func (e *Evictor) isFreeFrame(f uint32) bool {
 	s := e.frames.state[f].Load()
 	return s&frameStateMask == freeState && s&bitDirty == 0 && e.frames.Binding(f) == Unbound
+}
+
+// wakeIfLow wakes the evictor when a pop left its stripe with left frames and
+// the free list as a whole is below the low watermark (task 3581). The stripe
+// test is a pre-filter that keeps the fast path at one comparison while the
+// list is well stocked; the global sum then decides, so a stripe that is
+// short while the others are full does not wake the evictor. A wake missed
+// because the popped stripe was above the pre-filter is made up by a later
+// pop from a shorter stripe, and at worst by AcquireFree or TryAcquireFree,
+// which wake on an empty list.
+func (e *Evictor) wakeIfLow(left int64) {
+	if left < e.stripeLow && e.free.len() < e.lowWater {
+		e.wakeEvictor()
+	}
 }
 
 // wakeEvictor raises the evictor's level signal. The wanted flag is set by
@@ -734,18 +761,16 @@ func (e *Evictor) run(ctx context.Context) {
 	}
 }
 
-// pass sweeps the clock until the free list holds Reserve frames, evictorLaps
-// laps were examined, or the write-back queue is full. Clean victims go to the
+// pass sweeps the clock until the free list holds highWater frames (Reserve
+// plus refillGap, task 3581), evictorLaps laps were examined, or the
+// write-back queue is full. Clean victims go to the
 // free list; dirty victims to the write-back queue. It ends by publishing
 // whether it stalled and signalling waiting faulters.
 func (e *Evictor) pass(ctx context.Context) {
 	e.stats.passes.Add(1)
-	var (
-		freed uint64
-		rr    uint32
-	)
+	var freed uint64
 	limit := evictorLaps * e.n
-	for examined := uint64(0); examined < limit && e.free.len() < e.reserve; examined += e.batch {
+	for examined := uint64(0); examined < limit && e.free.len() < e.highWater; examined += e.batch {
 		if ctx.Err() != nil {
 			return
 		}
@@ -757,8 +782,10 @@ func (e *Evictor) pass(ctx context.Context) {
 			switch e.sweepFrame(f) {
 			case sweepEvicted:
 				e.frames.ExclusiveRelease(f)
-				e.free.push(rr, f)
-				rr++
+				// Stripe f: consecutive frames spread evenly over the
+				// stripes, so no stripe sits below the wake pre-filter
+				// while the list as a whole is stocked.
+				e.free.push(f, f)
 				batchFreed++
 			case sweepDirty:
 				if !full && !e.schedule(f) {
@@ -873,7 +900,7 @@ func (e *Evictor) writeBack(ctx context.Context, f uint32) {
 		e.stats.wbErrors.Add(1)
 	}
 	e.inflight.Add(-1)
-	if e.free.len() < e.reserve {
+	if e.free.len() < e.lowWater {
 		e.wakeEvictor()
 	}
 	e.signalProgress()

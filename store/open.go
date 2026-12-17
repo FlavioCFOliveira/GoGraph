@@ -62,12 +62,23 @@ type Options[N comparable, W any] struct {
 	// (16 KiB, fixed by the storage format, D15b); any other value is refused.
 	PageSize int
 	// PageCacheBytes is the page-cache arena in bytes, fixed at open and
-	// rounded down to whole pages: 0 selects paged.DefaultPageCacheBytes
-	// (64 MiB); at least paged.MinPageCacheBytes (64 pages).
+	// rounded down to whole pages; at least paged.MinPageCacheBytes (64
+	// pages). A non-zero value is used as given. 0 sizes the arena to the
+	// store at open (task 3602): 1.2 × the total size of the data files
+	// (pages/*.bin), at least paged.DefaultPageCacheBytes (64 MiB), at most
+	// a ceiling — (MemoryBudgetBytes − WALBufferBytes) / 2 when a budget is
+	// set, otherwise half of the smaller of physical RAM and the cgroup
+	// memory limit, or 64 MiB when neither can be read. A ceiling below
+	// 64 MiB wins over that floor. The arena is an anonymous mapping whose
+	// frames become resident only as pages are read into them, and it is
+	// not resized while the store is open: a store that grows keeps its
+	// size until it is reopened.
 	PageCacheBytes int64
 	// MemoryBudgetBytes is the one memory budget in bytes (D17a): 0 tracks
 	// without refusing; otherwise it must exceed PageCacheBytes by at least
 	// WALBufferBytes. The remainder serves query memory and RAM metadata.
+	// With PageCacheBytes 0 it caps the store-sized arena (see
+	// PageCacheBytes).
 	MemoryBudgetBytes int64
 	// EvictionReserve is the number of free page frames the background
 	// evictor keeps: 0 selects pagecache.DefaultEvictionReserve (5 % of the

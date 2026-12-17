@@ -379,6 +379,11 @@ func injected(rc *perf.RunContext) error {
 func Register(reg *perf.Registry) error {
 	f := &family{key: perf.NewStateKey[*state]("lpgmvcc.graph")}
 	pkgs := []string{"graph/lpg", "graph/mvcc"}
+	// The single-key operations also name the paged-engine record store they
+	// read and write, and the undo store when they overwrite or roll back
+	// records in place (measured per task with a coverage build, rmp #3592).
+	recordPkgs := []string{"graph/lpg", "graph/mvcc", "store/record"}
+	undoPkgs := []string{"graph/lpg", "graph/mvcc", "store/record", "store/undo"}
 	// mvcc.ErrNoUndoStream is the paged engine's typed backpressure when more
 	// transactions write at once than it has undo streams (paged.Options.
 	// Streams, default 256; sprint decision D560: retryable): at 1024 workers
@@ -407,11 +412,11 @@ func Register(reg *perf.Registry) error {
 		check      func(perf.Params) error
 		fn         func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)
 	}{
-		{"NodeCreate", "node", pkgs, 1, checkNodeCreate, f.nodeCreate},
-		{"EdgeCreate", "edge", pkgs, 0, nil, f.edgeCreate},
-		{"PropSet", "write", pkgs, 0, nil, f.propSet},
-		{"LabelAddRemove", "write", pkgs, 0, nil, f.labelAddRemove},
-		{"CommitAbortMix", "tx", pkgs, 0, nil, f.commitAbort},
+		{"NodeCreate", "node", recordPkgs, 1, checkNodeCreate, f.nodeCreate},
+		{"EdgeCreate", "edge", recordPkgs, 0, nil, f.edgeCreate},
+		{"PropSet", "write", recordPkgs, 0, nil, f.propSet},
+		{"LabelAddRemove", "write", undoPkgs, 0, nil, f.labelAddRemove},
+		{"CommitAbortMix", "tx", undoPkgs, 0, nil, f.commitAbort},
 		{"SchemaValidatedWrite", "write", []string{"graph/lpg", "graph/lpg/paged", "store/index", "graph/mvcc"}, 0, nil, f.schemaWrite},
 	} {
 		errs = append(errs, reg.Register(&perf.TaskType{
@@ -420,7 +425,7 @@ func Register(reg *perf.Registry) error {
 		}))
 	}
 	errs = append(errs,
-		reg.Register(&perf.TaskType{Name: "PropGet", Unit: "read", Packages: pkgs, Params: []perf.ParamSpec{keysParam}, New: f.newPropGet}),
+		reg.Register(&perf.TaskType{Name: "PropGet", Unit: "read", Packages: recordPkgs, Params: []perf.ParamSpec{keysParam}, New: f.newPropGet}),
 		reg.Register(&perf.TaskType{Name: "MVCCChurn", Unit: "write", Packages: pkgs, Params: []perf.ParamSpec{nParam}, New: f.newChurn}),
 		reg.Register(&perf.TaskType{Name: "SnapshotPin", Unit: "node", Packages: pkgs, Params: []perf.ParamSpec{nParam}, New: f.newPin}),
 		reg.Register(&perf.TaskType{

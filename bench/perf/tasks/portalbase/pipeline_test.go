@@ -1,9 +1,7 @@
 package portalbase
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/goleak"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"go.uber.org/goleak"
 )
 
 // decoderCounts are the PropDecoders values the identity tests compare with
@@ -119,26 +118,6 @@ func requireSameFiles(t *testing.T, a, b string) {
 	if fa != fb {
 		t.Errorf("logical content differs: sequential %016x, pipelined %016x", fa, fb)
 	}
-}
-
-// withoutCreatedAt returns the JSON body of a snapshot manifest without its
-// creation time, the one field two publications of one graph differ in (the
-// checksum trailer after the body covers it, so it is dropped too).
-func withoutCreatedAt(t *testing.T, b []byte) []byte {
-	t.Helper()
-	var m map[string]any
-	if err := json.NewDecoder(bytes.NewReader(b)).Decode(&m); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := m["created_at"]; !ok {
-		t.Fatal("manifest without created_at")
-	}
-	delete(m, "created_at")
-	out, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out
 }
 
 // failingSink fails the write number at and cancels cancel (when set) at the

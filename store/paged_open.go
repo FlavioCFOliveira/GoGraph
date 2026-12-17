@@ -208,6 +208,9 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // of popts takes the value of opts, and a field set to different non-zero
 // values in both is refused. The merged options are validated before
 // anything is read or written (an error wrapping paged.ErrInvalidOptions).
+// When PageCacheBytes is zero in both, the page cache is sized to the store
+// after the format gate, as [Options.PageCacheBytes] documents, and the
+// options are validated again with that size.
 // The Weight field is set from opts.WeightCodec and the weight copy choice.
 // Of the other fields of opts, Codec, WeightCodec and MaxTxnOps apply.
 //
@@ -268,7 +271,8 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if opts.Codec == nil {
 		return nil, fmt.Errorf("store: open %q: nil codec", dir)
 	}
-	po, err := pagedOptions(&opts, popts)
+	host := readHostMemory()
+	po, sized, err := pagedOptions(&opts, popts, host)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", dir, err)
 	}
@@ -298,6 +302,18 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		}
 		if err := createPaged(ctx, dir, weight); err != nil {
 			return nil, err
+		}
+	}
+	if sized {
+		// Task 3602: the default arena is sized to the store just gated
+		// (and possibly just created), fixed for the life of the open.
+		data, err := dataPageBytes(dir)
+		if err != nil {
+			return nil, err
+		}
+		po.PageCacheBytes = defaultPageCacheBytes(data, &po, host)
+		if err := po.Validate(); err != nil {
+			return nil, fmt.Errorf("store: open %q: %w", dir, err)
 		}
 	}
 	po.Weight = &weight

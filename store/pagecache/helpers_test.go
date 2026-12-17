@@ -175,7 +175,7 @@ type cache struct {
 // newCache builds arena, frame table, page table, evictor and pager, and
 // registers their Close in the store's order (§15.8): evictor, pager, frame
 // table, page table, arena.
-func newCache(t *testing.T, o cacheOpts) *cache {
+func newCache(t testing.TB, o cacheOpts) *cache {
 	t.Helper()
 	if o.frames == 0 {
 		o.frames = 16

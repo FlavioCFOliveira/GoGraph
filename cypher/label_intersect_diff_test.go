@@ -341,9 +341,13 @@ func TestLabelIntersect_StaleBitmapAndRelabelling(t *testing.T) {
 //
 // Not parallel: it keeps a counter across rapid iterations.
 func TestLabelIntersect_Rapid(t *testing.T) {
-	// The population must clear rangeSeekMinLabelPopulation for nothing to decline
-	// on the population floor.
-	const pop = 1200
+	// The fixture is periodic in i with period 30 (i%10 for A, (i/3)%10 for B), so
+	// any multiple of 30 holds the same membership pattern, scaled: 300 is ten
+	// periods, as the 1 200 this test used until rmp #3597 was forty. The cut is
+	// because each node costs about 0.3 ms to write under -race. The intersection gate has no population floor (it
+	// declines only an empty smallest label, label_intersect_plan.go), and the
+	// fired counter below still proves the path ran.
+	const pop = 300
 
 	fired := 0
 	rapid.Check(t, func(rt *rapid.T) {

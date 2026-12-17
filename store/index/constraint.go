@@ -623,8 +623,9 @@ func (c *Constraints) checkNode(ctx context.Context, cat *constraintCatalog, sc 
 		block []byte
 		read  bool
 	)
+	labels := body.Labels()
 	for _, token := range cat.checkTokens[EntityNode-1] {
-		has, err := nodeHasLabel(ctx, x.chains, &body, id, token, &l.chain)
+		has, err := nodeHasLabel(ctx, x.chains, &labels, id, token, &l.chain)
 		if err != nil {
 			return err
 		}
