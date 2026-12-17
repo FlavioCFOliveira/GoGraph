@@ -740,6 +740,16 @@ GoGraph is not built in a vacuum. At every moment of analysis, exploration, and 
 
 When analysing an existing problem, a new feature, or the refactoring of an existing feature, do not invent a solution entirely from scratch. Build primarily on the knowledge already held about the subject and, wherever possible, on the knowledge, engineering, architecture, and approach of an open-source project that already solves the problem, as a whole or in part. Copying and studying those projects is authorised. They are only the starting point: GoGraph is never bound to the source code, and it is GoGraph that must benefit from the code of other projects.
 
+### When to consult the references
+
+**Whenever the work needs it, consult the reference projects listed below and either copy their solution directly or study it and implement it directly in GoGraph.** This is mandatory, not optional, in at least these situations:
+
+- **Fixing a bug** — check how the reference projects handle the same case, and whether they already fixed the same defect; read their fix and their regression test.
+- **Validating behaviour** — when the correct behaviour is in doubt, compare with what the reference implementations actually do in their source code. The openCypher specification and the TCK still decide Cypher semantics (see [Primary references](#primary-references)).
+- **Designing an algorithm or data structure** — start from the implementations in the reference projects, never from a blank page.
+
+Copy directly when the licence allows it (see [Copying open-source code](#copying-open-source-code)); otherwise take the insight and implement it in Go. Record which project, version or commit, and file you consulted, as [How prior art feeds decisions](#how-prior-art-feeds-decisions) requires.
+
 ### Primary references
 
 | Project | Reference for |
