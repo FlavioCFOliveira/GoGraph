@@ -142,6 +142,15 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 # soft / 240 s hard, plus the documented internal/sim override in
 # docs/test-layers.md — and is deliberately untouched here.
 #
+# MEASURED AGAIN on 2026-12-17 (rmp #3597; Apple M4, 10 cores, go1.27.5, the
+# cypher test binary prebuilt with -race and run standalone with
+# GOGRAPH_PARALLEL_SUITE=1, graph data on the RAM drive): since every test runs
+# on the paged engine, cypher no longer fits the figures above. At 632263ff it
+# took 5004 s (83 min); with the rmp #3597 test cuts it takes 3201 s (53 min),
+# still above this 30m timeout and above its own 420 s cost ceiling below. The
+# paged write path costs about 41x more under -race than without it (300 us
+# against 7 us per write); the same package takes 112 s without -race.
+#
 # Overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the same measurements.
 SHORT_TIMEOUT ?= 30m

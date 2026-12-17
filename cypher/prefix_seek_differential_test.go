@@ -607,9 +607,13 @@ const pfxRapidAlphabet = "abc"
 // Not parallel: it keeps a counter across rapid iterations to prove the property
 // was not vacuous (that the seek did fire for some inputs).
 func TestPrefixSeekRapid(t *testing.T) {
-	// The population must clear rangeSeekMinLabelPopulation for the seek to be
-	// reachable at all, so each iteration seeds this many nodes.
-	const pop = 1100
+	// The population must clear rangeSeekMinLabelPopulation (64) for the seek to
+	// be reachable at all, so each iteration seeds this many nodes. 200 clears it
+	// threefold; it was 1 100 until rmp #3597 cut it, because each node costs about
+	// 0.3 ms per write under -race. Over a 3-letter alphabet and values of up to 6
+	// letters, 200 values still give every prefix of up to 4 letters a non-trivial
+	// chance of selecting a proper, non-empty subset.
+	const pop = 200
 
 	fired := 0
 	rapid.Check(t, func(rt *rapid.T) {

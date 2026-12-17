@@ -280,16 +280,22 @@ func TestParallelScanProject_DeterministicResult(t *testing.T) {
 // the per-worker buildOpts isolation (#1682 must-fix #1): without a per-worker
 // nodeResolver, two workers writing bopts.nodeResolver concurrently would trip
 // the detector. The result is validated against the serial path.
+//
+// n is 16 morsels of exec.DefaultMorselSize, so the morsels outnumber the workers
+// on a 10-core host and every worker builds its own subtree. It was 60 000 until
+// rmp #3597: each fixture node costs about 1.2 ms to write under -race, and with
+// the per-worker copy replaced by one shared copy (an -overlay mutation of
+// api.go) the detector still reported the race at this size.
 func TestParallelScanProject_RaceLazyPredicate(t *testing.T) {
-	const n = 60_000
+	const n = 16 * 1024
 	g := buildPSTestGraph(t, n)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
 
 	// Non-property scalar item (n.v + 0) keeps this large-graph race case on the
 	// parallel path; a pure-property + simple-predicate shape now routes to the
-	// columnar chain (#2065).
-	const q = `MATCH (n) WHERE n.v >= 30000 RETURN n.v + 0 AS v`
+	// columnar chain (#2065). The predicate keeps the upper half of v.
+	q := fmt.Sprintf(`MATCH (n) WHERE n.v >= %d RETURN n.v + 0 AS v`, n/2)
 	before := parallelScanProjectBuildCount.Load()
 	gotOn := drainSortedPS(t, on, q)
 	if parallelScanProjectBuildCount.Load() == before {
@@ -297,8 +303,8 @@ func TestParallelScanProject_RaceLazyPredicate(t *testing.T) {
 	}
 	gotOff := drainSortedPS(t, off, q)
 	assertEqualRows(t, q, gotOn, gotOff)
-	if len(gotOn) != n-30000 {
-		t.Fatalf("filtered count = %d, want %d", len(gotOn), n-30000)
+	if len(gotOn) != n-n/2 {
+		t.Fatalf("filtered count = %d, want %d", len(gotOn), n-n/2)
 	}
 }
 
