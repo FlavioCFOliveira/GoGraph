@@ -96,14 +96,14 @@ Every package over the soft budget is listed, with its measured cost and the
 reason. The reason is the same for all of them and it is measured, not asserted:
 **the race detector**, whose per-package amplification is what puts them over.
 Under coverage instrumentation only `internal/sim` exceeds 60 s at all. The
-eleven unmarked rows are the 2026-08-25 in-suite run; the marked row is a later,
-standalone addition explained under the table. Rows that name `examples/` are
+unmarked rows are the 2026-08-25 in-suite run; the marked rows are later
+measurements explained under the table. Rows that name `examples/` are
 dated measurements: that tree was removed from the module in `678ffd0e`.
 
 | Package | `-race` | no `-race` | Amplification |
 |---|---|---|---|
 | `internal/sim` | 565.8 s | 103.9 s | 5.4× |
-| `cypher` | 321.7 s | 54.4 s | 5.9× |
+| `cypher` § | 321.7 s → **1,486.9 s** | 54.4 s → **95.7 s** | 5.9× → **15.5×** |
 | `cypher/exec` ‡‡ | 177.8 s → **18.1 s** | 3.0 s → **1.3 s** | 58.4× → **13.6×** |
 | `bench/audit352` † | 180.6 s | 50.1 s | 3.6× |
 | `examples/26_social_scale_bench` | 167.8 s | 20.5 s | 8.2× |
@@ -123,6 +123,21 @@ the one whose breach is invisible in this table, because the figure shown for it
 is standalone: its in-suite cost is recorded in the footnote. The other nine
 **warn and pass**: they are over the soft budget, which is what a soft budget is
 for.
+
+§ **`cypher`: re-measured on 2026-12-17, standalone (rmp #3597).** Since every
+test runs on the paged engine, the 2026-08-25 in-suite figures no longer describe
+the package. Measured at HEAD `e4535f09` (Apple M4, 10 cores, go1.27.5): the test
+binary prebuilt with `go test -race -c`, run alone with `GOGRAPH_PARALLEL_SUITE=1`,
+`-test.count=1` and its graph data on the RAM drive, so no compile ran inside the
+window. Under `-race`: **1,486.9 s** wall, PASS, load average 3.19 before / 9.51
+after (the binary's own parallel phase), max RSS 15.7 GB, peak memory footprint
+51.6 GB. Without `-race`, same procedure: **95.7 s**, PASS, load average 1.96
+before / 5.36 after. A second `-race` run of the same commit, 1,531.4 s and PASS,
+recorded no load average and is cited only (see "The override rule"). These are
+standalone figures and therefore **lower bounds** on the in-suite cost. The
+package took 5,004 s under `-race` at `632263ff` and 3,201 s after the rmp #3597
+test cuts; the rest of the fall came from engine fixes (the B+tree per-word
+atomic copy loops, the store-close release of rmp #3620).
 
 † `bench/audit352` did not exist on 2026-08-25 and its two figures were measured
 **standalone**, not in-suite, on 2026-08-29 on the rmp #2645 tree (the commit this
@@ -414,7 +429,7 @@ this document × 1.25, rounded up to the whole minute.
 | Package | Worst in-suite | × 1.25 | Ceiling |
 |---|---|---|---|
 | `internal/sim` | 602.9 s | 753.6 s | **780 s** |
-| `cypher` | 321.7 s | 402.1 s | **420 s** |
+| `cypher` § | 1,486.9 s | 1,858.6 s | **1,860 s** |
 | `bench/audit352` | 328.7 s | 410.9 s | **420 s** |
 
 There is deliberately **no `cypher/exec` entry**, though it breached the ceiling
@@ -432,10 +447,22 @@ spread** — and twice more at 600.7 s and 601.7 s, both of which were
 on the real cost. A ceiling fitted to whichever run happened to be measured
 would false-red on a busier day; 780 s leaves **29 %** headroom over the worst of
 them while still tripping on a genuine 25 % cost regression, and stays far clear
-of `SHORT_TIMEOUT` (30 m).
+of `SHORT_TIMEOUT` (75 m).
 
-The `cypher` figure was **re-derived when its second observation arrived**, which
-is what the single-observation caveat was for. Two in-suite runs on 2026-08-25,
+§ **The `cypher` entry is derived from a STANDALONE figure, explicitly (rmp
+#3597).** The rule reads in-suite figures, and none exists for the package on the
+paged engine: obtaining one requires a complete `make ci` run. The entry
+therefore applies the rule to the load-qualified standalone measurement of
+2026-12-17 at `e4535f09`, 1,486.9 s × 1.25 = 1,858.6 s → **1,860 s**, and a
+standalone figure is a lower bound on the in-suite one. The second standalone run
+of the same commit (1,531.4 s) recorded no load average, so by the paragraph
+above it is cited, not used; it sits 18 % under the ceiling. The first in-suite
+`make ci` measurement replaces this figure under the rule, exactly as the
+`bench/audit352` entry was corrected when its in-suite figures arrived.
+
+Before 2026-12-17 the `cypher` entry was 420 s, from 321.7 s. That figure was
+**re-derived when its second observation arrived**, which is what the
+single-observation caveat was for. Two in-suite runs on 2026-08-25,
 both with load recorded, gave **276.4 s and 321.7 s** — a **16 %** swing, against
 `internal/sim`'s **0.3 %** (564.0 s and 565.8 s) across the same pair. Mid-sized
 packages vary far more run to run than the big one does, because their co-tenancy
@@ -454,9 +481,9 @@ global ceiling for the reason the `Makefile` comment gives: an accommodation has
 to stay visible per package, or it silently starts covering the next package to
 drift over.
 
-Two things about this entry are worth keeping in view. First, **420 s is not
-`cypher`'s 420 s** — the two ceilings coincide by arithmetic, not by kinship, and
-neither constrains the other. Second, the package is a *purpose-built audit
+Two things about this entry are worth keeping in view. First, it coincided with
+`cypher`'s former 420 s by arithmetic, not by kinship; neither ceiling ever
+constrained the other, and `cypher`'s is 1,860 s since 2026-12-17. Second, the package is a *purpose-built audit
 harness*, so a cost regression in it is a regression in an instrument rather than
 in the module; the right response to it drifting again is to gate more sweeps to
 the soak layer, as #2652 and #2667 already did, not to raise this number.
@@ -784,7 +811,7 @@ budget the suite is expected to approach.
 
 | Variable | Default | Applied by |
 |---|---|---|
-| `SHORT_TIMEOUT` | `30m` | `test-short`, `test-short-timings`, `race` |
+| `SHORT_TIMEOUT` | `75m` | `test-short`, `test-short-timings`, `race` |
 | `SOAK_TIMEOUT` | `4h` | `test-soak` |
 | `NIGHTLY_TIMEOUT` | `12h` | `test-nightly` |
 | `NIGHTLY_CI_TIMEOUT` | `4h` | `test-nightly-ci` |
@@ -798,12 +825,12 @@ until 2026-09-15 and is now run deliberately, via `make cover-gate`.
 separate concern with its own instrument, `scripts/pkg_time_budget.sh`, which
 `test-short` pipes through on every run (60 s soft, 240 s hard, plus the two
 measured overrides above). Raising a timeout must never be read as raising that
-budget: a 30 m timeout catches a package that HUNG, the budget catches one that
+budget: a 75 m timeout catches a package that HUNG, the budget catches one that
 merely grew.
 
 #### The short layer: `SHORT_TIMEOUT` (rmp #2584)
 
-`SHORT_TIMEOUT` defaults to **30m**. Before it existed, `test-short` passed no
+`SHORT_TIMEOUT` defaults to **75m** (30m until 2026-12-17). Before it existed, `test-short` passed no
 `-timeout` at all, so Go's 600 s default applied and two packages ran close
 enough to it that ordinary machine load turned a green gate red.
 
@@ -826,12 +853,17 @@ apportioning the cost would make a 600 s ceiling survive it.
 `CI_STAGES` — but it runs the same corpus under the same detector, so it has the
 same exposure.
 
-**Why 30m.** It is **3.05×** the slowest package measured that actually
-completed (`cypher`, 589.5 s) and **1.5×** the `-timeout=20m` that
-`scripts/cover_gate.sh` applies to its own instrumented run. That margin is what makes a machine
+**Why 75m (rmp #3597, 2026-12-17).** The value was 30m: **3.05×** the slowest
+package measured that actually completed (`cypher`, 589.5 s) and **1.5×** the
+`-timeout=20m` that `scripts/cover_gate.sh` applies to its own instrumented run.
+On the paged engine `cypher` takes **1,486.9 s** under `-race`, standalone (§ under
+"The known exceptions"), so 30m left it 1.21× of headroom and a lower bound at
+that. 75m restores the same ratio — **3.03×** that figure — and is **2.4×**
+`cypher`'s 1,860 s cost ceiling, so the per-package budget, not the timeout,
+fires first on a package that merely grew. That margin is what makes a machine
 under sustained competing load reach the same verdict as an idle one, while
 still failing a genuinely hung package in bounded time. Check growth against
-the measurements above: a package approaching 30m is a cost regression to
+the measurements above: a package approaching 75m is a cost regression to
 investigate, not a reason to raise the value.
 
 #### The deferred layers: `SOAK_TIMEOUT`, `NIGHTLY_TIMEOUT`, `NIGHTLY_CI_TIMEOUT`

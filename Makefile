@@ -129,31 +129,32 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 #
 # It is therefore a HEADROOM problem, not an attribution problem. The value is
 # chosen so the timeout is NOT the binding constraint — a backstop against a
-# genuinely hung package, never a budget the suite is expected to approach:
-# 30m is 3.05x the slowest package measured that actually completed (cypher,
-# 589.5 s) and 1.5x the `-timeout=20m` that scripts/cover_gate.sh applies to its
-# own instrumented run, so a machine under sustained competing load reaches the
-# same verdict as an idle one. (That coverage run was a member of `make ci` until
-# 2026-09-15; it is now invoked deliberately via `make cover-gate`, and the 20m
-# figure is quoted here only as the calibrated comparison it always was.)
+# genuinely hung package, never a budget the suite is expected to approach.
+# It was 30m: 3.05x the slowest package measured that actually completed
+# (cypher, 589.5 s) and 1.5x the `-timeout=20m` that scripts/cover_gate.sh
+# applies to its own instrumented run, so a machine under sustained competing
+# load reaches the same verdict as an idle one. (That coverage run was a member
+# of `make ci` until 2026-09-15; it is now invoked deliberately via
+# `make cover-gate`, and the 20m figure is quoted here only as the calibrated
+# comparison it always was.)
 #
 # This is not a relaxation of the per-package COST budget. That budget is a
 # separate concern with its own instrument — `make test-short-timings`, 60 s
 # soft / 240 s hard, plus the documented internal/sim override in
 # docs/test-layers.md — and is deliberately untouched here.
 #
-# MEASURED AGAIN on 2026-12-17 (rmp #3597; Apple M4, 10 cores, go1.27.5, the
-# cypher test binary prebuilt with -race and run standalone with
-# GOGRAPH_PARALLEL_SUITE=1, graph data on the RAM drive): since every test runs
-# on the paged engine, cypher no longer fits the figures above. At 632263ff it
-# took 5004 s (83 min); with the rmp #3597 test cuts it takes 3201 s (53 min),
-# still above this 30m timeout and above its own 420 s cost ceiling below. The
-# paged write path costs about 41x more under -race than without it (300 us
-# against 7 us per write); the same package takes 112 s without -race.
+# 75m since 2026-12-17 (rmp #3597). On the paged engine cypher no longer fits
+# the figures above: at e4535f09, its test binary prebuilt with -race and run
+# standalone with GOGRAPH_PARALLEL_SUITE=1 (Apple M4, 10 cores, go1.27.5, graph
+# data on the RAM drive, load 3.19 before / 9.51 after) took 1486.9 s and
+# passed; 95.7 s without -race. 30m left that 1.21x of headroom, and a
+# standalone figure is a lower bound on the in-suite one. 75m is 3.03x it, the
+# same ratio as before, and 2.4x cypher's 1860 s cost ceiling below, so the
+# cost gate, not the timeout, fires first on a package that merely grew.
 #
 # Overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the same measurements.
-SHORT_TIMEOUT ?= 30m
+SHORT_TIMEOUT ?= 75m
 
 # Per-package short-layer COST budget, enforced on the routine gate by
 # scripts/pkg_time_budget.sh, which `test-short` pipes its output through
@@ -173,7 +174,7 @@ HARD_BUDGET ?= 240
 # package in docs/test-layers.md, times 1.25, rounded up to the whole minute.
 #
 #   internal/sim    602.9s x 1.25 = 753.6 -> 780
-#   cypher          321.7s x 1.25 = 402.1 -> 420
+#   cypher         1486.9s x 1.25 = 1858.6 -> 1860  (standalone, see below)
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
 # Worst-observed, not last-measured: internal/sim has been recorded in-suite at
@@ -181,9 +182,18 @@ HARD_BUDGET ?= 240
 # ceiling fitted to the run that happened to be measured would false-red on a
 # busier day. 780s leaves 29% headroom over the worst of them while still
 # tripping on a genuine 25% cost regression, and stays far clear of
-# SHORT_TIMEOUT (30m).
+# SHORT_TIMEOUT (75m).
 #
-# The cypher figure was re-derived when its second observation arrived, exactly as
+# The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
+# #3597): no in-suite figure exists for the package on the paged engine, and
+# obtaining one needs a complete `make ci` run. 1486.9 s is the load-qualified
+# standalone run of 2026-12-17 at e4535f09; a second run of the same commit,
+# 1531.4 s, recorded no load average and is cited only. A standalone figure is a
+# lower bound on the in-suite one, so the first in-suite measurement replaces it.
+# docs/test-layers.md carries the measurements.
+#
+# Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was
+# re-derived when its second observation arrived, exactly as
 # the single-observation caveat required: two in-suite runs the same day, both
 # with load recorded, gave 276.4s and 321.7s — a 16% swing, against internal/sim
 # 0.3% across the same pair. Mid-sized packages vary far more run to run than the
@@ -197,7 +207,7 @@ HARD_BUDGET ?= 240
 # with load recorded in docs/test-layers.md — gave 321.5s, 328.7s and 318.1s, a
 # 3.3% spread and 1.76x the standalone lower bound. The rule then reads the worst
 # of them, 328.7s, exactly as it reads the worst for the two packages above.
-PKG_HARD_BUDGET_OVERRIDES ?= /internal/sim=780 /cypher=420 /bench/audit352=420
+PKG_HARD_BUDGET_OVERRIDES ?= /internal/sim=780 /cypher=1860 /bench/audit352=420
 export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 
 # GOGRAPH_PARALLEL_SUITE declares to the test binaries that packages are being
