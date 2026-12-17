@@ -266,7 +266,7 @@ func (rs *ResultSet) fillCurrent() {
 // map to the caller, installing a fresh map for subsequent Next calls. Unlike
 // [ResultSet.Record] — whose result is reused on the next Next — the map
 // returned here is safe to retain. The materialisation path uses this to drain
-// rows under the transaction-visibility barrier without the extra per-row copy
+// rows without the extra per-row copy
 // that re-hashing every column into a new map would cost. Must only be called
 // after a successful Next.
 func (rs *ResultSet) TakeRecord() Record {

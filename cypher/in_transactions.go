@@ -18,9 +18,9 @@ package cypher
 //     taken when the statement starts, and pulled n rows at a time. S0 is
 //     validated after each batch's rows are pulled, so every outer row is exact
 //     at S0.
-//  2. Each BATCH is an ordinary autocommit write — its own store transaction,
-//     write bracket, undo log, index buffer and commit ([Engine.execUnderBarrier]
-//     with [Result.commitUnderBarrier]) — whose plan is the body over the batch's
+//  2. Each BATCH is an ordinary autocommit write — its own storage transaction
+//     of the paged engine, committed or rolled back through its undo records
+//     ([Engine.runInTxBatch]) — whose plan is the body over the batch's
 //     buffered outer rows ([buildInTxBatch]). Batches run through one
 //     [lpg.Session], so batch k starts after batch k-1's commit is visible and
 //     sees it. Nothing store-level is held between batches.

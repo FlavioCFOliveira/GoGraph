@@ -165,7 +165,7 @@ func TestExplicitTx_DisjointTransactionsBothCommit(t *testing.T) {
 }
 
 // TestExplicitTx_PhysicalUndoIsSoundUnderConcurrency verifies the reasoning that
-// lets Rollback keep the PHYSICAL undo log now that two transactions can be open at
+// lets Rollback keep PHYSICAL undo (undo records) now that two transactions can be open at
 // once — rather than assuming it, which is what rmp #2305 asked for.
 //
 // # The reasoning, and why it needs checking

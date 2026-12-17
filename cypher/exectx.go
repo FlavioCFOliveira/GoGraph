@@ -2,71 +2,62 @@ package cypher
 
 // exectx.go — engine-level explicit (multi-statement) transactions.
 //
-// [Engine.RunInTx] is autocommit: each call is its own transaction that becomes
-// durable-then-visible at the end of its own visibility-barrier window. An
-// [ExplicitTx], by contrast, spans MANY statements: writes from every
-// [ExplicitTx.Exec] in the handle accumulate and become durable together at
-// [ExplicitTx.Commit], or unwind together at [ExplicitTx.Rollback]. It is the
-// engine substrate for the Bolt BEGIN / RUN / COMMIT / ROLLBACK protocol
-// (bolt/server), where a single client transaction issues several statements
-// and expects all-or-nothing semantics across them.
+// [Engine.RunInTx] is autocommit: each call is its own transaction, published at
+// its own commit. An [ExplicitTx], by contrast, spans MANY statements: writes
+// from every [ExplicitTx.Exec] in the handle accumulate and become visible
+// together at [ExplicitTx.Commit], or unwind together at [ExplicitTx.Rollback].
+// It is the engine substrate for the Bolt BEGIN / RUN / COMMIT / ROLLBACK
+// protocol (bolt/server), where a single client transaction issues several
+// statements and expects all-or-nothing semantics across them.
 //
-// # The two wirings
+// # Storage
 //
-// The handle works on both engine wirings (see [Engine]):
+// The handle runs on the graph's paged engine; BeginTx over any other backend
+// returns errNotPagedEngine. BeginTx opens one storage transaction (`paged.Tx`)
+// for the handle and takes no writer serialisation (rmp #2306): write-write
+// isolation comes from MVCC, and a genuine collision is REFUSED by per-object
+// first-updater-wins detection (rmp #2300) rather than prevented.
 //
-//   - WAL-backed ([NewEngineWithStore]). BeginTx opens one [txn.Tx]; that tx is a
-//     registered writer from BEGIN until COMMIT/ROLLBACK, which since rmp #2306
-//     excludes no other writer — it only holds a quiesce off. On
-//     Commit the WAL is fsynced ONCE for the whole transaction (Durability); on
-//     Rollback the WAL transaction is discarded, so a fresh recovery observes
-//     none of the rolled-back writes.
-//
-//   - store-less ([NewEngine]). There is no WAL, so durability does not apply
-//     (nothing is persisted). BeginTx acquires NO writer serialisation at all
-//     since rmp #2306: the engine's writer mutex used to be taken here and held
-//     until COMMIT/ROLLBACK, which made a paused client block every other writer in
-//     the process — and, because the acquire on the autocommit side was not
-//     context-aware, block it with the blocked caller's deadline IGNORED (measured
-//     at ten minutes against a 200 ms deadline). Write-write isolation now comes
-//     from MVCC: two transactions overlap and a genuine collision is REFUSED by
-//     per-object first-updater-wins detection (rmp #2300) rather than prevented.
-//     Rollback is honoured in full via the in-memory undo log.
+//   - Commit publishes every write of the transaction together, after its COMMIT
+//     record is durable in the WAL (docs/persistence.md §5.4). A graph from
+//     lpg.New runs the same engine without fsync, so its commits survive no
+//     crash.
+//   - Rollback is honoured in full: the storage transaction's writes are undone
+//     through its undo records, so neither a reader nor a later recovery
+//     observes them.
 //
 // # What serialises an explicit transaction: NOTHING
 //
-// As of rmp #2305 there is no transaction-lifetime hold of any kind. The three that
-// existed are all gone: the engine's writer mutex and the store's capacity-one
-// semaphore (rmp #2306 — [txn.Store.BeginCtx] now only registers the transaction as
-// an admitted writer for the quiesce accounting), and the graph's visibility barrier,
-// which BeginTx took EXCLUSIVELY and held to COMMIT/ROLLBACK.
+// No lock is held for the transaction's lifetime (rmp #2305, rmp #2306). What an
+// open transaction holds is its storage transaction: its snapshot, its
+// unpublished writes and, from its first write, one slot of the store's write
+// admission (docs/persistence.md §5.2), which bounds concurrent writers and makes
+// a writer past the bound wait rather than fail. Each statement takes the
+// engine's schema gate ([Engine.schemaGate]) weakly for its own duration and
+// releases it before returning, so between statements — across every client
+// round-trip — no lock is held.
 //
-// What an open transaction holds instead is its own unpublished COMMIT RECORD and one
-// reclamation-horizon slot. Each statement takes the schema barrier SHARED for its own
-// duration ([lpg.Graph.ApplyInVersionedTx]) and releases it before returning, so
-// between statements — across every client round-trip — nothing is held.
+// An ABANDONED transaction therefore blocks no reader and no writer of other
+// objects. It costs memory and capacity: the undo its snapshot needs cannot be
+// purged, it keeps its admission slot, and a writer that collides with one of its
+// uncommitted writes is refused. [server.Options.MaxTxIdleTime] reclaims it.
 //
-// The consequence for an ABANDONED transaction is worth stating, because it changed
-// in kind rather than degree. It used to be an outage: one paused client blocked every
-// other writer in the process. It is now a memory cost: no version the transaction
-// could still read is reclaimable while it lives. Both are worth reclaiming, which is
-// what [server.Options.MaxTxIdleTime] does, but only the first was an availability
-// failure.
+// Schema changes take the same gate strongly ([Engine.lockSchemaForDDL]) for the
+// engine's catalogue change only. The store creates and validates the index or
+// constraint itself (`paged.Graph.CreateIndex`, `paged.Graph.CreateConstraint`)
+// before the gate is taken; the strong hold then excludes every statement while
+// the catalogue changes, so no statement's plan and writes straddle a catalogue
+// change.
 //
-// Schema changes are a separate matter and keep a lock of their own
-// ([Engine.schemaMu]): a DDL scans, validates and only then registers, so the
-// exclusive barrier — held for the registration alone — cannot make the sequence
-// atomic against a second DDL.
+// # Atomicity and rollback
 //
-// # Atomicity and the undo log
-//
-// Every Exec applies its mutations to the live in-memory graph EAGERLY, recording
-// the inverse of each into ONE shared [undoLog] that accumulates across the whole
-// transaction (the design hook documented in undo.go). Rollback replays that log
-// in reverse, inside the visibility barrier, restoring the graph to its
-// pre-transaction state; the secondary-index buffer and the WAL transaction roll
-// back alongside it. Commit fsyncs the WAL once, commits the index buffer, and
-// discards the undo log.
+// Every Exec runs on ONE storage transaction of the paged engine (`paged.Tx`),
+// opened by the handle and shared by all of its statements; each in-place write
+// appends an undo record holding the previous version. Rollback aborts that
+// transaction: the engine's undo rollback pool undoes its writes through those
+// records, and none of them ever becomes visible. Commit checks the constraints
+// and commits the storage transaction, which publishes all of its writes
+// together (docs/persistence.md §5.4).
 //
 // # Isolation scope (snapshot isolation for readers)
 //
@@ -136,9 +127,9 @@ import (
 
 // ErrTxFinished is returned by [ExplicitTx.Exec], [ExplicitTx.Commit], and
 // [ExplicitTx.Rollback] when the transaction has already been committed or
-// rolled back. The handle holds no resources after it finishes — the writer
-// serialisation is released and any WAL transaction is closed — so a stale call
-// is rejected rather than acting on a released transaction. Matchable with
+// rolled back. The handle holds no resources after it finishes — its storage
+// transaction has ended and its snapshot is released — so a stale call is
+// rejected rather than acting on a released transaction. Matchable with
 // [errors.Is].
 var ErrTxFinished = errors.New("cypher: explicit transaction already finished")
 
@@ -148,13 +139,10 @@ var ErrTxFinished = errors.New("cypher: explicit transaction already finished")
 // error also wraps). The engine refuses every later query, transaction and
 // commit rather than answer from, or write into, indexes that may be wrong —
 // the module's fail-stop contract. [ExplicitTx.Rollback] is still accepted, so
-// an open transaction can release what it holds. The graph and the durable log
-// are consistent with each other; reopening the database rebuilds the indexes
-// from the recovered graph. Matchable with [errors.Is].
+// an open transaction can release what it holds. Matchable with [errors.Is].
 //
-// The commit during which the delivery panicked returns an error of its own (the
-// panic, converted). On the WAL path that commit was already durable and is
-// visible, and a reopen replays it; on the in-memory path it is aborted.
+// The state is entered only through [index.Manager.MarkUndefined], which no
+// code path in the module calls, so no operation currently returns this error.
 var ErrEngineFailStopped = errors.New("cypher: engine fail-stopped")
 
 // failStopped returns nil while the engine is usable and an error wrapping
@@ -190,20 +178,19 @@ var ErrTxPoisoned = errors.New("cypher: transaction poisoned by a prior failed E
 // ErrWriteInReadOnlyTx is returned by [ExplicitTx.Exec] when a writing clause
 // (CREATE/MERGE/SET/REMOVE/DELETE/DETACH) or a DDL statement (CREATE/DROP INDEX
 // or CONSTRAINT) is issued inside a read-only explicit transaction opened with
-// [Engine.BeginReadTx]. A read-only transaction holds neither the engine's
-// writer serialisation, the visibility barrier, nor a WAL transaction, so a
-// write has no lock, no barrier, and no durable log to record into; it is
-// rejected BEFORE any execution so no state change can occur. Matchable with
+// [Engine.BeginReadTx]. A read-only transaction opens no storage transaction,
+// so a write has no transaction to record into; it is rejected BEFORE any
+// execution so no state change can occur. Matchable with
 // [errors.Is].
 var ErrWriteInReadOnlyTx = errors.New("cypher: write or DDL statement not allowed in a read-only transaction")
 
 // ErrStatementPipeline wraps a runtime pipeline error from [ExplicitTx.Exec].
-// It signals that the query was compiled and ran to completion inside the
-// visibility barrier but the execution pipeline failed (e.g. a constraint
-// violation, a type error mid-pipeline, a validation error). The partial
-// in-memory writes remain in the transaction's accumulated undo log; the
-// caller (or the Bolt server layer) may decide whether to roll the whole
-// transaction back.
+// It signals that the query was compiled and ran but the execution pipeline
+// failed (e.g. a constraint
+// violation, a type error mid-pipeline, a validation error). The statement's
+// partial writes remain in the handle's storage transaction, and the
+// transaction is poisoned: the caller (or the Bolt server layer) rolls it
+// back, or [ExplicitTx.Commit] rolls it back and returns [ErrTxPoisoned].
 //
 // Callers that need to distinguish pipeline errors from compile-time or
 // build errors use [errors.As] to unwrap this type; the wrapped error is the
@@ -224,14 +211,15 @@ func (e *ErrStatementPipeline) Unwrap() error { return e.Err }
 // [ExplicitTx.Commit] or [ExplicitTx.Rollback].
 //
 // See the package file exectx.go for the full transaction, durability, and
-// concurrency contract. In brief: writes accumulate and become durable together
-// on Commit (WAL-backed) or unwind together on Rollback; the handle holds NO LOCK
-// across its lifetime — each statement takes the schema barrier SHARED for its own
-// duration and nothing is held between statements (rmp #2305), and the engine's
+// concurrency contract. In brief: writes accumulate in one storage transaction
+// and become visible together on Commit or unwind together on Rollback; the
+// handle holds NO LOCK across its lifetime — each statement takes the engine's
+// schema gate weakly for its own duration and nothing is held between
+// statements (rmp #2305), and the engine's
 // former writer serialisation (Engine.writeMu) no longer exists at all (rmp #2306).
 // Write-write isolation therefore comes from per-object conflict detection against
 // this transaction's snapshot (rmp #2300), not from exclusion. A concurrent reader
-// takes no barrier and observes snapshot isolation against the state before this
+// takes no lock and observes snapshot isolation against the state before this
 // transaction began, without waiting for it (rmp #2290); the handle itself is NOT
 // safe for concurrent use by multiple goroutines.
 type ExplicitTx struct {
@@ -247,12 +235,12 @@ type ExplicitTx struct {
 	// ctx bounds every statement run through this handle. It is the connection
 	// context (optionally with a transaction timeout) supplied to BeginTx, so a
 	// cancelled connection or an elapsed tx_timeout interrupts an in-flight Exec
-	// and the writer mutex can never be held indefinitely.
+	// and no statement runs unbounded.
 	ctx context.Context //nolint:containedctx // the connection context bounding every statement on this handle, as the four lines of comment above specify; it is supplied to BeginTx and never outlives the handle
 
 	// finished is set by Commit/Rollback (and by a panic during Exec) so a second
 	// finishing call, or any later Exec, is rejected with [ErrTxFinished] and the
-	// writer serialisation is never released twice.
+	// storage transaction is never ended twice.
 	finished bool
 
 	// failed is set when an Exec call returns an [ErrStatementPipeline] error.
@@ -265,9 +253,8 @@ type ExplicitTx struct {
 	poisonRolledBack bool
 
 	// readOnly is true when the handle was opened by [Engine.BeginReadTx]. A
-	// read-only transaction acquires NONE of the writer serialisation, the
-	// visibility barrier, or a WAL transaction: walTx, buf and undo are nil and
-	// wtx is the zero value. Each [ExplicitTx.Exec]
+	// read-only transaction opens no storage transaction (paged is nil) and
+	// takes no lock. Each [ExplicitTx.Exec]
 	// rejects any writing/DDL statement with [ErrWriteInReadOnlyTx] before
 	// execution and routes a read through the engine's concurrent read path
 	// at the handle's ONE pinned snapshot (the view field, rmp #2307) — so
@@ -307,9 +294,9 @@ type ExplicitTx struct {
 	paged *pagedExplicit
 }
 
-// BeginTx opens an explicit, multi-statement transaction bound to ctx. It acquires
-// NOTHING: no writer serialisation, no visibility barrier, no lock of any kind.
-// Concurrency control is MVCC alone. The caller MUST finish the returned handle with
+// BeginTx opens an explicit, multi-statement transaction bound to ctx: one
+// storage transaction of the paged engine (`paged.Graph.Begin`). It takes no
+// lock of any kind; concurrency control is MVCC alone. The caller MUST finish the returned handle with
 // exactly one [ExplicitTx.Commit] or [ExplicitTx.Rollback].
 //
 // This doc used to read "but it does take the graph's visibility barrier
@@ -326,26 +313,14 @@ type ExplicitTx struct {
 // statement. It no longer guards against a serialisation being held forever —
 // there is none to hold — but it still bounds a statement queued behind a DDL.
 //
-// ctx also bounds the ACQUISITION, not only the statements that follow. BeginTx
-// takes three things in order — the writer serialisation, the WAL transaction,
-// and the visibility barrier — and every one of them honours ctx, so a caller
-// whose deadline elapses while queued behind another writer or behind an
-// in-flight reader gets the context error rather than a transaction it is no
-// longer entitled to. When that happens NOTHING is left held and no handle is
-// returned. Before rmp #2174 two of the three acquisitions ignored ctx entirely:
-// the round-3 audit measured a 50 ms deadline returning after 601 ms, and after
-// 11.60 s under load, both times with err=nil and a live transaction, which also
-// made the Bolt tx_timeout inert at BEGIN.
+// ctx is also passed to the opening of the storage transaction and, for a
+// handle opened through a session, to the wait for the session's frontier; on
+// an error no handle is returned.
 //
 // If ctx is already cancelled or its deadline has elapsed, BeginTx returns
-// promptly without acquiring any lock, with an error wrapping the context error
+// promptly without opening anything, with an error wrapping the context error
 // (matchable via [errors.Is] against [context.Canceled] /
 // [context.DeadlineExceeded]).
-//
-// The error is returned within the deadline plus a small, bounded margin: the
-// margin is one scheduling hop, not the holder's remaining tenure. See
-// [mvcc.Gate.StrongLockCtx] for how the wait is bounded and how an abandoned
-// request is withdrawn.
 //
 // See exectx.go for the full transaction and concurrency contract, including the
 // isolation scope: concurrent readers do NOT block while this transaction is
@@ -376,9 +351,8 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 }
 
 // BeginReadTx opens a read-only explicit transaction bound to ctx. Unlike
-// [Engine.BeginTx], it acquires NO writer serialisation, opens NO WAL
-// transaction, and does NOT hold the visibility barrier: a read-only
-// transaction has no durability obligation and never serialises behind, or
+// [Engine.BeginTx], it opens NO storage transaction and takes no lock: a
+// read-only transaction has no durability obligation and never serialises behind, or
 // blocks, a concurrent writer. The caller MUST still finish the returned handle
 // with exactly one [ExplicitTx.Commit] or [ExplicitTx.Rollback]; on a read-only
 // handle both are teardown-only no-ops (they release nothing, since nothing was
@@ -389,7 +363,7 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 //   - is rejected with [ErrWriteInReadOnlyTx] BEFORE execution if it contains a
 //     writing clause ([QueryHasWritingClause]) or is DDL ([ir.IsDDL]) — the
 //     rejection is what keeps the lock-free read path safe, since a write would
-//     otherwise run with no writer lock, no barrier, and no WAL; and
+//     otherwise run with no storage transaction; and
 //   - otherwise runs through the engine's concurrent read path at the
 //     transaction's ONE pinned snapshot, taken here at BEGIN and held for the
 //     handle's whole lifetime (rmp #2307). Reads therefore observe SNAPSHOT
@@ -429,13 +403,13 @@ func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[strin
 		// (rmp #2307). Taken LAST, after every failure return above, so a
 		// BeginReadTx that returns an error never leaves a slot pinned.
 		view: &pinnedView{snap: beginReadFor(ctx, e, sess)},
-		// buf, undo, walTx remain nil; wtx stays the zero value.
+		// paged stays nil: a read-only handle opens no storage transaction.
 	}, nil
 }
 
 // Exec runs one statement inside the open transaction and returns a materialised
-// [Result]. The statement's writes are applied eagerly and accumulate in the
-// transaction; they are NOT made durable or finalised here — that happens once,
+// [Result]. The statement's writes go into the handle's storage transaction
+// and accumulate there; they are NOT made visible or durable here — that happens once,
 // at [ExplicitTx.Commit]. Closing the returned Result releases only its own
 // iterator state; it never commits or rolls the transaction back.
 //
@@ -445,13 +419,12 @@ func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[strin
 // observes the transaction's current state.
 //
 // A statement that raises a runtime error is returned directly as the error
-// return of Exec. The per-statement writes remain in the accumulated undo log,
+// return of Exec. The per-statement writes remain in the storage transaction,
 // so the caller (the Bolt session) can roll the whole transaction back via
 // [ExplicitTx.Rollback] after inspecting the error. A statement that panics is
 // converted to an error wrapping
-// [ErrInternalPanic]; the in-memory writes of the whole transaction are rolled
-// back inside the visibility barrier, the writer serialisation is released, and
-// the handle is marked finished (a subsequent Rollback is then a no-op).
+// [ErrInternalPanic]; the storage transaction is rolled back and the handle is
+// marked finished (a subsequent Rollback then returns [ErrTxFinished]).
 //
 // Exec returns [ErrTxFinished] if the transaction has already been committed or
 // rolled back, or if ctx (the BeginTx context) is already done.
@@ -465,11 +438,11 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		return nil, ErrTxFinished
 	}
 	// Read-only transaction: reject any writing/DDL statement BEFORE execution
-	// (no writer lock, no barrier, no WAL backs this handle), and route every
+	// (no storage transaction backs this handle), and route every
 	// permitted read through the engine's concurrent read path at the
 	// transaction's ONE pinned snapshot (rmp #2307) — snapshot isolation for
-	// the whole transaction, not per statement. This path never touches
-	// buf/undo/walTx (all nil) or the visibility barrier.
+	// the whole transaction, not per statement. This path never touches a
+	// storage transaction.
 	if tx.readOnly {
 		if err := checkContext(tx.ctx); err != nil {
 			return nil, err
@@ -477,8 +450,8 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		// SHOW CONSTRAINTS / SHOW INDEXES are classified as DDL for dispatch but
 		// are pure reads (schema introspection): permit them on a read-only
 		// transaction. Every schema-WRITING DDL statement (CREATE/DROP
-		// INDEX|CONSTRAINT) stays rejected, since it would run with no writer
-		// lock, no barrier, and no WAL. SHOW then routes through Run, which
+		// INDEX|CONSTRAINT) stays rejected, since it would run with no storage
+		// transaction. SHOW then routes through Run, which
 		// dispatches it to the read-only runShow* handler.
 		if queryWritesGraph(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
 			// A writing CALL { … } IN TRANSACTIONS body is refused with the error
@@ -497,11 +470,9 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	}
 	// A panic anywhere in the statement is converted to ErrInternalPanic by this
 	// boundary. Registered before the work below so it observes a panic raised in
-	// build, drain, or commit-under-barrier. On a panic the in-memory undo was
-	// already replayed inside the barrier (replayUndoOnPanic); here we release the
-	// writer serialisation, roll back the WAL transaction, and mark the handle
-	// finished so it cannot be used or double-released. recoverExecPanic does all
-	// of that and sets err.
+	// build or drain. On a panic recoverExecPanic rolls
+	// back the storage transaction, marks the handle finished so it cannot be
+	// used or double-released, and sets err.
 	defer tx.recoverExecPanic(&err)
 	if err := checkContext(tx.ctx); err != nil {
 		return nil, err
@@ -510,8 +481,8 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// they are permitted inside an explicit transaction. They read the current
 	// committed schema — schema-writing DDL cannot run inside a transaction, so
 	// the committed schema is exactly what this transaction observes — via the
-	// engine's concurrent read path (its own snapshot); they touch neither this
-	// transaction's writer lock, WAL, nor undo log.
+	// engine's concurrent read path (its own snapshot); they do not touch this
+	// transaction's storage transaction.
 	if ir.IsShow(query) {
 		// runRead with a nil view IS Engine.Run; calling it directly keeps the
 		// statement counted once, as this Exec, in the query-level series.
@@ -543,7 +514,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted before the mutator is built
-	// and before the statement takes the schema barrier, so an EXPLAIN inside an
+	// and before the statement takes the schema gate, so an EXPLAIN inside an
 	// open write transaction still executes nothing.
 	//
 	// The plan is built — and, for PROFILE, executed — against its OWN read
@@ -603,10 +574,9 @@ func (tx *ExplicitTx) Commit() (err error) {
 	if tx.finished {
 		return ErrTxFinished
 	}
-	// Read-only transaction: teardown only. No writer lock, no barrier, and no
-	// WAL transaction were acquired, so there is nothing to make durable or
-	// release beyond marking the handle finished (release() guards on
-	// wtx is the zero value here). A second call is ErrTxFinished.
+	// Read-only transaction: teardown only. No storage transaction was opened,
+	// so there is nothing to make durable; release() returns the snapshot and
+	// marks the handle finished. A second call is ErrTxFinished.
 	if tx.readOnly {
 		tx.release()
 		cmetrics.IncCounter("cypher.ExplicitTx.committed", 1)
@@ -641,8 +611,8 @@ func (tx *ExplicitTx) Rollback() (err error) {
 		}
 		return ErrTxFinished
 	}
-	// Read-only transaction: teardown only (see Commit). Nothing to unwind —
-	// no undo log, index buffer, WAL transaction, or held barrier — so this
+	// Read-only transaction: teardown only (see Commit). It opened no storage
+	// transaction and holds no barrier, so there is nothing to unwind: this
 	// just finishes the handle. A second call is ErrTxFinished.
 	if tx.readOnly {
 		tx.release()
@@ -656,12 +626,10 @@ func (tx *ExplicitTx) Rollback() (err error) {
 	return errNotPagedEngine
 }
 
-// recoverExecPanic is the deferred recover boundary for [ExplicitTx.Exec]. The
-// in-memory undo for the whole transaction was already replayed inside the
-// barrier by replayUndoOnPanic before the panic reached here; this handler then
-// rolls back the WAL transaction, releases the writer serialisation, marks the
-// handle finished (so a subsequent Rollback is a no-op against the now-empty
-// undo log), and converts the panic to an error wrapping [ErrInternalPanic].
+// recoverExecPanic is the deferred recover boundary for [ExplicitTx.Exec]. On
+// a panic it marks the handle finished (so a subsequent Rollback returns
+// [ErrTxFinished]), rolls back the storage transaction through its undo
+// records, and converts the panic to an error wrapping [ErrInternalPanic].
 //
 // errp must be a pointer: the deferred recover writes through Exec's named error
 // return on Exec's stack frame, so this is structurally required, not the style

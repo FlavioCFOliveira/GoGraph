@@ -66,8 +66,8 @@ import (
 // the size of any one group's buffer. A grouping-key-free aggregate such as
 // `RETURN collect(n)` produces exactly one group, so the group-count cap never
 // fires; without a per-aggregator budget, `MATCH (n) RETURN collect(n)` would
-// build an N-element list with no bound — exhausting memory and holding the
-// graph's visibility barrier — on a sufficiently large graph.
+// build an N-element list with no bound — exhausting memory — on a
+// sufficiently large graph.
 //
 // The value matches the sibling pipeline-breaker caps (the engine's
 // DefaultMaxResultRows and exec.DefaultMaxGroups / exec.DefaultMaxDistinct): high

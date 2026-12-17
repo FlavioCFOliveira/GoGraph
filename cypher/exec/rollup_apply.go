@@ -178,7 +178,7 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 // The list is bounded by op.maxItems (the shared collect() budget): once the
 // next append would push the list past the ceiling, the drain aborts with
 // [funcs.ErrCollectItemsExceeded] so a supernode anchor cannot build an
-// unbounded list while the engine holds the visibility barrier. A zero ceiling
+// unbounded list. A zero ceiling
 // is the explicit opt-out (no cap). Cancellation is honoured per inner row and,
 // for very large lists, every 4096 collected items.
 func (op *RollUpApply) drainInner() (expr.ListValue, error) {

@@ -2,15 +2,15 @@ package cypher_test
 
 // exectx_test.go — regression tests for engine-level explicit transactions
 // ([cypher.ExplicitTx], #1280/#1302). They exercise the public engine API
-// (BeginTx/Exec/Commit/Rollback) on BOTH wirings:
+// (BeginTx/Exec/Commit/Rollback) on both kinds of paged graph:
 //
-//   - WAL-backed (cypher.NewEngineWithStore): atomic durable rollback — a fresh
-//     recovery.Open observes a rolled-back node ABSENT; commit makes writes
-//     durable; the store single-writer mutex held BEGIN→COMMIT gives write-write
-//     isolation.
-//   - store-less (cypher.NewEngine): rollback leaves the in-memory graph
-//     unchanged via the accumulated undo log; the engine writer mutex held
-//     BEGIN→COMMIT gives write-write isolation.
+//   - durable store (walEngineWithGraph): atomic durable rollback — a reopen of
+//     the store observes a rolled-back node ABSENT; commit makes writes durable.
+//   - lpg.New graph (storelessEngineWithGraph, cypher.NewEngine): rollback
+//     leaves the graph unchanged.
+//
+// Rollback undoes the storage transaction through its undo records; write-write
+// isolation comes from MVCC first-updater-wins detection.
 
 import (
 	"context"
@@ -82,9 +82,10 @@ func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
 		t.Fatalf("Rollback: %v", err)
 	}
 
-	// (1) The live in-memory graph must be clean: the undo log unwound the CREATE.
+	// (1) The committed state of the live graph must be clean: the rollback
+	// undid the CREATE through the storage transaction's undo records.
 	if n := liveNodeCount(t, g); n != 0 {
-		t.Errorf("post-rollback live node count = %d, want 0 (in-memory undo)", n)
+		t.Errorf("post-rollback live node count = %d, want 0 (rollback undo)", n)
 	}
 
 	// (2) A fresh recovery of the store must observe NO :Doomed node: the

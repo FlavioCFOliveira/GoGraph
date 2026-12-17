@@ -3,8 +3,8 @@ package cypher_test
 // byhandle_edge_prop_mutation_test.go — engine-level coverage for the
 // per-instance (by-handle) edge-property store maintained on a relationship
 // SET / REMOVE in multigraph mode (#1686), driving the PUBLIC Cypher engine
-// over a real lpg.Graph (so the actual forward-CSR handle resolution and the
-// undo log are exercised, not a stub).
+// over a real lpg.Graph (so the actual handle resolution and the storage
+// transaction's rollback are exercised, not a stub).
 //
 // The openCypher model is a multigraph: two CREATEs between the same ordered
 // pair yield two distinct relationships, each with its own properties. A SET on

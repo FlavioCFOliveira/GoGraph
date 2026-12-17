@@ -570,8 +570,8 @@ func (op *MergeRelationship) emitRow(row Row, srcID, dstID graph.NodeID, srcKey,
 // existing properties that are absent from the right-hand side are cleared
 // before the RHS is applied. The clear is performed key by key via
 // DelEdgeProperty / DelEdgePropertyByHandle so it lands in the same
-// transaction (the mutator records each deletion's inverse on the undo log,
-// so a rolled-back statement restores the cleared values exactly) and the
+// transaction (each deletion is a write of the statement's storage
+// transaction, so a rolled-back statement restores the cleared values exactly) and the
 // by-handle store stays congruent with the per-pair store (#1684). The
 // mutate form (`SET r += {…}`) and single-property writes are additive: no
 // clear is performed.
@@ -734,7 +734,7 @@ func (op *MergeRelationship) currentRelValue(srcKey, dstKey string, handle uint6
 //
 // The keys are those of the instance's own slot ([relClearKeys], as the SET
 // clause uses), and each removal goes through [MergeRelationship.delEdgeProp],
-// which records its inverse on the transaction undo log — so a rolled-back
+// which writes through the statement's storage transaction — so a rolled-back
 // statement restores the cleared values exactly — and counts -properties on
 // the instance's OWN cells rather than on the pair aggregate a parallel
 // sibling also contributes to (#2501).

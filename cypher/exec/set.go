@@ -551,9 +551,9 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 	// new values, in lock-step on the per-pair store and (when a stable
 	// handle is resolvable) the by-handle store — mirroring the node path
 	// (applyToNode) and the SetAllProperties replace path. The deletions go
-	// through delRelProp → DelEdgeProperty / DelEdgePropertyByHandle, each of
-	// which records its inverse on the transaction undo log, so a rolled-back
-	// statement restores the cleared values exactly.
+	// through delRelProp → DelEdgeProperty / DelEdgePropertyByHandle, each a
+	// write of the statement's storage transaction, so a rolled-back statement
+	// restores the cleared values exactly.
 	keep := make(map[string]struct{}, len(op.parsedMap))
 	for _, p := range op.parsedMap {
 		keep[p.key] = struct{}{}

@@ -3,12 +3,12 @@ package exec
 // constraint_journal.go — a rolled-back statement releases exactly ITS OWN
 // constraint reservations (rmp #2321, audit finding E10's remaining half).
 //
-// This journal belongs to the in-memory engine's registry. On the paged engine
-// (sprint 382 task 3450) a UNIQUE reservation is an entry of the constraint's
-// B+tree written by the storage transaction (store/index
-// Constraints.InsertUnique) and removed by its abort, so the paged write
-// adapter implements neither [constraintJournal] nor [constraintTxnHolder] and
-// nothing is journaled here.
+// This journal was written for the registry of the former in-memory engine. On
+// the paged engine, the only engine (sprint 382 task 3450), a UNIQUE reservation
+// is an entry of the constraint's B+tree written by the storage transaction
+// (store/index Constraints.InsertUnique) and removed by its abort, so the paged
+// write adapter implements neither [constraintJournal] nor [constraintTxnHolder]
+// and nothing is journaled here.
 //
 // # What this replaces, and why the thing it replaces was wrong
 //
@@ -37,9 +37,9 @@ package exec
 // disabled.
 //
 // So the reseed is gone and each statement journals its OWN registry changes as
-// inverses on the transaction undo log — the same log that already restores the
-// graph itself. Rollback then touches only this statement's reservations, in
-// O(changes), and no other writer's state is observed at all.
+// inverses through [constraintJournal], for a rollback to invoke. Rollback then
+// touches only this statement's reservations, in O(changes), and no other
+// writer's state is observed at all.
 //
 // # Both directions are journaled, and the second one is easy to forget
 //
@@ -65,7 +65,7 @@ import (
 // a caller there is no transaction to roll back, so having nowhere to journal is the
 // correct answer rather than a missing capability.
 type constraintJournal interface {
-	// RecordConstraintInverse appends inv to the statement's undo log. inv must,
+	// RecordConstraintInverse records inv for the statement's rollback. inv must,
 	// when invoked, return the constraint registry to the state it was in
 	// immediately before the change being journaled.
 	RecordConstraintInverse(inv func())
@@ -254,8 +254,9 @@ func valueSetKeyOf(value lpg.PropertyValue) string {
 	return s
 }
 
-// journalConstraintInverse records inv on the statement's undo log when the mutator
-// keeps one.
+// journalConstraintInverse records inv for the statement's rollback when the
+// mutator implements [constraintJournal]; no mutator in the module does, so it
+// records nothing (see the file comment).
 //
 // The caller copies the labels slice before building inv ([copyLabels]), because a
 // caller's slice is frequently a reference into per-row state that the next row
