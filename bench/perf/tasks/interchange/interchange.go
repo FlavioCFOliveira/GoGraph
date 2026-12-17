@@ -826,20 +826,25 @@ func Register(reg *perf.Registry) error {
 			New:    f.newOpen,
 		}),
 		reg.Register(&perf.TaskType{Name: "BulkImport", Unit: "record", Packages: []string{"store/bulk"}, New: f.newBulkImport}),
-		reg.Register(&perf.TaskType{Name: "DOTWrite", Unit: "record", Packages: []string{"graph/io/dot"}, New: f.newDOTWrite}),
+		reg.Register(&perf.TaskType{Name: "DOTWrite", Unit: "record", Packages: []string{"graph/io/dot", "graph/io/internal/storeio", "graph/codec", "store/record"}, New: f.newDOTWrite}),
 	)
+	// Every format reaches the paged store through graph/io/internal/storeio
+	// and encodes node keys with graph/codec; the property-typed formats
+	// (GraphML, JSONL) also convert graph/lpg/value values (measured per task
+	// with a coverage build, rmp #3592).
 	for _, c := range []struct {
-		name string
-		pkg  string
-		c    codec
+		name  string
+		pkg   string
+		c     codec
+		extra []string
 	}{
-		{"CSV", "graph/io/csv", codecCSV},
-		{"GraphML", "graph/io/graphml", codecGraphML},
-		{"JSONL", "graph/io/jsonl", codecJSONL},
+		{"CSV", "graph/io/csv", codecCSV, nil},
+		{"GraphML", "graph/io/graphml", codecGraphML, []string{"graph/lpg/value"}},
+		{"JSONL", "graph/io/jsonl", codecJSONL, []string{"graph/lpg/value"}},
 	} {
 		errs = append(errs,
-			reg.Register(&perf.TaskType{Name: c.name + "Write", Unit: "record", Packages: []string{c.pkg, "store/kernel"}, New: f.newWrite(c.name+"Write", c.c)}),
-			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: []string{c.pkg, "store/bulk"}, New: f.newRead(c.name+"Read", c.c)}),
+			reg.Register(&perf.TaskType{Name: c.name + "Write", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/kernel", "graph/io/internal/storeio", "graph/codec", "store/record"}, c.extra), New: f.newWrite(c.name+"Write", c.c)}),
+			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/bulk", "graph/io/internal/storeio", "graph/codec"}, c.extra), New: f.newRead(c.name+"Read", c.c)}),
 		)
 	}
 	return errors.Join(errs...)

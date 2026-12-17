@@ -821,7 +821,7 @@ func usageAnnotate(rc *perf.RunContext, s *StoreDB) error {
 
 func commitType(name, doc string, k perf.StateKey[*StoreDB], defOps string) *perf.TaskType {
 	return &perf.TaskType{
-		Name: name, Unit: "tx", Packages: []string{"store/txn", "store/wal"},
+		Name: name, Unit: "tx", Packages: []string{"store/txn", "store/wal", "store/txn/pagedcommit", "store/record", "store/undo", "store/pagefile"},
 		Params: []perf.ParamSpec{{Name: "ops", Kind: perf.KindInt, Default: defOps, Doc: doc}},
 		New: func(p perf.Params) (perf.Task, error) {
 			ops, err := p.Int("ops")
@@ -945,7 +945,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "StoreOpen", Unit: "open", Packages: []string{"store", "store/recovery", "graph/lpg/paged", "store/wal"},
+			Name: "StoreOpen", Unit: "open", Packages: []string{"store", "store/recovery", "graph/lpg/paged", "store/wal", "store/pagefile", "store/record", "store/undo", "graph/codec"},
 			New: func(perf.Params) (perf.Task, error) {
 				var s *StoreDB
 				return &task{

@@ -487,7 +487,7 @@ func (s *qeState) close() error {
 
 func (f *family) plannerQErrorTask() *perf.TaskType {
 	return &perf.TaskType{
-		Name: "PlannerQError", Unit: "query", Packages: []string{"cypher", "cypher/explain"}, Serial: true,
+		Name: "PlannerQError", Unit: "query", Packages: []string{"cypher", "cypher/explain", "graph/index/stats"}, Serial: true,
 		Params: []perf.ParamSpec{
 			{Name: "dir", Kind: perf.KindString, Default: DefaultQErrorDir, Doc: "query directory (relative to the module root)"},
 			{Name: "queries", Kind: perf.KindString, Default: DefaultQErrorQueries, Doc: "comma-separated read query names, without .cypher"},

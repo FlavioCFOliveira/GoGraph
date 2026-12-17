@@ -251,7 +251,7 @@ var (
 	fetchPackages  = []string{"bench/perf/tasks/portalbase"}
 	ingestPackages = []string{"store/bulk", "store", "store/txn", "store/checkpoint", "graph/lpg/paged"}
 	openPackages   = []string{"store", "store/recovery", "graph/lpg/paged", "cypher"}
-	schemaPackages = []string{"cypher", "cypher/exec", "graph/index"}
+	schemaPackages = []string{"cypher", "cypher/exec", "graph/index", "graph/index/relprop"}
 )
 
 func (f *family) types() []*perf.TaskType {
