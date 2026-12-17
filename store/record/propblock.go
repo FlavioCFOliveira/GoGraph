@@ -134,6 +134,24 @@ func (e PropEntry) Text() ([]byte, bool) {
 	return body, err == nil
 }
 
+// DateDays returns the day count of an inline KindTemporal entry holding a
+// Date, without allocating. It accepts exactly the encodings [DecodeValue]
+// accepts for a Date, and reports false for any other entry.
+func (e PropEntry) DateDays() (int64, bool) {
+	if e.Kind != KindTemporal || e.OutOfLine {
+		return 0, false
+	}
+	body, _, err := lengthPrefixed(e.Data)
+	if err != nil || len(body) == 0 || value.TemporalKind(body[0]) != value.TemporalDate {
+		return 0, false
+	}
+	var t value.Temporal
+	if err := t.UnmarshalBinary(body); err != nil {
+		return 0, false
+	}
+	return t.Days, true
+}
+
 // Value builds the entry's value. An out-of-line value is read through cl from
 // the chain owned by record owner; a nil cl then fails with [ErrNoChainStore].
 func (e PropEntry) Value(ctx context.Context, owner uint64, cl ChainLoader) (value.PropertyValue, error) {

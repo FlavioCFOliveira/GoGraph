@@ -1956,11 +1956,11 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// call is reachable by any client; Engine.RefreshStatistics is not, because an
 		// embedded caller is already inside the trust boundary.
 		//
-		// It binds the LOCKED variant, which acquires nothing and scans the present
-		// stored state (see [Engine.scanStatsLocked]). The split dates from when query
-		// execution ran inside Graph.View, a non-re-entrant read barrier that a nested
-		// acquisition would have deadlocked; rmp #2344 removed Graph.View, and neither
-		// refresh entry point takes a barrier now.
+		// It binds the LOCKED variant, which acquires nothing and samples the store at
+		// one pinned snapshot (see [Engine.refreshPagedStatistics]). The split dates
+		// from when query execution ran inside Graph.View, a non-re-entrant read
+		// barrier that a nested acquisition would have deadlocked; rmp #2344 removed
+		// Graph.View, and neither refresh entry point takes a barrier now.
 		RefreshStatistics: func(ctx context.Context) error { return e.RefreshStatisticsLocked(ctx) },
 	})
 	if pg != nil {
@@ -1991,7 +1991,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 //
 //   - A positive value is the active cap. A single [Engine.Run] or
 //     [Engine.RunInTx] call materialising more than this many rows trips
-//     [ErrResultRowsExceeded] during the in-barrier drain, before the surplus
+//     [ErrResultRowsExceeded] during the result drain, before the surplus
 //     rows are ever handed to the caller.
 //   - Zero means the cap is disabled (the engine was built with
 //     [MaxResultRowsUnlimited]). Such an engine offers no upper bound on the
@@ -2516,12 +2516,14 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// CANDIDATE SET (P4c), and the horizon keeps reclamation from freeing what
 	// it can still reach.
 	//
-	// WRITES STILL TAKE THE BARRIER EXCLUSIVELY. Moving the fsync out from
-	// under it, so several committers can be in flight at once, is P5 (#2193).
-	// Neither incumbent takes a global exclusive latch for an ordinary write —
-	// Memgraph takes `main_lock_` SHARED and reserves UNIQUE for global
-	// operations such as index creation — but a writer blocking writers is not
-	// what starved anybody.
+	// WRITES TAKE NO BARRIER EITHER (rmp #2306). A writing statement holds the
+	// schema gate weakly ([Engine.schemaGate]), which excludes only a DDL, and
+	// one slot of the store's write admission, and runs in its own storage
+	// transaction; writers run concurrently, and a write-write conflict is
+	// refused by first-updater-wins detection (see the package documentation).
+	// Memgraph makes the same split: it takes `main_lock_` SHARED for an
+	// ordinary write and reserves UNIQUE for global operations such as index
+	// creation.
 	//
 	// AN EXPLICIT READ TRANSACTION SUPPLIES ITS OWN (rmp #2307). When at is
 	// non-nil the statement executes at the transaction's instant instead of
@@ -3311,8 +3313,9 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	// same Engine flags — so an anchor-swap/reorder-ENABLED engine and a -DISABLED
 	// engine render different trees. That is the plan-diff example 24 surfaces
 	// (task #2119) and the EXPLAIN requirement of task #2095. The counts are read
-	// live (no View barrier), matching the min-label EXPLAIN path: EXPLAIN is a
-	// diagnostic, so a consistent snapshot is not required for its rendering.
+	// through [Engine.liveEstimateView], a fresh read snapshot, matching the
+	// min-label EXPLAIN path: EXPLAIN is a diagnostic, so the snapshot of a later
+	// execution is not required for its rendering.
 	view, release := e.liveEstimateView()
 	labelSrc := &lpgLabelResolver{g: view, eng: e}
 	var reorderSwaps map[*ir.Apply]bool
@@ -3854,7 +3857,7 @@ func (e *Engine) lockSchemaForDDL(ctx context.Context) error {
 // AFTER the DDL's outcome is already settled — either the real work (the
 // backfill scan, the WAL append and fsync) has unconditionally completed and
 // committed, or the statement resolved to a no-op (an IF NOT EXISTS/IF EXISTS
-// absorption, or a barrier race loss) that never had any work pending in the
+// absorption) that never had any work pending in the
 // first place. Either way nothing remains to interrupt. The single-row
 // exec.NewArgument operator this wraps can never block, so there is no
 // liveness reason to honour cancellation here either.
@@ -5274,11 +5277,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 // The finalizer is a fail-stop diagnostic, NOT a substitute for an explicit
 // Close. In particular, the finalizer runs at an unpredictable time after
 // the leak (it depends on the GC schedule) and CANNOT report errors back to
-// the caller. For a write [Result] from [Engine.RunInTx] the WAL transaction
-// is already committed (fsynced) or rolled back under the barrier before
-// RunInTx returns (#1281), so the store's writer registration is cleared at
-// that point — a leaked, unclosed Result leaks only the ResultSet, not the
-// write lock. Callers that need predictable resource release MUST still call
+// the caller. For a write [Result] from [Engine.RunInTx] the statement's
+// storage transaction is already committed (fsynced) or rolled back before
+// RunInTx returns (#1281), so its write-admission slot and its schema-gate
+// hold are released at that point — a leaked, unclosed Result leaks only the
+// ResultSet, not any write resource. Callers that need predictable resource release MUST still call
 // Close themselves.
 //
 // Result is NOT safe for concurrent use.
@@ -5288,9 +5291,9 @@ type Result struct {
 
 	// matRows holds the rows drained at creation (audit gap F3,
 	// docs/isolation-design.md). A read drains through one MVCC snapshot and takes
-	// no barrier; a write drains inside its bracket, which holds the schema
-	// barrier SHARED, and its writes stay invisible to other readers until the
-	// transaction's commit record is published. Once materialised the Result
+	// no barrier; a write drains inside its bracket, which holds the schema gate
+	// weakly, and its writes stay invisible to other readers until its storage
+	// transaction commits. Once materialised the Result
 	// serves these buffered rows and holds NO lock while the caller iterates, so a
 	// long-open Result can never hold a writer's bracket open. matOn
 	// distinguishes a materialised Result (serve matRows) from a raw streaming
@@ -5600,11 +5603,11 @@ func (r *Result) rowSlice(i int) []expr.Value {
 // that re-hashing every column into a new map would cost — the alloc count is
 // unchanged (one map per retained row either way) but the per-row copy loop is
 // removed. A read query calls it with its reads bound to one MVCC snapshot and no
-// barrier held; a write query calls it inside its write bracket (the schema
-// barrier held SHARED), where every eager write is stamped with the
-// transaction's commit record. A concurrent reader therefore observes the
-// query's writes all at once, when that record is published, and the query
-// itself observes one consistent instant. After materialize
+// barrier held; a write query calls it inside its write bracket (the schema gate
+// held weakly), where every eager write belongs to the statement's storage
+// transaction. A concurrent reader therefore observes the query's writes all at
+// once, when that transaction commits, and the query itself observes one
+// consistent instant. After materialize
 // returns, the Result holds no lock; iteration is served from matRows. Errors
 // encountered during the drain are recorded on the ResultSet and surfaced via
 // Result.Err(); Close still commits/rolls back.
@@ -5618,8 +5621,8 @@ func (r *Result) materialize() {
 	// allocation-free typed estimate, so every bounded-resource guard still holds.
 	// The typed scalars copied into the chunk are value copies (int64/float64/bool
 	// and immutable string headers) or freshly built boxed temporals, so they alias
-	// no graph-internal state and the whole drain still runs under the visibility
-	// barrier exactly as the row drain does.
+	// no graph-internal state and the whole drain reads the statement's one
+	// snapshot exactly as the row drain does.
 	if r.matRowLen > 0 {
 		if cp, ok := r.rs.ColumnarProducer(); ok {
 			r.materializeColumnar(cp)
@@ -6038,7 +6041,7 @@ func applyWorkerAggRowBudget(p *exec.Project, bopts *buildOpts) *exec.Project {
 // The estimate is deliberately cheap: a fixed per-value overhead plus the
 // lengths of variable-size payloads (string bytes, list and map element counts,
 // node/relationship/path element counts). It NEVER fully encodes or serialises
-// the value — String() would allocate, defeating the point of a barrier-held
+// the value — String() would allocate, defeating the point of a per-row
 // budget. The structural types (node/relationship/path) are unfolded inline
 // rather than recursing through the any boundary so iterating their by-value
 // element slices ([]NodeValue, []RelationshipValue) does not box each element.
@@ -6113,10 +6116,10 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 // ([EngineOptions.MaxResultRows]) was hit, or [ErrResultBytesExceeded] when the
 // aggregate-byte budget ([EngineOptions.MaxResultBytes]) was hit. Either is
 // matchable with [errors.Is]. For an autocommit write statement a tripped guard
-// is a failed statement: its eager mutations were rolled back atomically inside
-// the barrier and nothing was made durable (#1338).
+// is a failed statement: its eager mutations were rolled back atomically by its
+// storage transaction and nothing was made durable (#1338).
 //
-// When the in-barrier WAL fsync failed (#1281), Err returns that error. RunInTx
+// When the commit's WAL fsync failed (#1281), Err returns that error. RunInTx
 // already surfaces it directly and does not hand such a Result back, so this is
 // a defensive backstop for any caller that nonetheless holds the Result: it
 // reports that the write did not become durable (and was therefore rolled back).
@@ -6149,7 +6152,7 @@ func (r *Result) IsClosed() bool { return r.closed.Load() }
 // ResultSet for such a result — the durability and visibility decision is made
 // and finalised before RunInTx returns, never deferred to Close. The
 // commit/rollback branches below survive only as a fallback for a Result that
-// reached Close without that in-barrier finalisation (e.g. one that was never
+// reached Close without that finalisation (e.g. one that was never
 // materialised), preserving the historical contract for that path.
 //
 // Close is idempotent: a second invocation returns nil without re-entering
@@ -6457,9 +6460,10 @@ type lpgLabelResolver struct {
 	// statistics collector (#2097/#2098) WITHOUT carrying a separate pointer for
 	// each: folding both into this single back-pointer keeps the per-query
 	// resolver at its pre-statistics two-word footprint (task #2101). It is nil
-	// for resolver instances built without an engine (the write-path build at
-	// execUnderBarrier, and some tests), in which case both Counts and Statistics
-	// report absence and every estimate provider falls back to estFallback.
+	// for resolver instances built without an engine (the write-path build of
+	// [Engine.execPagedStatement], and some tests), in which case both Counts and
+	// Statistics report absence and every estimate provider falls back to
+	// estFallback.
 	// Absence is harmless because estFallback is untrustworthy by construction, so
 	// the veto ([planStaysDefault]) keeps today's default plan. Since rmp #2766 the
 	// query path DOES gate on these estimates — the join reorder consumes them —
@@ -19120,8 +19124,8 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 // reads a stable column layout.
 //
 // Lazy node materialisation (#1500): the predicate is a single read-only expression
-// whose RowContext is evaluated and discarded inside the query's pinned visibility
-// barrier and never escapes into a result row, so a node referenced only through
+// whose RowContext is evaluated and discarded at the query's pinned snapshot
+// and never escapes into a result row, so a node referenced only through
 // scalar accesses (n.key, n["key"], n:Label) is materialised partially.
 // analyseNodeScalarUse runs once at build time; a bailout (complex expression kind)
 // disables the lazy path and restores full eager materialisation.
@@ -19589,15 +19593,12 @@ func readSlot(specs *[]readGroupSpec, col int, key string) (gi, ki int) {
 func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], ps exec.PagedSource, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
 	if ps != nil {
 		rd := pagedReader(ps)
-		pv, found, _, err := rd.nodeProperty(uint64(id), tp.prop)
+		sv, found, _, err := rd.nodePropertyScalar(uint64(id), tp.prop)
 		if err != nil {
 			_ = rd.fail(err) // recorded on the view, which fails the statement
 			return lpg.PropertyScalar{}, false
 		}
-		if !found {
-			return lpg.PropertyScalar{}, false
-		}
-		return lpg.ScalarOf(pv), true
+		return sv, found
 	}
 	if r == nil {
 		return g.NodePropertyScalarByID(id, tp.prop)
@@ -20808,7 +20809,7 @@ func attachWriteProfile(r *Result, op exec.Operator, prof *exec.Profiler) {
 	r.planMode = parser.PlanModeProfile
 }
 
-// buildScratch is the plan-build state [Engine.execUnderBarrier] needs once per
+// buildScratch is the plan-build state [Engine.execPagedStatement] needs once per
 // statement: the node walker and the label resolver the physical builder reads
 // the graph through. Both are two-word values whose only per-statement content
 // is the writer view, so allocating them fresh inside the bracket cost two

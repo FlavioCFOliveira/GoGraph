@@ -31,6 +31,15 @@
 // (rmp #3346), for the readers that ask for one key per row: a typed filter
 // comparison, and a lazy node whose expression reads one property.
 //
+// # The scalar constructor (rmp #3596)
+//
+// [MakeScalar] builds an lpg.PropertyScalar from unboxed parts, so a store
+// reader that decodes a stored value in place (the Cypher paged read seam)
+// returns the scalar without first building the boxed lpg.PropertyValue,
+// which heap-allocates every int64 outside 0..255, every float64, string and
+// temporal. The constructor is not public API for the same reason as the Date
+// read.
+//
 // # Mechanism
 //
 // graph/lpg registers its implementation once, from an init function. This
@@ -42,8 +51,9 @@
 // # Concurrency
 //
 // The registration is written once during package initialisation, before any
-// goroutine of the program can call [DateDays], [NodeScalars] or [NodeScalar],
-// and is read-only afterwards. [DateDays] is safe for concurrent use.
+// goroutine of the program can call [DateDays], [MakeScalar], [NodeScalars] or
+// [NodeScalar], and is read-only afterwards. [DateDays] and [MakeScalar] are
+// safe for concurrent use.
 // [NodeScalars] and [NodeScalar] are safe for concurrent use with distinct
 // [Hint] values; a Hint must not be shared by concurrent calls.
 package scalarseam
@@ -189,4 +199,36 @@ func NodeScalar[S any](view any, id uint64, keys []string, h *Hint) (S, bool) {
 		panic("scalarseam: no single-key read registered for this scalar type")
 	}
 	return f(view, id, keys, h)
+}
+
+// makeScalar is graph/lpg/value's func(kind value.PropertyKind, num uint64,
+// str string) value.PropertyScalar.
+var makeScalar any
+
+// RegisterMakeScalar records graph/lpg/value's scalar constructor. It must be
+// called once, from graph/lpg/value's initialisation; a second call is a
+// programming error and panics.
+func RegisterMakeScalar(f any) {
+	if makeScalar != nil {
+		panic("scalarseam: RegisterMakeScalar called twice")
+	}
+	makeScalar = f
+}
+
+// MakeScalar builds the lpg.PropertyScalar (S) that a scalar read of a stored
+// value of kind K returns, from its unboxed parts: num carries an int64's or a
+// float64's bits, 1 or 0 for a bool, or a Date's day count when kind is
+// PropTemporal; str carries a string. Any other kind yields the kind alone. A
+// store reader that decodes a value without building the boxed
+// lpg.PropertyValue uses it, so the read allocates nothing (rmp #3596). It
+// allocates nothing.
+//
+// It panics when graph/lpg/value has not registered a constructor for K and S,
+// which can only be a programming error.
+func MakeScalar[K, S any](kind K, num uint64, str string) S {
+	f, isF := makeScalar.(func(K, uint64, string) S)
+	if !isF {
+		panic("scalarseam: no scalar constructor registered for these types")
+	}
+	return f(kind, num, str)
 }
