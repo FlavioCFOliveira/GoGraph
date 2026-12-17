@@ -7,8 +7,10 @@ package kernel_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -175,6 +177,12 @@ func TestNodeCursor_ExistsMatchesSingle(t *testing.T) {
 // TestNodeCursor_ExistsReadsNoBody proves that Exists reads only the node
 // page: a node whose body is in a dynamic run costs Single the node page
 // twice and the run's page, and Exists the node page once.
+//
+// The pager counts every goroutine's accesses, and the store's background
+// work — the undo purge of the commit above — can fault a page inside a
+// probe's window (task 3609). Such accesses only add, so an existence probe
+// counts the fewest accesses of up to existsTrials runs: its own count. A
+// probe that read the body would exceed one access in every run.
 func TestNodeCursor_ExistsReadsNoBody(t *testing.T) {
 	t.Parallel()
 	g := openGraph(t)
@@ -199,22 +207,35 @@ func TestNodeCursor_ExistsReadsNoBody(t *testing.T) {
 	pager := g.Components().Pager
 	nc := g.Kernel().NodeCursor()
 	defer nc.Close()
-	accesses := func(probe func() (bool, error)) uint64 {
+	const existsTrials = 64
+	// accesses returns the fewest page accesses probe made over up to trials
+	// runs, stopping once a run made at most floor.
+	accesses := func(trials int, floor uint64, probe func() (bool, error)) uint64 {
 		t.Helper()
-		before := pager.Stats()
-		ok, err := probe()
-		after := pager.Stats()
-		if err != nil || !ok {
-			t.Fatalf("probe = %v, %v; want true", ok, err)
+		fewest := uint64(math.MaxUint64)
+		for i := range trials {
+			if i > 0 {
+				time.Sleep(time.Millisecond) // let the background work finish
+			}
+			before := pager.Stats()
+			ok, err := probe()
+			after := pager.Stats()
+			if err != nil || !ok {
+				t.Fatalf("probe = %v, %v; want true", ok, err)
+			}
+			fewest = min(fewest, (after.Hits+after.Faults)-(before.Hits+before.Faults))
+			if fewest <= floor {
+				break
+			}
 		}
-		return (after.Hits + after.Faults) - (before.Hits + before.Faults)
+		return fewest
 	}
-	single := accesses(func() (bool, error) { return nc.Single(ctx, s, id) })
-	exists := accesses(func() (bool, error) { return nc.Exists(ctx, s, id) })
+	single := accesses(1, 0, func() (bool, error) { return nc.Single(ctx, s, id) })
+	exists := accesses(existsTrials, 1, func() (bool, error) { return nc.Exists(ctx, s, id) })
 	if exists != 1 || single <= exists {
 		t.Fatalf("page accesses: Exists %d (want 1), Single %d (want more than Exists)", exists, single)
 	}
-	if kexists := accesses(func() (bool, error) { return g.Kernel().NodeExists(ctx, s, id) }); kexists != 1 {
+	if kexists := accesses(existsTrials, 1, func() (bool, error) { return g.Kernel().NodeExists(ctx, s, id) }); kexists != 1 {
 		t.Fatalf("page accesses: Kernel.NodeExists %d, want 1", kexists)
 	}
 }
