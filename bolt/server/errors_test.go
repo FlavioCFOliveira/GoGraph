@@ -79,6 +79,14 @@ func TestFailureCode(t *testing.T) {
 			want: "Neo.ClientError.Statement.TypeError",
 		},
 		{
+			// issue #36: a built-in function rejecting an argument of the
+			// wrong type returns *funcs.TypeError; it is a client fault, not
+			// the generic DatabaseError.UnknownError.
+			name: "funcs.TypeError built-in argument type wrapped",
+			err:  fmt.Errorf("exec: Project item %q eval: %w", "duration({days: 'x'})", &funcs.TypeError{Function: "duration", ArgIndex: 0, Want: "Number", Got: expr.KindString}),
+			want: "Neo.ClientError.Statement.TypeError",
+		},
+		{
 			name: "expr.EvalError EntityNotFound",
 			err:  &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read labels of deleted node"},
 			want: "Neo.ClientError.Statement.EntityNotFound",

@@ -104,6 +104,17 @@ func FailureCode(err error) string {
 		}
 	}
 
+	// A built-in function rejecting an argument of the wrong type returns
+	// [*funcs.TypeError] (e.g. duration({days: 'x'}) or toUpper(1)). The value
+	// came from the client's own statement and the refusal is deterministic,
+	// so it is a CLIENT fault, not a server-fault UnknownError; isClientFaultErr
+	// then forwards the message instead of masking it as an internal error
+	// (issue #36).
+	var fte *funcs.TypeError
+	if errors.As(err, &fte) {
+		return "Neo.ClientError.Statement.TypeError"
+	}
+
 	// An unsupported parameter type ([cypher.ErrUnsupportedParamType], wrapped
 	// by [cypher.BindParams] as "cypher: BindParams: key %q: …"). The request
 	// carried a value the engine cannot bind — a CLIENT fault — so it maps to
