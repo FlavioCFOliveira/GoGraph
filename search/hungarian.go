@@ -28,9 +28,9 @@ type Assignment struct {
 
 // Hungarian solves the rectangular assignment problem on the n*m
 // cost matrix using the Jonker-Volgenant / Kuhn-Munkres algorithm.
-// cost is given in row-major order (length n*m). When n <= m every
-// row is matched; rows beyond min(n, m) are unassigned. The
-// algorithm minimises the total cost.
+// cost is given in row-major order (length n*m). The shape must
+// satisfy 0 <= n <= m; every row is then matched to a distinct
+// column. The algorithm minimises the total cost.
 //
 // # Complexity
 //
@@ -55,7 +55,12 @@ type Assignment struct {
 // across iterations and a single non-finite value silently corrupts
 // the entire run, so validation is mandatory.
 //
-// Returns [ErrInvalidInput] when n > m. The Kuhn-Munkres augmenting-path
+// Returns an error wrapping [ErrInvalidInput] when n or m is negative or
+// len(cost) != n*m. When n == 0 it returns an empty Assignment and a nil
+// error.
+//
+// Returns an error wrapping [ErrInvalidInput] when n > m (m == 0 with
+// n > 0 included). The Kuhn-Munkres augmenting-path
 // formulation requires at least as many columns as rows; when n > m the
 // inner loop exhausts all m columns without finding a free slot and spins
 // forever. To assign rows to columns when n > m, transpose the cost matrix
@@ -82,22 +87,27 @@ func Hungarian(cost []float64, n, m int) (Assignment, error) {
 // augmenting-path loop, so cancellation is honoured promptly even on
 // large matrices. On cancellation returns (zero Assignment, wrapped ctx.Err()).
 //
-// Returns [ErrInvalidInput] when n > m. See [Hungarian] for details and
+// Returns an error wrapping [ErrInvalidInput] when n or m is negative,
+// len(cost) != n*m, or n > m (m == 0 with n > 0 included); n == 0 yields
+// an empty Assignment and a nil error. See [Hungarian] for details and
 // the transposition workaround.
 //
 // textbook Hungarian: validation + dual update + augment
 func HungarianCtx(ctx context.Context, cost []float64, n, m int) (Assignment, error) {
 	defer metrics.Time("search.HungarianCtx").Stop()
-	if n == 0 || m == 0 {
-		return Assignment{RowToCol: make([]int, n)}, nil
+	// Shape checks, in order: length (n*m computed without overflow),
+	// then n <= m, then the empty problem.
+	if n < 0 || m < 0 || (n > 0 && m > math.MaxInt/n) || len(cost) != n*m {
+		metrics.IncCounter("search.HungarianCtx.errors", 1)
+		return Assignment{}, fmt.Errorf("%w: Hungarian cost length %d, want n*m with n=%d, m=%d",
+			ErrInvalidInput, len(cost), n, m)
 	}
 	if n > m {
 		metrics.IncCounter("search.HungarianCtx.errors", 1)
 		return Assignment{}, fmt.Errorf("search: Hungarian requires n <= m (got n=%d, m=%d): %w", n, m, ErrInvalidInput)
 	}
-	if len(cost) != n*m {
-		metrics.IncCounter("search.HungarianCtx.errors", 1)
-		return Assignment{}, errors.New("search: Hungarian cost length must equal n*m")
+	if n == 0 {
+		return Assignment{RowToCol: []int{}}, nil
 	}
 	for _, v := range cost {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
