@@ -123,6 +123,9 @@ var ownedTempPrefixes = []string{
 	"isolation-paged-",
 	"fixture-records-",
 	"pagecache-bench-",
+	// internal/testfw — Env.TempDir, a per-test directory kept on failure
+	// (or with GOGRAPH_TEST_LEAVE_TEMP=1) for inspection.
+	"gograph-testfw-",
 	// examples/ — each example's throwaway store.
 	"gograph-ex04-",
 	"gograph-ex05-",
