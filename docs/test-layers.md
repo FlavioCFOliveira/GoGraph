@@ -1337,3 +1337,88 @@ The two constants are useful when a test must branch its body on
 layer membership rather than skip wholesale, for example to enlarge a
 workload size from "hundreds of nodes" to "millions of nodes" under
 the deeper layer.
+
+## Test medium: RAM drive and build artefacts
+
+Every test run puts the graph data files it creates on a RAM drive, unless that
+would weaken what the test proves.
+
+### Purpose
+
+The RAM drive only accelerates I/O on graph data files, so that persistence,
+durability, and MVCC scenarios run faster. It is never a realistic deployment: no
+conclusion about production performance, latency, throughput, or durability cost is
+drawn from a run on it. Such conclusions require a real disk.
+
+### What goes where
+
+* **RAM drive — graph data files only:** the directories and files created by
+  `store.Open`, `graph/lpg`, and the persistence layer (store directories, WAL
+  segments, snapshots, checkpoints, control and marker files) and the
+  `t.TempDir()` / `os.MkdirTemp` directories created for them. The graph runs the
+  real persistence path at RAM speed.
+* **`/Volumes/DataAUX` — everything else:** module cache, build cache, build
+  temporaries, test binaries (`go test -c` output), `internal/testbin` child
+  binaries, profiles, traces, logs, benchmark and `benchstat` output, scratch
+  scripts. Never the internal disk, never the RAM drive.
+
+Machine-wide settings (`go env -w`):
+
+* `GOCACHE=/Volumes/DataAUX/go/cache`
+* `GOMODCACHE=/Volumes/DataAUX/go/mod`
+* `GOTMPDIR=/Volumes/DataAUX/go/tmp`
+* `~/Library/Caches/gograph-testbin` links to `/Volumes/DataAUX/cache/gograph-testbin`.
+* `~/.cache/gograph-campaign` (profiles and logs) links to
+  `/Volumes/DataAUX/cache/gograph-campaign`.
+
+When `/Volumes/DataAUX` is not mounted, Go commands fail by design
+(`failed to initialize build cache`). Mount the disk; never repoint these variables
+or links to the internal disk.
+
+### Exceptions
+
+A test stays on a real disk only when the RAM drive would weaken its finding: a test
+that measures real-device fsync latency or throughput, or whose finding depends on
+real-disk timing that injected latency cannot reproduce. CPU-bound suites (parser,
+planner, algorithms) also use the RAM-drive environment; they neither gain nor lose.
+
+* The RAM drive's microsecond fsync hides races that live in an fsync window.
+  Concurrency tests therefore inject a seeded fsync latency
+  (`internal/synclatency.ForTest`, `store.Options.SyncLatency`); it is switched off
+  (`GOGRAPH_FSYNC_LATENCY=off`) for CPU and allocation benchmarks.
+* Crash tests (`kill -9`, fault injection) remain valid on a RAM drive: a process
+  kill loses no page cache on either medium.
+* Tests whose workload is sized by elapsed time grow with the medium's speed and can
+  exhaust the drive or time out. They are tracked and fixed as defects.
+* Prove equivalence once before relying on the drive for a suite: a short slice on
+  disk and on the RAM drive gives the same pass set.
+* The medium relaxes no gate and changes no test.
+
+### Mechanics on macOS
+
+* **Reuse first.** If a RAM volume is mounted (`mount` output, or `diskutil info`
+  showing `Virtual: Yes`), work in a fresh subdirectory on it. Create one only when
+  none exists:
+  `dev=$(hdiutil attach -nomount ram://<sectors>)`, then
+  `diskutil erasevolume APFS <Name> $dev` (mounts it at `/Volumes/<Name>`).
+  `newfs_apfs` followed by `mount -t apfs` fails (exit 66) and leaves images that
+  cannot be detached until a reboot.
+* **The build and the test process need different directories.** `t.TempDir()`
+  follows `GOTMPDIR` when it is set in the test process's environment, and `TMPDIR`
+  otherwise (measured). The value set with `go env -w GOTMPDIR` is not exported to
+  the test process. Therefore:
+  * `go`'s own environment keeps `GOTMPDIR` on `/Volumes/DataAUX`, so build
+    temporaries and test binaries stay there;
+  * the test process gets the RAM drive for both variables through `-exec`:
+
+    ```bash
+    go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...
+    ```
+
+  * a binary built with `go test -c -o /Volumes/DataAUX/<path>` runs the same way,
+    with both variables on the RAM drive in its own environment only;
+  * `internal/testbin` builds child binaries under
+    `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/DataAUX`), never under
+    `TMPDIR` or `GOTMPDIR`.
+* **Clean up:** delete the subdirectory; eject the drive (`diskutil eject $dev`)
+  only if this run created it.
