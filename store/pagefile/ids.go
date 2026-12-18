@@ -166,6 +166,7 @@ var (
 // IDAllocatorConfig configures [NewIDAllocator].
 //
 // An IDAllocatorConfig is a plain value; NewIDAllocator does not retain it.
+// It is safe for concurrent reads when no goroutine modifies it.
 type IDAllocatorConfig struct {
 	// Kind is the id space.
 	Kind IDKind
@@ -206,7 +207,8 @@ type idStream struct {
 	_    [64 - (8+8+8+2)%64]byte
 }
 
-// IDStats is a point-in-time view of an [IDAllocator]. It is a plain value.
+// IDStats is a point-in-time view of an [IDAllocator]. It is a plain value,
+// safe for concurrent reads when no goroutine modifies it.
 type IDStats struct {
 	// HighWater is the in-RAM high-water: every id at or above it was never
 	// handed out.

@@ -13,7 +13,9 @@ import (
 const importKeyCache = 4096
 
 // Sink receives the elements a reader decodes, in input order. [Importer]
-// and [Builder] implement it. A Sink is owned by the reader's goroutine.
+// and [Builder] implement it. A Sink is owned by the reader's goroutine: it
+// is never called concurrently, and implementations are not safe for
+// concurrent use.
 type Sink interface {
 	// AddNode creates the node keyed key when none exists.
 	AddNode(ctx context.Context, key string) error

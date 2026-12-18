@@ -269,7 +269,8 @@ type ConstraintDef struct {
 // Input is the content of a build. Nodes and Rels are streams read once, in
 // that order; Rels may be nil for a store without relationships.
 //
-// An Input is a plain value; Build does not retain it.
+// An Input is a plain value; Build does not retain it. Its Nodes and Rels
+// streams are consumed by one build and are not safe for concurrent use.
 type Input struct {
 	// Nodes yields the nodes (required).
 	Nodes iter.Seq2[*Node, error]
@@ -302,7 +303,8 @@ type StatsBuilder interface {
 
 // BuildOptions configures [Build].
 //
-// A BuildOptions is a plain value; Build does not retain it.
+// A BuildOptions is a plain value; Build does not retain it. It is safe for
+// concurrent reads when no goroutine modifies it.
 type BuildOptions struct {
 	// Logger receives one line per completed step; nil discards.
 	Logger *slog.Logger
@@ -326,7 +328,8 @@ type BuildOptions struct {
 	PreserveIDs bool
 }
 
-// BuildStats describes a completed build. It is a plain value.
+// BuildStats describes a completed build. It is a plain value, safe for
+// concurrent reads when no goroutine modifies it.
 type BuildStats struct {
 	// Nodes and Rels are the records written.
 	Nodes, Rels uint64

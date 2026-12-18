@@ -19,7 +19,8 @@ import (
 
 // Graph is the store-backed graph the interchange formats read and write:
 // string node keys and int64 weights, the instantiation of the in-memory
-// readers and writers.
+// readers and writers. As an alias of [paged.Graph] it has that type's
+// contract: safe for concurrent use by any number of goroutines.
 type Graph = paged.Graph[string, int64]
 
 // CheckEvery is the number of records between two checks of the export's
@@ -39,7 +40,8 @@ var (
 	ErrNilGraph = errors.New("graph/io: nil store")
 )
 
-// Prop is one property of a node: its key name and value.
+// Prop is one property of a node: its key name and value. It is a plain
+// value, safe for concurrent reads when no goroutine modifies it.
 type Prop struct {
 	Key   string
 	Value lpg.PropertyValue
@@ -210,7 +212,7 @@ func (s *Source) weightOf(ctx context.Context) (int64, error) {
 }
 
 // NodeScan iterates the nodes of a [Source] in ascending node-id order. It is
-// owned by the Source's goroutine.
+// owned by the Source's goroutine and is not safe for concurrent use.
 type NodeScan struct {
 	s   *Source
 	cur *kernel.NodeCursor

@@ -97,7 +97,8 @@ type Source[W any] struct {
 // Filter selects what [Build] projects.
 //
 // A Filter is a plain value; the build copies nothing from it and only
-// reads it.
+// reads it, so one Filter is safe for concurrent use by several builds as
+// long as no goroutine modifies it.
 type Filter struct {
 	// Labels are node label token ids: a node is projected when it carries
 	// at least one of them. Empty projects every node.

@@ -46,7 +46,8 @@ const allocShards = 64
 
 // AllocatorConfig configures [NewAllocator].
 //
-// An AllocatorConfig is a plain value; NewAllocator does not retain it.
+// An AllocatorConfig is a plain value; NewAllocator does not retain it. It
+// is safe for concurrent reads when no goroutine modifies it.
 type AllocatorConfig struct {
 	// Kind is the data file; it must have a space map ([FileKind.HasSpaceMap]).
 	Kind FileKind
