@@ -45,7 +45,8 @@ func Closeness[W any](c *csr.CSR[W]) []float64 {
 }
 
 // ClosenessCtx is the context-aware variant of [Closeness]. ctx.Err() is
-// checked at every source-node boundary; on cancellation it returns
+// checked before the first source and then every 1024 sources; on
+// cancellation it returns
 // (nil, wrapped ctx.Err()).
 func ClosenessCtx[W any](ctx context.Context, c *csr.CSR[W]) ([]float64, error) {
 	defer metrics.Time("search.centrality.ClosenessCtx").Stop()

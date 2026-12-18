@@ -23,6 +23,10 @@ import (
 // distinct-weighted inputs, and tied inputs may yield different but
 // equally-weighted trees).
 //
+// c must be symmetric (built with [csr.CSR.BuildSymmetric]): the tree
+// grows along out-arcs only. On a directed CSR the result is undefined;
+// a node reachable from src only against arc direction stays unreached.
+//
 // For floating-point Weight types it validates that no edge weight
 // is NaN or +/-Inf and returns [ErrInvalidInput] otherwise; integer
 // Weight types skip that pass.

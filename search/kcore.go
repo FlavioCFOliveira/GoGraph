@@ -21,6 +21,11 @@ import (
 // its coreness, and decrementing the remaining degree of each of
 // its neighbours. Total time is O(V + E) via bucket-list peeling.
 //
+// c must be symmetric (built with [csr.CSR.BuildSymmetric]): the
+// degree of a vertex is its out-degree in c. On a directed CSR the
+// result is undefined (a directed 3-cycle yields coreness 1, not the
+// undirected coreness 2).
+//
 // Concurrency: KCore is safe to invoke concurrently on a shared CSR.
 func KCore[W any](c *csr.CSR[W]) []int {
 	defer metrics.Time("search.KCore").Stop()

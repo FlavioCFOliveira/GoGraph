@@ -62,7 +62,7 @@ input contract is in its own godoc.
 |---------------------------|------------------------------------------------|-----------------------|
 | k-core / coreness         | Batagelj-Zaversnik 2003 bucket-list peeling, O(V + E) | `search/kcore.go`     |
 | Triangle counting         | total plus per-NodeID counts over a symmetric CSR with no self-loops or parallel edges | `search/triangles.go`, parallel variant in `search/triangles_parallel.go` |
-| Diameter (iFUB)           | 2-sweep BFS lower bound refined by iFUB; returns `(lo, hi, exact)` | `search/diameter.go`  |
+| Diameter (BoundingDiameters) | BoundingDiameters (Takes-Kosters 2011): BFS sweeps bound every candidate's eccentricity until none can raise the diameter; exact, returns `(lo, hi, exact)` with `lo == hi`; measures only the connected component of the lowest NodeID with an incident edge | `search/diameter.go`  |
 
 ## Minimum spanning trees
 
@@ -107,7 +107,7 @@ get 0.
 
 | Algorithm                  | File                                       |
 |----------------------------|--------------------------------------------|
-| Leiden (simplified)        | `search/community/leiden.go`               |
+| Leiden                     | `search/community/leiden.go`               |
 | Label propagation          | `search/community/label_propagation.go`    |
 
 ## Tier 2 algorithms
@@ -171,8 +171,10 @@ algorithm:
   `KShortestPathsLooplessCtxWithOpts` (bounded and cancellable) or
   `YenKShortest` (polynomial, node-simple), because the alias's
   own search is worst-case exponential in V.
-- Leiden in v1 is simplified to local moving + connected-
-  community split; the refinement and aggregation phases of
-  the full paper are deferred.
+- Leiden runs the three phases of the paper per pass — local
+  moving, refinement within each community, and aggregation of
+  the refined partition into super-nodes — then a final split of
+  disconnected communities. Edge weights are ignored (unit-weight
+  model).
 - Bridge / articulation detection in Hopcroft-Tarjan is
   surfaced through the [`BCCResult`](../search/bcc.go) struct.

@@ -40,6 +40,10 @@ type YenPath[W Weight] struct {
 // [ErrInvalidInput] through the Ctx variant) otherwise; integer
 // Weight types skip that pass.
 //
+// A negative edge weight met by the search makes the simple entry
+// return an empty result, indistinguishable from "dst unreachable";
+// [YenKShortestCtx] returns [ErrNegativeWeight] in that case.
+//
 // # K bounds and memory growth
 //
 // The implementation runs at most k * (V + E) Dijkstra calls and is
@@ -58,9 +62,6 @@ type YenPath[W Weight] struct {
 //     scheduled for a later task. Yen's spur-and-reroot pattern
 //     compounds the per-iteration cost too quickly past this
 //     point.
-//
-// Returned []YenPath retains pointers into the CSR vertex/edge
-// arrays — do NOT free the underlying CSR while iterating.
 func YenKShortest[W Weight](c *csr.CSR[W], src, dst graph.NodeID, k int) []YenPath[W] {
 	defer metrics.Time("search.YenKShortest").Stop()
 	out, _ := YenKShortestCtx(context.Background(), c, src, dst, k)

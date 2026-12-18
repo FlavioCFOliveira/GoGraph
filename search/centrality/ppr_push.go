@@ -45,8 +45,15 @@ func DefaultPPRPushOptions() PPRPushOptions {
 //
 // Dangling-node handling matches the ACL paper: residue at a node
 // with out-degree 0 is teleported back to src (probability alpha)
-// rather than redistributed to non-existent neighbours. This keeps
-// the rank vector summing to 1 within numerical tolerance.
+// rather than redistributed to non-existent neighbours.
+//
+// The rank vector does not sum to 1: the push stops with residue left
+// at every node it reached, and each push conserves mass, so
+// Σ rank = 1 − Σ residue. When the run ends because no node is above
+// the threshold (not because MaxSteps was reached), every residue r(v)
+// is below Epsilon·max(outdeg(v), 1), so
+// Σ residue < Epsilon · Σ_{v reached} max(outdeg(v), 1). A smaller
+// Epsilon brings the sum closer to 1.
 //
 // Concurrency: safe to invoke from any number of goroutines on a
 // shared CSR.
