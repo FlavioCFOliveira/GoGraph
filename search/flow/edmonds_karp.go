@@ -33,7 +33,7 @@ func EdmondsKarp(g *Network, src, sink int) int {
 // they could.
 func EdmondsKarpCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 	defer metrics.Time("search.flow.EdmondsKarpCtx").Stop()
-	if err := validateEndpoints(g.N(), src, sink); err != nil {
+	if err := validateEndpoints(g, src, sink); err != nil {
 		metrics.IncCounter("search.flow.EdmondsKarpCtx.errors", 1)
 		return 0, err
 	}

@@ -33,7 +33,15 @@ func NewCostNetwork(n int) *CostNetwork {
 // AddCostEdge inserts a directed edge from src to dst with the given
 // capacity and per-unit cost. The reverse edge is created with zero
 // capacity and -cost.
+//
+// src and dst must lie in [0, N()). Otherwise AddCostEdge stores
+// nothing and marks the network invalid for good: [MinCostMaxFlowCtx]
+// then returns (0, 0, error wrapping [ErrInvalidEndpoints]) and
+// [MinCostMaxFlow] returns (0, 0).
 func (g *CostNetwork) AddCostEdge(src, dst, capacity, cost int) {
+	if !g.acceptEdge(src, dst) {
+		return
+	}
 	g.heads[src] = append(g.heads[src], len(g.edgeTo))
 	g.edgeTo = append(g.edgeTo, dst)
 	g.cap = append(g.cap, capacity)
@@ -88,7 +96,7 @@ func MinCostMaxFlow(g *CostNetwork, src, sink int) (flow, cost int) {
 func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (totalFlow, totalCost int, err error) {
 	defer metrics.Time("search.flow.MinCostMaxFlowCtx").Stop()
 	n := g.N()
-	if verr := validateEndpoints(n, src, sink); verr != nil {
+	if verr := validateEndpoints(g.Network, src, sink); verr != nil {
 		metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
 		return 0, 0, verr
 	}

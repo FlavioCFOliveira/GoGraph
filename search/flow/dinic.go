@@ -13,6 +13,10 @@ import (
 // forward and reverse-edge adjacency lists (one slice per node) so
 // residual updates run in O(1) per edge.
 //
+// An edge added with an endpoint outside [0, N()) is not stored; the
+// network instead becomes invalid for good, and every flow entry point
+// over it reports [ErrInvalidEndpoints] (see [Network.AddEdge]).
+//
 // Concurrency: Network is not safe for concurrent mutation; AddEdge
 // and MaxFlow share the residual-capacity arrays without
 // synchronisation. Use a separate Network per goroutine, or
@@ -27,6 +31,9 @@ type Network struct {
 	heads  [][]int // edge indices per node (forward+reverse adjacency)
 	edgeTo []int   // destination of each edge
 	cap    []int   // remaining residual capacity per edge
+	// invalid is the sticky error set by the first AddEdge or
+	// AddCostEdge call with an endpoint outside [0, N()); nil otherwise.
+	invalid error
 }
 
 // NewNetwork returns an empty network with n nodes.
@@ -40,7 +47,17 @@ func (g *Network) N() int { return len(g.heads) }
 // AddEdge inserts a directed edge from src to dst with the given
 // capacity. Internally a reverse edge with zero capacity is added
 // so residuals are O(1) lookups.
+//
+// src and dst must lie in [0, N()). Otherwise AddEdge stores nothing
+// and marks the network invalid for good: [MaxFlowCtx],
+// [EdmondsKarpCtx] and [PushRelabelMaxFlowCtx] then return an error
+// wrapping [ErrInvalidEndpoints], and [MaxFlow], [EdmondsKarp] and
+// [PushRelabelMaxFlow] return 0. Capacity is validated by the
+// algorithm call (see [ErrCapacityOverflow]).
 func (g *Network) AddEdge(src, dst, capacity int) {
+	if !g.acceptEdge(src, dst) {
+		return
+	}
 	g.heads[src] = append(g.heads[src], len(g.edgeTo))
 	g.edgeTo = append(g.edgeTo, dst)
 	g.cap = append(g.cap, capacity)
@@ -74,7 +91,7 @@ func MaxFlow(g *Network, src, sink int) int {
 // they could; see [ErrCapacityOverflow] for the exact bound.
 func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 	defer metrics.Time("search.flow.MaxFlowCtx").Stop()
-	if err := validateEndpoints(g.N(), src, sink); err != nil {
+	if err := validateEndpoints(g, src, sink); err != nil {
 		metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
 		return 0, err
 	}

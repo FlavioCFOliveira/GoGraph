@@ -2,6 +2,7 @@ package flow
 
 import (
 	"errors"
+	"fmt"
 	"math/bits"
 )
 
@@ -38,7 +39,9 @@ var ErrCapacityOverflow = errors.New("flow: edge capacities or costs overflow in
 // ([MaxFlowCtx], [EdmondsKarpCtx], [PushRelabelMaxFlowCtx],
 // [MinCostMaxFlowCtx]) when src or sink is outside [0, N()) or when
 // src == sink. A well-formed s-t flow requires two distinct nodes that
-// lie within the network.
+// lie within the network. The same entry points return an error
+// wrapping it when [Network.AddEdge] or [CostNetwork.AddCostEdge] was
+// called on the network with an edge endpoint outside [0, N()).
 //
 // The non-context entry points ([MaxFlow], [EdmondsKarp],
 // [PushRelabelMaxFlow], [MinCostMaxFlow]) cannot surface an error in
@@ -46,9 +49,12 @@ var ErrCapacityOverflow = errors.New("flow: edge capacities or costs overflow in
 // (0, or (0, 0) for min-cost).
 var ErrInvalidEndpoints = errors.New("flow: src and sink must be distinct nodes within the network")
 
-// validateEndpoints checks that src and sink are valid, distinct node
-// indices for network g. It returns [ErrInvalidEndpoints] when any of
-// the following holds:
+// validateEndpoints checks that network g holds no rejected edge and
+// that src and sink are valid, distinct node indices for g. It returns
+// the sticky error recorded by [Network.AddEdge] or
+// [CostNetwork.AddCostEdge] (wrapping [ErrInvalidEndpoints]) when an
+// edge endpoint was out of range, and [ErrInvalidEndpoints] when any
+// of the following holds, with n = g.N():
 //
 //   - src < 0 or src >= n
 //   - sink < 0 or sink >= n
@@ -56,11 +62,29 @@ var ErrInvalidEndpoints = errors.New("flow: src and sink must be distinct nodes 
 //
 // validateEndpoints must be called before [validateCapacities] so that
 // OOB src values never reach the source-cut walk.
-func validateEndpoints(n, src, sink int) error {
+func validateEndpoints(g *Network, src, sink int) error {
+	if g.invalid != nil {
+		return g.invalid
+	}
+	n := g.N()
 	if src < 0 || src >= n || sink < 0 || sink >= n || src == sink {
 		return ErrInvalidEndpoints
 	}
 	return nil
+}
+
+// acceptEdge reports whether src and dst both lie in [0, g.N()). On
+// the first out-of-range endpoint it records the sticky error returned
+// by every flow entry point over g; later calls keep the first error.
+func (g *Network) acceptEdge(src, dst int) bool {
+	n := len(g.heads)
+	if src >= 0 && src < n && dst >= 0 && dst < n {
+		return true
+	}
+	if g.invalid == nil {
+		g.invalid = fmt.Errorf("%w: edge (%d, %d) outside [0, %d)", ErrInvalidEndpoints, src, dst, n)
+	}
+	return false
 }
 
 // validateCapacities checks that a [Network]'s capacities cannot drive
