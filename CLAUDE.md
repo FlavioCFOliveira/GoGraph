@@ -153,6 +153,14 @@ fewest iterations.
 
 ### Testing
 
+* **Correctness evidence comes only from tests:** the GoGraph test framework
+  (`internal/testfw`, built in sprint 384 on the model of the Apache Lucene test
+  framework: seeded randomised tests with reproducible failures, randomised and
+  fault-injecting components, reusable base suites, leak checks) and unit tests.
+  Examples, benchmarks, and ad hoc runs never establish that GoGraph works. Once
+  `internal/testfw` exists, every new test starts with `testfw.Begin(t)` and draws
+  randomness only from the returned `Env`, and every new test package declares
+  `func TestMain(m *testing.M) { testfw.Main(m) }`.
 * **Per change:** run the tests of the changed code, with `-race`, plus direct
   dependents the change can foreseeably break. Every test run must be able to fail
   on the change; vacuous runs are forbidden. Re-testing one failure runs that one
@@ -276,10 +284,15 @@ implementation. Full list and protocol: [`docs/prior-art.md`](docs/prior-art.md)
 * Pool per-query ephemeral buffers (priority queues, visited sets, path buffers)
   with `sync.Pool`.
 * Zero heap allocations in search inner loops.
-* Measure structural changes before and after with
-  `go test -bench=. -benchmem -count=5` and `benchstat`; profile with `pprof` any
-  algorithm over graphs above 10k nodes. Results are reported under the gate rule
-  in [Testing](#testing).
+* **Performance is measured with the GoGraph benchmark framework** (`bench/perf`,
+  `cmd/gograph-bench`; [`docs/benchmark-framework.md`](docs/benchmark-framework.md),
+  modelled on the Apache Lucene benchmark module), with its `go test -bench` micro
+  layer compared through `benchstat`. Each operation is observed with the technique
+  that best attributes its cost: CPU and heap profiling (`pprof`), execution tracing
+  (`runtime/trace`), logging, state dumps, allocation counts, on-disk footprint.
+* Measure structural changes before and after (`-count=5`, `benchstat`); profile
+  with `pprof` any algorithm over graphs above 10k nodes. Results are reported
+  under the gate rule in [Testing](#testing).
 * `unsafe` only when justified and documented.
 
 ### Idiomatic Go
@@ -379,6 +392,7 @@ make test-crashinject                   # crash/recovery battery
 ## Examples
 
 Examples under `examples/` are not part of the module: they are exercise harnesses
-that drive GoGraph features under realistic conditions and emit evidence of
-correctness and resource use. Their mandate and tooling:
+that drive GoGraph features under realistic conditions and emit observations of
+behaviour and resource use. Correctness guarantees rest on the test framework and
+unit tests; performance measurements on the benchmark framework. Their mandate and tooling:
 [`examples/README.md`](examples/README.md).

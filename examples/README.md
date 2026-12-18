@@ -44,4 +44,7 @@ be compared run to run. Tools:
 * **Storage footprint** — on-disk size of the store directory and its growth over
   the workload.
 
-Insights from examples feed `docs/benchmarks/` and the `rmp` backlog.
+Insights from examples feed `docs/benchmarks/` and the `rmp` backlog. Examples
+observe; they do not certify. Correctness guarantees rest on the test framework
+(`internal/testfw`) and unit tests, and performance measurements on the benchmark
+framework (`bench/perf`, [`docs/benchmark-framework.md`](../docs/benchmark-framework.md)).
