@@ -424,10 +424,29 @@ func rankDisagreements(first, second []rankedSite, n int) []string {
 	return out
 }
 
+// quietRaceExit sets GORACE for the rest of t so every child the test spawns
+// (subproc passes the parent's environment) exits without the race runtime's
+// default one-second sleep at exit (atexit_sleep_ms=1000), which a passing
+// -race child otherwise always pays. Race reports are unaffected. An existing
+// GORACE is kept and extended. The caller must not run in parallel.
+func quietRaceExit(t *testing.T) {
+	t.Helper()
+	const opt = "atexit_sleep_ms=0"
+	v := strings.TrimSpace(os.Getenv("GORACE"))
+	if strings.Contains(v, opt) {
+		return
+	}
+	if v != "" {
+		v += " "
+	}
+	t.Setenv("GORACE", v+opt)
+}
+
 // runControl executes one control fixture in a fresh child process and returns
 // the ranking of the mutex profile it produced.
 func runControl(t *testing.T, fixture string, level int) string {
 	t.Helper()
+	quietRaceExit(t)
 	dir := t.TempDir()
 	_, stderr, err := subproc.RunWithTimeout(t, 5*time.Minute, controlMode,
 		fixture, strconv.Itoa(level), dir)
@@ -441,6 +460,7 @@ func runControl(t *testing.T, fixture string, level int) string {
 // fresh child process and returns the ranking of its mutex profile.
 func runObservation(t *testing.T, workload string, level int) string {
 	t.Helper()
+	quietRaceExit(t)
 	dir := t.TempDir()
 	_, stderr, err := subproc.RunWithTimeout(t, 10*time.Minute, childMode,
 		workload, strconv.Itoa(level), string(contention.WindowProbe), dir)

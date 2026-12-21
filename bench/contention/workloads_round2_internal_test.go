@@ -90,6 +90,9 @@ func TestDiskArmIsAControl(t *testing.T) {
 // operations through each so a fixture that stopped constructing is caught here
 // rather than in the middle of a campaign.
 func TestCeilingArmsNameRealWorkloads(t *testing.T) {
+	// Two replicas: the smoke drive is a construction check on worker 0, and two
+	// still build the replica set rather than a single fixture.
+	clampCeilingReplicas(t, 2)
 	arms := ceilingArms()
 	if len(arms) == 0 {
 		t.Fatal("no ceiling arms registered")

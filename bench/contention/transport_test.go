@@ -196,6 +196,7 @@ func TestTransportAB(t *testing.T) {
 // noise) or "ab" (the labels ARE the transports).
 func runTransportCampaign(t *testing.T, root, mode string, labels []string) {
 	t.Helper()
+	quietRaceExit(t)
 	if !filepath.IsAbs(root) {
 		t.Fatalf("output directory must be absolute (the child runs in its own temp cwd), got %q", root)
 	}

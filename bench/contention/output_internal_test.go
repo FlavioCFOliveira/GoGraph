@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -21,6 +22,19 @@ const (
 	outputWorkers = 3
 	outputOps     = 12
 )
+
+// clampCeilingReplicas sets GOMAXPROCS to n for the rest of t and restores it
+// when t ends. A ceiling arm builds one fixture replica per GOMAXPROCS
+// ([ceilingReplicas]); a correctness test needs only as many replicas as it has
+// workers, not one per core. At GOMAXPROCS=10 under -race the
+// lpg-neighbours-read ceiling arm alone spent 173 s building ten 20000-node
+// graphs in TestWorkloadOutputsVerified. The caller must not run in parallel:
+// GOMAXPROCS is process-wide.
+func clampCeilingReplicas(t *testing.T, n int) {
+	t.Helper()
+	prev := runtime.GOMAXPROCS(n)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+}
 
 // runOp runs operation (worker, iter) of fx as every driver does: its
 // Prepare, when it has one, then its Op.
@@ -41,6 +55,9 @@ func runOp(ctx context.Context, fx Fixture, worker, iter int) (Out, error) {
 //     an output it does not compare;
 //   - Final, where present, accepts the end state.
 func TestWorkloadOutputsVerified(t *testing.T) {
+	// One replica per worker: each worker still meets its own replica, so
+	// replica routing is exercised exactly as at full width.
+	clampCeilingReplicas(t, outputWorkers)
 	ws := append(All(), ceilingArms()...)
 	for _, w := range ws {
 		t.Run(w.Name, func(t *testing.T) {
