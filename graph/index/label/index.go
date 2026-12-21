@@ -32,8 +32,8 @@
 // both halves of its event stream; ScopeEdge, today, has one.
 //
 // The scoped surface, the range operations and the serialized form are
-// exercised by the `label-index-scoped` simulator scenario
-// (internal/sim/label_index_scoped.go).
+// exercised by the index conformance suite (internal/testfw/conform/indexconf,
+// run from this package's conform_test.go).
 package label
 
 import (

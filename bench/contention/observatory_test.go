@@ -307,7 +307,7 @@ func TestObserveNegativeControl(t *testing.T) {
 }
 
 // stabilityWorkload and stabilityLevel are the real module workload and
-// concurrency level the reproducibility criterion and its short-layer
+// concurrency level the reproducibility criterion and its single-observation
 // non-vacuity check observe.
 const (
 	stabilityWorkload = "cypher-write-mem"
@@ -317,13 +317,20 @@ const (
 	minModuleSites = 3
 )
 
-// TestObserveAttributesModuleSites is the short-layer half of the
+// TestObserveAttributesModuleSites is the single-observation half of the
 // reproducibility criterion: ONE fresh-process observation of a real module
-// workload must attribute at least minModuleSites GoGraph lock sites. Without
-// it, an instrument that had stopped attributing module frames at all (a
-// profile that no longer carries them, or a moduleSites that no longer parses
-// pprof's output) would only be caught in the soak layer.
+// workload must attribute at least minModuleSites GoGraph lock sites, so an
+// instrument that had stopped attributing module frames (a profile that no
+// longer carries them, or a moduleSites that no longer parses pprof's output)
+// is caught before the two-observation comparison.
+//
+// Layer: soak (testlayers.RequireSoak). Its one observation window costs 65–72 s
+// under -race (task 3702), more than the short layer's whole 60 s package
+// budget. The short layer still checks the observation pipeline end to end on
+// the control fixtures (TestObserveSeesKnownContention and
+// TestObserveNegativeControl parse a mutex profile from a fresh child).
 func TestObserveAttributesModuleSites(t *testing.T) {
+	testlayers.RequireSoak(t)
 	sites := moduleSites(t, runObservation(t, stabilityWorkload, stabilityLevel))
 	if len(sites) < minModuleSites {
 		t.Fatalf("one observation of %s at level %d attributed %d module lock sites, want >= %d: %v",

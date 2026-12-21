@@ -31,7 +31,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -41,10 +41,10 @@ const dfPages = 4
 
 // dfOpen opens the store on d with a dfPages-page undo space and one stream,
 // calling hold (when non-nil) on the purge before its worker starts.
-func dfOpen(t *testing.T, d *sim.SimDisk, hold func(p *undo.Purger)) *ffGraph {
+func dfOpen(t *testing.T, d *simdisk.Disk, hold func(p *undo.Purger)) *ffGraph {
 	t.Helper()
 	ctx := t.Context()
-	o := d.PagedOptions(&paged.Options{
+	o := ffPagedOptions(d, &paged.Options{
 		PageCacheBytes:     4 << 20,
 		Streams:            1,
 		CheckpointInterval: 1000 * time.Hour,

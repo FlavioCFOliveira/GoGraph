@@ -23,7 +23,7 @@ func TestPackStreamScriptTiny(t *testing.T) {
 	perftest.RequireIdenticalWork(t, a, b)
 }
 
-// TestRoundTripScriptTiny runs the round-trip script (sim, tcp and connection
+// TestRoundTripScriptTiny runs the round-trip script (tcp and connection
 // churn) at widths 1 and 64 twice: rows over Bolt must equal the engine's,
 // the runs must do identical work, and no goroutine may outlive the run.
 func TestRoundTripScriptTiny(t *testing.T) {

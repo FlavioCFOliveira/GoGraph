@@ -263,8 +263,9 @@ func Layout(nVertices, nEdges uint64, weight WeightKind) (header Header, totalBy
 // Layout signals "these counts have no on-disk representation" by returning a
 // ZERO Header alongside a zero totalBytes, and its godoc names TWO callers that
 // must reject that rather than proceed: "the writer and [Header.validate]".
-// Header.validate did; internal/sim's csrfile access matrix did; the writer read
-// the zero totalBytes into a variable and carried on (rmp #2744).
+// Header.validate did; the csrfile access matrix of the former deterministic
+// simulator (removed in rmp #3723) did; the writer read the zero totalBytes into
+// a variable and carried on (rmp #2744).
 //
 // Proceeding was never merely untidy. The zero Header's VerticesOffset is 0, so
 // the first thing writeSections computes is a padding run of

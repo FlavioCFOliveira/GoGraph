@@ -636,8 +636,8 @@ func WriteSnapshotCSRCtx[W any](ctx context.Context, dir string, c *csr.CSR[W]) 
 // writeSnapshotCSRCtxWith is the filesystem-seam implementation behind
 // [WriteSnapshotCSRCtx]: every filesystem operation of the legacy CSR-only
 // snapshot publish routes through fsys, so the OS backend reproduces the
-// historical bytes and durability ordering exactly while the simulator can
-// supply an in-memory disk.
+// historical bytes and durability ordering exactly while a test can supply
+// an in-memory disk.
 //
 // snapshot publish: dir prep + CSR write + manifest write + atomic rename + ctx ticks
 func writeSnapshotCSRCtxWith[W any](ctx context.Context, fsys fileSystem, dir string, c *csr.CSR[W]) error {

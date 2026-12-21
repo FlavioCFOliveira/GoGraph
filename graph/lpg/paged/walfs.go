@@ -12,8 +12,8 @@ import (
 // backend (wal.OpenFSWithOptions). The control-file probe and the recovery
 // scan read the log through the same value, opening files with os.O_RDONLY.
 //
-// It exists for the deterministic simulator (internal/sim), which runs the
-// whole paged store over its in-memory disk; production stores leave
+// It exists for in-memory test disks (internal/testfw/simdisk), which run the
+// whole paged store over a simulated disk; production stores leave
 // [Options.WALFS] nil and use the operating-system filesystem. A WAL opened
 // through a WALFS takes no OS lock (wal.OpenFSWithOptions), so the caller
 // guarantees a single open store per directory.

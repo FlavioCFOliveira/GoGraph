@@ -1758,8 +1758,8 @@ func (e *Engine) statsCollectorOrInit() *statsCollector {
 // demand-started background vacuum. That vacuum exits on its own once there is
 // nothing left to reclaim, so an owner that never closes leaks nothing — but an
 // owner that wants the goroutine gone at a KNOWN instant had no way to say so,
-// because the engine holds the only reference to its graph. `internal/sim`'s
-// metrics oracle found the gap immediately: it certifies that a workload returns
+// because the engine holds the only reference to its graph. The metrics oracle
+// of the former deterministic simulator (removed in rmp #3723) found the gap immediately: it certifies that a workload returns
 // to its exact goroutine baseline with zero slack, and it had no teardown to call.
 //
 // It closes the GRAPH and nothing else. The engine's own state — the plan cache,
@@ -14574,7 +14574,7 @@ func resolveCountExpr(e ast.Expression, params map[string]expr.Value, reg expr.F
 //
 // Neo4j spells this Math.addExact and throws on overflow. This engine must not:
 // its pinned pagination contract says a SKIP past the end of the input returns
-// zero rows rather than erroring (internal/sim/surface_order.go). The planner
+// zero rows rather than erroring. The planner
 // separately refuses to fuse when BOTH bounds are literals and their sum
 // overflows (ir.fusibleTopBound), which is the case it can decide before the
 // parameters are known.

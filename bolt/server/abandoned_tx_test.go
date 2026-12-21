@@ -142,8 +142,9 @@ func TestAbandonedTx_BusyTransactionIsNotReaped(t *testing.T) {
 // concurrency control is MVCC with per-object conflict detection), so write
 // transactions are no longer capped at one server-wide and are as concurrent as
 // read ones. Read transactions are used here only because they are the simplest
-// thing to leave open; internal/sim's bolt-tx-quota arm fills the cap with one of
-// each and asserts that both count against it (rmp #2482).
+// thing to leave open; the bolt-tx-quota arm of the former deterministic simulator (removed in rmp #3723)
+// filled the cap with one of each and asserted that both count against it
+// (rmp #2482).
 func TestAbandonedTx_PerPrincipalCapRejectsWithTypedError(t *testing.T) {
 	t.Parallel()
 	const cap = 2

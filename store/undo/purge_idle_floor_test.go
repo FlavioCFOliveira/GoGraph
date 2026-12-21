@@ -20,7 +20,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -37,7 +37,7 @@ const (
 
 // ifOpen opens the store on d with the default number of streams and, when
 // limitPages is positive, UndoSpaceLimit = MaxTxUndoBytes = limitPages pages.
-func ifOpen(t *testing.T, d *sim.SimDisk, limitPages int64) *ffGraph {
+func ifOpen(t *testing.T, d *simdisk.Disk, limitPages int64) *ffGraph {
 	t.Helper()
 	ctx := t.Context()
 	opts := &paged.Options{
@@ -50,7 +50,7 @@ func ifOpen(t *testing.T, d *sim.SimDisk, limitPages int64) *ffGraph {
 		opts.UndoSpaceLimit = limitPages * pagefile.PageSize
 		opts.MaxTxUndoBytes = limitPages * pagefile.PageSize
 	}
-	c, err := paged.Assemble(ctx, ffDir, d.PagedOptions(opts))
+	c, err := paged.Assemble(ctx, ffDir, ffPagedOptions(d, opts))
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestPurge_DeferredHeadUnderOnePageLimit(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	d := ffNewStore(t, 35823)
-	o := d.PagedOptions(&paged.Options{
+	o := ffPagedOptions(d, &paged.Options{
 		PageCacheBytes:     4 << 20,
 		Streams:            1,
 		CheckpointInterval: 1000 * time.Hour,

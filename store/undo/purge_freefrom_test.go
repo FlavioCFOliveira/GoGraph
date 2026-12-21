@@ -7,15 +7,20 @@ package undo_test
 // before the stream heads. Opening the store must find them in a bounded
 // number of page reads (D29), and a crash anywhere in their freeing must leave
 // them freed exactly once: no page freed twice, none leaked. The stores live
-// on internal/sim's SimDisk, which models a host crash (unsynced bytes lost),
-// a torn in-place page write and kill -9; [undo.SetPurgeHoldFrees] holds the
-// leftover frees so the lagging state is deterministic.
+// on a [simdisk.Disk], which models a host crash (unsynced bytes lost), a torn
+// in-place page write and kill -9; [undo.SetPurgeHoldFrees] holds the leftover
+// frees so the lagging state is deterministic.
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,7 +28,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
+	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -61,10 +67,10 @@ func ffConfig() paged.Config[string, float64] {
 // ffOpen opens the store on d through the production assembly, calling hold
 // (when non-nil) on the purge before its worker starts, and returns the graph
 // and the pages the open read.
-func ffOpen(t *testing.T, d *sim.SimDisk, hold func(p *undo.Purger)) (*ffGraph, uint64) {
+func ffOpen(t *testing.T, d *simdisk.Disk, hold func(p *undo.Purger)) (*ffGraph, uint64) {
 	t.Helper()
 	ctx := t.Context()
-	o := d.PagedOptions(ffOptions())
+	o := ffPagedOptions(d, ffOptions())
 	c, err := paged.Assemble(ctx, ffDir, o)
 	if err != nil {
 		t.Fatalf("assemble: %v", err)
@@ -330,13 +336,94 @@ func ffCloseClean(t *testing.T, g *ffGraph) {
 	}
 }
 
-func ffNewStore(t *testing.T, seed uint64) *sim.SimDisk {
+func ffNewStore(t *testing.T, seed uint64) *simdisk.Disk {
 	t.Helper()
-	d := sim.NewSimDisk(sim.NewSeed(seed), 0)
-	if err := sim.CreatePagedStore(t.Context(), d, ffDir, pagefile.WeightEncoding{Kind: pagefile.WeightNone}); err != nil {
+	d := simdisk.NewDisk(seed, 0)
+	if err := ffCreatePagedStore(t.Context(), d, t.TempDir(), ffDir); err != nil {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// ffPagedOptions returns a copy of base whose data files and WAL live on d,
+// bound to d's current process incarnation. Take new options after every
+// crash: the old ones fail every operation.
+func ffPagedOptions(d *simdisk.Disk, base *paged.Options) *paged.Options {
+	o := *base
+	o.FS = d.PageFS()
+	o.WALFS = d.WALFS()
+	o.NoSync = false
+	return &o
+}
+
+// ffCreatePagedStore lays a committed, empty, unweighted paged store at dir on
+// d: every byte durable and every name dir-synced, as the store's creation
+// leaves them (storage format §3.2). The store is built by the production
+// creation path (bulk.Build with an empty input) under the OS directory tmp,
+// then copied onto d. The builder has no filesystem seam, and creation is a
+// precondition here, not the subject.
+func ffCreatePagedStore(ctx context.Context, d *simdisk.Disk, tmp, dir string) error {
+	src := filepath.Join(tmp, "store")
+	in := &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}}
+	if _, err := bulk.Build(ctx, src, in, bulk.BuildOptions{
+		Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightNone},
+		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
+		PageCacheBytes: bulk.MinBuildPageCacheBytes,
+	}); err != nil {
+		return fmt.Errorf("create paged store: %w", err)
+	}
+	var dirs []string
+	if parent := path.Dir(dir); parent != "." && parent != "/" {
+		dirs = append(dirs, parent)
+	}
+	err := filepath.WalkDir(src, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := path.Join(dir, filepath.ToSlash(rel))
+		switch {
+		case e.IsDir():
+			dirs = append(dirs, target)
+			return d.MkdirAll(target, 0)
+		case e.Type().IsRegular():
+			return ffImportFile(d, p, target)
+		default:
+			return fmt.Errorf("%s: not a regular file or directory", p)
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("create paged store: %w", err)
+	}
+	for _, p := range dirs {
+		if err := d.DirSync(p); err != nil {
+			return fmt.Errorf("create paged store: %w", err)
+		}
+	}
+	return nil
+}
+
+// ffImportFile copies the OS file src to dst on d and fsyncs it.
+func ffImportFile(d *simdisk.Disk, src, dst string) error {
+	in, err := os.Open(src) //nolint:gosec // G304: src is a file of the bulk store this test just built under t.TempDir()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }() // read-only: a close error loses nothing
+	h, err := d.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(h, in); err != nil {
+		return errors.Join(err, h.Close())
+	}
+	if err := h.Sync(); err != nil {
+		return errors.Join(err, h.Close())
+	}
+	return h.Close()
 }
 
 // TestPurge_OpenReadsBoundedUndoPages leaves a lagging purge's pages unfreed
@@ -515,10 +602,10 @@ func ffWriteBack(t *testing.T, g *ffGraph) {
 // ffUnsynced returns one torn run per data-file page whose live image differs
 // from its durable one in more than its first sector: the first half of the
 // page's sectors reach the platter.
-func ffUnsynced(t *testing.T, d *sim.SimDisk) []sim.SectorRun {
+func ffUnsynced(t *testing.T, d *simdisk.Disk) []simdisk.SectorRun {
 	t.Helper()
 	const sector = 512
-	var runs []sim.SectorRun
+	var runs []simdisk.SectorRun
 	for _, k := range pagefile.FileKinds() {
 		p := path.Join(ffDir, pagefile.PagesDir, k.String())
 		live, err := d.ReadFile(p)
@@ -535,7 +622,7 @@ func ffUnsynced(t *testing.T, d *sim.SimDisk) []sim.SectorRun {
 			if bytes.Equal(a[sector:], b[sector:]) {
 				continue
 			}
-			runs = append(runs, sim.SectorRun{Path: p, Off: int64(lo), Sectors: pagefile.PageSize / sector / 2})
+			runs = append(runs, simdisk.SectorRun{Path: p, Off: int64(lo), Sectors: pagefile.PageSize / sector / 2})
 		}
 	}
 	return runs

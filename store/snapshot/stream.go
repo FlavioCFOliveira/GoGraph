@@ -111,7 +111,7 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 		if decodeErr != nil {
 			// Keep the component's typed sentinel (ErrPropertiesCorrupted,
 			// ErrEdgeHandlesCorrupted) in the chain, as the materialising reader
-			// did: callers and the simulator's corruption scenario match it.
+			// did: callers match it.
 			return fmt.Errorf("%w: %s crc32c=%d want=%d: %w", ErrCorrupted, c.name, got, c.crc, decodeErr)
 		}
 		return fmt.Errorf("%w: %s crc32c=%d want=%d", ErrCorrupted, c.name, got, c.crc)
@@ -129,7 +129,7 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 
 // seamFS returns the fileSystem a caller of internal/snaprestore passed: nil
 // selects the OS backend; any other value must implement this package's
-// fileSystem seam (the simulator's in-memory disk does), and anything else is a
+// fileSystem seam (an in-memory test disk may), and anything else is a
 // programming error and panics.
 func seamFS(fsys any) fileSystem {
 	if fsys == nil {
@@ -149,7 +149,7 @@ func seamFS(fsys any) fileSystem {
 // empty; [restoreProperties] and [restoreEdgeHandles] stream those components
 // into the graph. The snapshot directory must stay unchanged until both have
 // returned. It is the loader store/recovery opens a store with, through
-// internal/snaprestore (the simulator passes its own fileSystem there).
+// internal/snaprestore (a test may pass its own fileSystem there).
 func loadSnapshotStreamedWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 	return loadSnapshotFullWith(fsys, dir, true)
 }

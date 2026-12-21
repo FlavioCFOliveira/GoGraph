@@ -137,7 +137,7 @@ func Open(dir string) (Source, error) {
 }
 
 // OpenFS is [Open] reading through fsys, which must implement store/snapshot's
-// filesystem seam; the simulator passes its in-memory disk adapter.
+// filesystem seam; a test may pass an in-memory disk adapter.
 func OpenFS(fsys any, dir string) (Source, error) {
 	mustRegistered()
 	return open(fsys, dir)

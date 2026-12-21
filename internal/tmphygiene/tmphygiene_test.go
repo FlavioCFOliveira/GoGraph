@@ -76,11 +76,11 @@ var ownedTempPrefixes = []string{
 	// directory, which crashinject.Run never does; listed because the binary is
 	// runnable by hand.
 	"crashinject-",
-	// internal/sim — scenario directories.
+	// the former deterministic simulator (removed in rmp #3723) — retired scenario prefixes, kept per the rule above.
 	"sim-bulkimport-img-",
 	"sim-bulkimport-",
 	"sim-bulk-",
-	// internal/sim — the bulk-load-oracle scenario's real-filesystem arm (rmp
+	// The former simulator — the bulk-load-oracle scenario's real-filesystem arm (rmp
 	// #2488), which publishes through Finalise's own os-backed csrfile writer
 	// because that path binds the OS backend and no SimDisk can reach it.
 	//
@@ -94,11 +94,11 @@ var ownedTempPrefixes = []string{
 	// of another, as "sim-bulkimport-img-" is of "sim-bulkimport-".)
 	"sim-bulkoracle-",
 	"sim-extern-",
-	// internal/sim — the cert-rotation scenario's projection directory (rmp #2481).
+	// The former simulator — the cert-rotation scenario's projection directory (rmp #2481).
 	// CertReloader reads through os.Stat and tls.LoadX509KeyPair, so the images the
 	// SimDisk holds must be projected onto real files for it to read at all.
 	"sim-cert-rotation-",
-	// internal/sim — the ...Ctx cancellation battery's csrfile fixture (rmp #2489).
+	// The former simulator — the ...Ctx cancellation battery's csrfile fixture (rmp #2489).
 	// The search/extern rows need a real mmap-backed csrfile.Reader, which
 	// csrfile.Open binds to the OS backend, so no SimDisk can serve it.
 	//
@@ -109,8 +109,8 @@ var ownedTempPrefixes = []string{
 	// bucket (rmp #2586).
 	"sim-ctxcancel-",
 	// The paged engine (sprint 382): the in-memory mode's private store
-	// directory (graph/lpg/paged OpenInMemory), the simulator's store-creation
-	// staging directory (internal/sim/paged.go CreatePagedStore), the shape
+	// directory (graph/lpg/paged OpenInMemory), the former simulator's
+	// store-creation staging directory (gograph-sim-paged-, retired), the shape
 	// recorder's store (internal/shapegen/recorder.go), the TCK world's store
 	// (cypher/tck/world_test.go), the isolation specs' store
 	// (internal/isolationtest/paged_specs_test.go), the bench fixture's

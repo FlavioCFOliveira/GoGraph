@@ -283,7 +283,7 @@ func (r *CertReloader) now() time.Time {
 // the parameter type or structurally implement it: the method is unreachable
 // from outside GoGraph even though its name is capitalised. An export_test.go
 // wrapper would not do — a _test.go file is compiled only into its own
-// package's test binary, so internal/sim could never reach it.
+// package's test binary, so no other package's tests could reach it.
 func (r *CertReloader) SetClock(clk clock.Clock) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

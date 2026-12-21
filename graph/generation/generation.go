@@ -37,8 +37,7 @@
 // engine. The graph of record is the paged store behind
 // [github.com/FlavioCFOliveira/GoGraph/graph/lpg.Graph], whose reads resolve
 // against MVCC snapshots and never go through a generation. Nothing in the engine
-// uses this package; its callers are internal/sim (the generation-swap scenario)
-// and the benchmarks under bench/. It is a utility a consumer may use to cache a
+// uses this package; its callers are the benchmarks under bench/. It is a utility a consumer may use to cache a
 // derived structure, and the rule above is the contract for doing so safely. It
 // never decides what is visible.
 //

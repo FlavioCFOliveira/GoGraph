@@ -95,14 +95,14 @@ figures in this section are `-race` figures, and it stays the reference point if
 Every package over the soft budget is listed, with its measured cost and the
 reason. The reason is the same for all of them and it is measured, not asserted:
 **the race detector**, whose per-package amplification is what puts them over.
-Under coverage instrumentation only `internal/sim` exceeds 60 s at all. The
+Under coverage instrumentation no package exceeded 60 s except the deterministic
+simulator package, removed in rmp #3723. The
 unmarked rows are the 2026-08-25 in-suite run; the marked rows are later
 measurements explained under the table. Rows that name `examples/` are
 dated measurements: that tree was removed from the module in `678ffd0e`.
 
 | Package | `-race` | no `-race` | Amplification |
 |---|---|---|---|
-| `internal/sim` | 565.8 s | 103.9 s | 5.4× |
 | `cypher` § | 321.7 s → **1,486.9 s** | 54.4 s → **95.7 s** | 5.9× → **15.5×** |
 | `cypher/exec` ‡‡ | 177.8 s → **18.1 s** | 3.0 s → **1.3 s** | 58.4× → **13.6×** |
 | `bench/audit352` † | 180.6 s | 50.1 s | 3.6× |
@@ -115,8 +115,8 @@ dated measurements: that tree was removed from the module in `678ffd0e`.
 | `cypher/tck` | 68.5 s | 7.9 s | 8.7× |
 | `store/recovery` | 66.3 s | 58.6 s | 1.1× |
 
-Three packages exceed the 240 s hard ceiling — `internal/sim`, `cypher` and
-`bench/audit352` — and each carries a named override below. `cypher/exec` was a
+Two packages exceed the 240 s hard ceiling — `cypher` and `bench/audit352` —
+and each carries a named override below. `cypher/exec` was a
 fourth breach and is **not** on that list: it was fixed rather than accommodated
 (rmp #2672), and the reasoning is recorded under the table. `bench/audit352` is
 the one whose breach is invisible in this table, because the figure shown for it
@@ -345,8 +345,8 @@ entry**. Recorded here so it is not re-derived: the override rule would have rea
 the worst in-suite observation, 252.3 s, and produced 252.3 × 1.25 = 315.4 →
 **360 s**. It was rejected on three measured grounds.
 
-* It would have been a different *kind* of accommodation from the three existing
-  entries. `internal/sim`, `cypher` and `bench/audit352` are genuinely heavy
+* It would have been a different *kind* of accommodation from the existing
+  entries. `cypher` and `bench/audit352` are genuinely heavy
   packages doing real work; `cypher/exec` costs **1.334 s** without `-race`. Its
   budget problem was not size, it was one constant in one test.
 * It would not even have bought reliability. A 360 s ceiling sits above a single
@@ -428,7 +428,6 @@ this document × 1.25, rounded up to the whole minute.
 
 | Package | Worst in-suite | × 1.25 | Ceiling |
 |---|---|---|---|
-| `internal/sim` | 602.9 s | 753.6 s | **780 s** |
 | `cypher` § | 1,486.9 s | 1,858.6 s | **1,860 s** |
 | `bench/audit352` | 328.7 s | 410.9 s | **420 s** |
 
@@ -440,14 +439,10 @@ version is that the package costs 1.334 s without `-race`, so an override would
 have raised the ceiling for 579 cheap tests in order to accommodate one
 expensive one.
 
-**Worst-observed, not last-measured.** `internal/sim` has been recorded in-suite
-on this hardware at 545.8 s, 557.4 s, 564.0 s, 565.8 s and 602.9 s — a **10.5 %
-spread** — and twice more at 600.7 s and 601.7 s, both of which were
-`panic: test timed out` against the old 600 s default and so are *lower bounds*
-on the real cost. A ceiling fitted to whichever run happened to be measured
-would false-red on a busier day; 780 s leaves **29 %** headroom over the worst of
-them while still tripping on a genuine 25 % cost regression, and stays far clear
-of `SHORT_TIMEOUT` (75 m).
+**Worst-observed, not last-measured.** A ceiling fitted to whichever run
+happened to be measured would false-red on a busier day; the rule reads the worst
+recorded figure, and the × 1.25 margin still trips on a genuine 25 % cost
+regression.
 
 § **The `cypher` entry is derived from a STANDALONE figure, explicitly (rmp
 #3597).** The rule reads in-suite figures, and none exists for the package on the
@@ -464,10 +459,10 @@ Before 2026-12-17 the `cypher` entry was 420 s, from 321.7 s. That figure was
 **re-derived when its second observation arrived**, which is what the
 single-observation caveat was for. Two in-suite runs on 2026-08-25,
 both with load recorded, gave **276.4 s and 321.7 s** — a **16 %** swing, against
-`internal/sim`'s **0.3 %** (564.0 s and 565.8 s) across the same pair. Mid-sized
-packages vary far more run to run than the big one does, because their co-tenancy
+**0.3 %** for the largest package of that run across the same pair. Mid-sized
+packages vary far more run to run than the biggest do, because their co-tenancy
 changes with scheduling order. That is also why the global 240 s ceiling, not a
-per-package one, is the right instrument for everything below these three.
+per-package one, is the right instrument for everything below these two.
 
 `bench/audit352` was added under rmp #2670 and is the one entry here that
 corrects **no regression**. The package had no entry, so it was gated by the
@@ -616,55 +611,6 @@ in-suite one. The reported breaches were in-suite at load 5-7, where
 the in-suite figures now clear their ceilings needs an in-suite `make ci` run,
 which was not run here.
 
-#### Where `internal/sim` spends its time
-
-Recorded so the next person does not re-derive it. Whole package,
-`go test -race -count=1 -v`, quiet host, 2026-08-25: **974 top-level tests** (22
-skipped), **570.1 s** summed against a ~530 s wall.
-
-| Test | Cost | Share |
-|---|---|---|
-| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 97.20 s | 17.1 % |
-| `TestCypherSurface_Scenario_Passes` | 34.09 s | 6.0 % |
-| `TestMVCCSessionsCrash_Deterministic` | 25.58 s | 4.5 % |
-| `TestMVCCSessions_IsolationGreen20Seeds` | 25.56 s | 4.5 % |
-| `TestMergeRel_MultiSeed` | 19.82 s | 3.5 % |
-| *top 20 combined* | *331.4 s* | *58.1 %* |
-
-**Re-measured 2026-11-26 (rmp #2559, #3152).** Standalone, `-race`, the package
-split into two `test2json` shards on a RAM drive (load 4–7), HEAD `8cfc7db1`:
-**1036 top-level tests, 774.8 s wall, 1241 s user** — 37 % above the August
-figure. The NonVacuity sweep alone grew to **167.9 s**. Most of the package's
-cost is one engine cost: every `InvariantChecker.Check` after a commit rebuilds
-the `cypher` CSR pair and its relationship-type column, because the pair cache is
-keyed on the reader's `startTS` and 79 % of those commits do not change topology
-(rmp #3167). After removing bit-reproducible duplicate runs (schema-mutation
-DefaultSeed ×6 → 2, type-coverage ×4 → 1, merge-rel and index-diversity ×2 → 1,
-production profile ×3 → 1) and the per-message decoder allocation in the sim
-`WireClient`: **1029 tests, 695.0 s wall, 1094 s user**, all passing. No scenario
-left the short layer.
-
-| Test (2026-11-26, after) | Cost |
-|---|---|
-| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 160.3 s |
-| `TestMVCCSessionsCrash_Deterministic` | 38.7 s |
-| `TestMVCCSessionsCrash_SplitLifePairSeeds` | 24.0 s |
-| `TestMVCCSessions_NoParallelEdgeAbort_SeedSweep` | 23.2 s |
-| `TestMergeRel_MultiSeed` | 22.1 s |
-
-**The package was re-baselined rather than split, and that was a coverage
-decision, not an arithmetic one.** Removing even the single largest test leaves
-~433 s — still above the old 420 s figure — so no surgical cut reaches the
-ceiling; the remaining 954 tests hold the other 41.9 %. Moving the battery to
-`soak` was rejected because this document requires it to run under `-race` on
-**every** push to preserve the ACID/DST guarantee, and trading that for a cost
-target inverts the correct-before-fast order.
-
-The drift is real and is why the gate now runs: rmp #2577 measured **818 tests /
-460.9 s** at commit `147e28e4` on 2026-08-20. Five days later the same package is
-**974 tests / 570.1 s** — +19 % tests, +24 % cost, unremarked, because nothing on
-the routine path was reading the number.
-
 #### What rmp #2566 found, kept as the record
 
 Until rmp #2566 this section claimed the budget was "enforced, not merely
@@ -680,8 +626,8 @@ exactly the same way as a passing one.** `internal/scriptgate` holds the
 regression tests, which fail on the tree described above.
 
 When a package approaches the budget, split it or move its slow cases to the
-`soak` layer rather than relaxing the threshold — unless, as with `internal/sim`,
-moving it would cost coverage the layer exists to provide. Then re-baseline
+`soak` layer rather than relaxing the threshold — unless moving it would cost
+coverage the layer exists to provide. Then re-baseline
 deliberately, with the measurement recorded here.
 
 ## How a test selects its layer
@@ -878,7 +824,6 @@ worktree so machine contention could not be the explanation:
 | `graph/io/csv` | **800.8 s — passes** | 1.33× the 10-minute default: could never finish inside it, on any machine |
 | `cypher` | did not complete at **45 min** | slow, not hung — see below |
 | `internal/shapegen` | did not complete at **45 min** | `TestStructured_Hypercube_Soak` still running at 40m19s |
-| `internal/sim` | did not complete at **45 min** | `TestSimulator_Soak` still running at 30m57s |
 
 **These packages are slow, not deadlocked.** The decisive check:
 `cypher/TestDetachDelete_Hub1M_Soak` builds 1 000 000 nodes and 1 000 000 edges
@@ -887,11 +832,11 @@ and then issues one `DETACH DELETE`. With the race detector **off** it passes in
 at timeout show the test bodies executing rather than blocked.
 
 The defaults above are therefore chosen so that the timeout is **not the binding
-constraint** — not to encode a known total runtime, because the three long
+constraint** — not to encode a known total runtime, because the long
 packages have not been measured to completion under `-race`.
 
 > **Open question, deliberately not decided here.** This layer is specified as
-> "minutes-long workloads", yet three packages exceed 45 minutes under `-race`,
+> "minutes-long workloads", yet two packages exceed 45 minutes under `-race`,
 > which is nightly-class by that definition. Either those specific tests belong
 > in the nightly layer, or the soak target should not use `-race`, or the layer
 > definition should change. Moving a test between layers changes what each gate
@@ -1298,19 +1243,10 @@ The longer-running 4-hour Bolt soak in `bench/soak/` continues to use
 its own `soakfull` tag. Like `stress`, it is considered part of the
 soak family.
 
-The `soakfull` tag also gates the two multi-hour DST endurance scenarios
-in `internal/sim/phase4_long_running_soak_test.go` (2,000,000 and
-1,000,000 ticks). Under the race detector these alone exceed the 600 s
-`go test` default timeout, so they are excluded from the
-`make test-nightly-ci` subset — which passes only `-tags=soak,nightly`
-— while the full `make test-nightly` target passes
-`-tags=soak,nightly,soakfull` and runs them. Excluding them loses no
-scenario coverage: the `ScenarioLongRunning` run-path is exercised by the
-short-layer `TestCatalogue_SmokeSubsetRunsClean` (part of `make ci`) and at
-a 2,000-tick budget by the soak-layer `TestCatalogue_EachScenarioRunsClean`;
-the endurance budget is a periodic heap/goroutine-stability watch, not a
-release gate. This is the per-test analogue of the package-level
-`search/extern` exclusion in `NIGHTLY_CI_PKGS`.
+The `make test-nightly-ci` subset passes only `-tags=soak,nightly`, so the
+`soakfull` Bolt soak compiles out there, while the full `make test-nightly`
+target passes `-tags=soak,nightly,soakfull` and runs it. This is the per-test
+analogue of the package-level `search/extern` exclusion in `NIGHTLY_CI_PKGS`.
 
 ## Helpers reference
 

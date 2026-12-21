@@ -22,7 +22,7 @@ import (
 // Sweeping the frame count is the point: a single size cannot distinguish a
 // constant overhead from a growing one. Run it as
 //
-//	go test -run XXX -bench BenchmarkSimDiskDurableShadow -benchmem -count=10 ./internal/sim/
+//	go test -run XXX -bench BenchmarkSimDiskDurableShadow -benchmem -count=10 ./internal/testfw/simdisk/
 //
 // and compare arms with benchstat.
 //

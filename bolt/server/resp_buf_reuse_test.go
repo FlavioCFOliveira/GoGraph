@@ -5,8 +5,8 @@ package server
 // The response encoder used to come from a package-level sync.Pool. Under the
 // race detector sync.Pool.Put drops one value in four by design, so a
 // race-enabled run allocated a fresh Encoder, a 4 KiB bufio.Writer and a
-// regrown buffer for about one message in four (5.5 GB in the internal/sim
-// production profile). Each connection now owns one respBuf; these tests fail
+// regrown buffer for about one message in four (5.5 GB in the production
+// profile of the former deterministic simulator (removed in rmp #3723)). Each connection now owns one respBuf; these tests fail
 // if sendResponse goes back to allocating per message, or if a respBuf retains
 // an oversized buffer.
 

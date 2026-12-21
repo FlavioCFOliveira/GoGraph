@@ -15,7 +15,7 @@ import (
 // satisfying errors.Is(err, os.ErrNotExist) when the path does not exist.
 //
 // Production code uses [OpenLog], which reads the operating-system filesystem;
-// the deterministic-simulation harness supplies its in-memory disk.
+// tests supply an in-memory disk (internal/testfw/simdisk).
 //
 // Concurrency: a [Log] calls its LogFS from one goroutine at a time; an
 // implementation shared by several Logs must be safe for concurrent use.

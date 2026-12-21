@@ -7,16 +7,10 @@ the suite, add a new shape, or integrate a new algorithm into the
 correctness pipeline.
 
 For the three-layer test discipline and CI integration, see
-[docs/test-layers.md](test-layers.md). For the Deterministic Simulation Testing
-harness — the seed-reproducible, VOPR-modelled simulator that drives the engine
-through randomised operations and faults and checks it against a
-correct-by-construction oracle (including the `search/` algorithm battery) — see
-[docs/dst.md](dst.md). For the isolation harness — the scripted, EXHAUSTIVE,
-deterministic enumeration of a concurrent scenario's interleavings, modelled on
-PostgreSQL's `src/test/isolation` — see
-[docs/isolation-harness.md](isolation-harness.md). The two are complementary:
-DST samples a large space at random, while the isolation harness certifies a
-small one completely.
+[docs/test-layers.md](test-layers.md). For the isolation harness — the scripted,
+EXHAUSTIVE, deterministic enumeration of a concurrent scenario's interleavings,
+modelled on PostgreSQL's `src/test/isolation` — see
+[docs/isolation-harness.md](isolation-harness.md).
 
 ---
 
@@ -414,8 +408,8 @@ in `TestMain` to gate conditional generation logic.
 
 Package: `github.com/FlavioCFOliveira/GoGraph/internal/isolationtest`
 
-The scripted, **exhaustive**, deterministic counterpart of the randomised DST
-battery, modelled on PostgreSQL's `src/test/isolation` (read at commit
+The scripted, **exhaustive**, deterministic enumeration of a concurrent
+scenario's interleavings, modelled on PostgreSQL's `src/test/isolation` (read at commit
 `0ec3f048`). A spec declares named sessions holding named steps; the harness runs
 **every** interleaving that preserves each session's own step order, and diffs the
 rendered transcript against `testdata/<spec>.golden`.
@@ -482,7 +476,7 @@ difference bites. The runtime helpers nest correctly:
 `testlayers.IsSoak` is true under any of `soak`, `nightly`, `soakfull` or
 `stress`, so `RequireSoak` passes under `-tags=nightly`. **Compile-time gating
 does not nest**: a file headed `//go:build soak` is not compiled by
-`-tags=nightly` alone, and 13 such soak-only files exist in the tree (plus two
+`-tags=nightly` alone, and 6 such soak-only files exist in the tree (plus one
 headed `//go:build soakfull`). That is why `make test-nightly` passes
 `-tags=soak,nightly,soakfull` rather than `-tags=nightly` — use the make
 target, not the bare tag, to get the whole superset.

@@ -114,7 +114,8 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 #
 #   * commit 147e28e4, in an isolated git worktree so contention could not be
 #     the explanation, `go test -race -count=1 ./...`: the whole suite passes
-#     (exit 0), but `ok internal/sim 545.794s` — only ~9% headroom under the
+#     (exit 0), but `ok internal/sim 545.794s` (the deterministic simulator,
+#     removed in rmp #3723) — only ~9% headroom under the
 #     600 s default — and `ok cypher 433.236s`.
 #   * with the rmp #2488 work in the tree, two consecutive `make ci` runs gave
 #     `FAIL internal/sim 600.705s` and `FAIL internal/sim 601.675s`, both
@@ -140,7 +141,7 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 #
 # This is not a relaxation of the per-package COST budget. That budget is a
 # separate concern with its own instrument — `make test-short-timings`, 60 s
-# soft / 240 s hard, plus the documented internal/sim override in
+# soft / 240 s hard, plus the documented per-package overrides in
 # docs/test-layers.md — and is deliberately untouched here.
 #
 # 75m since 2026-12-17 (rmp #3597). On the paged engine cypher no longer fits
@@ -163,8 +164,8 @@ SHORT_TIMEOUT ?= 75m
 # absent from `ci`. A ceiling nothing reads is decoration.
 #
 # SOFT_BUDGET warns; HARD_BUDGET fails the gate. The global ceiling stays at the
-# documented 240 s: it is NOT relaxed to accommodate the three packages above it.
-# Those three get a NAMED, measured override instead, so the accommodation is
+# documented 240 s: it is NOT relaxed to accommodate the two packages above it.
+# Those two get a NAMED, measured override instead, so the accommodation is
 # visible per package and cannot silently cover a fourth.
 SOFT_BUDGET ?= 60
 HARD_BUDGET ?= 240
@@ -173,16 +174,11 @@ HARD_BUDGET ?= 240
 # number fitted per package: the WORST in-suite figure ever recorded for that
 # package in docs/test-layers.md, times 1.25, rounded up to the whole minute.
 #
-#   internal/sim    602.9s x 1.25 = 753.6 -> 780
 #   cypher         1486.9s x 1.25 = 1858.6 -> 1860  (standalone, see below)
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
-# Worst-observed, not last-measured: internal/sim has been recorded in-suite at
-# 545.8s, 557.4s, 564.0s and 602.9s on this hardware — a 10.5% spread — so a
-# ceiling fitted to the run that happened to be measured would false-red on a
-# busier day. 780s leaves 29% headroom over the worst of them while still
-# tripping on a genuine 25% cost regression, and stays far clear of
-# SHORT_TIMEOUT (75m).
+# Worst-observed, not last-measured: a ceiling fitted to the run that happened
+# to be measured would false-red on a busier day.
 #
 # The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
 # #3597): no in-suite figure exists for the package on the paged engine, and
@@ -195,9 +191,10 @@ HARD_BUDGET ?= 240
 # Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was
 # re-derived when its second observation arrived, exactly as
 # the single-observation caveat required: two in-suite runs the same day, both
-# with load recorded, gave 276.4s and 321.7s — a 16% swing, against internal/sim
-# 0.3% across the same pair. Mid-sized packages vary far more run to run than the
-# big one does, because their co-tenancy changes with scheduling order.
+# with load recorded, gave 276.4s and 321.7s — a 16% swing, against 0.3% for the
+# largest package of that run across the same pair. Mid-sized packages vary far
+# more run to run than the biggest do, because their co-tenancy changes with
+# scheduling order.
 #
 # bench/audit352 is NOT a regression: it is a ceiling that had never been
 # exercised. The package carried no entry here, so its cost was only ever inferred
@@ -206,8 +203,8 @@ HARD_BUDGET ?= 240
 # adds. The first three in-suite measurements ever taken — 2026-08-29, all three
 # with load recorded in docs/test-layers.md — gave 321.5s, 328.7s and 318.1s, a
 # 3.3% spread and 1.76x the standalone lower bound. The rule then reads the worst
-# of them, 328.7s, exactly as it reads the worst for the two packages above.
-PKG_HARD_BUDGET_OVERRIDES ?= /internal/sim=780 /cypher=1860 /bench/audit352=420
+# of them, 328.7s, exactly as it reads the worst for cypher above.
+PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1860 /bench/audit352=420
 export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 
 # GOGRAPH_PARALLEL_SUITE declares to the test binaries that packages are being
@@ -371,21 +368,20 @@ test-uninstrumented: ## [layer: short] Run the allocation-measuring packages wit
 # Without one, Go applies its default of 10 minutes per package, which the soak
 # layer cannot satisfy: measured on an Apple M4 under -race, graph/io/csv alone
 # takes 800.8 s (13.3 min) and passes, so that package could never finish inside
-# the default however quiet the machine. Three further packages — cypher,
-# internal/shapegen and internal/sim — did not complete even at 45 min under
-# -race. They are SLOW, not hung: cypher/TestDetachDelete_Hub1M_Soak builds
+# the default however quiet the machine. Two further packages — cypher and
+# internal/shapegen — did not complete even at 45 min under -race. They are SLOW, not hung: cypher/TestDetachDelete_Hub1M_Soak builds
 # 1 000 000 nodes and 1 000 000 edges and completes in 724.2 s with the race
 # detector OFF, against >44 min with it on.
 #
 # The values below are therefore chosen so the timeout is NOT the binding
-# constraint, rather than to encode a known total runtime — the three long
-# packages have not been measured to completion under -race. Both are
+# constraint, rather than to encode a known total runtime — the long packages
+# have not been measured to completion under -race. Both are
 # overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the measurements.
 SOAK_TIMEOUT    ?= 4h
 NIGHTLY_TIMEOUT ?= 12h
 # The CI-safe nightly subset still excludes only ./search/extern/..., so it
-# retains the three long packages above and needs the same headroom; its former
+# retains the long packages above and needs the same headroom; its former
 # 50m was below what the evidence requires.
 NIGHTLY_CI_TIMEOUT ?= 4h
 
@@ -405,17 +401,11 @@ test-nightly: ## [layer: nightly] short + soak + nightly — race detector, -tag
 # the race detector. All other nightly-layer packages — including the
 # shapegen SNAP test (which self-skips when offline) — are included.
 #
-# Also excluded — by build tag rather than by package, because the package holds
-# many fast and valuable nightly tests that must keep running on CI: the two
-# multi-hour endurance scenarios in internal/sim/phase4_long_running_soak_test.go
-# (2,000,000 / 1,000,000 ticks). They are gated behind the `soakfull` tag, which
-# test-nightly passes but this CI subset does not, so they compile out here.
-# Under the race detector they alone exceed the 600 s go-test default timeout on
-# a fast workstation. Their scenario run-path is still covered by the short layer
-# (part of `make ci`: TestCatalogue_SmokeSubsetRunsClean) and at a small budget by
-# the soak-layer TestCatalogue_EachScenarioRunsClean; the endurance budget is
-# a periodic stability watch, not a release gate (see the soak-gate policy in the
-# project instructions).
+# Also excluded — by build tag rather than by package: the multi-hour Bolt soak
+# in bench/soak/bolt_4h_test.go, gated behind the `soakfull` tag, which
+# test-nightly passes but this CI subset does not, so it compiles out here. The
+# endurance budget is a periodic stability watch, not a release gate (see the
+# soak-gate policy in the project instructions).
 #
 # The "-ci" name is now historical (rmp #2259). All correctness gating is LOCAL:
 # .github/workflows/ contains only release.yml, nothing invokes this target, and
@@ -432,7 +422,7 @@ NIGHTLY_CI_PKGS := $(filter-out \
 	$(shell $(GO) list -tags=soak,nightly ./...))
 
 .PHONY: test-nightly-ci
-test-nightly-ci: ## [layer: nightly-ci] CI-safe nightly subset — excludes search/extern (pkg, >7 GB under race) and the soakfull multi-hour sim endurance tests (tag); NIGHTLY_CI_TIMEOUT overridable
+test-nightly-ci: ## [layer: nightly-ci] CI-safe nightly subset — excludes search/extern (pkg, >7 GB under race) and the soakfull multi-hour endurance tests (tag); NIGHTLY_CI_TIMEOUT overridable
 	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(NIGHTLY_CI_TIMEOUT) -tags=soak,nightly $(NIGHTLY_CI_PKGS)
 
 .PHONY: test-crashinject

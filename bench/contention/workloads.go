@@ -204,7 +204,6 @@ func checkLPGNeighbours(worker, iter int, out Out) (uint64, error) {
 func All() []Workload {
 	all := coreWorkloads()
 	all = append(all, surfaceWorkloads()...)
-	all = append(all, dstWorkloads()...)
 	all = append(all, unreachedWorkloads()...)
 	all = append(all, boltWorkloads()...)
 	return all

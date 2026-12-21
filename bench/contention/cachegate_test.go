@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // # The defect this file closes
@@ -232,7 +233,13 @@ func TestRunIsCacheableDecision(t *testing.T) {
 // is set up and no child process is spawned by any entry, so the test costs
 // three `go test` launches and cannot perturb a campaign running on the same
 // host.
+//
+// Layer: soak (testlayers.RequireSoak). The three nested `go test` launches
+// cost 11–16 s (task 3702), a quarter of the short layer's 60 s package budget.
+// The short layer keeps the gate's decision logic through the table test of
+// runIsCacheable above.
 func TestMeasurementEntryPointsRefuseACacheableRun(t *testing.T) {
+	testlayers.RequireSoak(t)
 	goBin := requireGoToolchain(t)
 
 	entries := []struct {

@@ -12,7 +12,7 @@ import (
 // [projectFwdToRevByTranspose] needs one uint64 per vertex of the node-id
 // space as scratch: its size follows the largest node id, not the number of
 // arcs. Allocated per call, it was a third of the bytes of every CSR pair
-// build on the internal/sim schema-mutation sweep (1.66 GB of scratch against
+// build on the former simulator's schema-mutation sweep (1.66 GB of scratch against
 // under 10 MB of edge arrays). The array is dead as soon as the replay
 // returns, so it is recycled through a [sync.Pool]: bounded by the collector,
 // which empties the pool across garbage collections, and contention-free

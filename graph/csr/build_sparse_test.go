@@ -32,8 +32,8 @@ func raiseAllShards(m *graph.Mapper[string], next uint64) {
 	}
 }
 
-// buildSparseGraph returns an adjacency list shaped like the internal/sim
-// crash-restart graphs: live nodes spread over three id bands separated by
+// buildSparseGraph returns an adjacency list shaped like the crash-restart
+// graphs of the former deterministic simulator (removed in rmp #3723): live nodes spread over three id bands separated by
 // hole gaps, so MaxNodeID is 131*256 = 33,536 while few ids are populated,
 // and a liveness filter that reports dead the nodes a tombstone-only removal
 // would have left with their arcs (every ninth from 2). Edges are
@@ -244,7 +244,7 @@ func TestBuild_SparseIDSpace_MatchesOracle_3151(t *testing.T) {
 }
 
 // BenchmarkBuild_SparseIDSpace_3151 measures the live, raw and reverse builds
-// on the internal/sim crash-restart shape: 80 interned nodes, MaxNodeID
+// on the former simulator's crash-restart shape: 80 interned nodes, MaxNodeID
 // 33,536. Run it with GOGRAPH_FSYNC_LATENCY=off; it performs no I/O.
 func BenchmarkBuild_SparseIDSpace_3151(b *testing.B) {
 	adj, liveFn := buildSparseGraph(b, 80)

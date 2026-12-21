@@ -18,8 +18,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -32,16 +30,15 @@ import (
 // connection between two workers and quietly measuring the wrong thing.
 const maxWorkers = 4096
 
-// newSharedSimServer is the in-memory Bolt server every workload shares among
-// its workers: the module's sim engine, a discarded log, and a connection cap
-// of [maxWorkers]. The server default (1024) equals the ladder's top rung, so
+// newSharedBoltServer is the in-memory Bolt server every workload shares among
+// its workers: a fresh engine, a discarded log, and a connection cap of
+// [maxWorkers]. The server default (1024) equals the ladder's top rung, so
 // at 1024 workers that close a connection and dial the next, a handshake that
 // arrives before the server has released the previous slot is refused (the
 // client reads EOF) and the run fails; maxWorkers leaves every rung at least a
 // fourfold margin for slots awaiting release.
-func newSharedSimServer() (*sim.SimServer, error) {
-	return sim.NewSimServer(nil, clock.Real(),
-		sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxWorkers))
+func newSharedBoltServer() (*pipeServer, error) {
+	return newPipeServer(pipeServerOptions{log: discardLogger(), maxConnections: maxWorkers})
 }
 
 // errTooManyWorkers is returned by an Op whose worker index exceeds
@@ -390,11 +387,6 @@ func indexWorkloads() []Workload {
 }
 
 // mvccWorkloads drive the MVCC session and explicit-transaction APIs directly.
-//
-// internal/sim.RunMVCCSessions is NOT used: its own godoc states it "runs
-// entirely on the calling goroutine and spawns none", so it interleaves
-// transactions deterministically rather than running them in parallel. It is a
-// determinism instrument, not a contention one.
 func mvccWorkloads() []Workload {
 	return []Workload{
 		{
@@ -486,11 +478,11 @@ func serviceWorkloads() []Workload {
 			// Output: [boltRead]; the server's engine starts empty and this
 			// workload writes nothing, so count(n) is 0 on every call.
 			Setup: func(_ string) (Fixture, error) {
-				srv, err := newSharedSimServer()
+				srv, err := newSharedBoltServer()
 				if err != nil {
-					return Fixture{}, fmt.Errorf("new sim server: %w", err)
+					return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 				}
-				clients := newPerWorker[*sim.WireClient]()
+				clients := newPerWorker[*wireClient]()
 				recs := newBoltRecs()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
 					c, err := boltClient(ctx, clients, srv, worker)
@@ -504,7 +496,7 @@ func serviceWorkloads() []Workload {
 					return boltRead(c, "MATCH (n) RETURN count(n)", slot)
 				}
 				teardown := func() error {
-					clients.each(func(c **sim.WireClient) {
+					clients.each(func(c **wireClient) {
 						if *c != nil {
 							_ = (*c).Close()
 						}
@@ -520,9 +512,9 @@ func serviceWorkloads() []Workload {
 			Ops:     30000,
 			// Output: [boltRead] of RETURN 1: one record holding 1.
 			Setup: func(_ string) (Fixture, error) {
-				srv, err := newSharedSimServer()
+				srv, err := newSharedBoltServer()
 				if err != nil {
-					return Fixture{}, fmt.Errorf("new sim server: %w", err)
+					return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 				}
 				recs := newBoltRecs()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
@@ -600,7 +592,7 @@ func sessionCreate(ctx context.Context, sessions *perWorker[*cypher.Session], ps
 
 // connectChurnOp is one connect-churn operation: dial, handshake, one RETURN 1,
 // close.
-func connectChurnOp(ctx context.Context, srv *sim.SimServer, recs *boltRecs, worker int) (Out, error) {
+func connectChurnOp(ctx context.Context, srv *pipeServer, recs *boltRecs, worker int) (Out, error) {
 	slot, err := recs.get(worker)
 	if err != nil {
 		return Out{}, err

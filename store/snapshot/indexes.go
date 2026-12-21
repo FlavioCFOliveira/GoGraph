@@ -237,8 +237,8 @@ func LoadIndexes(dir string, entries []IndexFileEntry) ([]IndexReadback, error) 
 
 // loadIndexesWith is the filesystem-seam implementation behind
 // [LoadIndexes]: every filesystem read routes through fsys, so the OS
-// backend reproduces the historical behaviour exactly while the simulator
-// can supply an in-memory disk.
+// backend reproduces the historical behaviour exactly while a test can
+// supply an in-memory disk.
 func loadIndexesWith(fsys fileSystem, dir string, entries []IndexFileEntry) ([]IndexReadback, error) {
 	defer metrics.Time("store.snapshot.LoadIndexes").Stop()
 	if len(entries) == 0 {

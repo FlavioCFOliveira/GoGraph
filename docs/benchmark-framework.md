@@ -660,7 +660,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `BetweennessParallel` | node | workers: int = 4, graph: string = rmat | search/centrality, graph/csr |
 | `BiBFS` | query | graph: string = rmat | search, graph/csr |
 | `BidirectionalDijkstra` | query | graph: string = rmat | search, graph/csr |
-| `BoltRoundTrip` | row | transport: string = sim, query: string = MATCH (n:N) WHERE n.v < 64 RETURN n.v AS v, n.name AS name, n.v * 0.5 AS half | bolt/server, bolt/proto, bolt/packstream |
+| `BoltRoundTrip` | row | transport: string = tcp, query: string = MATCH (n:N) WHERE n.v < 64 RETURN n.v AS v, n.name AS name, n.v * 0.5 AS half | bolt/server, bolt/proto, bolt/packstream |
 | `BoltServer` | node (fixture build) | nodes: int = 0 | cypher, graph/lpg |
 | `BulkImport` | record |  | store/bulk |
 | `BulkLoad` | edge | degree: int = 8 | store/bulk, store/csrfile |
@@ -673,8 +673,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `Checkpoint` | checkpoint |  | store/checkpoint, store/pagecache, store/wal |
 | `Closeness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `CommitAbortMix` | tx | keys: string = disjoint | graph/lpg, graph/mvcc, store/record, store/undo |
-| `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/checkpoint, store/pagecache, store/txn, store/wal |
-| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/pagecache, store/txn, store/wal |
+| `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/checkpoint, store/pagecache, store/txn, store/wal |
+| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/pagecache, store/txn, store/wal |
 | `CoreEdges` | arc (fixture build) | degree: int = 8, width: int = 0 | graph, bench/perf/feed, graph/adjlist |
 | `CountLookup` | query |  | store/kernel, graph/index/count |
 | `CountTriangles` | triangle | graph: string = simple | search, graph/csr |

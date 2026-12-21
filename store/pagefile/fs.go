@@ -12,7 +12,7 @@ import (
 // File is an open data file as the paged engine uses it: positional page
 // reads and writes, durability, resizing and size inspection. *os.File
 // satisfies it directly; the fault-injecting (internal/testfs) and simulated
-// (internal/sim) filesystems provide adapters, so every data-file I/O can be
+// (internal/testfw/simdisk) filesystems provide adapters, so every data-file I/O can be
 // faulted or crashed in tests.
 //
 // Contract of implementations:
@@ -41,7 +41,7 @@ type File interface {
 
 // FS is the path-based filesystem surface through which data files and their
 // directories are created, opened, renamed, removed and made durable. The
-// production implementation is [OSFS]; internal/testfs and internal/sim
+// production implementation is [OSFS]; internal/testfs and internal/testfw/simdisk
 // provide fault-injecting and simulated implementations.
 //
 // FS performs no implicit directory fsync: a caller that creates or renames an

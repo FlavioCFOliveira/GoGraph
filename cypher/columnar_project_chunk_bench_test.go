@@ -7,7 +7,7 @@ package cypher_test
 // source batch and the filter's scratch — but returned only the filter's, so
 // every statement allocated one fresh 32 KiB chunk.
 //
-// The shape is internal/sim's schema-mutation read-back
+// The shape is the schema-mutation read-back of the former deterministic simulator (removed in rmp #3723)
 // (`MATCH (n:Person {name:'…'}) RETURN n.a, n.b, …`), run once per person per
 // check. The Small arm is that regime (the fixed per-statement cost dominates);
 // the Big arm spans several 4096-row batches.

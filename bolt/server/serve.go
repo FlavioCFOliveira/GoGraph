@@ -973,7 +973,7 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 // It was previously unexported, reachable only through an export_test.go wrapper
 // whose godoc claimed the DST harness used it. That claim could not have been
 // true: a _test.go file is compiled only into its own package's test binary, so
-// internal/sim could never reach it. rmp #2482 needs the seam for real — the
+// the deterministic simulator could never reach it. rmp #2482 needs the seam for real — the
 // idle-transaction reaper on a fake clock — and this is it.
 func (s *Server) SetClock(clk clock.Clock) { s.setClock(clk) }
 
@@ -1973,7 +1973,7 @@ func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.Inbou
 // sync.Pool here allocated a fresh respBuf on every miss, and under the race
 // detector sync.Pool.Put drops one value in four by design, so a race-enabled
 // run allocated a new encoder for about one message in four (5.5 GB in the
-// internal/sim production profile, rmp #3171). Binding the encoder to the
+// production profile of the former deterministic simulator (removed in rmp #3723), rmp #3171). Binding the encoder to the
 // connection is also what the reference Bolt implementations do: the
 // neo4j-go-driver keeps one chunker buffer and packer per connection
 // (neo4j/internal/bolt/bolt5.go, chunker.go), and the Neo4j server installs its

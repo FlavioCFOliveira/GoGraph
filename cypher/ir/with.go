@@ -1307,7 +1307,7 @@ func (c *orderByVarCollector) expr(e ast.Expression) {
 //     reserved. [ExprIsDeterministic] is the gate.
 //   - s+k OVERFLOWING int64 for literal bounds. Saturating would silently drop
 //     the LIMIT, and Neo4j's Math.addExact would THROW where this engine's
-//     pinned contract (internal/sim/surface_order.go, "SKIP past the end") says a
+//     contract ("SKIP past the end") says a
 //     SKIP beyond the input returns zero rows and no error. Refusing to fuse
 //     leaves Sort → Skip → Limit, which returns those zero rows.
 //

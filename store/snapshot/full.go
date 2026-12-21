@@ -95,9 +95,8 @@ func WriteCapture[W any](dir string, capt *Capture[W], constraints []ConstraintS
 }
 
 // WriteCaptureFS is the filesystem-seam variant of [WriteCapture], routing
-// every filesystem operation through fsys. It is what the
-// deterministic-simulation harness (internal/sim) publishes a capture through
-// so it can crash mid-publish. Passing osBackend{} reproduces [WriteCapture]
+// every filesystem operation through fsys, so a test backend can crash
+// mid-publish. Passing osBackend{} reproduces [WriteCapture]
 // byte-for-byte.
 //
 // The fsys parameter type ([fileSystem]) is intentionally unexported: an
@@ -729,8 +728,7 @@ func LoadSnapshotFull(dir string) (LoadedSnapshot, error) {
 
 // LoadSnapshotFullFS is the filesystem-seam variant of [LoadSnapshotFull]:
 // it routes every read of the snapshot through fsys instead of the default
-// OS backend. It is the entry point the deterministic-simulation harness
-// (internal/sim) uses to load a snapshot backed by an in-memory disk.
+// OS backend, so a snapshot backed by an in-memory test disk can be loaded.
 // Passing osBackend{} reproduces [LoadSnapshotFull] exactly.
 func LoadSnapshotFullFS(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 	return loadSnapshotFullWith(fsys, dir, false)
@@ -739,7 +737,7 @@ func LoadSnapshotFullFS(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 // loadSnapshotFullWith is the seam-threaded implementation behind
 // [LoadSnapshotFull] and [LoadSnapshotFullFS]: every filesystem read goes
 // through fsys, so the OS backend reproduces the historical behaviour
-// byte-for-byte while the simulator can supply an in-memory disk.
+// byte-for-byte while a test can supply an in-memory disk.
 //
 // With stream set, properties.bin and edgehandles.bin are neither read nor
 // verified here: the returned snapshot records where they are, and

@@ -27,7 +27,7 @@ var overridesRe = regexp.MustCompile(`(?m)^PKG_HARD_BUDGET_OVERRIDES\s*\??=\s*(.
 //   - `test-short` did not pipe through scripts/pkg_time_budget.sh at all. The
 //     script was reachable only from `test-short-timings`, which `make ci` does
 //     not invoke, so the documented ceiling was enforced by nothing while the
-//     package drifted — internal/sim grew from 818 tests / 460.9 s on
+//     package drifted — the former simulator package grew from 818 tests / 460.9 s on
 //     2026-08-20 to 974 tests / 570.1 s on 2026-08-25, unremarked.
 //   - `HARD_BUDGET` defaulted to 0, which scripts/pkg_time_budget.sh documents
 //     as DISABLED. A ceiling of zero is not a strict ceiling, it is no ceiling,

@@ -633,8 +633,8 @@ func (c *Clock) raiseVisibleFrom(cur, f uint64) bool {
 // Until rmp #2932 a THIRD thing had to be rebased with them: the commit log kept
 // its own copy of the contiguity, and a log that still believed timestamp 1 was
 // unfinished computed a frontier of 0 for ever, so every commit after the ratchet
-// was invisible for the life of the process. internal/sim's full-stack
-// crash-recovery scenario caught that as node LOSS against its oracle (21
+// was invisible for the life of the process. A full-stack crash-recovery
+// scenario of the former deterministic simulator (removed in rmp #3723) caught that as node LOSS against its oracle (21
 // expected, 15 present). The registry holds no such copy: the contiguity IS the
 // visible frontier, and a record names the exact timestamp it owns, so a record
 // left from before the ratchet claims a timestamp at or below the new floor and
