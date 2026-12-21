@@ -479,14 +479,24 @@ func runChild(t *testing.T, env *testfw.Env, mode, pin string) (string, int) {
 	ctx, cancel := context.WithTimeout(t.Context(), childTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInner$", "-test.count=1", "-test.v") //nolint:gosec // G204: re-executes this test binary
+	// atexit_sleep_ms=0 removes the race runtime's one-second exit sleep from
+	// every passing child (racefini runs only on exit status 0); the parent's
+	// other GORACE options are kept (rmp #3704).
+	goRace := "atexit_sleep_ms=0"
 	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "GORACE" {
+			if v = strings.TrimSpace(v); v != "" {
+				goRace = v + " " + goRace
+			}
+			continue
+		}
 		if strings.HasPrefix(k, "GOGRAPH_TEST_") || k == innerEnv || k == "TMPDIR" {
 			continue
 		}
 		cmd.Env = append(cmd.Env, kv)
 	}
-	cmd.Env = append(cmd.Env, innerEnv+"="+mode, "GOGRAPH_TEST_PIN="+pin, "TMPDIR="+env.TempDir())
+	cmd.Env = append(cmd.Env, innerEnv+"="+mode, "GOGRAPH_TEST_PIN="+pin, "TMPDIR="+env.TempDir(), "GORACE="+goRace)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()

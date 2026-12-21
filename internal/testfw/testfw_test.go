@@ -35,17 +35,30 @@ const (
 
 // childEnv returns the parent environment without any variable that would
 // change the framework's behaviour in the child, plus the inner-test switch,
-// TMPDIR and extra.
+// TMPDIR, the race-runtime exit setting and extra.
+//
+// A -race binary that exits with status 0 runs racefini, whose
+// ThreadSanitizer default atexit_sleep_ms=1000 sleeps one second before
+// exiting; atexit_sleep_ms=0 removes that sleep from every passing child.
+// The parent's other GORACE options are kept, and race reports still fail
+// the child.
 func childEnv(tmp string, extra map[string]string) []string {
 	var env []string
+	goRace := "atexit_sleep_ms=0"
 	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "GORACE" {
+			if v = strings.TrimSpace(v); v != "" {
+				goRace = v + " " + goRace
+			}
+			continue
+		}
 		if strings.HasPrefix(k, "GOGRAPH_TEST_") || k == "SOAK_FULL" || k == "GOGRAPH_NIGHTLY" || k == innerEnv || k == "TMPDIR" {
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, innerEnv+"=1", "TMPDIR="+tmp)
+	env = append(env, innerEnv+"=1", "TMPDIR="+tmp, "GORACE="+goRace)
 	for k, v := range extra {
 		env = append(env, k+"="+v)
 	}
