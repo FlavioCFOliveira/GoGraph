@@ -96,21 +96,23 @@ func TestTransition(t *testing.T) {
 			success:   true,
 			wantState: StateReady,
 		},
-		// Pre-authentication RESET must not mint READY: it returns to NEGOTIATION
-		// so a HELLO is still required (task #1345).
+		// Pre-authentication RESET must not mint READY: it is illegal before
+		// READY and ends the connection (tasks #1345, #3713).
 		{
-			name:      "NEGOTIATION+Reset→NEGOTIATION",
+			name:      "NEGOTIATION+Reset→DEFUNCT",
 			current:   StateNegotiation,
 			msg:       &proto.Reset{},
 			success:   true,
-			wantState: StateNegotiation,
+			wantState: StateDefunct,
+			wantErr:   true,
 		},
 		{
-			name:      "CONNECTED+Reset→NEGOTIATION",
+			name:      "CONNECTED+Reset→DEFUNCT",
 			current:   StateConnected,
 			msg:       &proto.Reset{},
 			success:   true,
-			wantState: StateNegotiation,
+			wantState: StateDefunct,
+			wantErr:   true,
 		},
 		// ── GOODBYE from various states ──────────────────────────────────────
 		{

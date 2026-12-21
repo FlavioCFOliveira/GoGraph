@@ -1676,6 +1676,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
 			msg, decErr := reqDec.decodeRequestBudgeted(res.raw, s.inbound)
+			if _, isTelemetry := msg.(*proto.Telemetry); isTelemetry && !telemetrySupported(ver) {
+				// TELEMETRY exists from Bolt 5.4. proto.DecodeRequest accepts its
+				// tag at every version, so an earlier connection refuses it here,
+				// on the same path as any other unknown request tag (rmp #3710).
+				msg, decErr = nil, errTelemetryBeforeV54
+			}
 			if decErr != nil {
 				if errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
 					// The engine-wide inbound-decode memory ceiling was reached:
@@ -1790,6 +1796,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 	}
 }
+
+// errTelemetryBeforeV54 is the decode error logged for a TELEMETRY message on a
+// connection that negotiated a Bolt version below 5.4, where the message does
+// not exist.
+var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not defined before Bolt 5.4")
 
 // readResultT is one outcome of a reader-goroutine read handed to the message
 // loop: a framed message (raw, err == nil) or the terminal read error (err).

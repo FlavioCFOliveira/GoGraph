@@ -331,7 +331,7 @@ var stateTable = []transition{
 	{from: stReady, name: "BEGIN failing", msg: constMsg(&proto.Begin{Extra: map[string]packstream.Value{"mode": "x"}}), want: kFailure, to: stFailed},
 	{from: stReady, name: "LOGOFF", msg: constMsg(&proto.Logoff{}), want: kSuccess, to: stAuthentication},
 	{from: stReady, name: "ROUTE", msg: constMsg(&proto.Route{Routing: map[string]packstream.Value{"address": "127.0.0.1:7687"}}), want: kSuccess, to: stReady},
-	{from: stReady, name: "TELEMETRY", msg: constMsg(telemetry), want: kSuccess, to: stReady, since: v54, awaits: "rmp #3710: TELEMETRY (Bolt 5.4+) is not accepted"},
+	{from: stReady, name: "TELEMETRY", msg: constMsg(telemetry), want: kSuccess, to: stReady, since: v54},
 	{from: stReady, name: "RESET", msg: constMsg(&proto.Reset{}), want: kSuccess, to: stReady},
 	{from: stReady, name: "GOODBYE", msg: constMsg(&proto.Goodbye{}), want: kNone, to: stDefunct},
 	{from: stStreaming, name: "PULL more", query: streamQuery, msg: constMsg(pullOne), want: kSuccess, hasMore: true, to: stStreaming},
@@ -362,6 +362,7 @@ var stateTable = []transition{
 	{from: stFailed, name: "COMMIT", msg: constMsg(&proto.Commit{}), want: kIgnored, to: stFailed},
 	{from: stFailed, name: "ROLLBACK", msg: constMsg(&proto.Rollback{}), want: kIgnored, to: stFailed},
 	{from: stFailed, name: "ROUTE", msg: constMsg(&proto.Route{Routing: map[string]packstream.Value{}}), want: kIgnored, to: stFailed},
+	{from: stFailed, name: "TELEMETRY", msg: constMsg(telemetry), want: kIgnored, to: stFailed, since: v54},
 	{from: stFailed, name: "RESET", msg: constMsg(&proto.Reset{}), want: kSuccess, to: stReady},
 	{from: stFailed, name: "GOODBYE", msg: constMsg(&proto.Goodbye{}), want: kNone, to: stDefunct},
 }
@@ -442,7 +443,7 @@ var legalIn = map[string][]string{
 	stStreaming:      {"PULL", "DISCARD", "RESET"},
 	stTxReady:        {"RUN", "COMMIT", "ROLLBACK", "RESET"},
 	stTxStreaming:    {"RUN", "PULL", "DISCARD", "RESET"},
-	stFailed:         {"LOGOFF", "RUN", "PULL", "DISCARD", "BEGIN", "COMMIT", "ROLLBACK", "ROUTE", "RESET"},
+	stFailed:         {"LOGOFF", "RUN", "PULL", "DISCARD", "BEGIN", "COMMIT", "ROLLBACK", "ROUTE", "TELEMETRY", "RESET"},
 }
 
 // requests are the request messages of Bolt 5.1+, by name.
@@ -488,16 +489,11 @@ func illegalCases(ver proto.Version) [][2]string {
 // acceptedIllegal lists the illegal (state, request) pairs GoGraph answers with
 // SUCCESS, each a recorded divergence:
 //
-//   - RESET before READY: bolt/message.adoc ("Request message RESET") requires
-//     "a FAILURE followed by immediate closure of the connection"; GoGraph
-//     answers SUCCESS and stays before authentication.
 //   - ROUTE in TX_READY: bolt/message.adoc ("Request message ROUTE") allows it
 //     only "after successful authentication and outside of transactions", and
 //     the state table lists it in READY only; GoGraph returns a routing table.
 var acceptedIllegal = map[string]string{
-	stNegotiation + "/RESET":    "rmp #3713: RESET before READY answers SUCCESS",
-	stAuthentication + "/RESET": "rmp #3713: RESET before READY answers SUCCESS",
-	stTxReady + "/ROUTE":        "rmp #3714: ROUTE inside a transaction answers SUCCESS",
+	stTxReady + "/ROUTE": "rmp #3714: ROUTE inside a transaction answers SUCCESS",
 }
 
 // TestServerStateIllegalMessagesRefused sends every request the table does not
@@ -570,7 +566,6 @@ func TestServerStateFailedLogoff(t *testing.T) {
 // hint, the server must still accept the TELEMETRY message") and READY.
 func TestServerStateTelemetry(t *testing.T) {
 	env := testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3710: TELEMETRY (Bolt 5.4+) is not accepted")
 	addr := startServer(t)
 	ver := testfw.Pick(env.Rand(), []proto.Version{{Major: 5, Minor: 4}, {Major: 5, Minor: 5}, {Major: 5, Minor: 6}})
 	env.AddNote(fmt.Sprintf("bolt=%d.%d", ver.Major, ver.Minor))

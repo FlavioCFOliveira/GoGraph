@@ -191,10 +191,9 @@ func TestEveryMessageOfEveryVersionRoundTrips(t *testing.T) {
 // TestTelemetryMessageDecodes requires DecodeRequest to accept TELEMETRY
 // {api: Integer} (bolt/message.adoc, "Request message TELEMETRY", Bolt 5.4+:
 // "If the client ignores the hint, the server must still accept the TELEMETRY
-// message"). bolt/proto advertises 5.4–5.6 but has no TELEMETRY message.
+// message"). bolt/proto decodes it since rmp #3710.
 func TestTelemetryMessageDecodes(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3710: bolt/proto has no TELEMETRY message (Bolt 5.4+)")
 	in := []byte{0xB1, tagTelemetry, 0x01}
 	if _, err := proto.DecodeRequest(packstream.NewDecoder(bytes.NewReader(in))); err != nil {
 		t.Fatalf("TELEMETRY 1 (% x): %v", in, err)

@@ -128,17 +128,15 @@ func Transition(current State, msg any, success bool) (State, error) {
 		if !success {
 			return StateFailed, nil
 		}
-		// RESET issued before the connection has left the pre-authentication phase
-		// must not advance to READY: it returns to NEGOTIATION so a HELLO is still
-		// required. The pre-authentication phase is the pre-HELLO states
+		// RESET before the connection has reached READY — the pre-HELLO states
 		// (CONNECTED/NEGOTIATION) and, on Bolt >= 5.1, the pre-LOGON
-		// StateAuthentication reached after a credential-less HELLO (task #1470).
-		// The authoritative authentication gate lives in the session layer
-		// ([Session.handleReset] consults [Session.authenticated]); this keeps the
-		// transport state machine itself from minting READY out of the
-		// pre-authentication phase as a second line of defence. (task #1345)
+		// StateAuthentication — is illegal: bolt/message.adoc, "Request message
+		// RESET", requires "a FAILURE followed by immediate closure of the
+		// connection", so the next state is DEFUNCT. [Session.handleReset]
+		// applies it; this keeps the transport state machine itself from minting
+		// READY out of the pre-authentication phase. (tasks #1345, #3713)
 		if current == StateConnected || current == StateNegotiation || current == StateAuthentication {
-			return StateNegotiation, nil
+			return StateDefunct, ErrInvalidTransition
 		}
 		return StateReady, nil
 	}
@@ -203,6 +201,13 @@ func Transition(current State, msg any, success bool) (State, error) {
 				return StateFailed, nil
 			}
 			return StateAuthentication, nil
+		// TELEMETRY (Bolt 5.4+) causes no transition (bolt/server-state.adoc,
+		// §"Server state READY"); the caller gates the version.
+		case *proto.Telemetry:
+			if !success {
+				return StateFailed, nil
+			}
+			return StateReady, nil
 		default:
 			return StateFailed, ErrInvalidTransition
 		}
@@ -276,6 +281,19 @@ func Transition(current State, msg any, success bool) (State, error) {
 	default:
 		return StateFailed, ErrInvalidTransition
 	}
+}
+
+// boltTelemetryVersion is the lowest Bolt version that defines the TELEMETRY
+// message (bolt/message.adoc, "Request message TELEMETRY").
+var boltTelemetryVersion = proto.Version{Major: 5, Minor: 4}
+
+// telemetrySupported reports whether the negotiated Bolt version v defines
+// TELEMETRY (Bolt >= 5.4). On an earlier version the message is unknown.
+func telemetrySupported(v proto.Version) bool {
+	if v.Major != boltTelemetryVersion.Major {
+		return v.Major > boltTelemetryVersion.Major
+	}
+	return v.Minor >= boltTelemetryVersion.Minor
 }
 
 // boltAuthDeferredVersion is the lowest Bolt version that defers authentication

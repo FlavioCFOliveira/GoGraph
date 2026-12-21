@@ -47,6 +47,9 @@ go func() {
 - Bolt 5.0–5.6 (preferred)
 - Bolt 4.4 (fallback)
 
+The server selects from the client's first matching version slot, the highest
+supported minor within that slot's range (rmp #3711).
+
 ## Authentication
 
 ```go
@@ -341,7 +344,7 @@ expired bound are different operational events.
 | LOGON      | Client → Server | Authenticates (Bolt 5.1+); AUTHENTICATION only |
 | LOGOFF     | Client → Server | Logs off; READY only                    |
 | GOODBYE    | Client → Server | Orderly teardown                        |
-| RESET      | Client → Server | Returns connection to READY state       |
+| RESET      | Client → Server | Returns connection to READY state; before READY (NEGOTIATION/AUTHENTICATION) answers FAILURE and closes the connection |
 | RUN        | Client → Server | Executes a Cypher query                 |
 | PULL       | Client → Server | Fetches rows from an open cursor        |
 | DISCARD    | Client → Server | Discards rows without streaming them    |
@@ -349,13 +352,14 @@ expired bound are different operational events.
 | COMMIT     | Client → Server | Commits an explicit transaction         |
 | ROLLBACK   | Client → Server | Rolls back an explicit transaction      |
 | ROUTE      | Client → Server | Requests the routing table              |
+| TELEMETRY  | Client → Server | Driver API hint (Bolt 5.4+); READY only, answers SUCCESS {}; IGNORED in FAILED |
 | SUCCESS    | Server → Client | Request succeeded                       |
 | FAILURE    | Server → Client | Request failed (typed error code)       |
 | IGNORED    | Server → Client | Request was ignored (failed state)      |
 | RECORD     | Server → Client | One row of result data                  |
 
 `IGNORED` is emitted for a request-phase message (RUN/PULL/DISCARD/BEGIN/
-COMMIT/ROLLBACK/ROUTE) received on an authenticated connection that is in the
+COMMIT/ROLLBACK/ROUTE, and TELEMETRY on Bolt 5.4+) received on an authenticated connection that is in the
 FAILED state, until the client sends `RESET` (per the Bolt v5 spec).
 
 `LOGON` and `LOGOFF` follow the Bolt 5.1 specification (rmp #3188):
@@ -728,10 +732,10 @@ bolt.server.HandleMessage.message.<kind>
 ```
 
 where `<kind>` is one of `hello`, `logon`, `logoff`, `goodbye`, `reset`, `run`,
-`pull`, `discard`, `begin`, `commit`, `rollback`, `route`, and `other`.
+`pull`, `discard`, `begin`, `commit`, `rollback`, `route`, `telemetry`, and `other`.
 Cardinality is bounded by construction: the label is chosen by a type switch over
 the message types `bolt/proto` defines, never taken from the wire, and the
-thirteen names are built once at init so an emission allocates nothing.
+fourteen names are built once at init so an emission allocates nothing.
 
 Two of these quantities are conceptually gauges — the number of live
 connections and the number of open transactions. The `metrics.Backend`

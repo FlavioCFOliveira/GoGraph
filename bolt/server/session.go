@@ -612,11 +612,22 @@ func (s *Session) HandleMessage(ctx context.Context, msg any) ([]any, error) {
 // dispatch routes msg to the correct per-state handler. It is the inner switch
 // of [Session.HandleMessage].
 func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
+	// Before Bolt 5.4 TELEMETRY does not exist: answer as for any other message
+	// the negotiated version does not define, in every state. The serve loop
+	// never gets here — it refuses the message as undecodable (see
+	// telemetrySupported) — but HandleMessage is exported. (rmp #3710)
+	if _, ok := msg.(*proto.Telemetry); ok && !telemetrySupported(s.boltVersion) {
+		return s.failWith("Neo.ClientError.Request.Invalid",
+			fmt.Sprintf("unrecognised message type %T", msg)), nil
+	}
 	// Bolt v5: once an AUTHENTICATED connection is FAILED, a query/transaction
 	// message is answered with IGNORED — not executed, not re-failed — until the
 	// client RESETs (#1781). Scoped deliberately:
 	//   - Only the request-phase messages (RUN/PULL/DISCARD/BEGIN/COMMIT/
-	//     ROLLBACK/ROUTE) are ignored. The auth messages HELLO/LOGON/LOGOFF keep
+	//     ROLLBACK/ROUTE, and TELEMETRY on 5.4+) are ignored. The specification
+	//     is silent on TELEMETRY in FAILED; Neo4j's TelemetryMessage keeps the
+	//     RequestMessage#isIgnoredWhenFailed default (true), and the Python and
+	//     Java drivers pipeline TELEMETRY ahead of BEGIN/RUN (rmp #3710). The auth messages HELLO/LOGON/LOGOFF keep
 	//     their dedicated handlers, which enforce the pre-auth/re-auth security
 	//     gates (a failed HELLO / illegal LOGON in FAILED must FAIL, not be
 	//     IGNORED — see the auth-bypass regression tests). RESET/GOODBYE escape
@@ -628,7 +639,7 @@ func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
 	if s.state == StateFailed && s.authenticated {
 		switch msg.(type) {
 		case *proto.Run, *proto.Pull, *proto.Discard, *proto.Begin,
-			*proto.Commit, *proto.Rollback, *proto.Route:
+			*proto.Commit, *proto.Rollback, *proto.Route, *proto.Telemetry:
 			// A pending server-initiated termination (tx-timeout reap) is
 			// delivered ONCE as a typed FAILURE on the first request-phase
 			// message, so the client learns why the tx ended (#1784); subsequent
@@ -666,6 +677,8 @@ func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
 		return s.handleRollback()
 	case *proto.Route:
 		return s.handleRoute(m)
+	case *proto.Telemetry:
+		return s.handleTelemetry(m)
 	default:
 		return s.failWith("Neo.ClientError.Request.Invalid",
 			fmt.Sprintf("unrecognised message type %T", msg)), nil
@@ -1073,6 +1086,26 @@ func (s *Session) handleReset() ([]any, error) {
 		return s.failTransition(&proto.Reset{})
 	}
 
+	// RESET before the connection has reached READY — before HELLO
+	// (NEGOTIATION) or before LOGON (AUTHENTICATION, after a credential-less
+	// HELLO or a LOGOFF) — is refused: bolt/message.adoc, "Request message
+	// RESET", §Server response FAILURE: "If RESET message is received before
+	// the server enters a READY state, it should trigger a FAILURE followed by
+	// immediate closure of the connection." No transaction or cursor can be
+	// open in either state, and the connection is not authenticated there, so
+	// DEFUNCT is set directly; the serve loop writes the FAILURE and closes
+	// (the pattern of handleLogoff). (rmp #3713)
+	if s.state == StateNegotiation || s.state == StateAuthentication {
+		origin := s.state
+		s.identity = Identity{}
+		s.authenticated = false
+		s.state = StateDefunct
+		return []any{&proto.Failure{
+			Code:    "Neo.ClientError.Request.Invalid",
+			Message: fmt.Sprintf("illegal message %T in state %s", &proto.Reset{}, origin),
+		}}, nil
+	}
+
 	// A RESET before the pending termination FAILURE was delivered discards it:
 	// the client chose to recover rather than read the diagnostic (#1784).
 	s.pendingTermErr = nil
@@ -1091,8 +1124,8 @@ func (s *Session) handleReset() ([]any, error) {
 	s.txActive = false
 
 	// RESET must never grant access that authentication has not. A connection
-	// that has not completed a successful HELLO/LOGON (RESET sent as the first
-	// message, or RESET after LOGOFF or a failed re-auth) returns to NEGOTIATION
+	// that has not completed a successful HELLO/LOGON and still reaches here —
+	// one that entered FAILED before authenticating — returns to NEGOTIATION
 	// — it awaits a successful HELLO and does NOT reach READY. Only an
 	// authenticated connection clears, via the state machine, to READY. This
 	// closes the pre-auth RESET authentication-bypass. (task #1345)
@@ -1940,6 +1973,35 @@ func (s *Session) handleRollback() ([]any, error) {
 	s.txActive = false
 	return []any{&proto.Success{Metadata: map[string]packstream.Value{}}}, nil
 }
+
+// handleTelemetry answers TELEMETRY on a Bolt 5.4+ connection
+// (bolt/message.adoc, "Request message TELEMETRY"). It is legal only in READY,
+// where a valid api value answers SUCCESS {} and leaves the state unchanged.
+// GoGraph records no telemetry: the specification obliges the server to accept
+// the message, not to store it. An api value outside the four the
+// specification defines answers FAILURE and enters FAILED, as does the message
+// in any other state — except FAILED on an authenticated connection, where
+// dispatch answers IGNORED before this handler runs. (rmp #3710)
+func (s *Session) handleTelemetry(m *proto.Telemetry) ([]any, error) {
+	next, err := Transition(s.state, m, true)
+	if err != nil {
+		return s.failTransition(m)
+	}
+	if m.API < telemetryAPIMin || m.API > telemetryAPIMax {
+		return s.failWith("Neo.ClientError.Request.Invalid",
+			fmt.Sprintf("invalid TELEMETRY api value %d", m.API)), nil
+	}
+	s.state = next
+	return []any{&proto.Success{Metadata: map[string]packstream.Value{}}}, nil
+}
+
+// telemetryAPIMin and telemetryAPIMax bound the TELEMETRY api values the
+// specification defines: 0 managed transaction, 1 explicit transaction,
+// 2 implicit transaction, 3 driver-level execute_query.
+const (
+	telemetryAPIMin = 0
+	telemetryAPIMax = 3
+)
 
 func (s *Session) handleRoute(m *proto.Route) ([]any, error) {
 	// ROUTE is valid only once the session has completed HELLO (and LOGON on

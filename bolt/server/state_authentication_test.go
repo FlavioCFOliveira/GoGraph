@@ -216,11 +216,11 @@ func TestSec_Bolt51_FailedFirstLogonIsDefunct(t *testing.T) {
 	}
 }
 
-// TestSec_Bolt51_PreLogonResetReturnsToNegotiation pins that a RESET in the
-// pre-LOGON StateAuthentication returns to NEGOTIATION (never READY) and leaves
-// the session unauthenticated — the same secure pre-auth RESET behaviour as a
-// pre-HELLO RESET (task #1345), now also covering the 5.1 pre-LOGON window.
-func TestSec_Bolt51_PreLogonResetReturnsToNegotiation(t *testing.T) {
+// TestSec_Bolt51_PreLogonResetIsDefunct pins that a RESET in the pre-LOGON
+// StateAuthentication answers FAILURE and enters DEFUNCT (never READY), leaving
+// the session unauthenticated — the same pre-auth RESET behaviour as a pre-HELLO
+// RESET (tasks #1345, #3713), covering the 5.1 pre-LOGON window.
+func TestSec_Bolt51_PreLogonResetIsDefunct(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	sess := new51DeferredSession(t)
@@ -236,11 +236,11 @@ func TestSec_Bolt51_PreLogonResetReturnsToNegotiation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RESET: %v", err)
 	}
-	if !isSuccess(msgs) {
-		t.Fatalf("RESET in AUTHENTICATION: got %#v, want SUCCESS", msgs)
+	if !isFailure(msgs) {
+		t.Fatalf("RESET in AUTHENTICATION: got %#v, want FAILURE", msgs)
 	}
-	if sess.state != StateNegotiation {
-		t.Fatalf("state after pre-LOGON RESET: got %v, want NEGOTIATION", sess.state)
+	if sess.state != StateDefunct {
+		t.Fatalf("state after pre-LOGON RESET: got %v, want DEFUNCT", sess.state)
 	}
 	if sess.authenticated {
 		t.Fatal("pre-LOGON RESET must not authenticate the session")

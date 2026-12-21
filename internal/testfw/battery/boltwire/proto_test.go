@@ -185,10 +185,9 @@ func TestNegotiateMultiSlotOffers(t *testing.T) {
 // matching slot is not the highest match: bolt/handshake.adoc requires the
 // first match ("the versions ... have been sent in order of preference.
 // Therefore, if a match occurs for more than one version, the first match
-// should be selected"); proto.Negotiate selects the highest match.
+// should be selected"); proto.Negotiate follows it since rmp #3711.
 func TestNegotiateClientPreference(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3711: proto.Negotiate picks the highest match, not the client's first match")
 	for _, slots := range [][4]slot{
 		{{0, 0, 4, 4}, {0, 0, 6, 5}},
 		{{0, 0, 0, 5}, {0, 6, 6, 5}},
@@ -367,7 +366,6 @@ func truncationCuts(f []byte) []int { return []int{2, 3, len(f) / 2, len(f) - 2,
 // io.ErrUnexpectedEOF.
 func TestChunkedReaderTruncationIsUnexpected(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3712: ChunkedReader reports truncation inside a message as io.EOF")
 	var buf bytes.Buffer
 	if err := proto.NewChunkedWriter(&buf).WriteMessage(make([]byte, 70000)); err != nil {
 		t.Fatal(err)
