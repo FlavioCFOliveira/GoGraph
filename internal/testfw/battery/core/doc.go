@@ -4,12 +4,12 @@
 //
 // # Responsibility
 //
-//   - Conformance invocations of internal/testfw/conform/graphconf:
-//     RunGraph over graph/adjlist.AdjList (with its bounded shard capacity)
-//     and over internal/lpgtest.Projection (through a write-forwarding
-//     adapter), RunGraphV2 over graph/lpg.Graph, RunView over the views of
-//     graph/lpg/paged.Graph (paged.ReadView, concurrent readers), each paged
-//     engine opened with randomised options (engcfg).
+// The conformance suites of internal/testfw/conform/graphconf are not run
+// here: each implementation applies them from its own package's
+// conform_test.go (graph/adjlist, graph/lpg, graph/lpg/paged,
+// internal/lpgtest), as a Lucene implementation's test extends its base test
+// case. This package holds:
+//
 //   - graph/csr against a randomised arc-list model: FromArrays and Validate
 //     (valid arrays accepted, each malformed shape refused with
 //     ErrMalformedCSR), the BuildFromAdjList variants, BuildReverse,
@@ -29,6 +29,6 @@
 //
 // # Concurrency contract
 //
-// The tests are not parallel. The Mapper test and RunView's
-// concurrent-readers test own their goroutines for the duration of the test.
+// The tests are not parallel. The Mapper test owns its goroutines for the
+// duration of the test.
 package core
