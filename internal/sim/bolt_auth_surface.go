@@ -27,9 +27,13 @@ package sim
 // the store: the server is backed by a real [SimStore] — the paged engine over a
 // [SimDisk] — and every arm is bracketed between two readings of
 // [simCommitCounters], the store's published-commit count and its MVCC clock
-// (sprint 382 decision D569). A refused arm must leave both EXACTLY where it
-// found them, and the sentinel node its statement would have created must be
-// absent from the graph, live and after a crash and recovery. The write-ahead
+// (sprint 382 decision D569), and of [simAbortCount], its writer-rollback count.
+// A refused arm must publish no commit, must advance the clock by exactly the
+// writer rollbacks it caused — the paged engine ticks the clock once per writer
+// rollback (docs/isolation-design.md §8 step 3), so an arm that staged a write
+// before its refusal moves the clock by one and the abort count by one — and the
+// sentinel node its statement would have created must be absent from the graph,
+// live and after a crash and recovery. The write-ahead
 // log is not the observable: the paged engine logs uncommitted changes and
 // rollback compensation records, so the log may grow for a refused transaction.
 //
@@ -124,6 +128,8 @@ type BoltAuthArm struct {
 	CommitsBefore, CommitsAfter uint64
 	// ClockBefore/ClockAfter bracket the arm with the MVCC clock's read timestamp ([simCommitCounters]).
 	ClockBefore, ClockAfter uint64
+	// AbortsBefore/AbortsAfter bracket the arm with the store's writer-rollback count ([simAbortCount]).
+	AbortsBefore, AbortsAfter uint64
 	// Admit records the arm's INTENT: true when the server is expected to accept
 	// the operation and append to the WAL, false when it must refuse it and
 	// append nothing.
@@ -134,12 +140,15 @@ type BoltAuthArm struct {
 }
 
 // commitsPublished reports how many commits the store published during the arm. The receiver is a
-// pointer because a BoltAuthArm is 104 bytes and these are called per arm in the
+// pointer because a BoltAuthArm is 152 bytes and these are called per arm in the
 // adjudicator and the renderer.
 func (a *BoltAuthArm) commitsPublished() uint64 { return a.CommitsAfter - a.CommitsBefore }
 
 // clockAdvance reports how far the MVCC clock advanced during the arm.
 func (a *BoltAuthArm) clockAdvance() uint64 { return a.ClockAfter - a.ClockBefore }
+
+// rollbacks reports how many writer transactions the store rolled back during the arm.
+func (a *BoltAuthArm) rollbacks() uint64 { return a.AbortsAfter - a.AbortsBefore }
 
 // BoltAuthEvidence is everything one [RunBoltAuthSurface] observed. It is a plain
 // value so the checkers are pure functions of it — which is what lets a test
@@ -257,11 +266,13 @@ func (r *boltAuthRunner) commitCounters() (commits, readTS uint64) {
 func (r *boltAuthRunner) arm(name, wantCode, wantState string, admit bool, body func() (accepted bool, code, message, detail string, err error)) error {
 	a := BoltAuthArm{Name: name, WantCode: wantCode, WantStateInMessage: wantState, Admit: admit}
 	a.CommitsBefore, a.ClockBefore = r.commitCounters()
+	a.AbortsBefore = simAbortCount(r.st)
 	accepted, code, message, detail, err := body()
 	if err != nil {
 		return fmt.Errorf("sim: bolt-auth arm %q: %w", name, err)
 	}
 	a.CommitsAfter, a.ClockAfter = r.commitCounters()
+	a.AbortsAfter = simAbortCount(r.st)
 	a.Accepted, a.GotCode, a.GotMessage, a.Detail = accepted, code, message, detail
 	r.ev.Arms = append(r.ev.Arms, a)
 	return nil
@@ -1109,7 +1120,7 @@ func checkBoltAuthSurface(e BoltAuthEvidence) []Violation {
 }
 
 // checkBoltAuthArm adjudicates one arm: the verdict, the code, and the WAL
-// bracket. It takes a pointer only because the value is 104 bytes; it mutates
+// bracket. It takes a pointer only because the value is 152 bytes; it mutates
 // nothing.
 func checkBoltAuthArm(a *BoltAuthArm) []Violation {
 	var v []Violation
@@ -1150,11 +1161,15 @@ func checkBoltAuthArm(a *BoltAuthArm) []Violation {
 					a.Name, n, a.CommitsBefore, a.CommitsAfter),
 			})
 		}
-		if n := a.clockAdvance(); n != 0 {
+		// Each writer rollback ticks the clock exactly once (undo.RollbackPool.end,
+		// docs/isolation-design.md §8 step 3), so a refused arm's clock advance must
+		// equal its rollbacks: any other advance is a timestamp allocated for a
+		// transaction that must have left no trace.
+		if n, rb := a.clockAdvance(), a.rollbacks(); n != rb {
 			v = append(v, Violation{
 				Kind: ViolationACIDDurability, Op: "<bolt-auth:" + a.Name + ">",
-				Message: fmt.Sprintf("refused arm %q advanced the MVCC clock by %d (%d -> %d)",
-					a.Name, n, a.ClockBefore, a.ClockAfter),
+				Message: fmt.Sprintf("refused arm %q advanced the MVCC clock by %d (%d -> %d) but rolled back %d writer transaction(s): only a rollback's tick may move the clock",
+					a.Name, n, a.ClockBefore, a.ClockAfter, rb),
 			})
 		}
 		return v
@@ -1248,8 +1263,8 @@ func (e BoltAuthEvidence) String() string {
 		if a.Accepted {
 			verdict = "ADMITTED"
 		}
-		out += fmt.Sprintf("\n  %-28s %-8s code=%-45q commits+%d clock+%d",
-			a.Name, verdict, a.GotCode, a.commitsPublished(), a.clockAdvance())
+		out += fmt.Sprintf("\n  %-28s %-8s code=%-45q commits+%d clock+%d aborts+%d",
+			a.Name, verdict, a.GotCode, a.commitsPublished(), a.clockAdvance(), a.rollbacks())
 		if a.Detail != "" {
 			out += " (" + a.Detail + ")"
 		}

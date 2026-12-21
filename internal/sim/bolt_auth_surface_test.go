@@ -61,9 +61,11 @@ func TestBoltAuthSurface_Deterministic(t *testing.T) {
 			a.commitsPublished() != b.commitsPublished() {
 			t.Errorf("arm %d diverged across two runs of seed %d:\n first=%+v\nsecond=%+v", i, seed, *a, *b)
 		}
-		// A refused arm appended nothing in both runs; that is width-independent.
-		if !a.Admit && a.clockAdvance() != b.clockAdvance() {
-			t.Errorf("refused arm %q clock delta diverged: %d vs %d", a.Name, a.clockAdvance(), b.clockAdvance())
+		// A refused arm's clock and rollback deltas are fixed by its script; that is
+		// width-independent.
+		if !a.Admit && (a.clockAdvance() != b.clockAdvance() || a.rollbacks() != b.rollbacks()) {
+			t.Errorf("refused arm %q clock/rollback deltas diverged: clock %d vs %d, rollbacks %d vs %d",
+				a.Name, a.clockAdvance(), b.clockAdvance(), a.rollbacks(), b.rollbacks())
 		}
 	}
 	if first.GhostNodes != second.GhostNodes || first.HonestNodes != second.HonestNodes ||
@@ -97,7 +99,10 @@ func TestBoltAuthSurface_ScenarioPasses(t *testing.T) {
 // cleanAuthEvidence returns a hand-built evidence value that both checkers pass,
 // so a perturbation test can attribute any violation to the field it changed.
 // Every arm in the roster is present, refusals publish nothing, and the two
-// ADMIT arms publish commits.
+// ADMIT arms publish commits. The refused arms that stage a write inside an
+// explicit transaction before the refusal (writeStaging below) roll it
+// back, which ticks the clock once and records one abort, as the paged engine
+// does (docs/isolation-design.md §8 step 3).
 func cleanAuthEvidence() BoltAuthEvidence {
 	// Per refusing arm: the code it must be told and, where the refusal comes from
 	// the AUTHENTICATION gate rather than a credential check, the session state its
@@ -118,13 +123,24 @@ func cleanAuthEvidence() BoltAuthEvidence {
 		"reset-after-logoff-open-tx":      {authCodeRequestInvalid, "state READY"},
 		"second-message-after-refusal":    {authCodeRequestInvalid, "state FAILED"},
 	}
+	// The refused arms that stage a write inside an explicit transaction before
+	// the refusal, so the server's rollback of it is a writer rollback.
+	writeStaging := map[string]bool{
+		"commit-after-logoff":        true,
+		"rollback-after-logoff":      true,
+		"reset-after-logoff-open-tx": true,
+	}
 	ev := BoltAuthEvidence{Seed: 1}
-	var commits, readTS uint64
+	var commits, readTS, aborts uint64
 	for _, name := range boltAuthExpectedArms {
 		ref, refuse := refusals[name]
 		a := BoltAuthArm{
-			Name: name, CommitsBefore: commits, ClockBefore: readTS,
-			CommitsAfter: commits, ClockAfter: readTS,
+			Name: name, CommitsBefore: commits, ClockBefore: readTS, AbortsBefore: aborts,
+			CommitsAfter: commits, ClockAfter: readTS, AbortsAfter: aborts,
+		}
+		if refuse && writeStaging[name] {
+			readTS, aborts = readTS+1, aborts+1
+			a.ClockAfter, a.AbortsAfter = readTS, aborts
 		}
 		if refuse {
 			a.WantCode, a.GotCode = ref.code, ref.code
@@ -200,6 +216,16 @@ func TestBoltAuthSurface_OracleCanFail(t *testing.T) {
 				e.Arms[armIndex(e, "logoff-then-run")].ClockAfter += 64
 			},
 			wantSub: "advanced the MVCC clock by 64",
+		},
+		{
+			// A write-staging arm's tick with no rollback behind it: a timestamp was
+			// allocated for a transaction that must have left no trace.
+			name: "refused arm's clock advance matched by no rollback",
+			mutate: func(e *BoltAuthEvidence) {
+				i := armIndex(e, "commit-after-logoff")
+				e.Arms[i].AbortsAfter = e.Arms[i].AbortsBefore
+			},
+			wantSub: "advanced the MVCC clock by 1 (0 -> 1) but rolled back 0 writer transaction(s)",
 		},
 		{
 			name: "unknown scheme mapped onto the wrong code",
