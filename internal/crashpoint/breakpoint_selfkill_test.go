@@ -26,6 +26,16 @@ const crashChildEnv = "GOGRAPH_CRASHPOINT_SELFKILL_CHILD"
 
 const selfKillPoint = "test.selfkill.point"
 
+// hookChildEnv, when set, switches the test binary into hook-order child
+// mode: it installs a test-point hook that writes hookMarker and the point
+// name to standard output, then reaches the matching breakpoint. See
+// TestBreakpoint_HookRunsBeforeCrash (tags gograph_crashinject and
+// gograph_testpoint).
+const hookChildEnv = "GOGRAPH_CRASHPOINT_HOOK_CHILD"
+
+// hookMarker prefixes the line the hook-order child's hook writes.
+const hookMarker = "HOOK:"
+
 // TestMain intercepts the child-mode invocation. When crashChildEnv is set
 // the process enables the crash point and calls Breakpoint, which must
 // SIGKILL it; reaching os.Exit(0) would mean the self-kill path did not
@@ -46,6 +56,16 @@ func TestMain(m *testing.M) {
 			survived++
 		}
 		os.Exit(survived)
+	}
+	if os.Getenv(hookChildEnv) == "1" {
+		// os.Stdout is unbuffered: the marker reaches the parent's pipe
+		// before the SIGKILL that follows it. Without the gograph_testpoint
+		// tag SetHook is inert and nothing is written.
+		crashpoint.SetHook(func(name string) {
+			_, _ = os.Stdout.WriteString(hookMarker + name + "\n") // a failed write leaves the marker absent, which the parent reports
+		})
+		crashpoint.Breakpoint(selfKillPoint)
+		os.Exit(42)
 	}
 	if os.Getenv(crashChildEnv) == "1" {
 		// GOGRAPH_CRASH_AT is set by the parent to selfKillPoint, so this

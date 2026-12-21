@@ -279,23 +279,32 @@ breakpoints by importing it directly:
 crashpoint.Breakpoint("checkpoint.p2-snapshot-published-pre-truncate")
 ```
 
-**`Breakpoint` is gated by the `gograph_crashinject` build tag, and the tag is
-what makes it live.** Two implementations are selected at compile time:
+**`Breakpoint` is gated by two build tags, `gograph_crashinject` (crash) and
+`gograph_testpoint` (test-point hook); without either it is inert.** The
+implementation is selected at compile time:
 
-- `crashpoint_disabled.go` (`//go:build !gograph_crashinject`) — the default,
-  and what every released binary links. `Breakpoint` is an empty function: it
-  does not read `GOGRAPH_CRASH_AT`, links no syscall, and the compiler elides
-  it. An inherited `GOGRAPH_CRASH_AT` therefore cannot kill a production
-  process, and the durability paths pay nothing per call.
-- `crashpoint_enabled.go` (`//go:build gograph_crashinject`) — the active hook.
-  `Breakpoint(name)` returns immediately when `GOGRAPH_CRASH_AT` is unset or
+- `crashpoint_disabled.go` (`//go:build !gograph_crashinject && !gograph_testpoint`)
+  — the default, and what every released binary links. `Breakpoint` is an empty
+  function: it does not read `GOGRAPH_CRASH_AT`, links no syscall, and the
+  compiler elides it. An inherited `GOGRAPH_CRASH_AT` therefore cannot kill a
+  production process, and the durability paths pay nothing per call.
+  `SetHook` is a no-op.
+- `crashpoint_enabled.go` (`//go:build gograph_crashinject`) — the crash check
+  `crashAt(name)`: it returns immediately when `GOGRAPH_CRASH_AT` is unset or
   does not equal `name`; on a match it sends itself SIGKILL, simulating an
   abrupt crash at that exact execution point. `GOGRAPH_CRASH_AFTER=n` lets the
   first `n` matching hits through and kills on the `(n+1)`th, so a breakpoint on
   a hot path can be moved past the degenerate first-commit window into the
-  steady state where several writers are in flight.
+  steady state where several writers are in flight. `crashpoint_crashonly.go`
+  (`gograph_crashinject && !gograph_testpoint`) makes `Breakpoint` call it.
+- `testpoint_enabled.go` (`//go:build gograph_testpoint`) — `Breakpoint(name)`
+  first calls the hook installed with `crashpoint.SetHook` (held in an
+  `atomic.Pointer`), then the crash check; `testpoint_nocrash.go` supplies an
+  inert crash check when `gograph_crashinject` is absent. The test actions built
+  on the hook (`Install`, `Yield`, `FailAt`, `Barrier`, `Record`) live in
+  `internal/testfw/tpoint`, whose files all carry the `gograph_testpoint` tag.
 
-The exported API is identical in both modes, so call sites never change. Run
+The exported API is identical in every mode, so call sites never change. Run
 the battery with `make test-crashinject`, or `go test -tags=gograph_crashinject`.
 Every crash test is itself headed `//go:build gograph_crashinject`, so without
 the tag those tests are not compiled at all: `go test -list '.*'
