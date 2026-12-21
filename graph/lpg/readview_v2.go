@@ -50,8 +50,9 @@ func (g *Graph[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) {
 
 }
 
-// View opens a [graph.View] pinned at the newest committed state, through
-// [Graph.BeginRead]. The caller must call Close on it; until then the view
+// View opens a [graph.View] pinned at the newest committed state: the view
+// registers in the purge horizon and reads at one snapshot instant, as a
+// [Graph.BeginRead] snapshot does. The caller must call Close on it; until then the view
 // holds back the reclamation of every version it can read. It implements
 // [graph.GraphV2]; the only error is ctx's, checked before the view opens.
 //
