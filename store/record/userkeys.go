@@ -222,7 +222,8 @@ type UserKeyStats struct {
 	// Restored rollback restores.
 	Created, Revived, Deleted, Restored uint64
 	// Purged counts PURGE REMOVE records; PurgeSkipped purges that changed
-	// nothing; ChainPages chain pages freed.
+	// nothing, node deletes withheld under a revived key included (task
+	// 3708); ChainPages chain pages freed.
 	Purged, PurgeSkipped, ChainPages uint64
 	// Stripes is the number of key stripes.
 	Stripes int
