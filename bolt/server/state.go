@@ -55,8 +55,9 @@ const (
 	// transaction and records are available to pull.
 	StateTxStreaming
 
-	// StateFailed is entered when a request fails; the server ignores further
-	// requests until RESET is received.
+	// StateFailed is entered when a legal request fails; the server ignores
+	// further requests until RESET is received. A request illegal in the
+	// current state is a protocol error and enters StateDefunct instead.
 	StateFailed
 
 	// StateDefunct is the terminal state: the connection is closed and no
@@ -102,12 +103,21 @@ var ErrInvalidTransition = errors.New("bolt: invalid state transition")
 // succeeded; on failure the next state is StateFailed (unless the transition
 // itself is illegal).
 //
-// Returns (StateFailed, ErrInvalidTransition) for illegal state/message
-// combinations.
+// Returns (StateDefunct, ErrInvalidTransition) for a state/message combination
+// the state table does not define. Such a request is a protocol error:
+// bolt/message.adoc, §"Protocol errors", says "Protocol errors are fatal and
+// should immediately transition the server state to DEFUNCT, closing any open
+// connections". The session answers it with FAILURE
+// Neo.ClientError.Request.Invalid, rolls back any open transaction, drains any
+// cursor, and closes the connection (see [Session.failTransition]); Neo4j does
+// the same (IllegalTransitionException is ConnectionTerminating). FAILED, which
+// RESET recovers, is reserved for a legal request that fails on its own terms
+// (rmp #3709 DECISION 6626, rmp #3717).
 //
-// This holds for a request refused because a bounded resource is momentarily
-// full as well: [Session.handleBegin]'s open-transaction-quota refusal enters
-// StateFailed (rmp #3187, superseding the READY of rmp #2561), so a RUN a driver
+// A failed legal request enters StateFailed also when it was refused because a
+// bounded resource is momentarily full: [Session.handleBegin]'s
+// open-transaction-quota refusal enters StateFailed (rmp #3187, superseding the
+// READY of rmp #2561), so a RUN a driver
 // pipelined behind the refused BEGIN is IGNORED instead of executing in
 // autocommit. Its FAILURE keeps a TRANSIENT code, so the driver still retries,
 // after a RESET.
@@ -145,7 +155,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 	case StateConnected:
 		// No application-level messages are valid in CONNECTED; negotiation is
 		// handled at the transport layer before any proto message is decoded.
-		return StateFailed, ErrInvalidTransition
+		return StateDefunct, ErrInvalidTransition
 
 	case StateNegotiation:
 		switch msg.(type) {
@@ -160,7 +170,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 			// therefore preserves the <= 5.0 behaviour. (task #1470)
 			return StateReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateAuthentication:
@@ -177,7 +187,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 			}
 			return StateReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateReady:
@@ -209,7 +219,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 			}
 			return StateReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateStreaming:
@@ -231,7 +241,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 			}
 			return StateReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateTxReady:
@@ -252,7 +262,7 @@ func Transition(current State, msg any, success bool) (State, error) {
 			}
 			return StateReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateTxStreaming:
@@ -268,18 +278,20 @@ func Transition(current State, msg any, success bool) (State, error) {
 			}
 			return StateTxReady, nil
 		default:
-			return StateFailed, ErrInvalidTransition
+			return StateDefunct, ErrInvalidTransition
 		}
 
 	case StateFailed:
-		// Only RESET escapes FAILED; handled at the top of this function.
-		return StateFailed, ErrInvalidTransition
+		// Only RESET escapes FAILED; handled at the top of this function. The
+		// session answers the request-phase messages IGNORED before reaching
+		// here; whatever remains (HELLO, LOGON) is a protocol error.
+		return StateDefunct, ErrInvalidTransition
 
 	case StateDefunct:
 		return StateDefunct, ErrInvalidTransition
 
 	default:
-		return StateFailed, ErrInvalidTransition
+		return StateDefunct, ErrInvalidTransition
 	}
 }
 
@@ -324,8 +336,9 @@ func authDeferredToLogon(v proto.Version) bool {
 //     LOGON reaches StateReady.
 //
 // It is only valid in StateNegotiation; any other current state, or a failed
-// HELLO, is delegated to [Transition], which returns StateFailed (with
-// ErrInvalidTransition for an illegal current state). (task #1470)
+// HELLO, is delegated to [Transition], which returns StateFailed for a failed
+// HELLO and (StateDefunct, ErrInvalidTransition) for an illegal current state.
+// (task #1470)
 func HelloTransition(current State, ver proto.Version, success bool) (State, error) {
 	if current != StateNegotiation || !success {
 		return Transition(current, &proto.Hello{}, success)
@@ -339,7 +352,9 @@ func HelloTransition(current State, ver proto.Version, success bool) (State, err
 // StreamingTransition is a variant of Transition for PULL in STREAMING or
 // TX_STREAMING states when there are more records to deliver (has_more=true).
 // In that case the connection remains in the same streaming state instead of
-// returning to READY/TX_READY.
+// returning to READY/TX_READY. Any other current state returns
+// (StateDefunct, ErrInvalidTransition), as [Transition] does for a protocol
+// error.
 func StreamingTransition(current State, hasMore bool) (State, error) {
 	switch current {
 	case StateStreaming:
@@ -353,6 +368,6 @@ func StreamingTransition(current State, hasMore bool) (State, error) {
 		}
 		return StateTxReady, nil
 	default:
-		return StateFailed, ErrInvalidTransition
+		return StateDefunct, ErrInvalidTransition
 	}
 }

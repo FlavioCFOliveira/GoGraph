@@ -149,7 +149,7 @@ func TestTransition(t *testing.T) {
 			current:   StateConnected,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -157,7 +157,7 @@ func TestTransition(t *testing.T) {
 			current:   StateFailed,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -173,7 +173,7 @@ func TestTransition(t *testing.T) {
 			current:   StateReady,
 			msg:       &proto.Pull{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		// ── StateAuthentication (Bolt >= 5.1 pre-LOGON) (task #1470) ──────────
@@ -197,7 +197,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Logoff{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -212,7 +212,7 @@ func TestTransition(t *testing.T) {
 			current:   StateReady,
 			msg:       &proto.Logon{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -220,7 +220,7 @@ func TestTransition(t *testing.T) {
 			current:   StateTxReady,
 			msg:       &proto.Logon{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -228,7 +228,7 @@ func TestTransition(t *testing.T) {
 			current:   StateTxReady,
 			msg:       &proto.Logoff{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -236,7 +236,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -244,7 +244,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Begin{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -284,7 +284,7 @@ func TestStreamingTransition(t *testing.T) {
 		{"STREAMING+done→READY", StateStreaming, false, StateReady, false},
 		{"TX_STREAMING+hasMore→TX_STREAMING", StateTxStreaming, true, StateTxStreaming, false},
 		{"TX_STREAMING+done→TX_READY", StateTxStreaming, false, StateTxReady, false},
-		{"READY+hasMore→invalid", StateReady, true, StateFailed, true},
+		{"READY+hasMore→invalid", StateReady, true, StateDefunct, true},
 	}
 
 	for _, tc := range tests {
@@ -324,7 +324,7 @@ func TestHelloTransition(t *testing.T) {
 		{"NEGOTIATION+zero+ok→READY", StateNegotiation, proto.Version{}, true, StateReady, false},
 		{"NEGOTIATION+5.1+fail→FAILED", StateNegotiation, proto.Version{Major: 5, Minor: 1}, false, StateFailed, false},
 		// Out of state: delegates to Transition, which reports an illegal transition.
-		{"READY+5.1+ok→invalid", StateReady, proto.Version{Major: 5, Minor: 1}, true, StateFailed, true},
+		{"READY+5.1+ok→invalid", StateReady, proto.Version{Major: 5, Minor: 1}, true, StateDefunct, true},
 	}
 
 	for _, tc := range tests {

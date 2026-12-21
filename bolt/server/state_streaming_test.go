@@ -167,8 +167,8 @@ func TestStreaming_PullFromNonStreaming(t *testing.T) {
 			if _, ok := msgs[0].(*proto.Failure); !ok {
 				t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 			}
-			if sess.state != StateFailed {
-				t.Fatalf("state: got %v, want FAILED", sess.state)
+			if sess.state != StateDefunct || sess.tx != nil {
+				t.Fatalf("state: got %v (tx open %v), want DEFUNCT and no transaction (protocol error, rmp #3717)", sess.state, sess.tx != nil)
 			}
 		})
 	}

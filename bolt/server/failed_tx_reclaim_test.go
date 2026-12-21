@@ -106,14 +106,32 @@ func assertReclaimedAndResettable(t *testing.T, sess *Session) {
 	}
 }
 
-// TestSession_FailedOnIllegalMessage_ReclaimsOpenTx forces FAILED via an illegal
-// message (PULL in TX_READY) while a transaction is open and asserts the
-// transaction is reclaimed at the FAILED transition and a later RESET is clean.
-func TestSession_FailedOnIllegalMessage_ReclaimsOpenTx(t *testing.T) {
+// TestSession_FailedOnStatementError_ReclaimsOpenTx forces FAILED via a
+// statement that fails inside the open transaction and asserts the transaction
+// is reclaimed at the FAILED transition and a later RESET is clean.
+func TestSession_FailedOnStatementError_ReclaimsOpenTx(t *testing.T) {
 	t.Parallel()
 	sess := beginOpenSession(t)
 
-	// PULL is illegal in TX_READY → failTransition → enterFailed reclaims the tx.
+	// A RUN that fails to parse → transitionTo(FAILED) → enterFailed reclaims the tx.
+	resp, err := sess.HandleMessage(context.Background(), &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]any{}, Extra: map[string]any{}})
+	if err != nil {
+		t.Fatalf("failing RUN HandleMessage: %v", err)
+	}
+	if _, isFail := resp[0].(*proto.Failure); !isFail {
+		t.Fatalf("failing RUN: got %T, want *proto.Failure", resp[0])
+	}
+	assertReclaimedAndResettable(t, sess)
+}
+
+// TestSession_ProtocolError_ReclaimsOpenTx sends an illegal message (PULL in
+// TX_READY) while a transaction is open: the protocol error enters DEFUNCT
+// (rmp #3717) and still reclaims the transaction and releases the writer at the
+// transition, before the connection teardown runs.
+func TestSession_ProtocolError_ReclaimsOpenTx(t *testing.T) {
+	t.Parallel()
+	sess := beginOpenSession(t)
+
 	resp, err := sess.HandleMessage(context.Background(), &proto.Pull{N: -1, QID: -1})
 	if err != nil {
 		t.Fatalf("illegal PULL HandleMessage: %v", err)
@@ -121,7 +139,12 @@ func TestSession_FailedOnIllegalMessage_ReclaimsOpenTx(t *testing.T) {
 	if _, isFail := resp[0].(*proto.Failure); !isFail {
 		t.Fatalf("illegal PULL: got %T, want *proto.Failure", resp[0])
 	}
-	assertReclaimedAndResettable(t, sess)
+	if sess.state != StateDefunct || sess.tx != nil || sess.txActive {
+		t.Fatalf("after illegal PULL: state=%v tx=%v txActive=%v, want DEFUNCT, nil, false",
+			sess.state, sess.tx != nil, sess.txActive)
+	}
+	assertWriterReleased(t, sess)
+	sess.Close() // the connection teardown stays a no-op
 }
 
 // TestSession_FailedOnContextCancel_ReclaimsOpenTx is the path the previous
@@ -158,8 +181,8 @@ func TestSession_FailedThenReset_NoDoubleRollback(t *testing.T) {
 	t.Parallel()
 	sess := beginOpenSession(t)
 
-	if _, err := sess.HandleMessage(context.Background(), &proto.Pull{N: -1, QID: -1}); err != nil {
-		t.Fatalf("illegal PULL HandleMessage: %v", err)
+	if _, err := sess.HandleMessage(context.Background(), &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]any{}, Extra: map[string]any{}}); err != nil {
+		t.Fatalf("failing RUN HandleMessage: %v", err)
 	}
 	if sess.tx != nil {
 		t.Fatalf("tx not reclaimed at FAILED transition")

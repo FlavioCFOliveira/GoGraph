@@ -106,16 +106,18 @@ func TestLogon_WrongStartingStates(t *testing.T) {
 			if _, ok := msgs[0].(*proto.Failure); !ok {
 				t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 			}
-			// All illegal-transition paths land in FAILED per the implementation.
-			if sess.state != StateFailed {
-				t.Fatalf("state after illegal Logon: got %v, want FAILED", sess.state)
+			// An illegal LOGON is a protocol error: DEFUNCT, the connection
+			// closes (rmp #3717).
+			if sess.state != StateDefunct {
+				t.Fatalf("state after illegal Logon: got %v, want DEFUNCT", sess.state)
 			}
 		})
 	}
 }
 
 // TestLogon_RefusedInTxReady: LOGON is illegal in TX_READY (rmp #3188). The
-// FAILED entry reclaims the open transaction (#1312).
+// protocol error closes the connection and reclaims the open transaction
+// (#1312, rmp #3717).
 func TestLogon_RefusedInTxReady(t *testing.T) {
 	t.Parallel()
 	sess := newReadySession(t)
@@ -138,7 +140,7 @@ func TestLogon_RefusedInTxReady(t *testing.T) {
 	if _, ok := msgs[0].(*proto.Failure); !ok {
 		t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 	}
-	if sess.state != StateFailed || sess.tx != nil {
-		t.Fatalf("after Logon in TX_READY: state=%v tx open=%v, want FAILED and no transaction", sess.state, sess.tx != nil)
+	if sess.state != StateDefunct || sess.tx != nil {
+		t.Fatalf("after Logon in TX_READY: state=%v tx open=%v, want DEFUNCT and no transaction", sess.state, sess.tx != nil)
 	}
 }

@@ -1161,8 +1161,8 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// HELLO/LOGON (or was de-authorized by LOGOFF) must never execute a query,
 	// even if it has somehow reached a READY/TX_READY state. This is the
 	// defence-in-depth complement to the state-machine and RESET fixes for the
-	// pre-auth bypass (task #1345). failTransition moves the session to FAILED
-	// and emits a FAILURE, so the client is told the message was rejected.
+	// pre-auth bypass (task #1345). failTransition answers FAILURE and closes
+	// the connection, so the client is told the message was rejected.
 	if !s.authenticated {
 		return s.failTransition(m)
 	}
@@ -1979,9 +1979,10 @@ func (s *Session) handleRollback() ([]any, error) {
 // where a valid api value answers SUCCESS {} and leaves the state unchanged.
 // GoGraph records no telemetry: the specification obliges the server to accept
 // the message, not to store it. An api value outside the four the
-// specification defines answers FAILURE and enters FAILED, as does the message
-// in any other state — except FAILED on an authenticated connection, where
-// dispatch answers IGNORED before this handler runs. (rmp #3710)
+// specification defines answers FAILURE and enters FAILED. The message in any
+// other state is a protocol error (FAILURE, then the connection closes) —
+// except FAILED on an authenticated connection, where dispatch answers IGNORED
+// before this handler runs. (rmp #3710, rmp #3717)
 func (s *Session) handleTelemetry(m *proto.Telemetry) ([]any, error) {
 	next, err := Transition(s.state, m, true)
 	if err != nil {
@@ -2088,9 +2089,10 @@ func (s *Session) drainResult() {
 // transition into FAILED is routed through this one helper, so "entering FAILED
 // reclaims any open transaction" is an invariant of the state machine rather
 // than a property of a single call site. The routes are:
-//   - the two failure helpers [Session.failTransition] and [Session.failWith]
-//     (illegal messages, the context-cancellation early return, an unrecognised
-//     message);
+//   - the failure helper [Session.failWith] (the context-cancellation early
+//     return, an unrecognised message, a legal request refused on its own
+//     terms), and [Session.failTransition] on its way to DEFUNCT for a protocol
+//     error;
 //   - the handler-inline FAILED entries (the in-flight cursor cap, a PULL cursor
 //     error or context-cancellation, a failed LOGON re-authentication, a failed
 //     COMMIT);
@@ -2210,17 +2212,31 @@ func (s *Session) transitionTo(next State) {
 	s.state = next
 }
 
-// failTransition moves the session to FAILED (reclaiming any open transaction)
-// and returns a FAILURE response for an illegal state transition. The FAILURE
-// message reports the state the message was illegal IN (captured before the
-// FAILED transition), not the post-transition FAILED state: reporting the
-// originating state is the actionable diagnostic for a client that sent, say, a
-// PULL with no active stream (the message then reads "in state READY", telling
-// the client what it should have sent instead, rather than the uninformative
-// "in state FAILED" the session lands in for every illegal transition alike).
+// failTransition answers a protocol error: a request the state table does not
+// define in the current state. bolt/message.adoc, §"Protocol errors": "Protocol
+// errors are fatal and should immediately transition the server state to
+// DEFUNCT, closing any open connections." It rolls back any open transaction and
+// drains any cursor (through [Session.enterFailed], as on GOODBYE) and enters
+// StateDefunct, which no message leaves; the serve loop writes the returned
+// FAILURE Neo.ClientError.Request.Invalid, flushes it, and closes the
+// connection. Neo4j does the same: IllegalTransitionException is
+// ConnectionTerminating, so StateMachineImpl#process sends FAILURE and
+// AtomicSchedulingConnection#executeJob closes (rmp #3709 DECISION 6626,
+// rmp #3717).
+//
+// A legal request that fails on its own terms — a query error, a bad BEGIN
+// mode, imp_user, the open-transaction quota, an unknown qid, an invalid
+// TELEMETRY api — is not a protocol error: it goes through [Session.failWith]
+// and enters FAILED, which RESET recovers.
+//
+// The FAILURE message reports the state the message was illegal IN (captured
+// before the transition): reporting the originating state is the actionable
+// diagnostic for a client that sent, say, a PULL with no active stream (the
+// message then reads "in state READY").
 func (s *Session) failTransition(msg any) ([]any, error) {
 	origin := s.state
 	s.enterFailed()
+	s.state = StateDefunct
 	return []any{&proto.Failure{
 		Code:    "Neo.ClientError.Request.Invalid",
 		Message: fmt.Sprintf("illegal message %T in state %s", msg, origin),

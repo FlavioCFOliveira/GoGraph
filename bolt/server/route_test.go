@@ -158,7 +158,7 @@ func TestSession_HandleRoute_BeforeHello(t *testing.T) {
 	if fail.Code != "Neo.ClientError.Request.Invalid" {
 		t.Errorf("pre-HELLO ROUTE failure code: got %q, want Neo.ClientError.Request.Invalid", fail.Code)
 	}
-	if sess.state != StateFailed {
-		t.Errorf("session state after pre-HELLO ROUTE: got %v, want StateFailed", sess.state)
+	if sess.state != StateDefunct {
+		t.Errorf("session state after pre-HELLO ROUTE: got %v, want StateDefunct (protocol error, rmp #3717)", sess.state)
 	}
 }

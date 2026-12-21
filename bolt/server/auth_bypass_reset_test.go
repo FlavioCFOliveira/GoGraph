@@ -191,9 +191,9 @@ func TestAuthBypass_FailedHelloIsDefunct(t *testing.T) {
 }
 
 // TestAuthBypass_GateOpensOnlyAfterHello proves the converse: before HELLO the
-// gate is closed (RUN rejected), a RESET of the resulting unauthenticated FAILED
-// state returns to NEGOTIATION, and a subsequent successful HELLO authenticates
-// and opens the gate (RUN succeeds). This guards against an over-broad fix that
+// gate is closed (RUN rejected, a protocol error that closes the connection,
+// rmp #3717), and on a fresh connection a successful HELLO authenticates and
+// opens the gate (RUN succeeds). This guards against an over-broad fix that
 // would reject legitimate authenticated clients. (A RESET sent in NEGOTIATION
 // itself closes the connection since rmp #3713.)
 func TestAuthBypass_GateOpensOnlyAfterHello(t *testing.T) {
@@ -207,13 +207,14 @@ func TestAuthBypass_GateOpensOnlyAfterHello(t *testing.T) {
 		t.Fatalf("RUN before HELLO: got %#v, want FAILURE", got)
 	}
 
-	// RESET clears FAILED back to NEGOTIATION (still unauthenticated).
-	if _, err := sess.HandleMessage(ctx, &proto.Reset{}); err != nil {
-		t.Fatalf("RESET after failed RUN: %v", err)
+	if sess.state != StateDefunct || sess.authenticated {
+		t.Fatalf("after RUN before HELLO: state %v authenticated %v, want DEFUNCT, false", sess.state, sess.authenticated)
 	}
-	if sess.state != StateNegotiation {
-		t.Fatalf("state after RESET: got %v, want NEGOTIATION", sess.state)
-	}
+
+	// A fresh connection. Its teardown closes the stream the final RUN leaves
+	// open, before the graph's cleanup waits for open transactions.
+	sess = newSession(newTestEngine(t), acceptAdminAuthHandler(), "")
+	defer sess.Close()
 
 	// A successful HELLO authenticates and reaches READY.
 	msgs, err := sess.HandleMessage(ctx, goodHello())

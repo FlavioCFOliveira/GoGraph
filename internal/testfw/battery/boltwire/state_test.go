@@ -347,8 +347,8 @@ var stateTable = []transition{
 	{from: stTxReady, name: "ROLLBACK", msg: constMsg(&proto.Rollback{}), want: kSuccess, to: stReady},
 	{from: stTxReady, name: "RESET", msg: constMsg(&proto.Reset{}), want: kSuccess, to: stReady},
 	{from: stTxReady, name: "GOODBYE", msg: constMsg(&proto.Goodbye{}), want: kNone, to: stDefunct},
-	{from: stTxStreaming, name: "RUN", query: streamQuery, msg: constMsg(run(streamQuery)), want: kSuccess, to: stTxStreaming, awaits: "rmp #3709: RUN in TX_STREAMING is refused"},
-	{from: stTxStreaming, name: "RUN failing", query: streamQuery, msg: constMsg(run(badQuery)), want: kFailure, to: stFailed},
+	{from: stTxStreaming, name: "RUN", query: streamQuery, msg: constMsg(run(streamQuery)), want: kSuccess, to: stTxStreaming, awaits: "rmp #3716: RUN in TX_STREAMING is refused"},
+	{from: stTxStreaming, name: "RUN failing", query: streamQuery, msg: constMsg(run(badQuery)), want: kFailure, to: stFailed, awaits: "rmp #3716: RUN in TX_STREAMING is refused"},
 	{from: stTxStreaming, name: "PULL more", query: streamQuery, msg: constMsg(pullOne), want: kSuccess, hasMore: true, to: stTxStreaming},
 	{from: stTxStreaming, name: "PULL complete", query: streamQuery, msg: constMsg(pullAll), want: kSuccess, to: stTxReady},
 	{from: stTxStreaming, name: "DISCARD more", query: streamQuery, msg: constMsg(discardOne), want: kSuccess, hasMore: true, to: stTxStreaming},
@@ -520,14 +520,16 @@ func TestServerStateIllegalMessagesRefused(t *testing.T) {
 // TestServerStateIllegalMessagesDefunct requires the protocol-error handling of
 // bolt/message.adoc §Protocol errors: "Protocol errors are fatal and should
 // immediately transition the server state to DEFUNCT, closing any open
-// connections." GoGraph answers most of them with FAILURE and enters FAILED.
+// connections." The pairs of acceptedIllegal run under testfw.AwaitsFix.
 func TestServerStateIllegalMessagesDefunct(t *testing.T) {
 	env := testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3709: protocol errors enter FAILED instead of DEFUNCT")
 	addr := startServer(t)
 	ver := pickModernVersion(env)
 	for _, c := range illegalCases(ver) {
 		t.Run(c[0]+"/"+c[1], func(t *testing.T) {
+			if ref, ok := acceptedIllegal[c[0]+"/"+c[1]]; ok {
+				testfw.AwaitsFix(t, ref)
+			}
 			w := dial(t, addr, ver)
 			w.reach(c[0], streamQuery)
 			w.send(requests(w)[c[1]])

@@ -5,7 +5,8 @@ package server_test
 //   - bolt/message.adoc, "Request message TELEMETRY" (Bolt 5.4+, signature 54):
 //     "The message may only be sent in the READY state"; a valid api answers
 //     SUCCESS {} and the server "remains in its current state"; an invalid api
-//     or the wrong state answers FAILURE and enters FAILED. "If the client
+//     answers FAILURE and enters FAILED, and the wrong state is a protocol
+//     error: FAILURE, then the connection closes (rmp #3717). "If the client
 //     ignores the hint, the server must still accept the TELEMETRY message."
 //   - Before Bolt 5.4 the message does not exist: it is refused exactly as an
 //     unknown request tag is.
@@ -93,7 +94,8 @@ func TestTelemetry_InvalidAPI_FailsIntoFailed(t *testing.T) {
 }
 
 // TestTelemetry_OutsideReady_Fails sends TELEMETRY inside an explicit
-// transaction: FAILURE, and the connection is FAILED.
+// transaction: a protocol error, so FAILURE and the connection closes
+// (bolt/message.adoc §"Protocol errors", rmp #3717).
 func TestTelemetry_OutsideReady_Fails(t *testing.T) {
 	testfw.Begin(t)
 	addr := startTestServer(t, server.Options{})
@@ -104,10 +106,7 @@ func TestTelemetry_OutsideReady_Fails(t *testing.T) {
 	if f := c.recvFailure(t); f.Code != "Neo.ClientError.Request.Invalid" {
 		t.Fatalf("TELEMETRY in TX_READY: FAILURE code %q, want Neo.ClientError.Request.Invalid", f.Code)
 	}
-	c.sendRequest(t, &proto.Commit{})
-	if r, ok := c.recvResponse(t).(*proto.Ignored); !ok {
-		t.Fatalf("COMMIT after the refused TELEMETRY: %T, want IGNORED (FAILED)", r)
-	}
+	assertClosed(t, c)
 }
 
 // TestTelemetry_InFailed_IsIgnored sends TELEMETRY on an authenticated FAILED

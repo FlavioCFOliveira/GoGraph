@@ -18,12 +18,13 @@ func TestFailedState_IgnoresUntilReset(t *testing.T) {
 	ctx := context.Background()
 	sess := newReadySession(t)
 
-	// Enter FAILED: PULL is illegal in READY.
-	if _, err := sess.HandleMessage(ctx, &proto.Pull{N: -1, QID: -1}); err != nil {
-		t.Fatalf("HandleMessage(PULL): %v", err)
+	// Enter FAILED: a query that fails to parse. (An illegal message would close
+	// the connection instead, rmp #3717.)
+	if _, err := sess.HandleMessage(ctx, &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]any{}, Extra: map[string]any{}}); err != nil {
+		t.Fatalf("HandleMessage(RUN): %v", err)
 	}
 	if sess.state != StateFailed {
-		t.Fatalf("state after illegal PULL = %v, want FAILED", sess.state)
+		t.Fatalf("state after a failing RUN = %v, want FAILED", sess.state)
 	}
 
 	// Every non-RESET/GOODBYE message in FAILED must be IGNORED, including a write

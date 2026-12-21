@@ -5,8 +5,8 @@ package server_test
 //
 // While an explicit write transaction is open, the session holds the engine's
 // former single-writer serialisation (the store mutex on a WAL-backed engine,
-// retired by rmp #2306). An
-// illegal message moves the session to FAILED. A FAILED session can never
+// retired by rmp #2306). A
+// failing statement moves the session to FAILED. A FAILED session can never
 // legally resume the transaction — only RESET escapes FAILED, and RESET
 // discards the transaction anyway — so holding the writer lock for the whole
 // FAILED→RESET window would needlessly block every other writer. The session
@@ -30,8 +30,9 @@ import (
 // TestExplicitTx_FailedTransition_ReleasesWriterMutexPromptly is the #1312 AC.
 //
 // Session A completes the handshake, sends BEGIN + RUN CREATE (acquiring the
-// store single-writer mutex), then sends an illegal message (PULL is illegal in
-// TX_READY) to force the session into FAILED. The FAILED transition must roll
+// store single-writer mutex), then sends a statement that fails to parse to force
+// the session into FAILED. (An illegal message is a protocol error that closes
+// the connection, rmp #3717; TestProtocolError_ClosesAndReleasesTx covers it.) The FAILED transition must roll
 // the open transaction back, releasing the writer mutex IMMEDIATELY — before the
 // client sends RESET. A second connection's write must therefore complete
 // promptly. Then A sends RESET: the session must return cleanly to READY with a
@@ -52,22 +53,15 @@ func TestExplicitTx_FailedTransition_ReleasesWriterMutexPromptly(t *testing.T) {
 	cA.begin(t)
 	cA.run(t, "CREATE (:FailDoomed {v:1})", nil)
 
-	// Force FAILED with an illegal message. PULL is only legal in a streaming
-	// state; in TX_READY (after the RUN's SUCCESS was consumed without PULL it is
-	// actually TX_STREAMING, so use a message illegal there too). To get a
-	// deterministic illegal transition we send BEGIN again: a nested BEGIN is
-	// rejected, but that path returns a typed FAILURE WITHOUT leaving FAILED. The
-	// reliable FAILED trigger is an out-of-state PULL after draining the cursor.
-	//
 	// After RUN the session is in TX_STREAMING with an open cursor. DISCARD it to
-	// return to TX_READY, then send a PULL — illegal in TX_READY — which drives an
-	// invalid transition to FAILED.
+	// return to TX_READY, then RUN a statement that fails to parse: a legal
+	// request failing on its own terms, which enters FAILED.
 	cA.sendRequest(t, &proto.Discard{N: -1, QID: -1})
 	cA.recvSuccess(t) // DISCARD success → back to TX_READY, tx still open
-	cA.sendRequest(t, &proto.Pull{N: -1, QID: -1})
-	failResp := cA.recvFailure(t) // illegal PULL in TX_READY → FAILED
+	cA.sendRequest(t, &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]any{}, Extra: map[string]any{}})
+	failResp := cA.recvFailure(t) // failing RUN in TX_READY → FAILED
 	if failResp.Code == "" {
-		t.Fatalf("expected a typed FAILURE on the illegal transition, got empty code")
+		t.Fatalf("expected a typed FAILURE on the failing RUN, got empty code")
 	}
 
 	// Connection B: its write must complete promptly. The writer mutex must have

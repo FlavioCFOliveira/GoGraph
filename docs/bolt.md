@@ -362,12 +362,22 @@ expired bound are different operational events.
 COMMIT/ROLLBACK/ROUTE, and TELEMETRY on Bolt 5.4+) received on an authenticated connection that is in the
 FAILED state, until the client sends `RESET` (per the Bolt v5 spec).
 
+A request the state table does not define in the current state is a protocol
+error (bolt/message.adoc, "Protocol errors"): the server answers `FAILURE`
+(`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and closes
+the connection (DEFUNCT), as Neo4j does. A legal request that fails on its own
+terms (a query error, an unsupported `BEGIN` mode or `imp_user`, the
+open-transaction quota, an unknown `qid`, an invalid `TELEMETRY` `api`) answers
+`FAILURE` and enters `FAILED`, which `RESET` recovers. A malformed or
+undecodable message answers `FAILURE` and keeps the connection open.
+
 `LOGON` and `LOGOFF` follow the Bolt 5.1 specification (rmp #3188):
 
 * `LOGON` is accepted only in `AUTHENTICATION`: after a credential-less `HELLO`,
-  or after a `LOGOFF`. In any other state it is an illegal message: `FAILURE`
-  (`Neo.ClientError.Request.Invalid`) and `FAILED`, with no credential checked. A
-  failed authentication answers `FAILURE` and closes the connection.
+  or after a `LOGOFF`. In any other state it is a protocol error: `FAILURE`
+  (`Neo.ClientError.Request.Invalid`), with no credential checked, and the
+  connection closes. A failed authentication answers `FAILURE` and closes the
+  connection.
 * `LOGOFF` is accepted only in `READY`: it logs the user off and moves the
   connection to `AUTHENTICATION`, where only `LOGON`, `RESET` and `GOODBYE` are
   legal. In any other state it answers `FAILURE`
@@ -885,9 +895,8 @@ A few codes are produced directly by the session handlers rather than by the
 
 | Condition | Neo4j error code |
 |---|---|
-| Malformed message, unrecognised message type, or illegal state transition | `Neo.ClientError.Request.Invalid` |
+| Malformed message, unrecognised message type, or illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
 | In-flight cursor cap exceeded (`MaxInFlightPerConnection`) | `Neo.ClientError.General.LimitExceeded` |
-| Nested `BEGIN` | `Neo.ClientError.Statement.SemanticError` |
 | Unknown auth scheme | `Neo.ClientError.Security.AuthProviderFailed` |
 | Context cancelled mid-request or mid-`PULL` | `Neo.TransientError.General.RequestInterrupted` |
 
