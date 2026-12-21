@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -19,7 +18,8 @@ import (
 // Records are opaque byte strings ordered by a caller comparator. They are
 // accumulated in one budget-charged buffer; a full buffer is sorted and
 // written as a run file (uvarint length + bytes per record) under the build's
-// scratch directory, created 0600 by os.CreateTemp. Finishing merges the runs
+// scratch directory, created O_EXCL through the build's filesystem
+// (build_fs.go). Finishing merges the runs
 // k-way with a binary heap; when there are more runs than the buffer can feed
 // readers for, intermediate passes merge them into fewer, longer runs first
 // (classic multi-pass external merge sort, Knuth TAOCP vol. 3 §5.4.1). A sort
@@ -51,7 +51,7 @@ type recRef struct{ off, n uint32 }
 type sorter struct {
 	cmp   func(a, b []byte) int
 	acct  *memtrack.Account
-	dir   string
+	sc    *scratchSpace
 	name  string
 	runs  []string
 	buf   []byte
@@ -62,16 +62,16 @@ type sorter struct {
 	done  bool
 }
 
-// newSorter returns a sorter of records ordered by cmp, writing its runs under
-// dir, whose buffers are charged chunk bytes to acct.
-func newSorter(acct *memtrack.Account, dir, name string, chunk int, cmp func(a, b []byte) int) (*sorter, error) {
+// newSorter returns a sorter of records ordered by cmp, writing its runs in
+// sc, whose buffers are charged chunk bytes to acct.
+func newSorter(acct *memtrack.Account, sc *scratchSpace, name string, chunk int, cmp func(a, b []byte) int) (*sorter, error) {
 	if chunk < minFanIn*readerBufBytes {
 		return nil, fmt.Errorf("%w: sort buffer %q of %d bytes is below %d", ErrBuildBudget, name, chunk, minFanIn*readerBufBytes)
 	}
 	if err := acct.Reserve(int64(chunk)); err != nil {
 		return nil, fmt.Errorf("%w: sort buffer %q: %w", ErrBuildBudget, name, err)
 	}
-	return &sorter{cmp: cmp, acct: acct, dir: dir, name: name, chunk: chunk, held: int64(chunk)}, nil
+	return &sorter{cmp: cmp, acct: acct, sc: sc, name: name, chunk: chunk, held: int64(chunk)}, nil
 }
 
 // maxRecord returns the largest record the sorter accepts.
@@ -166,17 +166,17 @@ func (s *sorter) spill() error {
 
 // writeRun creates a run file and writes the records produced by fill.
 func (s *sorter) writeRun(fill func(yield func([]byte) error) error) (path string, err error) {
-	f, err := os.CreateTemp(s.dir, s.name+"-*.run")
+	f, err := s.sc.create(s.name, "run")
 	if err != nil {
 		return "", fmt.Errorf("bulk: create %q run: %w", s.name, err)
 	}
-	path = f.Name()
+	path = f.path
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = fmt.Errorf("bulk: close %q run: %w", s.name, cerr)
 		}
 		if err != nil {
-			_ = os.Remove(path) // best effort: the scratch directory is removed with the build
+			_ = s.sc.remove(path) // best effort: the scratch directory is removed with the build
 		}
 	}()
 	w := bufio.NewWriterSize(f, writerBufBytes)
@@ -278,9 +278,9 @@ func (s *sorter) mergeRuns(ctx context.Context, group []string) (string, error) 
 
 // openMerge opens a k-way merge over the run files paths.
 func (s *sorter) openMerge(paths []string) (*runMerge, error) {
-	m := &runMerge{cmp: s.cmp, maxRec: s.maxRecord()}
+	m := &runMerge{cmp: s.cmp, sc: s.sc, maxRec: s.maxRecord()}
 	for _, p := range paths {
-		f, err := os.Open(p) //nolint:gosec // G304: a run file this sorter created under the build's scratch directory
+		f, err := s.sc.open(p)
 		if err != nil {
 			_ = m.close(false) // the open error is the one reported
 			return nil, fmt.Errorf("bulk: open %q run: %w", s.name, err)
@@ -303,7 +303,7 @@ func (s *sorter) openMerge(paths []string) (*runMerge, error) {
 // release returns the sorter's budget reservation and removes its runs.
 func (s *sorter) release() {
 	for _, p := range s.runs {
-		_ = os.Remove(p) // best effort: the scratch directory is removed with the build
+		_ = s.sc.remove(p) // best effort: the scratch directory is removed with the build
 	}
 	s.runs = nil
 	s.buf, s.recs = nil, nil
@@ -315,7 +315,7 @@ func (s *sorter) release() {
 
 // runReader is one run being merged.
 type runReader struct {
-	f    *os.File
+	f    *scratchFile
 	br   *bufio.Reader
 	path string
 	rec  []byte
@@ -348,6 +348,7 @@ func (r *runReader) next(maxRec int) (bool, error) {
 // record, ordered by that record.
 type runMerge struct {
 	cmp     func(a, b []byte) int
+	sc      *scratchSpace
 	readers []*runReader
 	h       []*runReader
 	out     []byte
@@ -392,7 +393,7 @@ func (m *runMerge) close(remove bool) error {
 			errs = append(errs, err)
 		}
 		if remove {
-			if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := m.sc.remove(r.path); err != nil {
 				errs = append(errs, err)
 			}
 		}

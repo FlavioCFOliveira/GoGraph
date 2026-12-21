@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"iter"
-	"os"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -42,7 +41,8 @@ const adjEntryFileBytes = 8 + 8 + 8 + 4 + 4
 // order: in RAM up to nodeAdjMemEntries, then in a scratch file. It is owned
 // by the build goroutine.
 type nodeAdj struct {
-	f     *os.File
+	sc    *scratchSpace
+	f     *scratchFile
 	w     *bufio.Writer
 	path  string
 	mem   []adjEntry
@@ -69,7 +69,7 @@ func (a *nodeAdj) reset() error {
 }
 
 // add appends e.
-func (a *nodeAdj) add(scratch string, e *adjEntry) error {
+func (a *nodeAdj) add(sc *scratchSpace, e *adjEntry) error {
 	a.n++
 	if !a.spill && len(a.mem) < a.max {
 		a.mem = append(a.mem, *e)
@@ -77,11 +77,11 @@ func (a *nodeAdj) add(scratch string, e *adjEntry) error {
 	}
 	if !a.spill {
 		if a.f == nil {
-			f, err := os.CreateTemp(scratch, "node-adjacency-*.spill")
+			f, err := sc.create("node-adjacency", "spill")
 			if err != nil {
 				return fmt.Errorf("bulk: create node adjacency spill: %w", err)
 			}
-			a.f, a.path = f, f.Name()
+			a.sc, a.f, a.path = sc, f, f.path
 			a.w = bufio.NewWriterSize(f, writerBufBytes)
 		}
 		a.spill = true
@@ -152,7 +152,7 @@ func (a *nodeAdj) close() error {
 		return nil
 	}
 	err := a.f.Close()
-	if rerr := os.Remove(a.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	if rerr := a.sc.remove(a.path); rerr != nil {
 		err = errors.Join(err, rerr)
 	}
 	a.f = nil

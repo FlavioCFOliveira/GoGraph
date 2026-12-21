@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -43,9 +42,10 @@ type builder struct {
 	labelWord map[uint32]*tokenWord
 	typeWord  map[uint32]*tokenWord
 	labelN    map[uint32]int64
+	fs        *buildFS
+	scratch   *scratchSpace
 	dir       string
 	staging   string
-	scratch   string
 	spoolPath string
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal
@@ -592,11 +592,11 @@ func (b *builder) nextID(preserved, maxID uint64, hw *uint64, free *freeWords, w
 
 // buildNodes is step 1.
 func (b *builder) buildNodes(ctx context.Context) error {
-	f, err := os.CreateTemp(b.scratch, "nodes-*.spool")
+	f, err := b.scratch.create("nodes", "spool")
 	if err != nil {
 		return fmt.Errorf("bulk: create node spool: %w", err)
 	}
-	b.spoolPath = f.Name()
+	b.spoolPath = f.path
 	sw := &spoolWriter{w: bufio.NewWriterSize(f, writerBufBytes)}
 	err = b.nodeLoop(ctx, sw)
 	if err == nil {
@@ -872,7 +872,7 @@ func (s *spoolWriter) write(n *spoolNode) error {
 
 // spoolReader reads the spool written by step 1, in id order.
 type spoolReader struct {
-	f    *os.File
+	f    *scratchFile
 	r    *bufio.Reader
 	err  error
 	node spoolNode
@@ -881,7 +881,7 @@ type spoolReader struct {
 
 // openSpool opens the node spool.
 func (b *builder) openSpool() (*spoolReader, error) {
-	f, err := os.Open(b.spoolPath)
+	f, err := b.scratch.open(b.spoolPath)
 	if err != nil {
 		return nil, fmt.Errorf("bulk: open node spool: %w", err)
 	}
