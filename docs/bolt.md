@@ -320,8 +320,11 @@ one and one no driver would actually retry.
 
 Termination is delivered rather than performed inline: a `Session` is
 single-threaded by contract, so the rollback runs on the owning connection's own
-goroutine. The transaction's context is cancelled synchronously, so a statement
-already executing is interrupted immediately. Call `Transactions` again to confirm
+goroutine. The transaction's context is cancelled synchronously, whether or not
+a transaction timeout is configured, so a statement already executing is
+interrupted immediately: the client receives `Neo.ClientError.Transaction.Terminated`
+at the RUN or at the PULL that follows it, and none of the statement's writes
+survive. Call `Transactions` again to confirm
 it has gone. Both calls are safe from any goroutine while the server is serving.
 
 (A 2026-07 measurement recorded here — a reader blocked behind an abandoned
