@@ -344,14 +344,14 @@ expired bound are different operational events.
 | LOGON      | Client → Server | Authenticates (Bolt 5.1+); AUTHENTICATION only |
 | LOGOFF     | Client → Server | Logs off; READY only                    |
 | GOODBYE    | Client → Server | Orderly teardown                        |
-| RESET      | Client → Server | Returns connection to READY state; before READY (NEGOTIATION/AUTHENTICATION) answers FAILURE and closes the connection |
+| RESET      | Client → Server | Returns connection to READY state. On an authenticated connection it jumps the queue: the running statement is interrupted (FAILURE `Neo.TransientError.General.RequestInterrupted`) and requests queued ahead of it answer IGNORED. Before READY (NEGOTIATION/AUTHENTICATION) answers FAILURE and closes the connection |
 | RUN        | Client → Server | Executes a Cypher query                 |
 | PULL       | Client → Server | Fetches rows from an open cursor        |
 | DISCARD    | Client → Server | Discards rows without streaming them    |
 | BEGIN      | Client → Server | Opens an explicit transaction           |
 | COMMIT     | Client → Server | Commits an explicit transaction         |
 | ROLLBACK   | Client → Server | Rolls back an explicit transaction      |
-| ROUTE      | Client → Server | Requests the routing table              |
+| ROUTE      | Client → Server | Requests the routing table; READY only  |
 | TELEMETRY  | Client → Server | Driver API hint (Bolt 5.4+); READY only, answers SUCCESS {}; IGNORED in FAILED |
 | SUCCESS    | Server → Client | Request succeeded                       |
 | FAILURE    | Server → Client | Request failed (typed error code)       |
@@ -370,6 +370,19 @@ terms (a query error, an unsupported `BEGIN` mode or `imp_user`, the
 open-transaction quota, an unknown `qid`, an invalid `TELEMETRY` `api`) answers
 `FAILURE` and enters `FAILED`, which `RESET` recovers. A malformed or
 undecodable message answers `FAILURE` and keeps the connection open.
+
+On an authenticated connection a `RESET` jumps ahead of the messages queued
+before it (bolt/message.adoc, "Request message RESET"). The statement executing
+when it arrives is stopped and answers `FAILURE`
+(`Neo.TransientError.General.RequestInterrupted`), or its normal outcome if it
+had already finished. Until the `RESET` is reached, `RUN`, `PULL`, `DISCARD`,
+`BEGIN`, `COMMIT`, `ROLLBACK`, `ROUTE` and `TELEMETRY` answer `IGNORED` without
+executing, and `HELLO`, `LOGON` and `LOGOFF` answer `FAILURE` and close the
+connection. Every `RESET` answers `SUCCESS {}` and returns the connection to
+`READY`. The server sees a `RESET` early only when at most one message sits
+between it and the message executing, as in the `RUN`, `PULL`, `RESET` sequence
+drivers send; a `RESET` further back is processed in order. Before
+authentication `RESET` is always processed in order.
 
 `LOGON` and `LOGOFF` follow the Bolt 5.1 specification (rmp #3188):
 
@@ -418,13 +431,18 @@ explicit transaction, is executed in full at `RUN`, as before.
 
 ### Protocol conformance notes
 
-The server is strictly single-stream (a `RUN` is rejected while a result is
-already streaming), which bounds the following intentional limitations:
+An explicit transaction may hold several result streams: a `RUN` in
+`TX_STREAMING` opens another one and the connection stays in `TX_STREAMING`
+until every stream is finished (bolt/server-state.adoc). Autocommit stays
+single-stream.
 
-- **`qid`** — the single open result stream always has `qid = -1`. A `PULL` or
-  `DISCARD` carrying an explicit `qid >= 0` names a stream that does not exist
-  and is rejected with `Neo.ClientError.Request.Invalid`; `qid = -1` (the
-  default, "current stream") is served normally.
+- **`qid`** — inside an explicit transaction each `RUN` `SUCCESS` carries the
+  statement's `qid`, 0, 1, 2 … per transaction. `PULL` and `DISCARD` with
+  `qid = -1` address the latest stream, and any other `qid` the stream it names.
+  A `qid` that names no open stream (never assigned, or already finished)
+  answers `Neo.ClientError.Request.Invalid` and enters `FAILED`. An autocommit
+  `RUN` `SUCCESS` carries no `qid`, and its stream is addressed only with
+  `qid = -1`. `MaxInFlightPerConnection` bounds the streams of one transaction.
 - **`tx_metadata`** — accepted in `BEGIN`/`RUN` extras and silently ignored; the
   server stores and echoes no transaction metadata.
 - **`db`** — reported in the `RUN` and terminal `PULL`/`DISCARD` `SUCCESS`
@@ -547,8 +565,10 @@ seconds. This satisfies drivers that require a routing table before sending
 queries.
 
 `ROUTE` is gated on authentication and on session state: an unauthenticated
-connection, or one that is neither in READY nor in TX_READY, is answered with
-`Neo.ClientError.Request.Invalid` and receives no routing table. That is
+connection is answered with `Neo.ClientError.Request.Invalid` and receives no
+routing table. `ROUTE` is legal only in READY: inside a transaction (TX_READY or
+TX_STREAMING) it is a protocol error, so the server answers `FAILURE`, rolls the
+transaction back and closes the connection, as Neo4j does. That is
 wire-compatible with the official driver, which completes `HELLO` (and `LOGON`
 on Bolt 5.1 and above) before issuing `ROUTE`.
 
@@ -898,7 +918,7 @@ A few codes are produced directly by the session handlers rather than by the
 | Malformed message, unrecognised message type, or illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
 | In-flight cursor cap exceeded (`MaxInFlightPerConnection`) | `Neo.ClientError.General.LimitExceeded` |
 | Unknown auth scheme | `Neo.ClientError.Security.AuthProviderFailed` |
-| Context cancelled mid-request or mid-`PULL` | `Neo.TransientError.General.RequestInterrupted` |
+| Context cancelled mid-request or mid-`PULL`, or statement interrupted by `RESET` | `Neo.TransientError.General.RequestInterrupted` |
 
 ### Connection refused
 

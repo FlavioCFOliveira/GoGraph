@@ -22,9 +22,13 @@ import (
 
 // The server states of bolt/server-state.adoc this battery reaches on the wire.
 // INTERRUPTED is not listed: it lasts from the arrival of a RESET to its
-// processing, and a server that reads messages in order (as GoGraph's does)
-// may legitimately process every message queued ahead of the RESET, so no
-// client-observable outcome distinguishes it.
+// processing, and which queued messages it covers depends on when the server
+// reads the RESET, so no single row can name it. Its observable effect — a
+// running statement stopped well before it would finish — is checked by
+// TestServerStateResetInterruptsRunningWork.
+//
+// stTxStreaming2 is TX_STREAMING with two result streams open (qids 0 and 1),
+// the state a RUN in TX_STREAMING leaves.
 const (
 	stNegotiation    = "NEGOTIATION"
 	stAuthentication = "AUTHENTICATION"
@@ -34,6 +38,7 @@ const (
 	stTxStreaming    = "TX_STREAMING"
 	stFailed         = "FAILED"
 	stDefunct        = "DEFUNCT"
+	stTxStreaming2   = "TX_STREAMING (two streams)"
 )
 
 // Summary kinds a request can draw, plus closed for a connection the server
@@ -289,6 +294,8 @@ func (w *wire) probe(want string) string {
 		steps = []step{{&proto.Commit{}, kSuccess}}
 	case stTxStreaming: // the result drains to TX_READY, which accepts COMMIT
 		steps = []step{{pullAll, kSuccess}, {&proto.Commit{}, kSuccess}}
+	case stTxStreaming2: // both streams, named by their qids, drain to TX_READY
+		steps = []step{{&proto.Pull{N: -1, QID: 1}, kSuccess}, {&proto.Pull{N: -1, QID: 0}, kSuccess}, {&proto.Commit{}, kSuccess}}
 	case stFailed:
 		steps = []step{{run("RETURN 1"), kIgnored}, {&proto.Reset{}, kSuccess}}
 	}
@@ -321,6 +328,8 @@ var v51, v54 = proto.Version{Major: 5, Minor: 1}, proto.Version{Major: 5, Minor:
 // trigger against a healthy server. Not triggerable, so not listed: HELLO
 // failure (5.1+ HELLO carries no credentials), ROUTE, RESET, COMMIT, ROLLBACK
 // and DISCARD failures, and the INTERRUPTED rows (see the state constants).
+// A RUN in TX_STREAMING leaves two streams open, so its row probes
+// stTxStreaming2.
 var stateTable = []transition{
 	{from: stNegotiation, name: "HELLO", msg: (*wire).hello, want: kSuccess, to: stAuthentication},
 	{from: stAuthentication, name: "LOGON", msg: constMsg(&proto.Logon{Auth: authMap()}), want: kSuccess, to: stReady},
@@ -347,8 +356,8 @@ var stateTable = []transition{
 	{from: stTxReady, name: "ROLLBACK", msg: constMsg(&proto.Rollback{}), want: kSuccess, to: stReady},
 	{from: stTxReady, name: "RESET", msg: constMsg(&proto.Reset{}), want: kSuccess, to: stReady},
 	{from: stTxReady, name: "GOODBYE", msg: constMsg(&proto.Goodbye{}), want: kNone, to: stDefunct},
-	{from: stTxStreaming, name: "RUN", query: streamQuery, msg: constMsg(run(streamQuery)), want: kSuccess, to: stTxStreaming, awaits: "rmp #3716: RUN in TX_STREAMING is refused"},
-	{from: stTxStreaming, name: "RUN failing", query: streamQuery, msg: constMsg(run(badQuery)), want: kFailure, to: stFailed, awaits: "rmp #3716: RUN in TX_STREAMING is refused"},
+	{from: stTxStreaming, name: "RUN", query: streamQuery, msg: constMsg(run(streamQuery)), want: kSuccess, to: stTxStreaming2},
+	{from: stTxStreaming, name: "RUN failing", query: streamQuery, msg: constMsg(run(badQuery)), want: kFailure, to: stFailed},
 	{from: stTxStreaming, name: "PULL more", query: streamQuery, msg: constMsg(pullOne), want: kSuccess, hasMore: true, to: stTxStreaming},
 	{from: stTxStreaming, name: "PULL complete", query: streamQuery, msg: constMsg(pullAll), want: kSuccess, to: stTxReady},
 	{from: stTxStreaming, name: "DISCARD more", query: streamQuery, msg: constMsg(discardOne), want: kSuccess, hasMore: true, to: stTxStreaming},
@@ -443,7 +452,7 @@ var legalIn = map[string][]string{
 	stStreaming:      {"PULL", "DISCARD", "RESET"},
 	stTxReady:        {"RUN", "COMMIT", "ROLLBACK", "RESET"},
 	stTxStreaming:    {"RUN", "PULL", "DISCARD", "RESET"},
-	stFailed:         {"LOGOFF", "RUN", "PULL", "DISCARD", "BEGIN", "COMMIT", "ROLLBACK", "ROUTE", "TELEMETRY", "RESET"},
+	stFailed:         {"RUN", "PULL", "DISCARD", "BEGIN", "COMMIT", "ROLLBACK", "ROUTE", "TELEMETRY", "RESET"},
 }
 
 // requests are the request messages of Bolt 5.1+, by name.
@@ -487,14 +496,10 @@ func illegalCases(ver proto.Version) [][2]string {
 }
 
 // acceptedIllegal lists the illegal (state, request) pairs GoGraph answers with
-// SUCCESS, each a recorded divergence:
-//
-//   - ROUTE in TX_READY: bolt/message.adoc ("Request message ROUTE") allows it
-//     only "after successful authentication and outside of transactions", and
-//     the state table lists it in READY only; GoGraph returns a routing table.
-var acceptedIllegal = map[string]string{
-	stTxReady + "/ROUTE": "rmp #3714: ROUTE inside a transaction answers SUCCESS",
-}
+// SUCCESS, each a recorded divergence keyed "STATE/REQUEST" and valued with its
+// rmp reference; those pairs run under testfw.AwaitsFix. It is empty: ROUTE in
+// TX_READY, the last entry, is refused since rmp #3714.
+var acceptedIllegal = map[string]string{}
 
 // TestServerStateIllegalMessagesRefused sends every request the table does not
 // define in a state: the server must refuse it — FAILURE, or the connection
@@ -540,26 +545,23 @@ func TestServerStateIllegalMessagesDefunct(t *testing.T) {
 	}
 }
 
-// TestServerStateFailedLogoff sends LOGOFF in FAILED. The specification
-// contradicts itself: appendix/version-5.adoc lists IGNORED and FAILED, while
-// bolt/message.adoc ("Request message LOGOFF") requires "a FAILURE followed by
-// immediate closure of the connection" outside READY. Either outcome passes.
+// TestServerStateFailedLogoff sends LOGOFF in FAILED: FAILURE (or the
+// connection already closed), then DEFUNCT. The specification contradicts
+// itself — appendix/version-5.adoc lists IGNORED and FAILED, bolt/message.adoc
+// ("Request message LOGOFF") requires "a FAILURE followed by immediate closure
+// of the connection" outside READY — and the message section is followed, as
+// Neo4j does (LogoffMessage#isIgnoredWhenFailed is false; rmp #3709 DECISION
+// 6627, rmp #3719).
 func TestServerStateFailedLogoff(t *testing.T) {
 	env := testfw.Begin(t)
 	addr := startServer(t)
 	w := dial(t, addr, pickModernVersion(env))
 	w.reach(stFailed, "")
-	switch got := w.do(&proto.Logoff{}); got {
-	case kIgnored:
-		if msg := w.probe(stFailed); msg != "" {
-			t.Fatalf("LOGOFF in FAILED answered IGNORED but left FAILED: %s", msg)
-		}
-	case kFailure, kClosed:
-		if msg := w.probe(stDefunct); msg != "" {
-			t.Fatalf("LOGOFF in FAILED answered %s but the connection stays open", got)
-		}
-	default:
-		t.Fatalf("LOGOFF in FAILED: %s, want IGNORED or FAILURE", got)
+	if got := w.do(&proto.Logoff{}); got != kFailure && got != kClosed {
+		t.Fatalf("LOGOFF in FAILED: %s, want FAILURE or a closed connection", got)
+	}
+	if msg := w.probe(stDefunct); msg != "" {
+		t.Fatalf("LOGOFF in FAILED: want DEFUNCT: %s", msg)
 	}
 }
 

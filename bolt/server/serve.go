@@ -1380,6 +1380,15 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// goroutine is blocked executing a statement (task #1348).
 	connCtx, cancelConn := context.WithCancel(ctx)
 
+	// workCtx is the context every message is handled under, so every statement
+	// and every BEGIN's transaction derives from it. A RESET that jumps the queue
+	// cancels it to stop the running work (rmp #3718, see resetInterrupt); the
+	// loop then replaces it before the next message. It is replaced only after a
+	// cancellation, so a connection allocates one per interrupting RESET, not one
+	// per message.
+	workCtx, workCancel := context.WithCancel(connCtx)
+	sess.interrupt.setCancel(workCancel)
+
 	// The reader goroutine owns the connection read side and reports each framed
 	// message (or the terminal read error) to the message loop; readerDone is
 	// closed when it exits.
@@ -1406,6 +1415,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// transaction handle immediately rather than leaving it for GC to
 	// reclaim from a leaked transaction (#1309). sess.Close is idempotent.
 	defer func() {
+		workCancel() // the current work context; each earlier one was cancelled when replaced
 		cancelConn()
 		_ = conn.Close() // close error is not actionable on teardown
 		<-readerDone
@@ -1488,7 +1498,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				sendRead(connCtx, msgCh, readResultT{err: err})
 				return
 			}
-			if !sendRead(connCtx, msgCh, readResultT{raw: raw}) {
+			// A RESET on an authenticated connection jumps the queue: it is
+			// counted and interrupts the running work here, before the
+			// hand-off can block behind the message executing (rmp #3718).
+			jumped := sess.interrupt.observe(raw)
+			if !sendRead(connCtx, msgCh, readResultT{raw: raw, jumpedReset: jumped}) {
 				return // connection torn down; stop reading
 			}
 		}
@@ -1668,6 +1682,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				}
 				return
 			}
+			// A RESET the reader counted has reached its position: the messages
+			// ahead of it are answered, so it stops counting (rmp #3718).
+			if res.jumpedReset {
+				sess.interrupt.pending.Add(-1)
+			}
 
 			// Decode request from PackStream bytes through the connection's own
 			// reqDecoder (#1517, #3173). DecodeRequest fully materialises msg —
@@ -1736,7 +1755,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// client-visible errors via *proto.Failure in 'responses'). The
 			// defensive branch keeps a future internal-failure path from
 			// disappearing silently.
-			responses, handlerErr := sess.HandleMessage(connCtx, msg)
+			// A work context a RESET cancelled is replaced before the next
+			// message runs; the RESET itself has cleared whatever ran under it.
+			// The new cancel is published before busy is set: see the ordering
+			// note on resetInterrupt.
+			if workCtx.Err() != nil {
+				workCancel()
+				workCtx, workCancel = context.WithCancel(connCtx)
+				sess.interrupt.setCancel(workCancel)
+			}
+			sess.interrupt.busy.Store(true)
+			responses, handlerErr := sess.HandleMessage(workCtx, msg)
+			sess.interrupt.busy.Store(false)
 			if handlerErr != nil {
 				// A failed record-stream write means the wire may hold a partial
 				// chunked message: no further well-formed message can be sent.
@@ -1804,9 +1834,11 @@ var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not define
 
 // readResultT is one outcome of a reader-goroutine read handed to the message
 // loop: a framed message (raw, err == nil) or the terminal read error (err).
+// jumpedReset marks a RESET that resetInterrupt.observe counted.
 type readResultT struct {
-	err error
-	raw []byte
+	err         error
+	raw         []byte
+	jumpedReset bool
 }
 
 // sendRead delivers a read result to the message loop, or returns false if the

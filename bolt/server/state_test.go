@@ -60,6 +60,21 @@ func TestTransition(t *testing.T) {
 			success:   true,
 			wantState: StateTxStreaming,
 		},
+		// RUN in TX_STREAMING opens a further stream (rmp #3716).
+		{
+			name:      "TX_STREAMING+Run+ok→TX_STREAMING",
+			current:   StateTxStreaming,
+			msg:       &proto.Run{},
+			success:   true,
+			wantState: StateTxStreaming,
+		},
+		{
+			name:      "TX_STREAMING+Run+fail→FAILED",
+			current:   StateTxStreaming,
+			msg:       &proto.Run{},
+			success:   false,
+			wantState: StateFailed,
+		},
 		{
 			name:      "TX_STREAMING+Pull+ok→TX_READY",
 			current:   StateTxStreaming,

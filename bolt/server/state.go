@@ -51,8 +51,10 @@ const (
 	// ROLLBACK within an explicit transaction.
 	StateTxReady
 
-	// StateTxStreaming is active when a query has been run inside an explicit
-	// transaction and records are available to pull.
+	// StateTxStreaming is active while at least one result stream of an
+	// explicit transaction is open. A RUN here opens a further stream and stays
+	// in StateTxStreaming (bolt/server-state.adoc §TX_STREAMING, rmp #3716);
+	// the connection returns to StateTxReady once every stream is finished.
 	StateTxStreaming
 
 	// StateFailed is entered when a legal request fails; the server ignores
@@ -267,6 +269,14 @@ func Transition(current State, msg any, success bool) (State, error) {
 
 	case StateTxStreaming:
 		switch msg.(type) {
+		// RUN opens a further stream of the transaction: TX_STREAMING to
+		// TX_STREAMING (bolt/server-state.adoc §TX_STREAMING; Neo4j's
+		// IN_TRANSACTION state runs it and stays; rmp #3709 DECISION 6625).
+		case *proto.Run:
+			if !success {
+				return StateFailed, nil
+			}
+			return StateTxStreaming, nil
 		case *proto.Pull:
 			if !success {
 				return StateFailed, nil
@@ -352,7 +362,9 @@ func HelloTransition(current State, ver proto.Version, success bool) (State, err
 // StreamingTransition is a variant of Transition for PULL in STREAMING or
 // TX_STREAMING states when there are more records to deliver (has_more=true).
 // In that case the connection remains in the same streaming state instead of
-// returning to READY/TX_READY. Any other current state returns
+// returning to READY/TX_READY. It considers one stream: the session keeps
+// TX_STREAMING while another stream of the transaction is open. Any other
+// current state returns
 // (StateDefunct, ErrInvalidTransition), as [Transition] does for a protocol
 // error.
 func StreamingTransition(current State, hasMore bool) (State, error) {
