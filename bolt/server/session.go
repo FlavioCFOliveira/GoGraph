@@ -841,7 +841,10 @@ func (s *Session) unregisterTx() {
 	s.txID = ""
 	s.txEnt = nil
 	// Drain any terminate request that arrived for the transaction just ended, so
-	// it cannot be observed against the NEXT one.
+	// it cannot be observed against the NEXT one. The drain is complete because
+	// txRegistry.terminate sends under the registry lock unregister just took: a
+	// request for the ended transaction is already in the channel here, or was
+	// never sent (rmp #3726).
 	if s.terminate != nil {
 		select {
 		case <-s.terminate:
