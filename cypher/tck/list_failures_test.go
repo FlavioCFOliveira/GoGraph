@@ -34,8 +34,9 @@ func TestListTCKFailures(t *testing.T) {
 		fails, undefs []failure
 	)
 
+	initWorld := scenarioInitializer(defaultScenarioConfig())
 	init := func(sc *godog.ScenarioContext) {
-		initScenario(sc)
+		initWorld(sc)
 		sc.After(func(ctx context.Context, s *godog.Scenario, err error) (context.Context, error) {
 			if err == nil {
 				return ctx, nil
@@ -120,8 +121,9 @@ func TestListTCKFailuresDetail(t *testing.T) {
 		fails []failure
 	)
 
+	initWorld := scenarioInitializer(defaultScenarioConfig())
 	init := func(sc *godog.ScenarioContext) {
-		initScenario(sc)
+		initWorld(sc)
 		sc.After(func(ctx context.Context, s *godog.Scenario, err error) (context.Context, error) {
 			if err == nil {
 				return ctx, nil

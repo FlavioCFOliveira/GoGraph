@@ -24,24 +24,45 @@ import (
 // every scenario resident while 3,897 stores open and close in sequence.
 const tckPagedCacheBytes = 4 << 20
 
+// scenarioConfig is the configuration every scenario of one suite run opens
+// its store and engine with. It is a value owned by the suite that builds it
+// ([scenarioInitializer]): TestTCKExecution uses [defaultScenarioConfig], and
+// TestTCKRandomConfig a configuration drawn by internal/testfw/engcfg. It is
+// shared by pointer and never modified once built, so the worlds of one suite
+// read it without synchronisation.
+type scenarioConfig struct {
+	store  store.Options[string, float64]
+	paged  paged.Options
+	engine cypher.EngineOptions
+}
+
+// defaultScenarioConfig returns the configuration of TestTCKExecution: the
+// string codec, a no-fsync paged store with a [tckPagedCacheBytes] page cache,
+// and [tckEngineOptions].
+func defaultScenarioConfig() *scenarioConfig {
+	return &scenarioConfig{
+		store:  store.Options[string, float64]{Codec: txn.NewStringCodec()},
+		paged:  paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes},
+		engine: tckEngineOptions(),
+	}
+}
+
 // openScenarioEngine opens the scenario's graph and engine on a fresh paged
-// store (store.OpenPaged, rmp #3483), and returns the opened store and its
-// directory, which [world.closeStore] closes and removes. The directory is
-// created under os.TempDir, so TMPDIR places it (the RAM drive under the
-// project's test rules).
-func openScenarioEngine() (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
+// store configured by cfg (store.OpenPaged, rmp #3483), and returns the opened
+// store and its directory, which [world.closeStore] closes and removes. The
+// directory is created under os.TempDir, so TMPDIR places it (the RAM drive
+// under the project's test rules).
+func openScenarioEngine(cfg *scenarioConfig) (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
 	dir, err := os.MkdirTemp("", "tck-paged-")
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
 	}
-	o, err := store.OpenPaged(filepath.Join(dir, "db"),
-		store.Options[string, float64]{Codec: txn.NewStringCodec()},
-		&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes})
+	o, err := store.OpenPaged(filepath.Join(dir, "db"), cfg.store, &cfg.paged)
 	if err != nil {
 		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
 	}
 	g := o.Graph()
-	return g, cypher.NewEngineWithOptions(g, tckEngineOptions()), o, dir, nil
+	return g, cypher.NewEngineWithOptions(g, cfg.engine), o, dir, nil
 }
 
 // tckEngineOptions returns the EngineOptions every scenario engine is built with.
@@ -69,6 +90,10 @@ func tckEngineOptions() cypher.EngineOptions {
 //
 // world is NOT safe for concurrent use.
 type world struct {
+	// cfg configures every store and engine the world opens, including the
+	// fresh pair of each later "an empty graph" step.
+	cfg *scenarioConfig
+
 	g      *lpg.Graph[string, float64]
 	eng    *cypher.Engine
 	result *cypher.Result
@@ -106,11 +131,11 @@ type world struct {
 	pristine bool
 }
 
-// newWorld allocates a fresh world backed by an empty directed graph on the
-// engine [tckEngineEnv] selects.
-func newWorld() *world {
-	w := &world{pristine: true}
-	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine()
+// newWorld allocates a fresh world backed by an empty directed graph on a
+// store and engine configured by cfg.
+func newWorld(cfg *scenarioConfig) *world {
+	w := &world{cfg: cfg, pristine: true}
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine(cfg)
 	return w
 }
 
@@ -169,7 +194,7 @@ func (w *world) givenAnEmptyGraph(_ context.Context) error {
 	if err := w.closeStore(); err != nil {
 		return err
 	}
-	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine()
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine(w.cfg)
 	if w.openErr != nil {
 		return w.openErr
 	}
