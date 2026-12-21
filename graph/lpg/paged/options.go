@@ -52,7 +52,10 @@ const (
 type Options struct {
 	// FS is the data-file filesystem; nil selects the operating-system
 	// filesystem (or its no-sync form when NoSync is set). Read when the data
-	// files are opened.
+	// files are opened. When it also implements pagefile.DirFS (as
+	// pagefile.OSFS does), the external sort of an index build spills its
+	// run files through it, and store.OpenPagedCtx creates a new store
+	// through it; otherwise both use the operating system.
 	FS pagefile.FS
 	// WALFS is the filesystem of the write-ahead log (control file and
 	// segments); nil selects the operating-system filesystem (or its no-sync

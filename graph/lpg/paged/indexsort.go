@@ -11,10 +11,16 @@ import (
 	"io"
 	"iter"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // indexsort.go — the bounded external sort of an index build (sprint 382 task
@@ -31,6 +37,22 @@ import (
 // release. Prior art: the external sorter of the paged bulk builder
 // (store/bulk/build_sort.go) and PostgreSQL REL_18_7 tuplesort.c (sorted runs,
 // k-way merge) — insight only.
+//
+// # Filesystem (sprint 384 task 3641)
+//
+// Runs are written through the store's data filesystem (Options.FS, default
+// pagefile.OSFS) when it implements pagefile.DirFS (spillFS): the directory is
+// .index-build-<n> in the data-file directory (<store>/pages, MkdirAll), the
+// runs are run-<k> (O_CREATE|O_EXCL),
+// both numbered by per-store counters, read back through OpenFile(O_RDONLY)
+// and removed through Remove and RemoveAll. A crash leaves the directory of
+// the build it interrupted behind: the first spilling build after an open
+// removes every .index-build-* entry of the data-file directory before it
+// creates its own (once per open), so leftovers never accumulate and no build
+// of the same open meets another's directory. A data filesystem without
+// pagefile.DirFS (the in-memory mode's, or an external implementation that
+// predates it) keeps the operating-system spill (osRuns: os.MkdirTemp,
+// os.CreateTemp), which leaves a crashed build's directory in place.
 
 const (
 	// sortChunkBytes bounds the in-memory chunk of entries.
@@ -53,20 +75,20 @@ var errSortCorrupt = errors.New("paged: index build run file corrupt")
 // keySorter is the external sort of one index build. It is owned by the
 // build's goroutine and is not safe for concurrent use.
 type keySorter struct {
-	parent string // the store directory, parent of the run directory
-	dir    string // the run directory, created at the first spill
-	mem    *memtrack.Local
-	chunk  int
-	arena  []byte
-	refs   []uint32 // offsets of the chunk's records in arena
-	runs   []string
-	held   int64 // bytes charged to mem
+	store runStore // where the run directory and runs live
+	dir   string   // the run directory, created at the first spill
+	mem   *memtrack.Local
+	chunk int
+	arena []byte
+	refs  []uint32 // offsets of the chunk's records in arena
+	runs  []string
+	held  int64 // bytes charged to mem
 }
 
 // newKeySorter returns a sorter whose chunk is charged to mem (nil: not
-// tracked) and whose runs live under parent.
-func newKeySorter(parent string, mem *memtrack.Local, chunk int) *keySorter {
-	return &keySorter{parent: parent, mem: mem, chunk: max(chunk, sortMinChunkBytes)}
+// tracked) and whose runs live in store.
+func newKeySorter(store runStore, mem *memtrack.Local, chunk int) *keySorter {
+	return &keySorter{store: store, mem: mem, chunk: max(chunk, sortMinChunkBytes)}
 }
 
 // charge records n more bytes held in the budget.
@@ -150,18 +172,17 @@ func (s *keySorter) spill() error {
 // writeRun creates a new run file and fills it through fill.
 func (s *keySorter) writeRun(fill func(w *bufio.Writer) error) (path string, err error) {
 	if s.dir == "" {
-		if s.dir, err = os.MkdirTemp(s.parent, ".index-build-*"); err != nil {
+		if s.dir, err = s.store.mkdir(); err != nil {
 			return "", fmt.Errorf("paged: index build scratch directory: %w", err)
 		}
 	}
-	f, err := os.CreateTemp(s.dir, "run-*")
+	path, f, err := s.store.create(s.dir)
 	if err != nil {
 		return "", fmt.Errorf("paged: index build run file: %w", err)
 	}
-	path = f.Name()
 	defer func() {
 		if err != nil {
-			_ = os.Remove(path) // best effort: release removes the directory
+			_ = s.store.remove(path) // best effort: release removes the directory
 		}
 	}()
 	w := bufio.NewWriterSize(f, sortIOBuffer)
@@ -209,7 +230,7 @@ func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], 
 		}
 		group := s.runs[:sortMaxFanIn]
 		path, err := s.writeRun(func(w *bufio.Writer) error {
-			return mergeRuns(ctx, group, func(k []byte, f btree.EntryFlags) error {
+			return mergeRuns(ctx, s.store, group, func(k []byte, f btree.EntryFlags) error {
 				return writeRec(w, k, f)
 			})
 		})
@@ -217,14 +238,14 @@ func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], 
 			return nil, err
 		}
 		for _, p := range group {
-			_ = os.Remove(p) // merged: release removes what remains
+			_ = s.store.remove(p) // merged: release removes what remains
 		}
 		s.runs = append(s.runs[sortMaxFanIn:], path)
 	}
 	runs := s.runs
 	return func(yield func(btree.Entry, error) bool) {
 		stop := errors.New("stop")
-		err := mergeRuns(ctx, runs, func(k []byte, f btree.EntryFlags) error {
+		err := mergeRuns(ctx, s.store, runs, func(k []byte, f btree.EntryFlags) error {
 			if !yield(btree.Entry{Key: k, Flags: f}, nil) {
 				return stop
 			}
@@ -251,7 +272,7 @@ func (s *keySorter) release() error {
 	if s.dir == "" {
 		return nil
 	}
-	err := os.RemoveAll(s.dir)
+	err := s.store.removeAll(s.dir)
 	s.dir = ""
 	if err != nil {
 		return fmt.Errorf("paged: remove index build scratch: %w", err)
@@ -273,7 +294,7 @@ func writeRec(w *bufio.Writer, k []byte, f btree.EntryFlags) error {
 
 // runReader reads the records of one run file in order.
 type runReader struct {
-	f   *os.File
+	f   io.ReadCloser
 	r   *bufio.Reader
 	key []byte
 	fl  btree.EntryFlags
@@ -323,9 +344,9 @@ func (h *runHeap) Pop() any {
 	return r
 }
 
-// mergeRuns merges paths (each sorted) and hands every record to emit in
-// ascending key order. It honours ctx.
-func mergeRuns(ctx context.Context, paths []string, emit func(k []byte, f btree.EntryFlags) error) (err error) {
+// mergeRuns merges paths (each sorted, in store) and hands every record to
+// emit in ascending key order. It honours ctx.
+func mergeRuns(ctx context.Context, store runStore, paths []string, emit func(k []byte, f btree.EntryFlags) error) (err error) {
 	h := make(runHeap, 0, len(paths))
 	defer func() {
 		for _, r := range h {
@@ -335,7 +356,7 @@ func mergeRuns(ctx context.Context, paths []string, emit func(k []byte, f btree.
 		}
 	}()
 	for _, p := range paths {
-		f, err := os.Open(p) //nolint:gosec // G304: a run file this build created in its private directory
+		f, err := store.open(p)
 		if err != nil {
 			return fmt.Errorf("paged: open index build run: %w", err)
 		}
@@ -379,3 +400,150 @@ func mergeRuns(ctx context.Context, paths []string, emit func(k []byte, f btree.
 	}
 	return nil
 }
+
+// indexBuildPrefix starts the name of every run directory an index build
+// creates in the store directory.
+const indexBuildPrefix = ".index-build-"
+
+// runStore is where the run directory and the run files of an index build
+// live: the store's data filesystem ([spillFS]) or the operating system
+// ([osRuns]).
+type runStore interface {
+	// mkdir creates a new, empty run directory and returns its path.
+	mkdir() (string, error)
+	// create creates a new run file in dir, open for writing.
+	create(dir string) (string, io.WriteCloser, error)
+	// open opens the run file at path for reading.
+	open(path string) (io.ReadCloser, error)
+	// remove deletes the run file at path.
+	remove(path string) error
+	// removeAll deletes the run directory dir and its content.
+	removeAll(dir string) error
+}
+
+// osRuns is the operating-system [runStore] under a store directory: the
+// spill of a data filesystem without pagefile.DirFS. It is stateless and safe
+// for concurrent use.
+type osRuns struct{ parent string }
+
+func (o osRuns) mkdir() (string, error) { return os.MkdirTemp(o.parent, indexBuildPrefix+"*") }
+
+func (o osRuns) create(dir string) (string, io.WriteCloser, error) {
+	f, err := os.CreateTemp(dir, "run-*")
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	return name, f, nil
+}
+
+func (o osRuns) open(path string) (io.ReadCloser, error) {
+	return os.Open(path) //nolint:gosec // G304: a run file this build created in its private directory
+}
+
+func (o osRuns) remove(path string) error { return os.Remove(path) }
+
+func (o osRuns) removeAll(dir string) error { return os.RemoveAll(dir) }
+
+// spillFS is the [runStore] of one open store over its data filesystem. It
+// is shared by every index build of the store and safe for concurrent use:
+// names come from atomic counters, and the sweep of leftovers runs once,
+// before the first run directory of the open is created.
+type spillFS struct {
+	fs     pagefile.FS
+	dirs   pagefile.DirFS
+	parent string
+	sweep  func() error
+	dirSeq atomic.Uint64
+	runSeq atomic.Uint64
+}
+
+// newSpillFS returns the spill of the store whose data files are in parent
+// over fsys, or nil when fsys does not implement pagefile.DirFS.
+func newSpillFS(fsys pagefile.FS, parent string) *spillFS {
+	dirs, ok := fsys.(pagefile.DirFS)
+	if !ok {
+		return nil
+	}
+	s := &spillFS{fs: fsys, dirs: dirs, parent: parent}
+	s.sweep = sync.OnceValue(s.removeLeftovers)
+	return s
+}
+
+// removeLeftovers removes every run directory a crashed build of an earlier
+// open left in the data-file directory.
+func (s *spillFS) removeLeftovers() error {
+	names, err := s.dirs.ReadDir(s.parent)
+	if err != nil {
+		return fmt.Errorf("list data-file directory: %w", err)
+	}
+	for _, name := range names {
+		if !strings.HasPrefix(name, indexBuildPrefix) {
+			continue
+		}
+		if err := s.dirs.RemoveAll(filepath.Join(s.parent, name)); err != nil {
+			return fmt.Errorf("remove leftover %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (s *spillFS) mkdir() (string, error) {
+	if err := s.sweep(); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(s.parent, indexBuildPrefix+strconv.FormatUint(s.dirSeq.Add(1), 10))
+	if err := s.fs.MkdirAll(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (s *spillFS) create(dir string) (string, io.WriteCloser, error) {
+	path := filepath.Join(dir, "run-"+strconv.FormatUint(s.runSeq.Add(1), 10))
+	f, err := s.fs.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, pagefile.Buffered)
+	if err != nil {
+		return "", nil, err
+	}
+	return path, &runFile{f: f}, nil
+}
+
+func (s *spillFS) open(path string) (io.ReadCloser, error) {
+	f, err := s.fs.OpenFile(path, os.O_RDONLY, pagefile.Buffered)
+	if err != nil {
+		return nil, err
+	}
+	return &runFile{f: f}, nil
+}
+
+func (s *spillFS) remove(path string) error { return s.fs.Remove(path) }
+
+func (s *spillFS) removeAll(dir string) error { return s.dirs.RemoveAll(dir) }
+
+// runFile is sequential I/O over the positional I/O of a pagefile.File: a run
+// is written once from its start and read once from its start. It is owned
+// by one goroutine.
+type runFile struct {
+	f   pagefile.File
+	off int64
+}
+
+func (r *runFile) Write(p []byte) (int, error) {
+	n, err := r.f.WriteAt(p, r.off)
+	r.off += int64(n)
+	return n, err
+}
+
+func (r *runFile) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := r.f.ReadAt(p, r.off)
+	r.off += int64(n)
+	if n > 0 && errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return n, err
+}
+
+func (r *runFile) Close() error { return r.f.Close() }

@@ -380,7 +380,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		mem.Bind(stmt)
 		defer mem.Close()
 	}
-	s := newKeySorter(c.Files.Dir(), mem, int(chunk))
+	s := newKeySorter(c.runStore(), mem, int(chunk))
 	defer func() {
 		if rerr := s.release(); err == nil {
 			err = rerr

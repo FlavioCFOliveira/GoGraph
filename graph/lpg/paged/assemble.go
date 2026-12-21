@@ -162,6 +162,10 @@ type Components struct {
 	// walLog is the read view of [Options.WALFS]; nil reads the WAL from the
 	// operating-system filesystem.
 	walLog wal.LogFS
+	// spill is the index builds' run store over the data filesystem; nil
+	// when that filesystem lacks pagefile.DirFS (or the components were not
+	// assembled): the builds then spill to the operating system (indexsort.go).
+	spill *spillFS
 	// populating lists the ids of the definitions [Components.Start] loaded
 	// POPULATING — an index build or a constraint validation a crash
 	// interrupted — in schema order, for [New] to resume (task 3458). Set
@@ -275,6 +279,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 		return fmt.Errorf("paged: open data files: %w", err)
 	}
 	c.add(c.Files.Close)
+	c.spill = newSpillFS(fsys, c.Files.Dir())
 
 	c.Clock = &mvcc.Clock{}
 	c.Horizon = &mvcc.Horizon{}
@@ -1168,4 +1173,14 @@ func (c *Components) awaitQuiescent(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// runStore returns where c's index builds spill their runs: the data
+// filesystem when it implements pagefile.DirFS, else the operating system,
+// in the data-file directory.
+func (c *Components) runStore() runStore {
+	if c.spill != nil {
+		return c.spill
+	}
+	return osRuns{parent: c.Files.Dir()}
 }
