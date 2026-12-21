@@ -1,10 +1,11 @@
-package core
+package graph_test
 
 import (
 	"context"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -248,3 +249,47 @@ func TestMapperIDReserverConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// TestMapperDetectors feeds the Mapper checks deliberately broken results and
+// watermarks and requires each to report the defect with the expected message.
+func TestMapperDetectors(t *testing.T) {
+	testfw.Begin(t)
+	cases := []struct {
+		name   string
+		detect func(r *rand.Rand) error
+		want   string
+	}{
+		{"mapper-id-handed-out-twice", func(r *rand.Rand) error {
+			return checkInterned([][]internRec{{{1, 7, true}}, {{2, 7, true}}}, func(graph.NodeID) (int64, bool) { return 0, false })
+		}, "id 7 handed out twice"},
+		{"mapper-two-creations", func(r *rand.Rand) error {
+			return checkInterned([][]internRec{{{1, 7, true}}, {{1, 7, true}}}, func(graph.NodeID) (int64, bool) { return 1, true })
+		}, "2 InternNew calls reported created=true"},
+		{"watermark-covers-later-id", func(r *rand.Rand) error {
+			return checkWatermark(coversAll{}, &[graph.MapperShards]uint64{}, nil, []graph.NodeID{9})
+		}, "interned after the watermark is covered"},
+		{"watermark-mark-falls", func(r *rand.Rand) error {
+			var prev [graph.MapperShards]uint64
+			prev[3] = 1
+			return checkWatermark(coversAll{}, &prev, nil, nil)
+		}, "shard 3 mark fell"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			err := tc.detect(env.Rand())
+			if err == nil {
+				t.Fatal("the check accepted the broken input")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("report %q lacks %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// coversAll is a watermark that covers every id and records no mark.
+type coversAll struct{}
+
+func (coversAll) Covers(graph.NodeID) bool         { return true }
+func (coversAll) Next() [graph.MapperShards]uint64 { return [graph.MapperShards]uint64{} }

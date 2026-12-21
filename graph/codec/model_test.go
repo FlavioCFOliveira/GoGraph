@@ -1,4 +1,4 @@
-package core
+package codec_test
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
@@ -304,4 +305,79 @@ func FuzzCodec(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestCodecDetectors feeds the codec checks deliberately broken codecs and
+// requires each to report the defect with the expected message.
+func TestCodecDetectors(t *testing.T) {
+	testfw.Begin(t)
+	cases := []struct {
+		name   string
+		detect func(r *rand.Rand) error
+		want   string
+	}{
+		{"codec-accepts-truncation", func(r *rand.Rand) error {
+			return checkRoundTrip(r, padding{}, 1.5, eqF64)
+		}, "want ErrDecode"},
+		{"codec-panics", func(r *rand.Rand) error {
+			return checkGarbage(panicky{}, nil, eqF64)
+		}, "panicked"},
+		{"codec-wrong-sentinel", func(r *rand.Rand) error {
+			return checkGarbage(wrongSentinel{}, []byte{1}, eqF64)
+		}, "does not wrap ErrDecode"},
+		{"codec-loses-signed-zero", func(r *rand.Rand) error {
+			return checkRoundTrip(r, canonical{}, math.Copysign(0, -1), eqF64)
+		}, "Decode(Encode(-0)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			err := tc.detect(env.Rand())
+			if err == nil {
+				t.Fatal("the check accepted the broken input")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("report %q lacks %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// padding is a float64 codec that decodes a short buffer as zero-padded.
+type padding struct{}
+
+func (padding) Encode(b []byte, w float64) ([]byte, error) {
+	return codec.Float64Weight().Encode(b, w)
+}
+
+func (padding) Decode(b []byte) (float64, []byte, error) {
+	if len(b) < 8 {
+		return 0, nil, nil
+	}
+	return codec.Float64Weight().Decode(b)
+}
+
+// panicky decodes without a length check.
+type panicky struct{ padding }
+
+func (panicky) Decode(b []byte) (float64, []byte, error) { return float64(b[0]), b[1:], nil }
+
+// wrongSentinel refuses short input with an error that is not ErrDecode.
+type wrongSentinel struct{ padding }
+
+func (wrongSentinel) Decode(b []byte) (float64, []byte, error) {
+	if len(b) < 8 {
+		return 0, b, errors.New("short")
+	}
+	return codec.Float64Weight().Decode(b)
+}
+
+// canonical encodes -0 as +0.
+type canonical struct{ padding }
+
+func (canonical) Encode(b []byte, w float64) ([]byte, error) {
+	if w == 0 {
+		w = 0 // drops the sign of -0
+	}
+	return codec.Float64Weight().Encode(b, w)
 }

@@ -1,9 +1,10 @@
-package core
+package ds_test
 
 import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/ds"
@@ -145,3 +146,47 @@ func TestUnionFindModel(t *testing.T) {
 		})
 	}
 }
+
+// TestUnionFindDetectors feeds checkUnionFind a deliberately broken union-find
+// and requires it to report the defect with the expected message.
+func TestUnionFindDetectors(t *testing.T) {
+	testfw.Begin(t)
+	cases := []struct {
+		name   string
+		detect func(r *rand.Rand) error
+		want   string
+	}{
+		{"unionfind-drops-unions", func(r *rand.Rand) error {
+			return checkUnionFind(r, &forgetful{u: ds.NewSlice(32)}, 32, 400)
+		}, "op "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			err := tc.detect(env.Rand())
+			if err == nil {
+				t.Fatal("the check accepted the broken input")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("report %q lacks %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// forgetful is a UnionFindSlice that ignores every fourth Union while
+// reporting it as a merge.
+type forgetful struct {
+	u     *ds.UnionFindSlice
+	calls int
+}
+
+func (f *forgetful) Union(a, b int) bool {
+	f.calls++
+	if f.calls%4 == 0 && !f.u.Connected(a, b) {
+		return true
+	}
+	return f.u.Union(a, b)
+}
+func (f *forgetful) Connected(a, b int) bool { return f.u.Connected(a, b) }
+func (f *forgetful) Find(x int) int          { return f.u.Find(x) }

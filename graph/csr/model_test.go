@@ -1,4 +1,4 @@
-package core
+package csr_test
 
 import (
 	"cmp"
@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -596,5 +597,65 @@ func TestCSRFromRunsBudget(t *testing.T) {
 		if u := acct2.Used(); u != 0 {
 			t.Fatalf("iteration %d: account holds %d bytes after Release, want 0", i, u)
 		}
+	}
+}
+
+// TestCSRModelDetectors feeds every CSR model check a deliberately broken
+// input and requires it to report the defect with the expected message.
+func TestCSRModelDetectors(t *testing.T) {
+	testfw.Begin(t)
+	cases := []struct {
+		name   string
+		detect func(r *rand.Rand) error
+		want   string
+	}{
+		{"csr-dropped-arc", func(r *rand.Rand) error {
+			arcs := randArcs(r, 5, 30, false)
+			vs, es, ws, _ := toArrays(arcs[1:], 5, false)
+			return checkCSR(csr.FromArrays(vs, es, ws, 5, uint64(len(es))), arcs, false)
+		}, "Size = 29, want 30"},
+		{"csr-weights-permuted-apart-from-arcs", func(r *rand.Rand) error {
+			arcs := []arcRec{{0, 1, 1, 0}, {0, 2, 2, 0}}
+			vs, es, ws, _ := toArrays(arcs, 3, false)
+			ws[0], ws[1] = ws[1], ws[0]
+			return checkCSR(csr.FromArrays(vs, es, ws, 3, 2), arcs, false)
+		}, "arcs: arc"},
+		{"csr-unordered-runs", func(r *rand.Rand) error {
+			arcs := []arcRec{{0, 2, 1, 0}, {0, 1, 2, 0}}
+			vs, es, ws, _ := toArrays(arcs, 3, false)
+			return checkCSR(csr.FromArrays(vs, es, ws, 3, 2), arcs, true)
+		}, "runs are not ordered"},
+		{"symmetric-of-a-directed-csr", func(r *rand.Rand) error {
+			arcs := []arcRec{{0, 1, 1, 0}}
+			vs, es, ws, _ := toArrays(arcs, 2, false)
+			return checkSymmetric(csr.FromArrays(vs, es, ws, 2, 1), arcs, 2)
+		}, "Size = 1, want 2"},
+		{"symmetric-merged-reciprocal-pair", func(r *rand.Rand) error {
+			arcs := []arcRec{{0, 1, 1, 0}, {1, 0, 1, 0}}
+			vs, es, ws, _ := toArrays(arcs, 2, false)
+			return checkSymmetric(csr.FromArrays(vs, es, ws, 2, 2), arcs, 2)
+		}, "Size = 2, want 4"},
+		{"livemask-bit-flipped", func(r *rand.Rand) error {
+			arcs := []arcRec{{0, 2, 1, 0}}
+			return checkLiveMask([]bool{true, true, true}, arcs, 3)
+		}, "mask[1] = true, want false"},
+		{"intersection-extra-element", func(r *rand.Rand) error {
+			return checkIntersection([]graph.NodeID{1, 2}, [][]graph.NodeID{{1, 2}, {1, 3}})
+		}, "intersection = [1 2], want [1]"},
+		{"intersection-duplicate", func(r *rand.Rand) error {
+			return checkIntersection([]graph.NodeID{1, 1}, [][]graph.NodeID{{1, 1}, {1}})
+		}, "want [1]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			err := tc.detect(env.Rand())
+			if err == nil {
+				t.Fatal("the check accepted the broken input")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("report %q lacks %q", err, tc.want)
+			}
+		})
 	}
 }
