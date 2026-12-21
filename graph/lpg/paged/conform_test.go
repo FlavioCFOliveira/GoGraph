@@ -10,8 +10,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/conform/fsconf"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/conform/graphconf"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // conformCloseTimeout bounds the Close of a conformance engine.
@@ -67,3 +70,24 @@ func (g readViewGraph) View(ctx context.Context) (graph.View[int64, float64], er
 
 // errNotReadView reports a paged view of an unexpected type.
 var errNotReadView = errors.New("paged.Graph.View did not return a *paged.ReadView")
+
+// TestNoSyncFSConformance runs the seam conformance suites over the
+// in-memory mode's filesystems: the operating system with every fsync
+// elided. The data-file one does not implement pagefile.DirFS (index builds
+// of the in-memory mode spill to the operating system, indexsort.go), and
+// the WAL one opens without O_NOFOLLOW.
+func TestNoSyncFSConformance(t *testing.T) {
+	testfw.Begin(t)
+	t.Run("data", func(t *testing.T) {
+		testfw.Begin(t)
+		fsconf.RunPageFS(t, func(_ *testing.T, env *testfw.Env) (pagefile.FS, string) {
+			return paged.NoSyncDataFSForTest(), env.TempDir()
+		}, fsconf.Caps{Symlinks: true, PermissionBits: true})
+	})
+	t.Run("wal", func(t *testing.T) {
+		testfw.Begin(t)
+		fsconf.RunWALFS(t, func(_ *testing.T, env *testfw.Env) (faultfs.WALBackend, string) {
+			return paged.NoSyncWALFSForTest(), env.TempDir()
+		}, fsconf.Caps{PermissionBits: true})
+	})
+}
