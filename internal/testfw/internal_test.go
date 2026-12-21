@@ -314,3 +314,50 @@ func TestLayerMatchesTestlayers(t *testing.T) {
 		}
 	}
 }
+
+func TestReproTarget(t *testing.T) {
+	Begin(t)
+	caller := modulePath + "/internal/testfw/conform/indexconf"
+	tests := []struct{ main, caller, want string }{
+		{modulePath + "/graph/index/relprop.test", caller, modulePath + "/graph/index/relprop"},
+		{modulePath + "/internal/testfw.test", modulePath + "/internal/testfw_test", modulePath + "/internal/testfw"},
+		{"gopkg.in/yaml.v3.test", "gopkg.in/yaml%2ev3_test", "gopkg.in/yaml.v3"},
+		{"command-line-arguments.test", caller + "_test", caller},
+		{".test", caller, caller},
+		{"", caller, caller},
+		{modulePath + "/cmd/gograph-bench", caller, caller},
+	}
+	for _, tc := range tests {
+		if got := reproTarget(tc.main, tc.caller); got != tc.want {
+			t.Errorf("reproTarget(%q, %q) = %q, want %q", tc.main, tc.caller, got, tc.want)
+		}
+	}
+	if got, want := mainPath(), modulePath+"/internal/testfw.test"; got != want {
+		t.Errorf("mainPath() = %q, want %q", got, want)
+	}
+}
+
+// TestSeedDerivationUnchanged pins the seed derivation to values computed
+// with the code before task #3722, which changed only the package printed on
+// the reproduce line: every existing test keeps its seed.
+func TestSeedDerivationUnchanged(t *testing.T) {
+	Begin(t)
+	tests := []struct {
+		master     uint64
+		path, name string
+		want       uint64
+	}{
+		{0xABC, modulePath + "/internal/testfw", "TestInner", 0x7E5E9C3636920964},
+		{0xABC, modulePath + "/internal/testfw/conform/indexconf", "TestConformance/kind2/build-log", 0x19231984F0363F6A},
+		{0x0123456789ABCDEF, modulePath + "/internal/testfw_test", "TestSeedDependsOnImportPath", 0xD43A68CBF9FBE47E},
+		{0, modulePath + "/graph/index/relprop_test", "TestConformance", 0x5240AD19FEE3679B},
+	}
+	for _, tc := range tests {
+		if got := testSeed(tc.master, tc.path, tc.name); got != tc.want {
+			t.Errorf("testSeed(%X, %q, %q) = %016X, want %016X", tc.master, tc.path, tc.name, got, tc.want)
+		}
+	}
+	if got, want := iterSeed(0xDEADBEEF, 3), uint64(0x4BCC0244F0A14F99); got != want {
+		t.Errorf("iterSeed(DEADBEEF, 3) = %016X, want %016X", got, want)
+	}
+}

@@ -13,7 +13,9 @@
 //     [Env.Rand] is the only randomness a test draws.
 //   - Reproduction. When a test fails, a copy-paste line
 //     "REPRODUCE: GOGRAPH_TEST_SEED=<MASTER>:<TESTSEED> ... go test ..."
-//     and a "NOTE: env ..." line are written to standard error.
+//     and a "NOTE: env ..." line are written to standard error. The command
+//     targets the package of the running test binary, so a subtest whose
+//     [Env] a base-suite package created reruns in the package under test.
 //   - Intensity and gating: [AtLeast], [Rarely], [Usually] scale with the
 //     multiplier (GOGRAPH_TEST_MULTIPLIER, default 1 short, 2 soak,
 //     4 nightly); [Iterate] repeats a test body GOGRAPH_TEST_ITERS times with

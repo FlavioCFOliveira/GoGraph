@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 )
 
@@ -47,7 +48,7 @@ func (e *Env) reproduceLines() string {
 	if tags := buildTags(); len(tags) > 0 {
 		b.WriteString(" -tags=" + strings.Join(tags, ","))
 	}
-	fmt.Fprintf(&b, " -run %s %s\n", shellQuote(runPattern(e.t.Name())), goTestTarget(e.importPath))
+	fmt.Fprintf(&b, " -run %s %s\n", shellQuote(runPattern(e.t.Name())), reproTarget(mainPath(), e.importPath))
 
 	fmt.Fprintf(&b, "NOTE: env %s %s/%s cpus=%d gomaxprocs=%d tmp=%s |",
 		runtime.Version(), runtime.GOOS, runtime.GOARCH,
@@ -57,6 +58,31 @@ func (e *Env) reproduceLines() string {
 	}
 	b.WriteByte('\n')
 	return b.String()
+}
+
+// reproTarget returns the package argument of the REPRODUCE go test command.
+// mainPath is the main package path of the running binary: go test names the
+// test binary of a package "<importPath>.test", and that package owns every
+// test the binary runs, including a subtest whose Env a helper package (a
+// base suite under internal/testfw/conform) created with [Begin]. When the
+// binary is not a package test binary (go test on a list of files builds
+// "command-line-arguments.test"; a binary without build information gives
+// ""), the target falls back to importPath, the package of Begin's caller.
+func reproTarget(mainPath, importPath string) string {
+	if p, ok := strings.CutSuffix(mainPath, ".test"); ok && p != "" && p != "command-line-arguments" {
+		return p
+	}
+	return goTestTarget(importPath)
+}
+
+// mainPath returns the main package path recorded in the running binary's
+// build information, "" when the binary carries none.
+func mainPath() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	return bi.Path
 }
 
 // runPattern turns a test name into a -run pattern that selects exactly that

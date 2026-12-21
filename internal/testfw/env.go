@@ -42,6 +42,11 @@ type Env struct {
 // pinned. Begin skips the test when the failure budget is spent, and fails it
 // when the configuration is invalid.
 //
+// The reproduce line names the package of the running test binary, which
+// owns the test, not the package of Begin's caller: a base suite that calls
+// Begin in a subtest keeps its own package in the seed derivation, while the
+// printed go test command targets the package under test.
+//
 // Begin registers cleanups that, after the test's own cleanups, run in this
 // order: restore process globals, check tracked resources, keep or remove
 // temporary directories, check goroutine leaks, and finally print the

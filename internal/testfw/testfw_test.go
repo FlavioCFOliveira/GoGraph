@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/internal/subsuite"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -158,6 +159,17 @@ func TestInner(t *testing.T) {
 	env := testfw.Begin(t)
 	env.AddNote("note=xyz")
 	t.Errorf("failing draw %016X", env.Rand().Uint64())
+}
+
+// TestInnerSuite fails in a subtest whose Env the subsuite package created,
+// as a conform base suite does.
+func TestInnerSuite(t *testing.T) {
+	inner(t)
+	testfw.Begin(t)
+	subsuite.Run(t, func(t *testing.T, env *testfw.Env) {
+		fmt.Printf("SUITESEED %s %016X\n", testfw.ImportPathOf(env), env.Seed())
+		t.Errorf("suite failing draw %016X", env.Rand().Uint64())
+	})
 }
 
 func TestInnerRarely(t *testing.T) {
@@ -416,8 +428,16 @@ func TestReproduceLine(t *testing.T) {
 	if draw == "" {
 		t.Fatalf("no failing draw in output:\n%s", res.out)
 	}
+	rep := runReproduce(t, repro)
+	if rep.code == 0 || !strings.Contains(rep.out, draw) {
+		t.Errorf("reproduce command (exit %d) did not reproduce %q:\n%s", rep.code, draw, rep.out)
+	}
+}
 
-	// Run the printed command.
+// runReproduce runs the go test command of a REPRODUCE line, with the
+// environment assignments the line prints, and returns its outcome.
+func runReproduce(t *testing.T, repro string) childResult {
+	t.Helper()
 	fields := shellFields(strings.TrimPrefix(repro, "REPRODUCE: "))
 	envs := map[string]string{}
 	for len(fields) > 0 && fields[0] != "go" {
@@ -436,9 +456,72 @@ func TestReproduceLine(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, goBin, fields[1:]...) //nolint:gosec // G204: arguments come from this package's own REPRODUCE line
 	cmd.Env = childEnv(t.TempDir(), envs)
-	rep := runCmd(t, cmd)
-	if rep.code == 0 || !strings.Contains(rep.out, draw) {
-		t.Errorf("reproduce command (exit %d) did not reproduce %q:\n%s", rep.code, draw, rep.out)
+	return runCmd(t, cmd)
+}
+
+// TestSuiteSubtestSeedFromCallerPath proves that a subtest whose Env a helper
+// package created keeps deriving its seed from that package's import path,
+// as before task #3722 (only the reproduce target changed).
+func TestSuiteSubtestSeedFromCallerPath(t *testing.T) {
+	testfw.Begin(t)
+	subsuite.Run(t, func(t *testing.T, env *testfw.Env) {
+		path := modulePath + "/internal/testfw/internal/subsuite"
+		if got := testfw.ImportPathOf(env); got != path {
+			t.Fatalf("import path = %q, want %q", got, path)
+		}
+		if !env.Config().SubPinned && env.Seed() != testfw.SeedForPath(env, path) {
+			t.Errorf("Seed %016X is not derived from the suite's import path", env.Seed())
+		}
+	})
+}
+
+// TestReproduceLineFromSuite proves that the reproduce line of a failing
+// subtest whose Env a helper package created names the package of the
+// top-level test, and that running it reruns that subtest with the same draw.
+func TestReproduceLineFromSuite(t *testing.T) {
+	testfw.Begin(t)
+	res := runChild(t, "^TestInnerSuite$", "", map[string]string{"GOGRAPH_TEST_SEED": "ABC"})
+	if res.code == 0 {
+		t.Fatalf("failing inner test exited 0:\n%s", res.out)
+	}
+	suite := lines(res.out, "SUITESEED ")
+	if len(suite) != 1 {
+		t.Fatalf("got %d SUITESEED lines, want 1:\n%s", len(suite), res.out)
+	}
+	path, seed, _ := strings.Cut(suite[0], " ")
+	if want := modulePath + "/internal/testfw/internal/subsuite"; path != want {
+		t.Errorf("suite subtest seed path = %q, want %q", path, want)
+	}
+	draw := regexp.MustCompile(`suite failing draw [0-9A-F]{16}`).FindString(res.out)
+	if draw == "" {
+		t.Fatalf("no failing draw in output:\n%s", res.out)
+	}
+
+	const run = `'\^TestInnerSuite\$/\^` + subsuite.SubtestName + `\$'`
+	re := regexp.MustCompile(`^REPRODUCE: GOGRAPH_TEST_SEED=0*ABC:([0-9A-F]{16}) .*go test -count=1 -race (-tags=\S+ )?-run ` + run + ` (\S+)$`)
+	var repro string
+	for _, l := range lines(res.out, "REPRODUCE: ") {
+		if strings.Contains(l, "/^"+subsuite.SubtestName+"$") {
+			if repro != "" {
+				t.Fatalf("more than one REPRODUCE line for the subtest:\n%s", res.out)
+			}
+			repro = "REPRODUCE: " + l
+		}
+	}
+	m := re.FindStringSubmatch(repro)
+	if m == nil {
+		t.Fatalf("no subtest REPRODUCE line matching %s:\n%s", re, res.out)
+	}
+	if target, want := m[3], modulePath+"/internal/testfw"; target != want {
+		t.Fatalf("REPRODUCE targets %q, want the package under test %q:\n%s", target, want, repro)
+	}
+	if seed != m[1] {
+		t.Errorf("REPRODUCE pins SUB %s, want the subtest seed %s", m[1], seed)
+	}
+
+	rep := runReproduce(t, repro)
+	if rep.code == 0 || !strings.Contains(rep.out, draw) || !strings.Contains(rep.out, "--- FAIL: TestInnerSuite/"+subsuite.SubtestName+" ") {
+		t.Errorf("reproduce command (exit %d) did not rerun the subtest with %q:\n%s", rep.code, draw, rep.out)
 	}
 }
 
