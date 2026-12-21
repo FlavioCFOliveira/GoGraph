@@ -239,15 +239,28 @@ type capture struct {
 	fwd, rev []Instance
 }
 
+// presentCapture is what [Index.Capture] records for a concerning change whose
+// delivery carried no [PairState]: its replay reconciles the pair from the
+// binding's live Resolver, as [Index.Apply] would have.
+type presentCapture struct{}
+
 // Capture resolves c's pair, in both orientations, from st when it is a
 // [PairState]; it is the resolveInState of index.Manager.BeginEdgeBuild, run
 // at fan-out time so the build's catch-up replays the committed state of each
-// logged commit rather than the present (rmp #2931). It returns nil when st
-// carries no PairState or c concerns no relationship index of this kind.
+// logged commit rather than the present (rmp #2931).
+//
+// It returns nil EXACTLY when c does not concern x ([Index.Concerns]), which
+// the build log reads as "do not record": recording such a change in place of
+// the pair's earlier one would lose that one (rmp #3720). A concerning change
+// whose st carries no PairState is captured as a marker whose replay reads the
+// present.
 func (x *Index) Capture(c index.Change, st index.NodeState) any {
-	ps, ok := st.(PairState)
-	if !ok || !x.Concerns(c) {
+	if !x.Concerns(c) {
 		return nil
+	}
+	ps, ok := st.(PairState)
+	if !ok {
+		return presentCapture{}
 	}
 	var cp capture
 	ps.RelationshipInstances(c.Node, c.Dst, x.b.Property, func(in Instance) { cp.fwd = append(cp.fwd, in) })
@@ -258,9 +271,9 @@ func (x *Index) Capture(c index.Change, st index.NodeState) any {
 }
 
 // ApplyResolved implements index.ResolvedApplier for a build-log replay: a
-// change recorded with a [Index.Capture] reconciles its pair from the captured
-// committed state; one recorded without (a delivery that carried no state)
-// falls back to [Index.Apply].
+// change recorded with a [Index.Capture] of a [PairState] reconciles its pair
+// from the captured committed state; any other (a delivery that carried no
+// state) falls back to [Index.Apply].
 func (x *Index) ApplyResolved(c index.Change, current any, _ bool) {
 	cp, ok := current.(*capture)
 	if !ok || cp == nil {

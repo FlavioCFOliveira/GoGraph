@@ -125,9 +125,6 @@ func RunRelProp(t *testing.T, kind relprop.Kind, factory RelPropFactory) {
 			return m.BeginEdgeBuild(idx.Capture)
 		},
 	}
-	if kind != relprop.KindLookup {
-		sub.awaitsBuildLog = "rmp #3720: a later non-concerning change to a pair drops its earlier build-log change"
-	}
 	runContracts(t, sub)
 	t.Run("build-log-later-change", func(t *testing.T) {
 		env := testfw.Begin(t)

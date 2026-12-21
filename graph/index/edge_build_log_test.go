@@ -45,7 +45,8 @@ func TestEdgeBuildLog_OneRecordPerPair(t *testing.T) {
 		m.ApplyBatchInState([]Change{c}, nil)
 		m.FinishApplied(uint64(i + 1))
 	}
-	// A nil NodeState records unresolved; resolve with a stub state instead.
+	// A nil NodeState is resolved too (the resolver answers for a replay that
+	// reads the present); the last write to the pair uses a stub state.
 	m.ApplyBatchInState([]Change{{Op: OpRemoveEdge, Node: 2, Dst: 1}}, stubState{})
 	m.FinishApplied(writes + 1)
 	m.ApplyBatchInState([]Change{{Op: OpRemoveEdge, Node: 3, Dst: graph.NodeID(4)}}, stubState{})
@@ -62,10 +63,10 @@ func TestEdgeBuildLog_OneRecordPerPair(t *testing.T) {
 	if len(sub.replayed) != 2 {
 		t.Fatalf("replayed %d records, want 2", len(sub.replayed))
 	}
-	if got, ok := sub.replayed[0].([2]int); !ok || got[0] != 1 {
+	if got, ok := sub.replayed[0].([2]int); !ok || got[0] != writes+1 {
 		// The first slot belongs to pair {1, 2}; its record is the LATEST write,
-		// which is the one resolved with a state (write 1 of the resolver).
-		t.Fatalf("pair {1,2} replayed %v, want the latest resolution", sub.replayed[0])
+		// the one resolved with a stub state (resolution writes+1).
+		t.Fatalf("pair {1,2} replayed %v, want the latest resolution %d", sub.replayed[0], writes+1)
 	}
 }
 
