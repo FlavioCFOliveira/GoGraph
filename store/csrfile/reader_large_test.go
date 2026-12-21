@@ -22,7 +22,9 @@ func TestReader_LargeFile_RMAT(t *testing.T) {
 
 	outPath := filepath.Join(t.TempDir(), "rmat20.csr")
 	loader := bulk.New(bulk.Options{OutputPath: outPath})
-	rmat.Generate(rmat.Spec{Scale: 20, EdgeFactor: 8, Seed: 42}, loader)
+	if _, _, err := rmat.Generate(rmat.Spec{Scale: 20, EdgeFactor: 8, Seed: 42}, loader); err != nil {
+		t.Fatalf("rmat.Generate: %v", err)
+	}
 	_, _, err := loader.Finalise()
 	if err != nil {
 		t.Fatalf("Finalise: %v", err)

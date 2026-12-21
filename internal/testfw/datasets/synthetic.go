@@ -39,7 +39,9 @@ func loadRMAT(d *Dataset) (*ArcSet, error) {
 	spec := rmat.DefaultSpec()
 	spec.Scale, spec.EdgeFactor, spec.Seed = int(d.size), int(d.degree), syntheticSeed
 	l := bulk.New(bulk.Options{MaxRows: int(d.degree << d.size)})
-	rmat.Generate(spec, l)
+	if _, _, err := rmat.Generate(spec, l); err != nil {
+		return nil, err
+	}
 	_, c, err := l.Finalise()
 	if err != nil {
 		return nil, err
