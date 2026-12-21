@@ -3,15 +3,15 @@ package lpg
 import (
 	"testing"
 
-	"go.uber.org/goleak"
-
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestMain dispatches to any registered subproc handler when the
-// binary is re-executed as a child process (cross-process tests),
-// then verifies no goroutine leaks at the end of the parent run.
+// TestMain dispatches to any registered subproc handler when the binary is
+// re-executed as a child process (cross-process tests), then runs the
+// parent's tests under the test framework: seed line, configuration check,
+// and a package-level goroutine-leak check.
 func TestMain(m *testing.M) {
 	subproc.Dispatch()
-	goleak.VerifyTestMain(m)
+	testfw.Main(m)
 }
