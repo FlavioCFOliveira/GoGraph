@@ -91,6 +91,6 @@ func crashAt(name string) {
 		// Self-kill via SIGKILL; cannot be caught or deferred.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 		// Block until the signal is delivered (should be instant).
-		select {} //nolint:staticcheck // unreachable after SIGKILL; guards against fallthrough
+		select {} // unreachable after SIGKILL; guards against fallthrough
 	}
 }
