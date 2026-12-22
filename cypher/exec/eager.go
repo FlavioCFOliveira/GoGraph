@@ -22,7 +22,6 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 )
 
 // DefaultMaxEagerRows is the default upper bound on rows that Eager holds in
@@ -52,6 +51,13 @@ type Eager struct {
 	rows    []Row
 	maxRows int
 	emitIdx int
+
+	// drainErr is the error the child returned while Init drained it,
+	// returned unchanged by the first Next (rmp #3738): an Eager the planner
+	// inserts for clause isolation must be transparent, so a child's error
+	// reaches the caller through the same call (Next), with the same text and
+	// identity, as it does when the plan has no Eager.
+	drainErr error
 }
 
 // WithByteBudget bounds the estimated retained size of the buffered rows by
@@ -87,6 +93,7 @@ func (op *Eager) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.rows = nil
 	op.emitIdx = 0
+	op.drainErr = nil
 	op.budget.begin(ctx, memEagerEntry)
 	if err := op.child.Init(ctx); err != nil {
 		return err
@@ -103,7 +110,10 @@ func (op *Eager) Init(ctx context.Context) error {
 
 		ok, err := op.child.Next(&row)
 		if err != nil {
-			return fmt.Errorf("exec: Eager: drain child: %w", err)
+			// Held for Next, unwrapped; the buffered rows are never emitted.
+			op.drainErr = err
+			op.rows = nil
+			return nil //nolint:nilerr // held in drainErr and returned unchanged by the first Next, as without an Eager
 		}
 		if !ok {
 			break
@@ -134,6 +144,9 @@ func (op *Eager) Init(ctx context.Context) error {
 
 // Next emits the next buffered row.
 func (op *Eager) Next(out *Row) (bool, error) {
+	if op.drainErr != nil {
+		return false, op.drainErr
+	}
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}

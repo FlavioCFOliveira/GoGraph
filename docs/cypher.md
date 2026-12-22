@@ -508,6 +508,13 @@ operator that materialises the rows between them; it appears in
 `Engine.Explain` and `Engine.ExplainLogical`. `Eager` is bounded by the row and
 byte caps of the other pipeline breakers (`exec.ErrEagerMemoryExceeded`).
 
+A `WITH`, `RETURN` or `UNWIND` reads the properties and labels of the entities its
+rows carry after every row of the preceding updating clauses: over two `:P` nodes,
+`UNWIND [1, 2, 3] AS x MATCH (a:P) SET a.c = x RETURN a.c` returns 3 on every row
+(rmp #3738). No `Eager` is planned when each row reads only an entity it wrote
+itself, so `MATCH (n:P) SET n.x = 1 RETURN n` streams. An inserted `Eager` does not
+change the error a statement fails with.
+
 ### CREATE
 
 Creates one or more nodes or relationships.

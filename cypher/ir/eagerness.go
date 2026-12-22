@@ -32,7 +32,11 @@ package ir
 //     with a read of the child that is not stable ([translator.isolateWrites]);
 //   - before a reading clause (and a MERGE, whose search reads), when the
 //     clause's read footprint conflicts with a write of the child that no
-//     pipeline breaker has already completed ([translator.isolateReads]).
+//     pipeline breaker has already completed ([translator.isolateReads]);
+//     for a WITH, RETURN or UNWIND the footprint includes the property, label
+//     and whole-entity reads of its expressions, ORDER BY and aggregation
+//     arguments included, unless the row reads only the entity it wrote
+//     ([translator.projectionReadsAfterWrites], rmp #3738).
 //
 // Stable means "initialised once, and snapshotting at Init": the operators on
 // the plan's leftmost spine — the leaf scan or seek, Expand and VarLengthExpand
@@ -287,12 +291,209 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 	if r := clauseReads(rc, bound); t.readAfterWrites(&r, child) {
 		return NewEager(child)
 	}
+	if t.projectionReadsAfterWrites(rc, bound, child) {
+		return NewEager(child)
+	}
 	if cs, ok := rc.(*ast.CallSubquery); ok {
 		if w := subqueryWrites(cs, bound); t.writeAfterReads(&w, child) {
 			return NewEager(child)
 		}
 	}
 	return child
+}
+
+// projectionReadsAfterWrites reports whether the WITH, RETURN or UNWIND rc
+// reads a property, a label or a whole entity that a write of child, not yet
+// completed by a pipeline breaker on child's spine, can change (rmp #3738).
+//
+// clauseReads covers only the graph reads of such a clause (its patterns and
+// subqueries); its other reads are of entities the row carries, and they too
+// must see the graph as the preceding updating clause left it after ALL its
+// rows: `UNWIND [1, 2, 3] AS x MATCH (a:P) SET a.c = x RETURN a.c` returns 3 on
+// every row. A read of a row-distinct variable (rowDistinctVars) is exempt when
+// every property, label and delete write targets row-distinct variables: each
+// row then reads the entity only it wrote, after writing it, so
+// `MATCH (n:P) SET n.c = 1 RETURN n` keeps streaming.
+func (t *translator) projectionReadsAfterWrites(rc ast.Node, bound map[string]struct{}, child LogicalPlan) bool {
+	switch rc.(type) {
+	case *ast.With, *ast.Return, *ast.Unwind:
+	default:
+		return false
+	}
+	var w writeSet
+	t.pendingWrites(child, true, &w)
+	if w.empty() {
+		return false
+	}
+	distinct := rowDistinctVars(child)
+	if !w.onlyTargetsIn(distinct) {
+		distinct = nil
+	}
+	var reads readSet
+	entityReads(rc, bound, distinct, &reads)
+	return conflicts(&reads, &w)
+}
+
+// rowDistinctVars returns the variables of child whose value is a different
+// entity on every row child emits: the variables of the entities created on
+// child's spine above any operator that could repeat a row, and the variable
+// of the leaf scan or seek when every operator above it maps one row to at
+// most one row without renaming it.
+func rowDistinctVars(p LogicalPlan) map[string]struct{} {
+	out := map[string]struct{}{}
+	renamed := false
+	for p != nil {
+		switch n := p.(type) {
+		case *CreateNode:
+			out[n.NodeVar] = struct{}{}
+		case *CreateRelationship:
+			out[n.RelVar] = struct{}{}
+		case *Projection:
+			for _, it := range n.Items {
+				if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != it.Name {
+					renamed = true
+				}
+			}
+		case *Selection, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels,
+			*RemoveProperty, *DeleteNode, *DeleteRelationship, *DetachDelete:
+		case *AllNodesScan:
+			addLeafVar(out, n.NodeVar, renamed)
+			return out
+		case *NodeByLabelScan:
+			addLeafVar(out, n.NodeVar, renamed)
+			return out
+		case *NodeByIndexSeek:
+			addLeafVar(out, n.NodeVar, renamed)
+			return out
+		case *NodeByIndexRangeScan:
+			addLeafVar(out, n.NodeVar, renamed)
+			return out
+		default:
+			return out
+		}
+		ch := p.Children()
+		if len(ch) != 1 {
+			return out
+		}
+		p = ch[0]
+	}
+	return out
+}
+
+// addLeafVar adds the leaf scan's variable v to out unless a projection above
+// the leaf renamed a variable (and so may have rebound v).
+func addLeafVar(out map[string]struct{}, v string, renamed bool) {
+	if !renamed {
+		out[v] = struct{}{}
+	}
+}
+
+// onlyTargetsIn reports whether every property, label and delete write touches
+// an entity bound to a variable of vars (vacuously true when there is none).
+func (w *writeSet) onlyTargetsIn(vars map[string]struct{}) bool {
+	if w.all || w.unknownTarget {
+		return false
+	}
+	for t := range w.targets {
+		if _, ok := vars[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// identityFuncs are the functions whose single variable argument is read for
+// its identity or presence only, never for a property or a label, so they read
+// nothing a SET, REMOVE or CREATE can change. properties, keys and labels are
+// absent: nodeReads records their reads.
+var identityFuncs = map[string]struct{}{"id": {}, "elementid": {}, "type": {}, "count": {}}
+
+// entityReads accumulates into reads the property, label and whole-entity
+// reads of the expressions of the WITH, RETURN or UNWIND c, skipping the reads
+// whose receiver is a variable of exempt. A bound variable used other than as
+// the receiver of a property, a label predicate or an identity function is a
+// whole-entity read: its value carries every property and label.
+func entityReads(c ast.Node, bound, exempt map[string]struct{}, reads *readSet) {
+	var discard readSet
+	route := func(recv ast.Expression) *readSet {
+		if v, ok := recv.(*ast.Variable); ok {
+			if _, skip := exempt[v.Name]; skip {
+				return &discard
+			}
+		}
+		return reads
+	}
+	receivers := map[*ast.Variable]struct{}{}
+	visit := func(e ast.Expression) {
+		if e == nil {
+			return
+		}
+		for n := range ast.Walk(e) {
+			switch x := n.(type) {
+			case *ast.Property:
+				if v, ok := x.Receiver.(*ast.Variable); ok {
+					receivers[v] = struct{}{}
+				}
+			case *ast.LabelPredicate:
+				if v, ok := x.Receiver.(*ast.Variable); ok {
+					receivers[v] = struct{}{}
+				}
+			case *ast.FunctionInvocation:
+				if _, ok := identityFuncs[strings.ToLower(x.Name)]; ok && len(x.Namespace) == 0 && len(x.Args) == 1 {
+					if v, ok := x.Args[0].(*ast.Variable); ok {
+						receivers[v] = struct{}{}
+					}
+				}
+			}
+			if recv := readReceiver(n); recv != nil {
+				nodeReads(n, nil, route(recv))
+			}
+		}
+		for n := range ast.Walk(e) {
+			v, ok := n.(*ast.Variable)
+			if !ok {
+				continue
+			}
+			if _, isRecv := receivers[v]; isRecv {
+				continue
+			}
+			if _, ok := bound[v.Name]; ok {
+				r := route(v)
+				r.anyProp = true
+				r.anyLabel = true
+			}
+		}
+	}
+	var proj *ast.Projection
+	switch x := c.(type) {
+	case *ast.With:
+		proj = x.Projection
+		if x.Where != nil {
+			visit(x.Where.Predicate)
+		}
+	case *ast.Return:
+		proj = x.Projection
+	case *ast.Unwind:
+		visit(x.Expr)
+	}
+	if proj == nil {
+		return
+	}
+	if proj.All {
+		for v := range bound {
+			r := route(&ast.Variable{Name: v})
+			r.anyProp = true
+			r.anyLabel = true
+		}
+	}
+	for _, it := range proj.Items {
+		visit(it.Expr)
+	}
+	for _, s := range proj.OrderBy {
+		visit(s.Expr)
+	}
+	visit(proj.Skip)
+	visit(proj.Limit)
 }
 
 // readAfterWrites reports whether r conflicts with a write of child that no
