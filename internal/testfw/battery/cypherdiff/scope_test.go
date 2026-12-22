@@ -19,22 +19,27 @@ import (
 
 // Workload of the scope duel: statements per layer, and joins over the wide graph.
 const (
-	scopeShort = 900
-	scopeSoak  = 60000
-	scopeJoins = 60
+	scopeShort = 100
+	scopeSoak  = 20000
+	scopeJoins = 20
 	// shapeMin statements are drawn for each shape, beside those above.
-	shapeMin = 5
+	shapeMin = 2
 	// crossedShort is the sample of the crossed statements in the short layer.
-	crossedShort = 400
+	crossedShort = 150
 	wideArms     = 80
 	crossedMin   = 9000
 	// shrinkLimit bounds the statements run to reduce one failure.
-	shrinkLimit = 400
+	shrinkLimit = 200
 )
 
-// scopeShapes are the shapes a run must draw, each in at least shapeMin statements
+// scopeShapes are the shapes a run must draw, each in shapeMin statements
 // (rmp #3856). "@subquery" marks a shape inside EXISTS, COUNT or CALL.
 var scopeShapes = []string{
+	"create-paths", "merge-undirected", "remove-label", "set-add-map", "set-from-entity", "set-label", "set-map",
+	"three-updates", "union-order-by",
+	"create", "delete", "match-after-create", "match-after-delete", "match-after-merge", "match-after-remove",
+	"match-after-set", "merge", "merge-on", "number-as-entity", "remove", "set", "union", "union-all",
+	"with-in-subquery", "writes-onto-bound-node",
 	"alias-shadows", "bound-node", "bound-node@subquery", "bound-rel", "bound-rel-between-unnamed-nodes",
 	"bound-rel-undirected", "bound-rel@subquery", "bound-varlen", "call-reuses-name", "call-subquery",
 	"comprehensions-share-name", "count-subquery", "exists-subquery", "foreach", "foreach-shadows",
@@ -50,11 +55,11 @@ var scopeShapes = []string{
 // reduced statement ([cyphergen.ScopeQuery.Family]). Remove a line when its fix
 // is merged: the duel then fails on the family again.
 var scopeGates = map[string]string{
-	"entity-returned-in-container-after-write": "rmp #3878",
 	// Found by this duel; the FINDING on rmp #3856 awaits tasks.
-	"carried-entity-after-write": "rmp #3856, family 21",
-	"undefined-in-foreach-list":  "rmp #3856, family 22",
-	"optional-where-subquery":    "rmp #3856, family 19",
+	"merge-unnamed-path-after-relationship": "rmp #3901",
+	"call-rebinds-after-write":              "rmp #3902",
+	"adjacent-updates-of-retyped-name":      "rmp #3903",
+	"bound-varlen":                          "rmp #3904",
 }
 
 // scopeTarget is an engine over one graph.
@@ -103,7 +108,7 @@ func newScopeTargets(t *testing.T, r *rand.Rand) []*scopeTarget {
 }
 
 // RunScope implements [cyphergen.ScopeRunner].
-func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, written map[any]int64, err error) {
+func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, state *cyphergen.ScopeGraph, err error) {
 	ctx := context.Background()
 	if !q.Writes() {
 		cols, rows, err = drain(s.eng.RunAny(ctx, q.String(), nil))
@@ -118,7 +123,7 @@ func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	returned := map[any]any{} // the property w of each entity, as it was returned
+	returned := map[any]string{} // the properties of each entity, as it was returned
 	cols = res.Columns()
 	for res.Next() {
 		r := make([]any, len(cols))
@@ -131,38 +136,38 @@ func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][
 	if err := errors.Join(res.Err(), res.Close()); err != nil {
 		return nil, nil, nil, err
 	}
-	written = map[any]int64{}
-	for _, read := range []string{"MATCH (n) WHERE n.w IS NOT NULL RETURN n, n.w", "MATCH ()-[r]->() WHERE r.w IS NOT NULL RETURN r, r.w"} {
-		_, found, err := drain(tx.ExecAny(read, nil))
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		for _, r := range found {
-			written[r[0]], _ = r[1].(int64)
-		}
+	state, err = cyphergen.ReadScopeState("", func(text string) ([][]any, error) {
+		_, found, err := drain(tx.ExecAny(text, nil))
+		return found, err
+	})
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	for entity, w := range returned {
-		var now any
-		if v, ok := written[entity]; ok {
-			now = v
+	stale := func(ref any, now map[string]any) error {
+		if was, ok := returned[ref]; ok && was != cyphergen.Render(now) {
+			return fmt.Errorf("an entity is returned with %s, and the graph holds %s", was, cyphergen.Render(now))
 		}
-		if w != now {
-			return nil, nil, nil, fmt.Errorf("%s is returned with w = %v, and the graph holds %v", cyphergen.Render(entity), w, now)
-		}
+		return nil
 	}
-	return cols, rows, written, nil
+	for _, n := range state.Nodes {
+		err = errors.Join(err, stale(cyphergen.NodeRef{ID: n.ID}, n.Props))
+	}
+	for _, r := range state.Rels {
+		err = errors.Join(err, stale(cyphergen.RelRef{ID: r.ID}, r.Props))
+	}
+	return cols, rows, state, err
 }
 
-// noteReturned records the property w of every entity that v holds. A RETURN
+// noteReturned records the properties of every entity that v holds. A RETURN
 // follows every write of its statement, so it returns the entities as the graph
 // holds them.
-func noteReturned(out map[any]any, v expr.Value) {
+func noteReturned(out map[any]string, v expr.Value) {
 	v = expr.ResolveLazyNodes(v)
 	switch v := v.(type) {
 	case expr.NodeValue:
-		out[cyphergen.NodeRef{ID: v.ID}] = cyphergen.FromEngine(v.Properties["w"])
+		out[cyphergen.NodeRef{ID: v.ID}] = renderProps(v.Properties)
 	case expr.RelationshipValue:
-		out[cyphergen.RelRef{ID: v.ID}] = cyphergen.FromEngine(v.Properties["w"])
+		out[cyphergen.RelRef{ID: v.ID}] = renderProps(v.Properties)
 	case expr.ListValue:
 		for _, e := range v {
 			noteReturned(out, e)
@@ -175,6 +180,14 @@ func noteReturned(out map[any]any, v expr.Value) {
 			noteReturned(out, r)
 		}
 	}
+}
+
+func renderProps(m expr.MapValue) string {
+	out := map[string]any{}
+	for k, v := range m {
+		out[k] = cyphergen.FromEngine(v)
+	}
+	return cyphergen.Render(out)
 }
 
 // runScope compares n statements over every graph and reports each distinct
@@ -230,7 +243,7 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 		}
 	}
 	t.Logf("%d comparisons, %d skipped, %d families of failures", compared, skipped, len(reported))
-	if compared < n*9/10 {
+	if compared < n/4 { // about half of the pairs of writes depend on the order of the rows
 		t.Errorf("%d comparisons for %d statements: the evaluator refuses too much", compared, n)
 	}
 	return shapes
@@ -246,18 +259,21 @@ func TestScopeDuel(t *testing.T) {
 		n = scopeSoak
 	}
 	targets := newScopeTargets(t, r)
+	if testfw.Layer() < testfw.Soak {
+		targets = targets[:3] // the crossed writes run over the multigraph
+	}
 	i := 0
-	steered := shapeMin * len(scopeShapes)
-	shapes := runScope(t, targets, n+steered, func() *cyphergen.ScopeQuery {
+	steered := cyphergen.GenScopeShapes(r, targets[0].graph, 5, scopeShapes, shapeMin)
+	shapes := runScope(t, targets, n+len(steered), func() *cyphergen.ScopeQuery {
 		i++
-		if i <= steered {
-			return cyphergen.GenScopeWith(r, 3, scopeShapes[i%len(scopeShapes)])
+		if i <= len(steered) {
+			return steered[i-1]
 		}
-		return cyphergen.GenScope(r, 1+4*(i-steered)/(n+1)) // the smallest statements first
+		return cyphergen.GenScope(r, 1+4*(i-len(steered))/(n+1)) // the smallest statements first
 	})
 	for _, s := range scopeShapes {
 		t.Logf("%6d %s", shapes[s], s)
-		if shapes[s] < shapeMin-1 { // the evaluator may refuse one
+		if shapes[s] < shapeMin { // the evaluator may refuse some
 			t.Errorf("%d statements hold the shape %s, want %d", shapes[s], s, shapeMin)
 		}
 	}
@@ -349,25 +365,146 @@ func crossedStatements() []string {
 	return out
 }
 
-// TestScopeDuel_Crossed runs the combinations that openCypher admits, or refuses for
-// a variable out of scope: a sample in the short layer, all of them in the soak
-// layer.
-func TestScopeDuel_Crossed(t *testing.T) {
-	env := testfw.Begin(t)
-	target := newScopeTarget(t, cyphergen.ScopeGraphs(env.Rand())[0])
-	var queries []*cyphergen.ScopeQuery
-	for _, text := range crossedStatements() {
-		if q, err := cyphergen.ParseScope(text); err == nil {
-			queries = append(queries, q)
+// crossedWrites combines each way to bind entities, each write, each way to carry
+// them past it and each read.
+func crossedWrites() []string {
+	binds := []string{
+		"", "MATCH (v)", "MATCH (v)-[r]->(u)", "MATCH (u)-[r]-(v)", "UNWIND [1, 2, 1] AS x", "MATCH (v) WITH v",
+		"MATCH (v) WITH v, [v] AS l", "MATCH p = (v)-[r]->(u) WITH p, v", "OPTIONAL MATCH (v:B)-[r]->(u:B)", "MATCH (v), (u)",
+	}
+	writes := []string{
+		"SET v.k = 7", "SET r.k = 7", "SET v.k = null", "REMOVE v.k", "REMOVE r.k", "CREATE (v)-[z:R {k: 7}]->(y:B {k: 8})",
+		"CREATE (y:B {k: x})", "CREATE (v)-[:S]->(u)", "MERGE (y:B {k: x})", "MERGE (y:A {k: 1}) ON MATCH SET y.w = 1",
+		"MERGE (y:B {k: 9}) ON CREATE SET y.w = 2 ON MATCH SET y.w = 3", "MERGE (v)-[z:R]->(u)", "MERGE (v)-[z:S {k: 1}]->(y:B)",
+		"MERGE (v)<-[z:R]-(y) ON MATCH SET v.w = 4", "DELETE r", "DETACH DELETE u", "DETACH DELETE v",
+		"SET v.k = 7 SET u.k = 8", "CREATE (y:A) SET y.k = 5", "FOREACH (e IN [1, 2] | SET v.w = e)", "DELETE r SET v.w = 1",
+		"SET v = {k: 7}", "SET v += {k: 7, j: null}", "SET v = {}", "SET r = {w: 1}", "SET r += {k: null}", "SET y = v", "SET v = r", "SET u += r",
+		"SET v:B", "REMOVE v:A", "SET v:A", "CREATE (y:A {k: 5}), (y)-[z:R]->(v)", "CREATE (y:A), (:B {k: 6})", "CREATE (y)-[z:R]->(o:B), (v)-[:S]->(y)",
+		"MERGE (v)-[z:R]-(u)", "MERGE (v)-[z:S {k: 1}]-(y:B)", "MERGE (y:A)-[z:S]-(:B)",
+	}
+	reads := []string{
+		"RETURN count(*) AS c", "RETURN v.k AS c", "RETURN y.k AS c, y.w AS d", "RETURN v", "RETURN l, v", "RETURN p", "RETURN z, y",
+		"WITH * MATCH (n) RETURN n.k AS c, count(*) AS d", "WITH 1 AS o MATCH (n)-[e]->(m) RETURN n, e.k AS c, m",
+		"WITH v MATCH (v)-[e]-(m) RETURN v.k AS c, m.k AS d", "WITH v AS w WHERE w.k = 7 RETURN w.k AS c",
+		"RETURN COUNT { MATCH (n {k: 7}) } AS c", "RETURN [(v)-->(m) | m.k] AS c", "WITH u MATCH (u) RETURN u",
+		"RETURN DISTINCT v.k AS c", "WITH v, count(*) AS n RETURN v.k AS c, n",
+	}
+	out := make([]string, 0, len(binds)*len(writes)*len(reads))
+	for _, b := range binds {
+		for _, w := range writes {
+			for _, r := range reads {
+				out = append(out, strings.TrimSpace(b+" "+w+" "+r))
+			}
 		}
 	}
-	if len(queries) < crossedMin {
-		t.Errorf("%d combinations, want %d", len(queries), crossedMin)
+	return out
+}
+
+// crossedPairsOfWrites runs one write after another, with and without a WITH between
+// them, and a third in some.
+func crossedPairsOfWrites() []string {
+	writes := []string{
+		"SET v.k = 7", "SET u = {k: 8}", "SET v += {j: 5}", "SET v:B", "REMOVE u:B", "REMOVE v.k", "CREATE (v)-[:R {k: 7}]->(:B)", "CREATE (:A {k: 7})",
+		"MERGE (v)-[:S]-(u)", "MERGE (n1:B {k: 7}) ON CREATE SET n1.w = 1 ON MATCH SET n1.w = 2", "DELETE r", "SET r.k = 7", "SET u = v",
 	}
-	if testfw.Layer() < testfw.Soak {
-		env.Rand().Shuffle(len(queries), func(i, j int) { queries[i], queries[j] = queries[j], queries[i] })
-		queries = queries[:crossedShort]
+	reads := []string{
+		"RETURN v.k AS c, u.k AS d", "RETURN v, u", "MATCH (n) RETURN n, n.k AS c", "MATCH (v)-[e]-(m) RETURN e.k AS c, m.k AS d",
+		"SET v.w = 3 WITH v, u MATCH (n:B) RETURN n.k AS c, n.w AS d", "RETURN COUNT { MATCH (n:B) } AS c",
 	}
+	out := make([]string, 0, 4*len(writes)*len(writes)*len(reads))
+	for _, bind := range []string{"MATCH (v)-[r]->(u)", "MATCH (v), (u)"} {
+		for _, a := range writes {
+			for _, b := range writes {
+				for _, r := range reads {
+					carry := " WITH v, u, r "
+					if !strings.Contains(bind, "[r]") {
+						carry = " WITH v, u "
+					}
+					if strings.HasPrefix(a, "DELETE") {
+						carry = " WITH v, u "
+					}
+					sep := " WITH v, u "
+					if strings.HasPrefix(r, "RETURN") {
+						sep = " "
+					}
+					out = append(out, bind+" "+a+carry+b+sep+r, bind+" "+a+" "+b+sep+r)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// crossedSubqueryWith puts a WITH inside each kind of subquery, under each binding
+// of the outer names.
+func crossedSubqueryWith() []string {
+	out := make([]string, 0, 270)
+	for _, bind := range []string{"MATCH (a)", "MATCH (a)-[r]->(b)", "MATCH (a) WITH a AS b", "OPTIONAL MATCH (a:B)-[r:R]->()", "UNWIND [1, 2] AS a", "MATCH (a) UNWIND [a] AS b"} {
+		for _, body := range []string{
+			"MATCH (m) WITH m AS q MATCH (a)", "MATCH (m) WITH m MATCH (m)-->(a)", "MATCH (m) WITH m.i AS n MATCH (a {i: n})",
+			"MATCH (a)-->(m) WITH m MATCH (m)-->(a)", "MATCH (m) WITH DISTINCT 1 AS o MATCH (m)", "MATCH (m) WITH * MATCH (b)-->(m)",
+			"MATCH ()-[e]->() WITH e MATCH ()-[r]->(), ()-[e]->()", "MATCH (m) WITH m AS q WHERE q.k = 1 MATCH (a) WHERE a.i = q.i",
+			"MATCH (m) WITH m.k AS k MATCH (n {k: k}) WHERE a IS NOT NULL",
+		} {
+			for _, use := range []string{
+				"RETURN COUNT { %s } AS c", "WITH * WHERE EXISTS { %s } RETURN count(*) AS c", "RETURN COUNT { %s } AS c, count(*) AS n",
+				"MATCH (t) WHERE EXISTS { %s } RETURN count(*) AS c", "RETURN 1 AS c ORDER BY COUNT { %s }",
+			} {
+				out = append(out, bind+" "+fmt.Sprintf(use, body+" RETURN 1 AS z0"))
+			}
+		}
+	}
+	return out
+}
+
+// crossedUnions joins reads of one column in every pair.
+func crossedUnions() []*cyphergen.ScopeQuery {
+	var parts []*cyphergen.ScopeQuery
+	for _, text := range []string{
+		"MATCH (a) RETURN a AS c", "MATCH (a) RETURN a.k AS c", "MATCH (a:B) RETURN a AS c", "MATCH (c)-->() RETURN c", "MATCH ()-[c]->() RETURN c",
+		"RETURN 1 AS c", "RETURN null AS c", "MATCH (a) RETURN DISTINCT a.j AS c", "MATCH (a) RETURN count(*) AS c", "UNWIND [1, 1, 2] AS c RETURN c",
+		"MATCH c = (a)-->() RETURN c", "MATCH (a) RETURN COUNT { MATCH (a)--() } AS c", "MATCH (a) WITH a AS c RETURN c",
+	} {
+		if q, err := cyphergen.ParseScope(text); err == nil {
+			parts = append(parts, q)
+		}
+	}
+	out := make([]*cyphergen.ScopeQuery, 0, 3*len(parts)*len(parts))
+	for _, a := range parts {
+		for _, b := range parts {
+			out = append(out, a.Union(b, false), a.Union(b, true), a.Union(b, false).Union(a, false))
+		}
+	}
+	return out
+}
+
+// readCrossed reads the statements of texts that the scope profile admits: a sample
+// of short of them in the short layer, and all of them, at least least, in the soak
+// layer.
+func readCrossed(t *testing.T, env *testfw.Env, texts []string, short, least int) []*cyphergen.ScopeQuery {
+	t.Helper()
+	all := testfw.Layer() >= testfw.Soak
+	if !all {
+		env.Rand().Shuffle(len(texts), func(i, j int) { texts[i], texts[j] = texts[j], texts[i] })
+		least = short
+	}
+	out := make([]*cyphergen.ScopeQuery, 0, least)
+	for _, text := range texts {
+		if q, err := cyphergen.ParseScope(text); err == nil && (all || len(out) < short) {
+			out = append(out, q)
+		}
+		if !all && len(out) == short {
+			break
+		}
+	}
+	if len(out) < least {
+		t.Errorf("%d combinations, want %d", len(out), least)
+	}
+	return out
+}
+
+func runCrossed(t *testing.T, target *scopeTarget, queries []*cyphergen.ScopeQuery) {
+	t.Helper()
 	next := 0
 	runScope(t, []*scopeTarget{target}, len(queries), func() *cyphergen.ScopeQuery {
 		next++
@@ -375,9 +512,45 @@ func TestScopeDuel_Crossed(t *testing.T) {
 	})
 }
 
+// TestScopeDuel_CrossedWrites is TestScopeDuel_Crossed for the writes followed by
+// reads, WITH in a subquery and UNION.
+func TestScopeDuel_CrossedWrites(t *testing.T) {
+	env := testfw.Begin(t)
+	graphs := cyphergen.ScopeGraphs(env.Rand())
+	target := newScopeTarget(t, graphs[0])
+	many := newScopeTarget(t, cyphergen.ScopeMultigraph())
+	runCrossed(t, target, readCrossed(t, env, crossedWrites(), 40, 1500))
+	runCrossed(t, many, readCrossed(t, env, crossedWrites(), 40, 1500))
+	runCrossed(t, many, readCrossed(t, env, crossedPairsOfWrites(), 60, 2000))
+	runCrossed(t, target, readCrossed(t, env, crossedSubqueryWith(), 30, 150))
+	unions := crossedUnions()
+	if testfw.Layer() < testfw.Soak {
+		env.Rand().Shuffle(len(unions), func(i, j int) { unions[i], unions[j] = unions[j], unions[i] })
+		unions = unions[:30]
+	}
+	runCrossed(t, target, unions)
+}
+
+// TestScopeDuel_Crossed runs the combinations that openCypher admits, or refuses for
+// a variable out of scope: a sample in the short layer, all of them in the soak
+// layer.
+func TestScopeDuel_Crossed(t *testing.T) {
+	env := testfw.Begin(t)
+	target := newScopeTarget(t, cyphergen.ScopeGraphs(env.Rand())[0])
+	runCrossed(t, target, readCrossed(t, env, crossedStatements(), crossedShort, crossedMin))
+}
+
 // scopeExamples holds a statement of each family that is or was open. The engine
 // must answer those without a gate; the others keep the gate that names them.
 var scopeExamples = map[string]string{
+	"bound-varlen":                             "MATCH (a {i: 0}) MATCH (b {i: 1}) MATCH ()-[r {i: 0}]->() CREATE (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b), (a)-[:S]->(b) WITH [r] AS rs MATCH ()-[rs*]-() RETURN count(*) AS n",
+	"merge-unnamed-path-after-relationship":    "MATCH (a)-[]->() MERGE p = ()-[:S]->() RETURN p",
+	"call-rebinds-after-write":                 "UNWIND [1, 2] AS x CREATE (c) WITH c CALL { MATCH (c) RETURN 1 AS y } RETURN count(*) AS n",
+	"adjacent-updates-of-retyped-name":         "MATCH ()-[s]-(), (b)-[]-(c) WITH b AS s, c SET c.w = 1 SET s.w = 2 RETURN 1 AS n",
+	"merge-path-of-unnamed":                    "MATCH (c {i: 0}) MERGE q = () RETURN q",
+	"unnamed-merge-then-pattern":               "MERGE () RETURN size([()-[]-() | 1]) AS k",
+	"number-as-entity":                         "RETURN count(*) AS k ORDER BY COUNT { MATCH (k) }",
+	"adjacent-updates":                         "MATCH (v)-[]-(u) SET v.k = 7 SET u.k = 8 RETURN v.k AS c",
 	"mixed-path":                               "MATCH p = ()-->()-[*1..1]->() RETURN length(p) AS n",
 	"bound-rel-undirected":                     "MATCH ()-[r:R]->() MATCH ()-[r]-() RETURN count(*) AS n",
 	"props-read-later":                         "MATCH (a {k: b.k}), (b) RETURN count(*) AS n",

@@ -1,8 +1,8 @@
 package cyphergen
 
 import (
+	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -12,13 +12,13 @@ import (
 // ScopeRunner runs statements on an engine that holds one ScopeGraph and
 // converts the answers to the evaluator's domain.
 type ScopeRunner interface {
-	// RunScope runs q. For a statement that writes, it returns the property w of
-	// every node and relationship that has one afterwards, and undoes the writes.
-	RunScope(q *ScopeQuery) (cols []string, rows [][]any, written map[any]int64, err error)
+	// RunScope runs q. For a statement that writes, it returns the graph as it is
+	// afterwards, and undoes the writes.
+	RunScope(q *ScopeQuery) (cols []string, rows [][]any, state *ScopeGraph, err error)
 }
 
 // ScopeFailure is a disagreement with the evaluator. Kind is accepted, error, rows
-// or writes.
+// or graph.
 type ScopeFailure struct{ Kind, Got, Want string }
 
 // CompareScope runs q on r and compares the answer with the evaluator's over g.
@@ -32,26 +32,43 @@ func CompareScope(q *ScopeQuery, g *ScopeGraph, r ScopeRunner) (fail *ScopeFailu
 		return nil, false
 	}
 	want, err := q.Eval(g)
+	if errors.Is(err, errScopeFails) {
+		if _, rows, _, gerr := r.RunScope(q); gerr == nil {
+			if shapes, _, _ := q.check(); shapes["number-as-entity"] && len(rows) == 0 {
+				return nil, true // the engine need not have reached the number
+			}
+			return &ScopeFailure{Kind: "accepted", Got: fmt.Sprintf("accepted, %d rows", len(rows)), Want: "an error: " + err.Error()}, false
+		}
+		return nil, false
+	}
 	if err != nil {
 		return nil, true
 	}
-	cols, rows, written, err := r.RunScope(q)
-	return want.Judge(cols, rows, written, err), false
+	cols, rows, state, err := r.RunScope(q)
+	return want.Judge(cols, rows, state, err), false
 }
 
 // Judge compares an engine's answer with w, and returns nil when they agree.
-func (w *ScopeResult) Judge(cols []string, rows [][]any, written map[any]int64, err error) *ScopeFailure {
+func (w *ScopeResult) Judge(cols []string, rows [][]any, state *ScopeGraph, err error) *ScopeFailure {
 	if err != nil {
 		return &ScopeFailure{Kind: "error", Got: err.Error(), Want: renderScopeRows(w.Rows.Data)}
 	}
 	if w.Star {
 		cols, rows = sortColumns(cols, rows)
 	}
-	if err := CompareRows(&w.Rows, cols, rows); err != nil {
-		return &ScopeFailure{Kind: "rows", Got: renderScopeRows(rows), Want: renderScopeRows(w.Rows.Data)}
+	want := w.Rows
+	var left, right []string
+	if w.Final != nil && state != nil {
+		names, content := nameEntities(w.Before, w.Final)
+		want.Data, left = names.renameRows(want.Data), content
+		names, content = nameEntities(w.Before, state)
+		rows, right = names.renameRows(rows), content
 	}
-	if !maps.Equal(written, w.Written) {
-		return &ScopeFailure{Kind: "writes", Got: fmt.Sprint("w = ", written), Want: fmt.Sprint("w = ", w.Written)}
+	if err := CompareRows(&want, cols, rows); err != nil {
+		return &ScopeFailure{Kind: "rows", Got: renderScopeRows(rows), Want: renderScopeRows(want.Data)}
+	}
+	if !slices.Equal(left, right) {
+		return &ScopeFailure{Kind: "graph", Got: strings.Join(difference(right, left), "; "), Want: strings.Join(difference(left, right), "; ")}
 	}
 	return nil
 }
@@ -86,4 +103,17 @@ func renderScopeRows(rows [][]any) string {
 		parts = append(parts, renderRow(r))
 	}
 	return "{" + strings.Join(parts, "; ") + "}"
+}
+
+// difference returns the elements of the sorted list a that b does not hold.
+func difference(a, b []string) []string {
+	var out []string
+	for _, x := range a {
+		if i, ok := slices.BinarySearch(b, x); ok {
+			b = slices.Delete(slices.Clone(b), i, i+1)
+			continue
+		}
+		out = append(out, x)
+	}
+	return out
 }

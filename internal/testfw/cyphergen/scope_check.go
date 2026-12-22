@@ -2,6 +2,7 @@ package cyphergen
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -46,10 +47,12 @@ type scopeChecker struct {
 	ever      scopeVars       // every name the statement has bound, with its last type
 	unwound   map[string]bool // entities bound by UNWIND
 	compAlias map[string]bool // aliases of items that hold a pattern comprehension
+	gone      map[string]bool // variables that hold a deleted entity
+	keep      scopeVars       // in a subquery, the outer variables, which a WITH leaves in scope
 }
 
 func newScopeChecker() *scopeChecker {
-	return &scopeChecker{shapes: map[string]bool{}, nullable: map[string]bool{}, ever: scopeVars{}, unwound: map[string]bool{}, compAlias: map[string]bool{}}
+	return &scopeChecker{shapes: map[string]bool{}, nullable: map[string]bool{}, ever: scopeVars{}, unwound: map[string]bool{}, compAlias: map[string]bool{}, gone: map[string]bool{}}
 }
 
 func (c *scopeChecker) bad() scopeType {
@@ -77,6 +80,9 @@ func (q *ScopeQuery) check() (shapes map[string]bool, undefined, ok bool) {
 		return nil, false, false
 	}
 	c.clauses(q.clauses, scopeVars{})
+	if len(q.union) > 0 && !c.ill {
+		c.checkUnion(q)
+	}
 	return c.shapes, c.undefined, !c.ill
 }
 
@@ -108,8 +114,16 @@ func (q *ScopeQuery) Skeleton() string {
 			parts = append(parts, "UNWIND")
 		case *cCall:
 			parts = append(parts, "CALL")
-		case *cSet:
+		case *cSet, *cSetMap, *cLabel:
 			parts = append(parts, "SET")
+		case *cCreate:
+			parts = append(parts, "CREATE")
+		case *cMerge:
+			parts = append(parts, "MERGE")
+		case *cRemove:
+			parts = append(parts, "REMOVE")
+		case *cDelete:
+			parts = append(parts, "DELETE")
 		case *cForeach:
 			parts = append(parts, "FOREACH")
 		case *cProj:
@@ -133,6 +147,9 @@ func (q *ScopeQuery) Skeleton() string {
 			}
 			parts = append(parts, name)
 		}
+	}
+	if len(q.union) > 0 {
+		parts = append(parts, "UNION")
 	}
 	return strings.Join(parts, " ") + " [" + strings.Join(q.Shapes(), ",") + "]"
 }
@@ -158,6 +175,7 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 	vars := maps.Clone(in)
 	dropped := map[string]bool{}
 	optional, updated := false, false
+	var wrote []string // the kinds of updating clauses so far
 	for i, cl := range cs {
 		maps.Copy(c.ever, vars)
 		if updated && !isUpdate(cl) {
@@ -166,25 +184,14 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 			}
 		}
 		updated = isUpdate(cl)
+		if _, reads := cl.(*cMatch); reads {
+			for _, kind := range wrote {
+				c.tag("match-after-" + kind)
+			}
+		}
 		switch cl := cl.(type) {
 		case *cMatch:
-			before := maps.Clone(vars)
-			vars = c.pattern(cl.paths, vars, false)
-			for v := range vars {
-				if _, had := before[v]; !had {
-					if dropped[v] {
-						c.tag("rebind-dropped")
-						if optional {
-							c.tag("rebind-dropped-after-optional")
-						}
-						delete(dropped, v)
-					}
-					delete(c.nullable, v)
-					if cl.optional {
-						c.nullable[v] = true
-					}
-				}
-			}
+			vars = c.matchClause(cl, vars, dropped, optional)
 			c.predicate(cl.where, vars, vars)
 			optional = optional || cl.optional
 		case *cUnwind:
@@ -200,7 +207,30 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 			if cl.ret != (i == len(cs)-1) {
 				c.bad()
 			}
+			if len(c.gone) > 0 && cl.star {
+				c.bad()
+			}
 			next := c.projection(cl, vars)
+			if c.keep != nil && !cl.ret {
+				c.tag("with-in-subquery")
+				if slices.ContainsFunc(cl.items, func(it scopeItem) bool { return c.gone[it.alias] }) {
+					c.bad() // the name of a deleted entity is still in scope
+				}
+				for v, t := range next {
+					if _, outer := c.keep[v]; outer && !cl.star && (t != c.keep[v] || !slices.ContainsFunc(cl.items, func(it scopeItem) bool { return it.alias == v && it.x == scopeExpr(xVar(v)) })) {
+						c.bad() // openCypher does not say what an alias of an outer name does
+					}
+				}
+				// Whether the outer variables group an aggregation, so that no row gives no
+				// row, is open: openCypher has no such subquery and Neo4j says yes.
+				if cl.aggregates() || len(cl.order) > 0 || cl.where != nil && (cl.distinct || cl.aggregates()) {
+					c.bad()
+				}
+				maps.Copy(next, c.keep)
+			}
+			if c.inner == 0 {
+				c.gone = map[string]bool{}
+			}
 			for v := range vars {
 				if _, kept := next[v]; !kept {
 					dropped[v] = true
@@ -209,55 +239,15 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 			}
 			vars = next
 		case *cCall:
-			inner := scopeVars{}
-			for _, v := range cl.imports {
-				t, ok := vars[v]
-				if !ok {
-					c.bad()
-				}
-				inner[v] = t
+			c.callClause(cl, vars)
+		case *cCreate, *cMerge, *cSet, *cRemove, *cDelete, *cSetMap, *cLabel:
+			vars = c.updating(cl, vars)
+			wrote = append(wrote, c.wrote(cl))
+			if len(wrote) > 2 {
+				c.tag("three-updates")
 			}
-			c.inner++
-			out := c.clauses(cl.body, inner)
-			c.inner--
-			for _, v := range clauseBindings(cl.body) {
-				if _, outer := vars[v]; outer && !slices.Contains(cl.imports, v) {
-					c.tag("call-reuses-name")
-				}
-			}
-			if p, ok := cl.body[len(cl.body)-1].(*cProj); !ok || !p.ret || p.star {
-				c.bad()
-			}
-			for v, t := range out {
-				if _, had := vars[v]; had {
-					c.bad()
-				}
-				vars[v] = t
-			}
-			c.tag("call-subquery")
-		case *cSet:
-			c.set(cl, vars)
 		case *cForeach:
-			was := c.undefined
-			t := elemOf[c.expr(cl.list, vars)]
-			if c.undefined && !was {
-				c.tag("undefined-in-foreach-list")
-			}
-			if t == tyAny || len(cl.sets) == 0 {
-				c.bad()
-			}
-			inner := maps.Clone(vars)
-			if _, shadows := inner[cl.v]; shadows {
-				c.tag("foreach-shadows")
-				if inner[cl.v] == tyPath || inner[cl.v] == tyRel {
-					c.tag("foreach-shadows-path-or-relationship")
-				}
-			}
-			inner[cl.v] = t
-			for _, s := range cl.sets {
-				c.set(s, inner)
-			}
-			c.tag("foreach")
+			c.foreachClause(cl, vars)
 		}
 	}
 	if updated {
@@ -266,10 +256,94 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 	return vars
 }
 
-func (c *scopeChecker) set(s *cSet, vars scopeVars) {
-	if t := c.expr(xVar(s.v), vars); t != tyNode && t != tyRel || s.key != "w" || c.expr(s.x, vars) != tyInt || strings.Contains(exprText(s.x), ".w") {
+// callClause checks CALL { } and adds the columns it returns to vars.
+func (c *scopeChecker) callClause(cl *cCall, vars scopeVars) {
+	inner := scopeVars{}
+	for _, v := range cl.imports {
+		t, ok := vars[v]
+		if !ok {
+			c.bad()
+		}
+		inner[v] = t
+	}
+	c.inner++
+	keep := c.keep
+	c.keep = nil
+	out := c.clauses(cl.body, inner)
+	c.keep = keep
+	c.inner--
+	for _, v := range clauseBindings(cl.body) {
+		if _, outer := vars[v]; outer && !slices.Contains(cl.imports, v) {
+			c.tag("call-reuses-name")
+		}
+	}
+	if p, ok := cl.body[len(cl.body)-1].(*cProj); !ok || !p.ret || p.star {
 		c.bad()
 	}
+	for v, t := range out {
+		if _, had := vars[v]; had {
+			c.bad()
+		}
+		vars[v] = t
+	}
+	c.tag("call-subquery")
+}
+
+func (c *scopeChecker) foreachClause(cl *cForeach, vars scopeVars) {
+	was := c.undefined
+	t := elemOf[c.expr(cl.list, vars)]
+	if c.undefined && !was {
+		c.tag("undefined-in-foreach-list")
+	}
+	if t == tyAny || len(cl.sets) == 0 {
+		c.bad()
+	}
+	inner := maps.Clone(vars)
+	if _, shadows := inner[cl.v]; shadows {
+		c.tag("foreach-shadows")
+		if inner[cl.v] == tyPath || inner[cl.v] == tyRel {
+			c.tag("foreach-shadows-path-or-relationship")
+		}
+	}
+	inner[cl.v] = t
+	for _, s := range cl.sets {
+		c.set(s, inner)
+	}
+	c.tag("foreach")
+}
+
+// matchClause checks the pattern of a MATCH and returns vars with the variables it
+// binds.
+func (c *scopeChecker) matchClause(cl *cMatch, vars scopeVars, dropped map[string]bool, optional bool) scopeVars {
+	before := maps.Clone(vars)
+	vars = c.pattern(cl.paths, vars, false)
+	for v := range vars {
+		if _, had := before[v]; !had {
+			if dropped[v] {
+				c.tag("rebind-dropped")
+				if optional {
+					c.tag("rebind-dropped-after-optional")
+				}
+				delete(dropped, v)
+			}
+			delete(c.nullable, v)
+			if cl.optional {
+				c.nullable[v] = true
+			}
+		}
+	}
+	return vars
+}
+
+func (c *scopeChecker) set(s *cSet, vars scopeVars) {
+	t := c.expr(xVar(s.v), vars)
+	if t != tyNode && t != tyRel || !slices.Contains([]string{"k", "j", "w"}, s.key) || c.expr(s.x, vars) != tyInt || strings.Contains(exprText(s.x), "."+s.key) {
+		c.bad()
+	}
+}
+
+func (c *scopeChecker) wrote(cl scopeClause) string {
+	return strings.ToLower(strings.TrimPrefix(fmt.Sprintf("%T", cl), "*cyphergen.c"))
 }
 
 // clauseBindings returns the pattern variables cs binds.
@@ -306,12 +380,17 @@ func (c *scopeChecker) pattern(paths []*scopePath, outer scopeVars, closed bool)
 		if v == "" {
 			return
 		}
+		if c.gone[v] {
+			c.bad()
+		}
 		have, ok := vars[v]
 		switch {
 		case !ok && closed:
 			c.bad()
 		case !ok:
 			vars[v] = t
+		case have == tyInt && (t == tyNode || t == tyRel):
+			c.tag("number-as-entity")
 		case have != t:
 			c.bad()
 		default:
@@ -548,6 +627,12 @@ func (c *scopeChecker) projection(p *cProj, vars scopeVars) scopeVars {
 			c.bad()
 		}
 		walkExpr(s.x, func(x scopeExpr) {
+			if p.respells(x, vars) {
+				// Is it the projected column, or the expression over the new
+				// variable? openCypher 9 says "only the new variables are
+				// available"; Neo4j and GoGraph read the column.
+				c.bad()
+			}
 			if sub, ok := x.(*xSub); ok {
 				c.tag("subquery-in-order-by")
 				for _, v := range clauseBindings(sub.body) {
@@ -628,6 +713,21 @@ func (c *scopeChecker) aliases(p *cProj, vars, next scopeVars, aggregates bool) 
 	}
 }
 
+// respells reports whether x is spelt like an item of p that reads a variable which
+// an alias of p replaces.
+func (p *cProj) respells(x scopeExpr, vars scopeVars) bool {
+	replaced := func(v string) bool {
+		_, had := vars[v]
+		return had && slices.ContainsFunc(p.items, func(it scopeItem) bool { return it.alias == v && it.x != scopeExpr(xVar(v)) })
+	}
+	if _, bare := x.(xVar); bare {
+		return false
+	}
+	return slices.ContainsFunc(p.items, func(it scopeItem) bool {
+		return exprText(it.x) == exprText(x) && slices.ContainsFunc(names(x), replaced)
+	})
+}
+
 func (c *scopeChecker) aggregate(a *xAgg, vars scopeVars) scopeType {
 	if a.arg == nil {
 		if a.name != "count" || a.distinct {
@@ -660,12 +760,18 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 	case xNull:
 		return tyAny
 	case xVar:
+		if c.gone[string(x)] {
+			return c.bad()
+		}
 		t, ok := vars[string(x)]
 		if !ok {
 			c.undefined = true
 		}
 		return t
 	case xProp:
+		if c.gone[x.v] {
+			return c.bad()
+		}
 		t, ok := vars[x.v]
 		if !ok {
 			c.undefined = true
@@ -676,6 +782,9 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 		}
 		return tyInt
 	case xLabel:
+		if c.gone[x.v] {
+			return c.bad()
+		}
 		if t, ok := vars[x.v]; !ok {
 			c.undefined = true
 		} else if t != tyNode {
@@ -741,8 +850,9 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 		if len(x.body) == 0 {
 			return c.bad()
 		}
-		for _, cl := range x.body {
-			if _, ok := cl.(*cMatch); !ok {
+		for i, cl := range x.body {
+			_, isMatch := cl.(*cMatch)
+			if p, ok := cl.(*cProj); !isMatch && (!ok || p.ret || i == 0 || i == len(x.body)-1) {
 				return c.bad()
 			}
 		}
@@ -753,7 +863,10 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 			}
 		}
 		c.inner++
+		keep := c.keep
+		c.keep = vars
 		c.clauses(x.body, vars)
+		c.keep = keep
 		c.inner--
 		if x.kind == "EXISTS" {
 			c.tag("exists-subquery")

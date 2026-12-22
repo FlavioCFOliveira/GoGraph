@@ -50,10 +50,8 @@ type Report struct {
 }
 
 const (
-	readNodes = "MATCH (n%s) WHERE n.w IS NOT NULL RETURN n, n.w"
-	readRels  = "MATCH (%s)-[r]->() WHERE r.w IS NOT NULL RETURN r, r.w"
-	idNodes   = "MATCH (n%s) RETURN n.i, id(n)"
-	idRels    = "MATCH (%s)-[r]->() RETURN r.i, id(r)"
+	idNodes = "MATCH (n%s) RETURN n.i, id(n)"
+	idRels  = "MATCH (%s)-[r]->() RETURN r.i, id(r)"
 )
 
 type runner func(text string) (cols []string, rows [][]any, err error)
@@ -81,18 +79,11 @@ func setIDs(g *cyphergen.ScopeGraph, label string, run runner) error {
 	return nil
 }
 
-func written(label string, run runner) (map[any]int64, error) {
-	out := map[any]int64{}
-	for _, q := range []string{readNodes, readRels} {
-		_, rows, err := run(fmt.Sprintf(q, label))
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[r[0]], _ = r[1].(int64)
-		}
-	}
-	return out, nil
+func state(label string, run runner) (*cyphergen.ScopeGraph, error) {
+	return cyphergen.ReadScopeState(label, func(text string) ([][]any, error) {
+		_, rows, err := run(text)
+		return rows, err
+	})
 }
 
 // goGraph is an in-memory GoGraph engine over one graph.
@@ -114,7 +105,7 @@ func drainGoGraph(res *cypher.Result, err error) ([]string, [][]any, error) {
 }
 
 // RunScope implements [cyphergen.ScopeRunner].
-func (g goGraph) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, w map[any]int64, err error) {
+func (g goGraph) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, g2 *cyphergen.ScopeGraph, err error) {
 	ctx := context.Background()
 	if !q.Writes() {
 		cols, rows, err = drainGoGraph(g.eng.RunAny(ctx, q.String(), nil))
@@ -129,8 +120,8 @@ func (g goGraph) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any,
 	if cols, rows, err = run(q.String()); err != nil {
 		return nil, nil, nil, err
 	}
-	w, err = written("", run)
-	return cols, rows, w, err
+	g2, err = state("", run)
+	return cols, rows, g2, err
 }
 
 // neo is a Neo4j server; the graph it is asked about carries label.
@@ -206,16 +197,16 @@ func (n neo) tx(commit bool, f func(runner) error) error {
 }
 
 // RunScope implements [cyphergen.ScopeRunner].
-func (n neo) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, w map[any]int64, err error) {
+func (n neo) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, g2 *cyphergen.ScopeGraph, err error) {
 	err = n.tx(false, func(run runner) error {
 		var err error
 		if cols, rows, err = run(q.LabelledString(n.label)); err != nil || !q.Writes() {
 			return err
 		}
-		w, err = written(":"+n.label, run)
+		g2, err = state(n.label, run)
 		return err
 	})
-	return cols, rows, w, err
+	return cols, rows, g2, err
 }
 
 func (n neo) remove() error {

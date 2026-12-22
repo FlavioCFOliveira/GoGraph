@@ -1,6 +1,7 @@
 package cyphergen
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -23,6 +24,12 @@ type scopeGen struct {
 // its RETURN.
 func GenScope(r *rand.Rand, size int) *ScopeQuery {
 	for {
+		if r.IntN(100) < 6 {
+			if q := genUnion(r); q.valid() {
+				return q
+			}
+			continue
+		}
 		g := &scopeGen{r: r, vars: scopeVars{}}
 		q := &ScopeQuery{}
 		for i := range 1 + r.IntN(size) {
@@ -39,17 +46,46 @@ func GenScope(r *rand.Rand, size int) *ScopeQuery {
 	}
 }
 
-// GenScopeWith is GenScope for a statement that holds shape, or, when a bounded
-// search draws none, any statement.
-func GenScopeWith(r *rand.Rand, size int, shape string) *ScopeQuery {
-	const tries = 3000
-	for range tries {
+// GenScopeShapes draws statements that the evaluator decides over g until each of
+// shapes is held by at least each of them, or a bounded search ends, and returns
+// those that a shape needed.
+func GenScopeShapes(r *rand.Rand, g *ScopeGraph, size int, shapes []string, each int) []*ScopeQuery {
+	const tries = 30000
+	lack := map[string]int{}
+	for _, s := range shapes {
+		lack[s] = each
+	}
+	var out []*ScopeQuery
+	for i := 0; i < tries && len(lack) > 0; i++ {
 		q := GenScope(r, size)
-		if shapes, undefined, _ := q.check(); shapes[shape] || undefined && shape == "undefined-variable" {
-			return q
+		held := q.Shapes()
+		if !slices.ContainsFunc(held, func(s string) bool { return lack[s] > 0 }) || !q.decided(g) {
+			continue
+		}
+		out = append(out, q)
+		for _, s := range held {
+			if n, ok := lack[s]; ok {
+				if lack[s] = n - 1; n == 1 {
+					delete(lack, s)
+				}
+			}
 		}
 	}
-	return GenScope(r, size)
+	return out
+}
+
+// decided reports whether openCypher fixes the outcome of the statement over g.
+func (q *ScopeQuery) decided(g *ScopeGraph) bool {
+	if q.Undefined() {
+		return true
+	}
+	_, err := q.Eval(g)
+	return err == nil || errors.Is(err, errScopeFails)
+}
+
+func (q *ScopeQuery) valid() bool {
+	_, _, ok := q.check()
+	return ok
 }
 
 func (g *scopeGen) chance(percent int) bool { return g.r.IntN(100) < percent }
@@ -94,6 +130,11 @@ func (g *scopeGen) inner() *scopeGen {
 
 func (g *scopeGen) clause(first bool, before []scopeClause) []scopeClause {
 	updated := len(before) > 0 && isUpdate(before[len(before)-1])
+	if updated && g.chance(12) || !updated && g.wrote && !first && g.chance(35) {
+		if c := g.update(); c != nil {
+			return []scopeClause{c}
+		}
+	}
 	if !first && len(g.dropped) > 0 && g.chance(30) {
 		if p, ok := before[len(before)-1].(*cProj); ok && p != nil {
 			return []scopeClause{g.match(true, true), g.match(false, true)}
@@ -102,18 +143,18 @@ func (g *scopeGen) clause(first bool, before []scopeClause) []scopeClause {
 	switch n := g.r.IntN(100); {
 	case updated, !first && n < 36:
 		return []scopeClause{g.projection(false)}
-	case !first && n < 46:
-		if c := g.foreach(); c != nil {
+	case !first && n < 50, first && n < 8:
+		if c := g.update(); c != nil {
 			g.wrote = true
 			return []scopeClause{c}
 		}
-	case n < 54:
+	case n < 58:
 		if x, t := g.list(); x != nil {
 			c := &cUnwind{x: x, v: g.fresh(elemOf[t])}
 			g.vars[c.v] = elemOf[t]
 			return []scopeClause{c}
 		}
-	case !first && n < 64:
+	case !first && n < 67:
 		return []scopeClause{g.call()}
 	}
 	return []scopeClause{g.match(g.chance(30), true)}
@@ -143,7 +184,9 @@ func (g *scopeGen) path(used map[string]bool, open bool, maxHops int) *scopePath
 			p.nodes = append(p.nodes, n)
 			return
 		}
-		if bound := g.named(tyNode); len(bound) > 0 && g.chance(45) {
+		if ints := g.named(tyInt); len(ints) > 0 && g.chance(1) {
+			n.v = pickOf(g.r, ints...) // a number is not a node
+		} else if bound := g.named(tyNode); len(bound) > 0 && g.chance(45) {
 			n.v = pickOf(g.r, bound...)
 		} else if open && g.chance(65) {
 			n.v = g.fresh(tyNode)
@@ -282,6 +325,8 @@ func (g *scopeGen) body() []scopeClause {
 	in := g.inner()
 	out := []scopeClause{in.match(false, true)}
 	if g.chance(20) {
+		out = append(out, in.innerWith(g.vars), in.match(false, true))
+	} else if g.chance(20) {
 		out = append(out, in.match(false, true))
 	}
 	return out
@@ -616,7 +661,8 @@ func ScopeJoinGraph(n int) *ScopeGraph {
 }
 
 // ScopeGraphs returns small graphs, the smallest first: two nodes joined both ways,
-// a ring, and one drawn from r with a self-loop and parallel relationships.
+// a ring, one drawn from r with a self-loop and parallel relationships, and
+// ScopeMultigraph.
 func ScopeGraphs(r *rand.Rand) []*ScopeGraph {
 	two := &ScopeGraph{
 		Nodes: []ScopeGraphNode{{Label: "A", Props: map[string]any{"i": int64(0), "k": int64(1)}}, {Label: "B", Props: map[string]any{"i": int64(1), "k": int64(2), "j": int64(1)}}},
@@ -647,7 +693,25 @@ func ScopeGraphs(r *rand.Rand) []*ScopeGraph {
 	for i, ends := range [][2]int{{0, 0}, {1, 2}, {1, 2}, {r.IntN(n), r.IntN(n)}, {r.IntN(n), r.IntN(n)}} {
 		some.Rels = append(some.Rels, ScopeGraphRel{Src: ends[0], Dst: ends[1], Type: pickOf(r, "R", "S"), Props: props(i)})
 	}
-	return []*ScopeGraph{two, ring, some}
+	return []*ScopeGraph{two, ring, some, ScopeMultigraph()}
+}
+
+// ScopeMultigraph returns five nodes with two self-loops, relationships in parallel
+// both ways, and a node without any.
+func ScopeMultigraph() *ScopeGraph {
+	g := &ScopeGraph{}
+	for i, label := range []string{"A", "B", "A", "A:B", "B"} {
+		p := map[string]any{"i": int64(i), "k": int64(i%3 + 1)}
+		if i%2 == 0 {
+			p["j"] = int64(2)
+		}
+		g.Nodes = append(g.Nodes, ScopeGraphNode{Label: label, Props: p})
+	}
+	for i, r := range []ScopeGraphRel{{Src: 0, Dst: 0, Type: "R"}, {Src: 0, Dst: 1, Type: "R"}, {Src: 0, Dst: 1, Type: "R"}, {Src: 1, Dst: 0, Type: "S"}, {Src: 1, Dst: 2, Type: "S"}, {Src: 2, Dst: 2, Type: "S"}, {Src: 2, Dst: 3, Type: "R"}} {
+		r.Props = map[string]any{"i": int64(i), "k": int64(i%2 + 1)}
+		g.Rels = append(g.Rels, r)
+	}
+	return g
 }
 
 // ScopeStudyGraph returns four nodes and eight relationships, one of them a self-loop;

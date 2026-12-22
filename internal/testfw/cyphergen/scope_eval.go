@@ -1,9 +1,12 @@
 package cyphergen
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // scope_eval.go — the reference evaluator of the scope profile, written from
@@ -31,12 +34,18 @@ import (
 type scopeBag []any
 
 type scopeEval struct {
-	g      *ScopeGraph
-	byID   map[uint64]int
-	relID  map[uint64]int
-	w      map[any]int64 // the property w of the entities written so far
-	writes map[any]int   // the row that last wrote each entity
-	steps  int
+	g           *ScopeGraph
+	byID        map[uint64]int
+	relID       map[uint64]int
+	dead        map[any]bool // the deleted entities
+	keep        row          // in a subquery, the outer variables
+	nextID      uint64
+	steps       int
+	wrote       map[scopeCell]scopeWrite // what the current clause has set
+	made        bool                     // the current clause, a MERGE, has created its path
+	row         int                      // the row the current clause is at
+	order       int                      // the order in which an updating clause takes its rows; see rowAt
+	readDeleted bool
 }
 
 // maxScopeSteps bounds the work of one evaluation.
@@ -50,17 +59,49 @@ func (e *scopeEval) step() error {
 	return nil
 }
 
-// ScopeResult is what a statement returns and the property w it leaves on each
-// entity it wrote.
+// ScopeResult is what a statement returns and the graph it leaves.
 type ScopeResult struct {
-	Rows    Rows
-	Star    bool // RETURN *: openCypher does not order the columns
-	Written map[any]int64
+	Rows Rows
+	Star bool // RETURN *: openCypher does not order the columns
+	// Final is the graph after a statement that writes; Before is the graph it ran
+	// over.
+	Before, Final *ScopeGraph
 }
 
-// Eval evaluates the statement over g.
+// Eval evaluates the statement over g, which it does not change.
 func (q *ScopeQuery) Eval(g *ScopeGraph) (*ScopeResult, error) {
-	e := &scopeEval{g: g, byID: map[uint64]int{}, relID: map[uint64]int{}, w: map[any]int64{}}
+	if len(q.union) > 0 {
+		return q.evalUnion(g)
+	}
+	res, err := q.evalOrder(g, 0)
+	shapes, _, _ := q.check()
+	if err == nil && shapes["number-as-entity"] {
+		return nil, fmt.Errorf("%w: a number as an entity, on no row", ErrUnsupported)
+	}
+	if !q.Writes() || err != nil && !errors.Is(err, errScopeFails) {
+		return res, err
+	}
+	for order := 1; order < rowOrders; order++ {
+		other, errOther := q.evalOrder(g, order)
+		switch {
+		case errOther != nil && err != nil:
+			if !errors.Is(errOther, errScopeFails) {
+				return nil, ErrOrderDependent
+			}
+		case errOther != nil || err != nil:
+			return nil, ErrOrderDependent
+		case res.Judge(other.Rows.Columns, other.Rows.Data, other.Final, nil) != nil:
+			return nil, ErrOrderDependent
+		}
+	}
+	return res, err
+}
+
+func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
+	e := &scopeEval{g: g, byID: map[uint64]int{}, relID: map[uint64]int{}, dead: map[any]bool{}, nextID: createdBase, order: order}
+	if q.Writes() {
+		e.writable()
+	}
 	for i := range g.Nodes {
 		e.byID[g.Nodes[i].ID] = i
 	}
@@ -80,7 +121,7 @@ func (q *ScopeQuery) Eval(g *ScopeGraph) (*ScopeResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := &ScopeResult{Star: ret.star, Written: e.w}
+	res := &ScopeResult{Star: ret.star, Before: g}
 	res.Rows.Columns = projectedNames(ret, q)
 	res.Rows.UnorderedList = make([]bool, len(res.Rows.Columns))
 	for _, r := range out.rows {
@@ -91,6 +132,7 @@ func (q *ScopeQuery) Eval(g *ScopeGraph) (*ScopeResult, error) {
 				res.Rows.UnorderedList[i] = true
 				v = []any(b)
 			}
+			e.noteDeleted(v)
 			if v, err = settled(v); err != nil {
 				return nil, err
 			}
@@ -100,6 +142,14 @@ func (q *ScopeQuery) Eval(g *ScopeGraph) (*ScopeResult, error) {
 	}
 	if len(ret.order) > 0 {
 		res.Rows.Ordered, res.Rows.Ties = true, out.ties
+	}
+	if q.Writes() {
+		if res.Final, err = e.final(); err != nil {
+			return nil, err
+		}
+	}
+	if e.readDeleted {
+		return nil, fmt.Errorf("%w: reads a deleted entity", ErrUnsupported)
 	}
 	return res, nil
 }
@@ -184,13 +234,23 @@ func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
 				return nil, perr
 			}
 			out = p.rows
+			if e.keep != nil {
+				for _, r := range out {
+					for v, x := range e.keep {
+						r[v] = x
+					}
+				}
+			}
 		case *cCall:
 			for _, r := range rows {
 				in := row{}
 				for _, v := range cl.imports {
 					in[v] = r[v]
 				}
+				keep := e.keep
+				e.keep = nil
 				sub, err := e.clauses(cl.body, []row{in})
+				e.keep = keep
 				if err != nil {
 					return nil, err
 				}
@@ -200,35 +260,10 @@ func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
 					out = append(out, m)
 				}
 			}
-		case *cSet:
-			e.writes = map[any]int{}
-			for i, r := range rows {
-				if err := e.set(cl, r, i); err != nil {
-					return nil, err
-				}
+		default:
+			if out, err = e.update(cl, rows); err != nil {
+				return nil, err
 			}
-			out = rows
-		case *cForeach:
-			e.writes = map[any]int{}
-			for i, r := range rows {
-				v, err := e.eval(cl.list, r)
-				if err != nil {
-					return nil, err
-				}
-				if b, ok := v.(scopeBag); ok && len(b) > 1 {
-					return nil, ErrOrderDependent
-				}
-				for _, el := range elements(v) {
-					inner := maps.Clone(r)
-					inner[cl.v] = el
-					for _, s := range cl.sets {
-						if err := e.set(s, inner, i); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-			out = rows
 		}
 		rows = out
 	}
@@ -246,26 +281,23 @@ func elements(v any) []any {
 	return nil
 }
 
-// set writes one property. Two rows that write different values to one entity
-// make the result depend on the order of the rows.
-func (e *scopeEval) set(s *cSet, r row, i int) error {
-	target := r[s.v]
-	if target == nil {
-		return nil
+// noteDeleted notes a returned value that holds a deleted entity.
+func (e *scopeEval) noteDeleted(v any) {
+	switch v := v.(type) {
+	case NodeRef, RelRef:
+		e.readDeleted = e.readDeleted || e.dead[v]
+	case PathRef:
+		for _, id := range v.Nodes {
+			e.noteDeleted(NodeRef{ID: id})
+		}
+		for _, id := range v.Rels {
+			e.noteDeleted(RelRef{ID: id})
+		}
+	case []any:
+		for _, x := range v {
+			e.noteDeleted(x)
+		}
 	}
-	v, err := e.eval(s.x, r)
-	if err != nil {
-		return err
-	}
-	n, ok := v.(int64)
-	if !ok {
-		return fmt.Errorf("%w: SET to null", ErrUnsupported)
-	}
-	if by, seen := e.writes[target]; seen && by != i && e.w[target] != n {
-		return ErrOrderDependent
-	}
-	e.writes[target], e.w[target] = i, n
-	return nil
 }
 
 // propCheck is a condition on a complete assignment: the entity's properties
@@ -288,6 +320,14 @@ type scopeMatch struct {
 // match calls emit with every assignment of paths that extends r. The row is
 // reused: emit clones it to keep it.
 func (e *scopeEval) match(r row, paths []*scopePath, where scopeExpr, emit func(row) error) error {
+	for _, p := range paths {
+		for _, v := range pathNames(p) {
+			e.noteDeleted(r[v])
+			if _, number := r[v].(int64); number {
+				return fmt.Errorf("%w: %s is a number", errScopeFails, v)
+			}
+		}
+	}
 	m := &scopeMatch{e: e, r: maps.Clone(r), paths: paths, where: where, used: map[int]bool{}, emit: emit}
 	return m.path(0)
 }
@@ -298,6 +338,9 @@ func (m *scopeMatch) path(i int) error {
 	}
 	p := m.paths[i]
 	for n := range m.e.g.Nodes {
+		if m.e.dead[NodeRef{ID: m.e.g.Nodes[n].ID}] {
+			continue
+		}
 		err := m.node(p.nodes[0], n, func() error {
 			ref := PathRef{Nodes: []uint64{m.e.g.Nodes[n].ID}}
 			return m.hop(i, 0, n, ref)
@@ -370,9 +413,12 @@ func (m *scopeMatch) element(v string, entity any, props []scopeProp, next func(
 	return next()
 }
 
+// hasLabel reports whether labels, joined by colons, hold label.
+func hasLabel(labels, label string) bool { return slices.Contains(strings.Split(labels, ":"), label) }
+
 func (m *scopeMatch) node(n *scopeNode, at int, next func() error) error {
 	g := &m.e.g.Nodes[at]
-	if n.label != "" && n.label != g.Label {
+	if n.label != "" && !hasLabel(g.Label, n.label) {
 		return nil
 	}
 	return m.element(n.v, NodeRef{ID: g.ID}, n.props, next)
@@ -456,7 +502,7 @@ func (m *scopeMatch) hop(i, j, at int, ref PathRef) error {
 func (m *scopeMatch) traverse(rp *scopeRel, at int, f func(k, to int) error) error {
 	for k := range m.e.g.Rels {
 		rel := &m.e.g.Rels[k]
-		if m.used[k] || rp.typ != "" && rp.typ != rel.Type {
+		if m.used[k] || m.e.dead[RelRef{ID: rel.ID}] || rp.typ != "" && rp.typ != rel.Type {
 			continue
 		}
 		to := -1
@@ -482,21 +528,7 @@ func (m *scopeMatch) traverse(rp *scopeRel, at int, f func(k, to int) error) err
 	return nil
 }
 
-func (e *scopeEval) prop(entity any, key string) any {
-	if key == "w" {
-		if v, ok := e.w[entity]; ok {
-			return v
-		}
-	}
-	var props map[string]any
-	switch x := entity.(type) {
-	case NodeRef:
-		props = e.g.Nodes[e.byID[x.ID]].Props
-	case RelRef:
-		props = e.g.Rels[e.relID[x.ID]].Props
-	}
-	return props[key]
-}
+func (e *scopeEval) prop(entity any, key string) any { return e.propsOf(entity)[key] }
 
 func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 	switch x := x.(type) {
@@ -522,7 +554,8 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 			return nil, err
 		}
 		n, _ := v.(NodeRef)
-		return e.g.Nodes[e.byID[n.ID]].Label == x.label, nil
+		e.noteDeleted(n)
+		return hasLabel(e.g.Nodes[e.byID[n.ID]].Label, x.label), nil
 	case *xBin:
 		return e.binary(x, r)
 	case *xNot:
@@ -575,7 +608,10 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 		err := e.match(r, []*scopePath{x.path}, nil, func(row) error { n++; return nil })
 		return n > 0, err
 	case *xSub:
-		rows, err := e.clauses(x.body, []row{r})
+		keep := e.keep
+		e.keep = r
+		rows, err := e.clauses(x.body, []row{maps.Clone(r)})
+		e.keep = keep
 		if x.kind == "EXISTS" {
 			return len(rows) > 0, err
 		}
@@ -631,11 +667,14 @@ func (e *scopeEval) appendIf(out *[]any, where, x scopeExpr, r row) error {
 
 func (e *scopeEval) binary(x *xBin, r row) (any, error) {
 	a, err := e.eval(x.l, r)
-	if err != nil {
-		return nil, err
+	b, errRight := e.eval(x.r, r)
+	if x.op == "AND" || x.op == "OR" {
+		decides := x.op == "OR" // the operand that settles the answer alone
+		if errors.Is(err, errScopeFails) && b == decides || errors.Is(errRight, errScopeFails) && a == decides {
+			return nil, fmt.Errorf("%w: a type error that need not be reached", ErrUnsupported)
+		}
 	}
-	b, err := e.eval(x.r, r)
-	if err != nil {
+	if err := cmp.Or(err, errRight); err != nil {
 		return nil, err
 	}
 	switch x.op {
@@ -682,6 +721,13 @@ func (e *scopeEval) function(x *xFn, r row) (any, error) {
 	}
 	if x.name == "size" {
 		return int64(len(elements(args[0]))), nil
+	}
+	e.noteDeleted(args[0])
+	if n, ok := args[0].(NodeRef); ok && n.ID >= createdBase {
+		return nil, fmt.Errorf("%w: the identity of a created node", ErrUnsupported)
+	}
+	if r, ok := args[0].(RelRef); ok && r.ID >= createdBase && x.name == "id" {
+		return nil, fmt.Errorf("%w: the identity of a created relationship", ErrUnsupported)
 	}
 	switch v := args[0].(type) {
 	case NodeRef:

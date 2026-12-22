@@ -101,6 +101,10 @@ type scopePath struct {
 	v     string
 	nodes []*scopeNode
 	rels  []*scopeRel
+	// writes marks the path of CREATE or MERGE; bound, set by the checker, holds
+	// the node variables that are in scope before it, which take no label.
+	writes bool
+	bound  map[string]bool
 }
 
 type scopeClause interface{ write(b *scopeWriter) }
@@ -151,7 +155,11 @@ type (
 )
 
 // ScopeQuery is one statement of the scope profile.
-type ScopeQuery struct{ clauses []scopeClause }
+type ScopeQuery struct {
+	clauses []scopeClause
+	union   [][]scopeClause // the further branches of a UNION, or of a UNION ALL
+	all     bool
+}
 
 // String returns the statement's Cypher text.
 func (q *ScopeQuery) String() string {
@@ -163,6 +171,13 @@ func (q *ScopeQuery) String() string {
 func (q *ScopeQuery) LabelledString(label string) string {
 	b := scopeWriter{label: label}
 	writeClauses(&b, q.clauses)
+	for _, cs := range q.union {
+		b.put(" UNION ")
+		if q.all {
+			b.put("ALL ")
+		}
+		writeClauses(&b, cs)
+	}
 	return b.String()
 }
 
@@ -173,7 +188,7 @@ func (q *ScopeQuery) Writes() bool {
 
 func isUpdate(c scopeClause) bool {
 	switch c.(type) {
-	case *cSet, *cForeach:
+	case *cSet, *cForeach, *cCreate, *cMerge, *cRemove, *cDelete, *cSetMap, *cLabel:
 		return true
 	}
 	return false
@@ -290,6 +305,9 @@ func (x *xPattern) write(b *scopeWriter) { x.path.write(b) }
 func (x *xSub) write(b *scopeWriter) {
 	b.put(x.kind + " { ")
 	writeClauses(b, x.body)
+	if slices.ContainsFunc(x.body, func(c scopeClause) bool { _, ok := c.(*cProj); return ok }) {
+		b.put(" RETURN 1 AS z0") // the grammar asks for it after a WITH
+	}
 	b.put(" }")
 }
 
@@ -322,6 +340,7 @@ func writeProps(b *scopeWriter, ps []scopeProp) {
 }
 
 func (p *scopePath) write(b *scopeWriter) {
+	named := map[string]bool{}
 	if p.v != "" {
 		b.put(p.v + " = ")
 	}
@@ -333,9 +352,10 @@ func (p *scopePath) write(b *scopeWriter) {
 		if n.label != "" {
 			b.put(":" + n.label)
 		}
-		if b.label != "" {
+		if b.label != "" && (!p.writes || n.v == "" || !p.bound[n.v] && !named[n.v]) {
 			b.put(":" + b.label)
 		}
+		named[n.v] = true
 		writeProps(b, n.props)
 		b.put(")")
 	}

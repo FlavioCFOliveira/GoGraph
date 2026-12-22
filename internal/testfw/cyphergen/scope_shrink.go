@@ -10,8 +10,7 @@ import "slices"
 func (q *ScopeQuery) Shrink(limit int, fails func(*ScopeQuery) bool) *ScopeQuery {
 	for {
 		smaller := (*ScopeQuery)(nil)
-		for _, cs := range reduceSlice(q.clauses, reduceClause) {
-			c := &ScopeQuery{clauses: cs}
+		for _, c := range q.reductions() {
 			if len(c.String()) >= len(q.String()) {
 				continue
 			}
@@ -69,6 +68,9 @@ func reduceOpt(x scopeExpr) []scopeExpr {
 }
 
 func reduceClause(c scopeClause) []scopeClause {
+	if out := reduceUpdate(c); out != nil {
+		return out
+	}
 	var out []scopeClause
 	switch c := c.(type) {
 	case *cMatch:

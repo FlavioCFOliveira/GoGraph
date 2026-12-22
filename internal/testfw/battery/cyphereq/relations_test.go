@@ -22,8 +22,9 @@ const (
 	relStatements  = 14 // per graph
 	joinStatements = 4  // on the joins graph, whose rows are many
 	relMaxRows     = 5000
-	relTimeout     = time.Second // a slower statement is left out
-	relReported    = 8           // distinct failures reported
+	relTimeout     = time.Second      // a slower statement is left out
+	relReported    = 8                // distinct failures reported
+	relShrinkTime  = 30 * time.Second // for one failure
 )
 
 // variant is a statement, or several whose rows are taken together, that must
@@ -812,6 +813,7 @@ func (w *relWorld) shrink(e engine, rel *relation, f *failure) *failure {
 		}
 		return nil
 	}
+	end := time.Now().Add(relShrinkTime)
 	for budget := 400; budget > 0; {
 		found := false
 		for _, s := range smaller(f.stmt) {
@@ -823,7 +825,8 @@ func (w *relWorld) shrink(e engine, rel *relation, f *failure) *failure {
 				f, found = g, true
 				break
 			}
-			if budget == 0 {
+			if budget == 0 || time.Now().After(end) {
+				budget = 0
 				break
 			}
 		}
@@ -909,9 +912,11 @@ func TestRelations(t *testing.T) {
 		graphs *= 50
 	}
 	st, seen := relStats{}, map[string]*failure{}
+	ran := 0
 	for i := range graphs {
 		joins := i%4 == 3
 		t.Run(fmt.Sprintf("graph%03d", i), func(t *testing.T) {
+			ran++
 			env := testfw.Begin(t)
 			w := newRelWorld(t, env.Rand(), joins)
 			n := relStatements
@@ -922,9 +927,30 @@ func TestRelations(t *testing.T) {
 		})
 	}
 	t.Logf("%d distinct failures; relations:%s", len(seen), st)
+	if ran < graphs || testfw.Layer() < testfw.Soak {
+		// A -run pattern chose some graphs, as a REPRODUCE line does, or the
+		// statements are so few that a relation may miss them all by chance.
+		return
+	}
 	for _, rel := range relations {
-		if c := st[rel.name]; c == nil || c[1] == 0 && testfw.Layer() >= testfw.Soak {
+		if c := st[rel.name]; c == nil || c[1] == 0 {
 			t.Errorf("relation %s never applied or never changed a plan: %v", rel.name, c)
+		}
+	}
+}
+
+// TestRelationsApply: the generator draws statements every relation has a place in.
+// The rarest applies to about one in twelve.
+func TestRelationsApply(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	for _, rel := range relations {
+		applies := false
+		for i := 0; i < 2000 && !applies; i++ {
+			applies = rel.build(r, (&relGen{r: r}).statement()) != nil
+		}
+		if !applies {
+			t.Errorf("relation %s applies to none of 2000 statements", rel.name)
 		}
 	}
 }

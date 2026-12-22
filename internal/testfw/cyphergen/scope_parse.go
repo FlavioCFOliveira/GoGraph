@@ -21,12 +21,18 @@ func ParseScope(text string) (q *ScopeQuery, err error) {
 	if err != nil {
 		return nil, err
 	}
-	sq, ok := tree.(*ast.SingleQuery)
-	if !ok {
+	p := &scopeParser{}
+	switch tree := tree.(type) {
+	case *ast.SingleQuery:
+		q = &ScopeQuery{clauses: p.query(tree)}
+	case *ast.MultiQuery:
+		q = &ScopeQuery{clauses: p.query(tree.Parts[0]), all: tree.All}
+		for _, part := range tree.Parts[1:] {
+			q.union = append(q.union, p.query(part))
+		}
+	default:
 		return nil, fmt.Errorf("%w: %T", errScopeIll, tree)
 	}
-	p := &scopeParser{}
-	q = &ScopeQuery{clauses: p.query(sq)}
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -76,7 +82,40 @@ func (p *scopeParser) clause(n ast.Node) scopeClause {
 	case *ast.CallSubquery:
 		return p.call(n)
 	case *ast.Set:
+		if c := p.setMapOrLabel(n); c != nil {
+			return c
+		}
 		return p.set(n)
+	case *ast.Create:
+		return &cCreate{paths: p.paths(n.Pattern)}
+	case *ast.Merge:
+		c := &cMerge{path: p.path(n.Pattern)}
+		for _, it := range n.OnCreate {
+			c.onCreate = append(c.onCreate, p.set(&ast.Set{Items: []*ast.SetItem{it}}))
+		}
+		for _, it := range n.OnMatch {
+			c.onMatch = append(c.onMatch, p.set(&ast.Set{Items: []*ast.SetItem{it}}))
+		}
+		return c
+	case *ast.Remove:
+		if len(n.Items) == 1 && len(n.Items[0].Labels) == 1 {
+			if v, ok := n.Items[0].Target.(*ast.Variable); ok {
+				return &cLabel{v: v.Name, label: n.Items[0].Labels[0], remove: true}
+			}
+		}
+		if len(n.Items) == 1 && n.Items[0].Target != nil {
+			if t, ok := p.expr(n.Items[0].Target).(xProp); ok {
+				return &cRemove{v: t.v, key: t.key}
+			}
+		}
+	case *ast.Delete:
+		if v, ok := p.expr(n.Expressions[0]).(xVar); ok && len(n.Expressions) == 1 {
+			return &cDelete{v: string(v)}
+		}
+	case *ast.DetachDelete:
+		if v, ok := p.expr(n.Expressions[0]).(xVar); ok && len(n.Expressions) == 1 {
+			return &cDelete{v: string(v), detach: true}
+		}
 	case *ast.Foreach:
 		c := &cForeach{v: n.Var, list: p.expr(n.Expr)}
 		for _, u := range n.Body {
@@ -105,6 +144,28 @@ func (p *scopeParser) call(n *ast.CallSubquery) scopeClause {
 			c.imports = append(c.imports, it.alias)
 		}
 		c.body = c.body[1:]
+	}
+	return c
+}
+
+// setMapOrLabel returns nil for a SET of one property.
+func (p *scopeParser) setMapOrLabel(s *ast.Set) scopeClause {
+	if len(s.Items) != 1 {
+		return nil
+	}
+	it := s.Items[0]
+	v, ok := it.Target.(*ast.Variable)
+	if !ok {
+		return nil
+	}
+	if len(it.Labels) == 1 {
+		return &cLabel{v: v.Name, label: it.Labels[0]}
+	}
+	c := &cSetMap{v: v.Name, add: it.Operator == "+="}
+	if from, ok := it.Value.(*ast.Variable); ok {
+		c.from = from.Name
+	} else {
+		c.props = p.props(it.Value)
 	}
 	return c
 }
@@ -307,7 +368,11 @@ func (p *scopeParser) subquery(kind string, pat *ast.Pattern, where *ast.Where, 
 		return &xSub{kind: kind, body: []scopeClause{&cMatch{paths: p.paths(pat), where: p.where(where)}}}
 	}
 	if sq, ok := q.(*ast.SingleQuery); ok {
-		return &xSub{kind: kind, body: p.query(sq)}
+		body := p.query(sq)
+		if r, ok := body[len(body)-1].(*cProj); ok && r.ret && !r.distinct && !r.aggregates() && r.limit < 0 && r.skip < 0 {
+			body = body[:len(body)-1] // one row for each row before it
+		}
+		return &xSub{kind: kind, body: body}
 	}
 	p.fail(q)
 	return xNull{}

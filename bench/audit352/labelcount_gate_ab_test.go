@@ -154,14 +154,12 @@ const planPushdown = "Project\n└─ PagedNodeCount (est. rows=1 exact)"
 // which for these fixtures is n by construction. The plan SHAPE is unchanged, which
 // is what this gate is for; only the annotation is new (rmp #2768).
 func scanPlanFor(label string, n int) string {
-	// On the paged engine (sprint 382, rmp #3505) the label scan is
-	// PagedNodeScan, which renders no label; the estimate is still the exact
-	// N(label) counter, n by construction.
-	_ = label
+	// On the paged engine (sprint 382, rmp #3505) the label scan is exec.PagedNodeScan,
+	// which renders under its plan name with the label it reads.
 	return "Project\n" +
 		"└─ CountRows\n" +
 		"   └─ Filter\n" +
-		"      └─ PagedNodeScan " + estRowsExact(n)
+		"      └─ NodeByLabelScan [" + label + "] " + estRowsExact(n)
 }
 
 // estRowsExact renders the estimate annotation rmp #2765 attaches to a scan leaf
@@ -181,7 +179,7 @@ func planScanFor(n int) string { return scanPlanFor(pushdownLabel, n) }
 // the in-memory engine (sprint 382, rmp #3505): they pinned that a comparison
 // predicate compiled to the ColumnarFilter chain while IS NOT NULL compiled to
 // the row Filter. On the paged engine both predicates compile to the same row
-// plan (Project / CountRows / Filter / PagedNodeScan), so the distinction they
+// plan (Project / CountRows / Filter / NodeByLabelScan), so the distinction they
 // guarded no longer exists; scanQuery stays the linear control.
 
 // ratchetSizes spans a 100x range. 50_000 is kept deliberately: it was the

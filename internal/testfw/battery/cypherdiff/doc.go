@@ -29,8 +29,8 @@
 //     compares the whole store with the model.
 //
 // TestScopeDuel compares the scope profile (cyphergen.GenScope, rmp #3856): one
-// statement at a time, over three small graphs, that binds, drops, shadows and
-// reuses variables. Its evaluator enumerates every binding, and shares neither the
+// statement at a time, over four small graphs, that binds, drops, shadows and
+// reuses variables, or writes and then reads, with the graph it leaves compared too. Its evaluator enumerates every binding, and shares neither the
 // parser nor the AST with the engine. It requires a least number of statements for
 // each shape, reduces each failure, and reports one per family; a family that is
 // known and open is a skipped subtest that names its task

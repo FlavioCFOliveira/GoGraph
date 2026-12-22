@@ -132,7 +132,7 @@ script runs the named task). `metrics.backend` uses all three.
 | repeat | `{ SelfWork } : 10` | repeats the children 10 times inside **one** execution and one record |
 | repeat from a property | `{ SelfWork } : ${workers}` | the count is an integer property |
 | until exhausted | `{ SelfDraw } : *` | repeats until a task returns `perf.ErrExhausted` |
-| timed | `{ SelfWork } : 5s` | starts no operation at or after the deadline |
+| timed | `{ SelfWork } : 5s` | starts no operation at or after the deadline, which counts from the admission of the sequence and is checked after `Setup`. `WindowNs` runs from the first `Do` to the end of the last and can be shorter or longer than the 5 s; rates divide by `ElapsedNs` |
 | paced | `{ SelfWork } : 100 : 20/s` | starts operation k at `t0 + k/R` (`/min` also accepted; no unit means per second) |
 | parallel | `[ SelfWork SelfWork ] : 4` | starts `4 × 2` workers; worker i runs child `i mod 2` |
 | timed parallel | `[ SelfWork ] : 5s` | k workers repeat their child until the deadline |

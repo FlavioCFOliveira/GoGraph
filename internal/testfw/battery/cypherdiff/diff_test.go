@@ -89,10 +89,12 @@ func TestCypherModelDifferentialDetectsDroppedRow(t *testing.T) {
 		}
 		return rows[:len(rows)-1]
 	}
-	caught := 0
-	for i := range 4 {
+	const seeds = 4
+	ran, caught := 0, 0
+	for i := range seeds {
 		t.Run(fmt.Sprintf("seed%d", i), func(t *testing.T) {
 			env := testfw.Begin(t)
+			ran++
 			_, err := runSeed(t, env, dropLast)
 			var d *divergence
 			if errors.As(err, &d) {
@@ -104,7 +106,8 @@ func TestCypherModelDifferentialDetectsDroppedRow(t *testing.T) {
 			}
 		})
 	}
-	if caught == 0 {
+	// One seed need not drop a row that matters: -run may have picked it alone.
+	if ran == seeds && caught == 0 {
 		t.Fatal("no seed detected an engine that drops the last row of its results")
 	}
 }

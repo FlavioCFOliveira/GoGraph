@@ -1,6 +1,9 @@
 package cyphergen
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // scope_family.go — names the shape of a reduced failure, so that a battery can
 // set apart the defects it knows. A family is decided by the statement alone,
@@ -39,6 +42,21 @@ func inProjections(f func(before scopeClause, p *cProj) bool) func(*ScopeQuery, 
 		return false
 	}
 	return func(q *ScopeQuery, _ map[string]bool) bool { return in(q.clauses) }
+}
+
+// unnamed reports a path with an element that has no variable.
+func (p *scopePath) unnamed() bool {
+	return slices.ContainsFunc(p.nodes, func(n *scopeNode) bool { return n.v == "" }) ||
+		slices.ContainsFunc(p.rels, func(r *scopeRel) bool { return r.v == "" })
+}
+
+func adjacentUpdates(q *ScopeQuery, _ map[string]bool) bool {
+	for i := 1; i < len(q.clauses); i++ {
+		if isUpdate(q.clauses[i-1]) && isUpdate(q.clauses[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *cProj) aggregates() bool {
@@ -136,6 +154,37 @@ var scopeFamilies = []scopeFamily{
 		i := slices.IndexFunc(q.clauses, isUpdate)
 		return i > 0 && slices.ContainsFunc(q.clauses[:i], func(c scopeClause) bool { _, ok := c.(*cProj); return ok })
 	}},
+	{"adjacent-updates", adjacentUpdates},
+	{"merge-unnamed-path-after-relationship", func(q *ScopeQuery, _ map[string]bool) bool {
+		for i, c := range q.clauses {
+			if m, ok := c.(*cMerge); ok && m.path.v != "" && len(m.path.rels) > 0 && m.path.unnamed() {
+				var b scopeWriter
+				writeClauses(&b, q.clauses[:i])
+				if strings.Contains(b.String(), "-[") {
+					return true
+				}
+			}
+		}
+		return false
+	}},
+	{"call-rebinds-after-write", func(q *ScopeQuery, shapes map[string]bool) bool { return shapes["call-reuses-name"] && q.Writes() }},
+	{"adjacent-updates-of-retyped-name", func(q *ScopeQuery, shapes map[string]bool) bool {
+		return shapes["alias-changes-type"] && adjacentUpdates(q, shapes)
+	}},
+	{"bound-varlen", shape("bound-varlen")},
+	{"merge-path-of-unnamed", func(q *ScopeQuery, _ map[string]bool) bool {
+		return slices.ContainsFunc(q.clauses, func(c scopeClause) bool {
+			m, ok := c.(*cMerge)
+			return ok && m.path.v != "" && m.path.unnamed()
+		})
+	}},
+	{"unnamed-merge-then-pattern", func(q *ScopeQuery, shapes map[string]bool) bool {
+		return (shapes["pattern-comprehension"] || shapes["exists-subquery"] || shapes["count-subquery"] || shapes["pattern-predicate"]) && slices.ContainsFunc(q.clauses, func(c scopeClause) bool {
+			m, ok := c.(*cMerge)
+			return ok && m.path.unnamed()
+		})
+	}},
+	{"number-as-entity", shape("number-as-entity")},
 	{"undefined-in-foreach-list", shape("undefined-in-foreach-list")},
 	{"mixed-path", shape("mixed-path")},
 	{"props-read-later", shape("props-read-later")},

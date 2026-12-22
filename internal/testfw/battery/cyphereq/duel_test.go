@@ -156,8 +156,10 @@ func TestCypherPlanEquivalence(t *testing.T) {
 	}
 	var total stats
 	counts := fired{}
+	ran := 0
 	for i := range seeds {
 		t.Run(fmt.Sprintf("seed%03d", i), func(t *testing.T) {
+			ran++
 			env := testfw.Begin(t)
 			var fc fired
 			if soak {
@@ -175,7 +177,7 @@ func TestCypherPlanEquivalence(t *testing.T) {
 		})
 	}
 	t.Logf("compared %d reads, %d writes (%d failing everywhere), %d plan-cache duels; skipped %d", total.reads, total.writes, total.bothFail, total.cacheDuels, total.skipped)
-	if !soak {
+	if !soak || ran < seeds { // a -run pattern may choose some seeds, as a REPRODUCE line does
 		return
 	}
 	var b strings.Builder
@@ -224,9 +226,11 @@ func TestCypherPlanEquivalenceDetectors(t *testing.T) {
 		i := r.IntN(len(rows))
 		return append(slices.Clone(rows[:i]), rows[i+1:]...)
 	}
-	caught := 0
-	for i := range 3 {
+	const drops = 3
+	ran, caught := 0, 0
+	for i := range drops {
 		t.Run(fmt.Sprintf("drop%d", i), func(t *testing.T) {
+			ran++
 			env := testfw.Begin(t)
 			_, err := runSeed(t, env, false, dropRow, nil)
 			var d *divergence
@@ -239,7 +243,7 @@ func TestCypherPlanEquivalenceDetectors(t *testing.T) {
 			}
 		})
 	}
-	if caught == 0 {
+	if ran == drops && caught == 0 { // one seed alone may not catch it
 		t.Fatal("no seed detected a variant that drops a row")
 	}
 }
