@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -271,17 +272,18 @@ func (v *visitor) VisitRegularQuery(ctx *gen.RegularQueryContext) interface{} {
 // expression text as the column name, and openCypher implementations
 // vary on whether two anonymous columns with different expression text
 // can UNION. The TCK only exercises the aliased / column-count
-// mismatch cases, which we cover with this conservative rule.
+// mismatch cases, which we cover with this conservative rule. The semantic
+// analysis, which knows the scope, compares the columns of a `*` and the names
+// without AS (rmp #3847).
 func checkUnionColumns(parts []*ast.SingleQuery, ctx antlr.ParserRuleContext) error {
-	if len(parts) < 2 {
+	if len(parts) < 2 || slices.ContainsFunc(parts, returnsStar) {
 		return nil
 	}
 	first, firstHasAlias := unionBranchColumns(parts[0])
 	for i := 1; i < len(parts); i++ {
 		cols, hasAlias := unionBranchColumns(parts[i])
-		// Column count must always match; a `*` stands for columns the parser
-		// does not know.
-		if len(cols) != len(first) || returnsStar(parts[i]) != returnsStar(parts[0]) {
+		// Column count must always match.
+		if len(cols) != len(first) {
 			return &SemaError{
 				Rule:    "regularQuery",
 				Pos:     positionOf(ctx),
@@ -2525,7 +2527,7 @@ func (v *visitor) VisitFunctionInvocation(ctx *gen.FunctionInvocationContext) in
 		}
 		fi.Args = args
 	}
-	return fi
+	return existsFunction(fi)
 }
 
 // VisitInvocationName is only called transitively; handled inline above.

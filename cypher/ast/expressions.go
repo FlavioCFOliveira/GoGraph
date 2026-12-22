@@ -324,6 +324,9 @@ type ExistsSubquery struct {
 	Query  Query
 	Pos    Position
 	EndPos Position
+	// Call records that the source is the function call exists(pattern): Pattern
+	// holds that one path, without Where, and it introduces no variable.
+	Call bool
 }
 
 func (*ExistsSubquery) astNode()  {}
@@ -331,6 +334,9 @@ func (*ExistsSubquery) exprNode() {}
 
 // String returns the Cypher EXISTS subquery.
 func (e *ExistsSubquery) String() string {
+	if e.Call {
+		return "exists(" + e.Pattern.String() + ")"
+	}
 	if e.Pattern != nil {
 		out := "EXISTS { " + e.Pattern.String()
 		if e.Where != nil {

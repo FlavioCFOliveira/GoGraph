@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"maps"
 	"math"
 	"slices"
 
@@ -26,23 +27,16 @@ import (
 
 // translateWith converts a WITH clause into a logical plan subtree.
 //
-// The WHERE clause on a WITH is applied to the pre-WITH scope: openCypher
-// 9 §5.1.5 specifies that the predicate sees both the variables bound by
-// the preceding query part and any new aliases introduced by the
-// projection (the aliases are equivalent to their source expressions).
-// Implementation: filter the child plan first with the WHERE predicate,
-// substituting any reference to a new projection alias with the alias's
-// source expression. The aggregation and projection then run over the
-// already-filtered rows. The DISTINCT / ORDER BY / SKIP / LIMIT tail
-// applies AFTER the projection because openCypher evaluates them on the
-// projected stream.
+// The WHERE of a WITH filters the results of the clause (openCypher 9, WHERE:
+// "filters the results of a WITH clause"; the grammar places it last, `WITH <return
+// statement body> [<order by and page clause>] [<where clause>]`), so it runs after
+// aggregation, DISTINCT, ORDER BY, SKIP and LIMIT. It sees the new aliases and, when
+// the projection keeps one row per row, the variables bound before the clause
+// (WithWhere7).
 //
-// Exception — aggregation: when the projection contains aggregates, the
-// WHERE behaves as SQL HAVING and must run AFTER the EagerAggregation
-// because it filters aggregated groups (`WITH a, count(*) AS c WHERE
-// c > 1`). The aggregate-rewrite pass would substitute c with `count(*)`,
-// which has no row-by-row evaluation upstream of the aggregator. In
-// that case the Selection is wrapped on top of the projection instead.
+// When the filter gives the same rows below the projection it is placed there, where
+// it can become an index seek: every alias it reads is replaced by its source
+// expression. [filterAboveWith] says when it is not the same.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
 	if p := t.expandStar(w.Projection, child); p != w.Projection {
 		expanded := *w
@@ -50,13 +44,10 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		w = &expanded
 	}
 	_, _, _, hasAgg := detectAggregation(w.Projection)
-	// A WHERE whose pattern or subquery reads an alias cannot be pushed below
-	// the projection: substVarRefs leaves those expressions untouched, so the
-	// alias would be unbound there and the pattern would match nothing
-	// (rmp #3189). It filters the projected row instead.
-	whereAbove := w.Where != nil && !hasAgg && patternReadsAlias(w.Where.Predicate, projectionAliases(w.Projection))
+	collapses := hasAgg || w.Projection.Distinct
+	whereAbove := w.Where != nil && filterAboveWith(w, hasAgg)
 
-	if w.Where != nil && !hasAgg && !whereAbove {
+	if w.Where != nil && !whereAbove {
 		// When WITH is the first clause (no preceding reading clause) child is
 		// nil — there is no scan leaf yet. Seed a single-row Argument so the
 		// WHERE Selection has a valid, non-nil child. The Argument emits exactly
@@ -116,7 +107,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		} else {
 			items = projectionItems(w.Projection, t.starProjectionVars(planAfterComp))
 		}
-		if whereAbove {
+		if whereAbove && !collapses {
 			// The predicate also sees the variables bound before the WITH
 			// (WithWhere7 [3]): carry those it reads and the WITH drops.
 			items = appendWherePassthrough(items, w.Where.Predicate, t.facts(planAfterComp).live)
@@ -132,20 +123,6 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		// sum LIMIT 3` no longer drops `sum`).
 		items = appendOrderByPassthrough(items, w.Projection, t.facts(planAfterComp).live, false)
 		plan = NewProjection(items, planAfterComp)
-		if whereAbove {
-			// Same position relative to DISTINCT, ORDER BY, SKIP and LIMIT as the
-			// pushed-down form: before the projection tail.
-			var err error
-			plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
-			if err != nil {
-				return nil, err
-			}
-			if w.Projection.Distinct {
-				// The rows are compared by the declared columns alone. A
-				// DISTINCT carries none for its ORDER BY.
-				plan, items = dropHidden(plan, items), nil
-			}
-		}
 	}
 
 	// DISTINCT, SKIP, ORDER BY, LIMIT — mirror the RETURN translator at
@@ -154,23 +131,76 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	// After DISTINCT or aggregation the sort keys read the projected columns
 	// (rmp #3314).
 	tail := w.Projection
-	if hasAgg || w.Projection.Distinct {
+	if collapses {
 		tail = orderByOverProjection(tail)
 	}
-	plan = dropHidden(applyProjectionTail(plan, tail), items)
-
-	// Aggregation HAVING-style filter: WHERE applies AFTER the
-	// EagerAggregation+Projection because it filters aggregated groups
-	// rather than pre-aggregation rows.
-	if w.Where != nil && hasAgg {
-		var err error
-		plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
+	plan = applyProjectionTail(plan, tail)
+	if whereAbove {
+		pred := w.Where.Predicate
+		if collapses {
+			// Only the columns are left: a projected expression is read from its own.
+			pred = projectedColumns(w.Projection).subst(pred)
+		}
+		plan, err = t.translateExistsPredicate(pred, plan)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return dropHidden(plan, items), nil
+}
 
-	return plan, nil
+// filterAboveWith reports whether the WHERE of w must stay above the projection and
+// its tail, because the same filter below them gives other rows:
+//
+//   - an aggregation folds other rows, and SKIP and LIMIT count other rows
+//     (rmp #3844);
+//   - a pattern or subquery that reads an alias would read nothing, as
+//     [substVarRefs] leaves it untouched (rmp #3189);
+//   - after DISTINCT a pattern or subquery binds a variable anew when the WITH
+//     dropped one of that name;
+//   - an alias of a non-deterministic expression, `WITH rand() AS r WHERE r > 0.5`,
+//     would be computed a second time for the projection.
+func filterAboveWith(w *ast.With, hasAgg bool) bool {
+	proj, pred := w.Projection, w.Where.Predicate
+	if hasAgg || proj.Skip != nil || proj.Limit != nil {
+		return true
+	}
+	aliases := projectionAliases(proj)
+	if patternReadsAlias(pred, aliases) || proj.Distinct && holdsPattern(pred) {
+		return true
+	}
+	maps.DeleteFunc(aliases, func(_ string, source ast.Expression) bool { return !holdsNonDeterministicCall(source) })
+	if len(aliases) == 0 {
+		return false
+	}
+	for n := range ast.Walk(pred) {
+		if v, ok := n.(*ast.Variable); ok && aliases[v.Name] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsNonDeterministicCall reports whether a call in e can give another value the
+// next time ([IsNonDeterministicCall]).
+func holdsNonDeterministicCall(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && IsNonDeterministicCall(fn) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsPattern reports whether e holds a pattern or a subquery.
+func holdsPattern(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			return true
+		}
+	}
+	return false
 }
 
 // dropHidden returns plan, the tail of a WITH that projects items, without the

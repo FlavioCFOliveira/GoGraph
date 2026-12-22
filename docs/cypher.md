@@ -232,6 +232,7 @@ Supported predicates:
 | `AND`, `OR`, `XOR`, `NOT` | `n.a = 1 AND NOT n.b IS NULL` |
 | A label predicate | `n:Person` |
 | `EXISTS { MATCH … }` | `WHERE EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
+| `exists(…)` | `exists(n.email)`, `exists((n)-[:KNOWS]->())` |
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
 | `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
 
@@ -241,6 +242,21 @@ property that has an index is converted automatically into an index access path
 `NodeByIndexRangeScan` for a range or a `STARTS WITH` prefix. There is no
 operator named `IndexScan`; use `Engine.Explain` to see which of the three a
 query gets.
+
+#### The exists() function
+
+`exists()` is the openCypher 9 predicate function. It returns `true` or `false`,
+never `null`, and is usable wherever an expression is. It takes one of two
+arguments; the engine compiles each to the equivalent form, with the same plan:
+
+| Argument | Equivalent | True when |
+|---|---|---|
+| A property of a variable that holds a node, a relationship or a map | `n.email IS NOT NULL` | the property exists; a map entry that is `null` does not count |
+| A relationship pattern | `EXISTS { (n)-[:KNOWS]->() }` | at least one match exists |
+
+A pattern in `exists()` introduces no variable: every name in it must be bound
+already. Any other argument, `DISTINCT`, or another number of arguments is
+refused at compile time.
 
 #### Subquery expression bodies
 

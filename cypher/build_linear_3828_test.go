@@ -1,7 +1,7 @@
 package cypher
 
 // build_linear_3828_test.go — the physical build is linear in the number of
-// clauses (rmp #3828): it neither copies nor measures the whole column map at each
+// clauses (rmp #3828, #3839): it neither copies nor measures the whole column map at each
 // node. The cost is read as allocated bytes, never as time, and the answers of
 // statements with more columns than the build keeps whole are checked, because that
 // is where the build takes the new paths.
@@ -60,6 +60,8 @@ func buildBytes(t *testing.T, e *Engine, q string) uint64 {
 	least := ^uint64(0)
 	for range 5 {
 		var before, after runtime.MemStats
+		// The second collection empties the pools: what a build finds in them varies.
+		runtime.GC()
 		runtime.GC()
 		runtime.ReadMemStats(&before)
 		err := build()
@@ -83,39 +85,130 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 	for _, c := range []struct {
 		name, tail string
 		clause     func(i int) string
+		// then makes a second chain of as many clauses, after the first.
+		then func(i int) string
+		// setup is run first; joins says that the build must make hash joins, which
+		// needs an arm of at least hashJoinSizeFloor nodes.
+		setup string
+		joins bool
 	}{
-		{"UNWIND", "RETURN x0", func(i int) string {
+		{name: "UNWIND", tail: "RETURN x0", clause: func(i int) string {
 			return fmt.Sprintf("UNWIND [%d] AS x%d", i%7, i)
 		}},
-		{"UNWIND of an earlier variable", "RETURN x0", func(i int) string {
+		{name: "UNWIND of an earlier variable", tail: "RETURN x0", clause: func(i int) string {
 			if i == 0 {
 				return "UNWIND [1] AS x0"
 			}
 			return fmt.Sprintf("UNWIND [x%d] AS x%d", i-1, i)
 		}},
-		{"MATCH", "RETURN a0", func(i int) string { return fmt.Sprintf("MATCH (a%d)", i) }},
-		{"MATCH with a filter on an earlier variable", "RETURN a0", func(i int) string {
-			if i%4 != 0 { // a statement holds at most 512 binary operators
-				return fmt.Sprintf("MATCH (a%d)", i)
-			}
-			return fmt.Sprintf("MATCH (a%d) WHERE a%d.k > a%d.k", i, i, max(0, i-1))
+		{name: "MATCH", tail: "RETURN a0", clause: func(i int) string { return fmt.Sprintf("MATCH (a%d)", i) }},
+		{name: "MATCH with a filter on an earlier variable", tail: "RETURN a0", clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d)", i), fmt.Sprintf(" WHERE a%d.k > a%d.k", i, max(0, i-1)))
 		}},
-		{"MATCH with a relationship variable", "RETURN r0", func(i int) string {
+		{name: "MATCH with an equality of two arms", tail: "RETURN a0", clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d)", i), fmt.Sprintf(" WHERE a%d.k = a%d.k", i, max(0, i-1)))
+		}},
+		{name: "hash join of scans", tail: "RETURN a0", setup: joinNodes, joins: true, clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d:J)", i), fmt.Sprintf(" WHERE a%d.k = a%d.k", i, max(0, i-1)))
+		}},
+		{name: "hash join of hops with a residual", tail: "RETURN a0", setup: joinNodes, joins: true, clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d:J)-[r%d:T]->(b%d)", i, i, i),
+				fmt.Sprintf(" WHERE r%d.w = a%d.k AND a%d.v < b%d.v", i, max(0, i-1), i, max(0, i-1)))
+		}},
+		{name: "MATCH with a relationship variable", tail: "RETURN r0", clause: func(i int) string {
 			return fmt.Sprintf("MATCH ()-[r%d:T]->()", i)
 		}},
-		{"CREATE", "", func(i int) string { return fmt.Sprintf("CREATE (a%d {k: %d})", i, i%7) }},
-		{"CREATE of a path", "", func(i int) string {
+		{name: "index seek", tail: "RETURN a0", setup: joinNodes + "; CREATE INDEX FOR (n:J) ON (n.k)", clause: func(i int) string {
+			return fmt.Sprintf("MATCH (a%d:J {k: %d})", i, i%7)
+		}},
+		{name: "index seek after an optional match", tail: "RETURN a0", setup: joinNodes + "; CREATE INDEX FOR (n:J) ON (n.k)", clause: func(i int) string {
+			return fmt.Sprintf("OPTIONAL MATCH (a%d:J {k: %d})", i, i%7)
+		}},
+		{name: "EXISTS filter", tail: "RETURN a0", clause: func(i int) string {
+			return fmt.Sprintf("MATCH (a%d) WHERE EXISTS { MATCH (a%d)-->(b) }", i, i)
+		}},
+		{name: "NOT EXISTS filter", tail: "RETURN a0", clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d)", i), fmt.Sprintf(" WHERE NOT EXISTS { MATCH (a%d)-->(b) }", i))
+		}},
+		{name: "CALL", tail: "RETURN x0", clause: func(i int) string {
+			if i == 0 {
+				return "UNWIND [1] AS x0"
+			}
+			return fmt.Sprintf("CALL { WITH x%d UNWIND [x%d] AS y RETURN y AS x%d }", i-1, i-1, i)
+		}},
+		{name: "CALL that writes", tail: "RETURN x", clause: func(i int) string {
+			if i == 0 {
+				return "UNWIND [1] AS x UNWIND [2] AS x0"
+			}
+			return fmt.Sprintf("CALL { WITH x CREATE (c:C {k: x}) RETURN c AS x%d }", i)
+		}},
+		{name: "pattern comprehension", clause: func(i int) string {
+			if i == 0 {
+				return "MATCH (a) RETURN a"
+			}
+			return fmt.Sprintf(", [(a)-->(b) | b.k] AS c%d", i)
+		}},
+		{name: "CREATE", clause: func(i int) string { return fmt.Sprintf("CREATE (a%d {k: %d})", i, i%7) }},
+		{name: "CREATE of a path", clause: func(i int) string {
 			return fmt.Sprintf("CREATE (a%d)-[:T {k: a%d.k}]->(b%d)", i, max(0, i-1), i)
+		}},
+		{name: "CREATE from many scalars", clause: func(i int) string { return fmt.Sprintf("UNWIND [%d] AS x%d", i, i) },
+			then: func(i int) string { return fmt.Sprintf("CREATE ({k: x%d})", i) }},
+		{name: "MERGE of a node", clause: func(i int) string {
+			return fmt.Sprintf("MERGE (a%d:C {k: %d}) ON CREATE SET a%d.v = a%d.k ON MATCH SET a%d.w = 1", i, i, i, max(0, i-1), i)
+		}},
+		{name: "MERGE of a relationship", clause: func(i int) string {
+			if i < 2 {
+				return fmt.Sprintf("CREATE (a%d)", i)
+			}
+			return fmt.Sprintf("MERGE (a0)-[r%d:T {k: %d}]->(a1) ON CREATE SET r%d.v = a0.k", i, i, i)
+		}},
+		{name: "MERGE of a path", clause: func(i int) string {
+			if i == 0 {
+				return "CREATE (a0)"
+			}
+			return fmt.Sprintf("MERGE (a%d)-[r%d:T {k: a%d.k}]->(a%d:C {k: %d}) ON CREATE SET a%d.v = a%d.k", i-1, i, i-1, i, i, i, i-1)
+		}},
+		{name: "DELETE", clause: func(i int) string { return fmt.Sprintf("CREATE (a%d) DELETE a%d", i, i) }},
+		{name: "DETACH DELETE of an expression", clause: func(i int) string {
+			return fmt.Sprintf("CREATE (a%d) DETACH DELETE [a%d][0]", i, i)
+		}},
+		{name: "SET of a map", clause: func(i int) string {
+			return fmt.Sprintf("CREATE (a%d) SET a%d = {k: 1, v: a%d.k}", i, i, max(0, i-1))
+		}},
+		{name: "SET from an entity", clause: func(i int) string {
+			return fmt.Sprintf("CREATE (a%d) SET a%d = a%d", i, i, max(0, i-1))
+		}},
+		{name: "SET from an expression", clause: func(i int) string {
+			return fmt.Sprintf("CREATE (a%d) SET a%d = properties(a%d)", i, i, max(0, i-1))
+		}},
+		{name: "FOREACH", clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("CREATE (a%d)", i), fmt.Sprintf(" FOREACH (x IN [1] | CREATE (:C {k: a%d.k}))", i))
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			const n = 600
+			const n = 300
 			e := NewEngine(lpgtest.StringFloat64(t))
-			// The search for a join key reads every variable of both arms of an
-			// Apply; that cost is not the build's (hash_join_plan.go).
-			e.hashJoinEnabled = false
-			once := buildBytes(t, e, chainOf(n, c.tail, c.clause))
-			twice := buildBytes(t, e, chainOf(2*n, c.tail, c.clause))
+			for q := range strings.SplitSeq(c.setup, "; ") {
+				if q != "" {
+					runWrite(t, e, q)
+				}
+			}
+			if !e.hashJoinEnabled {
+				t.Fatal("the hash join is not enabled")
+			}
+			statement := func(n int) string {
+				if c.then == nil {
+					return chainOf(n, c.tail, c.clause)
+				}
+				return chainOf(n, chainOf(n, c.tail, c.then), c.clause)
+			}
+			joins := hashJoinBuildCount.Load()
+			once := buildBytes(t, e, statement(n))
+			if c.joins && hashJoinBuildCount.Load() == joins {
+				t.Fatal("the build made no hash join")
+			}
+			twice := buildBytes(t, e, statement(2*n))
 			ratio := float64(twice) / float64(once)
 			t.Logf("%d clauses: %d bytes, %d clauses: %d bytes, ratio %.2f", n, once, 2*n, twice, ratio)
 			if ratio > 3 {
@@ -123,6 +216,18 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// joinNodes creates eighty paths (:J {k: i, v: i})-[:T {w: i}]->(:K {k: i, v: i+1}).
+const joinNodes = "UNWIND range(0, 79) AS i CREATE (:J {k: i, v: i})-[:T {w: i}]->(:K {k: i, v: i + 1})"
+
+// everyFourth returns clause, with the filter when i is a multiple of four: a
+// statement holds at most 512 binary operators.
+func everyFourth(i int, clause, filter string) string {
+	if i%4 != 0 {
+		return clause
+	}
+	return clause + filter
 }
 
 // linearEngine returns an engine over the ring (:N {k: 0})-[:T {w: 0}]->(:N {k: 1})

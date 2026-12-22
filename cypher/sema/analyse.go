@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -44,14 +45,13 @@ var knownAggregates = map[string]bool{
 // knownQuantifiers is the set of names that look like function calls
 // in the parser but are actually openCypher quantifier predicates over
 // a list (`all(x IN xs WHERE p)`, `any(...)`, `none(...)`,
-// `single(...)`) or existential subqueries (`exists { ... }`). They
-// must not be flagged as unknown by the function-name check.
+// `single(...)`). They must not be flagged as unknown by the
+// function-name check. exists() is not one: the parser rewrites it.
 var knownQuantifiers = map[string]bool{
 	"all":    true,
 	"any":    true,
 	"none":   true,
 	"single": true,
-	"exists": true,
 }
 
 // isKnownFunctionName reports whether a function-call name is acceptable
@@ -135,8 +135,14 @@ type analyser struct {
 	errs      []ScopeError
 	exprDepth int // current nesting depth of checkExpr BinaryOp/UnaryOp recursion
 	procs     ProcedureOutputResolver
-	// returned are the variables the RETURN of the query binds.
+	// returned are the variables the RETURN of the query binds, and columns the
+	// names of all its columns.
 	returned []returnedVar
+	columns  []string
+	// projected holds the text of the projected expressions while the WHERE of a
+	// WITH that aggregates or is DISTINCT is analysed: what is left of the row that
+	// had their variables.
+	projected map[string]struct{}
 }
 
 // nested returns the analyser of a query inside the one a analyses, over scope.
@@ -179,11 +185,36 @@ func (a *analyser) query(q ast.Query) {
 func (a *analyser) multiQuery(mq *ast.MultiQuery) {
 	// Each branch of a UNION is analysed in an independent scope; they do not
 	// share variable bindings.
+	var union unionColumns
 	for _, part := range mq.Parts {
 		sub := a.nested(nil)
 		sub.singleQuery(part)
 		a.errs = append(a.errs, sub.errs...)
+		a.error(union.add(part, sub))
 	}
+}
+
+// unionColumns compares the columns the branches of a UNION return. The parser
+// compares the explicit aliases; a `*` and a name without AS need the scope.
+type unionColumns struct {
+	want []string
+	some bool // want is set
+}
+
+// add returns the error of branch, analysed by sub, against the first one. A branch
+// with an error of its own, or without a RETURN, is not compared.
+func (u *unionColumns) add(branch *ast.SingleQuery, sub *analyser) *ScopeError {
+	if len(sub.errs) > 0 || branch.Return == nil {
+		return nil
+	}
+	if !u.some {
+		u.want, u.some = sub.columns, true
+		return nil
+	}
+	if slices.Equal(u.want, sub.columns) {
+		return nil
+	}
+	return differentColumnsError(u.want, sub.columns, branch.Return.Pos)
 }
 
 // singleQuery processes the clauses of a SingleQuery in semantic order.
@@ -394,7 +425,8 @@ func (a *analyser) withClause(w *ast.With) {
 	}
 
 	// 2. WHERE and ORDER BY on WITH are both evaluated in a scope that
-	//    includes BOTH the pre-WITH names AND the projection aliases.
+	//    includes BOTH the pre-WITH names AND the projection aliases, unless
+	//    the projection collapses rows (see step 4).
 	//    openCypher allows patterns such as
 	//
 	//        OPTIONAL MATCH (a)-[r:KNOWS]->(c)
@@ -418,7 +450,8 @@ func (a *analyser) withClause(w *ast.With) {
 		a.introduceAlias(p.expr, p.alias, p.pos, p.typ)
 	}
 
-	if w.Where != nil {
+	collapses := collapsesRows(w.Projection)
+	if w.Where != nil && !collapses {
 		a.whereClause(w.Where)
 	}
 	// ORDER BY sees the merged scope (pre-WITH names + aliases).
@@ -452,6 +485,34 @@ func (a *analyser) withClause(w *ast.With) {
 	}
 	a.checkProjectionSkipLimit("SKIP", w.Projection.Skip)
 	a.checkProjectionSkipLimit("LIMIT", w.Projection.Limit)
+
+	// 4. After an aggregation or a DISTINCT no row has the pre-WITH variables:
+	//    WHERE sees the projected names and may repeat a projected expression, as
+	//    ORDER BY does ([analyser.checkOrderByAfterCollapse]) (rmp #3845).
+	if w.Where != nil && collapses {
+		a.projected = projectedTexts(w.Projection)
+		a.whereClause(w.Where)
+		a.projected = nil
+	}
+}
+
+// collapsesRows reports whether proj gives one row for several: it aggregates or is
+// DISTINCT.
+func collapsesRows(proj *ast.Projection) bool {
+	return proj.Distinct || slices.ContainsFunc(proj.Items, func(it *ast.ProjectionItem) bool {
+		return containsAggregation(it.Expr)
+	})
+}
+
+// projectedTexts returns the text of every expression proj projects.
+func projectedTexts(proj *ast.Projection) map[string]struct{} {
+	out := make(map[string]struct{}, len(proj.Items))
+	for _, item := range proj.Items {
+		if item.Expr != nil {
+			out[item.Expr.String()] = struct{}{}
+		}
+	}
+	return out
 }
 
 // inferListElementType returns a coarse element-type tag for a ListLiteral
@@ -768,15 +829,15 @@ func (a *analyser) yieldType(c *ast.Call, column string) string {
 // enclosing scope. Every name a returning branch binds becomes a variable of
 // the enclosing scope after the clause, and must not already be one: "The
 // subquery cannot return a variable name which already exists in the outer
-// scope" (Neo4j Cypher 5 manual, CALL subqueries). The column names of the
-// branches agree by construction (the parser checks a UNION's columns), so the
-// first branch names them.
+// scope" (Neo4j Cypher 5 manual, CALL subqueries). The branches of a UNION return
+// the same columns ([unionColumns]), so the first one names them.
 //
 // A returned variable keeps the type it has in the body, as through a WITH
 // (rmp #3827); one whose type differs between the branches of a UNION is "any".
 func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
 	var returned []returnedVar
 	types := map[string]string{}
+	var union unionColumns
 	for i, branch := range ast.QueryBranches(c.Query) {
 		sub := a.nested(newScope())
 		if w, names := ast.ImportingWith(branch); w != nil {
@@ -792,6 +853,7 @@ func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
 		}
 		sub.singleQuery(branch)
 		a.errs = append(a.errs, sub.errs...)
+		a.error(union.add(branch, sub))
 		if branch.Return == nil {
 			continue
 		}
@@ -842,6 +904,26 @@ func (a *analyser) returnedVars(p *ast.Projection) []returnedVar {
 	return out
 }
 
+// columnNames lists the columns the RETURN projection p has: those of a `*`, then for
+// each item its alias, the name of a bare variable, or its text as written.
+func (a *analyser) columnNames(p *ast.Projection) []string {
+	var out []string
+	if p.All {
+		out = a.scope.visible()
+	}
+	for _, item := range p.Items {
+		name := projectedName(item.Expr, item.Alias)
+		if name == "" {
+			name = item.Text
+		}
+		if name == "" {
+			name = item.Expr.String()
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Updating clauses
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,10 +944,6 @@ func (a *analyser) createClause(c *ast.Create) {
 	// CREATE introduces new variables from the pattern.
 	a.patternIntroduce(c.Pattern)
 	a.checkNonEmptyRelTypesAndLabels(c.Pattern)
-	// Validate any property expressions on node or relationship patterns —
-	// in particular flag undefined-variable references (e.g.
-	// CREATE (b {name: missing}) where `missing` is not in scope).
-	a.checkPatternPropertyExprs(c.Pattern)
 }
 
 // checkMergeNoRebind is the MERGE counterpart of checkCreateNoRebind. Two
@@ -919,26 +997,26 @@ func (a *analyser) checkMergeNoRebind(pp *ast.PathPattern) {
 	}
 }
 
-// checkPatternPropertyExprs walks every node and relationship pattern in pat
-// and runs the standard expression checker over any inline property map. The
-// pattern-variable scope is unchanged — this only surfaces UndefinedVariable
-// and the other diagnostics produced by [checkExpr] for property values.
-func (a *analyser) checkPatternPropertyExprs(pat *ast.Pattern) {
-	if pat == nil {
+// checkPathPropertyExprs runs the expression checker over the inline property maps
+// of pp, whose variables are in scope: without it an undefined variable in a map
+// reads as null and the pattern matches nothing (rmp #3845). A projected expression
+// does not stand for its column there ([analyser.projected]): the planner leaves
+// patterns as they are.
+func (a *analyser) checkPathPropertyExprs(pp *ast.PathPattern) {
+	if pp == nil {
 		return
 	}
-	for _, pp := range pat.Paths {
-		el := pp.Head
-		for el != nil {
-			if np := el.Node; np != nil && np.Properties != nil {
-				a.checkExpr(np.Properties)
-			}
-			if rp := el.Relationship; rp != nil && rp.Properties != nil {
-				a.checkExpr(rp.Properties)
-			}
-			el = el.Next
+	projected := a.projected
+	a.projected = nil
+	for el := pp.Head; el != nil; el = el.Next {
+		if np := el.Node; np != nil && np.Properties != nil {
+			a.checkExpr(np.Properties)
+		}
+		if rp := el.Relationship; rp != nil && rp.Properties != nil {
+			a.checkExpr(rp.Properties)
 		}
 	}
+	a.projected = projected
 }
 
 // checkCreateNoRebind walks every node pattern in pat and reports a
@@ -1197,6 +1275,9 @@ func (a *analyser) patternIntroduce(pat *ast.Pattern) {
 	for _, pp := range pat.Paths {
 		a.pathPatternIntroduceSeen(pp, relSeen)
 	}
+	for _, pp := range pat.Paths {
+		a.checkPathPropertyExprs(pp)
+	}
 }
 
 // pathPatternIntroduce introduces one path pattern's variables with a
@@ -1205,6 +1286,7 @@ func (a *analyser) patternIntroduce(pat *ast.Pattern) {
 // comprehension — where per-pattern and per-clause scope coincide.
 func (a *analyser) pathPatternIntroduce(pp *ast.PathPattern) {
 	a.pathPatternIntroduceSeen(pp, make(map[string]bool))
+	a.checkPathPropertyExprs(pp)
 }
 
 // pathPatternIntroduceSeen is pathPatternIntroduce over a CALLER-OWNED
@@ -1474,9 +1556,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		proj = a.expandStar(proj)
 	}
 	a.returned = a.returnedVars(proj)
-	if proj.All {
-		return
-	}
+	a.columns = a.columnNames(proj)
 	// Reject duplicate output column names (e.g. RETURN 1 AS a, 2 AS a).
 	// openCypher 9 §3.3.3 raises ColumnNameConflict at compile time for
 	// any projection whose output column list is not unique.
@@ -1618,6 +1698,11 @@ func (a *analyser) checkExprForWith(e ast.Expression) {
 func (a *analyser) checkExpr(e ast.Expression) {
 	if e == nil {
 		return
+	}
+	if a.projected != nil {
+		if _, ok := a.projected[e.String()]; ok {
+			return
+		}
 	}
 	switch v := e.(type) {
 	case *ast.Variable:
@@ -1855,6 +1940,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		// and relationship variable must already be in scope. We only
 		// check references; we never call Define.
 		a.pathPatternRefCheck(v)
+		a.checkPathPropertyExprs(v)
 		a.checkPathNonEmptyRelTypesAndLabels(v)
 		// A bare node pattern such as `WHERE (n)` is not a valid
 		// predicate — openCypher requires at least one relationship in
@@ -1888,6 +1974,11 @@ func (a *analyser) checkExpr(e ast.Expression) {
 // existsSubquery analyses an EXISTS { … } expression.  The subquery sees all
 // outer-scope variables but may not leak its own variables outwards.
 func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
+	if e.Call { // exists(pattern) introduces no variable
+		for _, pp := range e.Pattern.Paths {
+			a.pathPatternRefCheck(pp)
+		}
+	}
 	sub := a.nested(a.scope.Child())
 	if e.Pattern != nil {
 		sub.patternIntroduce(e.Pattern)
@@ -1914,10 +2005,12 @@ func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
 // (github.com/neo4j/neo4j 2026.07.1,
 // community/cypher/front-end/ast/src/main/scala/org/neo4j/cypher/internal/ast/Query.scala:1157-1207).
 func (a *analyser) subqueryBranches(q ast.Query) {
+	var union unionColumns
 	for _, branch := range ast.QueryBranches(q) {
 		sub := a.nested(a.scope.Child())
 		sub.singleQuery(branch)
 		a.errs = append(a.errs, sub.errs...)
+		a.error(union.add(branch, sub))
 	}
 }
 
@@ -2433,26 +2526,16 @@ func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection) {
 	if proj == nil || len(proj.OrderBy) == 0 {
 		return
 	}
-	collapses := proj.Distinct
-	for _, item := range proj.Items {
-		if collapses {
-			break
-		}
-		collapses = containsAggregation(item.Expr)
-	}
-	if !collapses {
-		return
+	if proj.All || !collapsesRows(proj) {
+		return // a `*` projects every variable
 	}
 	projected := make(map[string]struct{}, len(proj.Items))
-	projectedExprs := make(map[string]struct{}, len(proj.Items))
 	for _, item := range proj.Items {
 		if name := projectedName(item.Expr, item.Alias); name != "" {
 			projected[name] = struct{}{}
 		}
-		if item.Expr != nil {
-			projectedExprs[item.Expr.String()] = struct{}{}
-		}
 	}
+	projectedExprs := projectedTexts(proj)
 	for _, s := range proj.OrderBy {
 		for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
 			if _, ok := projected[v]; ok {
@@ -2535,10 +2618,14 @@ func (c *freeVarCollector) bind(names ...string) func() {
 	}
 }
 
+// path walks a pattern. A projected expression does not stand for its column in a
+// property map: the planner leaves patterns as they are.
 func (c *freeVarCollector) path(p *ast.PathPattern) {
 	if p == nil {
 		return
 	}
+	defer func(m map[string]struct{}) { c.projectedExprs = m }(c.projectedExprs)
+	c.projectedExprs = nil
 	c.optName(p.Variable)
 	for step := p.Head; step != nil; step = step.Next {
 		if r := step.Relationship; r != nil {

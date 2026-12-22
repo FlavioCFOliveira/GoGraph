@@ -357,8 +357,8 @@ var profileCorpus = []string{
 
 	// Set operations — the plan ROOT here is built above buildOperator's
 	// recursion, which is how it stayed unmeasured until this gate was written.
-	"MATCH (n:P) RETURN n.age UNION MATCH (m:Q) RETURN m.age",
-	"MATCH (n:P) RETURN n.age UNION ALL MATCH (m:Q) RETURN m.age",
+	"MATCH (n:P) RETURN n.age AS age UNION MATCH (m:Q) RETURN m.age AS age",
+	"MATCH (n:P) RETURN n.age AS age UNION ALL MATCH (m:Q) RETURN m.age AS age",
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

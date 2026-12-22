@@ -98,6 +98,12 @@ const (
 	// empty scope).
 	KindNoVariablesInScope ErrorKind = "NO_VARIABLES_IN_SCOPE"
 
+	// KindDifferentColumnsInUnion is reported when the branches of a UNION do not
+	// return the same columns (openCypher 9, UNION: "The number and the names of
+	// the fields must be identical in all queries combined by using UNION").
+	// Surfaces as SyntaxError(DifferentColumnsInUnion).
+	KindDifferentColumnsInUnion ErrorKind = "DIFFERENT_COLUMNS_IN_UNION"
+
 	// KindNoExpressionAlias is reported when a WITH projection item is
 	// neither a bare Variable nor aliased via AS. openCypher 9 §5.1.2
 	// requires every non-Variable WITH item to have an explicit alias
@@ -326,6 +332,16 @@ func columnNameConflictError(name string, pos ast.Position) *ScopeError {
 	}
 }
 
+// differentColumnsError constructs a KindDifferentColumnsInUnion ScopeError for a
+// UNION branch that returns got where the first branch returns want.
+func differentColumnsError(want, got []string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindDifferentColumnsInUnion,
+		Pos:     pos,
+		Message: fmt.Sprintf("all UNION branches must return the same columns: %q in the first, %q here", want, got),
+	}
+}
+
 // unknownFunctionError constructs a KindUnknownFunction ScopeError for a
 // function-call expression whose name does not resolve to any registered
 // scalar built-in or recognised aggregate.
@@ -456,6 +472,10 @@ const (
 	// projection that declares duplicate output column names.
 	SubTypeColumnNameConflict = "ColumnNameConflict"
 
+	// SubTypeDifferentColumnsInUnion is the TCK sub-type for UNION branches with
+	// other columns.
+	SubTypeDifferentColumnsInUnion = "DifferentColumnsInUnion"
+
 	// SubTypeUnknownFunction is the canonical TCK sub-type for
 	// references to functions the engine does not implement.
 	SubTypeUnknownFunction = "UnknownFunction"
@@ -563,6 +583,7 @@ var kindMappings = []boltMapping{
 	{Kind: KindInvalidAggregation, Category: CategorySyntaxError, SubType: SubTypeInvalidAggregation},
 	{Kind: KindVariableAlreadyBound, Category: CategorySyntaxError, SubType: SubTypeVariableAlreadyBound},
 	{Kind: KindColumnNameConflict, Category: CategorySyntaxError, SubType: SubTypeColumnNameConflict},
+	{Kind: KindDifferentColumnsInUnion, Category: CategorySyntaxError, SubType: SubTypeDifferentColumnsInUnion},
 	{Kind: KindUnknownFunction, Category: CategorySyntaxError, SubType: SubTypeUnknownFunction},
 	{Kind: KindRelationshipUniqueness, Category: CategorySyntaxError, SubType: SubTypeRelationshipUniqueness},
 	{Kind: KindNegativeIntegerArgument, Category: CategorySyntaxError, SubType: SubTypeNegativeIntegerArgument},

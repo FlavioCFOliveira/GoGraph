@@ -11,6 +11,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
   statement deleted (rmp #3793).
 - `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
+- The openCypher 9 function `exists()`, over a property (`exists(n.name)`) or a relationship pattern
+  (`exists((n)-[:KNOWS]->())`). It compiles to `IS NOT NULL` or to `EXISTS { … }`; any other argument
+  is refused at compile time. Before, it passed the analysis and failed when it ran.
+  `cypher/ast.ExistsSubquery` gains the field `Call`, set for the pattern form (rmp #3840).
 
 ### Changed
 
@@ -26,6 +30,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `keys()` returns the keys in ascending byte order (rmp #3788).
 - Conditions of a WHERE that read one side of a Cartesian product are applied before the product:
   `MATCH (a), (b) WHERE id(a) = $s AND id(b) = $d` no longer tests every pair of nodes (rmp #3825).
+- **Breaking:** the branches of a UNION must return the same column names, also with `*` and without
+  AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
+  write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
+- Planning memory grows linearly with the number of clauses for joins without a numeric index on the
+  key, `EXISTS`, `CALL { }`, pattern comprehensions, `MERGE`, `DELETE`, `SET` of a map and `FOREACH`
+  (rmp #3839).
 - `ORDER BY` on maps orders by size, then by the smallest key that differs, instead of by hash
   (rmp #3787).
 - `properties()` and `keys()` of a node or relationship deleted earlier in the statement raise
@@ -100,6 +110,15 @@ and the project follows [Semantic Versioning](https://semver.org/).
   its procedure declares. Misuse is `VariableTypeConflict` (rmp #3836, #3837).
 - Items after `*` in WITH and RETURN are kept: `RETURN *, 1 AS y` lost `y`. An item that repeats a
   variable of the `*` is a `ColumnNameConflict` (rmp #3838).
+- The WHERE of a WITH filters the rows the WITH returns, after its ORDER BY, SKIP and LIMIT, and reads
+  the same value of `rand()` that the WITH returns (rmp #3844).
+- After aggregation or DISTINCT, the WHERE of a WITH sees only the projected columns and expressions.
+  Another variable, or an undefined one in the property map of a pattern, is `UndefinedVariable`
+  (rmp #3845).
+- ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
+- Registering a procedure recompiles the statements compiled before it (rmp #3848).
+- A join on a property of a relationship in the later MATCH could return no rows (rmp #3852).
+- A variable shadowed by a FOREACH loop variable read as null after the loop (rmp #3853).
 - Building the physical plan of a statement with thousands of `UNWIND`, `MATCH`, `CREATE`, `SET` or
   `REMOVE` clauses took time or memory quadratic in their number. It is now linear for these chains
   (rmp #3828).

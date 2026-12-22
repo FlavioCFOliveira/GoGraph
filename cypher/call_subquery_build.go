@@ -67,9 +67,9 @@ func (b *callSubqueryChildBuilder) build(plan ir.LogicalPlan, schema map[string]
 //
 // # Scope facts
 //
-// After the body is built the outer schema and the outer scope facts are put
-// back verbatim, as for every Apply-family operator whose inner bindings are
-// private. A returned column then needs the one kind of fact that survives a
+// Each branch is built with columns and scope facts of its own
+// ([buildOpts.beginBody]), as for every Apply-family operator whose inner bindings
+// are private, so the outer ones are as the outer plan left them. A returned column then needs the one kind of fact that survives a
 // projection: whether it holds a scalar, which tells the row binder not to read
 // an integer in it as a node id. The entity facts (relationship, path and
 // variable-length metadata) are column coordinates below a projection and are
@@ -101,9 +101,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	if argByTag == nil {
 		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
 	}
-	outerSchema := copySchema(schema)
-	outerFacts := bopts.snapshotScopeFacts()
-	outerWidth := schemaWidth(schema)
+	outerWidth := bopts.columns(schema)
 
 	branchPlans, distinct := unfoldCallSubqueryBranches(p.Inner)
 	if len(branchPlans) != len(p.ArgTags) {
@@ -113,8 +111,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	ops := make([]exec.Operator, len(branchPlans))
 	scalar := newReturnedScalarFacts(p.Columns)
 	for i, bp := range branchPlans {
-		restoreSchema(schema, outerSchema)
-		bopts.restoreScopeFacts(outerFacts)
+		body, outerFacts := bopts.beginBody(bp, schema, outerWidth)
 		var cols []string
 		if pr, ok := bp.(*ir.ProduceResults); ok {
 			cols = pr.Columns
@@ -122,17 +119,18 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 		}
 		args[i] = exec.NewArgument()
 		argByTag[p.ArgTags[i]] = args[i]
-		op, err := b.build(bp, schema, argByTag)
+		op, err := b.build(bp, body, argByTag)
 		delete(argByTag, p.ArgTags[i])
 		if err != nil {
 			return nil, err
 		}
 		if !p.Unit {
-			if op, _, err = wrapWithColumnPassthrough(op, cols, schema, bopts); err != nil {
+			if op, _, err = wrapWithColumnPassthrough(op, cols, body, bopts); err != nil {
 				return nil, err
 			}
 			scalar.intersect(bopts)
 		}
+		bopts.endBody(outerFacts)
 		ops[i] = op
 	}
 	inner := ops[0]
@@ -144,13 +142,14 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 		}
 	}
 
-	restoreSchema(schema, outerSchema)
-	bopts.restoreScopeFacts(outerFacts)
-	if !p.Unit {
+	if p.Unit {
+		bopts.noteWidth(p, schema, outerWidth)
+	} else {
 		for i, c := range p.Columns {
 			schema[c] = outerWidth + i
 		}
 		scalar.apply(bopts)
+		bopts.noteWidth(p, schema, outerWidth+len(p.Columns))
 	}
 	return exec.NewCallSubquery(outer, inner, args, p.Unit), nil
 }

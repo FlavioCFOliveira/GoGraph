@@ -933,11 +933,11 @@ func TestUnwind_VarNotVisibleBeforeUnwind(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestUnion_IndependentScopes(t *testing.T) {
-	// MATCH (n) RETURN n  UNION  MATCH (m) RETURN m — each branch is clean
+	// MATCH (n) RETURN n  UNION  MATCH (n) RETURN n — n is new in each branch
 	q := &ast.MultiQuery{
 		Parts: []*ast.SingleQuery{
 			singleNode([]ast.ReadingClause{matchNode("n")}, nil, nil, returnVar("n")),
-			singleNode([]ast.ReadingClause{matchNode("m")}, nil, nil, returnVar("m")),
+			singleNode([]ast.ReadingClause{matchNode("n")}, nil, nil, returnVar("n")),
 		},
 	}
 	assertClean(t, q)

@@ -263,8 +263,8 @@ func TestSubqueryForms_AcceptanceMatrix(t *testing.T) {
 		{"call-subquery-with", `MATCH (a:Person) CALL { WITH a MATCH (a)-[:KNOWS]->(b) RETURN b } RETURN count(b) AS n`, true, "supported by #2046"},
 		{"call-subquery-import", `CALL { MATCH (n:Person) RETURN n LIMIT 1 } RETURN n`, true, "supported by #2046"},
 
-		// ---- documented gaps: accepted by Neo4j 5.26, not by GoGraph. ----
-		{"exists-legacy-func", `MATCH (a:Person) WHERE exists(a.name) RETURN count(a) AS n`, false, "legacy exists(prop) function not implemented; use IS NOT NULL"},
+		// ---- the exists() function of openCypher 9. ----
+		{"exists-func", `MATCH (a:Person) WHERE exists(a.name) RETURN count(a) AS n`, true, "supported by #3840"},
 	}
 
 	for _, tc := range cases {

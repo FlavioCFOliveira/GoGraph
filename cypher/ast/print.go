@@ -668,6 +668,9 @@ func (p printer) optionalWhere(w *Where) string {
 }
 
 func (p printer) existsSubquery(e *ExistsSubquery) string {
+	if e.Call {
+		return "exists(" + p.pattern(e.Pattern) + ")"
+	}
 	if e.Pattern != nil {
 		return "EXISTS { " + p.pattern(e.Pattern) + p.optionalWhere(e.Where) + " }"
 	}
