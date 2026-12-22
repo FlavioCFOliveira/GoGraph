@@ -15,7 +15,8 @@ import (
 
 // TestConformance runs the ioconf identity suite over GraphML: nodes,
 // labels, typed properties and weighted edges; a string outside the XML 1.0
-// Char production is refused with ErrInvalidXMLChar.
+// Char production is refused with ErrInvalidXMLChar, a temporal with a year
+// outside -999999999..+999999999 with lpg.ErrInvalidTemporal.
 func TestConformance(t *testing.T) {
 	testfw.Begin(t)
 	ioconf.Run(t, &ioconf.Format{
@@ -39,14 +40,11 @@ func TestConformance(t *testing.T) {
 			_, err := graphml.BuildStore(ctx, r, dir, graphml.DefaultMaxBytes)
 			return err
 		},
-		Isolated:   true,
-		StringOK:   xmlChars,
-		InvalidErr: graphml.ErrInvalidXMLChar,
-		Defects: []ioconf.Defect{{
-			Name:   "extended-year-temporal",
-			Awaits: "rmp #3762: graphml writes temporal values with a year outside 0000-9999 that its reader refuses",
-			Value:  ioconf.ExtendedYearTemporal,
-		}},
+		Isolated:        true,
+		StringOK:        xmlChars,
+		InvalidErr:      graphml.ErrInvalidXMLChar,
+		ValueOK:         ioconf.TemporalInRange,
+		InvalidValueErr: lpg.ErrInvalidTemporal,
 	})
 }
 

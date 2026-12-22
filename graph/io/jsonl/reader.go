@@ -394,6 +394,9 @@ func decodePropertyValueDepth(kind, value string, depth int) (lpg.PropertyValue,
 		if err := t.UnmarshalText([]byte(value)); err != nil {
 			return lpg.PropertyValue{}, fmt.Errorf("temporal: %w", err)
 		}
+		if err := checkTemporalRange(t); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("temporal: %w", err)
+		}
 		return lpg.TemporalValue(t), nil
 	case "point":
 		var p lpg.Point

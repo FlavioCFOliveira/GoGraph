@@ -50,6 +50,8 @@ A third optional column is parsed as an `int64` edge weight.
 
 The byte cap (`Options.MaxBytes`) draws at most cap+1 bytes from the source; once exceeded, every later read fails with `ErrInputTooLarge` without reading.
 
+A node key containing a carriage return followed by a line feed (CR LF) is refused: `Write`, `WriteCtx`, `WriteStore` and `WriteStoreCtx` fail with `csv.ErrCRLFInKey`. The reader parses with `encoding/csv`, which removes the CR of every CR LF, inside a quoted field too, and CSV has no escape that could carry it (rmp #3761). A lone CR or LF in a key round-trips. In a file written by another tool, a CR LF inside a quoted field is read as LF.
+
 ## GraphML
 
 The reader accepts the conventional shape:
@@ -106,6 +108,8 @@ The reader/writer accept the `Record` shape and the writer
 suppresses HTML escaping so the output matches conventional JSON
 tooling.
 
+JSON text is UTF-8. A node key or string property value (a list element included) that is not valid UTF-8 is refused: every JSON Lines writer fails with `jsonl.ErrInvalidUTF8` instead of writing U+FFFD (rmp #3763), as the GraphML writer refuses it with `graphml.ErrInvalidXMLChar`. Labels and property keys are always valid UTF-8, because the store refuses any other name. Arbitrary bytes belong in a `PropBytes` value, written as base64.
+
 ## Node labels
 
 The property-aware encoders (`WriteWithProps` / `ReadWithProps`) carry node
@@ -157,6 +161,8 @@ with a first byte that tagged its kind (`0x01` … `0x06`). The reader keeps tha
 meaning: a `string` value with such a first byte whose text parses as the tagged
 kind is imported as the temporal. The writer therefore exports a genuine string
 with such a first byte as kind `rawstring`, which is always imported as a string.
+
+The exported temporal types span the years −999999999 to +999999999, the openCypher range (the TCK's `Temporal10.feature`). A Date, LocalDateTime or DateTime whose year lies outside it (for a DateTime, the year of its wall clock at its offset) can be stored through the Go API but is not exported: the GraphML and JSON Lines writers fail with an error wrapping `lpg.ErrInvalidTemporal`, and both readers refuse such a value with the same error (rmp #3762). Time, LocalTime and Duration carry no year and are unaffected.
 
 ## Point property values
 

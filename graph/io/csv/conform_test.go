@@ -13,7 +13,8 @@ import (
 )
 
 // TestConformance runs the ioconf identity suite over the CSV edge list: an
-// edge list carries neither isolated nodes, labels nor properties.
+// edge list carries neither isolated nodes, labels nor properties; a key
+// holding CR LF is refused with ErrCRLFInKey.
 func TestConformance(t *testing.T) {
 	testfw.Begin(t)
 	opts := csv.DefaultOptions()
@@ -39,10 +40,7 @@ func TestConformance(t *testing.T) {
 			_, err := csv.BuildStore(ctx, r, dir, opts)
 			return err
 		},
-		Defects: []ioconf.Defect{{
-			Name:   "crlf-in-key",
-			Awaits: "rmp #3761: csv round trip turns CR LF inside a key into LF",
-			String: func(s string) bool { return strings.Contains(s, "\r\n") },
-		}},
+		StringOK:   func(s string) bool { return !strings.Contains(s, "\r\n") },
+		InvalidErr: csv.ErrCRLFInKey,
 	})
 }

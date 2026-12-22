@@ -155,6 +155,13 @@ func (sw *storeWriter) nodes(ctx context.Context, withLabels bool) error {
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		sw.key = nodes.Key()
+		// Every edge endpoint is a keyed node of the same snapshot, written
+		// here first, so this check covers the edge records' src and dst too.
+		// Labels and property keys need none: the token store refuses a name
+		// that is not valid UTF-8.
+		if err := checkUTF8("node key", sw.key); err != nil {
+			return err
+		}
 		sw.rec = Record{Type: "node", ID: &sw.key}
 		if withLabels {
 			if labels, err = nodes.Labels(ctx, labels); err != nil {

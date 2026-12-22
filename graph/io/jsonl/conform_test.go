@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
@@ -13,7 +14,9 @@ import (
 )
 
 // TestConformance runs the ioconf identity suite over JSON Lines: node
-// records with labels, typed property records and weighted edge records.
+// records with labels, typed property records and weighted edge records; a
+// string that is not valid UTF-8 is refused with ErrInvalidUTF8, a temporal
+// with a year outside -999999999..+999999999 with lpg.ErrInvalidTemporal.
 func TestConformance(t *testing.T) {
 	testfw.Begin(t)
 	ioconf.Run(t, &ioconf.Format{
@@ -46,15 +49,10 @@ func TestConformance(t *testing.T) {
 			_, err := jsonl.BuildStore(ctx, r, dir, jsonl.DefaultMaxBytes)
 			return err
 		},
-		Isolated: true,
-		Defects: []ioconf.Defect{{
-			Name:   "extended-year-temporal",
-			Awaits: "rmp #3762: jsonl writes temporal values with a year outside 0000-9999 that its reader refuses",
-			Value:  ioconf.ExtendedYearTemporal,
-		}, {
-			Name:   "invalid-utf8",
-			Awaits: "rmp #3763: jsonl writes invalid UTF-8 keys, labels and strings as U+FFFD without an error",
-			String: ioconf.InvalidUTF8,
-		}},
+		Isolated:        true,
+		StringOK:        utf8.ValidString,
+		InvalidErr:      jsonl.ErrInvalidUTF8,
+		ValueOK:         ioconf.TemporalInRange,
+		InvalidValueErr: lpg.ErrInvalidTemporal,
 	})
 }

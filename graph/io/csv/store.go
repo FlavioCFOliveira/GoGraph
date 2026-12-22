@@ -133,6 +133,9 @@ func newRowWriter(w io.Writer, opts Options) *rowWriter {
 
 // write encodes one row; see the cell rules of [WriteCtx].
 func (rw *rowWriter) write(srcCell, dstCell string, weight int64) error {
+	if err := checkKeyCells(srcCell, dstCell); err != nil {
+		return err
+	}
 	rw.weightScratch = strconv.AppendInt(rw.weightScratch[:0], weight, 10)
 	//nolint:gosec // zero-copy view of weightScratch; csv.Writer.Write consumes it synchronously (see WriteCtx)
 	weightCell := unsafe.String(unsafe.SliceData(rw.weightScratch), len(rw.weightScratch))

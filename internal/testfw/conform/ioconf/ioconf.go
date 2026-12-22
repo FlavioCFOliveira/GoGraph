@@ -26,11 +26,17 @@
 //     have is reproduced in a row gated by testfw.AwaitsFix, while the other
 //     rows draw no string or value it alters;
 //   - rejected-strings (Format.StringOK set): a string the format declares it
-//     cannot carry makes the writer fail with Format.InvalidErr, or, when the
-//     writer accepts it, round-trips exactly.
+//     cannot carry, as a key through the edge writer and the store writer
+//     and, with a property writer, as a label (when valid UTF-8, which the
+//     store requires of a label) and a string value, makes the
+//     writer fail with Format.InvalidErr, or, when the writer accepts it,
+//     round-trips exactly;
+//   - rejected-values (Format.ValueOK set): a property value the format
+//     declares it cannot carry makes the property writer and the store
+//     writer fail with Format.InvalidValueErr, or round-trips exactly.
 //
-// A string accepted by Format.StringOK must round-trip exactly; a format never
-// alters one silently.
+// A string accepted by Format.StringOK and a value accepted by Format.ValueOK
+// must round-trip exactly; a format never alters one silently.
 //
 // ioconf does not know any wire format: the caller's Format adapts its
 // package's functions.
@@ -49,8 +55,8 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/big"
 	"math/rand/v2"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +106,14 @@ type Format struct {
 	// InvalidErr is the error, matched with errors.Is, a writer returns for a
 	// string StringOK rejects.
 	InvalidErr error
+	// ValueOK, when set, reports whether the format can carry the property
+	// value v (never a list: lists are checked element by element); the
+	// random graphs draw only such values, and the rejected-values row checks
+	// the others. nil accepts every value. It needs WriteProps.
+	ValueOK func(v value.PropertyValue) bool
+	// InvalidValueErr is the error, matched with errors.Is, a writer returns
+	// for a value ValueOK rejects.
+	InvalidValueErr error
 	// Defects are the format's known round-trip defects: the random graphs
 	// avoid the strings and values they name, and each gets a
 	// known-defects/<Name> row, gated by testfw.AwaitsFix, that reproduces it.
@@ -121,9 +135,10 @@ type Defect struct {
 }
 
 // filter is what a graph generator draws: strings accepted by ok and hit by
-// no defect, values hit by no defect.
+// no defect, values accepted by valueOK and hit by no defect.
 type filter struct {
 	ok      func(string) bool
+	valueOK func(value.PropertyValue) bool
 	defects []Defect
 }
 
@@ -149,6 +164,9 @@ func (f filter) val(v value.PropertyValue) bool {
 		return true
 	}
 	if s, ok := v.String(); ok && !f.str(s) {
+		return false
+	}
+	if f.valueOK != nil && !f.valueOK(v) {
 		return false
 	}
 	for _, d := range f.defects {
@@ -242,17 +260,25 @@ func Run(t *testing.T, f *Format) {
 			runRejected(t, env, f)
 		})
 	}
+	if f.ValueOK != nil {
+		t.Run("rejected-values", func(t *testing.T) {
+			env := testfw.Begin(t)
+			runRejectedValues(t, env, f)
+		})
+	}
 }
 
 // filter returns the generator filter of f.
-func (f *Format) filter() filter { return filter{ok: f.StringOK, defects: f.Defects} }
+func (f *Format) filter() filter {
+	return filter{ok: f.StringOK, valueOK: f.ValueOK, defects: f.Defects}
+}
 
 // runDefect reproduces defect d: a random graph holding at least one string
 // or value d names must round-trip exactly through the edge writer and, when
 // the format has one, the property writer.
 func runDefect(t *testing.T, env *testfw.Env, f *Format, d Defect) {
 	r := env.Rand()
-	others := filter{ok: f.StringOK}
+	others := filter{ok: f.StringOK, valueOK: f.ValueOK}
 	for _, o := range f.Defects {
 		if o.Name != d.Name {
 			others.defects = append(others.defects, o)
@@ -718,8 +744,11 @@ func closeStore(t *testing.T, s *storetest.Store[string, int64]) {
 }
 
 // runRejected is the rejected-strings row: for every adversarial key and a
-// few random strings StringOK rejects, writing a graph that holds it as a key
-// fails with Format.InvalidErr or round-trips exactly.
+// few random strings StringOK rejects, writing a graph that holds it fails
+// with Format.InvalidErr or round-trips exactly — as a key through the edge
+// writer; as a label and as a string value through the property writer, when
+// there is one; and, for the first such string, as a key through the store
+// writer, when there is one.
 func runRejected(t *testing.T, env *testfw.Env, f *Format) {
 	r := env.Rand()
 	var rejected []string
@@ -733,6 +762,9 @@ func runRejected(t *testing.T, env *testfw.Env, f *Format) {
 			rejected = append(rejected, s)
 		}
 	}
+	if len(rejected) == 0 {
+		t.Fatalf("ioconf %s: StringOK accepts every adversarial key and random string: the row checks nothing", f.Name)
+	}
 	for _, s := range rejected {
 		d := &Data{Nodes: []Node{{Key: "a"}, {Key: s}}, Edges: []Edge{{Src: "a", Dst: s, W: 1}}}
 		var b bytes.Buffer
@@ -741,38 +773,156 @@ func runRejected(t *testing.T, env *testfw.Env, f *Format) {
 			if f.InvalidErr == nil || !errors.Is(err, f.InvalidErr) {
 				t.Errorf("ioconf %s: WriteEdges of key %q: error %v, want one wrapping %v", f.Name, s, err, f.InvalidErr)
 			}
-			continue
+		} else {
+			a, err := f.ReadEdges(ctx(t), bytes.NewReader(b.Bytes()))
+			switch {
+			case err != nil:
+				t.Errorf("ioconf %s: key %q was written but its output does not read back: %v\n%s", f.Name, s, err, clip(b.Bytes()))
+			default:
+				if got, want := CanonAdjList(a), d.Canon(f.Isolated, false); !slices.Equal(got, want) {
+					t.Errorf("ioconf %s: key %q was written and silently altered: got %q, want %q", f.Name, s, got, want)
+				}
+			}
 		}
-		a, err := f.ReadEdges(ctx(t), bytes.NewReader(b.Bytes()))
-		if err != nil {
-			t.Errorf("ioconf %s: key %q was written but its output does not read back: %v\n%s", f.Name, s, err, clip(b.Bytes()))
-			continue
+		if f.WriteProps != nil {
+			// The token store refuses a label that is not valid UTF-8, so
+			// only a valid one can reach the writer.
+			if utf8.ValidString(s) {
+				label := &Data{Nodes: []Node{{Key: "a", Labels: []string{s}}}}
+				checkRejectedProps(t, f, fmt.Sprintf("label %q", s), label, f.InvalidErr)
+			}
+			str := &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": value.StringValue(s)}}}}
+			checkRejectedProps(t, f, fmt.Sprintf("string value %q", s), str, f.InvalidErr)
 		}
-		if got, want := CanonAdjList(a), d.Canon(f.Isolated, false); !slices.Equal(got, want) {
-			t.Errorf("ioconf %s: key %q was written and silently altered: got %q, want %q", f.Name, s, got, want)
-		}
+	}
+	if f.WriteStore != nil {
+		s := rejected[0]
+		d := &Data{Nodes: []Node{{Key: "a"}, {Key: s}}, Edges: []Edge{{Src: "a", Dst: s, W: 1}}}
+		checkRejectedStore(t, env, f, fmt.Sprintf("key %q", s), d, f.InvalidErr)
 	}
 }
 
-// extendedYear matches a date whose year lies outside 0000–9999: signed, or
-// of more than four digits.
-var extendedYear = regexp.MustCompile(`(^|\D)([+-]\d+|\d{5,})-\d{2}-\d{2}`)
+// runRejectedValues is the rejected-values row: up to four random property
+// values ValueOK rejects (each holding only strings StringOK accepts), each
+// as the one property of a node, make the property writer fail with
+// Format.InvalidValueErr or round-trip exactly; the first does the same
+// through the store writer, when there is one.
+func runRejectedValues(t *testing.T, env *testfw.Env, f *Format) {
+	if f.WriteProps == nil {
+		t.Fatalf("ioconf %s: ValueOK is set but the format has no property writer", f.Name)
+	}
+	r := env.Rand()
+	bad := filter{valueOK: f.ValueOK}
+	carried := filter{ok: f.StringOK, defects: f.Defects}
+	var rejected []value.PropertyValue
+	for i := 0; i < 4096 && len(rejected) < 4; i++ {
+		if v := randgen.PropertyValue(r, nil, maxBytes); !bad.val(v) && carried.val(v) {
+			rejected = append(rejected, v)
+		}
+	}
+	if len(rejected) == 0 {
+		t.Fatalf("ioconf %s: 4096 random values hold none ValueOK rejects: the row checks nothing", f.Name)
+	}
+	one := func(v value.PropertyValue) *Data {
+		return &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": v}}}}
+	}
+	for _, v := range rejected {
+		checkRejectedProps(t, f, "value "+CanonValue(v), one(v), f.InvalidValueErr)
+	}
+	if f.WriteStore != nil {
+		checkRejectedStore(t, env, f, "value "+CanonValue(rejected[0]), one(rejected[0]), f.InvalidValueErr)
+	}
+}
 
-// ExtendedYearTemporal reports a temporal value whose text form carries a
-// year outside 0000–9999 (for example "+169548257245-09-24T18:23:23"), a
-// Defect.Value predicate.
-func ExtendedYearTemporal(v value.PropertyValue) bool {
+// checkRejectedProps writes d, which holds what, through the property writer:
+// the writer must fail with an error wrapping want, or the output must read
+// back identical.
+func checkRejectedProps(t *testing.T, f *Format, what string, d *Data, want error) {
+	t.Helper()
+	var b bytes.Buffer
+	if err := f.WriteProps(ctx(t), &b, d.LPG(t)); err != nil {
+		if want == nil || !errors.Is(err, want) {
+			t.Errorf("ioconf %s: WriteProps of %s: error %v, want one wrapping %v", f.Name, what, err, want)
+		}
+		return
+	}
+	back, err := f.ReadProps(ctx(t), bytes.NewReader(b.Bytes()))
+	if err != nil {
+		t.Errorf("ioconf %s: %s was written but its output does not read back: %v\n%s", f.Name, what, err, clip(b.Bytes()))
+		return
+	}
+	defer closeLPG(t, back)
+	if got, wantC := CanonLPG(t, back), d.Canon(true, true); !slices.Equal(got, wantC) {
+		t.Errorf("ioconf %s: %s was written and silently altered: got %q, want %q", f.Name, what, got, wantC)
+	}
+}
+
+// checkRejectedStore loads d, which holds what, into a fresh store and exports
+// it through the store writer: the writer must fail with an error wrapping
+// want, or the output must read back identical.
+func checkRejectedStore(t *testing.T, env *testfw.Env, f *Format, what string, d *Data, want error) {
+	t.Helper()
+	c := ctx(t)
+	s := storetest.Open[string, int64](t, env)
+	defer closeStore(t, s)
+	if err := d.Load(c, s.Graph()); err != nil {
+		t.Fatalf("ioconf %s: load %s: %v", f.Name, what, err)
+	}
+	var b bytes.Buffer
+	if err := f.WriteStore(c, &b, s.Graph()); err != nil {
+		if want == nil || !errors.Is(err, want) {
+			t.Errorf("ioconf %s: WriteStore of %s: error %v, want one wrapping %v", f.Name, what, err, want)
+		}
+		return
+	}
+	props := f.WriteProps != nil
+	var got []string
+	if props {
+		g, err := f.ReadProps(c, bytes.NewReader(b.Bytes()))
+		if err != nil {
+			t.Errorf("ioconf %s: %s was exported but does not read back: %v\n%s", f.Name, what, err, clip(b.Bytes()))
+			return
+		}
+		defer closeLPG(t, g)
+		got = CanonLPG(t, g)
+	} else {
+		a, err := f.ReadEdges(c, bytes.NewReader(b.Bytes()))
+		if err != nil {
+			t.Errorf("ioconf %s: %s was exported but does not read back: %v\n%s", f.Name, what, err, clip(b.Bytes()))
+			return
+		}
+		got = CanonAdjList(a)
+	}
+	if wantC := d.Canon(props || f.Isolated, props); !slices.Equal(got, wantC) {
+		t.Errorf("ioconf %s: %s was exported and silently altered: got %q, want %q", f.Name, what, got, wantC)
+	}
+}
+
+// TemporalInRange reports whether v is not a temporal, or is one whose
+// rendered year lies within the openCypher range -999999999..+999999999 (the
+// span the TCK's Temporal10.feature uses), a Format.ValueOK predicate: the
+// GraphML and JSONL writers refuse a Date, LocalDateTime or DateTime outside
+// it. The bounds are derived here from time.Date and the DateTime wall clock
+// is summed in big-integer arithmetic, independently of the format packages.
+func TemporalInRange(v value.PropertyValue) bool {
 	tm, ok := v.Temporal()
 	if !ok {
-		return false
+		return true
 	}
-	b, err := tm.MarshalText()
-	return err == nil && extendedYear.Match(b)
+	minDay := time.Date(-999_999_999, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	maxDay := time.Date(999_999_999, 12, 31, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	minSec, maxSec := minDay*86400, maxDay*86400+86399
+	switch tm.Kind {
+	case value.TemporalDate:
+		return tm.Days >= minDay && tm.Days <= maxDay
+	case value.TemporalLocalDateTime:
+		return tm.Seconds >= minSec && tm.Seconds <= maxSec
+	case value.TemporalDateTime:
+		wall := new(big.Int).Add(big.NewInt(tm.Seconds), big.NewInt(int64(tm.Offset)))
+		return wall.Cmp(big.NewInt(minSec)) >= 0 && wall.Cmp(big.NewInt(maxSec)) <= 0
+	}
+	return true
 }
-
-// InvalidUTF8 reports a string that is not valid UTF-8, a Defect.String
-// predicate.
-func InvalidUTF8(s string) bool { return !utf8.ValidString(s) }
 
 // NewData draws a random graph as Run draws it for f: strings f.StringOK
 // accepts, no string or value of f.Defects; with props, nodes carry labels and

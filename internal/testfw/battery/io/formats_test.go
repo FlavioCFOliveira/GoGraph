@@ -64,7 +64,6 @@ func formats(canon lpgCanon) []format {
 		}
 		return def
 	}
-	temporal := ioconf.Defect{Name: "extended-year-temporal", Value: ioconf.ExtendedYearTemporal}
 	return []format{
 		{
 			name:   "csv",
@@ -75,7 +74,8 @@ func formats(canon lpgCanon) []format {
 					_, err := csv.WriteCtx(ctx, w, a, csv.DefaultOptions())
 					return err
 				},
-				Defects: []ioconf.Defect{{Name: "crlf-in-key", String: func(s string) bool { return strings.Contains(s, "\r\n") }}},
+				StringOK:   func(s string) bool { return !strings.Contains(s, "\r\n") },
+				InvalidErr: csv.ErrCRLFInKey,
 			},
 			readers: []reader{{name: "ReadIntoCtx", read: func(ctx context.Context, r io.Reader, max int64) ([]string, error) {
 				a, _, err := csv.ReadIntoCtx(ctx, r, csvOpts(max))
@@ -86,12 +86,14 @@ func formats(canon lpgCanon) []format {
 			name:   "graphml",
 			tooBig: graphml.ErrInputTooLarge,
 			conf: ioconf.Format{
-				Name:       "graphml",
-				WriteEdges: graphml.WriteCtx,
-				WriteProps: graphml.WriteWithPropsCtx,
-				Isolated:   true,
-				StringOK:   xmlChars,
-				Defects:    []ioconf.Defect{temporal},
+				Name:            "graphml",
+				WriteEdges:      graphml.WriteCtx,
+				WriteProps:      graphml.WriteWithPropsCtx,
+				Isolated:        true,
+				StringOK:        xmlChars,
+				InvalidErr:      graphml.ErrInvalidXMLChar,
+				ValueOK:         ioconf.TemporalInRange,
+				InvalidValueErr: lpg.ErrInvalidTemporal,
 			},
 			readers: []reader{
 				{name: "ReadIntoCappedCtx", read: func(ctx context.Context, r io.Reader, max int64) ([]string, error) {
@@ -116,8 +118,11 @@ func formats(canon lpgCanon) []format {
 					_, err := jsonl.WriteWithPropsCtx(ctx, w, g)
 					return err
 				},
-				Isolated: true,
-				Defects:  []ioconf.Defect{temporal, {Name: "invalid-utf8", String: ioconf.InvalidUTF8}},
+				Isolated:        true,
+				StringOK:        utf8.ValidString,
+				InvalidErr:      jsonl.ErrInvalidUTF8,
+				ValueOK:         ioconf.TemporalInRange,
+				InvalidValueErr: lpg.ErrInvalidTemporal,
 			},
 			readers: []reader{
 				{name: "ReadIntoCappedCtx", read: func(ctx context.Context, r io.Reader, max int64) ([]string, error) {
