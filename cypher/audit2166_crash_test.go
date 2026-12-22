@@ -155,6 +155,14 @@ func audRequireExact(t *testing.T, eng *Engine, which, stage string) {
 func TestAudit2166_CrashDuringRelIndexDDL(t *testing.T) {
 	for _, which := range []string{"tw", "lk"} {
 		for _, sc := range audScenarios {
+			if which == "lk" && sc.kill == "backfill" {
+				// No backfill window exists for a LOOKUP index (rmp #3759):
+				// paged indexDef creates it ONLINE, so CreateIndex never
+				// calls PopulateIndex and the watcher has nothing to kill.
+				// Its one crash window, the commit of the schema record,
+				// is the create/pre-datasync row.
+				continue
+			}
 			t.Run(sc.name+"/"+which, func(t *testing.T) {
 				dir := filepath.Join(t.TempDir(), "db")
 				eng, o := riOpenPaged(t, dir)
