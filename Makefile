@@ -37,7 +37,7 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN { FS = ":.*##"; printf "Available targets:\n" } /^[a-zA-Z_-]+:.*##/ { printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk 'BEGIN { FS = ":.*##"; printf "Available targets:\n" } /^[a-zA-Z0-9_-]+:.*##/ { printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 # shell-guard turns the assumption above into an assertion. It is a prerequisite
 # of `ci` and of `test-short`, so the gate cannot run in a regime where a test
@@ -226,7 +226,13 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # the 3.81 macOS ships it was inert, this pipeline reported the budget script's
 # status alone, and a real `FAIL` read as exit 0 (rmp #2672). `shell-guard` is a
 # prerequisite of this target so that regime cannot return unnoticed.
+#
+# Every test binary of the run gets one GOGRAPH_TEST_SEED: the caller's, or a
+# random one, printed first. The other GOGRAPH_TEST_* knobs of internal/testfw,
+# GOGRAPH_TEST_MAXFAILURES included, pass through the environment.
 test-short: shell-guard ## [layer: short]   local default — every package, race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
+	@source scripts/testfw-common.sh; testfw_seed; \
+	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
 	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(shell $(GO) list $(PACKAGES)) | bash scripts/pkg_time_budget.sh
 
 # TIMING_PKGS are the packages holding short-layer assertions whose subject is a
@@ -432,6 +438,91 @@ test-crashinject: ## Run crash-injection battery (requires gograph_crashinject b
 		./internal/crashpoint/... \
 		./store/recovery/...
 
+# ── Test framework (internal/testfw, docs/test-framework.md) ───────
+# test-fw and its layers run the framework's own packages, batteries and algorithm
+# oracles, plus the conformance tests of the packages that call its suites. All of
+# them print one master seed first and need TESTFW_RAM, a directory on a mounted
+# RAM volume, for graph data; scripts/testfw-run.sh holds the mechanics.
+TESTFW_RAM     ?=
+TESTFW_LOG_DIR ?= /Volumes/DataAUX/cache/gograph-campaign
+TESTFW_P       ?= 4
+export TESTFW_RAM TESTFW_LOG_DIR TESTFW_P
+
+# The packages outside internal/testfw whose conform_test.go applies a base suite.
+# internal/scriptgate requires this list to equal the tree.
+TESTFW_CONFORM_PKGS = \
+	./graph/adjlist ./graph/index/bsi ./graph/index/btree ./graph/index/count \
+	./graph/index/hash ./graph/index/label ./graph/index/relprop ./graph/index/stats \
+	./graph/io/csv ./graph/io/graphml ./graph/io/jsonl ./graph/lpg ./graph/lpg/paged \
+	./internal/lpgtest ./internal/testfs ./search ./store/btree ./store/kernel \
+	./store/pagecache ./store/pagefile ./store/wal
+
+# The packages of the two diagnostic builds. Add a package here and nowhere else.
+# internal/scriptgate requires every package with a file that needs the tag.
+# graph/lpg/paged and store/txn/pagedcommit hold regression tests of cursor misuse
+# (rmp #3764) that can fail only under the tag.
+TESTFW_INVARIANTS_PKGS = \
+	./store/kernel/ ./internal/testfw/conform/kernelconf/ ./graph/lpg/paged/ \
+	./store/txn/pagedcommit/
+TESTFW_TESTPOINT_PKGS = \
+	./internal/crashpoint/ ./internal/testfw/tpoint/ ./internal/testfw/battery/crash/ \
+	./internal/testfw/battery/lifecycle/ ./internal/testfw/faultfs/ \
+	./internal/testfw/storecheck/ ./store/bulk/
+
+.PHONY: test-fw
+test-fw: ## [layer: short]   Test framework: ./internal/testfw/... and every conformance suite, one printed seed, graph data under TESTFW_RAM=<RAM volume dir>
+	@TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw $(SHORT_TIMEOUT) ./internal/testfw/...
+
+.PHONY: test-fw-soak
+test-fw-soak: ## [layer: soak]    test-fw with -tags=soak: dataset runs, larger workloads (TESTFW_RAM required; SOAK_TIMEOUT overridable)
+	@TESTFW_TAGS=soak TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw-soak $(SOAK_TIMEOUT) ./internal/testfw/...
+
+.PHONY: test-fw-nightly
+test-fw-nightly: ## [layer: nightly] test-fw with -tags=soak,nightly (TESTFW_RAM required; NIGHTLY_TIMEOUT overridable)
+	@TESTFW_TAGS=soak,nightly TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw-nightly $(NIGHTLY_TIMEOUT) ./internal/testfw/...
+
+# A stage of `ci`, so it does not require a RAM volume. It is the only run of the
+# gograph_invariants build.
+.PHONY: test-fw-invariants
+test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
+	@source scripts/testfw-common.sh; testfw_seed; \
+	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
+	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)
+
+.PHONY: test-fw-testpoint
+test-fw-testpoint: ## [layer: short]   Named test points: TESTFW_TESTPOINT_PKGS built with -tags=gograph_testpoint (TESTFW_RAM required; part of ci-soak and ci-nightly)
+	@TESTFW_TAGS=gograph_testpoint scripts/testfw-run.sh test-fw-testpoint $(SHORT_TIMEOUT) $(TESTFW_TESTPOINT_PKGS)
+
+# PKG, RUN, N, TESTFW_TAGS and GOGRAPH_TEST_SEED reach the script through the
+# environment, where make puts command-line variables, so a pattern needs no
+# second level of quoting. A `$` in RUN is written `$$` on the command line.
+.PHONY: testfw-beast
+testfw-beast: ## [layer: any]     Repeat tests in N processes with fresh seeds, or with GOGRAPH_TEST_SEED: make testfw-beast PKG=<pkg> RUN=<regexp> N=<n> [TESTFW_TAGS=<tags>]
+	@GO='$(GO)' scripts/testfw-beast.sh
+
+.PHONY: testfw-reproduce
+testfw-reproduce: ## [layer: any]     Run every REPRODUCE line of a log again: make testfw-reproduce LOG=<file>
+	@GO='$(GO)' scripts/testfw-reproduce.sh "$${LOG:-}"
+
+# TESTFW_PYTHON must import networkx 3.2.1, scipy 1.13.1 and numpy 2.0.2 under -I,
+# which hides the per-user site directory: use a virtual environment. The script
+# exits 2 naming the version it needs.
+TESTFW_PYTHON ?= /usr/bin/python3
+
+.PHONY: testfw-goldens
+testfw-goldens: ## [layer: none]    Regenerate the algorithm goldens: make testfw-goldens TESTFW_PYTHON=<venv>/bin/python
+	$(GO) run ./internal/testfw/golden/emitcorpus
+	$(TESTFW_PYTHON) -I internal/testfw/golden/gen/nx_goldens.py --corpus internal/testfw/golden/testdata/corpus --out internal/testfw/golden/testdata
+
+.PHONY: testfw-neo4jdiff
+testfw-neo4jdiff: ## [layer: nightly] Differential campaign against a running Neo4j; skips without one (scripts/testfw-neo4jdiff.sh)
+	@scripts/testfw-neo4jdiff.sh
+
+# 24 h is the age from which internal/tmphygiene counts a directory as stranded.
+.PHONY: testfw-clean-kept
+testfw-clean-kept: ## [layer: none]    Remove the directories failed tests kept under TMPDIR more than 24 h ago
+	@find "$${TMPDIR:-/tmp}/" -mindepth 1 -maxdepth 1 -type d -name 'gograph-testfw-*' -mmin +1440 -print -exec rm -rf {} +
+
 .PHONY: check-soak-build
 check-soak-build: ## Verify soak- AND nightly-tagged files compile and vet clean (pre-push guard for the deferred test layers)
 	# The short layer (go test ./..., no tags) never compiles soak/nightly
@@ -576,6 +667,9 @@ lint: ## Run golangci-lint (auto-install if missing)
 # reasons, not for coverage of extra code. Cheapest first, inside the test block
 # exactly as inside the static block.
 #
+# WHY test-fw-invariants IS LAST. It is the only run of the gograph_invariants
+# build, so its failures mean nothing until the default build has passed.
+#
 # WHY cover-gate IS NOT HERE. It ran `go test -coverpkg=./... -covermode=atomic
 # ./...` — the WHOLE module suite a SECOND time, differently instrumented — so a
 # green gate executed the entire corpus twice. Coverage is a quality metric, not
@@ -609,7 +703,7 @@ lint: ## Run golangci-lint (auto-install if missing)
 # those allocation assertions ran with coverage counters active, which allocate
 # on their own account; test-uninstrumented is the phase that applies neither
 # instrumentation.
-CI_STAGES ?= shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-short
+CI_STAGES ?= shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-short test-fw-invariants
 
 # Where per-stage logs and completion stamps live. Under build/, which .gitignore
 # already covers — that matters, because the stamp key is computed over exactly
@@ -627,14 +721,14 @@ CI_NEVER_STAMP ?= vulncheck
 # Environment overrides that change what a stage DOES without changing a file,
 # folded into the stamp key so an override invalidates the stamps. Changes to the
 # defaults live in this Makefile, which the key already covers by content.
-CI_KEY_EXTRA ?= SHORT_TIMEOUT=$(SHORT_TIMEOUT) SOFT_BUDGET=$(SOFT_BUDGET) HARD_BUDGET=$(HARD_BUDGET) OVERRIDES=$(PKG_HARD_BUDGET_OVERRIDES) TIMING_RUN=$(TIMING_RUN) TIMING_PKGS=$(TIMING_PKGS) UNINSTR_PKGS=$(UNINSTR_PKGS) GOFLAGS=$(GOFLAGS) GO=$(GO)
+CI_KEY_EXTRA ?= SHORT_TIMEOUT=$(SHORT_TIMEOUT) SOFT_BUDGET=$(SOFT_BUDGET) HARD_BUDGET=$(HARD_BUDGET) OVERRIDES=$(PKG_HARD_BUDGET_OVERRIDES) TIMING_RUN=$(TIMING_RUN) TIMING_PKGS=$(TIMING_PKGS) UNINSTR_PKGS=$(UNINSTR_PKGS) INVARIANTS_PKGS=$(TESTFW_INVARIANTS_PKGS) GOFLAGS=$(GOFLAGS) GO=$(GO)
 
 CI_DRIVER = CI_STAGES='$(CI_STAGES)' CI_STAMP_DIR='$(CI_STAMP_DIR)' \
             CI_NEVER_STAMP='$(CI_NEVER_STAMP)' CI_KEY_EXTRA='$(CI_KEY_EXTRA)' \
             MAKE='$(MAKE)' bash scripts/ci_stages.sh
 
 .PHONY: ci
-ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, vulncheck, lint, test-uninstrumented, test-timing, test-short
+ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, vulncheck, lint, test-uninstrumented, test-timing, test-short, test-fw-invariants
 	@CI_MODE=fresh $(CI_DRIVER)
 
 .PHONY: ci-resume
@@ -658,10 +752,10 @@ ci-stages: ## Print the ordered `ci` stage list (the names `ci-from STAGE=` acce
 # help text no longer says "like ci", which stopped being true when `ci` dropped
 # cover-gate.
 .PHONY: ci-soak
-ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-soak + cover-gate
+ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-fw-testpoint test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (TESTFW_RAM required) + test-soak + cover-gate
 
 .PHONY: ci-nightly
-ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-nightly + cover-gate
+ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-fw-testpoint test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (TESTFW_RAM required) + test-nightly + cover-gate
 
 .PHONY: smoke
 smoke: ## Quick PR pre-flight: tidy + fmt + vet + build + short unit tests (no race, no lint, no cover-gate)

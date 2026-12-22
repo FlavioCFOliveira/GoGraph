@@ -6,6 +6,10 @@ It is the single authoritative reference for anyone who wants to extend
 the suite, add a new shape, or integrate a new algorithm into the
 correctness pipeline.
 
+For the randomised test framework (`internal/testfw`: seeds and reproduction,
+crash and fault simulation, oracles, conformance suites, batteries), see
+[docs/test-framework.md](test-framework.md).
+
 For the three-layer test discipline and CI integration, see
 [docs/test-layers.md](test-layers.md). For the isolation harness — the scripted,
 EXHAUSTIVE, deterministic enumeration of a concurrent scenario's interleavings,
@@ -419,10 +423,7 @@ module root:
 ```bash
 python3 -m venv <dir>
 <dir>/bin/python -m pip install networkx==3.2.1 scipy==1.13.1 numpy==2.0.2
-go run ./internal/testfw/golden/emitcorpus
-<dir>/bin/python -I internal/testfw/golden/gen/nx_goldens.py \
-    --corpus internal/testfw/golden/testdata/corpus \
-    --out internal/testfw/golden/testdata
+make testfw-goldens TESTFW_PYTHON=<dir>/bin/python
 ```
 
 `TestGoldenCorpusDrift` fails when a generator no longer reproduces a stored graph from its seed;

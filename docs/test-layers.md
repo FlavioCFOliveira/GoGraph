@@ -16,6 +16,9 @@ There is no way to run a deeper layer alone, by design — a regression
 in the short layer must surface before the longer suites are even
 considered.
 
+The randomised test framework (`internal/testfw`), its seeds and its make targets are described in
+[test-framework.md](test-framework.md).
+
 ### The `drivercompat` suite
 
 One suite sits outside those three layers because it is not a duration
@@ -45,9 +48,8 @@ is the authoritative list.
 cursors and a second `Close` panic with `kernel: <Cursor>.<Method> in state
 <State>`, closed cursors are not recycled, and bytes lent by `RelCursor.Weight`
 and `PropertyCursor.Text` are overwritten with 0xA5 when the cursor moves.
-Default builds are unaffected. Run
-`go test -tags=gograph_invariants ./store/kernel/... ./internal/testfw/conform/kernelconf/`
-to exercise it.
+Default builds are unaffected. `make test-fw-invariants`, the last stage of `make ci`,
+runs the packages of the Makefile's `TESTFW_INVARIANTS_PKGS` under the tag.
 
 ### The short-layer budget, and what enforces it (rmp #2566, #2577, #2599)
 
@@ -750,6 +752,7 @@ discipline is enforced by tooling, not folklore.
 | `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package> \| bash scripts/pkg_time_budget.sh` |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
+| `make test-fw-invariants` | short (invariant build) | `go test -race -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
 | `make test-nightly` | nightly | `go test -race -count=1 -timeout=$(NIGHTLY_TIMEOUT) -tags=nightly ./...` |
 
@@ -866,11 +869,11 @@ Composite pipeline targets wrap these:
 
 | Target | Purpose |
 |---|---|
-| `make ci` | The local gate: the seven cheap checks, then test-uninstrumented + test-timing + **test-short**. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
+| `make ci` | The local gate: the seven cheap checks, then test-uninstrumented + test-timing + **test-short** + test-fw-invariants. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
 | `make ci-resume` | `ci`, skipping only stages already green against **this exact tree** |
 | `make ci-from STAGE=<stage>` | `ci` from `<stage>` onwards — an **unverified** shortcut |
 | `make ci-stages` | Print the ordered stage list |
-| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + **test-soak** + cover-gate |
+| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (needs `TESTFW_RAM`) + **test-soak** + cover-gate |
 | `make ci-nightly` | The same with **test-nightly** |
 | `make cover-gate` | The coverage gate (aggregate ≥ 85 %, per-package ≥ 75 %) — run **deliberately**; not a member of `make ci` since 2026-09-15 |
 
@@ -893,6 +896,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
 | 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** |
+| 11 | `test-fw-invariants` | not measured in `make ci` | the kernel cursor state machine, built with `-tags=gograph_invariants` — its only run |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
