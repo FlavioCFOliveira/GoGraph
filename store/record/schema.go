@@ -519,7 +519,7 @@ func (s *SchemaStore) writeLocked(ctx context.Context, w *SchemaWrite, id uint32
 			// carries the blocker so the writer's loop waits it out and
 			// runs again (rmp #3752 F5) instead of failing at once.
 			return fmt.Errorf("%w: schema id %d: %w", ErrSchemaConflict, id,
-				&mvcc.Conflict{Store: "schema", HeadTS: head.Header.Stamp, TxID: txid})
+				&mvcc.Conflict{Store: mvcc.StoreSchema, HeadTS: head.Header.Stamp, TxID: txid})
 		case mvcc.StatusInvalid:
 			return corrupt("schema version stamped by a txid never minted")
 		}

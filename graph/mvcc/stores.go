@@ -51,6 +51,11 @@ const (
 	// constraint names, or by a node creation under such a schema (rmp #3008), so
 	// a schema declaring none never reaches it.
 	StoreNodeConstraint = "node constraint"
+	// StoreSchema is the schema catalogue: index and constraint definitions,
+	// one version chain per schema id (store/record SchemaStore). A schema
+	// write meeting a definition another transaction is rolling back reports
+	// a [Conflict] in it (rmp #3752, #3765).
+	StoreSchema = "schema"
 	// StoreOther is where a name that is not one of the above is counted. It is
 	// not a store; it is the bucket that keeps the cardinality bounded without
 	// losing the count.
@@ -76,6 +81,7 @@ var conflictStores = [...]conflictStore{
 	{StoreEdgePropsHandle, "edge_props_by_handle"},
 	{StoreEdgePropsOrd, "edge_props_by_ordinal"},
 	{StoreNodeConstraint, "node_constraint"},
+	{StoreSchema, "schema"},
 	{StoreOther, "other"},
 }
 
@@ -86,7 +92,7 @@ const ConflictStoreCount = len(conflictStores)
 // ConflictStoreIndex returns the dense index of store, or the index of
 // [StoreOther] when the name is not one of the constants above.
 //
-// A linear scan over ten entries, deliberately: it runs once per conflicting
+// A linear scan over a dozen entries, deliberately: it runs once per conflicting
 // transaction — a path that is by definition exceptional — and a switch or a map
 // would either duplicate the table or allocate a hash lookup to save nanoseconds
 // nobody is waiting on.

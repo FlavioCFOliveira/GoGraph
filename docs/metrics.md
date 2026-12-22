@@ -803,8 +803,9 @@ built once.
 
 `<store>` is one of `node_labels`, `node_properties`, `node_existence`,
 `adjacency`, `edge_types`, `edge_types_by_handle`, `edge_types_by_ordinal`,
-`edge_props_by_handle`, `edge_props_by_ordinal`, `node_constraint`, `other`
-(`graph/mvcc/stores.go`).
+`edge_props_by_handle`, `edge_props_by_ordinal`, `node_constraint`, `schema`,
+`other` (`graph/mvcc/stores.go`). `schema` counts conflicts on index and
+constraint definitions (`store/record` schema store).
 
 Commit latency (`graph/lpg/lpg.go`):
 
