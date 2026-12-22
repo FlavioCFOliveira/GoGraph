@@ -322,6 +322,10 @@ A writer of an older frame version still reports them at once.
 | `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
 | `store.wal.segment.created` | counter | WAL segment files created. |
 | `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
+| `store.wal.SyncGroup` | timer | Latency of one `wal.Writer.SyncGroup` call on a segmented writer (a paged writer delegates and records no timing). |
+| `store.wal.SyncGroup.leader` | counter | Group-commit rounds that issued the fsync. Leaders plus coalesced followers account for every round on either writer kind. |
+| `store.wal.SyncGroup.coalesced` | counter | Callers whose target was made durable by another round's fsync, without issuing their own. |
+| `store.wal.SyncGroup.errors` | counter | `SyncGroup` calls that returned an error (closed or poisoned writer, failed fsync). |
 
 ### `store/csrfile`
 
