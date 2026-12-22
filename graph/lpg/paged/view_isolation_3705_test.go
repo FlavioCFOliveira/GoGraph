@@ -102,7 +102,8 @@ func TestViewSnapshotIsolation(t *testing.T) {
 // viewIsoWriter runs viewIsoTxPerWriter transactions over its own keys from
 // base: create a pair (committed, or rolled back one time in five) or delete
 // a live pair. Keys are never reused, so a rolled-back pair must never be
-// seen.
+// seen. Every commit is awaited visible before the next transaction begins
+// ([viewIsoCommit]).
 func viewIsoWriter(ctx context.Context, pg *paged.Graph[int, int64], r *rand.Rand, base int, committed *atomic.Int64) error {
 	type pair struct{ a, b uint64 }
 	var live []pair
@@ -122,7 +123,7 @@ func viewIsoWriter(ctx context.Context, pg *paged.Graph[int, int64], r *rand.Ran
 			if err := tx.DetachDeleteNode(ctx, p.b); err != nil {
 				return rollbackWith(ctx, tx, err)
 			}
-			if err := tx.Commit(ctx); err != nil {
+			if err := viewIsoCommit(ctx, pg, tx); err != nil {
 				return err
 			}
 			live[i] = live[len(live)-1]
@@ -153,13 +154,28 @@ func viewIsoWriter(ctx context.Context, pg *paged.Graph[int, int64], r *rand.Ran
 			}
 			continue
 		}
-		if err := tx.Commit(ctx); err != nil {
+		if err := viewIsoCommit(ctx, pg, tx); err != nil {
 			return err
 		}
 		live = append(live, pair{a, b})
 		committed.Add(1)
 	}
 	return nil
+}
+
+// viewIsoCommit commits tx and waits until the frontier covers its commit,
+// as a client that reads its own writes must (docs/isolation-design.md §4,
+// "Read-your-own-writes across transactions"; decision D577): Tx.Commit does
+// not wait, so while a concurrent writer's earlier commit still holds the
+// frontier back, the writer's next snapshot would precede its own commit, and
+// deleting the pair it just created would be refused with
+// mvcc.ErrSerializationConflict on the pair's user-key entry (task 3728).
+func viewIsoCommit(ctx context.Context, pg *paged.Graph[int, int64], tx *paged.Tx[int, int64]) error {
+	ts, err := tx.CommitTS(ctx)
+	if err != nil {
+		return err
+	}
+	return pg.AwaitVisible(ctx, ts)
 }
 
 // rollbackWith rolls tx back and returns cause, joined with a rollback error.

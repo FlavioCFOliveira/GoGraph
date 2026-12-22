@@ -147,6 +147,15 @@ a caller that needs its next snapshot to include the commit uses
 `lpg.Session` (`Session.Observe`, `Session.Await`), as the Cypher session
 and each Bolt connection do.
 
+A caller that skips this wait and, in its next transaction, writes an item its
+previous commit wrote can be refused with `mvcc.ErrSerializationConflict`: while
+a concurrent writer's earlier commit holds the frontier back, the new snapshot
+precedes the caller's own commit, whose version of the item is then committed
+after the snapshot (first-committer-wins). `TestViewSnapshotIsolation` (task
+3728) met this on the user-key entry (`ID_BY_KEY`, attributed to
+`mvcc.StoreNodeExistence`) of a node the writer had created in its previous
+transaction, and waits with `Graph.AwaitVisible` after each commit.
+
 ## 5. Reading a record — undo-chain reads
 
 `record.Visibility.Resolve` (`store/record/visibility.go`) returns the
