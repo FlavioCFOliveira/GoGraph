@@ -41,7 +41,7 @@ package cypher
 //     or RETURN item, a grouping or sort key, a pattern endpoint and every
 //     operator that reads a cell see a whole node; UNWIND resolves each element
 //     ([resolveLazyElements]);
-//   - a procedure argument ([resolveProcArgs]);
+//   - a procedure argument ([buildProcedureCallOperator]);
 //   - the result: [Result.materialize] and a streamed Result's Next resolve
 //     every cell, at any depth, while the snapshot is held, so no lazy value
 //     leaves the statement.
@@ -166,20 +166,6 @@ func resolveLazyElements(lv expr.ListValue) expr.ListValue {
 		return lv
 	}
 	return out
-}
-
-// resolveProcArgs wraps every argument evaluator of a procedure call so the
-// procedure receives no detached lazy node, at any depth.
-func resolveProcArgs(argEvals []func(exec.Row) (expr.Value, error)) {
-	for i, eval := range argEvals {
-		argEvals[i] = func(row exec.Row) (expr.Value, error) {
-			v, err := eval(row)
-			if err != nil {
-				return nil, err
-			}
-			return expr.ResolveLazyNodes(v), nil
-		}
-	}
 }
 
 // resolveLazyCells replaces, in place, every cell of row that holds a detached

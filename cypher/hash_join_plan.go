@@ -485,7 +485,7 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 func passesVarsOn(p ir.LogicalPlan) bool {
 	switch p.(type) {
 	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach,
-		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.Union, *ir.UnionAll:
+		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck, *ir.Union, *ir.UnionAll:
 		return true
 	}
 	return false

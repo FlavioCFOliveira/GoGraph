@@ -18,11 +18,17 @@ type scopeCase struct{ query, want, err string }
 
 func checkScopeCases(t *testing.T, cases []scopeCase) {
 	t.Helper()
+	checkCasesOn(t, droppedGraph, cases)
+}
+
+// checkCasesOn is [checkScopeCases] over the graph the statement graph creates.
+func checkCasesOn(t *testing.T, graph string, cases []scopeCase) {
+	t.Helper()
 	testfw.Begin(t)
 	for _, c := range cases {
 		t.Run(c.query, func(t *testing.T) {
 			eng := newEngine3040(t)
-			mustRun3040(t, eng, droppedGraph)
+			mustRun3040(t, eng, graph)
 			cols, rows, err := run3040(t, eng, c.query)
 			if c.err != "" {
 				if err == nil || !strings.Contains(err.Error(), c.err) {

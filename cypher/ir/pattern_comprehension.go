@@ -49,7 +49,7 @@ func (t *translator) translatePatternComprehension(
 	// fresh AllNodesScan over the whole graph instead of correlating to
 	// the outer row.
 	tag := nextArgTag()
-	arg := t.argument(t.facts(outer).live, false, tag)
+	arg := t.argument(t.facts(outer), false, tag)
 
 	// Translate the path pattern using the Argument leaf as the base.
 	// PatternComprehension.Pattern is a single *PathPattern; wrap it in a

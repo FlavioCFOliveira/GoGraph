@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
@@ -37,70 +38,135 @@ import (
 // `CREATE (a:User), (b:User), (a)-[:F]->(b), (b)-[:F]->(a)` and
 // `MATCH (a),(b) CREATE (a)-[:F]->(b)` from spawning duplicate nodes or
 // corrupting the schema map.
+//
+// An element whose property map reads another element of the clause is created after
+// it, wherever the two stand (rmp #3849). The analysis refuses a map that reads its
+// own element, directly or through others.
 func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan, error) {
-	plan := child
-	bound := t.facts(child).live.layer()
+	child = t.checkEntities(child, c.Pattern.Paths...)
+	cr := creation{t: t, plan: child, bound: t.facts(child).live.layer(), defs: map[string]int{}}
 	for _, pp := range c.Pattern.Paths {
-		err := t.stopped()
-		if err != nil {
+		if err := cr.addPath(pp); err != nil {
 			return nil, err
 		}
-		plan, err = t.createPathPattern(pp, plan, &bound)
-		if err != nil {
-			return nil, err
-		}
-		// `CREATE p = (...)` binds p to the created path (openCypher 9,
-		// CREATE; TCK Return7 [1] header `a | b | p`). createPathPattern has
-		// named every element of a named path, so the NamedPath chain is
-		// complete (rmp #3212).
-		if pp.Variable != nil {
-			plan = t.applyPathVar(pp, plan)
-		}
 	}
-	return plan, nil
-}
-
-// createPathPattern translates a single path pattern in a CREATE clause.
-// The anchor node is translated first, then each (relationship, node) hop is
-// translated left-to-right, stacking operators. `bound` is the running set of
-// variables already in scope; it is mutated as new nodes are emitted. The
-// translator threads the anchor's name forward so that re-references (where
-// no new operator is pushed) still produce a correct startVar for the next
-// CreateRelationship.
-func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, bound *nameView) (LogicalPlan, error) {
-	if pp == nil || pp.Head == nil {
-		return child, nil
-	}
-	plan := child
-	el := pp.Head
-
-	var startVar string
-	if el.Node != nil {
-		startVar = t.ensureNodeVar(el.Node)
-		plan = t.createNode(el.Node, plan, bound)
-	}
-
-	el = el.Next
-	for el != nil {
+	for i := range cr.steps {
 		if err := t.stopped(); err != nil {
 			return nil, err
 		}
-		if el.Relationship != nil && el.Node != nil {
-			// A named path needs a column for every relationship it
-			// traverses, so an anonymous relationship of a named path gets a
-			// synthetic name, exactly as ensureNodeVar names an anonymous node.
-			if pp.Variable != nil && el.Relationship.Variable == nil {
-				name := t.freshAnonVar()
-				el.Relationship.Variable = &name
-			}
-			endVar := t.ensureNodeVar(el.Node)
-			plan = t.createRelationship(el.Relationship, el.Node, plan, bound, startVar)
-			// Subsequent hops chain from the destination of this step.
-			startVar = endVar
-		}
-		el = el.Next
+		cr.emit(i)
 	}
-	return plan, nil
+	return cr.plan, nil
+}
+
+// creation orders the elements of one CREATE clause.
+type creation struct {
+	t     *translator
+	plan  LogicalPlan
+	bound nameView
+	steps []creationStep
+	// defs holds, per variable the clause binds, the step that binds it.
+	defs map[string]int
+}
+
+// creationStep creates one node or relationship, or binds one path.
+type creationStep struct {
+	node     *ast.NodePattern
+	rel      *ast.RelationshipPattern
+	path     *ast.PathPattern
+	from, to string // the endpoints of rel, in pattern order
+	done     bool
+}
+
+// add appends s, which binds name unless the name is bound already.
+func (c *creation) add(name *string, s creationStep) {
+	if name != nil && !c.bound.has(*name) {
+		if _, seen := c.defs[*name]; !seen {
+			c.defs[*name] = len(c.steps)
+		}
+	}
+	c.steps = append(c.steps, s)
+}
+
+// addPath adds the elements of pp: its first node, then for each hop the other node
+// and the relationship, and the path itself.
+func (c *creation) addPath(pp *ast.PathPattern) error {
+	if pp == nil || pp.Head == nil {
+		return nil
+	}
+	el := pp.Head
+	var startVar string
+	if el.Node != nil {
+		startVar = c.t.ensureNodeVar(el.Node)
+		c.add(el.Node.Variable, creationStep{node: el.Node})
+	}
+	for el = el.Next; el != nil; el = el.Next {
+		if err := c.t.stopped(); err != nil {
+			return err
+		}
+		if el.Relationship == nil || el.Node == nil {
+			continue
+		}
+		// A named path needs a column for every relationship it
+		// traverses, so an anonymous relationship of a named path gets a
+		// synthetic name, exactly as ensureNodeVar names an anonymous node.
+		if pp.Variable != nil && el.Relationship.Variable == nil {
+			name := c.t.freshAnonVar()
+			el.Relationship.Variable = &name
+		}
+		endVar := c.t.ensureNodeVar(el.Node)
+		c.add(el.Node.Variable, creationStep{node: el.Node})
+		c.add(el.Relationship.Variable, creationStep{rel: el.Relationship, from: startVar, to: endVar})
+		// Subsequent hops chain from the destination of this step.
+		startVar = endVar
+	}
+	// `CREATE p = (...)` binds p to the created path (openCypher 9,
+	// CREATE; TCK Return7 [1] header `a | b | p`). Every element of a named path
+	// has a name, so the NamedPath chain is complete (rmp #3212).
+	if pp.Variable != nil {
+		c.add(pp.Variable, creationStep{path: pp})
+	}
+	return nil
+}
+
+// emit stacks the operator of step i on the plan, after those of the steps it needs.
+func (c *creation) emit(i int) {
+	s := &c.steps[i]
+	if s.done {
+		return
+	}
+	s.done = true
+	need := func(name string) {
+		if j, ok := c.defs[name]; ok {
+			c.emit(j)
+		}
+	}
+	needReads := func(props ast.Expression) {
+		if props == nil {
+			return
+		}
+		readsName(props, func(name string) bool { need(name); return false })
+	}
+	switch {
+	case s.node != nil:
+		needReads(s.node.Properties)
+		c.plan = c.t.createNode(s.node, c.plan, &c.bound)
+	case s.rel != nil:
+		need(s.from)
+		need(s.to)
+		needReads(s.rel.Properties)
+		c.plan = createRelationship(s.rel, c.plan, s.from, s.to)
+	default:
+		for el := s.path.Head; el != nil; el = el.Next {
+			if el.Node != nil && el.Node.Variable != nil {
+				need(*el.Node.Variable)
+			}
+			if el.Relationship != nil && el.Relationship.Variable != nil {
+				need(*el.Relationship.Variable)
+			}
+		}
+		c.plan = c.t.applyPathVar(s.path, c.plan)
+	}
 }
 
 // ensureNodeVar returns the variable name written in np, allocating a fresh
@@ -159,13 +225,9 @@ func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound *n
 	return NewCreateNode(nodeVar, labels, props, child)
 }
 
-// createRelationship emits CreateRelationship linking startVar to the
-// destination node. When the destination is anonymous or not yet bound,
-// createNode appends a CreateNode for it; an already-bound destination is
-// re-referenced. startVar is supplied by the caller (the just-mentioned
-// anchor in the path pattern, or the destination of the previous hop) so the
-// pattern semantics survive re-references that do not push a new operator.
-func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, bound *nameView, startVar string) LogicalPlan {
+// createRelationship emits the CreateRelationship of rp, which the pattern writes
+// between startVar and endVar, over child, which binds both.
+func createRelationship(rp *ast.RelationshipPattern, child LogicalPlan, startVar, endVar string) LogicalPlan {
 	relVar := ""
 	if rp.Variable != nil {
 		relVar = *rp.Variable
@@ -175,15 +237,6 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 		relType = rp.Types[0]
 	}
 	props := rp.Properties
-
-	// The destination's variable name has already been installed on
-	// to.Variable by [translator.ensureNodeVar] in createPathPattern;
-	// createNode will not re-allocate it.
-	endVar := ""
-	if to.Variable != nil {
-		endVar = *to.Variable
-	}
-	nodePlan := t.createNode(to, child, bound)
 	// Honour the relationship pattern direction: `<-` swaps the endpoint
 	// order so the stored edge goes from the right-hand node back to the
 	// left-hand node. Direction `none` is treated as outgoing for CREATE
@@ -194,10 +247,10 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 	}
 	if rp.Properties != nil {
 		if _, isLiteral := allMapValuesLiteral(rp.Properties); !isLiteral {
-			return NewCreateRelationshipExpr(startVar, endVar, relVar, relType, props, rp.Properties, nodePlan)
+			return NewCreateRelationshipExpr(startVar, endVar, relVar, relType, props, rp.Properties, child)
 		}
 	}
-	return NewCreateRelationship(startVar, endVar, relVar, relType, props, nodePlan)
+	return NewCreateRelationship(startVar, endVar, relVar, relType, props, child)
 }
 
 // mergeClause translates a MERGE clause.
@@ -227,6 +280,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	if _, isolated := child.(*Eager); child != nil && !isolated && t.facts(child).deletes {
 		child = NewEager(child)
 	}
+	child = t.checkEntities(child, m.Pattern)
 	if child != nil {
 		if r, ok := mergeSingleHopRel(m.Pattern); ok {
 			outer := t.facts(child).live
@@ -280,6 +334,9 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// chains, and node-targeted ON CREATE/ON MATCH actions.
 	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
 		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).live, onCreate, onMatch, child)
+		if err == nil && readsRightward(mp) && (m.Pattern.Variable == nil || len(mp.Hops) == 1) {
+			reverseMergePattern(mp)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -607,6 +664,48 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 		relPropsAST: step.Relationship.Properties,
 		undirected:  und,
 	}, true
+}
+
+// readsRightward reports whether the property maps of mp read variables bound to
+// their right and none bound to their left. [exec.MergePattern] binds the pattern from
+// left to right and a map reads what is bound (rmp #2024), so such a pattern is
+// planned from its other end (rmp #3849). A hop may read either of its own ends.
+func readsRightward(mp *MergePattern) bool {
+	places := make(map[string]int, len(mp.Nodes))
+	for i, n := range mp.Nodes {
+		if _, seen := places[n.Var]; !seen && !n.Bound && n.Var != "" {
+			places[n.Var] = i
+		}
+	}
+	left, right := false, false
+	look := func(props ast.Expression, from, to int) {
+		if props == nil {
+			return
+		}
+		readsName(props, func(name string) bool {
+			if p, ok := places[name]; ok {
+				left, right = left || p < from, right || p > to
+			}
+			return false
+		})
+	}
+	for i, n := range mp.Nodes {
+		look(n.PropsAST, i, i)
+	}
+	for i, h := range mp.Hops {
+		look(h.RelPropsAST, i, i+1)
+	}
+	return right && !left
+}
+
+// reverseMergePattern writes the chain of mp from its other end. Every hop keeps its
+// stored direction, an undirected one the direction it would be created in.
+func reverseMergePattern(mp *MergePattern) {
+	slices.Reverse(mp.Nodes)
+	slices.Reverse(mp.Hops)
+	for i := range mp.Hops {
+		mp.Hops[i].Reversed = !mp.Hops[i].Reversed
+	}
 }
 
 // buildMergePatternChain translates a MERGE path pattern containing at

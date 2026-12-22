@@ -1575,6 +1575,28 @@ func (e *Eager) Vars() []string { return e.Child.Vars() }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+// EntityCheck passes its child's rows on and fails on the first in which a variable
+// that a pattern names as a node or a relationship holds something else. The
+// translator puts it below a clause whose pattern names a variable of unknown kind,
+// such as an UNWIND element: the compiler refuses the ones it knows (TCK Match1
+// [11], Match2 [13]), and no operator above may read a number as the id of an
+// entity. A null passes: it matches nothing, which the pattern decides.
+type EntityCheck struct {
+	// Child is the subplan whose rows are checked.
+	Child LogicalPlan
+	// Nodes, Rels and RelLists are the variables that must hold a node, a
+	// relationship, and a list of relationships (`[rs*]`).
+	Nodes, Rels, RelLists []string
+}
+
+// Children implements LogicalPlan.
+func (c *EntityCheck) Children() []LogicalPlan { return []LogicalPlan{c.Child} }
+
+// Vars implements LogicalPlan. EntityCheck does not introduce new variables.
+func (c *EntityCheck) Vars() []string { return c.Child.Vars() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 // Unwind expands a list-valued expression into one row per element, binding
 // each element to ElementVar. It corresponds to the UNWIND clause.
 type Unwind struct {
@@ -2484,9 +2506,13 @@ type ProcedureCall struct {
 	// Namespace is the optional namespace path of the procedure
 	// (e.g. ["apoc", "algo"] for apoc.algo.dijkstra).
 	Namespace []string
-	// Arguments is the list of opaque string representations of the call
-	// argument expressions.
+	// Arguments holds the text of the argument expressions, which is what a plan
+	// shows.
 	Arguments []string
+	// ArgExprs holds the argument expressions, parallel to Arguments. It is what
+	// the executor evaluates. The translator sets it; it is nil on a node built from
+	// text alone, whose arguments can only be variables and literals.
+	ArgExprs []ast.Expression
 	// YieldVars is the ordered list of variable names produced by the YIELD
 	// clause. An empty slice means YIELD * (all output columns).
 	YieldVars []string

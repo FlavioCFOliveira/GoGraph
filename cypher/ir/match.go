@@ -158,6 +158,7 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 	// tag that the surrounding OptionalApply node will then carry. The leading
 	// Argument leaf in the inner subtree is wired so the OptionalApply's
 	// exec.Argument seeds the outer row into it at execution time.
+	child = t.checkEntities(child, m.Pattern.Paths...)
 	optTag := nextArgTag()
 	innerPlan, err := t.optionalInnerPattern(m.Pattern, child, optTag)
 	if err != nil {
@@ -189,11 +190,13 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 	if pat == nil || len(pat.Paths) == 0 {
 		// No paths — the inner subtree is just the Argument leaf so the outer
 		// OptionalApply has something to drive (one inner row per outer row).
-		return t.argument(t.facts(child).live, true, outerArgTag), nil
+		return t.argument(t.facts(child), true, outerArgTag), nil
 	}
 
+	outer := t.facts(child)
+	ctx := &optionalInnerCtx{outer: outer, outerVars: outer.live}
+	pat, late := splitLateProps(shortestLast(pat), ctx.outerVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()
-	ctx := &optionalInnerCtx{outerVars: t.facts(child).live}
 	// Any name visible to the outer scope is visible to the first inner path.
 	ctx.innerBound = ctx.outerVars.layer()
 
@@ -214,17 +217,18 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 	// Argument leaf). Wrap the whole plan in a CorrelatedApply over an
 	// outerArgTag Argument so the OptionalApply has a seam to drive.
 	if !ctx.outerArgConsumed {
-		outerLeaf := t.argument(ctx.outerVars, true, outerArgTag)
+		outerLeaf := t.argument(ctx.outer, true, outerArgTag)
 		plan = NewCorrelatedApplyWithTag(outerLeaf, plan, nextArgTag())
 	}
 
-	return plan, nil
+	return t.applyLateProps(late, plan), nil
 }
 
 // optionalInnerCtx threads the mutable bookkeeping that
 // optionalInnerPattern accumulates while walking pat.Paths. It is local
 // to the translator and never escapes.
 type optionalInnerCtx struct {
+	outer            *planFacts
 	outerVars        nameView
 	innerBound       nameView
 	outerArgConsumed bool
@@ -276,6 +280,9 @@ func (t *translator) firstOptionalPath(
 	sharedWithOuter bool,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
+	if !sharedWithOuter && pp.Shortest != ast.ShortestNone {
+		sharedWithOuter, leadVar = true, "" // the search reads the outer row
+	}
 	if sharedWithOuter && !ctx.outerArgConsumed {
 		ctx.outerArgConsumed = true
 		return t.matchPathPatternWithArg(pp, false, leadVar, outerArgTag, ctx.innerBound)
@@ -287,7 +294,7 @@ func (t *translator) firstOptionalPath(
 	// The first path has no shared variable with the outer. Join it to an
 	// Argument leaf carrying the outer vars.
 	ctx.outerArgConsumed = true
-	argLeaf := t.argument(ctx.outerVars, true, outerArgTag)
+	argLeaf := t.argument(ctx.outer, true, outerArgTag)
 	return t.joinPath(argLeaf, p, pp, ctx.outerVars), nil
 }
 
@@ -412,6 +419,14 @@ func deepPeelOuterRebindings(p LogicalPlan, outerVars nameView, hoisted *[]*Sele
 		cp.Child = newChild
 		return &cp
 	case *NamedPath:
+		newChild := deepPeelOuterRebindings(n.Child, outerVars, hoisted)
+		if newChild == n.Child {
+			return n
+		}
+		cp := *n
+		cp.Child = newChild
+		return &cp
+	case *EntityCheck:
 		newChild := deepPeelOuterRebindings(n.Child, outerVars, hoisted)
 		if newChild == n.Child {
 			return n
@@ -556,6 +571,9 @@ func (t *translator) subsequentOptionalPath(
 	sharedWithInner bool,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
+	if !sharedWithInner && pp.Shortest != ast.ShortestNone {
+		sharedWithInner, leadVar = true, "" // the search reads the outer row
+	}
 	if sharedWithInner {
 		tag := nextArgTag()
 		p, err := t.matchPathPatternWithArg(pp, false, leadVar, tag, ctx.innerBound)
@@ -584,6 +602,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		return child, nil
 	}
 
+	child = t.checkEntities(child, pat.Paths...)
 	var plan LogicalPlan
 	var boundVars nameView
 	if child != nil {
@@ -597,6 +616,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		// closing the entire second MATCH.
 		boundVars = t.facts(child).live.layer()
 	}
+	pat, late := splitLateProps(shortestLast(pat), boundVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()
 	pure := t.pureBoundRelPath(pat, child)
 	if pure >= 0 {
@@ -644,6 +664,9 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 			continue
 		}
 
+		if !shared && pp.Shortest != ast.ShortestNone {
+			shared, leadVar = true, "" // the search reads the outer row ([translator.matchShortestPath])
+		}
 		if shared {
 			// Build the path's inner subtree with an Argument leaf carrying a
 			// shared tag. The CorrelatedApply node uses the same tag so the
@@ -667,7 +690,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		}
 		t.recordClauseRels(pp)
 	}
-	return plan, nil
+	return t.applyLateProps(late, plan), nil
 }
 
 // enterClause opens the relationship-uniqueness scope of one MATCH or OPTIONAL
@@ -922,7 +945,9 @@ func (t *translator) pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
 // that are anonymous-with-no-filter. Such a path adds no new
 // constraints: the upstream row already binds the rel, and the anonymous
 // endpoints are trivially satisfied by the rel's actual start/end. A longer path
-// does add some: its relationships are adjacent and pairwise distinct.
+// does add some: its relationships are adjacent and pairwise distinct. An
+// undirected one matches the relationship once in each direction, so it is planned
+// (rmp #3842).
 //
 // Bound endpoints are deliberately rejected — `MATCH (a)-[r]->(b)` with
 // every variable in scope LOOKS like a no-op but in practice an
@@ -940,8 +965,8 @@ func (t *translator) pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
 //
 // The pattern is rejected when:
 //   - the path carries a path-binding variable (`p = (...)`),
-//   - any relationship is unnamed, in a variable-length quantifier, or
-//     carries an inline type/property predicate,
+//   - any relationship is unnamed, undirected, in a variable-length quantifier,
+//     or carries an inline type/property predicate,
 //   - any node has inline labels, properties, or a non-anonymous
 //     variable.
 func isPureBoundRelPath(pp *ast.PathPattern, outputVars nameView) bool {
@@ -965,6 +990,9 @@ func isPureBoundRelPath(pp *ast.PathPattern, outputVars nameView) bool {
 			}
 		}
 		if el.Relationship != nil {
+			if el.Relationship.Direction == ast.RelDirectionNone {
+				return false
+			}
 			if el.Relationship.Variable == nil {
 				return false
 			}
@@ -1381,6 +1409,11 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	} else {
 		child = t.matchNodeScan(first)
 		boundVars = boundVars.with(firstVar)
+		if argTag != 0 {
+			// No endpoint is bound outside, but a predicate of the path may read
+			// the outer row, and it is evaluated during the search (rmp #3849).
+			child = NewApply(NewArgumentWithTag(nil, argTag), child)
+		}
 	}
 
 	// Bind the other endpoint. When already in scope it travels on the row;
@@ -1426,10 +1459,19 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 		pathVar = *pp.Variable
 	}
 
-	return NewShortestPath(
+	var plan LogicalPlan = NewShortestPath(
 		pp.Shortest == ast.ShortestAll, optional,
 		fromVar, toVar, pathVar, relVar, relTypes, dir, minDepth, maxDepth, child,
-	), nil
+	)
+	if rp.Properties != nil && pathVar != "" {
+		// Every relationship of the path satisfies the map. As a predicate of the
+		// path it restricts the search, like one in the WHERE (rmp #3849).
+		plan = t.matchApplyVarLengthRelFilter(rp, &ast.FunctionInvocation{
+			Name: "relationships",
+			Args: []ast.Expression{&ast.Variable{Name: pathVar}},
+		}, plan)
+	}
+	return plan, nil
 }
 
 // matchApplyNodeLabels wraps plan with a LabelPredicate Selection enforcing the
@@ -1628,7 +1670,7 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 		// emission. Without this, the predicate would be applied to the
 		// list value itself, surfacing `property access requires Map,
 		// Node, or Relationship, got List` (Match4 [5]).
-		plan = t.matchApplyVarLengthRelFilter(rp, expandRel, plan)
+		plan = t.matchApplyVarLengthRelFilter(rp, &ast.Variable{Name: expandRel}, plan)
 		plan = t.matchApplyNodeFilter(to, expandTo, plan)
 		if destRebinding {
 			plan = t.appendEqSelection(toVar, syntheticTo, plan)
@@ -1677,20 +1719,19 @@ func (t *translator) matchApplyRelFilter(rp *ast.RelationshipPattern, relVar str
 // inline property predicate. The predicate is expressed as the
 // `all` quantifier over a list comprehension:
 //
-//	all(__elem IN <relVar> WHERE __elem.<key> = <val> AND …)
+//	all(__elem IN <rels> WHERE __elem.<key> = <val> AND …)
 //
 // Without this the predicate would access `.year` on the list itself,
 // surfacing `property access requires Map, Node, or Relationship,
 // got List` (Match4 [5]).
-func (t *translator) matchApplyVarLengthRelFilter(rp *ast.RelationshipPattern, relVar string, plan LogicalPlan) LogicalPlan {
-	if rp.Properties == nil || relVar == "" {
+func (t *translator) matchApplyVarLengthRelFilter(rp *ast.RelationshipPattern, rels ast.Expression, plan LogicalPlan) LogicalPlan {
+	if rp.Properties == nil {
 		return plan
 	}
 	ml, ok := rp.Properties.(*ast.MapLiteral)
 	if !ok || len(ml.Keys) == 0 {
-		// Non-MapLiteral fallback — defer to the per-rel form. Will fail
-		// loudly at exec time, matching pre-fix behaviour.
-		return buildPropertySelection(relVar, rp.Properties, plan)
+		// An empty map constrains nothing; the analysis admits no other form.
+		return plan
 	}
 	elem := t.freshAnonVar() + "_vle_elem"
 	var conj ast.Expression
@@ -1714,7 +1755,7 @@ func (t *translator) matchApplyVarLengthRelFilter(rp *ast.RelationshipPattern, r
 	}
 	listComp := &ast.ListComprehension{
 		Variable:  elem,
-		Source:    &ast.Variable{Name: relVar},
+		Source:    rels,
 		Predicate: conj,
 	}
 	allCall := &ast.FunctionInvocation{

@@ -47,9 +47,9 @@ func TestYieldTypes_3837(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			errs := sema.AnalyseWithProcedures(tree, func(ns []string, name, column string) (expr.Kind, bool) {
+			errs := sema.AnalyseWith(tree, sema.Catalogue{ProcedureOutput: func(ns []string, name, column string) (expr.Kind, bool) {
 				return kind, len(ns) == 1 && ns[0] == "p" && name == "q" && column == "c"
-			})
+			}})
 			// A temporal value is no List either, but that is found at run time, and so
 			// is one that fills a variable-length pattern.
 			if temporal := kind == expr.KindDate || kind == expr.KindDuration; temporal && (q == asList || q == asRels) {
@@ -60,7 +60,7 @@ func TestYieldTypes_3837(t *testing.T) {
 			}
 			// Without the declaration nothing is known.
 			if errs := sema.Analyse(tree); len(errs) != 0 {
-				t.Errorf("%s without a resolver: %v", q, errs)
+				t.Errorf("%s without a catalogue: %v", q, errs)
 			}
 		}
 	}

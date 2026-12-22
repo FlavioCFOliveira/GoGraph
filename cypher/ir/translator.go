@@ -51,6 +51,7 @@ func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
 	// why it belongs here and not at the point of use.
 	NameSubqueryAnonymousEntities(q)
 	t := &translator{ctx: ctx}
+	t.moveLateCompProps(q)
 	return t.query(q)
 }
 
@@ -239,7 +240,10 @@ func (t *translator) freshAnonVar() string {
 // [Argument] leaf. keepProduceResults is true for a branch of a UNION body; see
 // [TranslateSubquery].
 func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argTag uint32, keepProduceResults bool) (LogicalPlan, error) {
-	arg := t.argument(viewOf(outerVars), false, argTag)
+	// The caller does not say what the variables hold; the builder, which knows the
+	// columns, drops the check of one that holds nodes ([EntityCheck]).
+	outer := viewOf(outerVars)
+	arg := t.argument(&planFacts{live: outer, loose: outer}, false, argTag)
 	plan := LogicalPlan(arg)
 	for _, rc := range q.ReadingClauses {
 		var err error
@@ -571,7 +575,7 @@ func (t *translator) unwindClause(u *ast.Unwind, child LogicalPlan) (LogicalPlan
 // is handled by the recursive updatingClause call.
 func (t *translator) foreachClause(f *ast.Foreach, child LogicalPlan) (LogicalPlan, error) {
 	tag := nextArgTag()
-	var inner LogicalPlan = t.argument(t.facts(child).live, false, tag)
+	var inner LogicalPlan = t.argument(t.facts(child), false, tag)
 	inner = NewUnwindExpr(f.Expr.String(), f.Expr, f.Var, inner)
 	for _, uc := range f.Body {
 		var err error
@@ -600,6 +604,7 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 	}
 	pc := NewProcedureCall(c.Namespace, c.Procedure, args, yieldVars, child)
 	pc.YieldSourceNames = sourceNames
+	pc.ArgExprs = c.Args
 	// A WHERE predicate on the YIELD sub-clause (CALL proc() YIELD x WHERE …)
 	// filters the yielded rows, exactly like WITH … WHERE. Lift it as a
 	// Selection over the ProcedureCall; without this the predicate was silently
@@ -621,7 +626,7 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 // item-less [Projection] is placed over its Argument: it ends the outer scope
 // before the branch's first clause, which then binds every name afresh.
 func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
-	outerVars := t.facts(child).live
+	outer := t.facts(child)
 	branches := ast.QueryBranches(c.Query)
 	if len(branches) == 0 {
 		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
@@ -638,7 +643,7 @@ func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) 
 	for i, b := range branches {
 		tag := nextArgTag()
 		tags = append(tags, tag)
-		var base LogicalPlan = t.argument(outerVars, false, tag)
+		var base LogicalPlan = t.argument(outer, false, tag)
 		if w, _ := ast.ImportingWith(b); w == nil {
 			base = NewProjection(nil, base)
 		}

@@ -163,6 +163,8 @@ func operatorName(plan LogicalPlan) string {
 	// Pipeline operators
 	case *Eager:
 		return "Eager"
+	case *EntityCheck:
+		return "EntityCheck"
 	case *Unwind:
 		return "Unwind"
 	case *ProduceResults:

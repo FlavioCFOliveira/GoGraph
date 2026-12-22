@@ -45,11 +45,8 @@ func quantifier(r *rand.Rand) (text string, limit int) {
 	return fmt.Sprintf("*%s..%d", low, limit), limit
 }
 
-func TestShortestPathStatements(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		return checkStatements(t, env.Rand(), f, f.engine(t, env, nil), testfw.AtLeast(env.Rand(), 6))
-	})
+func shortestPathStatements(t *testing.T, env *testfw.Env, f *fixture) int {
+	return checkStatements(t, env.Rand(), f, f.engine(t, env, nil), testfw.AtLeast(env.Rand(), 6))
 }
 
 // checkStatements runs rounds random statements of every form and returns the
@@ -304,33 +301,30 @@ func (f *fixture) answers(ctx context.Context, op func(in exec.Operator) exec.Op
 	return out, nil
 }
 
-// TestShortestPathOperators judges every implementation on the same rows. A pair
+// shortestPathOperators judges every implementation on the same rows. A pair
 // of equal nodes, which openCypher does not settle, is only compared between
 // implementations: equal lengths for one path, equal sets for all.
-func TestShortestPathOperators(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		r, compared := env.Rand(), 0
-		for range testfw.AtLeast(r, 5) {
-			h, lo, hi := randomHop(r), r.IntN(2), 0
-			if r.IntN(2) == 0 {
-				hi = testfw.IntBetween(r, 1, 5)
-			}
-			limit := hi
-			if hi == 0 {
-				limit = -1
-			}
-			for form, runs := range inputs(r, f.nodes()) {
-				for i, variants := range [][]variant{shortestVariants(), allShortestVariants()} {
-					fn := functions()[i]
-					for _, pairs := range runs {
-						compared += checkRun(t, f, fn, variants, h, lo, hi, limit, form, pairs)
-					}
+func shortestPathOperators(t *testing.T, env *testfw.Env, f *fixture) int {
+	r, compared := env.Rand(), 0
+	for range testfw.AtLeast(r, 5) {
+		h, lo, hi := randomHop(r), r.IntN(2), 0
+		if r.IntN(2) == 0 {
+			hi = testfw.IntBetween(r, 1, 5)
+		}
+		limit := hi
+		if hi == 0 {
+			limit = -1
+		}
+		for form, runs := range inputs(r, f.nodes()) {
+			for i, variants := range [][]variant{shortestVariants(), allShortestVariants()} {
+				fn := functions()[i]
+				for _, pairs := range runs {
+					compared += checkRun(t, f, fn, variants, h, lo, hi, limit, form, pairs)
 				}
 			}
 		}
-		return compared
-	})
+	}
+	return compared
 }
 
 func checkRun(t *testing.T, f *fixture, fn function, variants []variant, h hop, lo, hi, limit int, form string, pairs [][2]graph.NodeID) int {

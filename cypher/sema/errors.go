@@ -460,6 +460,10 @@ const (
 	// [TypeError] use.
 	SubTypeInvalidArgumentType = "InvalidArgumentType"
 
+	// SubTypeNestedAggregation is the TCK sub-type for an aggregate function in
+	// the argument of another one.
+	SubTypeNestedAggregation = "NestedAggregation"
+
 	// SubTypeInvalidAggregation is the TCK sub-type for an aggregation
 	// used in ORDER BY when the projection does not itself aggregate.
 	SubTypeInvalidAggregation = "InvalidAggregation"
@@ -533,26 +537,29 @@ type SemanticError struct {
 	// Errors holds every scope violation reported by [Analyse] in source
 	// order. Always non-empty when SemanticError is non-nil.
 	Errors []ScopeError
+
+	// named is the index in Errors of the error Category and SubType name.
+	named int
 }
 
 // Error implements the error interface. The format is:
 //
-//	"cypher: <Category>.<SubType>: <first underlying ScopeError message>"
+//	"cypher: <Category>.<SubType>: <message of the ScopeError they name>"
 func (e *SemanticError) Error() string {
 	if len(e.Errors) == 0 {
 		return fmt.Sprintf("cypher: %s.%s", e.Category, e.SubType)
 	}
-	return fmt.Sprintf("cypher: %s.%s: %s", e.Category, e.SubType, e.Errors[0].Error())
+	return fmt.Sprintf("cypher: %s.%s: %s", e.Category, e.SubType, e.Errors[e.named].Error())
 }
 
-// Unwrap returns the first underlying [ScopeError] so [errors.As] can recover
-// it. Only the first error is exposed because errors.Unwrap is single-valued;
+// Unwrap returns the [ScopeError] that Category and SubType name, so [errors.As] can
+// recover it. Only that error is exposed because errors.Unwrap is single-valued;
 // callers needing the full set should read [SemanticError.Errors] directly.
 func (e *SemanticError) Unwrap() error {
 	if len(e.Errors) == 0 {
 		return nil
 	}
-	return &e.Errors[0]
+	return &e.Errors[e.named]
 }
 
 // boltMapping pairs an ErrorKind with its TCK Category/SubType. The ordering
@@ -580,6 +587,7 @@ var kindMappings = []boltMapping{
 	{Kind: KindScopeLeak, Category: CategorySyntaxError, SubType: SubTypeUndefinedVariable},
 	{Kind: KindRedeclaration, Category: CategorySyntaxError, SubType: SubTypeVariableTypeConflict},
 	{Kind: KindInvalidArgumentType, Category: CategorySyntaxError, SubType: SubTypeInvalidArgumentType},
+	{Kind: KindNestedAggregation, Category: CategorySyntaxError, SubType: SubTypeNestedAggregation},
 	{Kind: KindInvalidAggregation, Category: CategorySyntaxError, SubType: SubTypeInvalidAggregation},
 	{Kind: KindVariableAlreadyBound, Category: CategorySyntaxError, SubType: SubTypeVariableAlreadyBound},
 	{Kind: KindColumnNameConflict, Category: CategorySyntaxError, SubType: SubTypeColumnNameConflict},
@@ -611,12 +619,13 @@ func MapToBolt(errs []ScopeError) *SemanticError {
 		return nil
 	}
 	for _, m := range kindMappings {
-		for _, e := range errs {
-			if e.Kind == m.Kind {
+		for i := range errs {
+			if errs[i].Kind == m.Kind {
 				return &SemanticError{
 					Category: m.Category,
 					SubType:  m.SubType,
 					Errors:   errs,
+					named:    i,
 				}
 			}
 		}

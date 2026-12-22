@@ -869,7 +869,7 @@ func planExprs(p LogicalPlan) (exprs []ast.Expression, rowLocal, known bool) {
 			exprs = append(exprs, s.Expr)
 		}
 		return exprs, false, true
-	case *Eager, *Distinct, *Limit, *Skip, *ProduceResults, *NamedPath, *ProjectEndpoints:
+	case *Eager, *Distinct, *Limit, *Skip, *ProduceResults, *NamedPath, *ProjectEndpoints, *EntityCheck:
 		return nil, true, true
 	case *CreateNode:
 		return []ast.Expression{n.PropertiesExpr, n.Properties}, true, true

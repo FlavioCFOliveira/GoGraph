@@ -33,6 +33,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - **Breaking:** the branches of a UNION must return the same column names, also with `*` and without
   AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
   write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
+- A pattern that names a variable holding a value of the wrong kind raises `InvalidArgumentType`
+  instead of matching the entity whose id the value equals; an element of a list literal has a type,
+  so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
+- A procedure argument whose value does not match the declared kind raises `InvalidArgumentType`; only
+  literals were checked before (rmp #3857).
 - Planning memory grows linearly with the number of clauses for joins without a numeric index on the
   key, `EXISTS`, `CALL { }`, pattern comprehensions, `MERGE`, `DELETE`, `SET` of a map and `FOREACH`
   (rmp #3839).
@@ -118,6 +123,28 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
 - Registering a procedure recompiles the statements compiled before it (rmp #3848).
 - A join on a property of a relationship in the later MATCH could return no rows (rmp #3852).
+- A named path with fixed and variable-length hops holds them in pattern order; it had wrong nodes, a
+  wrong length, or was null (rmp #3841).
+- An undirected pattern matches an already bound relationship in both directions, and subqueries see
+  the relationships the outer query bound (rmp #3842).
+- A number returned by one branch of a CALL subquery's UNION, or by a procedure, is no longer returned
+  as a node, and CREATE, MERGE and FOREACH no longer attach relationships to the node whose id a number
+  equals (rmp #3843).
+- A property map in a pattern can read a variable bound anywhere in the same MATCH. CREATE and MERGE
+  also accept a reference to an element written later. A map that needs its own element is
+  `UndefinedVariable` (rmp #3849).
+- The property map of a relationship in `shortestPath()` and `allShortestPaths()` restricts the search;
+  it was ignored. Their predicates can read every variable of the query part (rmp #3849).
+- Functions of a registry given to `NewEngineWithRegistry` are accepted (rmp #3850).
+- A subquery in ORDER BY can introduce variables after DISTINCT or aggregation, and an aggregate there
+  must be one the clause projects: `RETURN a.k AS k, count(*) AS n ORDER BY max(a.k)` returned
+  unsorted rows and is now `InvalidAggregation` (rmp #3851).
+- A semantic error with several violations reports the message of the violation its name states, and
+  unwraps to it. An aggregate inside another is `SyntaxError.NestedAggregation` (rmp #3851).
+- A procedure receives a node, relationship or path argument as an entity with all its properties, not
+  as an Integer id, and any expression can be an argument; other expressions arrived as null. A
+  standalone CALL returns its rows inside a write or explicit transaction, and CALL works inside
+  COUNT, EXISTS and COLLECT subqueries (rmp #3857).
 - A variable shadowed by a FOREACH loop variable read as null after the loop (rmp #3853).
 - Building the physical plan of a statement with thousands of `UNWIND`, `MATCH`, `CREATE`, `SET` or
   `REMOVE` clauses took time or memory quadratic in their number. It is now linear for these chains

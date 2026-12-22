@@ -99,6 +99,8 @@ func walkNodeIDCarriers(p ir.LogicalPlan, consumed bool, out *[]ir.LogicalPlan) 
 		walkNodeIDCarriers(n.Child, consumed, out)
 	case *ir.Eager:
 		walkNodeIDCarriers(n.Child, consumed, out)
+	case *ir.EntityCheck:
+		walkNodeIDCarriers(n.Child, consumed, out)
 	case *ir.Unwind:
 		walkNodeIDCarriers(n.Child, consumed, out)
 	case *ir.Expand:

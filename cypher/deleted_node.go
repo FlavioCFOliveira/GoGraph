@@ -107,7 +107,7 @@ func (w *nodeVarWalk) walk(p ir.LogicalPlan) { // one case per binding operator
 		for i := range n.Items {
 			w.bindExpr(n.Items[i].Name, n.Items[i].Expr)
 		}
-	case *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager,
+	case *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck,
 		*ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply,
 		*ir.Argument, *ir.ProduceResults, *ir.Foreach,
 		*ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels, *ir.RemoveProperty, *ir.RemoveLabels,

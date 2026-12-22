@@ -213,6 +213,10 @@ type planFacts struct {
 	beyond []string
 	// rels are the relationship variables in scope.
 	rels nameView
+	// loose are the variables in scope whose value may be no entity: no pattern
+	// bound them, and the plan does not tell what they hold. checked are those of
+	// them an [EntityCheck] below has passed.
+	loose, checked nameView
 	// distinct are the variables whose value is another entity on every row
 	// ([planFacts.rowDistinct]); leaf is the variable of the scan at the bottom,
 	// which counts too unless a projection renamed a variable.
@@ -265,6 +269,8 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	f := &planFacts{}
 	for _, k := range kids {
 		f.rels = f.rels.union(k.rels, f.rels)
+		f.loose = f.loose.union(k.loose, f.loose)
+		f.checked = f.checked.union(k.checked, f.checked)
 		f.deletes = f.deletes || k.deletes
 	}
 
@@ -273,9 +279,13 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.vars = viewOf(p.Vars())
 		f.live = f.vars
 		f.rels = projectedRels(f.vars, first.rels)
-	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *Eager:
+		f.loose, f.checked = projectedLoose(p, &first), nameView{}
+	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *Eager, *EntityCheck:
 		// One row out per row in: nothing is added to the child's scope.
 		f.live, f.vars, f.beyond = first.live, first.vars, first.beyond
+		if c, ok := p.(*EntityCheck); ok {
+			f.checked = withAll(withAll(withAll(f.checked, c.Nodes), c.Rels), c.RelLists)
+		}
 	case *NamedPath:
 		f.vars = viewOf(p.Vars())
 		f.live = first.live.with(n.PathName)
@@ -290,10 +300,14 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	case *RollUpApply:
 		f.outerOnly(t.facts(n.Outer))
 		f.vars, f.live = f.vars.with(n.CollectVar), f.live.with(n.CollectVar)
+		f.loose = f.loose.with(n.CollectVar)
 	case *CallSubquery:
 		f.outerOnly(t.facts(n.Outer))
 		for _, c := range n.Columns {
 			f.vars, f.live = f.vars.with(c), f.live.with(c)
+			if inner := t.facts(n.Inner); inner.loose.has(c) {
+				f.loose = f.loose.with(c)
+			}
 		}
 	case *Apply, *CorrelatedApply, *OptionalApply:
 		outer, inner := kids[0], kids[1]
@@ -326,6 +340,10 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		case *VarLengthExpand:
 			f.rels = f.rels.with(e.RelVar)
 			f.live = f.live.with(e.PathVar)
+		case *Unwind:
+			f.loose = f.loose.with(e.ElementVar)
+		case *ProcedureCall:
+			f.loose = withAll(f.loose, e.YieldVars)
 		case *DeleteNode, *DeleteRelationship, *DetachDelete:
 			f.deletes = true
 		}
@@ -337,6 +355,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 // outerOnly gives f the scope of outer: the other side of the operator is private.
 func (f *planFacts) outerOnly(outer *planFacts) {
 	f.live, f.vars, f.beyond = outer.live, outer.vars, outer.beyond
+	f.loose, f.checked = outer.loose, outer.checked
 }
 
 // withAll returns v extended by names.
@@ -345,6 +364,76 @@ func withAll(v nameView, names []string) nameView {
 		v = v.with(name)
 	}
 	return v
+}
+
+// projectedLoose returns the columns of a Projection or an EagerAggregation that may
+// hold no entity: every one but those that project a variable known to hold one.
+func projectedLoose(p LogicalPlan, child *planFacts) nameView {
+	var out nameView
+	add := func(name string, e ast.Expression) {
+		if v, ok := e.(*ast.Variable); ok && (!child.loose.has(v.Name) || child.checked.has(v.Name)) {
+			return
+		}
+		out = out.with(name)
+	}
+	switch n := p.(type) {
+	case *Projection:
+		for i := range n.Items {
+			add(n.Items[i].Name, n.Items[i].Expr)
+		}
+	case *EagerAggregation:
+		for i, name := range n.GroupBy {
+			if i < len(n.GroupByExprs) {
+				add(name, n.GroupByExprs[i])
+			} else {
+				add(name, nil)
+			}
+		}
+		for i := range n.Aggregates {
+			add(n.Aggregates[i].OutputName, nil)
+		}
+	}
+	return out
+}
+
+// checkEntities returns plan, or plan under an [EntityCheck], for a clause whose
+// patterns are pat: a variable of unknown kind that pat names must hold what the
+// place it takes asks for.
+func (t *translator) checkEntities(plan LogicalPlan, paths ...*ast.PathPattern) LogicalPlan {
+	if plan == nil {
+		return nil
+	}
+	f := t.facts(plan)
+	if f.loose.empty() {
+		return plan
+	}
+	c := &EntityCheck{Child: plan}
+	add := func(to *[]string, name *string) {
+		if name != nil && f.loose.has(*name) && !f.checked.has(*name) && !slices.Contains(*to, *name) {
+			*to = append(*to, *name)
+		}
+	}
+	for _, pp := range paths {
+		if pp == nil {
+			continue
+		}
+		for el := pp.Head; el != nil; el = el.Next {
+			if el.Node != nil {
+				add(&c.Nodes, el.Node.Variable)
+			}
+			if rp := el.Relationship; rp != nil {
+				if rp.Range != nil {
+					add(&c.RelLists, rp.Variable)
+				} else {
+					add(&c.Rels, rp.Variable)
+				}
+			}
+		}
+	}
+	if len(c.Nodes)+len(c.Rels)+len(c.RelLists) == 0 {
+		return plan
+	}
+	return c
 }
 
 // projectedRels returns the members of vars that rels holds. A projection does not
@@ -417,16 +506,17 @@ func (f *planFacts) rowDistinct() nameView {
 	return f.distinct.with(f.leaf)
 }
 
-// argument returns an Argument leaf with the given tag that passes scope, the
-// variables in scope of the outer side of an operator, into its inner side.
+// argument returns an Argument leaf with the given tag that passes the scope of
+// outer, the outer side of an operator, into its inner side.
 //
 // joined says that the inner side's variables join the outer scope, as those of an
 // OPTIONAL MATCH do. Its scope then extends the list of the outer one, so uniting
 // the two costs nothing and a chain of such clauses keeps one list. A private inner
 // side extends a layer, which leaves that list to the clauses after it.
-func (t *translator) argument(scope nameView, joined bool, tag uint32) *Argument {
+func (t *translator) argument(outer *planFacts, joined bool, tag uint32) *Argument {
+	scope := outer.live
 	a := &Argument{Variables: scope.slice(), Tag: tag}
-	f := &planFacts{live: scope, vars: scope.layer()}
+	f := &planFacts{live: scope, vars: scope.layer(), loose: outer.loose, checked: outer.checked}
 	if !joined {
 		f.live = scope.layer()
 	}

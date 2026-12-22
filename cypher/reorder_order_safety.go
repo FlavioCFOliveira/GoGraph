@@ -111,7 +111,7 @@ func reorderVerdict(p ir.LogicalPlan) (suppress, decided bool) {
 		*ir.ShortestPath, *ir.ProjectEndpoints, *ir.NamedPath,
 		*ir.Union, *ir.UnionAll,
 		*ir.SubqueryExists, *ir.SubqueryCount,
-		*ir.Eager, *ir.ProduceResults:
+		*ir.Eager, *ir.EntityCheck, *ir.ProduceResults:
 		// Neutral: none of these observes the arrival order of the reordered
 		// bag (aggregations are order-blind here; set operators compare as
 		// bags/sets; subqueries open their own scope).

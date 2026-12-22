@@ -36,63 +36,60 @@ func triangles(g *oracle.Graph[float64], mid, end hop) [][]int {
 // outgoing draws the types of an outgoing hop.
 func outgoing(h hop) hop { h.dir = oracle.Outgoing; return h }
 
-// TestTriangleStatements compares a cyclic pattern with and without the fused
+// triangleStatements compares a cyclic pattern with and without the fused
 // expand: both give every triangle, in the same order, and the plans show that
 // the option took effect.
-func TestTriangleStatements(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		r, compared := env.Rand(), 0
-		// Only the option under test differs between the engines: a drawn planner
-		// option may change the order of rows.
-		on := f.engine(t, env, func(o *cypher.EngineOptions) { *o = cypher.EngineOptions{EnableCyclicIntersect: true} })
-		off := f.engine(t, env, func(o *cypher.EngineOptions) { *o = cypher.EngineOptions{} })
-		for range testfw.AtLeast(r, 6) {
-			mid, end := outgoing(randomHop(r)), outgoing(randomHop(r))
-			forms := map[string]struct {
-				stmt string
-				want [][]int
-			}{
-				"triangle": {
-					"MATCH (a)-[r1]->(b)" + mid.pattern("r2", "") + "(c)" + end.pattern("r3", "") + "(a) RETURN r1, r2, r3",
-					triangles(f.g, mid, end),
-				},
-				"sibling": {
-					"MATCH (a)-[r0]->(d), (a)-[r1]->(b)" + mid.pattern("r2", "") + "(c)" + end.pattern("r3", "") + "(a) RETURN r1, r2, r3, r0",
-					withSibling(f.g, triangles(f.g, mid, end)),
-				},
-			}
-			for name, form := range forms {
-				var answers [2][][]int
-				for i, e := range []*cypher.Engine{on, off} {
-					rows, err := query(t.Context(), e, form.stmt, nil)
-					if err != nil {
-						t.Error(err)
-						continue
-					}
-					answers[i] = [][]int{}
-					for _, row := range rows {
-						arcs, err := f.relList(expr.ListValue(row))
-						if err != nil {
-							t.Fatalf("%s: %v", form.stmt, err)
-						}
-						answers[i] = append(answers[i], arcs)
-					}
-					if err := oracle.SameBag(form.want, answers[i]); err != nil {
-						t.Errorf("%s, fused %t: %v", form.stmt, i == 0, err)
-					}
-				}
-				if err := oracle.Identical(answers[1], answers[0]); err != nil {
-					t.Errorf("%s: the fused expand changes the order of rows: %v", form.stmt, err)
-				}
-				if name == "triangle" && (!plans(t, on, form.stmt) || plans(t, off, form.stmt)) {
-					t.Errorf("%s: fused plan with the option %t, without it %t", form.stmt, plans(t, on, form.stmt), plans(t, off, form.stmt))
-				}
-				compared += 3
-			}
+func triangleStatements(t *testing.T, env *testfw.Env, f *fixture) int {
+	r, compared := env.Rand(), 0
+	// Only the option under test differs between the engines: a drawn planner
+	// option may change the order of rows.
+	on := f.engine(t, env, func(o *cypher.EngineOptions) { *o = cypher.EngineOptions{EnableCyclicIntersect: true} })
+	off := f.engine(t, env, func(o *cypher.EngineOptions) { *o = cypher.EngineOptions{} })
+	for range testfw.AtLeast(r, 6) {
+		mid, end := outgoing(randomHop(r)), outgoing(randomHop(r))
+		forms := map[string]struct {
+			stmt string
+			want [][]int
+		}{
+			"triangle": {
+				"MATCH (a)-[r1]->(b)" + mid.pattern("r2", "") + "(c)" + end.pattern("r3", "") + "(a) RETURN r1, r2, r3",
+				triangles(f.g, mid, end),
+			},
+			"sibling": {
+				"MATCH (a)-[r0]->(d), (a)-[r1]->(b)" + mid.pattern("r2", "") + "(c)" + end.pattern("r3", "") + "(a) RETURN r1, r2, r3, r0",
+				withSibling(f.g, triangles(f.g, mid, end)),
+			},
 		}
-		return compared
-	})
+		for name, form := range forms {
+			var answers [2][][]int
+			for i, e := range []*cypher.Engine{on, off} {
+				rows, err := query(t.Context(), e, form.stmt, nil)
+				if err != nil {
+					t.Error(err)
+					continue
+				}
+				answers[i] = [][]int{}
+				for _, row := range rows {
+					arcs, err := f.relList(expr.ListValue(row))
+					if err != nil {
+						t.Fatalf("%s: %v", form.stmt, err)
+					}
+					answers[i] = append(answers[i], arcs)
+				}
+				if err := oracle.SameBag(form.want, answers[i]); err != nil {
+					t.Errorf("%s, fused %t: %v", form.stmt, i == 0, err)
+				}
+			}
+			if err := oracle.Identical(answers[1], answers[0]); err != nil {
+				t.Errorf("%s: the fused expand changes the order of rows: %v", form.stmt, err)
+			}
+			if name == "triangle" && (!plans(t, on, form.stmt) || plans(t, off, form.stmt)) {
+				t.Errorf("%s: fused plan with the option %t, without it %t", form.stmt, plans(t, on, form.stmt), plans(t, off, form.stmt))
+			}
+			compared += 3
+		}
+	}
+	return compared
 }
 
 // TestTriangleOrderAcrossTypes closes one triangle by two parallel relationships
@@ -198,50 +195,47 @@ func triangleVariants() []triangleVariant {
 	}
 }
 
-// TestTriangleOperators judges the fused operators and the two expands they
+// triangleOperators judges the fused operators and the two expands they
 // replace on the same rows, one per arc a→b: every triangle on that arc, and
 // for a fused operator the same sequence of rows as its expands.
-func TestTriangleOperators(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		r, compared := env.Rand(), 0
-		in := make([]exec.Row, 0, len(f.g.Arcs))
-		for i, a := range f.g.Arcs {
-			in = append(in, exec.Row{integer(a.From), integer(a.To), expr.IntegerValue(int64(f.ls.Rels[i]))})
-		}
-		testfw.Shuffle(r, in)
-		for range testfw.AtLeast(r, 6) {
-			mid, end := outgoing(randomHop(r)), outgoing(randomHop(r))
-			want := triangles(f.g, mid, end)
-			answers := map[string][][]int{}
-			for _, v := range triangleVariants() {
-				rows, err := exec.Drain(t.Context(), v.build(f, &rowsOp{rows: in}, mid, end, []int{2}))
-				if err != nil {
-					t.Errorf("%s: %v", v.name, err)
-					continue
-				}
-				got := make([][]int, 0, len(rows))
-				for _, row := range rows {
-					tri, err := f.triangle(row)
-					if err != nil {
-						t.Fatalf("%s: %v", v.name, err)
-					}
-					got = append(got, tri)
-				}
-				answers[v.name] = got
-				if err := oracle.SameBag(want, got); err != nil {
-					t.Errorf("%s, %v then %v: %v", v.name, mid.types, end.types, err)
-				}
-				if v.fuses != "" {
-					if err := oracle.Identical(answers[v.fuses], got); err != nil {
-						t.Errorf("%s against %s, %v then %v: %v", v.name, v.fuses, mid.types, end.types, err)
-					}
-				}
-				compared++
+func triangleOperators(t *testing.T, env *testfw.Env, f *fixture) int {
+	r, compared := env.Rand(), 0
+	in := make([]exec.Row, 0, len(f.g.Arcs))
+	for i, a := range f.g.Arcs {
+		in = append(in, exec.Row{integer(a.From), integer(a.To), expr.IntegerValue(int64(f.ls.Rels[i]))})
+	}
+	testfw.Shuffle(r, in)
+	for range testfw.AtLeast(r, 6) {
+		mid, end := outgoing(randomHop(r)), outgoing(randomHop(r))
+		want := triangles(f.g, mid, end)
+		answers := map[string][][]int{}
+		for _, v := range triangleVariants() {
+			rows, err := exec.Drain(t.Context(), v.build(f, &rowsOp{rows: in}, mid, end, []int{2}))
+			if err != nil {
+				t.Errorf("%s: %v", v.name, err)
+				continue
 			}
+			got := make([][]int, 0, len(rows))
+			for _, row := range rows {
+				tri, err := f.triangle(row)
+				if err != nil {
+					t.Fatalf("%s: %v", v.name, err)
+				}
+				got = append(got, tri)
+			}
+			answers[v.name] = got
+			if err := oracle.SameBag(want, got); err != nil {
+				t.Errorf("%s, %v then %v: %v", v.name, mid.types, end.types, err)
+			}
+			if v.fuses != "" {
+				if err := oracle.Identical(answers[v.fuses], got); err != nil {
+					t.Errorf("%s against %s, %v then %v: %v", v.name, v.fuses, mid.types, end.types, err)
+				}
+			}
+			compared++
 		}
-		return compared
-	})
+	}
+	return compared
 }
 
 // triangle reads the arcs of a row a, b, r1, b, r2, c, c, r3, a.

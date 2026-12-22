@@ -208,15 +208,15 @@ type edgeVarInfo struct {
 type pathVarInfo struct {
 	edgeType string           // first segment's edgeType (legacy shape)
 	segments []pathVarSegment // chained-VLE segments in plan-build order
-	// leadingSteps captures fixed-length Expand hops that precede the
-	// VLE within the same named path (Match6 [14]'s `MATCH p =
-	// (:Start)<-[:CONNECTED_TO]-()-[:CONNECTED_TO*3..3]-(:End)` has
-	// one leading Expand and one VLE — the path reconstruction must
-	// prepend the leading hop's (src, edge, dst) triplet before
-	// iterating the VLE list). Recorded in plan-build order with the
-	// leading-most hop at index 0.
+	// leadingSteps are the fixed-length hops of the same named path, wherever they
+	// stand in it (`MATCH p = (:Start)<-[:C]-()-[:C*3..3]-(:End)-->()` has two), in
+	// plan-build order.
 	leadingSteps []pathChainStep
-	listCol      int // first segment's listCol (legacy shape)
+	// fixed tells, for each part of the path in pattern order, whether it is the
+	// next of leadingSteps or the next of segments (rmp #3841). Nil means every
+	// fixed hop first.
+	fixed   []bool
+	listCol int // first segment's listCol (legacy shape)
 }
 
 // pathVarSegment captures one VarLengthExpand's contribution to a
@@ -5187,7 +5187,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
-	semaErr := sema.MapToBolt(sema.AnalyseWithProcedures(astNode, e.procedureOutputKind))
+	semaErr := sema.MapToBolt(sema.AnalyseWith(astNode, e.semaCatalogue()))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
 	// (rmp #2399). A text with no placeholder is admitted trivially.
@@ -7230,6 +7230,11 @@ func buildPlanWithMutatorFull(
 	child, buildErr := buildOperatorWrite(plan, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	if buildErr != nil {
 		return nil, nil, buildErr
+	}
+	if p, ok := plan.(*ir.ProcedureCall); ok {
+		// A standalone CALL returns the rows of its procedure in a write
+		// transaction as it does outside one (rmp #3857).
+		return child, standaloneCallColumns(p, procReg), nil
 	}
 	// Emit a single synthetic "__write__" column so the result set is non-empty
 	// and can be drained. Callers that only care about side effects can ignore
@@ -9523,7 +9528,7 @@ func (ms mutatorRowSchema) listValue(i int, row exec.Row) expr.Value {
 		}
 	}
 	if b.kind&bindPathVLE != 0 {
-		if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, ms.bopts); ok {
+		if pv, ok := buildPathValueFromVLEMeta(row, &b.meta.path, g, ms.bopts); ok {
 			return pv
 		}
 	}
@@ -9857,16 +9862,7 @@ func buildPlanEngine(
 		if buildErr != nil {
 			return nil, nil, buildErr
 		}
-		outCols := p.YieldVars
-		if len(outCols) == 0 && procReg != nil {
-			if entry, lookupErr := procReg.Lookup(p.Namespace, p.Name); lookupErr == nil {
-				outCols = make([]string, len(entry.Sig.Outputs))
-				for i, out := range entry.Sig.Outputs {
-					outCols[i] = out.Name
-				}
-			}
-		}
-		return child, outCols, nil
+		return child, standaloneCallColumns(p, procReg), nil
 	}
 
 	// UNION / UNION ALL: each branch is itself a top-level plan (typically
@@ -10117,6 +10113,27 @@ func (b *buildOpts) stopped() error {
 		return nil
 	}
 	return b.queryCtx.Err()
+}
+
+// buildEntityCheck returns the operator that checks the variables of p over child, or
+// child when there is nothing to check: a column without the scalar fact holds the
+// ids of nodes the engine itself put there.
+func buildEntityCheck(p *ir.EntityCheck, child exec.Operator, schema map[string]int, bopts *buildOpts) exec.Operator {
+	var cols []exec.EntityColumn
+	add := func(names []string, kind exec.EntityKind) {
+		for _, name := range names {
+			if col, ok := schema[name]; ok && bopts.aliasHasScalarFact(name) {
+				cols = append(cols, exec.EntityColumn{Name: name, Col: col, Kind: kind})
+			}
+		}
+	}
+	add(p.Nodes, exec.EntityNode)
+	add(p.Rels, exec.EntityRelationship)
+	add(p.RelLists, exec.EntityRelationshipList)
+	if len(cols) == 0 {
+		return child
+	}
+	return exec.NewEntityCheck(child, cols)
 }
 
 // endScopeAt closes the variable scope plan ends, when it ends one: a Projection
@@ -10657,15 +10674,17 @@ func buildOperatorRec(
 			bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
 			// When this Expand participates in a named path that also
 			// has a VLE (set by the IR's setPathVarOnVLE tagging),
-			// record the triplet as a leading hop in pathVarMeta so
-			// buildPathValueFromVLEMeta can prepend it to the
-			// VLE-emitted node list (Match6 [14]).
+			// record the triplet as a fixed hop in pathVarMeta, where
+			// buildPathValueFromVLEMeta finds it in pattern order: the
+			// plan stacks the hops of a path from left to right
+			// (Match6 [14], rmp #3841).
 			if p.PathVar != "" {
 				if bopts.pathVarMeta == nil {
 					bopts.pathVarMeta = make(map[string]pathVarInfo)
 				}
 				info := bopts.pathVarMeta[p.PathVar]
 				info.leadingSteps = append(info.leadingSteps, step)
+				info.fixed = append(slices.Clip(info.fixed), true)
 				bopts.pathVarMeta[p.PathVar] = info
 			}
 		}
@@ -11341,6 +11360,13 @@ func buildOperatorRec(
 		}
 		return buildUnwindOperator(p, child, schema, walker, params, reg, bopts)
 
+	case *ir.EntityCheck:
+		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		if err != nil {
+			return nil, err
+		}
+		return buildEntityCheck(p, child, schema, bopts), nil
+
 	case *ir.Distinct:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
@@ -11459,14 +11485,16 @@ func buildOperatorRec(
 				seg.edgeType = p.RelTypes[0]
 				seg.acceptedTypes = append([]string(nil), p.RelTypes...)
 			}
-			info, exists := bopts.pathVarMeta[p.PathVar]
-			if !exists {
-				info = pathVarInfo{listCol: seg.listCol, edgeType: seg.edgeType}
+			info := bopts.pathVarMeta[p.PathVar]
+			firstVLE := len(info.segments) == 0
+			if firstVLE {
+				info.listCol, info.edgeType = seg.listCol, seg.edgeType
 			}
 			info.segments = append(info.segments, seg)
+			info.fixed = append(slices.Clip(info.fixed), false)
 			bopts.pathVarMeta[p.PathVar] = info
 			// Also register in schema so variable is accessible.
-			if !exists {
+			if firstVLE {
 				schema[p.PathVar] = schemaBaseVLE
 			}
 		}
@@ -12357,8 +12385,8 @@ func (b *buildOpts) forWorker() *buildOpts {
 //
 // # What it carries, and what it deliberately does not
 //
-// Only the five scope-independent services above. Everything else is left at its
-// zero value, which is exactly the state the inner build saw before this existed —
+// Only the scope-independent services listed in the body. Everything else is left
+// at its zero value, which is exactly the state the inner build saw before this existed —
 // so this fix cannot change the shape of any inner plan, only what its predicates
 // can see. Four omissions are load-bearing rather than incidental:
 //
@@ -12391,6 +12419,9 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// The statement's memory account (rmp #3378). Scope-independent: an inner
 		// scope's breakers retain memory of the same statement.
 		memStmt: b.memStmt,
+		// The procedures a CALL of the inner scope may name (rmp #3857): one
+		// registry per engine.
+		procReg: b.procReg,
 		// The labelled-count differential-test seam (rmp #2654). Carried because a
 		// control arm that stops being a control inside a subquery is not a control:
 		// the field's whole purpose is to hold for the WHOLE build, and it is
@@ -14120,6 +14151,24 @@ func irSortKeys(
 	return keys
 }
 
+// standaloneCallColumns returns the result columns of a CALL that is a whole
+// statement: the names it yields or, without a YIELD, the output columns the
+// procedure declares.
+func standaloneCallColumns(p *ir.ProcedureCall, procReg *procs.Registry) []string {
+	if len(p.YieldVars) != 0 || procReg == nil {
+		return p.YieldVars
+	}
+	entry, err := procReg.Lookup(p.Namespace, p.Name)
+	if err != nil {
+		return nil
+	}
+	cols := make([]string, len(entry.Sig.Outputs))
+	for i, out := range entry.Sig.Outputs {
+		cols[i] = out.Name
+	}
+	return cols
+}
+
 // buildProcedureCallOperator builds a ProcedureCallOp from an *ir.ProcedureCall node.
 // When procReg is nil, it falls back to an empty registry which will return
 // ErrProcNotFound at runtime.
@@ -14157,11 +14206,9 @@ func buildProcedureCallOperator(
 		return nil, fmt.Errorf("cypher: ProcedureCall %q: %w", p.Name, err)
 	}
 
-	// Build argument evaluators. Each argument string is either a
-	// variable reference resolved via the current schema, or a literal
-	// (quoted string, integer, float, boolean, null) materialised once
-	// at plan-build time. The latter is the common case for TCK
-	// fixtures and any hand-written CALL with explicit constants.
+	// Build argument evaluators. An argument is an expression like any other and is
+	// evaluated as one ([buildProcArgExpr]); a plan node without the expressions
+	// falls back to their text ([buildProcArgEvaluator]).
 	//
 	// When the declared input kind is FLOAT and the evaluator yields an
 	// IntegerValue, the value is widened to FloatValue at runtime so the
@@ -14199,10 +14246,9 @@ func buildProcedureCallOperator(
 					p.Name, paramName, paramName,
 				)
 			}
-			if entry.Sig.Inputs[i] == expr.KindFloat {
-				if iv, isInt := v.(expr.IntegerValue); isInt {
-					v = expr.FloatValue(float64(iv))
-				}
+			v, err := procArgOfKind(p.Name, i, entry.Sig.Inputs[i], v)
+			if err != nil {
+				return nil, err
 			}
 			captured := v
 			argEvals[i] = func(_ exec.Row) (expr.Value, error) { return captured, nil }
@@ -14210,21 +14256,23 @@ func buildProcedureCallOperator(
 	} else {
 		argEvals = make([]func(exec.Row) (expr.Value, error), len(p.Arguments))
 		for i, argStr := range p.Arguments {
-			baseEval := buildProcArgEvaluator(argStr, schema)
-			if i < len(entry.Sig.Inputs) && entry.Sig.Inputs[i] == expr.KindFloat {
-				inner := baseEval
-				argEvals[i] = func(row exec.Row) (expr.Value, error) {
-					v, err := inner(row)
-					if err != nil {
-						return v, err
-					}
-					if iv, ok := v.(expr.IntegerValue); ok {
-						return expr.FloatValue(float64(iv)), nil
-					}
-					return v, nil
-				}
+			var baseEval func(exec.Row) (expr.Value, error)
+			if i < len(p.ArgExprs) {
+				baseEval = buildProcArgExpr(p.ArgExprs[i], schema, walker, params, reg, bopts)
 			} else {
-				argEvals[i] = baseEval
+				baseEval = buildProcArgEvaluator(argStr, schema)
+			}
+			want := expr.KindNull
+			if i < len(entry.Sig.Inputs) {
+				want = entry.Sig.Inputs[i]
+			}
+			argEvals[i] = func(row exec.Row) (expr.Value, error) {
+				v, err := baseEval(row)
+				if err != nil {
+					return nil, err
+				}
+				// A procedure observes its arguments whole (rmp #3339).
+				return procArgOfKind(p.Name, i, want, expr.ResolveLazyNodes(v))
 			}
 		}
 	}
@@ -14322,13 +14370,50 @@ func buildProcedureCallOperator(
 			schema[v] = schemaWidth(schema)
 		}
 	}
+	// A yielded number is a number: without the fact a reader takes it for the id of
+	// a node (rmp #3843).
+	if bopts != nil {
+		for i, v := range yieldVars {
+			if di, ok := declaredIdx[sourceNames[i]]; ok && entry.Sig.Outputs[di].Kind != expr.KindNode {
+				bopts.scalarCols = addFact(bopts.scalarCols, v)
+			}
+		}
+	}
 	_ = emitSlots // reserved for future column subsetting; today ProcedureCallOp emits all declared columns
 
-	if bopts != nil && bopts.pinnedRead {
-		// A procedure observes its arguments whole (rmp #3339).
-		resolveProcArgs(argEvals)
-	}
 	return exec.NewProcedureCallOp(p.Namespace, p.Name, argEvals, yieldVars, child, effectiveProcReg), nil
+}
+
+// buildProcArgExpr returns the evaluator of the CALL argument e over the row schema
+// describes. The procedure is host code and may keep what it receives, so a node, a
+// relationship or a path reaches it whole, at any depth, and never as the id the row
+// carries (rmp #3857).
+func buildProcArgExpr(e ast.Expression, schema map[string]int, walker nodeWalkerIface, params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts) func(exec.Row) (expr.Value, error) {
+	var g *lpg.ReadView[string, float64]
+	if lw, ok := walker.(*lpgNodeWalker); ok {
+		g = lw.g
+	}
+	plan := newOwnedExprPlan(newRowSchema(columnsFor(schema, e)), bopts, g, e)
+	return func(row exec.Row) (expr.Value, error) {
+		return evalRowPooledOwned(e, row, plan, params, reg)
+	}
+}
+
+// procArgOfKind returns v as argument i of the procedure name, whose signature
+// declares the kind want there: an INTEGER is widened to a declared FLOAT, and any
+// other mismatch is an error. [expr.KindNull] declares any kind, and null is a value
+// of every kind.
+func procArgOfKind(name string, i int, want expr.Kind, v expr.Value) (expr.Value, error) {
+	if want == expr.KindNull || v == nil || v.Kind() == want || v.Kind() == expr.KindNull {
+		return v, nil
+	}
+	if iv, ok := v.(expr.IntegerValue); ok && want == expr.KindFloat {
+		return expr.FloatValue(float64(iv)), nil
+	}
+	return nil, &expr.EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: procedure %q argument %d expects %s, got %s",
+		name, i, want, v.Kind(),
+	)}
 }
 
 // buildProcArgEvaluator returns a row-evaluator for a single CALL
@@ -16000,7 +16085,8 @@ func chainHopNullPadded(row exec.Row, cinfo pathChainInfo) bool {
 	return false
 }
 
-// buildPathValueFromVLEMeta reconstructs an [expr.PathValue] from the flat
+// buildPathValueFromVLEMeta reconstructs an [expr.PathValue] of a named path with a
+// variable-length part, from the columns of its fixed hops and the flat
 // alternating ListValue [srcID, fwdPos0, dst0, dir0, fwdPos1, dst1, dir1, …]
 // (stride [exec.VLEHopStride]) that the
 // VarLengthExpand operator deposits into the named-path column described by
@@ -16008,81 +16094,109 @@ func chainHopNullPadded(row exec.Row, cinfo pathChainInfo) bool {
 // factored out so that buildRowCtx can produce a real PathValue for
 // expression evaluation (e.g. `relationships(p)`, `nodes(p)`,
 // `length(p)` over var-length paths). Returns (zero, false) when the
-// column is missing, not a ListValue, empty, or carries non-integer entries.
-func buildPathValueFromVLEMeta(row exec.Row, pmeta pathVarInfo, g *lpg.ReadView[string, float64], bopts *buildOpts) (expr.PathValue, bool) {
-	segments := pmeta.segments
-	if len(segments) == 0 {
-		segments = []pathVarSegment{{listCol: pmeta.listCol, edgeType: pmeta.edgeType}}
-	}
+// column is missing or does not hold what the plan put there; see
+// [pathVarInfo.walk].
+func buildPathValueFromVLEMeta(row exec.Row, pmeta *pathVarInfo, g *lpg.ReadView[string, float64], bopts *buildOpts) (expr.PathValue, bool) {
 	var nodes []expr.NodeValue
 	var rels []expr.RelationshipValue
-	// Prepend any leading fixed-length Expand hops captured during
-	// plan build. Each leading step contributes a (rel, dst) pair;
-	// the first step also seeds the path's lead node from its srcCol
-	// (Match6 [14] `(:Start)<-[:CONNECTED_TO]-()-[...VLE...]-` puts
-	// :Start at position 0 of the path before the VLE list takes over).
-	for i, step := range pmeta.leadingSteps {
-		if step.edgeCol >= len(row) || step.dstCol >= len(row) || step.srcCol >= len(row) {
-			break
+	start := func(id uint64) {
+		if len(nodes) == 0 {
+			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(id), g))
 		}
-		edgeIDVal, eOK := row[step.edgeCol].(expr.IntegerValue)
-		dstIDVal, dOK := row[step.dstCol].(expr.IntegerValue)
-		srcIDVal, sOK := row[step.srcCol].(expr.IntegerValue)
-		if !eOK || !dOK || !sOK {
-			break
-		}
-		if i == 0 {
-			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(srcIDVal), g))
-		}
-		dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
-		prevID := nodes[len(nodes)-1].ID
-		reversed := pathHopStoredInverted(g, prevID, dstNode.ID, uint64(edgeIDVal))
-		rels = append(rels, resolveHopRel(bopts, g, prevID, dstNode.ID, uint64(edgeIDVal), reversed, step.edgeType, nil))
-		nodes = append(nodes, dstNode)
 	}
-	leadingNodeCount := len(nodes)
-	for segIdx, seg := range segments {
+	ok := pmeta.walk(row, func(step *pathChainStep, src, edge, dst uint64) {
+		start(src)
+		prev := nodes[len(nodes)-1].ID
+		reversed := pathHopStoredInverted(g, prev, dst, edge)
+		rels = append(rels, resolveHopRel(bopts, g, prev, dst, edge, reversed, step.edgeType, nil))
+		nodes = append(nodes, buildNodeValueFromID(graph.NodeID(dst), g))
+	}, start, func(seg *pathVarSegment, edge, dst uint64, reversed bool) {
+		prev := nodes[len(nodes)-1].ID
+		rels = append(rels, resolveHopRel(bopts, g, prev, dst, edge, reversed, seg.edgeType, seg.acceptedTypes))
+		nodes = append(nodes, buildNodeValueFromID(graph.NodeID(dst), g))
+	})
+	if !ok || len(nodes) == 0 {
+		return expr.PathValue{}, false
+	}
+	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
+}
+
+// walk visits the hops of the path in row, in pattern order: hop for each hop of a
+// fixed part, and for each variable-length part, which may have no hop, start with
+// its first node and then listed for each of its hops. It returns false when a
+// column does not hold what the plan put there, as in a row an OPTIONAL MATCH padded
+// with nulls.
+func (p *pathVarInfo) walk(row exec.Row, hop func(step *pathChainStep, src, edge, dst uint64), start func(id uint64), listed func(seg *pathVarSegment, edge, dst uint64, reversed bool)) bool {
+	steps, segments := p.leadingSteps, p.segments
+	if len(segments) == 0 {
+		segments = []pathVarSegment{{listCol: p.listCol, edgeType: p.edgeType}}
+	}
+	for part := 0; len(steps)+len(segments) > 0; part++ {
+		fixed := len(steps) > 0
+		if part < len(p.fixed) {
+			fixed = p.fixed[part]
+		}
+		if fixed {
+			step := &steps[0]
+			steps = steps[1:]
+			src, ok1 := entityCellID(row, step.srcCol)
+			edge, ok2 := entityCellID(row, step.edgeCol)
+			dst, ok3 := entityCellID(row, step.dstCol)
+			if !ok1 || !ok2 || !ok3 {
+				return false
+			}
+			hop(step, src, edge, dst)
+			continue
+		}
+		seg := &segments[0]
+		segments = segments[1:]
 		if seg.listCol >= len(row) {
-			return expr.PathValue{}, false
+			return false
 		}
 		lv, ok := row[seg.listCol].(expr.ListValue)
 		if !ok {
-			return expr.PathValue{}, false
+			return false
 		}
 		if len(lv) == 0 {
 			continue
 		}
-		nHops := (len(lv) - 1) / exec.VLEHopStride
-		if segIdx == 0 && leadingNodeCount == 0 {
-			leadID, ok2 := lv[0].(expr.IntegerValue)
-			if !ok2 {
-				return expr.PathValue{}, false
-			}
-			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(leadID), g))
+		first, ok := lv[0].(expr.IntegerValue)
+		if !ok {
+			return false
 		}
-		for h := 0; h < nHops; h++ {
-			fwdPos, ok1 := lv[1+exec.VLEHopStride*h].(expr.IntegerValue)
-			dstIDVal, ok2 := lv[2+exec.VLEHopStride*h].(expr.IntegerValue)
-			dirVal, ok3 := lv[3+exec.VLEHopStride*h].(expr.IntegerValue)
+		start(uint64(first))
+		for at := 1; at+exec.VLEHopStride <= len(lv); at += exec.VLEHopStride {
+			edge, ok1 := lv[at].(expr.IntegerValue)
+			dst, ok2 := lv[at+1].(expr.IntegerValue)
+			dir, ok3 := lv[at+2].(expr.IntegerValue)
 			if !ok1 || !ok2 || !ok3 {
-				return expr.PathValue{}, false
+				return false
 			}
-			dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
-			if len(nodes) == 0 {
-				if iv, ok4 := lv[0].(expr.IntegerValue); ok4 {
-					nodes = append(nodes, buildNodeValueFromID(graph.NodeID(iv), g))
-				}
-			}
-			prev := nodes[len(nodes)-1]
-			nodes = append(nodes, dstNode)
-			reversed := int(dirVal) == exec.VLEDirReverse
-			rels = append(rels, resolveHopRel(bopts, g, prev.ID, dstNode.ID, uint64(fwdPos), reversed, seg.edgeType, seg.acceptedTypes))
+			listed(seg, uint64(edge), uint64(dst), int(dir) == exec.VLEDirReverse)
 		}
 	}
-	if len(nodes) == 0 {
-		return expr.PathValue{}, false
+	return true
+}
+
+// entityCellID returns the id of the node or relationship in column col of row: the
+// raw id an expand emits, or the value a projection or a write operator put there.
+func entityCellID(row exec.Row, col int) (uint64, bool) {
+	if col >= len(row) {
+		return 0, false
 	}
-	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
+	switch v := row[col].(type) {
+	case expr.IntegerValue:
+		return uint64(v), true
+	case expr.NodeValue:
+		return v.ID, true
+	case expr.RelationshipValue:
+		return v.ID, true
+	case *expr.LazyNodeValue:
+		return v.ID(), true
+	case *expr.LazyRelationshipValue:
+		return v.ID(), true
+	}
+	return 0, false
 }
 
 // buildRowCtx converts a row plus a schema snapshot into an expr.RowContext,
@@ -16409,7 +16523,7 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 				}
 			}
 			if k&bindPathVLE != 0 {
-				if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, bopts); ok {
+				if pv, ok := buildPathValueFromVLEMeta(row, &b.meta.path, g, bopts); ok {
 					slots[i] = pv
 					continue
 				}
@@ -17126,7 +17240,7 @@ func buildIRProjection(
 									}
 								}
 							}
-							if pv, ok := buildPathValueFromVLEMeta(row, capturedMeta, capturedG, capturedBopts); ok {
+							if pv, ok := buildPathValueFromVLEMeta(row, &capturedMeta, capturedG, capturedBopts); ok {
 								return pv, nil
 							}
 							// buildPathValueFromVLEMeta returns false when a
@@ -17189,73 +17303,12 @@ func buildIRProjection(
 									}
 								}
 							}
-							if capturedInfo.leadingCol >= len(row) {
-								return expr.Null, nil
+							// A missing or null column, as an OPTIONAL MATCH that
+							// matched nothing leaves, makes the path null.
+							if pv, ok := buildPathValueFromChainInfo(row, capturedInfo, capturedG, capturedBopts); ok {
+								return pv, nil
 							}
-							leadVal := row[capturedInfo.leadingCol]
-							if leadVal == nil || expr.IsNull(leadVal) {
-								return expr.Null, nil
-							}
-							// The leading slot may already carry an upgraded
-							// NodeValue (when an earlier projection ran) or a
-							// raw IntegerValue (from a scan). Both shapes are
-							// accepted.
-							var leadNode expr.NodeValue
-							switch lv := leadVal.(type) {
-							case expr.NodeValue:
-								leadNode = lv
-							case expr.IntegerValue:
-								leadNode = buildNodeValueFromID(graph.NodeID(lv), capturedG)
-							default:
-								return expr.Null, nil
-							}
-							nodes := make([]expr.NodeValue, 0, len(capturedInfo.steps)+1)
-							rels := make([]expr.RelationshipValue, 0, len(capturedInfo.steps))
-							nodes = append(nodes, leadNode)
-							for _, step := range capturedInfo.steps {
-								if step.edgeCol >= len(row) || step.dstCol >= len(row) {
-									return expr.Null, nil
-								}
-								// Accept both IntegerValue (Expand emits raw edge
-								// ids) and RelationshipValue (MergeRelationship
-								// emits a fully-populated rel into the column).
-								var edgeIDVal expr.IntegerValue
-								var ok1 bool
-								switch ev := row[step.edgeCol].(type) {
-								case expr.IntegerValue:
-									edgeIDVal, ok1 = ev, true
-								case expr.RelationshipValue:
-									edgeIDVal, ok1 = expr.IntegerValue(ev.ID), true
-								}
-								dstIDVal, ok2 := row[step.dstCol].(expr.IntegerValue)
-								if !ok1 || !ok2 {
-									// OPTIONAL hops or otherwise-missing
-									// columns collapse the path to NULL,
-									// matching openCypher semantics.
-									return expr.Null, nil
-								}
-								dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), capturedG)
-								// pathStart/pathEnd track the path's traversal
-								// order (preceding node → current dst). The
-								// edge's storage direction may run either way;
-								// when the graph carries edges in BOTH
-								// directions between the endpoint pair (Match6
-								// [12]'s `a:A -[:T1]-> b:B` + `b:B -[:T2]->
-								// a:A`), the pair alone cannot say which of the
-								// two the row bound. The row's edge id is the
-								// bound edge's HANDLE (rmp #2317), and
-								// pathHopStoredInverted resolves the stored
-								// orientation from it (rmp #2874, #2875); the
-								// hop's per-instance type/properties are then
-								// hydrated through the shared resolver (rmp
-								// #1685).
-								pathStart := nodes[len(nodes)-1].ID
-								pathEnd := dstNode.ID
-								reversed := pathHopStoredInverted(capturedG, pathStart, pathEnd, uint64(edgeIDVal))
-								rels = append(rels, resolveHopRel(capturedBopts, capturedG, pathStart, pathEnd, uint64(edgeIDVal), reversed, step.edgeType, nil))
-								nodes = append(nodes, dstNode)
-							}
-							return expr.PathValue{Nodes: nodes, Relationships: rels}, nil
+							return expr.Null, nil
 						}
 						// Subsequent projections over the same name read the
 						// freshly-projected PathValue column directly via the

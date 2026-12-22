@@ -112,6 +112,7 @@ func (sc *readBuildScaffold) init(
 	sc.bopts.patEval = (*scaffoldPatEval)(sc)
 	sc.bopts.queryCtx = ctx
 	sc.bopts.maxCollectItems = e.maxCollectItems
+	sc.bopts.procReg = e.procReg
 	// A read-only statement at a pinned snapshot observes one state throughout
 	// (rmp #2732); a present-time view (a rendering build) does not.
 	sc.bopts.pinnedRead = rv.Snapshot() != nil

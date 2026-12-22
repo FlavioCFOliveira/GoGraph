@@ -286,7 +286,7 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 	seed := cs.seed[:n]
 	for i, s := range op.slotOf {
-		seed[i] = seedValue(slots[s], cs.keepValue[i])
+		seed[i] = seedValue(slots[s], cs.scalar[i])
 	}
 	cs.arg.SetOuterRow(seed)
 	if err := cs.op.Init(op.ctx); err != nil {
@@ -402,9 +402,7 @@ func (op *subqueryApply) Close() error {
 // the body binds afresh is indistinguishable here from an outer one.
 //
 // The classification follows what the subquery's seed row carries: the id of a
-// correlated node, and the id of a correlated relationship unless a body
-// expression reads it, in which case the relationship value itself
-// ([seedValue]):
+// correlated node, and a correlated relationship itself ([seedValue]):
 //
 //   - IDENTITY — a pattern element or path variable, the receiver of a property
 //     access or label test, or a name the body binds (alias, UNWIND, FOREACH,

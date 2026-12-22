@@ -78,6 +78,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -167,7 +168,7 @@ func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContex
 		return 0, false
 	}
 	v, present := row.Get(s.anchorVar)
-	if !present {
+	if !present || checkPatternBinding(s.anchorVar, row, exec.EntityNode) != nil {
 		return 0, false
 	}
 	ps := pagedOf(g)

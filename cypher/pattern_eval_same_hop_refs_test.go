@@ -15,8 +15,7 @@ package cypher_test
 // The openCypher TCK has no scenario for a map that reads a variable of its own
 // pattern, so MATCH is the parity oracle, and its answers are pinned absolutely
 // below: a map sees the element it sits on, the hop's relationship and end node,
-// and every earlier element; a variable bound only by a LATER hop reads as NULL
-// (so `(a {v: coalesce(b.v, 1)})-->(b)` keeps every a with v = 1). A variable-
+// every earlier element and every later one (rmp #3849). A variable-
 // length hop's relationship map sees the whole list and the end node, and holds
 // for every relationship of the path. Nothing in the TCK or in MATCH rejects such
 // a reference, so no route raises an error for it.
@@ -213,8 +212,9 @@ func TestPatternSameHopRefs_MatchBaselineAbsolute(t *testing.T) {
 		// Every relationship of the path has w = size(rs): a -1-> b, a -1-> c,
 		// and a -2-> b -2-> c.
 		{`MATCH (a:N {k:'a'})-[rs:R*1..2 {w: size(rs)}]->(b) RETURN b.k AS k`, []string{`"b"`, `"c"`, `"c"`}},
-		// A later variable reads as NULL: coalesce keeps all three of a's hops.
-		{`MATCH (a:N {k:'a', v: 1}) MATCH (a {v: coalesce(b.v, 1)})-[:R]->(b) RETURN b.k AS k`, []string{`"b"`, `"b"`, `"c"`}},
+		// A map reads a later variable of its MATCH too (rmp #3849): b.v is 2 for b,
+		// so coalesce(b.v, 1) = a.v = 1 keeps only the hop to c. Neo4j 5.26 agrees.
+		{`MATCH (a:N {k:'a', v: 1}) MATCH (a {v: coalesce(b.v, 1)})-[:R]->(b) RETURN b.k AS k`, []string{`"c"`}},
 	} {
 		if got := rbRows(t, eng, tc.query, "k"); strings.Join(got, ";") != strings.Join(tc.want, ";") {
 			t.Errorf("%q: got %v, want %v", tc.query, got, tc.want)

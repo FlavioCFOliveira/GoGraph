@@ -205,11 +205,22 @@ var hoistCorpus = []hoistCase{
 // they are the reason buildIRProjection gives every Hidden item exec.sortKeyValue's
 // error-to-NULL contract: a property read on a non-entity is an InvalidArgumentType
 // TypeError, which the sort operator swallows to NULL and a projection column would
-// otherwise raise as a query failure.
+// otherwise raise as a query failure. The lists hold a map too: the analysis refuses the
+// access when it knows that no element has properties
+// ([TestOrderByKeyOfNonEntityRefused_3850]).
 var hoistErrorCorpus = []hoistCase{
-	{"non_entity_receiver_string", `UNWIND ['b', 'a', 'c'] AS s RETURN 1 AS x ORDER BY s.foo`, true},
-	{"non_entity_receiver_int", `UNWIND [3, 1, 2] AS s RETURN 1 AS x ORDER BY s.foo`, true},
-	{"non_entity_receiver_list", `UNWIND [[1], [2]] AS s RETURN 1 AS x ORDER BY s.foo`, true},
+	{"non_entity_receiver_string", `UNWIND ['b', 'a', {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
+	{"non_entity_receiver_int", `UNWIND [3, 1, {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
+	{"non_entity_receiver_list", `UNWIND [[1], [2], {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
+}
+
+// TestOrderByKeyOfNonEntityRefused_3850: a sort key that reads a property of a value
+// known to have none is refused at compile time, as Neo4j refuses it.
+func TestOrderByKeyOfNonEntityRefused_3850(t *testing.T) {
+	_, err := NewEngine(hoistGraph(t, 1)).RunAny(context.Background(), `UNWIND ['b', 'a', 'c'] AS s RETURN 1 AS x ORDER BY s.foo`, nil)
+	if err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
+		t.Fatalf("error %v, want InvalidArgumentType", err)
+	}
 }
 
 // hoistWarmSet is every corpus query, for [hoistArmEngine].

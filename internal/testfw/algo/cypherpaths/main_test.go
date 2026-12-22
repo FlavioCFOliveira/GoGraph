@@ -39,7 +39,7 @@ const types = 3
 // fixture is a stored random graph, as the reference reads it (store node ids,
 // arcs in run order) and as the operators do.
 type fixture struct {
-	t   testing.TB
+	t   testing.TB // the test that owns the store
 	ls  *oracle.LoadedStore[float64]
 	g   *oracle.Graph[float64]
 	arc map[uint64]int // relationship id → arc index of g
@@ -74,7 +74,8 @@ func load(t *testing.T, env *testfw.Env, g *oracle.Graph[float64]) *fixture {
 	return f
 }
 
-// engine returns an engine over the store, with drawn options modified by set.
+// engine returns an engine over the store, with drawn options modified by set. It
+// lives as long as the store, whose engine stops when any of them is closed.
 func (f *fixture) engine(t *testing.T, env *testfw.Env, set func(o *cypher.EngineOptions)) *cypher.Engine {
 	t.Helper()
 	opts, _ := engcfg.New(t, env).Engine()
@@ -82,9 +83,9 @@ func (f *fixture) engine(t *testing.T, env *testfw.Env, set func(o *cypher.Engin
 		set(&opts)
 	}
 	e := cypher.NewEngineWithOptions(f.ls.Store.Opened().Graph(), opts)
-	t.Cleanup(func() {
+	f.t.Cleanup(func() {
 		if err := e.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
+			f.t.Errorf("engine close: %v", err)
 		}
 	})
 	return e
@@ -314,13 +315,31 @@ func domains() []oracle.Domain {
 	}
 }
 
-// eachStore runs check on one stored graph per domain and round, and fails a
-// domain in which nothing was compared. check returns the number of answers
-// compared.
-func eachStore(t *testing.T, rounds, maxN int, check func(t *testing.T, env *testfw.Env, f *fixture) int) {
-	t.Helper()
+// check judges answers over one stored graph and returns how many it compared.
+type check struct {
+	name string
+	run  func(t *testing.T, env *testfw.Env, f *fixture) int
+}
+
+// TestPaths runs every check on random stored graphs of every domain, and fails
+// one in which nothing was compared. The checks only read, so they share the
+// store of their graph: opening, recovering and verifying a store costs more than
+// a check.
+func TestPaths(t *testing.T) {
+	testfw.Begin(t)
+	checks := []check{
+		{"ShortestPathStatements", shortestPathStatements}, {"ShortestPathOperators", shortestPathOperators},
+		{"VarLengthStatements", varLengthStatements}, {"VarLengthOperators", varLengthOperators},
+		{"TriangleStatements", triangleStatements}, {"TriangleOperators", triangleOperators},
+		{"MixedPaths", mixedPaths}, {"BoundRelationships", boundRelationships},
+	}
+	graphs := 1
+	if testfw.Layer() >= testfw.Soak {
+		graphs = len(checks) // as many graphs per domain as when each check drew its own
+	}
+	const maxN = 12
 	for _, d := range domains() {
-		for i := range rounds {
+		for i := range graphs {
 			t.Run(fmt.Sprintf("%s/%d", d, i), func(t *testing.T) {
 				env := testfw.Begin(t)
 				n := testfw.IntBetween(env.Rand(), 5, maxN)
@@ -333,11 +352,15 @@ func eachStore(t *testing.T, rounds, maxN int, check func(t *testing.T, env *tes
 						t.Logf("graph: %v types=%v", f.g, arcTypes(f.g))
 					}
 				}()
-				compared := check(t, env, f)
-				if compared == 0 {
-					t.Error("no answer was compared")
+				for _, c := range checks {
+					t.Run(c.name, func(t *testing.T) {
+						compared := c.run(t, testfw.Begin(t), f)
+						if compared == 0 {
+							t.Error("no answer was compared")
+						}
+						t.Logf("%d answers compared", compared)
+					})
 				}
-				t.Logf("%d answers compared", compared)
 			})
 		}
 	}

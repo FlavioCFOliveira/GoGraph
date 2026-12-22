@@ -352,6 +352,9 @@ var profileCorpus = []string{
 
 	// Row sources that are not scans.
 	"UNWIND [1,2,3] AS x RETURN x",
+	// A pattern over a variable of unknown kind: EntityCheck (rmp #3843).
+	"MATCH (n:P) WHERE n.age = 3 WITH head([n, null]) AS m MATCH (m)-[:K]->(x) RETURN x.age",
+	"MATCH (n:P) WHERE n.age = 3 UNWIND [n, null] AS m MATCH (m)-[:K]->(x) RETURN x.age",
 	"RETURN 1 AS x",
 	"CALL db.labels() YIELD label RETURN label",
 

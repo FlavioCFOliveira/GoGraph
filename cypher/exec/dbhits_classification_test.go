@@ -137,6 +137,7 @@ var dbHitsCensus = map[string]struct {
 	"Limit":                  {classZero, "forwards rows up to a build-time count"},
 	"ColumnarLimit":          {classZero, "embeds Limit and inherits its marker"},
 	"Skip":                   {classZero, "forwards rows after a build-time count"},
+	"EntityCheck":            {classZero, "tests the kind of values already bound in the row"},
 	"Eager":                  {classZero, "buffers and re-emits its child's rows"},
 	"Distinct":               {classZero, "hashes values already bound in the row"},
 	"CountRows":              {classZero, "counts its child's rows"},

@@ -45,13 +45,10 @@ func bounds(r *rand.Rand, depth int) (lo, hi int) {
 	return lo, hi
 }
 
-func TestVarLengthStatements(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		pruned := f.engine(t, env, func(o *cypher.EngineOptions) { o.DisableVarLengthPruning = false })
-		plain := f.engine(t, env, func(o *cypher.EngineOptions) { o.DisableVarLengthPruning = true })
-		return checkVarLength(t, env.Rand(), f, pruned, plain, testfw.AtLeast(env.Rand(), 8))
-	})
+func varLengthStatements(t *testing.T, env *testfw.Env, f *fixture) int {
+	pruned := f.engine(t, env, func(o *cypher.EngineOptions) { o.DisableVarLengthPruning = false })
+	plain := f.engine(t, env, func(o *cypher.EngineOptions) { o.DisableVarLengthPruning = true })
+	return checkVarLength(t, env.Rand(), f, pruned, plain, testfw.AtLeast(env.Rand(), 8))
 }
 
 func checkVarLength(t *testing.T, r *rand.Rand, f *fixture, pruned, plain *cypher.Engine, rounds int) int {
@@ -218,40 +215,37 @@ func varLengthVariants() []vleVariant {
 	}
 }
 
-// TestVarLengthOperators judges both implementations on the same rows: every
+// varLengthOperators judges both implementations on the same rows: every
 // trail with its endpoint, shorter ones first for each source, no excluded
 // relationship, and exactly the runs above a traversal cap refused.
-func TestVarLengthOperators(t *testing.T) {
-	testfw.Begin(t)
-	eachStore(t, 1, 12, func(t *testing.T, env *testfw.Env, f *fixture) int {
-		r, compared := env.Rand(), 0
-		for range testfw.AtLeast(r, 8) {
-			h := randomHop(r)
-			lo, hi := bounds(r, f.depth)
-			sources := []graph.NodeID{testfw.Pick(r, f.nodes()), testfw.Pick(r, f.nodes())}
-			barred := r.IntN(len(f.g.Arcs))
-			for _, v := range varLengthVariants() {
-				compared += checkExpansion(t, f, v, h, lo, hi, sources, barred)
-				compared += checkCaps(t, f, v, h, lo, hi, sources)
-				if lo <= 1 {
-					compared += checkPruned(t, f, v, h, lo, hi, sources[0])
-				}
+func varLengthOperators(t *testing.T, env *testfw.Env, f *fixture) int {
+	r, compared := env.Rand(), 0
+	for range testfw.AtLeast(r, 8) {
+		h := randomHop(r)
+		lo, hi := bounds(r, f.depth)
+		sources := []graph.NodeID{testfw.Pick(r, f.nodes()), testfw.Pick(r, f.nodes())}
+		barred := r.IntN(len(f.g.Arcs))
+		for _, v := range varLengthVariants() {
+			compared += checkExpansion(t, f, v, h, lo, hi, sources, barred)
+			compared += checkCaps(t, f, v, h, lo, hi, sources)
+			if lo <= 1 {
+				compared += checkPruned(t, f, v, h, lo, hi, sources[0])
 			}
 		}
-		// Whether an undirected cycle returns to the source is the hard case of the
-		// pruned search, and rare among random rows: try every node.
-		for _, src := range f.nodes() {
-			h := randomHop(r)
-			h.dir = oracle.Both
-			if r.IntN(2) == 0 {
-				h.types = nil
-			}
-			for _, v := range varLengthVariants() {
-				compared += checkPruned(t, f, v, h, 1, testfw.IntBetween(r, 2, 4), src)
-			}
+	}
+	// Whether an undirected cycle returns to the source is the hard case of the
+	// pruned search, and rare among random rows: try every node.
+	for _, src := range f.nodes() {
+		h := randomHop(r)
+		h.dir = oracle.Both
+		if r.IntN(2) == 0 {
+			h.types = nil
 		}
-		return compared
-	})
+		for _, v := range varLengthVariants() {
+			compared += checkPruned(t, f, v, h, 1, testfw.IntBetween(r, 2, 4), src)
+		}
+	}
+	return compared
 }
 
 // sourceRows returns one row (source, relationship, index) per source.

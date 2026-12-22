@@ -261,7 +261,7 @@ var operatorClassification = map[string]varsClass{
 	// ── Passthroughs: own arm (descend to child, add nothing) ─────────────
 	"Selection": hasArm, "Sort": hasArm, "Top": hasArm, "Limit": hasArm,
 	"Distinct": hasArm, "Skip": hasArm, "NamedPath": hasArm,
-	"Eager": hasArm, "ProduceResults": hasArm,
+	"Eager": hasArm, "EntityCheck": hasArm, "ProduceResults": hasArm,
 
 	// ── Appenders and leaves: output row = child's row + own bindings, so
 	//    the default branch is correct by construction. ───────────────────

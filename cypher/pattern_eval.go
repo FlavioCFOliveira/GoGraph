@@ -217,6 +217,9 @@ func (pe *patternEvaluator) EvalPattern(ctx context.Context, pp *ast.PathPattern
 	if pe.g == nil || pp == nil || pp.Head == nil {
 		return expr.BoolValue(false), nil
 	}
+	if err := checkPatternBindings(pp, row); err != nil {
+		return nil, err
+	}
 	// A verdict that depends on the start node alone is computed once per
 	// distinct start node on a pinned read-only statement (rmp #3344).
 	m, id, keyed := pe.verdictMemoKey(pp, row)
@@ -233,6 +236,44 @@ func (pe *patternEvaluator) EvalPattern(ctx context.Context, pp *ast.PathPattern
 		m.store(id, found)
 	}
 	return expr.BoolValue(found), nil
+}
+
+// checkPatternBindings returns an error when a variable of pp is bound in row to
+// something other than the node, relationship or list of relationships its place in
+// pp asks for (rmp #3843).
+func checkPatternBindings(pp *ast.PathPattern, row expr.RowContext) error {
+	for el := pp.Head; el != nil; el = el.Next {
+		if el.Node != nil && ir.UserNamed(el.Node.Variable) {
+			if err := checkPatternBinding(*el.Node.Variable, row, exec.EntityNode); err != nil {
+				return err
+			}
+		}
+		if rp := el.Relationship; rp != nil && ir.UserNamed(rp.Variable) {
+			want := exec.EntityRelationship
+			if rp.Range != nil {
+				want = exec.EntityRelationshipList
+			}
+			if err := checkPatternBinding(*rp.Variable, row, want); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkPatternBinding is [exec.CheckEntity] of the binding of name in row. A slot the
+// plan does not classify as a scalar may hold a node by its raw id.
+func checkPatternBinding(name string, row expr.RowContext, want exec.EntityKind) error {
+	v, ok := row.Get(name)
+	if !ok {
+		return nil
+	}
+	if _, isInt := v.(expr.IntegerValue); isInt && want == exec.EntityNode {
+		if scalar, known := row.SlotScalar(name); known && !scalar {
+			return nil
+		}
+	}
+	return exec.CheckEntity(name, v, want)
 }
 
 // evalPatternVerdict matches pp against row: [patternEvaluator.EvalPattern]
@@ -259,6 +300,9 @@ func (pe *patternEvaluator) evalPatternVerdict(ctx context.Context, pp *ast.Path
 func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.PatternComprehension, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if pe.g == nil || pc == nil || pc.Pattern == nil || pc.Pattern.Head == nil {
 		return expr.ListValue{}, nil
+	}
+	if err := checkPatternBindings(pc.Pattern, row); err != nil {
+		return nil, err
 	}
 	pe.beginEval()
 	defer pe.endEval()

@@ -92,6 +92,7 @@ var rowsRemovedCensus = map[string]struct {
 	"ColumnarProject":                      {classSilentRemoved, "as Project, column-major"},
 	"Sort":                                 {classSilentRemoved, "reorders its input and emits all of it"},
 	"Unwind":                               {classSilentRemoved, "expands a list into rows; it multiplies rather than removes"},
+	"EntityCheck":                          {classSilentRemoved, "forwards every row; a value of the wrong kind fails the statement, it is not rejected"},
 	"Eager":                                {classSilentRemoved, "buffers and re-emits its child's rows"},
 	"UnionAll":                             {classSilentRemoved, "concatenates two inputs"},
 	"ProcedureCallOp":                      {classSilentRemoved, "emits whatever the procedure yields; it applies no predicate of its own"},

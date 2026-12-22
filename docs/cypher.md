@@ -1222,6 +1222,9 @@ A procedure resolves identically on every entry point — `Run`, `RunAny`,
 is planned and executed like any other. This also means the routing decision
 `RunAny` makes on your behalf can never change whether a procedure is found.
 
+An argument may be any expression. Its value must have the kind the procedure declares; an INTEGER is
+accepted for a FLOAT, and null for any kind.
+
 ### db.indexes()
 
 Returns all registered indexes.

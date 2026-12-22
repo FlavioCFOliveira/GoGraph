@@ -55,15 +55,19 @@ var knownQuantifiers = map[string]bool{
 }
 
 // isKnownFunctionName reports whether a function-call name is acceptable
-// at sema time. Aggregates and the IsKnownFunction hook are consulted
+// at sema time. Aggregates and the function lookup of the [Catalogue], or
+// without one the IsKnownFunction hook, are consulted
 // in that order; an unset hook short-circuits to "known" so sema does
 // not report false positives when the engine wiring is incomplete.
-func isKnownFunctionName(qualifiedLower string) bool {
+func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
 	if knownAggregates[qualifiedLower] {
 		return true
 	}
 	if knownQuantifiers[qualifiedLower] {
 		return true
+	}
+	if a.catalogue.Functions != nil {
+		return a.catalogue.Functions(qualifiedLower)
 	}
 	if IsKnownFunction == nil {
 		return true
@@ -96,24 +100,30 @@ func isKnownFunctionName(qualifiedLower string) bool {
 //     child scope; outer variables are visible inside but inner variables do
 //     not leak out.
 //
-// It knows no procedure, so a variable from YIELD has no known type;
-// [AnalyseWithProcedures] checks its use too.
+// It knows no procedure, so a variable from YIELD has no known type, and asks
+// [IsKnownFunction] for a function. [AnalyseWith] uses those of an engine.
 func Analyse(q ast.Query) []ScopeError {
-	return AnalyseWithProcedures(q, nil)
+	return AnalyseWith(q, Catalogue{})
 }
 
-// ProcedureOutputResolver returns the declared kind of an output column of the
-// procedure name in namespace, and false when the procedure or the column is
-// unknown. [expr.KindNull] declares a column of any type. It must be a read-only
-// lookup.
-type ProcedureOutputResolver func(namespace []string, name, column string) (expr.Kind, bool)
+// Catalogue is what the analysis asks of the engine that will run the query. Its
+// functions must be read-only lookups; a nil one is not asked.
+type Catalogue struct {
+	// ProcedureOutput returns the declared kind of an output column of the
+	// procedure name in namespace, and false when the procedure or the column is
+	// unknown. [expr.KindNull] declares a column of any type.
+	ProcedureOutput func(namespace []string, name, column string) (expr.Kind, bool)
+	// Functions reports whether a function exists. The name is qualified and in
+	// lower case. Aggregates and quantifiers are known without it.
+	Functions func(name string) bool
+}
 
-// AnalyseWithProcedures is [Analyse] with the declared types of the procedures:
-// a variable from YIELD has the type of its column, so `CALL db.labels() YIELD
-// label MATCH (label)` is a VariableTypeConflict (rmp #3837). A nil resolve
-// knows no procedure.
-func AnalyseWithProcedures(q ast.Query, resolve ProcedureOutputResolver) []ScopeError {
-	a := &analyser{procs: resolve}
+// AnalyseWith is [Analyse] with the procedures and functions of cat: a variable from
+// YIELD has the type of its column, so `CALL db.labels() YIELD label MATCH (label)` is
+// a VariableTypeConflict (rmp #3837), and a function is known when cat has it (rmp
+// #3850).
+func AnalyseWith(q ast.Query, cat Catalogue) []ScopeError {
+	a := &analyser{catalogue: cat}
 	a.query(q)
 	return a.errs
 }
@@ -134,7 +144,7 @@ type analyser struct {
 	scope     *Scope
 	errs      []ScopeError
 	exprDepth int // current nesting depth of checkExpr BinaryOp/UnaryOp recursion
-	procs     ProcedureOutputResolver
+	catalogue Catalogue
 	// returned are the variables the RETURN of the query binds, and columns the
 	// names of all its columns.
 	returned []returnedVar
@@ -147,7 +157,7 @@ type analyser struct {
 
 // nested returns the analyser of a query inside the one a analyses, over scope.
 func (a *analyser) nested(scope *Scope) *analyser {
-	return &analyser{scope: scope, procs: a.procs}
+	return &analyser{scope: scope, catalogue: a.catalogue}
 }
 
 func (a *analyser) error(e *ScopeError) {
@@ -387,7 +397,45 @@ func (a *analyser) unwindClause(u *ast.Unwind) {
 	// The source expression is evaluated in the current scope.
 	a.checkExpr(u.Expr)
 	// The AS variable is introduced into the current scope.
-	a.define(u.Variable, u.Pos, "any")
+	a.define(u.Variable, u.Pos, a.elementType(u.Expr))
+}
+
+// elementType returns the static type of the elements of the list e, in the terms of
+// [analyser.inferProjectedType]: that of the elements of a list literal when they
+// agree, "value" when they differ and none can be a graph element, and "any" for
+// every other expression. A null element says nothing.
+func (a *analyser) elementType(e ast.Expression) string {
+	ll, ok := e.(*ast.ListLiteral)
+	if !ok {
+		return "any"
+	}
+	typ := ""
+	for _, el := range ll.Elements {
+		if _, isNull := el.(*ast.NullLiteral); isNull {
+			continue
+		}
+		switch t := a.inferProjectedType(el); {
+		case typ == "" || t == typ:
+			typ = t
+		case isPlainValue(typ) && isPlainValue(t):
+			typ = "value"
+		default:
+			return "any"
+		}
+	}
+	if typ == "" {
+		return "any"
+	}
+	return typ
+}
+
+// isPlainValue reports whether a value of the static type typ is no graph element.
+func isPlainValue(typ string) bool {
+	switch typ {
+	case "scalar", "list", "map", "value":
+		return true
+	}
+	return false
 }
 
 func (a *analyser) withClause(w *ast.With) {
@@ -454,15 +502,21 @@ func (a *analyser) withClause(w *ast.With) {
 	if w.Where != nil && !collapses {
 		a.whereClause(w.Where)
 	}
-	// ORDER BY sees the merged scope (pre-WITH names + aliases).
-	for _, s := range w.Projection.OrderBy {
-		a.checkExpr(s.Expr)
+	// ORDER BY sees the merged scope (pre-WITH names + aliases), or the
+	// projected columns alone when the projection collapses rows.
+	if collapses && len(w.Projection.OrderBy) > 0 {
+		cols := make([]returnedVar, 0, len(projs))
+		for _, p := range projs {
+			if name := projectedName(p.expr, p.alias); name != "" {
+				cols = append(cols, returnedVar{name, p.typ})
+			}
+		}
+		a.checkOrderByAfterCollapse(w.Projection, cols)
+	} else {
+		for _, s := range w.Projection.OrderBy {
+			a.checkExpr(s.Expr)
+		}
 	}
-	// When the projection is DISTINCT or aggregates, the post-WITH row only
-	// contains the projected columns, so an ORDER BY reference to a
-	// non-projected pre-WITH variable is undefined. Flag those cases without
-	// disturbing the merged-scope check above.
-	a.checkOrderByAfterCollapse(w.Projection)
 	// InvalidAggregation: an ORDER BY item containing an aggregation
 	// function is only legal when the projection itself contains an
 	// aggregation. Otherwise the aggregation has no group to fold over.
@@ -794,10 +848,10 @@ func (a *analyser) callClause(c *ast.Call) {
 // yieldType returns the static type of the output column of the procedure c calls,
 // in the terms of [analyser.inferProjectedType].
 func (a *analyser) yieldType(c *ast.Call, column string) string {
-	if a.procs == nil {
+	if a.catalogue.ProcedureOutput == nil {
 		return "any"
 	}
-	kind, ok := a.procs(c.Namespace, c.Procedure, column)
+	kind, ok := a.catalogue.ProcedureOutput(c.Namespace, c.Procedure, column)
 	if !ok {
 		return "any"
 	}
@@ -941,9 +995,90 @@ func (a *analyser) createClause(c *ast.Create) {
 	// union types, variable-length and undirected relationships are all
 	// rejected, as is a relationship an earlier clause bound.
 	a.checkCreateRelationshipTypes(c.Pattern, true)
+	if c.Pattern != nil {
+		a.checkCreationOrder(c.Pattern.Paths)
+	}
 	// CREATE introduces new variables from the pattern.
 	a.patternIntroduce(c.Pattern)
 	a.checkNonEmptyRelTypesAndLabels(c.Pattern)
+}
+
+// checkCreationOrder reports a property map of a CREATE or MERGE pattern that needs
+// its own element, directly or through the maps of others: `CREATE (a {k: a.j})`,
+// `CREATE (a {k: b.k}), (b {k: a.k})`, `CREATE (a {k: r.k})-[r:R]->()`. The variable is
+// not bound when the map is evaluated, whatever the order of creation (rmp #3849). It
+// runs before the pattern's variables enter the scope.
+func (a *analyser) checkCreationOrder(paths []*ast.PathPattern) {
+	type step struct {
+		props ast.Expression
+		needs []int // the endpoints of a relationship, the elements of a path
+	}
+	var steps []step
+	defs := map[string]int{}
+	add := func(name *string, s step) int {
+		steps = append(steps, s)
+		i := len(steps) - 1
+		if name != nil && !a.isBound(*name) {
+			if first, seen := defs[*name]; seen {
+				return first
+			}
+			defs[*name] = i
+		}
+		return i
+	}
+	for _, pp := range paths {
+		if pp == nil {
+			continue
+		}
+		var all []int
+		prev := -1
+		for el := pp.Head; el != nil; el = el.Next {
+			if el.Node == nil {
+				continue
+			}
+			node := add(el.Node.Variable, step{props: el.Node.Properties})
+			all = append(all, node)
+			if rp := el.Relationship; rp != nil && prev >= 0 {
+				all = append(all, add(rp.Variable, step{props: rp.Properties, needs: []int{prev, node}}))
+			}
+			prev = node
+		}
+		if pp.Variable != nil {
+			add(pp.Variable, step{needs: all})
+		}
+	}
+
+	const visiting, done = 1, 2
+	state := make([]byte, len(steps))
+	// visit orders step i after what it needs. It reports a map that closes a cycle,
+	// and returns false when the cycle closes at an element without a map to blame.
+	var visit func(i int) bool
+	visit = func(i int) bool {
+		if state[i] != 0 {
+			return state[i] == done
+		}
+		state[i] = visiting
+		ordered := true
+		for _, j := range steps[i].needs {
+			ordered = visit(j) && ordered
+		}
+		if steps[i].props != nil {
+			for n := range ast.Walk(steps[i].props) {
+				v, ok := n.(*ast.Variable)
+				if !ok {
+					continue
+				}
+				if j, ok := defs[v.Name]; ok && !visit(j) {
+					a.error(undefinedVarError(v.Name, v.Pos))
+				}
+			}
+		}
+		state[i] = done
+		return ordered
+	}
+	for i := range steps {
+		visit(i)
+	}
 }
 
 // checkMergeNoRebind is the MERGE counterpart of checkCreateNoRebind. Two
@@ -1071,6 +1206,7 @@ func (a *analyser) mergeClause(m *ast.Merge) {
 	// relationships are allowed (MERGE matches either direction, and
 	// creates outgoing when no match exists).
 	a.checkPathPatternRelTypes(m.Pattern, false)
+	a.checkCreationOrder([]*ast.PathPattern{m.Pattern})
 	// MERGE may introduce new variables or reuse existing nodes.
 	a.pathPatternIntroduce(m.Pattern)
 	a.checkPathPatternParameterProps(m.Pattern)
@@ -1601,10 +1737,13 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 	for i, item := range proj.Items {
 		a.introduceAlias(item.Expr, item.Alias, item.Pos, types[i])
 	}
-	for _, s := range proj.OrderBy {
-		a.checkExpr(s.Expr)
+	if len(proj.OrderBy) > 0 && !proj.All && collapsesRows(proj) {
+		a.checkOrderByAfterCollapse(proj, a.returned)
+	} else { // a `*` projects every variable
+		for _, s := range proj.OrderBy {
+			a.checkExpr(s.Expr)
+		}
 	}
-	a.checkOrderByAfterCollapse(proj)
 	a.checkOrderByAggregation(proj)
 	a.checkProjectionSkipLimit("SKIP", proj.Skip)
 	a.checkProjectionSkipLimit("LIMIT", proj.Limit)
@@ -1808,8 +1947,13 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		if len(v.Namespace) > 0 {
 			qualified = strings.Join(append(append([]string{}, v.Namespace...), v.Name), ".")
 		}
-		if !isKnownFunctionName(strings.ToLower(qualified)) {
+		if !a.isKnownFunctionName(strings.ToLower(qualified)) {
 			a.error(unknownFunctionError(qualified, v.Pos))
+		}
+		if _, isAgg := extractAggregation(v); isAgg && a.projected != nil {
+			// The groups are gone: only an aggregate the clause projects has a value
+			// (openCypher 9, ORDER BY).
+			a.error(invalidAggregationError(v.Pos))
 		}
 		a.checkFunctionArgTypes(v)
 		// Quantifier predicate type check: `any/none/all/single(x IN
@@ -1859,6 +2003,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		a.checkExpr(v.Init)
 		a.checkListSource(v.Source)
 		a.checkExpr(v.Source)
+		elem := a.elementType(v.Source)
 		// AccVar and ElemVar are local to the reduce body.
 		inner := a.scope.Child()
 		saved := a.scope
@@ -1866,7 +2011,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		if err := a.scope.Define(v.AccVar, v.Pos, "any"); err != nil {
 			a.error(err)
 		}
-		if err := a.scope.Define(v.ElemVar, v.Pos, "any"); err != nil {
+		if err := a.scope.Define(v.ElemVar, v.Pos, elem); err != nil {
 			a.error(err)
 		}
 		a.checkExpr(v.Projection)
@@ -1878,11 +2023,12 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		// known not to be one is InvalidArgumentType (rmp #3325).
 		a.checkListSource(v.Source)
 		a.checkExpr(v.Source)
+		elem := a.elementType(v.Source)
 		// The loop variable is local to the comprehension.
 		inner := a.scope.Child()
 		saved := a.scope
 		a.scope = inner
-		if err := a.scope.Define(v.Variable, v.Pos, "any"); err != nil {
+		if err := a.scope.Define(v.Variable, v.Pos, elem); err != nil {
 			a.error(err)
 		}
 		a.checkExpr(v.Predicate)
@@ -2506,238 +2652,26 @@ func positionOf(e ast.Expression) ast.Position {
 	return ast.Position{}
 }
 
-// checkOrderByAfterCollapse raises UndefinedVariable for an ORDER BY item of a
-// DISTINCT or aggregating RETURN or WITH that reads a pre-projection variable
-// the projection removed. It is a no-op for any other projection.
+// checkOrderByAfterCollapse analyses the ORDER BY of a DISTINCT or aggregating RETURN
+// or WITH, whose columns are cols.
 //
 // DISTINCT and aggregation collapse the row identity, so the sort keys see the
 // projected columns only (openCypher 9 §3.3.5; TCK ReturnOrderBy2 [13] `RETURN
-// DISTINCT a.name ORDER BY a.age`, ReturnOrderBy6 [4]). A key may still reuse a
-// projected expression, as a whole or inside a larger expression
-// (ReturnOrderBy6 [3], WithOrderBy2 [23] / [24]); the planner rewrites such a
-// sub-expression onto its column. What is left of the key once those
-// sub-expressions are discounted may name projected names only.
-//
-// RETURN and WITH share this one check (rmp #3313): WITH DISTINCT had none, and
-// RETURN DISTINCT accepted the whole key as soon as any part of it matched a
-// projected expression, so `RETURN DISTINCT a.k AS r ORDER BY a.k + id(a)` was
-// accepted and `id(a)` silently evaluated to NULL.
-func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection) {
-	if proj == nil || len(proj.OrderBy) == 0 {
-		return
+// DISTINCT a.name ORDER BY a.age`, ReturnOrderBy6 [4]) and any other variable is
+// undefined. A key may still reuse a projected expression, as a whole or inside a
+// larger expression (ReturnOrderBy6 [3], WithOrderBy2 [23] / [24]); the planner
+// rewrites such a sub-expression onto its column. A subquery or a pattern
+// comprehension binds a name the projection removed anew (rmp #3851).
+func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection, cols []returnedVar) {
+	saved := a.scope
+	a.scope, a.projected = newScope(), projectedTexts(proj)
+	for _, c := range cols {
+		a.scope.redefine(c.name, proj.Pos, c.typ)
 	}
-	if proj.All || !collapsesRows(proj) {
-		return // a `*` projects every variable
-	}
-	projected := make(map[string]struct{}, len(proj.Items))
-	for _, item := range proj.Items {
-		if name := projectedName(item.Expr, item.Alias); name != "" {
-			projected[name] = struct{}{}
-		}
-	}
-	projectedExprs := projectedTexts(proj)
 	for _, s := range proj.OrderBy {
-		for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
-			if _, ok := projected[v]; ok {
-				continue
-			}
-			a.error(undefinedVarError(v, positionOf(s.Expr)))
-			break
-		}
+		a.checkExpr(s.Expr)
 	}
-}
-
-// collectFreeVarsOutsideProjectedAggs returns, deduplicated and in first-use
-// order, the outer-scope variable names that ORDER BY item e reads, skipping
-// every sub-expression whose surface text is in projectedExprs. Used by the
-// DISTINCT and aggregated-projection ORDER BY checks: with projectedExprs
-// holding the projection's expressions, an expression like
-// `me.age + count(you.age)` (where `count(you.age)` is projected but `me.age`
-// is not) reports `me`, while expressions composed entirely of projected
-// expressions and literals report nothing. A nil projectedExprs stops nowhere.
-//
-// isOuter reports whether a name is bound in the scope the projection reads.
-// The walk covers every expression form, including the ones that open a
-// nested scope (rmp #3312): the element variable of a list comprehension or
-// quantifier and the accumulator and element variables of reduce are local
-// and never reported; a pattern variable of a pattern comprehension, pattern
-// predicate or EXISTS / COUNT / COLLECT subquery is reported only when it
-// names an outer variable, because any other pattern variable is new and
-// local to that pattern. Missing these forms let a key read a variable that
-// DISTINCT or aggregation removed, so the query was accepted and the key
-// silently evaluated to NULL.
-func collectFreeVarsOutsideProjectedAggs(e ast.Expression, projectedExprs map[string]struct{}, isOuter func(string) bool) []string {
-	c := freeVarCollector{projectedExprs: projectedExprs, isOuter: isOuter}
-	c.expr(e)
-	return c.out
-}
-
-// freeVarCollector carries the state of one
-// collectFreeVarsOutsideProjectedAggs walk. shadow counts, per name, the
-// enclosing comprehension or reduce scopes that bind it locally.
-type freeVarCollector struct {
-	projectedExprs map[string]struct{}
-	isOuter        func(string) bool
-	shadow         map[string]int
-	seen           map[string]struct{}
-	out            []string
-}
-
-func (c *freeVarCollector) name(v string) {
-	if c.shadow[v] > 0 || !c.isOuter(v) {
-		return
-	}
-	if _, dup := c.seen[v]; dup {
-		return
-	}
-	if c.seen == nil {
-		c.seen = map[string]struct{}{}
-	}
-	c.seen[v] = struct{}{}
-	c.out = append(c.out, v)
-}
-
-func (c *freeVarCollector) optName(v *string) {
-	if v != nil {
-		c.name(*v)
-	}
-}
-
-// bind opens a local scope for names; the returned function closes it.
-func (c *freeVarCollector) bind(names ...string) func() {
-	if c.shadow == nil {
-		c.shadow = make(map[string]int, len(names))
-	}
-	for _, v := range names {
-		c.shadow[v]++
-	}
-	return func() {
-		for _, v := range names {
-			c.shadow[v]--
-		}
-	}
-}
-
-// path walks a pattern. A projected expression does not stand for its column in a
-// property map: the planner leaves patterns as they are.
-func (c *freeVarCollector) path(p *ast.PathPattern) {
-	if p == nil {
-		return
-	}
-	defer func(m map[string]struct{}) { c.projectedExprs = m }(c.projectedExprs)
-	c.projectedExprs = nil
-	c.optName(p.Variable)
-	for step := p.Head; step != nil; step = step.Next {
-		if r := step.Relationship; r != nil {
-			c.optName(r.Variable)
-			c.expr(r.Properties)
-		}
-		if n := step.Node; n != nil {
-			c.optName(n.Variable)
-			c.expr(n.Properties)
-		}
-	}
-}
-
-// subtree reports every outer variable named anywhere under root: the
-// conservative walk for the subquery forms. isOuter admits only names bound
-// outside the subquery, so a variable the subquery introduces is never
-// reported; an outer name the subquery reads is.
-func (c *freeVarCollector) subtree(root ast.Node) {
-	for n := range ast.Walk(root) {
-		switch v := n.(type) {
-		case *ast.Variable:
-			c.name(v.Name)
-		case *ast.NodePattern:
-			c.optName(v.Variable)
-		case *ast.RelationshipPattern:
-			c.optName(v.Variable)
-		case *ast.PathPattern:
-			c.optName(v.Variable)
-		}
-	}
-}
-
-func (c *freeVarCollector) expr(x ast.Expression) {
-	if x == nil {
-		return
-	}
-	// A sub-expression whose surface form matches a projected expression
-	// (e.g. a projected aggregate call) is consumed by the projection.
-	if _, projected := c.projectedExprs[x.String()]; projected {
-		return
-	}
-	switch v := x.(type) {
-	case *ast.Variable:
-		c.name(v.Name)
-	case *ast.Property:
-		c.expr(v.Receiver)
-	case *ast.LabelPredicate:
-		c.expr(v.Receiver)
-	case *ast.BinaryOp:
-		c.expr(v.Left)
-		c.expr(v.Right)
-	case *ast.UnaryOp:
-		c.expr(v.Operand)
-	case *ast.FunctionInvocation:
-		for _, arg := range v.Args {
-			c.expr(arg)
-		}
-	case *ast.SubscriptExpr:
-		c.expr(v.Expr)
-		c.expr(v.Index)
-	case *ast.SliceExpr:
-		c.expr(v.Expr)
-		c.expr(v.From)
-		c.expr(v.To)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			c.expr(el)
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			c.expr(val)
-		}
-	case *ast.MapProjection:
-		c.expr(v.Subject)
-		for _, it := range v.Items {
-			if it != nil {
-				c.expr(it.Value)
-			}
-		}
-	case *ast.CaseExpression:
-		c.expr(v.Subject)
-		for _, alt := range v.Alternatives {
-			c.expr(alt.Condition)
-			c.expr(alt.Consequent)
-		}
-		c.expr(v.ElseExpr)
-	case *ast.ReduceExpr:
-		c.expr(v.Init)
-		c.expr(v.Source)
-		unbind := c.bind(v.AccVar, v.ElemVar)
-		c.expr(v.Projection)
-		unbind()
-	case *ast.ListComprehension:
-		c.expr(v.Source)
-		unbind := c.bind(v.Variable)
-		c.expr(v.Predicate)
-		c.expr(v.Projection)
-		unbind()
-	case *ast.PatternComprehension:
-		c.path(v.Pattern)
-		unbind := func() {}
-		if v.Variable != nil {
-			unbind = c.bind(*v.Variable)
-		}
-		c.expr(v.Predicate)
-		c.expr(v.Projection)
-		unbind()
-	case *ast.PathPattern:
-		c.path(v)
-	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
-		c.subtree(v)
-	}
+	a.scope, a.projected = saved, nil
 }
 
 // aggInsideComprehension reports whether e contains a list or pattern
