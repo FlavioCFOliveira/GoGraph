@@ -35,7 +35,9 @@ func (c *Counts) releaseCells(cells []*cell) {
 
 // Fold folds the RAM deltas into the COUNTS tree (§15.3 step 3): for every
 // counter whose RAM log holds deltas the disk entry does not include, it
-// writes count and lastChangeTS in one redo-only SYS COUNT_FOLD record.
+// writes count and lastChangeTS in one redo-only SYS COUNT_FOLD record, even
+// when those deltas sum to zero, so that lastChangeTS covers every delta
+// folded.
 //
 // frontier is the visible frontier after the checkpoint's barrier — every
 // commit appended before the checkpoint's redo point is at or below it — and
@@ -84,11 +86,14 @@ func (c *Counts) foldCell(ctx context.Context, cl *cell, frontier uint64) error 
 	// a consistent state of their stripe. foldSum pins the reclaimer, so
 	// their chunks are not reused while they are summed (durable_reclaim.go).
 	rel, last := c.foldSum(cl, frontier)
-	if rel == cl.folded {
-		// Nothing new, or deltas that cancel out: recovery replays the
-		// latter, unfolded, to the same net value.
+	if rel == cl.folded && last <= ds.last {
+		// Nothing published since the entry was written.
 		return nil
 	}
+	// New deltas that cancel out are folded too, to advance lastChangeTS:
+	// recovery replays only the COMMIT records after the checkpoint's redo
+	// point, so a cancelling pair on both sides of it would otherwise be
+	// replayed in part against the old lastChangeTS (rmp #3736).
 	count := ds.base + rel
 	if count < 0 {
 		return fmt.Errorf("%w: counter %x would fold to %d", ErrCountInvariant, cl.key.Bytes(), count)

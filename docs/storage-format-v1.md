@@ -910,7 +910,7 @@ WAL credits are taken before the data X latch (3390 C8) **per record shape**, no
 ### 15.3 Checkpoint [c4281]
 1. Under the reservation, read P0 and set `FPIHorizon = P0`.
 2. Flush, rate-limited (D27), every frame with `recLSN < P0`; `fsync` every data file.
-3. Count fold: wait until the visible frontier covers every commit appended before P0, then fold RAM deltas into COUNTS (`SYS COUNT_FOLD`), updating `count` and `lastChangeTS`.
+3. Count fold: wait until the visible frontier covers every commit appended before P0, then fold RAM deltas into COUNTS (`SYS COUNT_FOLD`), updating `count` and `lastChangeTS`. A counter whose new deltas sum to zero is still written, to advance `lastChangeTS`: recovery reads COMMIT records only from P0 (§15.7), so a cancelling pair with one delta before P0 and one after would otherwise be replayed in part.
 4. Capture ATT shards (each `capturePos ≥ P0`) and stream high-waters; append CHECKPOINT {redoLSN = P0, …}; `SyncGroup`.
 5. `MarkCheckpoint(P0)` (control file, `writer.go:1336`); `ReclaimSegments` below P0.
 
