@@ -1,8 +1,7 @@
 package cypher
 
-// build_cost_3355_test.go — rmp #3355: the RETURN projection directly under the
-// result root writes its aliases only into the schema (no expression keys), so a
-// cached point lookup of more than four items no longer grows the schema map
+// build_cost_3355_test.go — rmp #3355: a projection writes its aliases only into the
+// schema (no expression keys), so a cached point lookup of more than four items no longer grows the schema map
 // from its small form to a table on every execution.
 
 import (
@@ -39,40 +38,30 @@ func idParam3355(i int) map[string]expr.Value {
 	return map[string]expr.Value{"id": expr.StringValue(fmt.Sprintf("c%d", i))}
 }
 
-// TestResetProjectionSchema_AliasesOnly pins the root layout: each alias at its
-// column, the later item winning a duplicated alias, and no other key — while
-// the full reset over the same items keeps its expression keys.
+// TestResetProjectionSchema_AliasesOnly pins the layout a projection leaves: each alias
+// at its column, the later item winning a duplicated alias, and no other key.
 func TestResetProjectionSchema_AliasesOnly(t *testing.T) {
 	pi := func(name, x string) ir.ProjectionItem { return ir.ProjectionItem{Name: name, Expression: x} }
 	items := []ir.ProjectionItem{pi("a", "n.a"), pi("b", "n.b"), pi("n.c", "n.c"), pi("a", "n.d"), pi("e", "")}
 	got := map[string]int{"stale": 9, "n": 0}
-	resetProjectionSchema(got, items, true)
+	resetProjectionSchema(got, items)
 	want := map[string]int{"a": 3, "b": 1, "n.c": 2, "e": 4}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("aliases-only layout %v, want %v", got, want)
-	}
-	full := map[string]int{"stale": 9}
-	resetProjectionSchema(full, items, false)
-	if _, ok := full["n.b"]; !ok {
-		t.Fatalf("full reset %v lost the expression key n.b", full)
+		t.Fatalf("layout %v, want %v", got, want)
 	}
 }
 
-// TestBuildCost3355_RootProjectionResetIsAliasOnly proves the build writes the
-// aliases-only layout exactly for the projection under the result root: the
-// schema the root projection leaves holds no expression key, while a projection
-// under a Sort keeps the expression key its ORDER BY resolves through, and the
-// flag is restored after the build.
-func TestBuildCost3355_RootProjectionResetIsAliasOnly(t *testing.T) {
+// TestBuildCost3355_ProjectionRows runs the five-item projection as the root, under an
+// ORDER BY whose key is a projected expression, and in both branches of a UNION.
+func TestBuildCost3355_ProjectionRows(t *testing.T) {
 	e, _ := pointLookupEngine(t)
-	// Root projection: no expression key survives; the rows are exact.
+	// Root projection.
 	for i := 0; i < 3; i++ {
 		if got, want := reuseRows(t, e, q001Query3355, idParam3355(i)), q001Row3355(i, nil); got != want {
 			t.Fatalf("execution %d: got %q, want %q", i, got, want)
 		}
 	}
-	// A projection under ORDER BY resolves the sort key `c.price` through its
-	// expression key: the root rule must not reach it.
+	// A projection under ORDER BY: the key c.price is the column p.
 	const ordered = `MATCH (c:Contract) WHERE c.year = 2013
 RETURN c.contractId AS id, c.object AS o, c.price AS p, c.year AS y, c.contractId AS id2
 ORDER BY c.price DESC LIMIT 2`

@@ -53,6 +53,7 @@ package cypher
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -352,13 +353,16 @@ func (w *idListWalk) note(v reflect.Value) {
 			w.unwound[lv.Name] = true
 		}
 	case irProjectionType:
-		// The WITH that ends an aggregation re-projects each aggregate output
-		// under its name, with the aggregate call as the item's expression; the
-		// projection reads the output column as it is.
+		// The projection above an aggregation reads each aggregate from its column,
+		// as it is, and gives it the same name.
 		pj, _ := v.Interface().(*ir.Projection)
-		for i := range pj.Items {
-			if f, ok := pj.Items[i].Expr.(*ast.FunctionInvocation); ok && len(f.Namespace) == 0 && strings.EqualFold(f.Name, "collect") {
-				w.safe[pj.Items[i].Name]++
+		if agg, ok := pj.Child.(*ir.EagerAggregation); ok {
+			for i := range pj.Items {
+				it := &pj.Items[i]
+				v, isVar := it.Expr.(*ast.Variable)
+				if isVar && v.Name == it.Name && slices.ContainsFunc(agg.Aggregates, func(a ir.AggregateExpr) bool { return a.OutputName == v.Name }) {
+					w.safe[v.Name] += 2 // the alias and the reference
+				}
 			}
 		}
 	case irArgumentType:

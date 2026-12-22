@@ -691,6 +691,22 @@ func (b *buildOpts) endScope(keep func(string) bool, scalarOut []string) {
 	}
 }
 
+// dropVariable resolves the plans made so far, which read the variable name, then drops
+// its facts: the name binds another variable from here on. A nil receiver is a no-op.
+func (b *buildOpts) dropVariable(name string) {
+	if b == nil {
+		return
+	}
+	b.flushBindPlans()
+	delete(b.scalarCols, name)
+	delete(b.projAliasScalarCols, name)
+	delete(b.aggKeyScalarCols, name)
+	delete(b.edgeVarMeta, name)
+	delete(b.pathVarMeta, name)
+	delete(b.pathVarChain, name)
+	delete(b.vleRelMeta, name)
+}
+
 // dropFacts deletes from m every name keep does not report.
 func dropFacts[V any](m map[string]V, keep func(string) bool) {
 	for name := range m {

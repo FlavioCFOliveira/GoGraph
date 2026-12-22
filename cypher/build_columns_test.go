@@ -136,6 +136,13 @@ func TestJoinKey_AgreesWithWholeArms(t *testing.T) {
 				}
 			}
 			if apply, ok := p.(*ir.Apply); ok {
+				lead := apply.Outer
+				for lead != nil && len(lead.Children()) > 0 {
+					lead = lead.Children()[0]
+				}
+				if _, span := b.indexOf(apply); span.lead != lead {
+					t.Errorf("%s: the outer arm starts from %T, want %T", q, span.lead, lead)
+				}
 				if got, want := b.outerArmWrites(apply), ir.ContainsWrite(apply.Outer); got != want {
 					t.Errorf("%s: outer arm writes = %v, want %v", q, got, want)
 				}

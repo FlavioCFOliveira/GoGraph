@@ -329,7 +329,7 @@ func buildLabelIntersectionIfEnabled(
 	}
 	// Bind the node at the next free schema slot — identical to what the default
 	// NodeByLabelScan build leaves, so anything above reads the same column.
-	schema[nodeVar] = schemaWidth(schema)
+	bopts.bindLeaf(sel, schema, nodeVar)
 	// The paged engine (tasks 3451, 3531): a token-index scan over the AND of
 	// the labels' candidate bitsets, each survivor rechecked once at the
 	// snapshot.

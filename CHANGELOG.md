@@ -122,6 +122,21 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (rmp #3845).
 - ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
 - Registering a procedure recompiles the statements compiled before it (rmp #3848).
+- Every item of an aggregating projection is evaluated over the row before the projection, whatever
+  the aliases beside it. A renamed grouping node is returned as a node, an alias equal to a grouping
+  name takes its new value, and `RETURN a AS y, a + count(*)` no longer returns null (rmp #3869, #3870,
+  #3871).
+- `ORDER BY` sorts by an expression over a variable that the projection renames (rmp #3868).
+- An expression is read from the variables it names, not from an older column with the same text:
+  `WITH 3 AS x WITH x + 1 AS x RETURN x + 1 AS x` returned 4 (rmp #3879).
+- A `COUNT { }` or `EXISTS { }` used as a grouping key is evaluated once, with its variables
+  (rmp #3880).
+- Pattern comprehensions that share a name with a column, and paths of comprehensions outside RETURN
+  and WITH, are no longer null or empty (rmp #3854).
+- The list of a FOREACH may read an outer variable that has the name of the loop variable (rmp #3876).
+- A variable that is not a grouping key is refused beside an aggregate wherever it is read: in a
+  subquery, a pattern, a comprehension, `reduce`, a subscript, a slice, a label test or a map
+  projection. A grouped property no longer allows the other properties of its variable (rmp #3881).
 - A join on a property of a relationship in the later MATCH could return no rows (rmp #3852).
 - A named path with fixed and variable-length hops holds them in pattern order; it had wrong nodes, a
   wrong length, or was null (rmp #3841).

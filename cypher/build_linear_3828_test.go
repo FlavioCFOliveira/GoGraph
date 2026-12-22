@@ -91,6 +91,8 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 		// needs an arm of at least hashJoinSizeFloor nodes.
 		setup string
 		joins bool
+		// seeks says the same of index nested-loop joins.
+		seeks bool
 	}{
 		{name: "UNWIND", tail: "RETURN x0", clause: func(i int) string {
 			return fmt.Sprintf("UNWIND [%d] AS x%d", i%7, i)
@@ -112,8 +114,15 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 			return everyFourth(i, fmt.Sprintf("MATCH (a%d:J)", i), fmt.Sprintf(" WHERE a%d.k = a%d.k", i, max(0, i-1)))
 		}},
 		{name: "hash join of hops with a residual", tail: "RETURN a0", setup: joinNodes, joins: true, clause: func(i int) string {
-			return everyFourth(i, fmt.Sprintf("MATCH (a%d:J)-[r%d:T]->(b%d)", i, i, i),
+			hop := fmt.Sprintf("MATCH (a%d:J)-[r%d:T]->(b%d)", i, i, i)
+			if i%8 != 0 { // three operators a filter
+				return hop
+			}
+			return everyFourth(i, hop,
 				fmt.Sprintf(" WHERE r%d.w = a%d.k AND a%d.v < b%d.v", i, max(0, i-1), i, max(0, i-1)))
+		}},
+		{name: "index nested-loop join", tail: "RETURN a0", setup: joinNodes + "; CREATE INDEX FOR (n:J) ON (n.k)", seeks: true, clause: func(i int) string {
+			return everyFourth(i, fmt.Sprintf("MATCH (a%d:J)", i), fmt.Sprintf(" WHERE a%d.k = a%d.k", i, max(0, i-1)))
 		}},
 		{name: "MATCH with a relationship variable", tail: "RETURN r0", clause: func(i int) string {
 			return fmt.Sprintf("MATCH ()-[r%d:T]->()", i)
@@ -187,7 +196,7 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			const n = 300
+			const n = 600
 			e := NewEngine(lpgtest.StringFloat64(t))
 			for q := range strings.SplitSeq(c.setup, "; ") {
 				if q != "" {
@@ -203,15 +212,18 @@ func TestBuildLinear_AllocatedBytes(t *testing.T) {
 				}
 				return chainOf(n, chainOf(n, c.tail, c.then), c.clause)
 			}
-			joins := hashJoinBuildCount.Load()
+			joins, seeks := hashJoinBuildCount.Load(), indexNestedLoopBuildCount.Load()
 			once := buildBytes(t, e, statement(n))
 			if c.joins && hashJoinBuildCount.Load() == joins {
 				t.Fatal("the build made no hash join")
 			}
+			if c.seeks && indexNestedLoopBuildCount.Load() == seeks {
+				t.Fatal("the build made no index nested-loop join")
+			}
 			twice := buildBytes(t, e, statement(2*n))
 			ratio := float64(twice) / float64(once)
 			t.Logf("%d clauses: %d bytes, %d clauses: %d bytes, ratio %.2f", n, once, 2*n, twice, ratio)
-			if ratio > 3 {
+			if ratio > 2.7 {
 				t.Errorf("twice the clauses allocate %.2f times the bytes (%d, %d), want about 2", ratio, once, twice)
 			}
 		})

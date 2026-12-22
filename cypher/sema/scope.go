@@ -16,6 +16,8 @@ type Symbol struct {
 	Type string
 	// Pos is the source position where the variable was first introduced.
 	Pos ast.Position
+	// read, when set, is told each time a lookup finds the symbol.
+	read func(name string)
 }
 
 // Scope is a single layer of the variable-scope stack.
@@ -79,6 +81,9 @@ func (s *Scope) visible() []string {
 func (s *Scope) Lookup(name string) (*Symbol, bool) {
 	for cur := s; cur != nil; cur = cur.parent {
 		if sym, ok := cur.symbols[name]; ok {
+			if sym.read != nil {
+				sym.read(name)
+			}
 			return sym, true
 		}
 	}

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -153,11 +154,14 @@ type analyser struct {
 	// WITH that aggregates or is DISTINCT is analysed: what is left of the row that
 	// had their variables.
 	projected map[string]struct{}
+	// grouped holds the text of the grouped properties while the analyser looks for
+	// ungrouped variables ([groupingKeys.readsUngrouped]), and is nil otherwise.
+	grouped map[string]struct{}
 }
 
 // nested returns the analyser of a query inside the one a analyses, over scope.
 func (a *analyser) nested(scope *Scope) *analyser {
-	return &analyser{scope: scope, catalogue: a.catalogue}
+	return &analyser{scope: scope, catalogue: a.catalogue, grouped: a.grouped}
 }
 
 func (a *analyser) error(e *ScopeError) {
@@ -1850,6 +1854,11 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		}
 
 	case *ast.Property:
+		if a.grouped != nil {
+			if _, ok := a.grouped[v.String()]; ok {
+				return
+			}
+		}
 		a.checkExpr(v.Receiver)
 		// Compile-time type check: property access on a direct
 		// StringLiteral / ListLiteral / BoolLiteral receiver is
@@ -2329,6 +2338,13 @@ func nestedAggPos(e ast.Expression) (ast.Position, bool) {
 			for _, val := range v.Values {
 				walk(val)
 			}
+		case *ast.MapProjection:
+			walk(v.Subject)
+			for _, it := range v.Items {
+				if it != nil {
+					walk(it.Value)
+				}
+			}
 		case *ast.ReduceExpr:
 			walk(v.Init)
 			walk(v.Source)
@@ -2366,98 +2382,215 @@ func (a *analyser) checkNestedAggregation(proj *ast.Projection) {
 	}
 }
 
-// checkAmbiguousAggregation enforces openCypher 9 §5.3.3: when a
-// projection item contains an aggregating sub-expression nested inside
-// a larger expression (e.g. `me.age + count(you.age)`), every Variable
-// or Property reference that appears OUTSIDE the aggregate call must
-// either (a) match a standalone "simple" projection item in the same
-// projection (so it is a true grouping key) or (b) be a constant /
-// literal / parameter. References that fail the check surface as
-// SyntaxError(AmbiguousAggregationExpression).
+// checkAmbiguousAggregation enforces openCypher 9 §5.3.3: in an item or a sort key that
+// aggregates, everything a variable reads OUTSIDE the aggregate calls (the `me.age` of
+// `me.age + count(you.age)`) must be a grouping key of the projection; otherwise it has
+// no single value in the group and the item is an AmbiguousAggregationExpression.
 //
-// Pure bare-aggregate items (`count(x)`) skip this check — they have no
-// non-aggregate body to scrutinise. Non-aggregating items in an
-// aggregating projection ARE the grouping keys and are unconstrained
-// here (their own checkExpr enforces scope). The check fires only when
-// the projection actually contains at least one aggregate.
+// A grouping key is a variable or a property that is an item of its own. A variable
+// allows its properties; a property allows itself alone, not the variable. A compound
+// item (`me.age + you.age`) allows nothing: the rule is per leaf (ReturnOrderBy6 [5]). A
+// sort key may also read the aliases (ReturnOrderBy6 [2]); an item may not, as an alias
+// can have the name of a variable below.
 func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
-	if proj == nil {
+	if proj == nil || a.grouped != nil {
 		return
 	}
 	hasAgg := false
+	keys := groupingKeys{vars: map[string]struct{}{}, props: map[string]struct{}{}}
 	for _, item := range proj.Items {
 		if containsAggregation(item.Expr) {
 			hasAgg = true
-			break
+			continue
+		}
+		switch n := item.Expr.(type) {
+		case *ast.Variable:
+			keys.vars[n.Name] = struct{}{}
+		case *ast.Property:
+			keys.props[n.String()] = struct{}{}
 		}
 	}
 	if !hasAgg {
 		return
 	}
-	// Build the set of "grouping keys". A projection item that is a
-	// bare Variable adds the name; a projection item whose Expr is a
-	// Property `recv.key` adds the full canonical string. Compound
-	// projection items (BinaryOp arithmetic, function calls) are NOT
-	// added — per openCypher 9 §5.3.3 the per-leaf rule requires
-	// individual references inside an aggregating sibling to each
-	// resolve, and a compound projection does not authorise
-	// substituting its leaves.
-	keys := map[string]struct{}{}
-	for _, item := range proj.Items {
-		if containsAggregation(item.Expr) {
-			continue
+	check := func(e ast.Expression) {
+		if !containsAggregation(e) {
+			return
 		}
-		switch n := item.Expr.(type) {
-		case *ast.Variable:
-			keys[n.Name] = struct{}{}
-		case *ast.Property:
-			keys[n.String()] = struct{}{}
-			if vv, isVar := n.Receiver.(*ast.Variable); isVar {
-				keys[vv.Name] = struct{}{}
+		if pos, name, bad := keys.ungrouped(a, e); bad {
+			a.error(ambiguousAggregationError(name, pos))
+		}
+	}
+	for _, item := range proj.Items {
+		check(item.Expr)
+	}
+	if len(proj.OrderBy) == 0 {
+		return
+	}
+	for _, item := range proj.Items {
+		if item.Alias != nil {
+			keys.vars[*item.Alias] = struct{}{}
+		}
+	}
+	for _, s := range proj.OrderBy {
+		if s != nil {
+			check(s.Expr)
+		}
+	}
+}
+
+// groupingKeys are what an expression over a group can read outside an aggregate:
+// variables, and properties by their text.
+type groupingKeys struct{ vars, props map[string]struct{} }
+
+// with returns k with the variables locals of a comprehension or a reduce.
+func (k groupingKeys) with(locals ...string) groupingKeys {
+	k.vars = maps.Clone(k.vars)
+	for _, name := range locals {
+		k.vars[name] = struct{}{}
+	}
+	return k
+}
+
+// ungrouped returns the first variable e reads outside an aggregate that k does not
+// hold, with its position. a is the analyser of the projection.
+func (k groupingKeys) ungrouped(a *analyser, e ast.Expression) (pos ast.Position, name string, bad bool) {
+	each := func(es ...ast.Expression) (ast.Position, string, bool) {
+		for _, x := range es {
+			if pos, name, bad := k.ungrouped(a, x); bad {
+				return pos, name, true
 			}
 		}
-		// Explicit AS alias: register the alias name as a grouping key so
-		// `RETURN me.age AS age ORDER BY age, age + count(...)` can refer
-		// to the alias directly (per ReturnOrderBy6 [2] / [3]).
-		if item.Alias != nil {
-			keys[*item.Alias] = struct{}{}
+		return ast.Position{}, "", false
+	}
+	switch n := e.(type) {
+	case nil:
+		return each()
+	case *ast.Variable:
+		if _, ok := k.vars[n.Name]; ok {
+			return each()
+		}
+		return n.Pos, n.Name, true
+	case *ast.Property:
+		if len(k.props) > 0 {
+			if _, ok := k.props[n.String()]; ok {
+				return each()
+			}
+		}
+		return each(n.Receiver)
+	case *ast.LabelPredicate:
+		return each(n.Receiver)
+	case *ast.BinaryOp:
+		return each(n.Left, n.Right)
+	case *ast.UnaryOp:
+		return each(n.Operand)
+	case *ast.SubscriptExpr:
+		return each(n.Expr, n.Index)
+	case *ast.SliceExpr:
+		return each(n.Expr, n.From, n.To)
+	case *ast.FunctionInvocation:
+		if _, ok := extractAggregation(n); ok {
+			return each() // its argument is read on every row of the group
+		}
+		return each(n.Args...)
+	case *ast.ListLiteral:
+		return each(n.Elements...)
+	case *ast.MapLiteral:
+		return each(n.Values...)
+	case *ast.CaseExpression:
+		parts := []ast.Expression{n.Subject}
+		for _, alt := range n.Alternatives {
+			parts = append(parts, alt.Condition, alt.Consequent)
+		}
+		return each(append(parts, n.ElseExpr)...)
+	case *ast.MapProjection:
+		parts := []ast.Expression{n.Subject}
+		for _, it := range n.Items {
+			if it != nil {
+				parts = append(parts, it.Value)
+			}
+		}
+		return each(parts...)
+	case *ast.ListComprehension:
+		if pos, name, bad := each(n.Source); bad {
+			return pos, name, true
+		}
+		k = k.with(n.Variable)
+		return each(n.Predicate, n.Projection)
+	case *ast.ReduceExpr:
+		if pos, name, bad := each(n.Init, n.Source); bad {
+			return pos, name, true
+		}
+		k = k.with(n.AccVar, n.ElemVar)
+		return each(n.Projection)
+	case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		if name := k.readsUngrouped(a, e); name != "" {
+			return k.positionIn(e, name), name, true
 		}
 	}
-	for _, item := range proj.Items {
-		if !containsAggregation(item.Expr) {
-			continue
-		}
-		// Bare aggregate at top level — no surrounding non-agg body.
-		if _, ok := extractAggregation(item.Expr); ok && exprIsBareCall(item.Expr) {
-			continue
-		}
-		// Walk; report the first non-grouping Variable / Property
-		// reference that appears outside an aggregate sub-call.
-		if pos, name, bad := findUngroupedNonAggRef(item.Expr, keys); bad {
-			a.error(ambiguousAggregationError(name, pos))
-		}
-	}
-	// Same rule applies to ORDER BY items: an ORDER BY expression that
-	// contains an aggregation and references non-aggregate leaves which
-	// don't match a standalone grouping key surfaces
-	// AmbiguousAggregationExpression. `ORDER BY me.age + you.age +
-	// count(*)` (projection has `me.age + you.age` as a compound key, so
-	// the individual `me`/`you` leaves are NOT grouping keys) is the
-	// canonical case per ReturnOrderBy6 [5].
-	for _, s := range proj.OrderBy {
-		if s == nil || s.Expr == nil {
-			continue
-		}
-		if !containsAggregation(s.Expr) {
-			continue
-		}
-		if _, ok := extractAggregation(s.Expr); ok && exprIsBareCall(s.Expr) {
-			continue
-		}
-		if pos, name, bad := findUngroupedNonAggRef(s.Expr, keys); bad {
-			a.error(ambiguousAggregationError(name, pos))
+	return each()
+}
+
+// readsUngrouped returns the first variable e, a pattern or a subquery, reads of the
+// scope of a that k does not hold, or "". Which names of e are variables of that scope and
+// which are its own is for the analysis of e to say: e is analysed again, over symbols
+// that tell when they are read. Its errors are already reported.
+func (k groupingKeys) readsUngrouped(a *analyser, e ast.Expression) string {
+	first := ""
+	read := func(name string) {
+		if first == "" {
+			first = name
 		}
 	}
+	scope := newScope()
+	for name := range k.vars {
+		scope.redefine(name, ast.Position{}, "any")
+	}
+	for _, name := range a.scope.visible() {
+		sym, _ := a.scope.Lookup(name)
+		seen := *sym
+		if _, ok := k.vars[name]; !ok {
+			seen.read = read
+		}
+		scope.symbols[name] = &seen
+	}
+	probe := a.nested(scope)
+	probe.grouped = k.props
+	probe.checkExpr(e)
+	return first
+}
+
+// positionIn returns where e first names the variable name, but in a property k holds.
+func (k groupingKeys) positionIn(e ast.Expression, name string) ast.Position {
+	grouped := map[ast.Node]struct{}{}
+	is := func(v *string) bool { return v != nil && *v == name }
+	for n := range ast.Walk(e) {
+		switch v := n.(type) {
+		case *ast.Property:
+			if _, ok := k.props[v.String()]; ok {
+				for m := range ast.Walk(v) {
+					grouped[m] = struct{}{}
+				}
+			}
+		case *ast.Variable:
+			if _, ok := grouped[n]; !ok && v.Name == name {
+				return v.Pos
+			}
+		case *ast.NodePattern:
+			if is(v.Variable) {
+				return v.Pos
+			}
+		case *ast.RelationshipPattern:
+			if is(v.Variable) {
+				return v.Pos
+			}
+		case *ast.PathPattern:
+			if is(v.Variable) {
+				return v.Pos
+			}
+		}
+	}
+	return positionOf(e)
 }
 
 // extractAggregation returns the FunctionInvocation if e is a direct
@@ -2477,101 +2610,6 @@ func extractAggregation(e ast.Expression) (*ast.FunctionInvocation, bool) {
 		return fn, true
 	}
 	return nil, false
-}
-
-// exprIsBareCall reports whether e is a single FunctionInvocation
-// (not wrapped in any arithmetic/property/cast).
-func exprIsBareCall(e ast.Expression) bool {
-	_, ok := e.(*ast.FunctionInvocation)
-	return ok
-}
-
-// findUngroupedNonAggRef walks e and looks for any Variable or Property
-// leaf that (a) does NOT sit inside an aggregate function call and (b)
-// does NOT match a grouping key. The first such leaf is returned with
-// its position and surface name. Returns bad=false when every non-
-// aggregate leaf matches a grouping key.
-//
-// Per openCypher 9 §5.3.3, the "grouping key" match is per leaf: a
-// compound projection item like `me.age + you.age AS grp` is NOT
-// sufficient to authorise `me.age + you.age + count(*)` as an
-// aggregating sibling, because the rule requires me.age and you.age
-// individually to be standalone projection items (or me / you to be
-// standalone-projected Variables that authorise their property
-// children). The keyExprs set still short-circuits when the whole
-// expression-under-walk matches a key, but compound matches DO NOT
-// stop descent — leaves are always checked.
-func findUngroupedNonAggRef(e ast.Expression, groupingKeys map[string]struct{}) (ast.Position, string, bool) { //nolint:gocyclo
-	if e == nil {
-		return ast.Position{}, "", false
-	}
-	switch n := e.(type) {
-	case *ast.Variable:
-		if _, ok := groupingKeys[n.Name]; ok {
-			return ast.Position{}, "", false
-		}
-		return n.Pos, n.Name, true
-	case *ast.Property:
-		// `recv.key` matches when the full property string is a key
-		// OR when the receiver Variable name is a key (a grouping
-		// key on the bare entity authorises all its property
-		// children — a node grouped per `n` has a fixed `n.prop` per
-		// group).
-		if _, ok := groupingKeys[n.String()]; ok {
-			return ast.Position{}, "", false
-		}
-		if vv, isVar := n.Receiver.(*ast.Variable); isVar {
-			if _, ok := groupingKeys[vv.Name]; ok {
-				return ast.Position{}, "", false
-			}
-			return vv.Pos, vv.Name, true
-		}
-		return findUngroupedNonAggRef(n.Receiver, groupingKeys)
-	case *ast.BinaryOp:
-		if pos, name, bad := findUngroupedNonAggRef(n.Left, groupingKeys); bad {
-			return pos, name, true
-		}
-		return findUngroupedNonAggRef(n.Right, groupingKeys)
-	case *ast.UnaryOp:
-		return findUngroupedNonAggRef(n.Operand, groupingKeys)
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggregation(n); ok {
-			// Stop descending into aggregate arguments — references
-			// inside the aggregate are unrestricted.
-			return ast.Position{}, "", false
-		}
-		for _, arg := range n.Args {
-			if pos, name, bad := findUngroupedNonAggRef(arg, groupingKeys); bad {
-				return pos, name, true
-			}
-		}
-	case *ast.ListLiteral:
-		for _, elem := range n.Elements {
-			if pos, name, bad := findUngroupedNonAggRef(elem, groupingKeys); bad {
-				return pos, name, true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range n.Values {
-			if pos, name, bad := findUngroupedNonAggRef(val, groupingKeys); bad {
-				return pos, name, true
-			}
-		}
-	case *ast.CaseExpression:
-		if pos, name, bad := findUngroupedNonAggRef(n.Subject, groupingKeys); bad {
-			return pos, name, true
-		}
-		for _, alt := range n.Alternatives {
-			if pos, name, bad := findUngroupedNonAggRef(alt.Condition, groupingKeys); bad {
-				return pos, name, true
-			}
-			if pos, name, bad := findUngroupedNonAggRef(alt.Consequent, groupingKeys); bad {
-				return pos, name, true
-			}
-		}
-		return findUngroupedNonAggRef(n.ElseExpr, groupingKeys)
-	}
-	return ast.Position{}, "", false
 }
 
 // checkOrderByAggregation flags ORDER BY items that contain aggregation
@@ -2726,6 +2764,15 @@ func aggInsideComprehension(e ast.Expression) bool {
 				return true
 			}
 		}
+	case *ast.MapProjection:
+		if aggInsideComprehension(v.Subject) {
+			return true
+		}
+		for _, it := range v.Items {
+			if it != nil && aggInsideComprehension(it.Value) {
+				return true
+			}
+		}
 	case *ast.CaseExpression:
 		if aggInsideComprehension(v.Subject) {
 			return true
@@ -2796,6 +2843,15 @@ func containsAggregation(e ast.Expression) bool {
 	case *ast.MapLiteral:
 		for _, val := range v.Values {
 			if containsAggregation(val) {
+				return true
+			}
+		}
+	case *ast.MapProjection:
+		if containsAggregation(v.Subject) {
+			return true
+		}
+		for _, it := range v.Items {
+			if it != nil && containsAggregation(it.Value) {
 				return true
 			}
 		}

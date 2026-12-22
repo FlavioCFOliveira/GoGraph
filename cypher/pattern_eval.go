@@ -79,6 +79,11 @@ type patternEvaluator struct {
 	// row. A nil entry records a pattern with no such map. Lazily created.
 	sameHopRefs map[*ast.PathPattern]*sameHopRefs
 
+	// paths caches, per comprehension, the pattern enumerated to build the value of
+	// its path variable ([patternEvaluator.pathOf]); nil records one without a path
+	// variable. Lazily created.
+	paths map[*ast.PatternComprehension]*comprehensionPath
+
 	// params is the enclosing query's fully-resolved parameter map (rmp #2507).
 	//
 	// [patternEvaluator.checkNodePattern] evaluates an inline property map itself
@@ -310,6 +315,10 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 	pe.reg = reg
 	defer func() { pe.reg = prevReg }()
 	pp := pc.Pattern
+	path := pe.pathOf(pc)
+	if path != nil {
+		pp = path.pattern
+	}
 	results := expr.ListValue{}
 	appended := 0
 	err := pe.enumeratePatternMatches(ctx, pp, row, func(innerRow expr.RowContext) error {
@@ -322,6 +331,13 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
+		}
+		if path != nil {
+			pv, perr := pe.pathValue(path, row, innerRow)
+			if perr != nil {
+				return perr
+			}
+			innerRow = innerRow.With(path.name, pv)
 		}
 		if pc.Predicate != nil {
 			// pe.subEval, not nil: a comprehension's WHERE may hold an

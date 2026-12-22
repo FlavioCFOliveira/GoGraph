@@ -42,7 +42,8 @@ package cypher
 //     (rmp #2235) recognises for this scope: those answer from the adjacency
 //     without any inner plan, which no Apply can beat.
 //   - A UNION body, which the evaluator drives branch by branch.
-//   - A nested occurrence (`COUNT { … } + 1`), a grouping key, a WHERE predicate
+//   - A nested occurrence (`COUNT { … } + 1`), a grouping key (in the
+//     aggregation, and in the projection that reads its column), a WHERE predicate
 //     and every write build: only a [ir.Projection] item that IS the subquery is
 //     lifted, and only on a build that carries a [subqueryEvaluator].
 

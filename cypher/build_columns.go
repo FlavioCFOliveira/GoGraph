@@ -129,6 +129,14 @@ func (b *buildOpts) handWidth() {
 	}
 }
 
+// bindLeaf binds node, the variable of the access path that serves plan, to the next
+// column of schema, and records the width plan leaves.
+func (b *buildOpts) bindLeaf(plan ir.LogicalPlan, schema map[string]int, node string) {
+	col := b.columns(schema)
+	schema[node] = col
+	b.noteWidth(plan, schema, col+1)
+}
+
 // pruneColumnsMin is the number of names up to which a layout is kept whole:
 // finding the names an expression reads would cost more than it saves.
 const pruneColumnsMin = 8
@@ -517,7 +525,8 @@ func exprNames(e ast.Expression, names map[string]struct{}) bool {
 // is made.
 type planIndex struct {
 	// arms holds the positions of an Apply in the walk: the outer arm is
-	// [lo, mid) and the inner arm [mid, hi).
+	// [lo, mid) and the inner arm [mid, hi). lead is the leaf the outer arm starts
+	// from: the first child of the first child, down to the end.
 	arms map[*ir.Apply]planSpan
 	// binds holds the ascending positions of the nodes that bind a name.
 	binds map[string][]int32
@@ -525,7 +534,10 @@ type planIndex struct {
 	writes []int32
 }
 
-type planSpan struct{ lo, mid, hi int32 }
+type planSpan struct {
+	lo, mid, hi int32
+	lead        ir.LogicalPlan
+}
 
 func newPlanIndex(root ir.LogicalPlan) *planIndex {
 	x := &planIndex{arms: make(map[*ir.Apply]planSpan), binds: make(map[string][]int32)}
@@ -533,17 +545,18 @@ func newPlanIndex(root ir.LogicalPlan) *planIndex {
 	return x
 }
 
-// walk numbers the nodes of p from pos in preorder and returns the next number.
-func (x *planIndex) walk(p ir.LogicalPlan, pos int32) int32 {
+// walk numbers the nodes of p from pos in preorder and returns the next number and
+// the leaf p starts from.
+func (x *planIndex) walk(p ir.LogicalPlan, pos int32) (next int32, lead ir.LogicalPlan) {
 	if p == nil {
-		return pos
+		return pos, nil
 	}
 	if a, ok := p.(*ir.Apply); ok {
 		span := planSpan{lo: pos}
-		span.mid = x.walk(a.Outer, pos)
-		span.hi = x.walk(a.Inner, span.mid)
+		span.mid, span.lead = x.walk(a.Outer, pos)
+		span.hi, _ = x.walk(a.Inner, span.mid)
 		x.arms[a] = span
-		return span.hi
+		return span.hi, span.lead
 	}
 	bind := func(names ...string) {
 		for _, n := range names {
@@ -567,9 +580,12 @@ func (x *planIndex) walk(p ir.LogicalPlan, pos int32) int32 {
 			bind(p.Vars()...)
 		}
 	}
-	next := pos + 1
-	for _, c := range p.Children() {
-		next = x.walk(c, next)
+	next, lead = pos+1, p
+	for i, c := range p.Children() {
+		end, first := x.walk(c, next)
+		if next = end; i == 0 {
+			lead = first
+		}
 	}
-	return next
+	return next, lead
 }

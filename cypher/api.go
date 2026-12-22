@@ -283,13 +283,6 @@ type buildOpts struct {
 	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
 	lazyRoot     *ir.Projection
 	lazyEntities bool
-	// rootProjItems is &Items[0] of the Projection that is the direct child of the
-	// plan's ProduceResults, nil when the root is anything else (rmp #3355). Only
-	// the final column passthrough reads the schema after that projection, and it
-	// reads aliases only, so the projection's reset writes no expression keys
-	// ([resetProjectionSchema]). Set and restored by [buildPlanEngine] per plan,
-	// so a UNION branch has its own; [buildOpts.forSubquery] does not carry it.
-	rootProjItems *ir.ProjectionItem
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -473,17 +466,6 @@ type buildOpts struct {
 	// had. [procs.Registry] is internally RWMutex-guarded, so sharing the
 	// Engine's instance across concurrent builds needs no per-query snapshot.
 	procReg *procs.Registry
-	// preprojectedCols is the set of schema variable names whose row column
-	// already holds the projection-equivalent value (e.g. an EagerAggregation
-	// grouping-key column carries the pre-evaluated grouping expression, not
-	// the original variable). The colliding-alias guard in buildIRProjection
-	// skips when a name is in this set because the fast path is sound — the
-	// slot value is already the result the projection expression would
-	// compute. Without this Return6 [1] returns NULL for the first column of
-	// `RETURN n.num AS n, count(n) AS count` because the guard routes through
-	// general eval which interprets `n` as the original NodeValue rather
-	// than the pre-projected n.num.
-	preprojectedCols map[string]struct{}
 	// parallelGov is the engine-shared adaptive worker-budget governor (#1705),
 	// set from the Engine field on the read-path build and handed to every
 	// morsel-parallel leaf constructed for this query. nil on every other build
@@ -3550,7 +3532,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
+		} else if _, fired := tryBuildRangeSeekChild(sel, idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -9936,16 +9918,6 @@ func buildPlanEngine(
 			bopts.lazyRoot = p
 		}
 	}
-	// The RETURN projection directly under the result root (rmp #3355): see
-	// [buildOpts.rootProjItems]. Restored on return, like the carriers above.
-	if bopts != nil {
-		prevRoot := bopts.rootProjItems
-		bopts.rootProjItems = nil
-		if p, ok := pr.Child.(*ir.Projection); ok && len(p.Items) > 0 {
-			bopts.rootProjItems = &p.Items[0]
-		}
-		defer func() { bopts.rootProjItems = prevRoot }()
-	}
 	child, err := buildOperator(pr.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
 		return nil, nil, err
@@ -10365,26 +10337,22 @@ func buildOperatorRec(
 		// only in the regime where it is the cheaper of the two (see
 		// indexNestedLoopWins), so the hash join is the right fallback for everything
 		// it declines — including every shape with no covering numeric index, which is
-		// the majority. Neither is tried without an equality between the two arms.
-		if key, ok := bopts.joinKeyAbove(p); ok {
-			if key.hasSeekableInner(p, idxMgr) {
-				if op, ok, err := tryBuildIndexNestedLoopJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
-					return nil, err
-				} else if ok {
-					return op, nil
-				}
-			}
-			// Disconnected-equi-join hash join (#1506): when this Selection sits
-			// directly above a plain Apply and carries an equi-join predicate
-			// straddling the two arms, replace the nested-loop Cartesian product with
-			// an order-insensitive hash join under the structural + size-floor guards
-			// (see hash_join_plan.go). Falls through to the normal Selection build when
-			// the pattern is not eligible.
-			if op, ok, err := tryBuildHashJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
-				return nil, err
-			} else if ok {
-				return op, nil
-			}
+		// the majority.
+		if op, ok, err := tryBuildIndexNestedLoopJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
+			return nil, err
+		} else if ok {
+			return op, nil
+		}
+		// Disconnected-equi-join hash join (#1506): when this Selection sits
+		// directly above a plain Apply and carries an equi-join predicate
+		// straddling the two arms, replace the nested-loop Cartesian product with
+		// an order-insensitive hash join under the structural + size-floor guards
+		// (see hash_join_plan.go). Falls through to the normal Selection build when
+		// the pattern is not eligible.
+		if op, ok, err := tryBuildHashJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
+			return nil, err
+		} else if ok {
+			return op, nil
 		}
 		// Opportunistic index-seek rewrite: if the predicate is a simple equality
 		// n.prop = $name and a hash index is available, produce NodeByIndexSeek
@@ -10585,7 +10553,8 @@ func buildOperatorRec(
 		if lw, ok := walker.(*lpgNodeWalker); ok {
 			projG = lw.g
 		}
-		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197).
+		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197). Above an
+		// aggregation such an item is a reference to its grouping key.
 		child, lifted := liftProjectionSubqueries(p.Items, child, schema, projG, bopts)
 		if bopts != nil && bopts.lazyRoot == p {
 			bopts.lazyEntities = true
@@ -11331,11 +11300,18 @@ func buildOperatorRec(
 			return nil, err
 		}
 		// Use schemaWidth (max column index + 1) rather than len(schema) to
-		// determine the element column index.  buildIRProjection registers
-		// secondary expression-string keys that share an existing column index
-		// (e.g. schema["[1,2,3]"] == schema["lst"] == 0), which inflates
-		// len(schema) without widening the actual row.
+		// determine the element column index: two names can share a column.
 		col := bopts.columns(schema)
+		// The list is an expression over the row below: it is bound to the columns
+		// before the element is one, as the loop variable of a FOREACH may have the
+		// name of a variable the list reads (rmp #3876).
+		op, err := buildUnwindOperator(p, child, schema, walker, params, reg, bopts)
+		if err != nil {
+			return nil, err
+		}
+		if _, shadows := schema[p.ElementVar]; shadows {
+			bopts.dropVariable(p.ElementVar)
+		}
 		schema[p.ElementVar] = col
 		bopts.noteWidth(p, schema, col+1)
 		// Tag the UNWIND element as a scalar column so buildIRProjection's
@@ -11358,7 +11334,7 @@ func buildOperatorRec(
 			}
 			bopts.scalarCols[p.ElementVar] = struct{}{}
 		}
-		return buildUnwindOperator(p, child, schema, walker, params, reg, bopts)
+		return op, nil
 
 	case *ir.EntityCheck:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
@@ -12266,7 +12242,6 @@ func (b *buildOpts) forWorker() *buildOpts {
 	cp.scalarCols = nil
 	cp.projAliasScalarCols = nil
 	cp.aggKeyScalarCols = nil
-	cp.preprojectedCols = nil
 	cp.edgeVarMeta = nil
 	cp.pathVarMeta = nil
 	cp.pathVarChain = nil
@@ -13625,10 +13600,6 @@ func installAggOutputSchema(p *ir.EagerAggregation, schemaSnap, schema map[strin
 	// Mark every aggregate output column as scalar so that buildIRProjection's
 	// Variable fast-path does not mis-upgrade an integer count/sum/avg result into
 	// a NodeValue when the integer coincides with a real NodeID.
-	// Mark every grouping-key column as preprojected so the colliding-alias
-	// guard in buildIRProjection's schema-name fast path keeps the fast path
-	// instead of routing through general eval (which would re-interpret the
-	// variable as the original pre-aggregation value).
 	if bopts != nil {
 		if bopts.scalarCols == nil {
 			bopts.scalarCols = make(map[string]struct{})
@@ -13652,12 +13623,6 @@ func installAggOutputSchema(p *ir.EagerAggregation, schemaSnap, schema map[strin
 				continue
 			}
 			bopts.scalarCols[aggExpr.OutputName] = struct{}{}
-		}
-		if bopts.preprojectedCols == nil {
-			bopts.preprojectedCols = make(map[string]struct{})
-		}
-		for _, varName := range p.GroupBy {
-			bopts.preprojectedCols[varName] = struct{}{}
 		}
 		// Computed (non-Variable) grouping keys evaluate to a scalar at
 		// the EagerAggregation's pre-projection — e.g. `WITH a.num2 % 3
@@ -14078,8 +14043,8 @@ var sortKeyEvalCount atomic.Uint64
 // irSortKeys converts a slice of ir.SortItem to exec.SortKey values.
 //
 // Resolution strategy (per item):
-//  1. Direct schema lookup by expression string — covers the common case where
-//     the sort key is a projected column (name or alias matches).
+//  1. A key that is a lone variable, or that has no expression, names a column of the
+//     row. The text of any other key names nothing: `n.k` may be an alias.
 //  2. If (1) fails and the item carries an AST expression (si.Expr != nil),
 //     compile an expression evaluator that derives the sort value from the row
 //     context at runtime. This handles ORDER BY on expressions that are not
@@ -14100,8 +14065,14 @@ func irSortKeys(
 ) []exec.SortKey {
 	keys := make([]exec.SortKey, 0, len(items))
 	for _, si := range items {
-		// Case 1: direct lookup by expression string.
-		if col, ok := schema[si.Expression]; ok {
+		// Case 1: the key is a column.
+		name := si.Expression
+		if v, isVar := si.Expr.(*ast.Variable); isVar {
+			name = v.Name
+		} else if si.Expr != nil {
+			name = ""
+		}
+		if col, ok := schema[name]; ok && name != "" {
 			keys = append(keys, exec.SortKey{
 				ColIdx:    col,
 				Ascending: !si.Descending,
@@ -14596,9 +14567,7 @@ func tryBuildIndexSeekFromSelection(
 			if !ok {
 				continue
 			}
-			col := bopts.columns(schema)
-			schema[nodeVar] = col
-			bopts.noteWidth(sel, schema, col+1)
+			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true, nil
 		}
@@ -16931,124 +16900,6 @@ func pickEdgeType(stored, accepted []string) string {
 // variables (RelationshipValue reconstruction from edge metadata), and named
 // path variables (PathValue reconstruction from flat alternating encoding).
 //
-// exprContainsAggregate reports whether e or any of its sub-expressions
-// invokes one of the openCypher aggregation functions (count/sum/avg/min/
-// max/collect/stdev/stdevp/percentileCont/percentileDisc). Used by the
-// projection builder to keep the schema-name fast path active for aggregate
-// columns even when the projection alias collides with an input variable —
-// EagerAggregation upstream has already evaluated the aggregate and stored
-// it under the alias name in the schema, so the fast path returns the
-// correct value while general eval would re-call the function as a scalar.
-func exprContainsAggregate(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.FunctionInvocation:
-		if len(n.Namespace) == 0 {
-			switch strings.ToLower(n.Name) {
-			case "count", "sum", "avg", "min", "max", "collect",
-				"stdev", "stdevp", "percentilecont", "percentiledisc":
-				return true
-			}
-		}
-		for _, a := range n.Args {
-			if exprContainsAggregate(a) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return exprContainsAggregate(n.Left) || exprContainsAggregate(n.Right)
-	case *ast.UnaryOp:
-		return exprContainsAggregate(n.Operand)
-	case *ast.Property:
-		return exprContainsAggregate(n.Receiver)
-	case *ast.SubscriptExpr:
-		return exprContainsAggregate(n.Expr) || exprContainsAggregate(n.Index)
-	case *ast.SliceExpr:
-		return exprContainsAggregate(n.Expr) || exprContainsAggregate(n.From) || exprContainsAggregate(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if exprContainsAggregate(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range n.Values {
-			if exprContainsAggregate(val) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if exprContainsAggregate(n.Subject) || exprContainsAggregate(n.ElseExpr) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprContainsAggregate(alt.Condition) || exprContainsAggregate(alt.Consequent) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// exprHasVarMissingFromSchema reports whether e references at least one
-// *ast.Variable whose name is NOT present in schema. The projection builder
-// uses it to detect a post-aggregation grouping-key expression whose source
-// variable was dropped by the aggregation (e.g. `n.a + 1` after grouping by it):
-// re-evaluating the AST would resolve the missing variable to null, so the
-// precomputed grouping column should be read instead (#1803). Returning false
-// is always safe (the builder falls back to normal evaluation), so an
-// unrecognised node type simply yields no fast-path rather than a wrong result.
-func exprHasVarMissingFromSchema(e ast.Expression, schema map[string]int) bool {
-	missing := false
-	var walk func(ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || missing {
-			return
-		}
-		switch n := x.(type) {
-		case *ast.Variable:
-			if _, ok := schema[n.Name]; !ok {
-				missing = true
-			}
-		case *ast.Property:
-			walk(n.Receiver)
-		case *ast.LabelPredicate:
-			walk(n.Receiver)
-		case *ast.BinaryOp:
-			walk(n.Left)
-			walk(n.Right)
-		case *ast.UnaryOp:
-			walk(n.Operand)
-		case *ast.FunctionInvocation:
-			for _, a := range n.Args {
-				walk(a)
-			}
-		case *ast.SubscriptExpr:
-			walk(n.Expr)
-			walk(n.Index)
-		case *ast.SliceExpr:
-			walk(n.Expr)
-			walk(n.From)
-			walk(n.To)
-		case *ast.CaseExpression:
-			walk(n.Subject)
-			for _, alt := range n.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(n.ElseExpr)
-		case *ast.ListLiteral:
-			for _, el := range n.Elements {
-				walk(el)
-			}
-		}
-	}
-	walk(e)
-	return missing
-}
-
 // exprReferencesVarName reports whether e directly or transitively references
 // a *ast.Variable whose Name equals target. Used by the projection builder to
 // detect colliding-alias situations where a projection expression references
@@ -17333,7 +17184,6 @@ func buildIRProjection(
 						capturedMeta := meta
 						capturedG := g
 						capturedName := v.Name
-						capturedAlias := name
 						capturedSchema := inputSchema
 						var capturedCell *entityCell
 						if bopts.lazyEntities {
@@ -17358,24 +17208,6 @@ func buildIRProjection(
 								if col, ok := capturedSchema[capturedName]; ok && col < len(row) {
 									if rv, isRel := row[col].(expr.RelationshipValue); isRel {
 										return rv, nil
-									}
-								}
-								// Alias-rename forward: when the projection
-								// renames the rel variable (`r1 AS r2`),
-								// the input schema carries the renamed
-								// column under the ALIAS name. An upstream
-								// EagerAggregation that emitted the rel
-								// at its grouping-key column also stores
-								// the renamed value under the alias. Probe
-								// that slot before the triplet
-								// reconstruction (whose coordinates are
-								// pre-rename and would address other
-								// columns in the post-aggregation row).
-								if capturedAlias != "" && capturedAlias != capturedName {
-									if col, ok := capturedSchema[capturedAlias]; ok && col < len(row) {
-										if rv, isRel := row[col].(expr.RelationshipValue); isRel {
-											return rv, nil
-										}
 									}
 								}
 							}
@@ -17509,105 +17341,6 @@ func buildIRProjection(
 								return expr.Null, nil
 							}
 						}
-					}
-				}
-			}
-			if evalFn == nil {
-				// Schema-name fast path: when an upstream operator (e.g.
-				// EagerAggregation) has pre-computed and named the output
-				// column, prefer a direct index lookup over expression
-				// re-evaluation. This avoids calling aggregate functions as
-				// scalar functions. The IntegerValue(NodeID) → NodeValue
-				// upgrade is deliberately NOT applied here: aggregate
-				// results (count(*), sum(...), etc.) are scalar integers
-				// that can numerically collide with a real NodeID and would
-				// be mis-upgraded into a node row.
-				//
-				// Soundness guard: the fast path is only safe when the
-				// schema slot already carries the projection's output
-				// value. That holds in three cases:
-				//   (a) name is registered as a scalar aggregate output
-				//       column (bopts.scalarCols) — EagerAggregation
-				//       pre-computed the column under this name.
-				//   (b) the expression string equals the alias text —
-				//       no transformation is required.
-				//   (c) exprStr is empty — no AST expression was
-				//       carried, so direct lookup is the only option.
-				// When none of those hold the alias may be shadowing a
-				// pre-projection variable whose slot still holds the
-				// source value (e.g. RETURN n.name AS n, where schema[n]
-				// is the bound node); the fast path would return that
-				// stale value instead of the projected one, so the
-				// general eval path runs instead.
-				//
-				// Edge-variable carve-out: when the alias name maps to a
-				// bound relationship variable (i.e. the schema slot carries
-				// an Expand-emitted edge id rather than the projection's
-				// evaluated value), the fast path is unsound. Without this
-				// carve-out, `RETURN type(r) AS r` would bypass evaluation
-				// of `type(r)` and return the raw IntegerValue edge id
-				// instead of the relationship type label.
-				aliasIsBoundRel := false
-				if bopts != nil && bopts.edgeVarMeta != nil {
-					_, aliasIsBoundRel = bopts.edgeVarMeta[name]
-				}
-				// Colliding-alias guard: an item `<expr> AS name` whose
-				// name is already bound in the INPUT schema must read the
-				// slot only when that slot already holds THIS item's value.
-				// That is the case when an earlier projection projected the
-				// same item — it registered the expression string as a
-				// secondary key on the alias's column, so both keys name one
-				// column — or when the slot is precomputed for it: a grouping
-				// key of an EagerAggregation (preprojectedCols) or an
-				// aggregate output (the expression contains an aggregate,
-				// which general eval would re-run as a scalar function).
-				// Otherwise the slot holds the value of a DIFFERENT variable
-				// of that name, and reading it returned that variable: `RETURN
-				// a.id AS a` returned the node, and `MATCH (x) RETURN 1 AS x`
-				// returned x instead of 1 (rmp #2914) — the literal and
-				// parameter shapes were once exempted here on the claim that
-				// their value matches the slot, which holds only for the
-				// re-projection of the same item.
-				skipForCollidingAlias := false
-				isPreprojSlot := false
-				if bopts != nil && bopts.preprojectedCols != nil {
-					_, isPreprojSlot = bopts.preprojectedCols[name]
-				}
-				if exprStr != name && !isPreprojSlot && !exprContainsAggregate(item.Expr) {
-					if col, exists := schema[name]; exists {
-						if exprCol, same := schema[exprStr]; !same || exprCol != col {
-							skipForCollidingAlias = true
-						}
-					}
-				}
-				if !aliasIsBoundRel && !skipForCollidingAlias {
-					if colIdx, ok2 := schema[name]; ok2 {
-						idx := colIdx
-						evalFn = func(row exec.Row) (expr.Value, error) {
-							if idx < len(row) {
-								return row[idx], nil
-							}
-							return expr.Null, nil
-						}
-					}
-				}
-			}
-			if evalFn == nil {
-				// Post-aggregation grouping-key fast path (#1803): when the item's
-				// expression names an existing input-schema column (the grouping
-				// column EagerAggregation emitted under the expression's string
-				// form) AND the expression references a variable the aggregation
-				// dropped, read that precomputed column instead of re-evaluating
-				// the AST — which would resolve the missing variable to null
-				// (e.g. `RETURN n.a + 1, count(*)`). Aliased keys are untouched:
-				// their column is named by the alias, not by exprStr.
-				if colIdx, ok := schema[exprStr]; ok && exprHasVarMissingFromSchema(item.Expr, schema) {
-					idx := colIdx
-					evalFn = func(row exec.Row) (expr.Value, error) {
-						if idx < len(row) {
-							return row[idx], nil
-						}
-						return expr.Null, nil
 					}
 				}
 			}
@@ -17781,23 +17514,7 @@ func buildIRProjection(
 	// schemaWidth(schema) returns a wider value than the actual row, and
 	// downstream operators that allocate fresh columns via that helper
 	// (Apply, Expand, AllNodesScan, …) mis-offset their bindings.
-	//
-	// The reset preserves only the alias→index mapping and the secondary
-	// expression-string keys registered above; everything else is dropped.
-	// Two passes so alias keys are not overwritten by another item's
-	// secondary expression key when their names collide. For example
-	// `WITH a AS b, b AS tmp` would otherwise let item 1's expression
-	// key `b` overwrite item 0's alias key `b` and put the post-
-	// projection slot for `b` at item 1's index — which then surfaces
-	// item 1's value (`b`'s pre-projection value) instead of item 0's
-	// (`a`'s pre-projection value). Closes With7 [1]'s rename-swap
-	// chain.
-	//
-	// The RETURN projection under the result root writes its aliases only: the
-	// final column passthrough is the one reader of the schema after it, and it
-	// looks up aliases (rmp #3355, [buildOpts.rootProjItems]).
-	atRoot := bopts != nil && len(items) > 0 && bopts.rootProjItems == &items[0]
-	resetProjectionSchema(schema, items, atRoot)
+	resetProjectionSchema(schema, items)
 	// Projection fusion (rmp #2658): give every general-path item ONE shared
 	// per-row [expr.RowContext] instead of one each, so a body that reads two
 	// properties off the same bound entity resolves that entity once per ROW rather
@@ -17929,64 +17646,13 @@ func unfusedProjEval(it *fusableProjItem, params map[string]expr.Value, reg expr
 	}
 }
 
-// projResetLinearMax is the largest projection whose post-projection schema
-// reset decides alias collisions by a linear scan of the items rather than a map.
-const projResetLinearMax = 16
-
-// resetProjectionSchema rewrites schema to the layout a projection of items
-// emits: each item's alias at its own column, plus each item's expression string
-// as a secondary key on that column, unless the expression is empty, equals the
-// alias, or names another item's alias. Every other entry is dropped.
-//
-// A later item wins a duplicated key, and an expression key never overwrites an
-// alias key (they are disjoint by the rule above), so writing the aliases in item
-// order and then the expression keys in item order yields exactly the layout the
-// previous two-map construction produced — without building either map: the
-// reset cost three allocations and two map walks per projection per execution
-// (rmp #3338). Over [projResetLinearMax] items the alias test uses a set.
-//
-// aliasesOnly drops the expression keys: the layout then holds each alias at its
-// column and nothing else. It is for the projection whose output only the final
-// column passthrough reads (rmp #3355): once aliases and expression keys together
-// pass eight, the expression keys grow the map from its small form to a table on
-// every execution, for keys no reader looks up.
-func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem, aliasesOnly bool) {
-	if aliasesOnly {
-		clear(schema)
-		for i := range items {
-			schema[items[i].Name] = i
-		}
-		return
-	}
-	var aliases map[string]struct{}
-	if len(items) > projResetLinearMax {
-		aliases = make(map[string]struct{}, len(items))
-		for i := range items {
-			aliases[items[i].Name] = struct{}{}
-		}
-	}
-	isAlias := func(name string) bool {
-		if aliases != nil {
-			_, ok := aliases[name]
-			return ok
-		}
-		for i := range items {
-			if items[i].Name == name {
-				return true
-			}
-		}
-		return false
-	}
+// resetProjectionSchema rewrites schema to the layout a projection of items emits: each
+// alias at its own column and nothing else. The text of an expression is no name: as a
+// key it would be read as a variable of that name (rmp #3868).
+func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem) {
 	clear(schema)
 	for i := range items {
 		schema[items[i].Name] = i
-	}
-	for i := range items {
-		x := items[i].Expression
-		if x == "" || x == items[i].Name || isAlias(x) {
-			continue
-		}
-		schema[x] = i
 	}
 }
 

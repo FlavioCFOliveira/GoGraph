@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -261,66 +260,5 @@ func TestBuildCost3338_PointLookupAllocBound(t *testing.T) {
 	run()
 	if got := testing.AllocsPerRun(200, run); got > pointLookupAllocBound {
 		t.Fatalf("a cached point lookup allocates %.0f times per execution, want at most %d", got, pointLookupAllocBound)
-	}
-}
-
-// resetProjectionSchemaRef is the two-map reset [resetProjectionSchema]
-// replaced, kept as its reference.
-func resetProjectionSchemaRef(schema map[string]int, items []ir.ProjectionItem) {
-	keep := make(map[string]int, len(items)*2)
-	aliasNames := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		aliasNames[item.Name] = struct{}{}
-	}
-	for i, item := range items {
-		keep[item.Name] = i
-	}
-	for i, item := range items {
-		if item.Expression == "" || item.Expression == item.Name {
-			continue
-		}
-		if _, isAlias := aliasNames[item.Expression]; isAlias {
-			continue
-		}
-		keep[item.Expression] = i
-	}
-	for k := range schema {
-		if _, ok := keep[k]; !ok {
-			delete(schema, k)
-		}
-	}
-	for k, v := range keep {
-		schema[k] = v
-	}
-}
-
-// TestResetProjectionSchema_MatchesReference pins that the reset writes exactly
-// the layout of the two-map construction it replaced, on renames, swaps,
-// duplicated aliases and expressions, empty expressions, and a projection past
-// the linear-scan limit.
-func TestResetProjectionSchema_MatchesReference(t *testing.T) {
-	pi := func(name, x string) ir.ProjectionItem { return ir.ProjectionItem{Name: name, Expression: x} }
-	wide := make([]ir.ProjectionItem, 0, 40)
-	for i := 0; i < 40; i++ {
-		wide = append(wide, pi(fmt.Sprintf("a%d", i%37), fmt.Sprintf("a%d", (i+3)%45)))
-	}
-	cases := map[string][]ir.ProjectionItem{
-		"empty":       nil,
-		"plain":       {pi("x", "n.x"), pi("y", "n.y")},
-		"same text":   {pi("n", "n"), pi("m", "")},
-		"rename swap": {pi("b", "a"), pi("tmp", "b")},
-		"dup alias":   {pi("x", "n.a"), pi("x", "n.b")},
-		"dup expr":    {pi("x", "n.a"), pi("y", "n.a")},
-		"expr=alias":  {pi("a", "b"), pi("b", "a")},
-		"wide":        wide,
-	}
-	for name, items := range cases {
-		got := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
-		want := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
-		resetProjectionSchema(got, items, false)
-		resetProjectionSchemaRef(want, items)
-		if !sameLayout(got, want) {
-			t.Errorf("%s: got %v, want %v", name, got, want)
-		}
 	}
 }

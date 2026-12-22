@@ -6,6 +6,7 @@ package cypher
 // keeps whole. The byte cost is in build_linear_3828_test.go.
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
@@ -58,11 +59,21 @@ func TestBuildLinear_HashJoinRows(t *testing.T) {
 	testfw.Begin(t)
 	e := NewEngine(lpgtest.StringFloat64(t))
 	runWrite(t, e, joinNodes)
+	defer func() { // the same answers when an index serves the key of the inner arm
+		runWrite(t, e, `CREATE INDEX FOR (n:J) ON (n.k)`)
+		before := indexNestedLoopBuildCount.Load()
+		sameTwice(t, e, `MATCH (a:J)-[r:T]->(c) WHERE a.v = 6 MATCH (b:J) WHERE b.k = r.w AND b.v + 1 = c.v RETURN r.w, b.v, c.v`, `6|6|7|`)
+		sameTwice(t, e, `MATCH (a:J) WHERE a.v = 6 MATCH (b:J) WHERE b.k = a.k MATCH (c:K {k: 1}) MATCH (d:K {k: 2}) RETURN a.k, b.k, c.k, d.k`, `6|6|1|2|`)
+		if indexNestedLoopBuildCount.Load() == before {
+			t.Error("the build made no index nested-loop join")
+		}
+	}()
 	for _, c := range []struct{ name, query, want string }{
 		{"nodes", wide + `MATCH (a:J) WHERE a.k = x7 MATCH (b:K) WHERE b.k = a.k RETURN a.k, b.v, x11`, `7|8|11|`},
 		{"inner relationship", wide + `MATCH (a:K) WHERE a.v = x9 MATCH (b:J)-[r:T]->(c) WHERE r.w = a.k RETURN a.k, b.k, r.w, c.v, x11`, `8|8|8|9|11|`},
 		{"outer relationship", wide + `MATCH (a:J)-[r:T]->(c) WHERE a.k = x6 MATCH (b:K) WHERE b.k = r.w RETURN r.w, b.v, c.v`, `6|7|7|`},
 		{"residual", wide + `MATCH (a:J)-[r:T]->(c) WHERE c.v < x4 MATCH (b:J)-[s:T]->(d) WHERE s.w = r.w AND d.v + x1 > c.v AND r.w = x2 RETURN r.w, s.w, startNode(s).k, x11`, `2|2|2|11|`},
+		{"then two arms", `MATCH (a:J) WHERE a.v = 6 MATCH (b:K) WHERE b.k = a.k MATCH (c:K {k: 1}) MATCH (d:K {k: 2}) RETURN a.k, b.v, c.k, d.k`, `6|7|1|2|`},
 		{"residual subquery", wide + `MATCH (a:J) WHERE a.k = x3 MATCH (b:K) WHERE b.k = a.k AND EXISTS { MATCH (a)-->(b) WHERE b.v = x4 } RETURN a.k, b.v`, `3|4|`},
 		{"inner relationship, few columns", `MATCH (a:K {k: 8}) MATCH (b:J)-[r:T]->(c) WHERE r.w = a.k RETURN a.k, b.k, r.w, c.v`, `8|8|8|9|`},
 	} {
@@ -117,6 +128,56 @@ func TestBuildLinear_MoreWideWrites(t *testing.T) {
 			runWrite(t, e, c.write)
 			if got := reuseRows(t, e, c.read, nil); got != c.want {
 				t.Errorf("after %s\n got %s\nwant %s", c.write, got, c.want)
+			}
+		})
+	}
+}
+
+// TestBuildLinear_SeekRows checks each access path of a leaf below an OPTIONAL MATCH,
+// where the leaf's column follows every column of the row, and what is built above it.
+func TestBuildLinear_SeekRows(t *testing.T) {
+	testfw.Begin(t)
+	e := NewEngine(lpgtest.StringFloat64(t))
+	runWrite(t, e, `UNWIND range(0, 999) AS i CREATE (a:S {k: i, s: 's' + toString(1000 + i), v: i % 500})-[:T {w: i}]->(:K {k: i}) FOREACH (x IN CASE WHEN i % 50 = 0 THEN [1] ELSE [] END | SET a:Few)`)
+	for _, q := range []string{
+		`CREATE INDEX FOR (n:S) ON (n.k)`, `CREATE INDEX FOR (n:S) ON (n.v)`, `CREATE INDEX FOR (n:S) ON (n.s)`,
+		`CREATE INDEX s_ordered FOR (n:S) ON (n.s) OPTIONS {indexType: 'btree'}`,
+	} {
+		runWrite(t, e, q)
+	}
+	for _, c := range []struct{ name, leaf, operator, want string }{
+		{"numeric range", `(a:S) WHERE a.k < 42`, "NodeByIndexRangeScan", `41|41|11|`},
+		{"string range", `(a:S) WHERE a.s < 's1042'`, "NodeByIndexRangeScan", `41|41|11|`},
+		{"prefix", `(a:S) WHERE a.s STARTS WITH 's104'`, "NodeByIndexRangeScan", `41|41|11|`},
+		{"intersection", `(a:S) WHERE a.k < 50 AND a.v < 42`, "NodeByIndexRangeScan", `41|41|11|`},
+		{"key set", `(a:S) WHERE a.s = 's1041' OR a.s = 'none'`, "NodeByIndexSeekSet", `41|41|11|`},
+		{"equality", `(a:S {s: 's1041'})`, "NodeByIndexSeek", `41|41|11|`},
+		{"labels", `(a:S:Few)`, "NodeByLabelScan", ``},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			intersections, labels := indexIntersectBuildCount.Load(), labelIntersectBuildCount.Load()
+			head, last := wide+`OPTIONAL MATCH `, `x11`
+			if c.name == "intersection" { // an OPTIONAL MATCH splits the conjunction
+				head, last = `MATCH `, `11`
+			}
+			k, want := "41", c.want
+			if want == "" {
+				k, want = "50", `50|50|11|`
+			}
+			sameTwice(t, e, head+c.leaf+` MATCH (a)-[r:T]->(b) WHERE b.k = `+k+` RETURN a.k, r.w, `+last, want)
+			// The arms after the leaf start at the width it leaves.
+			sameTwice(t, e, `MATCH `+c.leaf+` MATCH (b:K {k: `+k+`}) MATCH (d:K {k: 7}) WITH a, b, d WHERE a.k = b.k RETURN a.k, b.k, d.k`, k+`|`+k+`|7|`)
+			if c.name == "intersection" && indexIntersectBuildCount.Load() == intersections ||
+				c.name == "labels" && labelIntersectBuildCount.Load() == labels {
+				t.Error("the build made no intersection")
+			}
+			// The leaf is eligible for the access path the case is named after.
+			plan, err := e.ExplainLogical(`MATCH `+c.leaf+` RETURN a`, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(plan, c.operator) {
+				t.Errorf("no %s in the plan:\n%s", c.operator, plan)
 			}
 		})
 	}

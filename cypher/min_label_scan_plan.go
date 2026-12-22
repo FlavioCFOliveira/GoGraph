@@ -247,7 +247,7 @@ func buildMinLabelScanIfEnabled(
 	// Scan the chosen (minimum-cardinality) label, binding the node at the next
 	// free schema slot — identical to what the default NodeByLabelScan build
 	// leaves — BEFORE newRowPredicate snapshots the schema.
-	schema[nodeVar] = schemaWidth(schema)
+	bopts.bindLeaf(sel, schema, nodeVar)
 	var scanOp exec.Operator
 	if ps := pagedOf(lw.g); ps != nil {
 		scanOp = exec.NewPagedLabelScan(ps, []string{chosen}) // task 3451

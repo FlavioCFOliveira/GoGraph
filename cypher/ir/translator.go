@@ -689,72 +689,9 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	child = t.isolateReads(r, child)
 	proj := t.expandStar(r.Projection, child)
 
-	// Handle pattern comprehensions first: each comprehension item becomes a
-	// RollUpApply layer. rewrittenProj carries the same items with any
-	// PatternComprehension nodes replaced by Variable references to the
-	// synthetic __pc_N columns, so detectAggregation downstream sees the
-	// hoisted form (count(__pc_0)) instead of the raw comprehension.
-	planAfterComp, regularItems, rewrittenProj, err := t.projectionsWithComprehensions(proj, child)
+	plan, items, tail, err := t.project(proj, child, nil, true)
 	if err != nil {
 		return nil, err
-	}
-	aggProj := proj
-	if rewrittenProj != nil {
-		aggProj = rewrittenProj
-	}
-
-	// When all items were comprehensions, use an empty projection items list.
-	var items []ProjectionItem
-	if len(regularItems) > 0 {
-		items = regularItems
-	} else {
-		items = projectionItems(proj, t.starProjectionVars(planAfterComp))
-	}
-
-	// Detect aggregate functions among non-comprehension items. When present,
-	// wrap in EagerAggregation first, then Projection.
-	var plan LogicalPlan
-	groupBy, groupByExprs, aggs, hasAgg := detectAggregation(aggProj)
-	// openCypher allows ORDER BY to reference pre-projection variables
-	// that the RETURN itself does not output (e.g. `RETURN [p = (n)--() |
-	// p] AS isNew ORDER BY n.time`). Without a hidden passthrough the
-	// Sort runs against the post-projection row which has no `n` slot,
-	// the sort-key evaluator falls back to NULL, and rows order non-
-	// deterministically (Pattern2 [11] flaked between forward and reverse
-	// arrows because the time=10 vs time=20 ordering was effectively
-	// random). Append hidden projection items for any pre-projection
-	// variable referenced by ORDER BY but not already in items; the
-	// final ProduceResults below drops them again. Skipped when the
-	// projection contains aggregates (and, inside appendOrderByPassthrough,
-	// when it is DISTINCT): the sort keys of a collapsing projection read its
-	// columns instead ([orderByOverProjection], rmp #3314).
-	if !hasAgg {
-		items = appendOrderByPassthrough(items, proj, t.facts(planAfterComp).live, true)
-	}
-	if hasAgg {
-		plan = NewEagerAggregationWithExprs(groupBy, groupByExprs, aggs, planAfterComp)
-		// When the projection contains aggregates nested inside larger
-		// expressions (e.g. `$age + avg(x) - 1000`), rewrite those items so
-		// they reference the synthetic __agg_N columns the EagerAggregation
-		// emits. Pure bare-aggregate items are returned unchanged.
-		if rewritten := rewriteProjectionForAggregation(aggProj); rewritten != nil {
-			items = rewritten
-		}
-		plan = NewProjection(items, plan)
-	} else {
-		plan = NewProjection(items, planAfterComp)
-	}
-
-	// DISTINCT.
-	// DISTINCT → ORDER BY → SKIP → LIMIT, canonical openCypher order.
-	// applyProjectionTail builds the plan tree bottom-up in that order so
-	// the runtime evaluation matches the spec (e.g. SKIP reads from the
-	// ordered stream, not the pre-sort one). Sort+Limit fuse into Top only
-	// when no SKIP is present. After DISTINCT or aggregation the sort keys
-	// read the projected columns (rmp #3314).
-	tail := proj
-	if hasAgg || proj.Distinct {
-		tail = orderByOverProjection(tail)
 	}
 	plan = applyProjectionTail(plan, tail)
 

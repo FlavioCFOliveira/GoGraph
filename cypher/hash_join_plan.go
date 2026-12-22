@@ -297,39 +297,6 @@ func buildResidualFilter(
 	})
 }
 
-// joinKeyAbove returns the equality between the two arms of the plain Apply below sel:
-// what both joins that replace such a plan need. The Selection build asks for it
-// before it tries either.
-func (b *buildOpts) joinKeyAbove(sel *ir.Selection) (equiJoinKey, bool) {
-	apply, ok := sel.Child.(*ir.Apply)
-	if !ok || b == nil || sel.PredicateExpr == nil || !b.hashJoinEnabled && !b.indexNestedLoopEnabled {
-		return equiJoinKey{}, false
-	}
-	i, key := b.joinKey(splitConjuncts(sel.PredicateExpr), apply)
-	return key, i >= 0
-}
-
-// hasSeekableInner reports whether the inner side of the key is a property of the bare
-// label scan that is the inner arm of the Apply below sel, with a numeric index on it.
-// [tryBuildIndexNestedLoopJoin] declines every other key, but only after it has read
-// both arms.
-func (k *equiJoinKey) hasSeekableInner(sel *ir.Selection, idxMgr *index.Manager) bool {
-	apply, ok := sel.Child.(*ir.Apply)
-	if !ok || idxMgr == nil {
-		return false
-	}
-	innerVar, label, ok := scanLeafNodeVar(apply.Inner)
-	if !ok || label == "" {
-		return false
-	}
-	prop, ok := propertyKeyOf(k.innerKey, innerVar)
-	if !ok {
-		return false
-	}
-	_, ok = findBoundNumericBTree(idxMgr, label, prop)
-	return ok
-}
-
 // joinKey is [findEquiJoinKey] over the variables the two arms of apply bind. Which
 // conjunct is the key depends only on the variables the equalities mention, so only
 // those are looked up in the arms, through the build's [planIndex]; a predicate with
