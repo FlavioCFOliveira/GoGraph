@@ -177,7 +177,11 @@ type translator struct {
 	// predicate used for the cross-pattern no-repeat-relationship filter
 	// cannot address a list, so VLE clause rels are skipped by that filter.
 	clauseVLERels map[string]struct{}
-	anonCounter   int // monotonic counter for synthetic anonymous-node vars
+	// merges records the AST-derived read and write footprint of every MERGE
+	// operator this translator built, for the clause-isolation analysis of
+	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.
+	merges      map[LogicalPlan]*mergeFootprint
+	anonCounter int // monotonic counter for synthetic anonymous-node vars
 }
 
 // anonVarPrefix is the reserved prefix [translator.freshAnonVar] gives every
@@ -487,6 +491,10 @@ func sortByPos(s []orderedClause) {
 }
 
 func (t *translator) readingClause(rc ast.ReadingClause, child LogicalPlan) (LogicalPlan, error) {
+	if _, isReturn := rc.(*ast.Return); !isReturn {
+		// RETURN isolates itself in returnClause, which has other callers.
+		child = t.isolateReads(rc, child)
+	}
 	switch v := rc.(type) {
 	case *ast.Match:
 		return t.matchClause(v, child, false)
@@ -639,6 +647,7 @@ func (t *translator) withClause(w *ast.With, child LogicalPlan) (LogicalPlan, er
 }
 
 func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan, error) {
+	child = t.isolateReads(r, child)
 	proj := r.Projection
 
 	// Handle pattern comprehensions first: each comprehension item becomes a
@@ -729,11 +738,17 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (LogicalPlan, error) {
+	child = t.isolateWrites(uc, child)
 	switch v := uc.(type) {
 	case *ast.Create:
 		return t.createClause(v, child)
 	case *ast.Merge:
-		return t.mergeClause(v, child)
+		plan, err := t.mergeClause(v, child)
+		if err == nil {
+			bound := collectPlanVars(child)
+			t.recordMerge(plan, child, &mergeFootprint{reads: clauseReads(v, bound), writes: clauseWrites(v, bound)})
+		}
+		return plan, err
 	case *ast.Set:
 		return t.setClause(v, child)
 	case *ast.Remove:

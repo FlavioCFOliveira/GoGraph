@@ -134,6 +134,15 @@ func tryBuildHashJoin(
 	if !ok {
 		return nil, false, nil
 	}
+	// The inner arm of a plan whose outer arm writes must read only after every
+	// outer write: the translator places an Eager over such an outer arm (rmp
+	// #3732), and the nested loop re-initialises the inner arm per outer row,
+	// after that Eager has drained. The hash join initialises its build (inner)
+	// arm BEFORE its probe (outer) arm, so the build arm could snapshot the
+	// graph before the outer writes ran.
+	if ir.ContainsWrite(apply.Outer) {
+		return nil, false, nil
+	}
 	// A graph is required to evaluate property keys against node rows; the
 	// lpgNodeWalker carries it (the same requirement the Selection filter has).
 	lw, ok := walker.(*lpgNodeWalker)

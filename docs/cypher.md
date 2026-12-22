@@ -498,6 +498,16 @@ rows before emitting any output. The number of distinct groups is bounded by
 Write queries must be executed through `Engine.RunInTx` (or via an explicit
 Bolt transaction when using the server). Writes inside `Run` return an error.
 
+**Clause-at-a-time evaluation.** A statement is evaluated clause by clause: a
+reading clause sees the graph as the earlier updating clauses left it after all
+of their rows, and an updating clause never changes what an earlier reading
+clause matched. Over six nodes, `UNWIND range(1, 3) AS x MATCH () CREATE ()`
+therefore produces 18 rows and creates 18 nodes. Where a read and a write of one
+statement could otherwise observe each other, the planner inserts an `Eager`
+operator that materialises the rows between them; it appears in
+`Engine.Explain` and `Engine.ExplainLogical`. `Eager` is bounded by the row and
+byte caps of the other pipeline breakers (`exec.ErrEagerMemoryExceeded`).
+
 ### CREATE
 
 Creates one or more nodes or relationships.

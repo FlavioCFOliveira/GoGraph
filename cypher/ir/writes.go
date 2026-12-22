@@ -244,7 +244,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// surfacing as Merge1 [14]: `MATCH (a:A) DELETE a MERGE (a2:A)
 	// RETURN a2.num` returned the second :A node's num before the
 	// second row's DELETE completed.
-	if child != nil && ContainsDelete(child) {
+	if _, isolated := child.(*Eager); child != nil && !isolated && ContainsDelete(child) {
 		child = NewEager(child)
 	}
 	if child != nil {
