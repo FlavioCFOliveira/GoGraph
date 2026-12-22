@@ -225,6 +225,12 @@ type planFacts struct {
 	renamed  bool
 	// deletes reports a DELETE anywhere in the plan.
 	deletes bool
+	// nodes are variables in scope known to hold a node, and plain those known to hold
+	// no entity, not even inside a list or a map. A variable in neither, nor in rels,
+	// may hold anything.
+	nodes, plain nameView
+	// oneRow says that the plan emits at most one row for each run of it.
+	oneRow bool
 }
 
 // facts returns what is known of p, deriving it from p's children the first time.
@@ -272,6 +278,8 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.loose = f.loose.union(k.loose, f.loose)
 		f.checked = f.checked.union(k.checked, f.checked)
 		f.deletes = f.deletes || k.deletes
+		f.nodes = f.nodes.union(k.nodes, f.nodes)
+		f.plain = f.plain.union(k.plain, f.plain)
 	}
 
 	switch n := p.(type) {
@@ -280,6 +288,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.live = f.vars
 		f.rels = projectedRels(f.vars, first.rels)
 		f.loose, f.checked = projectedLoose(p, &first), nameView{}
+		f.nodes, f.plain = projectedKinds(p, &first)
 	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *Eager, *EntityCheck:
 		// One row out per row in: nothing is added to the child's scope.
 		f.live, f.vars, f.beyond = first.live, first.vars, first.beyond
@@ -333,15 +342,27 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		}
 		f.live = f.live.withOwn(f.vars)
 		switch e := p.(type) {
+		case *AllNodesScan:
+			f.nodes = f.nodes.with(e.NodeVar)
+		case *NodeByLabelScan:
+			f.nodes = f.nodes.with(e.NodeVar)
+		case *CreateNode:
+			f.nodes = f.nodes.with(e.NodeVar)
 		case *Expand:
 			f.rels = f.rels.with(e.RelVar)
+			f.nodes = f.nodes.with(e.ToVar)
 		case *OptionalExpand:
 			f.rels = f.rels.with(e.RelVar)
+			f.nodes = f.nodes.with(e.ToVar)
 		case *VarLengthExpand:
 			f.rels = f.rels.with(e.RelVar)
+			f.nodes = f.nodes.with(e.ToVar)
 			f.live = f.live.with(e.PathVar)
 		case *Unwind:
 			f.loose = f.loose.with(e.ElementVar)
+			if first.holdsNoEntity(e.ListExpr) {
+				f.plain = f.plain.with(e.ElementVar)
+			}
 		case *ProcedureCall:
 			f.loose = withAll(f.loose, e.YieldVars)
 		case *DeleteNode, *DeleteRelationship, *DetachDelete:
@@ -349,13 +370,93 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		}
 	}
 	deriveRowDistinct(f, p, &first, len(kids))
+	f.oneRow = oneRow(p, kids)
 	return f
+}
+
+// oneRow reports whether p emits at most one row, given the facts of its children.
+func oneRow(p LogicalPlan, kids []*planFacts) bool {
+	switch n := p.(type) {
+	case *Argument:
+		return true
+	case *EagerAggregation:
+		return len(n.GroupBy) == 0
+	case *Limit:
+		if n.CountExpr == nil && n.Count <= 1 {
+			return true
+		}
+	case *Selection, *Projection, *Sort, *Top, *Skip, *Distinct, *Eager, *EntityCheck, *NamedPath, *ProduceResults,
+		*CreateNode, *CreateRelationship, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels, *RemoveProperty,
+		*DeleteNode, *DeleteRelationship, *DetachDelete, *Foreach, *SemiApply, *AntiSemiApply, *RollUpApply:
+		// One row at most for each row of the first child.
+	default:
+		return false
+	}
+	return len(kids) == 0 || kids[0].oneRow
+}
+
+// projectedKinds returns the columns of a Projection or an EagerAggregation known to hold
+// a node and those known to hold no entity ([planFacts.nodes]).
+func projectedKinds(p LogicalPlan, child *planFacts) (nodes, plain nameView) {
+	add := func(name string, e ast.Expression) {
+		if v, ok := e.(*ast.Variable); ok && child.nodes.has(v.Name) {
+			nodes = nodes.with(name)
+		} else if child.holdsNoEntity(e) {
+			plain = plain.with(name)
+		}
+	}
+	switch n := p.(type) {
+	case *Projection:
+		for i := range n.Items {
+			add(n.Items[i].Name, n.Items[i].Expr)
+		}
+	case *EagerAggregation:
+		for i, name := range n.GroupBy {
+			if i < len(n.GroupByExprs) {
+				add(name, n.GroupByExprs[i])
+			}
+		}
+	}
+	return nodes, plain
+}
+
+// holdsNoEntity reports whether the value of e over the rows of f is known to hold no
+// node, relationship or path. A property never holds one, and neither does a parameter.
+func (f *planFacts) holdsNoEntity(e ast.Expression) bool {
+	all := func(es ...ast.Expression) bool {
+		return !slices.ContainsFunc(es, func(e ast.Expression) bool { return e != nil && !f.holdsNoEntity(e) })
+	}
+	switch n := e.(type) {
+	case *ast.Parameter, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral, *ast.NullLiteral:
+		return true
+	case *ast.Variable:
+		return f.plain.has(n.Name)
+	case *ast.Property:
+		if v, ok := n.Receiver.(*ast.Variable); ok && (f.nodes.has(v.Name) || f.rels.has(v.Name)) {
+			return true
+		}
+		return all(n.Receiver)
+	case *ast.SubscriptExpr:
+		return all(n.Expr)
+	case *ast.BinaryOp:
+		return all(n.Left, n.Right)
+	case *ast.UnaryOp:
+		return all(n.Operand)
+	case *ast.ListLiteral:
+		return all(n.Elements...)
+	case *ast.MapLiteral:
+		return all(n.Values...)
+	case *ast.FunctionInvocation:
+		return n.Builtin() != "" && all(n.Args...)
+	}
+	return false
 }
 
 // outerOnly gives f the scope of outer: the other side of the operator is private.
 func (f *planFacts) outerOnly(outer *planFacts) {
 	f.live, f.vars, f.beyond = outer.live, outer.vars, outer.beyond
 	f.loose, f.checked = outer.loose, outer.checked
+	f.nodes, f.plain = outer.nodes, outer.plain
 }
 
 // withAll returns v extended by names.
@@ -516,7 +617,8 @@ func (f *planFacts) rowDistinct() nameView {
 func (t *translator) argument(outer *planFacts, joined bool, tag uint32) *Argument {
 	scope := outer.live
 	a := &Argument{Variables: scope.slice(), Tag: tag}
-	f := &planFacts{live: scope, vars: scope.layer(), loose: outer.loose, checked: outer.checked}
+	f := &planFacts{live: scope, vars: scope.layer(), loose: outer.loose, checked: outer.checked,
+		nodes: outer.nodes, plain: outer.plain, oneRow: true}
 	if !joined {
 		f.live = scope.layer()
 	}

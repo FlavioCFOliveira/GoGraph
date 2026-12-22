@@ -135,10 +135,11 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
 	// Scope-accurate and deterministically ordered — see the doc comment.
 	arg := t.argument(t.facts(outer), false, outerArgTag)
+	defer t.enterPerRow()()
 
 	// EXISTS { pattern } — translate the pattern with the Argument as base.
 	if exists.Pattern != nil {
-		plan, err := t.matchPattern(exists.Pattern, arg, false)
+		plan, err := t.matchPattern(exists.Pattern, wherePredicate(exists.Where), arg, false)
 		if err != nil {
 			return nil, err
 		}

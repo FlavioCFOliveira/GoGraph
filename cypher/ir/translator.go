@@ -189,6 +189,9 @@ type translator struct {
 	// not take part unless the pattern names them again. [translator.enterClause]
 	// saves and restores both, so a nested pattern has its own scope.
 	clauseRels nameView
+	// perRow says that the plan under translation runs once for each row of another:
+	// the body of a subquery or a pattern comprehension ([translator.enterPerRow]).
+	perRow bool
 	// merges records the AST-derived read and write footprint of every MERGE
 	// operator this translator built, for the clause-isolation analysis of
 	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.
@@ -203,6 +206,8 @@ type translator struct {
 	pending  map[LogicalPlan]*writeSet
 	unstable map[LogicalPlan]*readAcc
 	counted  LogicalPlan
+	// inForeach is set while the body of a FOREACH is translated.
+	inForeach bool
 	// ctx stops the translation when it is done; checks counts the calls of
 	// [translator.stopped].
 	ctx    context.Context //nolint:containedctx // the translator lives for one call of FromASTContext
@@ -244,6 +249,7 @@ func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argT
 	// columns, drops the check of one that holds nodes ([EntityCheck]).
 	outer := viewOf(outerVars)
 	arg := t.argument(&planFacts{live: outer, loose: outer}, false, argTag)
+	defer t.enterPerRow()()
 	plan, err := t.subqueryBody(q, arg)
 	if err != nil {
 		return nil, err
@@ -541,6 +547,8 @@ func (t *translator) foreachClause(f *ast.Foreach, child LogicalPlan) (LogicalPl
 	tag := nextArgTag()
 	var inner LogicalPlan = t.argument(t.facts(child), false, tag)
 	inner = NewUnwindExpr(f.Expr.String(), f.Expr, f.Var, inner)
+	defer func(saved bool) { t.inForeach = saved }(t.inForeach)
+	t.inForeach = true
 	for _, uc := range f.Body {
 		var err error
 		inner, err = t.updatingClause(uc, inner)

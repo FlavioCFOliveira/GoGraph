@@ -42,6 +42,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
 - Inside a FOREACH, CREATE or MERGE of a lone node named as an outer variable is refused with
   `VariableAlreadyBound`, as outside it. CREATE wrote nothing, and MERGE worked (rmp #3887).
+- A number that a projection gives a name is refused at compile time with `VariableTypeConflict` where a
+  pattern uses that name as an entity (rmp #3896).
+- A pattern that runs once per row starts at its first bound node, so it no longer reads every
+  relationship of a type for each row (rmp #3890).
 - A clause of an `EXISTS`, `COUNT` or `COLLECT` subquery that binds the name of an outer variable again is
   refused with `VariableAlreadyBound`. The alias of its final RETURN may still repeat one (rmp #3882).
 - A procedure argument whose value does not match the declared kind raises `InvalidArgumentType`; only
@@ -68,6 +72,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Of two adjacent updating clauses that can touch the same entity, the first finishes for every row before
+  the second starts. They ran row by row, and the last row could undo the second (rmp #3893).
+- A named path of a MERGE with an unnamed node holds the elements of the MERGE, inside a FOREACH too, and
+  an unnamed element no longer disturbs the clauses after the MERGE (rmp #3894, #3895).
 - `percentileDisc()` returns the chosen element exactly: Integers above 2^53 are no longer rounded,
   and an Integer in a group with Floats stays an Integer (rmp #3784).
 - `lTrim()` and `rTrim()` remove the same Unicode whitespace as `trim()` (rmp #3785).

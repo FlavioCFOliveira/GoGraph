@@ -117,7 +117,7 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 	}
 	if hasAggregate(proj) {
 		agg, items := t.aggregate(rewritten, below)
-		return NewProjection(items, agg), items, tail, nil
+		return t.checkSortKeys(NewProjection(items, agg), tail), items, tail, nil
 	}
 	if len(items) == 0 {
 		items = projectionItems(proj, t.starProjectionVars(below))
@@ -129,7 +129,58 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 		items = appendWherePassthrough(items, where, live)
 	}
 	items, tail = appendOrderByPassthrough(items, tail, live, hoistKeys)
-	return NewProjection(items, below), items, tail, nil
+	return t.checkSortKeys(NewProjection(items, below), tail), items, tail, nil
+}
+
+// checkSortKeys returns plan under an [EntityCheck] of the columns that a pattern in a
+// sort key of proj names. The pattern would refuse a number itself, but a sort key whose
+// evaluation fails sorts as null, and a single row is not sorted at all (rmp #3896).
+func (t *translator) checkSortKeys(plan LogicalPlan, proj *ast.Projection) LogicalPlan {
+	var paths []*ast.PathPattern
+	for _, key := range proj.OrderBy {
+		if key != nil {
+			paths = append(paths, outerPatterns(key.Expr)...)
+		}
+	}
+	return t.checkEntities(plan, paths...)
+}
+
+// outerPatterns returns the path patterns of e whose variables, when bound outside e, are
+// those of the row. Left out are the patterns of a CALL { … }, whose scope is its own, and
+// those that name the variable of a comprehension or a reduce around them.
+func outerPatterns(e ast.Expression) []*ast.PathPattern {
+	locals := make(map[ast.Node][]string)
+	private := make(map[ast.Node]struct{})
+	bind := func(body ast.Expression, names ...string) {
+		for n := range ast.Walk(body) {
+			if pp, ok := n.(*ast.PathPattern); ok {
+				locals[pp] = append(locals[pp], names...)
+			}
+		}
+	}
+	var out []*ast.PathPattern
+	for n := range ast.Walk(e) {
+		switch v := n.(type) {
+		case *ast.CallSubquery:
+			for m := range ast.Walk(v) {
+				private[m] = struct{}{}
+			}
+		case *ast.ListComprehension:
+			bind(v.Predicate, v.Variable)
+			bind(v.Projection, v.Variable)
+		case *ast.ReduceExpr:
+			bind(v.Projection, v.AccVar, v.ElemVar)
+		case *ast.PathPattern:
+			_, skip := private[v]
+			for name := range mentionedNames(v) {
+				skip = skip || slices.Contains(locals[v], name)
+			}
+			if !skip {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
 }
 
 // hoistComprehensions is [translator.projectionsWithComprehensions] for the items of
@@ -175,6 +226,8 @@ func holdsComprehension(e ast.Expression) bool {
 //     (rmp #3844);
 //   - a pattern or subquery that reads an alias would read nothing, as
 //     [substVarRefs] leaves it untouched (rmp #3189);
+//   - a comprehension whose variable the source of an alias names too would have that
+//     variable renamed, which a pattern in the comprehension does not follow;
 //   - after DISTINCT a pattern or subquery binds a variable anew when the WITH
 //     dropped one of that name, and a non-deterministic call runs once per kept row,
 //     or is the column whose expression it repeats (rmp #3864);
@@ -186,7 +239,7 @@ func filterAboveWith(w *ast.With, hasAgg bool) bool {
 		return true
 	}
 	aliases := projectionAliases(proj)
-	if patternReadsAlias(pred, aliases) || proj.Distinct && (holdsPattern(pred) || holdsNonDeterministicCall(pred)) {
+	if patternReadsAlias(pred, aliases) || capturesLocal(pred, aliases) || proj.Distinct && (holdsPattern(pred) || holdsNonDeterministicCall(pred)) {
 		return true
 	}
 	maps.DeleteFunc(aliases, func(_ string, source ast.Expression) bool { return !holdsNonDeterministicCall(source) })
@@ -207,6 +260,35 @@ func holdsNonDeterministicCall(e ast.Expression) bool {
 	for n := range ast.Walk(e) {
 		if fn, ok := n.(*ast.FunctionInvocation); ok && IsNonDeterministicCall(fn) {
 			return true
+		}
+	}
+	return false
+}
+
+// capturesLocal reports whether a comprehension or a reduce in pred has a variable that a
+// pattern inside it names and that the source of an alias names as well.
+func capturesLocal(pred ast.Expression, aliases map[string]ast.Expression) bool {
+	captures := func(local string, body ...ast.Expression) bool {
+		if !slices.ContainsFunc(body, func(e ast.Expression) bool { return patternNames(e, local) }) {
+			return false
+		}
+		for _, source := range aliases {
+			if referencesOuterVar(source, func(name string) bool { return name == local }) {
+				return true
+			}
+		}
+		return false
+	}
+	for n := range ast.Walk(pred) {
+		switch v := n.(type) {
+		case *ast.ListComprehension:
+			if captures(v.Variable, v.Predicate, v.Projection) {
+				return true
+			}
+		case *ast.ReduceExpr:
+			if captures(v.AccVar, v.Projection) || captures(v.ElemVar, v.Projection) {
+				return true
+			}
 		}
 	}
 	return false
@@ -837,6 +919,34 @@ func (c columnSubst) without(locals map[string]struct{}) columnSubst {
 	return out
 }
 
+// withoutColumn returns the entries whose column is not name.
+func (c columnSubst) withoutColumn(name string) columnSubst {
+	out := make(columnSubst, len(c))
+	for h, bucket := range c {
+		for _, col := range bucket {
+			if col.name != name {
+				out[h] = append(out[h], col)
+			}
+		}
+	}
+	return out
+}
+
+// patternNames reports whether a pattern or a subquery in e names the variable name.
+func patternNames(e ast.Expression, name string) bool {
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			for m := range mentionedNames(n) {
+				if m == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // subst returns a copy of e in which every sub-expression that has a column
 // in c is replaced by a reference to it. Nodes are rebuilt only along a
 // path that holds a replacement.
@@ -1025,10 +1135,14 @@ func (c columnSubst) substMapProjection(n *ast.MapProjection) ast.Expression {
 // entry reading local is dropped. A column named local would be captured by
 // the local variable, so local is renamed to a synthetic name, which no user
 // variable can take ([IsSyntheticVar]); the caller renames its references in
-// the body with rename.
-func (c columnSubst) scoped(local string) (inner columnSubst, renamed string, rename map[string]ast.Expression) {
+// the body with rename. A pattern in body that names local cannot be renamed: local then
+// keeps its name, and the expressions of the column of that name are not replaced.
+func (c columnSubst) scoped(local string, body ...ast.Expression) (inner columnSubst, renamed string, rename map[string]ast.Expression) {
 	if local == "" {
 		return c, local, nil
+	}
+	if c.targets(local) && slices.ContainsFunc(body, func(e ast.Expression) bool { return patternNames(e, local) }) {
+		return c.without(map[string]struct{}{local: {}}).withoutColumn(local), local, nil
 	}
 	if c.targets(local) {
 		fresh := anonVarPrefix + "order_by_" + local
@@ -1042,7 +1156,7 @@ func (c columnSubst) scoped(local string) (inner columnSubst, renamed string, re
 // list comprehension.
 func (c columnSubst) substListComprehension(n *ast.ListComprehension) ast.Expression {
 	src := c.subst(n.Source)
-	inner, local, rename := c.scoped(n.Variable)
+	inner, local, rename := c.scoped(n.Variable, n.Predicate, n.Projection)
 	pred, proj := n.Predicate, n.Projection
 	if rename != nil {
 		pred, proj = substVarRefs(pred, rename), substVarRefs(proj, rename)
@@ -1059,8 +1173,8 @@ func (c columnSubst) substListComprehension(n *ast.ListComprehension) ast.Expres
 // substReduce is the *ast.ReduceExpr case of [columnSubst.subst].
 func (c columnSubst) substReduce(n *ast.ReduceExpr) ast.Expression {
 	init, src := c.subst(n.Init), c.subst(n.Source)
-	inner, acc, renameAcc := c.scoped(n.AccVar)
-	inner, elem, renameElem := inner.scoped(n.ElemVar)
+	inner, acc, renameAcc := c.scoped(n.AccVar, n.Projection)
+	inner, elem, renameElem := inner.scoped(n.ElemVar, n.Projection)
 	proj := n.Projection
 	if renameAcc != nil {
 		proj = substVarRefs(proj, renameAcc)

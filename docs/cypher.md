@@ -268,9 +268,6 @@ refused at compile time.
 | Reading clauses without a `RETURN` | `EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
 | A full query with a `RETURN` | `EXISTS { MATCH (n)-[:KNOWS]->(m) RETURN m }` |
 
-The variables of the outer query are visible in every clause of the body, also after a `WITH`, and
-cannot be bound again in it.
-
 The `RETURN` is optional because the openCypher grammar makes the trailing
 result statement optional. A body may chain several reading clauses
 (`MATCH`, `UNWIND`, `CALL`), and an inner `WHERE` is applied in every form:
@@ -1224,9 +1221,6 @@ A procedure resolves identically on every entry point — `Run`, `RunAny`,
 `CALL db.*`, such as `CALL db.labels() YIELD label CREATE (:Marker {l: label})`,
 is planned and executed like any other. This also means the routing decision
 `RunAny` makes on your behalf can never change whether a procedure is found.
-
-An argument may be any expression. Its value must have the kind the procedure declares; an INTEGER is
-accepted for a FLOAT, and null for any kind.
 
 ### db.indexes()
 

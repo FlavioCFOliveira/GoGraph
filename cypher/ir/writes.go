@@ -189,6 +189,28 @@ func (t *translator) ensureNodeVar(np *ast.NodePattern) string {
 	return name
 }
 
+// nameElements names every node and relationship of a MERGE pattern that has no name.
+// The operators of a MERGE put a column in the row for each element, and a column
+// without a name is one no later clause leaves free: a pattern after `MERGE ()` took it
+// for its own (rmp #3895), and a path over it began at the row's first column (rmp
+// #3894). The names come from [translator.freshAnonVar], as those of every other clause,
+// so none repeats in the statement. pp is written to, on the terms of
+// [translator.ensureNodeVar].
+func (t *translator) nameElements(pp *ast.PathPattern) {
+	if pp == nil {
+		return
+	}
+	for el := pp.Head; el != nil; el = el.Next {
+		if el.Node != nil {
+			t.ensureNodeVar(el.Node)
+		}
+		if el.Relationship != nil && el.Relationship.Variable == nil {
+			name := t.freshAnonVar()
+			el.Relationship.Variable = &name
+		}
+	}
+}
+
 // createNode emits a CreateNode operator for the given NodePattern, unless the
 // variable is already bound in scope (in which case the pattern is a
 // re-reference and the child plan is returned unchanged). Anonymous nodes
@@ -280,6 +302,8 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 		child = NewEager(child)
 	}
 	child = t.checkEntities(child, m.Pattern)
+	text := m.Pattern.String()
+	t.nameElements(m.Pattern)
 	if child != nil {
 		if r, ok := mergeSingleHopRel(m.Pattern); ok {
 			outer := t.facts(child).live
@@ -369,7 +393,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	}
 	var plan LogicalPlan
 	{
-		mergeOp := NewMerge(m.Pattern.String(), onCreate, onMatch, boundVars, child)
+		mergeOp := NewMerge(text, onCreate, onMatch, boundVars, child)
 		// Surface the first node pattern's property-map AST so the physical
 		// builder can install a per-row PropsEvalFn when the map contains
 		// non-literal expressions (variable references, property accesses).

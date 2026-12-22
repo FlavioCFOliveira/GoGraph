@@ -774,9 +774,9 @@ func isVarRef(e ast.Expression, name string) bool {
 //
 // Recognised types: "node", "relationship", "path", "map" (literal map
 // expression, supports property access at runtime), "list", "scalar"
-// (string / int / float / bool — no property access), "value" (general
-// non-graph literal — used by [conflictsWith] as a catch-all that does
-// not conflict with anything), and "any" (unknown). A variable has the type
+// (string / int / float / bool — no property access), "value" (some value that is no
+// graph element: an operation, a stored property, the result of a function), and
+// "any" (unknown, which conflicts with nothing: the value may be an entity). A variable has the type
 // it has in the current scope: `WITH r` and `WITH r AS s` project the same value. A
 // variable-length relationship variable is projected as the list it holds.
 func (a *analyser) inferProjectedType(e ast.Expression) string {
@@ -790,15 +790,73 @@ func (a *analyser) inferProjectedType(e ast.Expression) string {
 		}
 	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral:
 		return "scalar"
-	case *ast.ListLiteral:
+	case *ast.ListLiteral, *ast.ListComprehension, *ast.PatternComprehension:
 		return "list"
-	case *ast.MapLiteral:
+	case *ast.MapLiteral, *ast.MapProjection:
 		return "map"
+	case *ast.BinaryOp, *ast.UnaryOp, *ast.LabelPredicate, *ast.SliceExpr, *ast.PathPattern,
+		*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		return "value"
+	case *ast.Property:
+		// An entity stores no entity, and neither does a temporal or a point; a map may.
+		switch a.inferProjectedType(e.Receiver) {
+		case "node", "relationship", "value":
+			return "value"
+		}
+	case *ast.CaseExpression:
+		results := make([]ast.Expression, 0, len(e.Alternatives)+1)
+		for _, alt := range e.Alternatives {
+			results = append(results, alt.Consequent)
+		}
+		return a.plainType(append(results, e.ElseExpr)...)
+	case *ast.FunctionInvocation:
+		return a.resultType(e)
 	case *ast.NullLiteral:
 		// NULL is a wildcard; do not constrain downstream pattern use.
 		return "any"
 	}
 	return "any"
+}
+
+// resultType returns the static type of the result of the call fn, in the terms of
+// [analyser.inferProjectedType]. It is "any" for a function of the host and for one that
+// may give back an entity it was given.
+func (a *analyser) resultType(fn *ast.FunctionInvocation) string {
+	switch fn.Builtin() {
+	case "collect":
+		return "list"
+	case "startnode", "endnode":
+		return "node"
+	case "min", "max", "coalesce":
+		return a.plainType(fn.Args...)
+	case "count", "sum", "avg", "stdev", "stdevp", "percentilecont", "percentiledisc",
+		"all", "any", "none", "single", "exists",
+		"id", "elementid", "type", "labels", "keys", "size", "length",
+		"abs", "ceil", "floor", "round", "sign", "sqrt", "exp", "log", "log10", "e", "pi", "rand",
+		"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "degrees", "radians",
+		"toboolean", "tofloat", "tointeger", "tostring",
+		"tolower", "toupper", "trim", "ltrim", "rtrim", "left", "right", "replace", "split", "substring",
+		"date", "datetime", "localdatetime", "time", "localtime", "duration", "timestamp",
+		"point", "distance", "randomuuid", "range":
+		return "value"
+	}
+	return "any"
+}
+
+// plainType returns "value" when none of es, nulls aside, can be a graph element, and
+// "any" otherwise.
+func (a *analyser) plainType(es ...ast.Expression) string {
+	typ := "any"
+	for _, e := range es {
+		if _, isNull := e.(*ast.NullLiteral); e == nil || isNull {
+			continue
+		}
+		if !isPlainValue(a.inferProjectedType(e)) {
+			return "any"
+		}
+		typ = "value"
+	}
+	return typ
 }
 
 // checkWithItemNamed reports a WITH item without a name. openCypher 9 §5.1.2: every

@@ -36,7 +36,12 @@ package ir
 //     for a WITH, RETURN or UNWIND the footprint includes the property, label
 //     and whole-entity reads of its expressions, ORDER BY and aggregation
 //     arguments included, unless the row reads only the entity it wrote
-//     ([translator.projectionReadsAfterWrites], rmp #3738).
+//     ([translator.projectionReadsAfterWrites], rmp #3738);
+//   - before an updating clause, when an earlier one can write what it reads or
+//     writes on another row ([translator.updatesMeet], rmp #3893). CIP2015-10-27: a
+//     clause sees the graph as the one before it left it, so of two clauses that set
+//     one property the later one wins, whatever the rows. The body of a FOREACH is
+//     run for one element after the other, and its clauses are not separated so.
 //
 // Stable means "initialised once, and snapshotting at Init": the operators on
 // the plan's leftmost spine — the leaf scan or seek, Expand and VarLengthExpand
@@ -154,6 +159,71 @@ type writeSet struct {
 	// unknownTarget reports a property, label or delete write whose target is
 	// not a plain variable.
 	unknownTarget bool
+
+	// What follows says which variable each write goes through, for the comparison of
+	// two updating clauses ([writeSet.meets]); "" is an entity without a variable.
+	//
+	// by holds the variables written for each key: propKey and labelKey, anyPropKey for
+	// a write of any property. ends are the bound ends of created relationships, and
+	// removed the deleted variables. lost says that the names are not, or no longer,
+	// those of the scope the later clause reads them in.
+	by            map[string]map[string]struct{}
+	ends, removed map[string]struct{}
+	lost          bool
+}
+
+const anyPropKey = "."
+
+func propKey(name string) string  { return "." + name }
+func labelKey(name string) string { return ":" + name }
+
+func addName(to *map[string]struct{}, name string) {
+	if *to == nil {
+		*to = map[string]struct{}{}
+	}
+	(*to)[name] = struct{}{}
+}
+
+// through records a write of key through the variable target.
+func (w *writeSet) through(target, key string) {
+	if w.by == nil {
+		w.by = map[string]map[string]struct{}{}
+	}
+	names := w.by[key]
+	addName(&names, target)
+	w.by[key] = names
+}
+
+// throughLabels is [writeSet.through] for every label of labels.
+func (w *writeSet) throughLabels(target string, labels []string) {
+	for _, l := range labels {
+		w.through(target, labelKey(l))
+	}
+}
+
+// unname turns the writes through the variable name into writes through none: what it
+// holds is not what the scope around holds under the name.
+func (w *writeSet) unname(name string) {
+	for _, names := range w.by {
+		if _, ok := names[name]; ok {
+			delete(names, name)
+			names[""] = struct{}{}
+		}
+	}
+	for _, names := range []map[string]struct{}{w.ends, w.removed} {
+		if _, ok := names[name]; ok {
+			delete(names, name)
+			names[""] = struct{}{}
+		}
+	}
+}
+
+// targetName returns the variable e is, or "".
+func targetName(e ast.Expression) string {
+	if v, ok := e.(*ast.Variable); ok {
+		return v.Name
+	}
+	return ""
 }
 
 func (w *writeSet) empty() bool {
@@ -202,6 +272,18 @@ func (w *writeSet) merge(o *writeSet) {
 	w.anyProp = w.anyProp || o.anyProp
 	w.deletes = w.deletes || o.deletes
 	w.unknownTarget = w.unknownTarget || o.unknownTarget
+	w.lost = w.lost || o.lost
+	for key, names := range o.by {
+		for name := range names {
+			w.through(name, key)
+		}
+	}
+	for name := range o.ends {
+		addName(&w.ends, name)
+	}
+	for name := range o.removed {
+		addName(&w.removed, name)
+	}
 	w.nodes.merge(&o.nodes)
 	for typ := range o.rels {
 		w.addRel(typ)
@@ -314,10 +396,212 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 			return NewEager(child)
 		}
 	}
-	if w := clauseWrites(uc, bound); t.writeAfterReads(&w, child) {
+	w := clauseWrites(uc, bound)
+	if t.writeAfterReads(&w, child) || !t.inForeach && t.updatesMeet(uc, &w, child) {
 		return NewEager(child)
 	}
 	return child
+}
+
+// updatesMeet reports whether the updating clause uc, which writes w, can read or write
+// on one row what a pending write of child writes on a later one. Run row by row, the
+// earlier clause would then undo the later one, or not be seen by it (rmp #3893).
+func (t *translator) updatesMeet(uc ast.UpdatingClause, w *writeSet, child LogicalPlan) bool {
+	f := t.facts(child)
+	if f.oneRow {
+		return false
+	}
+	pending := t.pendingOf(child)
+	if pending.empty() {
+		return false
+	}
+	_, isSet := uc.(*ast.Set)
+	_, isRemove := uc.(*ast.Remove)
+	if pending.meets(w, f, isSet || isRemove) {
+		return true
+	}
+	if _, isMerge := uc.(*ast.Merge); isMerge {
+		return false // its reads are those of its search, compared above
+	}
+	var r readSet
+	updateReads(uc, f.live, f.plain.has, &r)
+	if !conflicts(&r, pending) {
+		return false
+	}
+	// A row that reads only the entity that it alone writes reads it after writing it.
+	distinct := f.rowDistinct()
+	if pending.lost || distinct.empty() || !pending.onlyThrough(distinct) {
+		return true
+	}
+	r = readSet{}
+	updateReads(uc, f.live, func(name string) bool { return distinct.has(name) || f.plain.has(name) }, &r)
+	return conflicts(&r, pending)
+}
+
+// onlyThrough reports whether every property, label and delete write goes through a
+// variable of vars.
+func (w *writeSet) onlyThrough(vars nameView) bool {
+	if w.all {
+		return false
+	}
+	for _, names := range w.by {
+		if !allIn(names, vars) {
+			return false
+		}
+	}
+	return allIn(w.removed, vars)
+}
+
+func allIn(names map[string]struct{}, vars nameView) bool {
+	for name := range names {
+		if !vars.has(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// meets reports whether a write of w and a write of the later clause u can touch one
+// entity on different rows and give another graph in another order. f holds the facts of
+// the plan between the two. always says that u writes all its keys on every row: the last
+// row of an entity then ends with the write of u if both go through the same variable.
+func (w *writeSet) meets(u *writeSet, f *planFacts, always bool) bool {
+	if w.all || u.all {
+		return true
+	}
+	distinct := f.rowDistinct()
+	// An entity one of them deletes and the other writes or connects.
+	if w.deletes && (len(u.by) > 0 || len(u.ends) > 0) || u.deletes && (len(w.by) > 0 || len(w.ends) > 0) {
+		alone := !w.lost && w.onlyThrough(distinct) && u.onlyThrough(distinct) && allIn(w.ends, distinct) && allIn(u.ends, distinct)
+		// Deleting a relationship leaves the nodes, whose properties and other
+		// relationships are what is written.
+		apart := w.deletes != u.deletes && !w.lost && allIn(w.removed, f.rels) && allIn(u.removed, f.rels) &&
+			w.onlyNodes(f) && u.onlyNodes(f)
+		if !alone && !apart {
+			return true
+		}
+	}
+	meet := func(a, b string, always bool) bool {
+		switch {
+		case w.lost || a == "" || b == "":
+			return true
+		case a == b:
+			return !always && !distinct.has(a)
+		}
+		return !(distinct.has(a) && distinct.has(b) ||
+			f.nodes.has(a) && f.rels.has(b) || f.rels.has(a) && f.nodes.has(b))
+	}
+	pairs := func(as, bs map[string]struct{}, always bool) bool {
+		for a := range as {
+			for b := range bs {
+				if meet(a, b, always) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for key, names := range u.by {
+		if key == anyPropKey {
+			for earlier, as := range w.by {
+				if earlier[0] == '.' && pairs(as, names, false) {
+					return true
+				}
+			}
+			continue
+		}
+		if pairs(w.by[key], names, always) || key[0] == '.' && pairs(w.by[anyPropKey], names, always) {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyNodes reports whether every property and label write goes through a variable
+// known to hold a node.
+func (w *writeSet) onlyNodes(f *planFacts) bool {
+	for _, names := range w.by {
+		if !allIn(names, f.nodes) {
+			return false
+		}
+	}
+	return true
+}
+
+// updateReads accumulates into r what the expressions of the updating clause uc read,
+// but for the variables exempt accepts. The target of a write is not read.
+func updateReads(uc ast.Node, bound nameView, exempt func(string) bool, r *readSet) {
+	read := func(e ast.Expression) {
+		if e == nil {
+			return
+		}
+		expressionReads(e, bound, exempt, r)
+		for n := range ast.Walk(e) {
+			switch n.(type) {
+			case *ast.PathPattern, *ast.PatternComprehension,
+				*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+				collectReads(n, bound, r)
+			}
+		}
+	}
+	// target reads what an expression that names an entity to write computes.
+	target := func(e ast.Expression) {
+		if _, ok := e.(*ast.Variable); !ok {
+			read(e)
+		}
+	}
+	property := func(e ast.Expression) {
+		switch n := e.(type) {
+		case *ast.Property:
+			target(n.Receiver)
+		case *ast.SubscriptExpr:
+			target(n.Expr)
+			read(n.Index)
+		default:
+			target(e)
+		}
+	}
+	switch x := uc.(type) {
+	case *ast.Set:
+		for _, it := range x.Items {
+			property(it.Target)
+			read(it.Value)
+		}
+	case *ast.Remove:
+		for _, it := range x.Items {
+			property(it.Target)
+		}
+	case *ast.Delete:
+		for _, e := range x.Expressions {
+			target(e)
+		}
+	case *ast.DetachDelete:
+		for _, e := range x.Expressions {
+			target(e)
+		}
+	case *ast.Create:
+		if x.Pattern == nil {
+			return
+		}
+		for _, pp := range x.Pattern.Paths {
+			for el := pp.Head; el != nil; el = el.Next {
+				if el.Node != nil {
+					read(el.Node.Properties)
+				}
+				if el.Relationship != nil {
+					read(el.Relationship.Properties)
+				}
+			}
+		}
+	case *ast.Merge:
+		collectReads(x, bound, r)
+	case *ast.Foreach:
+		read(x.Expr)
+		inner := bound.layer().with(x.Var)
+		for _, b := range x.Body {
+			updateReads(b, inner, func(name string) bool { return name != x.Var && exempt(name) }, r)
+		}
+	}
 }
 
 // isolateReads returns child, or child under an [Eager], so that the reading
@@ -335,7 +619,9 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 		return NewEager(child)
 	}
 	if cs, ok := rc.(*ast.CallSubquery); ok {
-		if w := subqueryWrites(cs, bound); t.writeAfterReads(&w, child) {
+		w := subqueryWrites(cs, bound)
+		// The names of the body are its own.
+		if f := t.facts(child); t.writeAfterReads(&w, child) || !f.oneRow && w.touches() && t.pendingOf(child).meetsUnnamed(&w, f) {
 			return NewEager(child)
 		}
 	}
@@ -408,47 +694,7 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 		}
 		return reads
 	}
-	receivers := map[*ast.Variable]struct{}{}
-	visit := func(e ast.Expression) {
-		if e == nil {
-			return
-		}
-		for n := range ast.Walk(e) {
-			switch x := n.(type) {
-			case *ast.Property:
-				if v, ok := x.Receiver.(*ast.Variable); ok {
-					receivers[v] = struct{}{}
-				}
-			case *ast.LabelPredicate:
-				if v, ok := x.Receiver.(*ast.Variable); ok {
-					receivers[v] = struct{}{}
-				}
-			case *ast.FunctionInvocation:
-				if _, ok := identityFuncs[x.Builtin()]; ok && len(x.Args) == 1 {
-					if v, ok := x.Args[0].(*ast.Variable); ok {
-						receivers[v] = struct{}{}
-					}
-				}
-			}
-			if recv := readReceiver(n); recv != nil {
-				nodeReads(n, nameView{}, route(recv))
-			}
-		}
-		for n := range ast.Walk(e) {
-			v, ok := n.(*ast.Variable)
-			if !ok {
-				continue
-			}
-			if _, isRecv := receivers[v]; isRecv {
-				continue
-			}
-			if bound.has(v.Name) {
-				r := route(v)
-				r.anyProp = true
-				r.anyLabel = true
-			}
-		}
-	}
+	visit := func(e ast.Expression) { expressionReads(e, bound, exempt.has, reads) }
 	var proj *ast.Projection
 	switch x := c.(type) {
 	case *ast.With:
@@ -483,6 +729,57 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 	}
 	visit(proj.Skip)
 	visit(proj.Limit)
+}
+
+// expressionReads accumulates into reads the property, label and whole-entity reads of e
+// ([entityReads]), but for those of a variable exempt accepts.
+func expressionReads(e ast.Expression, bound nameView, exempt func(string) bool, reads *readSet) {
+	if e == nil {
+		return
+	}
+	var discard readSet
+	route := func(recv ast.Expression) *readSet {
+		if v, ok := recv.(*ast.Variable); ok && exempt(v.Name) {
+			return &discard
+		}
+		return reads
+	}
+	receivers := map[*ast.Variable]struct{}{}
+	for n := range ast.Walk(e) {
+		switch x := n.(type) {
+		case *ast.Property:
+			if v, ok := x.Receiver.(*ast.Variable); ok {
+				receivers[v] = struct{}{}
+			}
+		case *ast.LabelPredicate:
+			if v, ok := x.Receiver.(*ast.Variable); ok {
+				receivers[v] = struct{}{}
+			}
+		case *ast.FunctionInvocation:
+			if _, ok := identityFuncs[x.Builtin()]; ok && len(x.Args) == 1 {
+				if v, ok := x.Args[0].(*ast.Variable); ok {
+					receivers[v] = struct{}{}
+				}
+			}
+		}
+		if recv := readReceiver(n); recv != nil {
+			nodeReads(n, nameView{}, route(recv))
+		}
+	}
+	for n := range ast.Walk(e) {
+		v, ok := n.(*ast.Variable)
+		if !ok {
+			continue
+		}
+		if _, isRecv := receivers[v]; isRecv {
+			continue
+		}
+		if bound.has(v.Name) {
+			r := route(v)
+			r.anyProp = true
+			r.anyLabel = true
+		}
+	}
 }
 
 // readAfterWrites reports whether r conflicts with a write of child that no
@@ -549,18 +846,32 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 		w.nodes.add(n.Labels)
 	case *CreateRelationship:
 		w.addRel(n.RelType)
+		addName(&w.ends, n.StartVar)
+		addName(&w.ends, n.EndVar)
 	case *SetProperty:
 		w.addProp(n.PropertyKey)
+		w.through(n.EntityVar, propKey(n.PropertyKey))
 	case *RemoveProperty:
 		w.addProp(n.PropertyKey)
+		w.through(n.EntityVar, propKey(n.PropertyKey))
 	case *SetAllProperties:
 		w.anyProp = true
+		w.through(n.EntityVar, anyPropKey)
 	case *SetLabels:
 		w.addLabels(n.Labels)
+		w.throughLabels(n.NodeVar, n.Labels)
 	case *RemoveLabels:
 		w.addLabels(n.Labels)
-	case *DeleteNode, *DeleteRelationship, *DetachDelete:
+		w.throughLabels(n.NodeVar, n.Labels)
+	case *DeleteNode:
 		w.deletes = true
+		addName(&w.removed, targetName(n.TargetExpr))
+	case *DetachDelete:
+		w.deletes = true
+		addName(&w.removed, targetName(n.TargetExpr))
+	case *DeleteRelationship:
+		w.deletes = true
+		addName(&w.removed, n.RelVar)
 	case *Merge, *MergePattern, *MergeRelationship:
 		if fp, ok := t.merges[p]; ok {
 			w.merge(&fp.writes)
@@ -598,6 +909,43 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 			t.pendingWrites(c, spine, w)
 		}
 	}
+	if pj, ok := p.(*Projection); !spine && w.touches() || ok && !w.keptBy(pj) {
+		// An inner arm has names of its own, and a projection may give one that w
+		// holds to something else.
+		w.lost = true
+	}
+}
+
+// touches reports whether w writes or deletes through a variable.
+func (w *writeSet) touches() bool { return len(w.by) > 0 || len(w.ends) > 0 || len(w.removed) > 0 }
+
+// keptBy reports whether every variable w names is a column of p under its own name.
+func (w *writeSet) keptBy(p *Projection) bool {
+	if !w.touches() {
+		return true
+	}
+	kept := func(names map[string]struct{}) bool {
+		for name := range names {
+			if !slices.ContainsFunc(p.Items, func(it ProjectionItem) bool { return it.Name == name && targetName(it.Expr) == name }) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, names := range w.by {
+		if !kept(names) {
+			return false
+		}
+	}
+	return kept(w.ends) && kept(w.removed)
+}
+
+// meetsUnnamed is [writeSet.meets] for a later clause whose names are not those of f.
+func (w *writeSet) meetsUnnamed(u *writeSet, f *planFacts) bool {
+	saved := w.lost
+	w.lost = true
+	defer func() { w.lost = saved }()
+	return w.meets(u, f, false)
 }
 
 // readAcc accumulates the unstable reads of a plan.
@@ -1083,6 +1431,7 @@ func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
 		for _, it := range x.Items {
 			if len(it.Labels) > 0 {
 				w.addLabels(it.Labels)
+				w.throughLabels(targetName(it.Target), it.Labels)
 				w.addTarget(it.Target)
 				continue
 			}
@@ -1092,17 +1441,22 @@ func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
 		w.deletes = true
 		for _, e := range x.Expressions {
 			w.addTarget(e)
+			addName(&w.removed, targetName(e))
 		}
 	case *ast.DetachDelete:
 		w.deletes = true
 		for _, e := range x.Expressions {
 			w.addTarget(e)
+			addName(&w.removed, targetName(e))
 		}
 	case *ast.Foreach:
 		inner := bound.layer().with(x.Var)
+		var body writeSet
 		for _, b := range x.Body {
-			addClauseWrites(b, inner, w)
+			addClauseWrites(b, inner, &body)
 		}
+		body.unname(x.Var)
+		w.merge(&body)
 	case *ast.CallSubquery:
 		sw := subqueryWrites(x, bound)
 		w.merge(&sw)
@@ -1145,6 +1499,9 @@ func addCreatedPath(pp *ast.PathPattern, bound nameView, w *writeSet) {
 		if np := el.Node; np != nil {
 			if np.Variable != nil {
 				if bound.has(*np.Variable) {
+					if pp.Head.Next != nil {
+						addName(&w.ends, *np.Variable)
+					}
 					continue
 				}
 			}
@@ -1157,12 +1514,14 @@ func addSetItems(items []*ast.SetItem, w *writeSet) {
 	for _, it := range items {
 		if len(it.Labels) > 0 {
 			w.addLabels(it.Labels)
+			w.throughLabels(targetName(it.Target), it.Labels)
 			w.addTarget(it.Target)
 			continue
 		}
 		if v, ok := it.Target.(*ast.Variable); ok {
 			// SET n = map / SET n += map: any key.
 			w.anyProp = true
+			w.through(v.Name, anyPropKey)
 			w.addTarget(v)
 			continue
 		}
@@ -1174,9 +1533,15 @@ func addSetItems(items []*ast.SetItem, w *writeSet) {
 func addPropertyTarget(target ast.Expression, w *writeSet) {
 	if p, ok := target.(*ast.Property); ok {
 		w.addProp(p.Key)
+		w.through(targetName(p.Receiver), propKey(p.Key))
 		w.addTarget(p.Receiver)
 		return
 	}
+	name := ""
+	if s, ok := target.(*ast.SubscriptExpr); ok {
+		name = targetName(s.Expr) // SET n[key] = value
+	}
+	w.through(name, anyPropKey)
 	w.anyProp = true
 	w.unknownTarget = true
 }

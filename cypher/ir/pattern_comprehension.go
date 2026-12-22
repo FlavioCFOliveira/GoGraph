@@ -67,7 +67,9 @@ func (t *translator) translatePatternComprehension(
 		}
 		pat := &ast.Pattern{Paths: []*ast.PathPattern{pp}}
 		var err error
-		inner, err = t.matchPattern(pat, arg, false)
+		leave := t.enterPerRow()
+		inner, err = t.matchPattern(pat, pc.Predicate, arg, false)
+		leave()
 		if err != nil {
 			return nil, err
 		}

@@ -54,16 +54,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 )
 
 // issuedIDs is the number of node ids g's store has ever handed out, fresh
@@ -121,6 +122,24 @@ func runExpectFailure(ctx context.Context, t *testing.T, eng *cypher.Engine, q s
 	return err
 }
 
+// runExpectEntityRefused runs q, which sets a node as a property value after it created
+// nodes, and requires the refusal of that value. Any other error means that the
+// statement failed for a reason that is not its own (rmp #3899).
+func runExpectEntityRefused(ctx context.Context, t *testing.T, eng *cypher.Engine, q string) {
+	t.Helper()
+	if err := runExpectFailure(ctx, t, eng, q); !errors.Is(err, exec.ErrEntityPropertyValue) {
+		t.Fatalf("%s: failed with %v, want %v", q, err, exec.ErrEntityPropertyValue)
+	}
+}
+
+// nodeIDsByKey returns the id of every node of g's newest committed state, by key.
+func nodeIDsByKey(t *testing.T, g *lpg.Graph[string, float64]) map[string]graph.NodeID {
+	t.Helper()
+	ids := map[string]graph.NodeID{}
+	lpgtest.Project(t, g).Walk(func(id graph.NodeID, k string) bool { ids[k] = id; return true })
+	return ids
+}
+
 // countNodes3119 returns count(n) over the whole graph as the engine sees it.
 func countNodes3119(t *testing.T, eng *cypher.Engine) int64 {
 	t.Helper()
@@ -158,12 +177,20 @@ func abortReleaseWirings(t *testing.T, f func(t *testing.T, eng *cypher.Engine, 
 // nodes through CREATE and through MERGE and requires: no key the statements
 // minted resolves, the committed graph is intact, and a later creation
 // succeeds.
+//
+// That the statements created nodes is read from the node-id allocator, not from the
+// key sequence. An undo stream takes 1024 values of the sequence at a time (D599) and
+// the next transaction on the stream continues them, so statements that run on the
+// stream of the seeds mint their keys without moving the sequence: by design, and one
+// run in 64 with the default 256 streams (rmp #3899). For the same reason their keys
+// may lie below any value of the sequence read here, so the keys of the graph are
+// compared as a whole.
 func TestAbortedStatementMintedKeysAreReleased_3119(t *testing.T) {
 	t.Parallel()
 	abortReleaseWirings(t, func(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64]) {
 		ctx := context.Background()
 		mustRun3119(t, eng, `CREATE (:Seed {k: 1}), (:Seed {k: 2})`, nil)
-		seq0 := g.KeySequence().Load()
+		seeds := nodeIDsByKey(t, g)
 		issued0 := issuedIDs(t, g)
 		for _, q := range []string{
 			// Setting a node as a property value is refused (InvalidPropertyType)
@@ -172,28 +199,13 @@ func TestAbortedStatementMintedKeysAreReleased_3119(t *testing.T) {
 			`MERGE (n:Mx {k: 7}) WITH n MATCH (s:Seed {k: 2}) SET s.bad = n`,
 			`CREATE (a:T)-[:R]->(b:T) WITH a MATCH (s:Seed {k: 1}) SET s.bad = a`,
 		} {
-			if err := runExpectFailure(ctx, t, eng, q); err == nil {
-				t.Fatalf("%s did not fail", q)
-			}
-		}
-		seq1 := g.KeySequence().Load()
-		if seq1 <= seq0 {
-			t.Fatal("setup: the failed statements minted no key")
+			runExpectEntityRefused(ctx, t, eng, q)
 		}
 		if drawn := issuedIDs(t, g) - issued0; drawn < 43 {
 			t.Fatalf("the failed statements drew %d ids, want at least 43", drawn)
 		}
-		proj := lpgtest.Project(t, g)
-		for v := seq0 + 1; v <= seq1; v++ {
-			hex := strconv.FormatUint(v, 16)
-			for _, k := range []string{synthkey.Prefix + hex, synthkey.Prefix + synthkey.MergeInfix + hex} {
-				if id, ok := proj.Lookup(k); ok {
-					t.Fatalf("minted key %q of a failed statement still resolves to %d", k, id)
-				}
-			}
-		}
-		if got := proj.Len(); got != 2 {
-			t.Fatalf("graph holds %d keyed nodes, want the 2 seeds", got)
+		if got := nodeIDsByKey(t, g); len(got) != 2 || !maps.Equal(got, seeds) {
+			t.Fatalf("the graph holds the keys %v, want those of the 2 seeds, %v", got, seeds)
 		}
 		if got := countNodes3119(t, eng); got != 2 {
 			t.Fatalf("count(n) = %d, want 2", got)
@@ -250,8 +262,8 @@ func TestAbortReleaseLeavesConcurrentCommitsIntact_3119(t *testing.T) {
 						err = res.Err()
 						_ = res.Close()
 					}
-					if err == nil {
-						errs <- fmt.Errorf("aborter %d/%d: the failing statement succeeded", a, i)
+					if !errors.Is(err, exec.ErrEntityPropertyValue) {
+						errs <- fmt.Errorf("aborter %d/%d: want the refusal of a node as a property value: %w", a, i, err)
 					}
 				}
 			}()
@@ -300,13 +312,10 @@ func TestAbortReleaseSurvivesReopen_3119(t *testing.T) {
 	closeFirst := portDCloser(t, o, eng)
 	ctx := context.Background()
 	mustRun3119(t, eng, `CREATE (:P {k: 1})`, nil)
-	if err := runExpectFailure(ctx, t, eng,
-		`UNWIND range(1, 30) AS i CREATE (n:T {i: i}) WITH collect(n) AS ns MATCH (p:P) SET p.bad = ns[0]`); err == nil {
-		t.Fatal("the failing statement succeeded")
-	}
+	runExpectEntityRefused(ctx, t, eng,
+		`UNWIND range(1, 30) AS i CREATE (n:T {i: i}) WITH collect(n) AS ns MATCH (p:P) SET p.bad = ns[0]`)
 	mustRun3119(t, eng, `CREATE (:P {k: 2})`, nil)
-	ids := map[string]graph.NodeID{}
-	lpgtest.Project(t, o.Graph()).Walk(func(id graph.NodeID, k string) bool { ids[k] = id; return true })
+	ids := nodeIDsByKey(t, o.Graph())
 	if len(ids) != 2 {
 		t.Fatalf("%d keys bound before reopen, want 2", len(ids))
 	}

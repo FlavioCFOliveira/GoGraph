@@ -88,7 +88,7 @@ func buildPropertySelection(nodeVar string, props ast.Expression, child LogicalP
 //
 // optional=true emits OptionalExpand instead of Expand for relationship hops.
 func (t *translator) translateMatch(m *ast.Match, child LogicalPlan, optional bool) (LogicalPlan, error) {
-	plan, err := t.matchPattern(m.Pattern, child, optional)
+	plan, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), child, optional)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +139,7 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 		// relationship-bearing branch returned the inner plan
 		// unwrapped, so `OPTIONAL MATCH ()-[r]->()` on an empty graph
 		// returned zero rows instead of one null row.
-		inner, err := t.matchPattern(m.Pattern, nil, false)
+		inner, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), nil, false)
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +160,7 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 	// exec.Argument seeds the outer row into it at execution time.
 	child = t.checkEntities(child, m.Pattern.Paths...)
 	optTag := nextArgTag()
-	innerPlan, err := t.optionalInnerPattern(m.Pattern, child, optTag)
+	innerPlan, err := t.optionalInnerPattern(m.Pattern, wherePredicate(m.Where), child, optTag)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +171,14 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 		}
 	}
 	return NewOptionalApplyWithTag(child, innerPlan, optTag), nil
+}
+
+// wherePredicate returns the predicate of w, or nil.
+func wherePredicate(w *ast.Where) ast.Expression {
+	if w == nil {
+		return nil
+	}
+	return w.Predicate
 }
 
 // optionalInnerPattern builds the inner subplan of an OPTIONAL MATCH when an
@@ -186,7 +194,7 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 //
 // The returned plan is the inner subtree only; child is NOT included. The
 // caller must wrap it with NewOptionalApplyWithTag(child, plan, outerArgTag).
-func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
+func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
 	if pat == nil || len(pat.Paths) == 0 {
 		// No paths — the inner subtree is just the Argument leaf so the outer
 		// OptionalApply has something to drive (one inner row per outer row).
@@ -195,6 +203,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 
 	outer := t.facts(child)
 	ctx := &optionalInnerCtx{outer: outer, outerVars: outer.live}
+	pat = anchorPaths(pat, where, ctx.outerVars.has, t.freshAnonVar)
 	pat, late := splitLateProps(shortestLast(pat), ctx.outerVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()
 	// Any name visible to the outer scope is visible to the first inner path.
@@ -627,7 +636,10 @@ func (t *translator) subsequentOptionalPath(
 // When child is non-nil (preceding reading clauses already produced a plan),
 // child is used as the outer side of the first join, and the first path is
 // itself eligible for the shared-variable rewrite against child.Vars().
-func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional bool) (LogicalPlan, error) {
+//
+// where is the predicate of the clause, or nil. It is not applied here; it says which
+// nodes have a constant key ([anchorPaths]).
+func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, optional bool) (LogicalPlan, error) {
 	if pat == nil || len(pat.Paths) == 0 {
 		return child, nil
 	}
@@ -645,6 +657,9 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		// has no `b`, yielding NULL, and the rebinding always rejects —
 		// closing the entire second MATCH.
 		boundVars = t.facts(child).live.layer()
+	}
+	if t.perRow && !optional {
+		pat = anchorPaths(pat, where, boundVars.has, t.freshAnonVar)
 	}
 	pat, late := splitLateProps(shortestLast(pat), boundVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()

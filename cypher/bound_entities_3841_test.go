@@ -30,6 +30,10 @@ const twoCycle = "CREATE (a:A {k: 1})-[:R {w: 1}]->(b:B {k: 2}), (b)-[:S {w: 2}]
 // wantType is the answer of a statement that must fail with InvalidArgumentType.
 const wantType = "InvalidArgumentType"
 
+// wantConflict is the answer of a statement that the analysis must refuse, as it knows
+// that the value is no entity (rmp #3896).
+const wantConflict = "VariableTypeConflict"
+
 // checkAnswers runs each statement on a graph of its own and compares its rows, in
 // any order, with columns separated by |; rows are separated by a space and a
 // semicolon.
@@ -54,9 +58,9 @@ func checkAnswers(t *testing.T, setup string, cases [][2]string) {
 					err = cerr
 				}
 			}
-			if c[1] == wantType {
-				if err == nil || !strings.Contains(err.Error(), wantType) {
-					t.Errorf("rows %v, error %v, want %s", rows, err, wantType)
+			if c[1] == wantType || c[1] == wantConflict {
+				if err == nil || !strings.Contains(err.Error(), c[1]) {
+					t.Errorf("rows %v, error %v, want %s", rows, err, c[1])
 				}
 				return
 			}
@@ -137,10 +141,10 @@ func TestNumberIsNoEntity_3843(t *testing.T) {
 	}
 	checkAnswers(t, twoCycle, [][2]string{
 		// Other ways to a value of unknown type.
-		{"MATCH (n:A) WITH n.k AS a MATCH (a)-->(b) RETURN b", wantType},
-		{"MATCH (n:A) WITH id(n) AS a MATCH (a) RETURN a", wantType},
-		{"MATCH (n) WITH count(n) AS a MATCH (a) RETURN a", wantType},
-		{"CALL { MATCH (n:A) RETURN n.k AS a } MATCH (a)-->(b) RETURN b", wantType},
+		{"MATCH (n:A) WITH n.k AS a MATCH (a)-->(b) RETURN b", wantConflict},
+		{"MATCH (n:A) WITH id(n) AS a MATCH (a) RETURN a", wantConflict},
+		{"MATCH (n) WITH count(n) AS a MATCH (a) RETURN a", wantConflict},
+		{"CALL { MATCH (n:A) RETURN n.k AS a } MATCH (a)-->(b) RETURN b", wantConflict},
 		{"WITH [1] AS l FOREACH (x IN l | CREATE (x)-[:T]->(:C))", wantType},
 		{"UNWIND [[1]] AS rs MATCH ()-[rs*]->() RETURN 1", wantType},
 		{"WITH ['x'] AS l UNWIND l AS a MATCH (a) RETURN a", wantType},
