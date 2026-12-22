@@ -20,7 +20,7 @@ import (
 func FromExpr(v expr.Value) (lpg.Temporal, bool) {
 	switch x := v.(type) {
 	case expr.DateValue:
-		return lpg.Temporal{Kind: lpg.TemporalDate, Days: x.ToTime().Unix() / 86400}, true
+		return lpg.Temporal{Kind: lpg.TemporalDate, Days: daysOf(x)}, true
 	case expr.LocalTimeValue:
 		return lpg.Temporal{Kind: lpg.TemporalLocalTime, Nanos: x.Nanos}, true
 	case expr.TimeValue:
@@ -61,8 +61,7 @@ func Property(v expr.Value) (lpg.PropertyValue, bool) {
 func ToExpr(t lpg.Temporal) expr.Value {
 	switch t.Kind {
 	case lpg.TemporalDate:
-		u := time.Unix(t.Days*86400, 0).UTC()
-		return expr.NewDate(u.Year(), int(u.Month()), u.Day())
+		return dateOf(t.Days)
 	case lpg.TemporalLocalTime:
 		return expr.LocalTimeValue{Nanos: t.Nanos}
 	case lpg.TemporalTime:
@@ -75,6 +74,39 @@ func ToExpr(t lpg.Temporal) expr.Value {
 		return expr.DurationValue{Months: t.Months, Days: t.Days, Seconds: t.Seconds, Nanos: int32(t.Nanos)} //nolint:gosec // G115: Valid bounds it to [0, 1e9)
 	}
 	return expr.Null
+}
+
+// Every 400 Gregorian years hold exactly daysPer400Years days, so a date's
+// calendar repeats with that period; dateOf and daysOf reduce a day count or a
+// year into the first cycle, where time.Time is exact, and add the whole
+// cycles back. Neither forms Days*86400, which overflows int64 beyond about
+// 2.9e11 years (rmp #3767): both are exact for every int64 day count.
+const daysPer400Years = 146097
+
+// dateOf returns the calendar date days after 1970-01-01.
+func dateOf(days int64) expr.DateValue {
+	cycles := days / daysPer400Years
+	rem := days % daysPer400Years
+	if rem < 0 {
+		cycles, rem = cycles-1, rem+daysPer400Years
+	}
+	u := time.Unix(rem*86400, 0).UTC() // 1970-01-01 .. 2369-12-31
+	// The fields are set directly: expr.NewDate normalises through time.Date,
+	// which overflows for the years of the largest day counts.
+	return expr.DateValue{Year: u.Year() + int(cycles)*400, Month: int(u.Month()), Day: u.Day()}
+}
+
+// daysOf returns the day count since 1970-01-01 of d, the inverse of dateOf.
+// Its arithmetic wraps, so it is exact whenever that count fits an int64,
+// which holds for every date dateOf returns.
+func daysOf(d expr.DateValue) int64 {
+	y := int64(d.Year)
+	cycles := y / 400
+	if y%400 < 0 {
+		cycles--
+	}
+	first := time.Date(int(y-cycles*400), time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC)
+	return first.Unix()/86400 + cycles*daysPer400Years
 }
 
 // zones memoises time.LoadLocation by IANA name. time.LoadLocation reads the

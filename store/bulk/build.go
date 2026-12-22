@@ -153,7 +153,12 @@ var (
 // A Property is a plain value; it is safe for concurrent reads under the
 // lpg.PropertyValue rules.
 type Property struct {
-	// Value is the property value; it must be a valid, non-null value.
+	// Value is the property value; it must be a valid, non-null value. A
+	// Date, LocalDateTime or DateTime, also inside a list, must lie in the
+	// openCypher year range -999999999..+999999999 ([lpg.Temporal.YearInRange]):
+	// Build refuses one outside it with an error wrapping both ErrInvalidInput
+	// and lpg.ErrInvalidTemporal, as the transactional write boundary does,
+	// except when it copies an existing store for a migration (rmp #3767).
 	Value lpg.PropertyValue
 	// Key is the property key name.
 	Key string

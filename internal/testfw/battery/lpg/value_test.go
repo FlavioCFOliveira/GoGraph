@@ -294,7 +294,6 @@ func yearDigits(t lpg.Temporal) int {
 // DateTime whose year has ten or more digits round-trips through MarshalText
 // and UnmarshalText, and its String through ParseTemporal.
 func TestTemporalTextYearBeyondNineDigits(t *testing.T) {
-	testfw.AwaitsFix(t, "rmp #3767: Temporal.UnmarshalText and ParseTemporal refuse the years of ten or more digits MarshalText writes")
 	testfw.Begin(t)
 	sec := time.Date(9999999999, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
 	for _, tv := range []lpg.Temporal{
@@ -319,7 +318,6 @@ func TestTemporalTextYearBeyondNineDigits(t *testing.T) {
 // TestDurationTextMinSeconds: a valid Duration of math.MinInt64 seconds
 // round-trips through MarshalText and UnmarshalText.
 func TestDurationTextMinSeconds(t *testing.T) {
-	testfw.AwaitsFix(t, "rmp #3770: Temporal.String renders a Duration of MinInt64 seconds as PT--…H--…M--…S, which UnmarshalText refuses")
 	testfw.Begin(t)
 	tv := lpg.Temporal{Kind: lpg.TemporalDuration, Seconds: math.MinInt64}
 	txt, err := tv.MarshalText()

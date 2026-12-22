@@ -14,6 +14,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snapstream"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -182,6 +183,10 @@ type Report struct {
 // engine's WAL lock for its whole run.
 func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *Report, err error) {
 	defer metrics.Time("internal.migrate.Migrate").Stop()
+	// The migration copies the values of an existing store: a temporal outside
+	// the openCypher year range, which the write boundaries refuse from new
+	// input (rmp #3767), was durable before and stays readable.
+	ctx = temporalbound.KeepStored(ctx)
 	start := time.Now()
 	if cfg.Codec == nil || cfg.Dir == "" {
 		return nil, fmt.Errorf("%w: a store directory and a node codec are required", ErrInvalidConfig)

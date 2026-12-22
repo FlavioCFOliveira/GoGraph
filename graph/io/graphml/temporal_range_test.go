@@ -8,12 +8,24 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
+// The openCypher year range as epoch fields: the days since 1970-01-01 of
+// -999999999-01-01 and +999999999-12-31, and the seconds of the first and
+// last instant of those days.
+const (
+	minTemporalDay = -365243219162
+	maxTemporalDay = 365241780471
+	minTemporalSec = minTemporalDay * 86400
+	maxTemporalSec = maxTemporalDay*86400 + 86399
+)
+
 // TestTemporalYearRange_3762: a Date, LocalDateTime or DateTime at either end
 // of the openCypher year range -999999999..+999999999 round-trips; one step
 // beyond is refused by the writer, inside a list too, with an error wrapping
 // lpg.ErrInvalidTemporal, and a text beyond the range is refused by the reader
 // the same way. Before rmp #3762 the writer wrote such values and the reader
-// refused its own output.
+// refused its own output. The values are built directly and serialised
+// without a store: since rmp #3767 the store refuses them, and only a store
+// written before then can hand one to the writer.
 func TestTemporalYearRange_3762(t *testing.T) {
 	testfw.Begin(t)
 	const off = 18 * 3600

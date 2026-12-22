@@ -164,7 +164,9 @@ meaning: a `string` value with such a first byte whose text parses as the tagged
 kind is imported as the temporal. The writer therefore exports a genuine string
 with such a first byte as kind `rawstring`, which is always imported as a string.
 
-The exported temporal types span the years −999999999 to +999999999, the openCypher range (the TCK's `Temporal10.feature`). A Date, LocalDateTime or DateTime whose year lies outside it (for a DateTime, the year of its wall clock at its offset) can be stored through the Go API but is not exported: the GraphML and JSON Lines writers fail with an error wrapping `lpg.ErrInvalidTemporal`, and both readers refuse such a value with the same error (rmp #3762). Time, LocalTime and Duration carry no year and are unaffected.
+A Date, LocalDateTime or DateTime property must lie within the openCypher year range −999999999 to +999999999 (the TCK's `Temporal10.feature`); a DateTime is judged on its wall clock at its offset. Every property write (`SetNodeProperty`, `SetEdgeProperty`, `CreateNode`, `CreateRel` and the other setters, and Cypher writes) refuses a value outside it, inside a list too, with an error wrapping `lpg.ErrInvalidTemporal`, and writes nothing (rmp #3767). `store/bulk.Build` applies the same rule: its error also wraps `bulk.ErrInvalidInput`, and nothing is created. Time, LocalTime and Duration carry no year and are unaffected.
+
+A value stored before this check still decodes and reads back exactly, and its `MarshalText` form is exact. Migrating such a store (`internal/migrate`) copies the value unchanged. The GraphML and JSON Lines writers refuse to export it, and both readers refuse it, with an error wrapping `lpg.ErrInvalidTemporal` (rmp #3762). A legacy tagged temporal string outside the range is not converted by `UpgradeLegacyTagged` and stays a string.
 
 ## Point property values
 

@@ -241,7 +241,6 @@ const maxSecondsDays = math.MaxInt64 / 86400
 // TestTemporalPropDateBeyondSeconds: a valid Date whose day count exceeds
 // maxSecondsDays round-trips through ToExpr and FromExpr.
 func TestTemporalPropDateBeyondSeconds(t *testing.T) {
-	testfw.AwaitsFix(t, "rmp #3767: temporalprop.ToExpr overflows Days*86400 for a Date beyond MaxInt64/86400 days and returns another date")
 	testfw.Begin(t)
 	for _, days := range []int64{maxSecondsDays + 1, -maxSecondsDays - 1, 11676842053506892, math.MaxInt64, math.MinInt64} {
 		tv := lpg.Temporal{Kind: lpg.TemporalDate, Days: days}

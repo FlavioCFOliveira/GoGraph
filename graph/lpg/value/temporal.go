@@ -129,6 +129,38 @@ func (t Temporal) Valid() bool {
 	}
 }
 
+// The openCypher temporal year range, -999999999..+999999999 (java.time
+// Year.MIN_VALUE and Year.MAX_VALUE; TCK expressions/temporal/Temporal10.feature
+// uses both ends; cypher/expr minTemporalYear and maxTemporalYear), as epoch
+// fields: the days since 1970-01-01 of -999999999-01-01 and +999999999-12-31,
+// and the seconds of the first and last instant of those days.
+const (
+	minTemporalDay = -365243219162
+	maxTemporalDay = 365241780471
+	minTemporalSec = minTemporalDay * 86400
+	maxTemporalSec = maxTemporalDay*86400 + 86399
+)
+
+// YearInRange reports whether t's year lies within the openCypher range
+// -999999999..+999999999: the Date's day, the LocalDateTime's wall clock, the
+// DateTime's wall clock at its offset (Seconds+Offset, compared without
+// forming that sum). A Time, LocalTime or Duration carries no year and always
+// reports true. The property-write boundary refuses a temporal outside the
+// range with [ErrInvalidTemporal]; [Temporal.Valid] does not, so values stored
+// before that boundary existed still decode.
+func (t Temporal) YearInRange() bool {
+	switch t.Kind {
+	case TemporalDate:
+		return t.Days >= minTemporalDay && t.Days <= maxTemporalDay
+	case TemporalLocalDateTime:
+		return t.Seconds >= minTemporalSec && t.Seconds <= maxTemporalSec
+	case TemporalDateTime:
+		off := int64(t.Offset)
+		return t.Seconds >= minTemporalSec-off && t.Seconds <= maxTemporalSec-off
+	}
+	return true
+}
+
 // AppendBinary appends the binary encoding of t to b and implements
 // [encoding.BinaryAppender]. The layout is a kind byte followed by the kind's
 // fields, little-endian and fixed-width:
@@ -292,6 +324,11 @@ func cmpInt64(a, b int64) int {
 // nanoseconds are zero, the fraction trimmed of trailing zeros, a year above
 // 9999 signed (+yyyyy), an offset as Z or ±HH:MM[:SS], a named zone in brackets,
 // and a Duration as P[nY][nM][nD][T[nH][nM][n[.f]S]] (PT0S when zero).
+//
+// The text is exact for every [Temporal.Valid] value, including a year outside
+// the openCypher range (rmp #3767): the calendar is computed from the epoch
+// fields without overflow, never through time.Time, whose second counter
+// wraps near the int64 ends. [ParseTemporal] reads every such text back.
 func (t Temporal) String() string {
 	switch t.Kind {
 	case TemporalDate:
@@ -308,11 +345,16 @@ func (t Temporal) String() string {
 	case TemporalTime:
 		return formatTimeOfDay(t.Nanos) + formatOffset(int(t.Offset))
 	case TemporalLocalDateTime:
-		w := time.Unix(t.Seconds, t.Nanos).UTC()
-		return formatDateTimeHeader(w) + "T" + formatHMS(w.Hour(), w.Minute(), w.Second(), w.Nanosecond())
+		days, sod := splitEpochSeconds(t.Seconds)
+		return formatDateTimeWall(days, sod, t.Nanos)
 	case TemporalDateTime:
-		w := time.Unix(t.Seconds+int64(t.Offset), t.Nanos).UTC() // the wall clock at the offset
-		s := formatDateTimeHeader(w) + "T" + formatHMS(w.Hour(), w.Minute(), w.Second(), w.Nanosecond()) + formatOffset(int(t.Offset))
+		// The wall clock at the offset, Seconds+Offset, formed on the day and
+		// second-of-day split so that the sum cannot overflow.
+		days, sod := splitEpochSeconds(t.Seconds)
+		sod += int64(t.Offset)
+		shift := floorDiv(sod, 86400)
+		days, sod = days+shift, sod-shift*86400
+		s := formatDateTimeWall(days, sod, t.Nanos) + formatOffset(int(t.Offset))
 		if t.Zone != "" {
 			s += "[" + t.Zone + "]"
 		}
@@ -323,14 +365,17 @@ func (t Temporal) String() string {
 	return ""
 }
 
-// formatDateTimeHeader renders the date part of a date-time the way cypher/expr
-// does: a year above 9999 signed, any other year as %04d (so a negative year
-// renders as, for example, -005).
-func formatDateTimeHeader(w time.Time) string {
-	if w.Year() > 9999 {
-		return fmt.Sprintf("+%d-%02d-%02d", w.Year(), int(w.Month()), w.Day())
+// formatDateTimeWall renders the wall clock days*86400+sod (sod in [0, 86400))
+// with nanos of the second, the date part the way cypher/expr does: a year
+// above 9999 signed, any other year as %04d (so a negative year renders as, for
+// example, -005).
+func formatDateTimeWall(days, sod, nanos int64) string {
+	y, m, d := civilFromDays(days)
+	h, mi, sec := int(sod/3600), int(sod%3600/60), int(sod%60)
+	if y > 9999 {
+		return fmt.Sprintf("+%d-%02d-%02dT", y, m, d) + formatHMS(h, mi, sec, int(nanos))
 	}
-	return fmt.Sprintf("%04d-%02d-%02d", w.Year(), int(w.Month()), w.Day())
+	return fmt.Sprintf("%04d-%02d-%02dT", y, m, d) + formatHMS(h, mi, sec, int(nanos))
 }
 
 func formatHMS(h, m, s, nano int) string {
@@ -391,9 +436,11 @@ func formatTemporalDuration(d Temporal) string {
 		return b.String()
 	}
 	b.WriteByte('T')
-	secs, nanos := d.Seconds, d.Nanos
+	// The magnitude is unsigned: negating math.MinInt64 seconds in int64
+	// overflows (rmp #3770), while its uint64 magnitude, 2^63, is exact.
+	secs, nanos := uint64(d.Seconds), d.Nanos
 	sign := ""
-	if secs < 0 {
+	if d.Seconds < 0 {
 		sign, secs = "-", -secs
 		if nanos > 0 {
 			secs--
@@ -405,13 +452,13 @@ func formatTemporalDuration(d Temporal) string {
 	minutes := secs / 60
 	secs -= minutes * 60
 	if hours != 0 {
-		b.WriteString(sign + strconv.FormatInt(hours, 10) + "H")
+		b.WriteString(sign + strconv.FormatUint(hours, 10) + "H")
 	}
 	if minutes != 0 {
-		b.WriteString(sign + strconv.FormatInt(minutes, 10) + "M")
+		b.WriteString(sign + strconv.FormatUint(minutes, 10) + "M")
 	}
 	if secs != 0 || nanos != 0 || (hours == 0 && minutes == 0) {
-		b.WriteString(sign + strconv.FormatInt(secs, 10) + formatFrac(int(nanos)) + "S")
+		b.WriteString(sign + strconv.FormatUint(secs, 10) + formatFrac(int(nanos)) + "S")
 	}
 	return b.String()
 }
@@ -421,7 +468,9 @@ func formatTemporalDuration(d Temporal) string {
 // stores written before rmp #3185 hold: a LocalDateTime or DateTime year above
 // 9999 without its sign. It is deliberately strict — the inverse of one
 // renderer, not a general ISO-8601 parser — and returns false for anything
-// else.
+// else, including a text whose value does not fit the epoch fields (a year
+// beyond the int64 day or second count, a Duration component beyond int64),
+// which it never wraps into another value.
 func ParseTemporal(k TemporalKind, s string) (Temporal, bool) {
 	switch k {
 	case TemporalDate:
@@ -429,7 +478,11 @@ func ParseTemporal(k TemporalKind, s string) (Temporal, bool) {
 		if !ok {
 			return Temporal{}, false
 		}
-		return Temporal{Kind: k, Days: daysFromCivil(y, m, d)}, true
+		days, ok := daysFromCivilChecked(y, m, d)
+		if !ok {
+			return Temporal{}, false
+		}
+		return Temporal{Kind: k, Days: days}, true
 	case TemporalLocalTime:
 		ns, ok := parseHMS(s)
 		if !ok {
@@ -448,8 +501,12 @@ func ParseTemporal(k TemporalKind, s string) (Temporal, bool) {
 		}
 		return Temporal{Kind: k, Nanos: ns, Offset: off}, true
 	case TemporalLocalDateTime:
-		sec, ns, rest, ok := parseDateAndTime(s)
+		days, sod, ns, rest, ok := parseDateAndTime(s)
 		if !ok || rest != "" {
+			return Temporal{}, false
+		}
+		sec, ok := epochSeconds(days, sod)
+		if !ok {
 			return Temporal{}, false
 		}
 		return Temporal{Kind: k, Seconds: sec, Nanos: ns}, true
@@ -462,12 +519,13 @@ func ParseTemporal(k TemporalKind, s string) (Temporal, bool) {
 }
 
 // parseDateAndTime parses "<date>T<hh:mm[:ss[.f]]>" and returns the wall clock
-// as seconds since the epoch, the nanoseconds and the text after the time. A
-// year of five or more digits is accepted with or without its sign.
-func parseDateAndTime(s string) (sec, ns int64, rest string, ok bool) {
+// as its day since the epoch and second of that day, the nanoseconds and the
+// text after the time. A year of five or more digits is accepted with or
+// without its sign; a date whose day count does not fit an int64 is refused.
+func parseDateAndTime(s string) (days, sod, ns int64, rest string, ok bool) {
 	ti := strings.IndexByte(s, 'T')
 	if ti < 0 {
-		return 0, 0, "", false
+		return 0, 0, 0, "", false
 	}
 	date := s[:ti]
 	if date != "" && date[0] >= '0' && date[0] <= '9' {
@@ -477,7 +535,11 @@ func parseDateAndTime(s string) (sec, ns int64, rest string, ok bool) {
 	}
 	y, m, d, ok := parseCanonicalDate(date)
 	if !ok {
-		return 0, 0, "", false
+		return 0, 0, 0, "", false
+	}
+	days, ok = daysFromCivilChecked(y, m, d)
+	if !ok {
+		return 0, 0, 0, "", false
 	}
 	tail := s[ti+1:]
 	end := strings.IndexAny(tail, "Z+-[")
@@ -486,15 +548,19 @@ func parseDateAndTime(s string) (sec, ns int64, rest string, ok bool) {
 	}
 	tod, ok := parseHMS(tail[:end])
 	if !ok {
-		return 0, 0, "", false
+		return 0, 0, 0, "", false
 	}
-	sec = daysFromCivil(y, m, d)*86400 + tod/nanosPerSecond
-	return sec, tod % nanosPerSecond, tail[end:], true
+	return days, tod / nanosPerSecond, tod % nanosPerSecond, tail[end:], true
 }
 
+// maxWallDays bounds the wall-clock day of a parsed DateTime before its offset
+// is applied, so that the ±1-day shift cannot wrap; every day count whose
+// seconds fit an int64 lies well inside it.
+const maxWallDays = 1 << 62
+
 func parseDateTime(s string) (Temporal, bool) {
-	sec, ns, rest, ok := parseDateAndTime(s)
-	if !ok {
+	days, sod, ns, rest, ok := parseDateAndTime(s)
+	if !ok || days > maxWallDays || days < -maxWallDays {
 		return Temporal{}, false
 	}
 	zone := ""
@@ -509,7 +575,16 @@ func parseDateTime(s string) (Temporal, bool) {
 	if !ok || len(zone) > maxZoneLen {
 		return Temporal{}, false
 	}
-	return Temporal{Kind: TemporalDateTime, Seconds: sec - int64(off), Nanos: ns, Offset: off, Zone: zone}, true
+	// The instant is the wall clock minus the offset, formed on the day and
+	// second-of-day split: the wall clock of a valid instant may itself lie
+	// beyond int64 seconds.
+	sod -= int64(off)
+	shift := floorDiv(sod, 86400)
+	sec, ok := epochSeconds(days+shift, sod-shift*86400)
+	if !ok {
+		return Temporal{}, false
+	}
+	return Temporal{Kind: TemporalDateTime, Seconds: sec, Nanos: ns, Offset: off, Zone: zone}, true
 }
 
 // parseHMS parses hh:mm, hh:mm:ss or hh:mm:ss.f{1,9} into nanoseconds since
@@ -636,7 +711,10 @@ func parseDuration(s string) (Temporal, bool) {
 			if neg {
 				f = -f
 			}
-			secs += w
+			var ok bool
+			if secs, ok = addInt64(secs, w); !ok {
+				return Temporal{}, false
+			}
 			nanos += f
 			continue
 		}
@@ -644,19 +722,29 @@ func parseDuration(s string) (Temporal, bool) {
 		if err != nil {
 			return Temporal{}, false
 		}
+		ok := true
 		switch {
 		case !inTime && unit == 'Y':
-			d.Months += n * 12
+			if n, ok = mulInt64(n, 12); ok {
+				d.Months, ok = addInt64(d.Months, n)
+			}
 		case !inTime && unit == 'M':
-			d.Months += n
+			d.Months, ok = addInt64(d.Months, n)
 		case !inTime && unit == 'D':
 			d.Days = n
 		case inTime && unit == 'H':
-			secs += n * 3600
+			if n, ok = mulInt64(n, 3600); ok {
+				secs, ok = addInt64(secs, n)
+			}
 		case inTime && unit == 'M':
-			secs += n * 60
+			if n, ok = mulInt64(n, 60); ok {
+				secs, ok = addInt64(secs, n)
+			}
 		default:
 			return Temporal{}, false
+		}
+		if !ok {
+			return Temporal{}, false // a component beyond int64 never wraps
 		}
 	}
 	if !seen {
@@ -664,17 +752,35 @@ func parseDuration(s string) (Temporal, bool) {
 	}
 	if nanos < 0 {
 		nanos += nanosPerSecond
-		secs--
+		var ok bool
+		if secs, ok = addInt64(secs, -1); !ok {
+			return Temporal{}, false
+		}
 	}
 	d.Seconds, d.Nanos = secs, nanos
 	return d, true
+}
+
+// addInt64 returns a+b and false when the sum overflows int64.
+func addInt64(a, b int64) (int64, bool) {
+	s := a + b
+	return s, (b >= 0) == (s >= a)
+}
+
+// mulInt64 returns a*b for b > 0 and false when the product overflows int64.
+func mulInt64(a, b int64) (int64, bool) {
+	p := a * b
+	return p, p/b == a
 }
 
 // UpgradeLegacyTagged converts a value written before rmp #3186 to its current
 // form: a PropString whose first byte is a temporal tag (0x01..0x06) and whose
 // remaining text parses as that kind's canonical text becomes the PropTemporal
 // it encoded; a PropList has each element converted the same way. Any other
-// value, and a tagged string whose text does not parse, is returned unchanged.
+// value, a tagged string whose text does not parse, and a tagged string whose
+// temporal lies outside the openCypher year range ([Temporal.YearInRange],
+// which the property-write boundary refuses with [ErrInvalidTemporal]) are
+// returned unchanged.
 //
 // It must be applied ONLY to data read from a source written before rmp #3186 —
 // a WAL frame older than wal.CurrentVersion, a version-1 properties.bin, an
@@ -688,7 +794,7 @@ func UpgradeLegacyTagged(v PropertyValue) PropertyValue {
 		if len(s) < 2 || s[0] < byte(TemporalDate) || s[0] > byte(TemporalDuration) {
 			return v
 		}
-		if t, ok := ParseTemporal(TemporalKind(s[0]), s[1:]); ok && t.Valid() {
+		if t, ok := ParseTemporal(TemporalKind(s[0]), s[1:]); ok && t.Valid() && t.YearInRange() {
 			return TemporalValue(t)
 		}
 		return v

@@ -17,6 +17,20 @@ const (
 	nanosPerDay      = int64(24 * time.Hour)
 )
 
+// The openCypher year range -999999999..+999999999 (java.time Year.MIN_VALUE
+// and Year.MAX_VALUE; TCK expressions/temporal/Temporal10.feature) as epoch
+// fields: the days of -999999999-01-01 and +999999999-12-31 and the seconds of
+// the first and last instant of those days. The property-write boundary
+// refuses a Date, LocalDateTime or DateTime (on its wall clock) outside it
+// with value.ErrInvalidTemporal (rmp #3767), so every generated value lies
+// inside. Derived from time.Date, independently of the value package.
+var (
+	minCypherDays = time.Date(-999_999_999, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	maxCypherDays = time.Date(999_999_999, 12, 31, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	minCypherSec  = minCypherDays * 86400
+	maxCypherSec  = maxCypherDays*86400 + 86399
+)
+
 // realisticDays bounds the proleptic-Gregorian days of years 1 to 9999.
 var (
 	minRealisticDays = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86400
@@ -78,12 +92,12 @@ var specialDays = [...]int64{
 	utc(2038, time.January, 19, 0, 0) / 86400,
 }
 
-// day draws a Date's day count: the full int64 range, years 1–9999, or a
-// calendar edge, each a third of the time.
+// day draws a Date's day count: the openCypher year range (Int64 biases it to
+// both end days), years 1–9999, or a calendar edge, each a third of the time.
 func day(r *rand.Rand) int64 {
 	switch r.IntN(3) {
 	case 0:
-		return Int64(r, math.MinInt64, math.MaxInt64)
+		return Int64(r, minCypherDays, maxCypherDays)
 	case 1:
 		return Int64(r, minRealisticDays, maxRealisticDays)
 	default:
@@ -91,11 +105,12 @@ func day(r *rand.Rand) int64 {
 	}
 }
 
-// seconds draws a LocalDateTime's or DateTime's epoch seconds: the full int64
-// range or years 1–9999, each half of the time.
+// seconds draws a LocalDateTime's epoch seconds or a DateTime's wall clock:
+// the openCypher year range (Int64 biases it to both end instants) or years
+// 1–9999, each half of the time.
 func seconds(r *rand.Rand) int64 {
 	if Bool(r) {
-		return Int64(r, math.MinInt64, math.MaxInt64)
+		return Int64(r, minCypherSec, maxCypherSec)
 	}
 	return Int64(r, minRealisticDays*86400, maxRealisticDays*86400+86399)
 }
@@ -106,9 +121,12 @@ func offset(r *rand.Rand) int32 {
 }
 
 // Temporal returns a value.Temporal that satisfies value.Temporal.Valid, of a
-// uniformly chosen kind, with every field biased to the bounds the value
-// package accepts: day, second, month and duration fields over the whole int64
-// range (and over years 1–9999 and calendar edges), nanosecond fields at 0 and
+// uniformly chosen kind and writable through the property-write boundary, with
+// every field biased to the bounds that boundary accepts: Date days and
+// LocalDateTime/DateTime wall clocks over the openCypher year range
+// -999999999..+999999999, biased to both end years (and over years 1–9999 and
+// calendar edges), month and duration fields over the whole int64 range,
+// nanosecond fields at 0 and
 // just below one second or one day, offsets at ±18:00. A DateTime carries a
 // fixed offset, a fixed-offset IANA zone (UTC, Etc/GMT+12, Etc/GMT-14), or an
 // IANA zone at one second before, at, or one second after a daylight saving
@@ -128,10 +146,11 @@ func Temporal(r *rand.Rand) value.Temporal {
 		t := value.Temporal{Kind: value.TemporalDateTime, Nanos: subSec()}
 		switch r.IntN(3) {
 		case 0:
-			t.Seconds, t.Offset = seconds(r), offset(r)
+			t.Offset = offset(r)
+			t.Seconds = seconds(r) - int64(t.Offset) // the wall clock is in range
 		case 1:
 			z := fixedZones[r.IntN(len(fixedZones))]
-			t.Seconds, t.Offset, t.Zone = seconds(r), z.Offset, z.Zone
+			t.Seconds, t.Offset, t.Zone = seconds(r)-int64(z.Offset), z.Offset, z.Zone
 		default:
 			d := dstTransitions[r.IntN(len(dstTransitions))]
 			t.Zone, t.Offset = d.Zone, d.After

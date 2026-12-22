@@ -33,7 +33,12 @@
 //     round-trips exactly;
 //   - rejected-values (Format.ValueOK set): a property value the format
 //     declares it cannot carry makes the property writer and the store
-//     writer fail with Format.InvalidValueErr, or round-trips exactly.
+//     writer fail with Format.InvalidValueErr, or round-trips exactly. A
+//     temporal outside the openCypher year range, which the store refuses
+//     with value.ErrInvalidTemporal since rmp #3767, is built directly: the
+//     store API must refuse it, and a store that holds it from before that
+//     boundary (loaded under temporalbound.KeepStored, as a migration copies
+//     one) must still make the store writer refuse it or round-trip it.
 //
 // A string accepted by Format.StringOK and a value accepted by Format.ValueOK
 // must round-trip exactly; a format never alters one silently.
@@ -70,6 +75,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
@@ -798,15 +804,20 @@ func runRejected(t *testing.T, env *testfw.Env, f *Format) {
 	if f.WriteStore != nil {
 		s := rejected[0]
 		d := &Data{Nodes: []Node{{Key: "a"}, {Key: s}}, Edges: []Edge{{Src: "a", Dst: s, W: 1}}}
-		checkRejectedStore(t, env, f, fmt.Sprintf("key %q", s), d, f.InvalidErr)
+		checkRejectedStore(t, env, f, fmt.Sprintf("key %q", s), d, f.InvalidErr, false)
 	}
 }
 
-// runRejectedValues is the rejected-values row: up to four random property
+// runRejectedValues is the rejected-values row. Each temporal of
+// OutOfRangeTemporals that ValueOK rejects is refused by the store API with
+// value.ErrInvalidTemporal (checkStoreRefuses); with a store writer, a store
+// holding it from before that boundary makes the writer fail with
+// Format.InvalidValueErr or round-trips it. Then up to four random property
 // values ValueOK rejects (each holding only strings StringOK accepts), each
 // as the one property of a node, make the property writer fail with
 // Format.InvalidValueErr or round-trip exactly; the first does the same
-// through the store writer, when there is one.
+// through the store writer, when there is one. The row fails when it finds
+// nothing to check.
 func runRejectedValues(t *testing.T, env *testfw.Env, f *Format) {
 	if f.WriteProps == nil {
 		t.Fatalf("ioconf %s: ValueOK is set but the format has no property writer", f.Name)
@@ -814,23 +825,75 @@ func runRejectedValues(t *testing.T, env *testfw.Env, f *Format) {
 	r := env.Rand()
 	bad := filter{valueOK: f.ValueOK}
 	carried := filter{ok: f.StringOK, defects: f.Defects}
+	one := func(v value.PropertyValue) *Data {
+		return &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": v}}}}
+	}
+	checked := 0
+	for _, v := range OutOfRangeTemporals() {
+		if bad.val(v) {
+			continue
+		}
+		checked++
+		checkStoreRefuses(t, env, f, v)
+		if f.WriteStore != nil {
+			checkRejectedStore(t, env, f, "stored value "+CanonValue(v), one(v), f.InvalidValueErr, true)
+		}
+	}
 	var rejected []value.PropertyValue
 	for i := 0; i < 4096 && len(rejected) < 4; i++ {
 		if v := randgen.PropertyValue(r, nil, maxBytes); !bad.val(v) && carried.val(v) {
 			rejected = append(rejected, v)
 		}
 	}
-	if len(rejected) == 0 {
-		t.Fatalf("ioconf %s: 4096 random values hold none ValueOK rejects: the row checks nothing", f.Name)
-	}
-	one := func(v value.PropertyValue) *Data {
-		return &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": v}}}}
+	if checked+len(rejected) == 0 {
+		t.Fatalf("ioconf %s: no out-of-range temporal and none of 4096 random values hold a value ValueOK rejects: the row checks nothing", f.Name)
 	}
 	for _, v := range rejected {
 		checkRejectedProps(t, f, "value "+CanonValue(v), one(v), f.InvalidValueErr)
 	}
-	if f.WriteStore != nil {
-		checkRejectedStore(t, env, f, "value "+CanonValue(rejected[0]), one(rejected[0]), f.InvalidValueErr)
+	if f.WriteStore != nil && len(rejected) > 0 {
+		checkRejectedStore(t, env, f, "value "+CanonValue(rejected[0]), one(rejected[0]), f.InvalidValueErr, false)
+	}
+}
+
+// OutOfRangeTemporals returns a Date, a LocalDateTime and a DateTime one step
+// beyond each end of the openCypher year range -999999999..+999999999 (the
+// DateTime judged on its wall clock at a non-zero offset), and a list holding
+// one of them. Every one is a valid value the store refuses since rmp #3767.
+// The bounds are derived from time.Date, independently of the value package.
+func OutOfRangeTemporals() []value.PropertyValue {
+	minDay := time.Date(-999_999_999, 1, 1, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	maxDay := time.Date(999_999_999, 12, 31, 0, 0, 0, 0, time.UTC).Unix() / 86400
+	minSec, maxSec := minDay*86400, maxDay*86400+86399
+	const off = 5 * 3600
+	tv := value.TemporalValue
+	out := make([]value.PropertyValue, 0, 7)
+	out = append(out,
+		tv(value.Temporal{Kind: value.TemporalDate, Days: minDay - 1}),
+		tv(value.Temporal{Kind: value.TemporalDate, Days: maxDay + 1}),
+		tv(value.Temporal{Kind: value.TemporalLocalDateTime, Seconds: minSec - 1}),
+		tv(value.Temporal{Kind: value.TemporalLocalDateTime, Seconds: maxSec + 1, Nanos: 1}),
+		tv(value.Temporal{Kind: value.TemporalDateTime, Seconds: minSec - off - 1, Offset: off}),
+		tv(value.Temporal{Kind: value.TemporalDateTime, Seconds: maxSec + off + 1, Offset: -off, Zone: "Etc/GMT+5"}),
+	)
+	return append(out, value.ListValue([]value.PropertyValue{value.Int64Value(1), out[1]}))
+}
+
+// checkStoreRefuses requires both store write APIs — an lpg.Graph property
+// setter and a paged transaction — to refuse v, a temporal outside the
+// openCypher year range, with an error wrapping value.ErrInvalidTemporal.
+func checkStoreRefuses(t *testing.T, env *testfw.Env, f *Format, v value.PropertyValue) {
+	t.Helper()
+	g := lpgtest.StringInt64(t)
+	defer closeLPG(t, g)
+	if err := g.SetNodeProperty("a", "p", v); !errors.Is(err, value.ErrInvalidTemporal) {
+		t.Errorf("ioconf %s: lpg SetNodeProperty of %s: error %v, want one wrapping value.ErrInvalidTemporal", f.Name, CanonValue(v), err)
+	}
+	s := storetest.Open[string, int64](t, env)
+	defer closeStore(t, s)
+	d := &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": v}}}}
+	if err := d.Load(ctx(t), s.Graph()); !errors.Is(err, value.ErrInvalidTemporal) {
+		t.Errorf("ioconf %s: store load of %s: error %v, want one wrapping value.ErrInvalidTemporal", f.Name, CanonValue(v), err)
 	}
 }
 
@@ -859,13 +922,19 @@ func checkRejectedProps(t *testing.T, f *Format, what string, d *Data, want erro
 
 // checkRejectedStore loads d, which holds what, into a fresh store and exports
 // it through the store writer: the writer must fail with an error wrapping
-// want, or the output must read back identical.
-func checkRejectedStore(t *testing.T, env *testfw.Env, f *Format, what string, d *Data, want error) {
+// want, or the output must read back identical. With kept, d is loaded under
+// temporalbound.KeepStored, so the store holds a value its write boundary
+// refuses from new input, as a store written before that boundary does.
+func checkRejectedStore(t *testing.T, env *testfw.Env, f *Format, what string, d *Data, want error, kept bool) {
 	t.Helper()
 	c := ctx(t)
 	s := storetest.Open[string, int64](t, env)
 	defer closeStore(t, s)
-	if err := d.Load(c, s.Graph()); err != nil {
+	load := c
+	if kept {
+		load = temporalbound.KeepStored(c)
+	}
+	if err := d.Load(load, s.Graph()); err != nil {
 		t.Fatalf("ioconf %s: load %s: %v", f.Name, what, err)
 	}
 	var b bytes.Buffer

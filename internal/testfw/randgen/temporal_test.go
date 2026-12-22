@@ -14,9 +14,10 @@ import (
 // zoneinfoZip is the slim IANA database the TCK pins (Makefile ZONEINFO).
 const zoneinfoZip = "../../../cypher/tck/testdata/zoneinfo-slim.zip"
 
-// TestTemporalValidAndBounds checks that every generated temporal is Valid
+// TestTemporalValidAndBounds checks that every generated temporal is Valid,
+// lies in the openCypher year range the write boundary accepts (rmp #3767),
 // and survives its binary encoding, that every kind is produced, and that the
-// bounds of the value package are reached.
+// bounds are reached: both end years of each dated kind, offsets, nanoseconds.
 func TestTemporalValidAndBounds(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
@@ -26,6 +27,9 @@ func TestTemporalValidAndBounds(t *testing.T) {
 		v := Temporal(r)
 		if !v.Valid() {
 			t.Fatalf("invalid temporal %+v", v)
+		}
+		if !v.YearInRange() {
+			t.Fatalf("temporal %+v lies outside the openCypher year range", v)
 		}
 		b, err := v.AppendBinary(nil)
 		if err != nil {
@@ -42,9 +46,13 @@ func TestTemporalValidAndBounds(t *testing.T) {
 		hit["nanos-0"] = hit["nanos-0"] || v.Kind != value.TemporalDate && v.Nanos == 0
 		hit["nanos-day-max"] = hit["nanos-day-max"] || v.Kind == value.TemporalLocalTime && v.Nanos == nanosPerDay-1
 		hit["nanos-sec-max"] = hit["nanos-sec-max"] || v.Kind == value.TemporalDuration && v.Nanos == nanosPerSecond-1
-		hit["days-min"] = hit["days-min"] || v.Kind == value.TemporalDate && v.Days == math.MinInt64
-		hit["days-max"] = hit["days-max"] || v.Kind == value.TemporalDate && v.Days == math.MaxInt64
-		hit["seconds-max"] = hit["seconds-max"] || v.Kind == value.TemporalDateTime && v.Seconds == math.MaxInt64
+		hit["days-min"] = hit["days-min"] || v.Kind == value.TemporalDate && v.Days == minCypherDays
+		hit["days-max"] = hit["days-max"] || v.Kind == value.TemporalDate && v.Days == maxCypherDays
+		hit["ldt-min"] = hit["ldt-min"] || v.Kind == value.TemporalLocalDateTime && v.Seconds == minCypherSec
+		hit["ldt-max"] = hit["ldt-max"] || v.Kind == value.TemporalLocalDateTime && v.Seconds == maxCypherSec
+		wall := v.Seconds + int64(v.Offset)
+		hit["wall-min"] = hit["wall-min"] || v.Kind == value.TemporalDateTime && wall == minCypherSec
+		hit["wall-max"] = hit["wall-max"] || v.Kind == value.TemporalDateTime && wall == maxCypherSec
 		hit["zone"] = hit["zone"] || v.Zone != ""
 	}
 	for k := value.TemporalDate; k <= value.TemporalDuration; k++ {
@@ -52,7 +60,7 @@ func TestTemporalValidAndBounds(t *testing.T) {
 			t.Errorf("kind %d never produced", k)
 		}
 	}
-	for _, name := range []string{"offset-max", "offset-min", "nanos-0", "nanos-day-max", "nanos-sec-max", "days-min", "days-max", "seconds-max", "zone"} {
+	for _, name := range []string{"offset-max", "offset-min", "nanos-0", "nanos-day-max", "nanos-sec-max", "days-min", "days-max", "ldt-min", "ldt-max", "wall-min", "wall-max", "zone"} {
 		if !hit[name] {
 			t.Errorf("bound %s never reached", name)
 		}

@@ -265,7 +265,7 @@ func TimeValue(t time.Time) PropertyValue { return PropertyValue{kind: PropTime,
 // PropTime, which is not Cypher-visible and reads back as Null.)
 func DateValue(t time.Time) PropertyValue {
 	y, m, d := t.Date()
-	return TemporalValue(Temporal{Kind: TemporalDate, Days: daysFromCivil(y, int(m), d)})
+	return TemporalValue(Temporal{Kind: TemporalDate, Days: daysFromCivil(int64(y), int(m), d)})
 }
 
 // BytesValue builds a PropBytes wrapping b (no copy).

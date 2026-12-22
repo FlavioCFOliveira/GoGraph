@@ -35,7 +35,7 @@ func (t *Tx[N, W]) encodeWeight(w W) ([]byte, error) {
 // deltas E, D and T follow the endpoints' labels (§12.7).
 func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType string, w W, props []Property) (_ uint64, err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
-	if err := t.validateProps(props); err != nil {
+	if err := t.validateProps(ctx, props); err != nil {
 		return 0, err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
@@ -212,7 +212,7 @@ func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v 
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
-	if err := t.validateProp(key, v); err != nil {
+	if err := t.validateProp(ctx, key, v); err != nil {
 		return err
 	}
 	if err := t.ensureWriter(ctx); err != nil {

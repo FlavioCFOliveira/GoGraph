@@ -15,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -365,6 +366,12 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 	b.props = b.props[:0]
 	for i := range props {
 		p := &props[i]
+		// The openCypher year range of a temporal (rmp #3767), as the
+		// graph/lpg/paged write boundary applies it; a migration copying an
+		// existing store keeps every value it holds (temporalbound.KeepStored).
+		if err := temporalbound.Check(p.Key, p.Value); err != nil && !temporalbound.Keeping(ctx) {
+			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, owner, err)
+		}
 		k, err := b.intern(record.TokenPropKey, p.Key)
 		if err != nil {
 			return nil, err

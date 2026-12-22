@@ -491,7 +491,7 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 // returns its id. A repeated property key keeps its last value.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (_ uint64, err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
-	if err := t.validateProps(props); err != nil {
+	if err := t.validateProps(ctx, props); err != nil {
 		return 0, err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
@@ -522,7 +522,7 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 // property before anything is written.
 func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, props []Property) (id uint64, created bool, err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
-	if err := t.validateProps(props); err != nil {
+	if err := t.validateProps(ctx, props); err != nil {
 		return 0, false, err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
@@ -670,7 +670,7 @@ func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
-	if err := t.validateProp(key, v); err != nil {
+	if err := t.validateProp(ctx, key, v); err != nil {
 		return err
 	}
 	return t.setNodeProperty(ctx, id, key, v)
