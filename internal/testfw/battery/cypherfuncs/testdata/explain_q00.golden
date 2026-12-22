@@ -1,0 +1,15 @@
+-- MATCH (n:Person) RETURN n.name
+-- ExplainTable
++----------------------------------+----------+--------+
+| Operator                         | Est.Rows | Vars   |
++----------------------------------+----------+--------+
+| ProduceResults                   |        - | n.name |
+| └─ Projection                    |        - | n.name |
+|    └─ NodeByLabelScan [n:Person] |       12 | n      |
++----------------------------------+----------+--------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ NodeByLabelScan [n:Person] (est. rows=12, exact)
+

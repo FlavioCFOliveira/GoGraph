@@ -1,0 +1,19 @@
+-- MATCH (a:Person)-[:KNOWS*1..3]->(b) RETURN DISTINCT b.id
+-- ExplainTable
++----------------------------------------+----------+-------------+
+| Operator                               | Est.Rows | Vars        |
++----------------------------------------+----------+-------------+
+| ProduceResults                         |        - | b.id        |
+| └─ Distinct                            |        - | b.id        |
+|    └─ Projection                       |        - | b.id        |
+|       └─ VarLengthExpand               |        - | __anon_0, b |
+|          └─ NodeByLabelScan [a:Person] |       12 | a           |
++----------------------------------------+----------+-------------+
+
+-- ExplainLogical
+ProduceResults
+└─ Distinct
+   └─ Projection
+      └─ VarLengthExpand
+         └─ NodeByLabelScan [a:Person] (est. rows=12, exact)
+

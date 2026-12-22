@@ -1,0 +1,23 @@
+-- MATCH (p:Person)-[:LIVES_IN]->(c:City) RETURN c.name, count(*) AS n ORDER BY n DESC, c.name
+-- ExplainTable
++----------------------------------------------+----------+-------------+
+| Operator                                     | Est.Rows | Vars        |
++----------------------------------------------+----------+-------------+
+| ProduceResults                               |        - | c.name, n   |
+| └─ Sort                                      |        - | c.name, n   |
+|    └─ Projection                             |        - | c.name, n   |
+|       └─ EagerAggregation                    |        - | c.name, n   |
+|          └─ Selection                        |        - | __anon_0, c |
+|             └─ Expand (p)-[:LIVES_IN]->(c)   |       12 | __anon_0, c |
+|                └─ NodeByLabelScan [p:Person] |       12 | p           |
++----------------------------------------------+----------+-------------+
+
+-- ExplainLogical
+ProduceResults
+└─ Sort
+   └─ Projection
+      └─ EagerAggregation
+         └─ Selection
+            └─ Expand (p)-[:LIVES_IN]->(c) (est. rows=12, exact)
+               └─ NodeByLabelScan [p:Person] (est. rows=12, exact)
+

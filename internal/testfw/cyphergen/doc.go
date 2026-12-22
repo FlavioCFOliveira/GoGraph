@@ -22,10 +22,62 @@
 //     (Defect), for front-end tests that check the error a query must raise;
 //   - SchemaOf derives the Schema a query is generated against (labels,
 //     relationship types, property keys with their value kinds, property
-//     indexes) from a model version.
+//     indexes) from a model version, and DomainGraph a random graph whose
+//     values lie in the evaluator's domain;
+//   - Evaluate and EvaluateOpts are the reference evaluator of the Fragment
+//     profile (rmp #3669): a naive, independent implementation of the
+//     openCypher semantics over a model version, the oracle the model
+//     differential (internal/testfw/battery/cypherdiff) duels the engine
+//     against, as the Apache Lucene test framework duels optimised readers
+//     against naive ones (TestDuelingCodecs, CheckHits.checkTopScores);
+//   - FromEngine, CompareRows, MatchCreated, EntitySig and EquivKey are the comparison helpers the
+//     differential batteries share: engine values in the evaluator's domain,
+//     rows compared as a bag or tie group by tie group, and created entities
+//     matched by structure (their identities are the engine's to choose).
 //
-// It does not parse, plan or run a query and does not compare results: the
-// tests that use it do. It is used by test packages only.
+// It does not plan or run a query against the engine: the tests that use it
+// do. It is used by test packages only.
+//
+// # Reference evaluator
+//
+// Evaluate reads one model version into a private working graph and evaluates
+// the statement clause at a time (CIP2015-10-27 "State visibility between
+// clauses", TCK Create3 [3]): a MATCH enumerates every binding of its pattern
+// against the graph as the earlier clauses left it, with relationship
+// isomorphism inside the clause (openCypher 9 §3.1); an undirected pattern
+// traverses a relationship from both ends and a self-loop once (TCK Match2
+// [3], CountingSubgraphMatches1 [1]–[6]); a variable-length pattern enumerates
+// trails of its bounded length range, zero length included. An updating clause
+// processes rows in order. The projection evaluates the items, groups by
+// equivalence when an item aggregates, applies DISTINCT, ORDER BY under
+// orderability, SKIP and LIMIT.
+//
+// Values follow CIP2016-06-14 (adopted): equality and comparability are
+// three-valued; numbers compare exactly across integer and float, NaN makes
+// every ordering test false; strings compare by code point (GoGraph's declared
+// collation); lists compare in dictionary order (TCK Comparison1 [6],
+// Comparison2 [3]–[6]); orderability is total (map < node < relationship <
+// list < path < string < boolean < number, NaN last among numbers, null last);
+// equivalence is equality with null ≡ null and NaN ≡ NaN. Aggregates remove
+// nulls; min and max order by orderability (TCK Aggregation2); count(*) and
+// count of no row is 0, sum of no row 0, avg, min and max of no row null; sum
+// and avg skip non-numeric values as GoGraph's aggregators document
+// (openCypher leaves summing a non-number implementation-defined).
+//
+// Where openCypher leaves the outcome to the implementation the evaluator
+// returns ErrUnsupported instead of guessing, and the batteries skip the
+// statement: a type error in WHERE (a planner may evaluate a pushed conjunct
+// on rows no full match keeps), a type error a short-circuit can hide
+// (false AND x), an integer sum some order of accumulation overflows, a
+// comparison of nodes, relationships or maps by <. A statement whose writes
+// depend on row order fails with ErrOrderDependent. Results whose exact form
+// openCypher does not fix are expressed so that every correct answer matches:
+// a float sum or average is an Approx with a bound on the rounding error of
+// any accumulation order (Higham §4.2), a cell where grouping, DISTINCT, min
+// or max may keep any of several equivalent representations is an Alt, a
+// collect() list has unspecified element order, and the rows an ORDER BY does
+// not separate form a tie group (a group a SKIP or LIMIT cuts admits any of
+// its rows).
 //
 // # Grammar sources
 //
@@ -49,7 +101,11 @@
 // # Concurrency contract
 //
 // Every function of the package is safe for concurrent use with distinct
-// *rand.Rand values; a *rand.Rand is not safe for concurrent use. A Schema is
+// *rand.Rand values; a *rand.Rand is not safe for concurrent use. Evaluate
+// and EvaluateOpts read a model version, which is immutable, and commit
+// through a model transaction, so they must not run concurrently with another
+// writer of the same model (the model serialises its writers). Returned Rows
+// and Outcomes are owned by the caller. A Schema is
 // read, never modified, by Gen and GenInvalid, so one Schema may be shared by
 // goroutines that do not modify it. Returned queries and parameter maps are
 // owned by the caller.

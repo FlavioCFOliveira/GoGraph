@@ -1,0 +1,21 @@
+-- MATCH (a:Person), (c:City) WHERE a.id = c.id RETURN a.name, c.name
+-- ExplainTable
++----------------------------------------+----------+----------------+
+| Operator                               | Est.Rows | Vars           |
++----------------------------------------+----------+----------------+
+| ProduceResults                         |        - | a.name, c.name |
+| └─ Projection                          |        - | a.name, c.name |
+|    └─ Selection                        |        - | a, c           |
+|       └─ CartesianProduct              |        - | a, c           |
+|          ├─ NodeByLabelScan [c:City]   |        3 | c              |
+|          └─ NodeByLabelScan [a:Person] |       12 | a              |
++----------------------------------------+----------+----------------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ Selection
+      └─ CartesianProduct
+         ├─ NodeByLabelScan [c:City] (est. rows=3, exact)
+         └─ NodeByLabelScan [a:Person] (est. rows=12, exact)
+
