@@ -146,13 +146,52 @@ type mergeAction struct {
 	ord int
 }
 
+// MergeItem is one ON CREATE / ON MATCH SET item in structured form: a property
+// item sets Key and Value, a label item sets Labels. The names are the query's
+// identifiers verbatim, whatever characters they hold (rmp #3780).
+type MergeItem struct {
+	// TargetVar is the variable the item writes.
+	TargetVar string
+	// Key is the property key, and Value the printed right-hand side: parsed when
+	// it is a literal, otherwise computed by the evaluator registered under
+	// [MergeActionEvalKey].
+	Key, Value string
+	// Labels are the labels to add.
+	Labels []string
+	// Ord is the item's position in its list.
+	Ord int
+}
+
+// mergeActionsOf converts items to the operators' internal form.
+func mergeActionsOf(items []MergeItem) []mergeAction {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]mergeAction, len(items))
+	for i := range items {
+		it := &items[i]
+		out[i] = mergeAction{nodeVar: it.TargetVar, key: it.Key, value: it.Value, setLabels: it.Labels, ord: it.Ord}
+	}
+	return out
+}
+
+// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
+// structured form, replacing any that [NewMerge] parsed from text. Returns op for
+// chaining.
+func (op *Merge) WithActionItems(onCreate, onMatch []MergeItem) *Merge {
+	op.onCreateActions = mergeActionsOf(onCreate)
+	op.onMatchActions = mergeActionsOf(onMatch)
+	return op
+}
+
 // NewMerge creates a Merge operator.
 //
 // nodeVar is the variable bound to the merged node. labels and properties are
 // the node-pattern components used when creating a new node; properties is the
 // parsed property map (a *ast.MapLiteral, nil when absent), whose keys are used
 // verbatim. onCreateStrs and
-// onMatchStrs are opaque SET-item strings from the IR translator. searchFn
+// onMatchStrs are SET items as text (see [parseMergeActions] for its limits; the
+// engine passes none and uses [Merge.WithActionItems]). searchFn
 // executes the read side of the match. schema maps variable names to column
 // indices. mutator is the graph write surface.
 func NewMerge(
@@ -876,6 +915,10 @@ func MergeActionEvalKey(ord int, targetVar, key string) string {
 //   - `var:Label1:Label2…`         → label-set on the node
 //
 // Items that do not match either pattern are silently skipped.
+//
+// The text does not mark where a name ends, so a variable, key or label holding
+// `=`, `.`, `:` or edge whitespace is misread. The engine therefore never
+// parses query text here: it passes [MergeItem]s (rmp #3780).
 func parseMergeActions(strs []string) ([]mergeAction, error) {
 	out := make([]mergeAction, 0, len(strs))
 	for ord, s := range strs {

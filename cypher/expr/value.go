@@ -196,25 +196,6 @@ func (v IntegerValue) Equal(other Value) Value {
 		return BoolValue(v == o)
 	case FloatValue:
 		return BoolValue(intEqualsFloat(int64(v), float64(o)))
-	case NodeValue:
-		// Symmetric with NodeValue.Equal — accept a raw NodeID as equal
-		// to the projected NodeValue when the underlying IDs match.
-		return BoolValue(int64(v) == int64(o.ID))
-	case RelationshipValue:
-		// Symmetric with RelationshipValue.Equal — accept a raw edge ID
-		// as equal to the projected RelationshipValue.
-		return BoolValue(int64(v) == int64(o.ID))
-	case *LazyNodeValue:
-		// Symmetric with LazyNodeValue.Equal. Closing this leg keeps the
-		// invariant LOCAL: EquivalentHash buckets a lazy entity with the
-		// same hashFloatBits(id) as the raw ID, so an asymmetric Equal
-		// would make Equivalent depend on which side the caller passed
-		// first. The escaping-value gate makes that unreachable today; it
-		// should not also be what makes it correct.
-		return BoolValue(int64(v) == int64(o.ID()))
-	case *LazyRelationshipValue:
-		// Symmetric with LazyRelationshipValue.Equal — see above.
-		return BoolValue(int64(v) == int64(o.ID()))
 	}
 	return BoolValue(false)
 }
@@ -520,12 +501,11 @@ func (v NodeValue) String() string {
 }
 
 // Equal returns Null if other is Null, BoolValue(true) iff both refer to
-// the same node (node identity per openCypher semantics). The peer may
-// be a NodeValue (canonical projected form) or an IntegerValue carrying
-// the raw NodeID (the in-pipeline encoding emitted by NodeScan/Expand);
-// both forms compare on the underlying ID so `n = m` and similar
-// equalities work when one operand has flowed through a projection and
-// the other has not.
+// the same node (node identity per openCypher semantics), in its eager or lazy
+// form. A node never equals an integer, its own id included: values of different
+// types are not equal (CIP2016-06-14). The pipeline carries a node as its raw id
+// ([IntegerValue]); a reader that compares it with another value materialises it
+// first (rmp #3783).
 func (v NodeValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -533,8 +513,6 @@ func (v NodeValue) Equal(other Value) Value {
 	switch o := other.(type) {
 	case NodeValue:
 		return BoolValue(v.ID == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.ID) == int64(o))
 	case *LazyNodeValue:
 		return BoolValue(v.ID == o.id)
 	}
@@ -805,9 +783,8 @@ func LazyNodeID(v Value) (id uint64, ok bool) {
 	return 0, false
 }
 
-// Equal compares on node identity, symmetric with [NodeValue.Equal] and
-// [IntegerValue.Equal], so a lazy node compares equal to the same node in
-// eager or raw-NodeID form.
+// Equal compares on node identity, symmetric with [NodeValue.Equal], so a lazy
+// node compares equal to the same node in eager form.
 func (v *LazyNodeValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -817,8 +794,6 @@ func (v *LazyNodeValue) Equal(other Value) Value {
 		return BoolValue(v.id == o.id)
 	case NodeValue:
 		return BoolValue(v.id == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.id) == int64(o))
 	}
 	return BoolValue(false)
 }
@@ -985,8 +960,8 @@ func (v *LazyRelationshipValue) String() string {
 }
 
 // Equal compares on relationship identity, symmetric with
-// [RelationshipValue.Equal] and [IntegerValue.Equal], so a lazy relationship
-// compares equal to the same relationship in eager or raw-edge-id form.
+// [RelationshipValue.Equal], so a lazy relationship compares equal to the same
+// relationship in eager form.
 func (v *LazyRelationshipValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -996,8 +971,6 @@ func (v *LazyRelationshipValue) Equal(other Value) Value {
 		return BoolValue(v.id == o.id)
 	case RelationshipValue:
 		return BoolValue(v.id == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.id) == int64(o))
 	}
 	return BoolValue(false)
 }
@@ -1015,11 +988,8 @@ func (v RelationshipValue) String() string {
 
 // Equal returns Null if other is Null, BoolValue(true) iff both refer
 // to the same relationship (relationship identity per openCypher
-// semantics). Symmetric to [NodeValue.Equal]: the peer may be a
-// RelationshipValue (canonical projected form) or an IntegerValue
-// carrying the raw edge ID (the in-pipeline encoding emitted by
-// Expand), so `r = s` compares on the underlying ID regardless of
-// which side has flowed through a projection.
+// semantics), in its eager or lazy form. Like a node ([NodeValue.Equal]), a
+// relationship never equals an integer (rmp #3783).
 func (v RelationshipValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -1027,8 +997,6 @@ func (v RelationshipValue) Equal(other Value) Value {
 	switch o := other.(type) {
 	case RelationshipValue:
 		return BoolValue(v.ID == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.ID) == int64(o))
 	case *LazyRelationshipValue:
 		return BoolValue(v.ID == o.id)
 	}

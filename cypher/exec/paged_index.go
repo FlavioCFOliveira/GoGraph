@@ -311,10 +311,15 @@ func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, bu
 // Candidates implements [MergeIndexProbe] for a node index: the ids whose value
 // equals v at the transaction's current snapshot, which sees its own earlier
 // writes (index entries are written with the records, D9a) — a complete
-// candidate set, so ok is true. A read failure is recorded on the source and
-// declines (ok false), which leaves MERGE on its label walk.
+// candidate set, so ok is true. A value the index cannot seek
+// ([index.ErrUnsupportedSeek]: a list holding numbers) declines (ok false), which
+// leaves MERGE on its label walk (rmp #3779). A read failure is recorded on the
+// source and declines too.
 func (p *PagedPropIndex) Candidates(v lpg.PropertyValue, dst []uint64) ([]uint64, bool) {
 	out, err := p.appendSeek(context.Background(), true, v, nil, nil, dst)
+	if errors.Is(err, index.ErrUnsupportedSeek) {
+		return dst, false
+	}
 	if err != nil {
 		p.src.PagedReadFailed(err)
 		return dst, false

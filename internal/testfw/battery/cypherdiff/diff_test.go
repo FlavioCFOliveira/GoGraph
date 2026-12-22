@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -13,7 +12,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/cyphergen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
@@ -44,7 +42,7 @@ type mutation func(cols []string, rows [][]any) [][]any
 
 // stats counts a seed's statements by outcome.
 type stats struct {
-	reads, writes, failsBoth, skipped, awaiting int
+	reads, writes, failsBoth, skipped int
 }
 
 // divergence is a disagreement between the engine and the evaluator.
@@ -76,10 +74,9 @@ func TestCypherModelDifferential(t *testing.T) {
 			total.writes += st.writes
 			total.failsBoth += st.failsBoth
 			total.skipped += st.skipped
-			total.awaiting += st.awaiting
 		})
 	}
-	t.Logf("compared %d reads and %d writes (%d failing on both sides); skipped %d; set aside for known defects %d", total.reads, total.writes, total.failsBoth, total.skipped, total.awaiting)
+	t.Logf("compared %d reads and %d writes (%d failing on both sides); skipped %d", total.reads, total.writes, total.failsBoth, total.skipped)
 }
 
 // TestCypherModelDifferentialDetectsDroppedRow is the detector row: an engine
@@ -145,7 +142,7 @@ func runSeedDuel(t *testing.T, env *testfw.Env, mutate mutation) (*duel, stats, 
 			t.Errorf("engine close: %v", err)
 		}
 	})
-	d := &duel{ctx: ctx, t: t, eng: eng, g: g, m: m, mutate: mutate, awaitsFix: env.Config().AwaitsFix}
+	d := &duel{ctx: ctx, t: t, eng: eng, g: g, m: m, mutate: mutate}
 	want := testfw.AtLeast(r, perSeed)
 	var st stats
 	schema := schemaOf(m)
@@ -165,9 +162,6 @@ func runSeedDuel(t *testing.T, env *testfw.Env, mutate mutation) (*duel, stats, 
 		switch outcome {
 		case outcomeSkipped:
 			st.skipped++
-			continue
-		case outcomeAwaiting:
-			st.awaiting++
 			continue
 		case outcomeBothFail:
 			st.failsBoth++
@@ -258,7 +252,6 @@ const (
 	outcomeCompared outcome = iota
 	outcomeBothFail
 	outcomeSkipped
-	outcomeAwaiting // a known defect affects the statement
 )
 
 // duel runs statements on the engine and the evaluator.
@@ -269,9 +262,6 @@ type duel struct {
 	g      *paged.Graph[string, float64]
 	m      *model.Graph[string, float64]
 	mutate mutation
-	// awaitsFix compares the statements a known defect affects
-	// (GOGRAPH_TEST_AWAITSFIX=1); otherwise they are set aside.
-	awaitsFix bool
 }
 
 func writes(tree ast.Query) bool {
@@ -281,110 +271,12 @@ func writes(tree ast.Query) bool {
 
 // statement compares one statement; wrote reports a write statement.
 func (d *duel) statement(q string, tree ast.Query, params map[string]any) (wrote bool, oc outcome, err error) {
-	if !d.awaitsFix && (knownDefect(tree, params) != "" || d.selfLoopMerge(tree)) {
-		return writes(tree), outcomeAwaiting, nil
-	}
 	if writes(tree) {
 		oc, err = d.write(q, tree, params)
 		return true, oc, err
 	}
 	oc, err = d.read(q, tree, params)
 	return false, oc, err
-}
-
-// knownDefect returns the FINDING a statement is affected by, or "": a
-// MATCH with two comma-separated paths that each hold a relationship pattern
-// (the engine binds one relationship to both, rmp #3778),
-// a DETACH DELETE statement calling id() (rmp #3782), a MERGE whose
-// pattern map holds a list (an indexed numeric list fails,
-// rmp #3779) or whose labels, types or keys are not plain identifiers
-// (MERGE re-parses its printed pattern, rmp #3780).
-func knownDefect(tree ast.Query, params map[string]any) string {
-	for n := range ast.Walk(tree) {
-		switch x := n.(type) {
-		case *ast.Match:
-			if x.Pattern == nil {
-				continue
-			}
-			withRel := 0
-			for _, pp := range x.Pattern.Paths {
-				for el := pp.Head; el != nil; el = el.Next {
-					if el.Relationship != nil {
-						withRel++
-						break
-					}
-				}
-			}
-			if withRel >= 2 {
-				return "rmp #3778"
-			}
-		case *ast.DetachDelete:
-			for m := range ast.Walk(tree) {
-				if f, ok := m.(*ast.FunctionInvocation); ok && strings.EqualFold(f.Name, "id") {
-					return "rmp #3782"
-				}
-			}
-		case *ast.Merge:
-			for m := range ast.Walk(x.Pattern) {
-				switch y := m.(type) {
-				case *ast.ListLiteral:
-					return "rmp #3779"
-				case *ast.Parameter:
-					if _, isList := params[y.Name].([]any); isList {
-						return "rmp #3779"
-					}
-				case *ast.NodePattern:
-					if notPlain(y.Labels...) || mapKeysTrail(y.Properties) {
-						return "rmp #3780"
-					}
-				case *ast.RelationshipPattern:
-					if notPlain(y.Types...) || mapKeysTrail(y.Properties) {
-						return "rmp #3780"
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// notPlain reports a name MERGE's printed-pattern re-parse can mangle
-// (rmp #3780): one holding pattern punctuation (`:`, `(`, `)`,
-// `{`, `}`, `[`, `]`, `-`, `<`, `>`, `,`, backtick) or starting or ending in
-// whitespace.
-// selfLoopMerge reports a MERGE of a relationship pattern while the graph
-// holds a self-loop: MERGE does not match it (rmp #3781).
-func (d *duel) selfLoopMerge(tree ast.Query) bool {
-	merges := false
-	for n := range ast.Walk(tree) {
-		if m, ok := n.(*ast.Merge); ok && m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
-			merges = true
-		}
-	}
-	if !merges {
-		return false
-	}
-	v, _ := d.m.At(d.m.Version())
-	for _, id := range v.RelIDs() {
-		if r, _ := v.Rel(id); r.Src == r.Dst {
-			return true
-		}
-	}
-	return false
-}
-
-func notPlain(names ...string) bool {
-	for _, n := range names {
-		if n != strings.TrimSpace(n) || strings.ContainsAny(n, ":(){}[]-<>,`") {
-			return true
-		}
-	}
-	return false
-}
-
-func mapKeysTrail(e ast.Expression) bool {
-	m, ok := e.(*ast.MapLiteral)
-	return ok && notPlain(m.Keys...)
 }
 
 func skippable(err error) bool {
@@ -590,119 +482,4 @@ func (d *duel) assertModel(q string, params map[string]any) error {
 		return d.diverge(q, params, "the store differs from the model after the statement (listed above)")
 	}
 	return nil
-}
-
-// TestRelationshipUniquenessCommaPaths pins rmp #3778:
-// one relationship must not bind to two relationship patterns of a MATCH,
-// whatever the comma-separated paths share (openCypher 9, Uniqueness). Over a
-// single relationship every statement matches nothing.
-func TestRelationshipUniquenessCommaPaths(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3778")
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	if _, _, err := drain(eng.RunInTxAny(context.Background(), "CREATE (:L)-[:T]->(:L)", nil)); err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{
-		"MATCH (a)-[r1]->(b), (c)<-[r2]-(d) RETURN count(*) AS c",
-		"MATCH (a)-[r1]-(b), (c)<-[r2]-(d) RETURN count(*) AS c",
-		"MATCH (a)-[r1:T]-(b:L), (c:L)<-[r2]-(d:L) RETURN count(*) AS c",
-		"MATCH (x:L)-[r1:T]->(n), (y:L)-[r2:T]->(n) RETURN count(*) AS c",
-		"MATCH (x:L)-[:T*1]->(n), (y:L)-[:T*1]->(n) RETURN count(*) AS c",
-	} {
-		_, rows, err := drain(eng.RunAny(context.Background(), q, nil))
-		if err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-		if len(rows) != 1 || rows[0][0] != int64(0) {
-			t.Errorf("%s = %v, want 0", q, rows)
-		}
-	}
-}
-
-// TestMergeNumericListOnIndexedKey pins rmp #3779: MERGE matches
-// or creates a node whose indexed key holds a list of numbers.
-func TestMergeNumericListOnIndexedKey(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3779")
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	ctx := context.Background()
-	if _, _, err := drain(eng.RunInTxAny(ctx, "CREATE INDEX ixq FOR (n:Q) ON (n.p)", nil)); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 { // create, then match
-		if _, rows, err := drain(eng.RunInTxAny(ctx, "MERGE (n:Q {p: [1, 2]}) RETURN n.p AS p", nil)); err != nil || len(rows) != 1 {
-			t.Fatalf("MERGE of a numeric list on an indexed key: rows %v, error %v", rows, err)
-		}
-	}
-}
-
-// TestMergeEscapedLabelWhitespace pins rmp #3780: MERGE keeps an
-// escaped label exactly, as CREATE does.
-func TestMergeEscapedLabelWhitespace(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3780")
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	_, rows, err := drain(eng.RunInTxAny(context.Background(), "MERGE (n:`m ` {p: 1}) RETURN labels(n) AS l", nil))
-	if err != nil || len(rows) != 1 || cyphergen.Render(rows[0][0]) != `["m "]` {
-		t.Fatalf("labels after MERGE (n:`m `) = %v (error %v), want [\"m \"]", rows, err)
-	}
-}
-
-// TestMergeMatchesSelfLoop pins rmp #3781: MERGE matches an
-// existing self-loop, as MATCH does, and creates nothing.
-func TestMergeMatchesSelfLoop(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3781")
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	ctx := context.Background()
-	for _, q := range []string{"CREATE (x:A:B)-[:T0]->(x)", "MERGE (n0:B)<-[r:T0]-(:A) RETURN id(n0) AS n"} {
-		if _, _, err := drain(eng.RunInTxAny(ctx, q, nil)); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	if _, rows, err := drain(eng.RunAny(ctx, "MATCH (n) RETURN count(n) AS c", nil)); err != nil || len(rows) != 1 || rows[0][0] != int64(1) {
-		t.Fatalf("nodes after MERGE of an existing self-loop: %v (error %v), want 1", rows, err)
-	}
-}
-
-// TestDetachDeleteIDPredicate pins rmp #3782: id() of a node
-// bound through a variable-length self-cycle works in a DETACH DELETE
-// statement as it does in a SET statement.
-func TestDetachDeleteIDPredicate(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3782")
-	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	ctx := context.Background()
-	if _, _, err := drain(eng.RunInTxAny(ctx, "CREATE (x:L)-[:T1]->(x), (x)-[:T1]->(x), (x)-[:T1]->(:M)", nil)); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := drain(eng.RunInTxAny(ctx, "MATCH (n0:L)-[:T1]-(n1)<-[:T1*1..2]-(n1) WHERE id(n1) <= id(n0) DETACH DELETE n1", nil)); err != nil {
-		t.Fatalf("DETACH DELETE with an id() predicate failed: %v", err)
-	}
 }

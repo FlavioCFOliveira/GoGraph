@@ -154,29 +154,21 @@ type translator struct {
 	// rooted at an Argument leaf). matchPattern saves and restores this
 	// set per call so nested patterns observe the correct scope.
 	outerBoundRels map[string]struct{}
-	// clausePatternRels carries the relationship-variable names bound by
-	// the path patterns that precede the current one WITHIN THE SAME
-	// comma-separated MATCH clause. openCypher applies relationship-
-	// isomorphism (cyphermorphism) across the entire MATCH clause
-	// (openCypher 9 §3.2.2; Francis et al. SIGMOD 2018 §3), so two
-	// comma-separated patterns must not bind the same physical edge to two
-	// DISTINCT relationship variables. matchPattern grows this set as it
-	// walks the comma-separated path list and the per-path builders seed
-	// each pattern's sibling/excluded-rel set from it. It is DISTINCT from
-	// [outerBoundRels]: that set carries rels bound by preceding MATCH/WITH
-	// CLAUSES, where the no-repeat rule does NOT apply between distinct
-	// variables (two different rel vars in separate clauses may bind the
-	// same edge) — it only matters there for a single rel variable reused
-	// across clauses, which the VLE exclusion handles via outerBoundRels.
-	// matchPattern saves and restores clausePatternRels per call so nested
-	// patterns observe the correct scope.
-	clausePatternRels map[string]struct{}
-	// clauseVLERels marks which entries of clausePatternRels are bound by a
-	// variable-length relationship pattern (and therefore hold a LIST of
-	// edges rather than a single edge). The single-edge identity
-	// predicate used for the cross-pattern no-repeat-relationship filter
-	// cannot address a list, so VLE clause rels are skipped by that filter.
-	clauseVLERels map[string]struct{}
+	// clauseRels lists, in pattern order, the relationship variables bound by
+	// the path patterns of the current MATCH clause translated so far, fixed and
+	// variable-length alike. No match binds one relationship to two relationship
+	// patterns of one MATCH, whatever its comma-separated paths share (openCypher
+	// 9, Uniqueness; rmp #3778), so every later path is checked against them:
+	//
+	//   - a path correlated on its leading node sees their columns, and its hops
+	//     exclude them ([Expand.SiblingRelVars], [VarLengthExpand.ExcludedRelVars]);
+	//   - a path joined by a plain [Apply] does not, and the Apply carries the
+	//     check ([Apply.Disjoint]).
+	//
+	// It is distinct from outerBoundRels: relationships of an earlier clause do
+	// not take part unless the pattern names them again. [translator.enterClause]
+	// saves and restores both, so a nested pattern has its own scope.
+	clauseRels []string
 	// merges records the AST-derived read and write footprint of every MERGE
 	// operator this translator built, for the clause-isolation analysis of
 	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.

@@ -90,7 +90,9 @@ func Equivalent(a, b Value) bool {
 // FloatValue, IntegerValue, NodeValue, RelationshipValue, *LazyNodeValue and
 // *LazyRelationshipValue branches of [EquivalentHash]: each of those routes its
 // numeric or identity payload through this one float64 domain so that every pair
-// the comparator treats as EQUAL lands in the same bucket.
+// the comparator treats as EQUAL lands in the same bucket. An entity also shares
+// the bucket of the integer equal to its id, which the comparator keeps apart
+// (rmp #3783).
 //
 // # Why the shared float64 domain stays consistent with the exact comparator
 //
@@ -99,8 +101,8 @@ func Equivalent(a, b Value) bool {
 // when f is a whole number in int64 range with int64(f) == k — and for every
 // such pair float64(k) == f holds exactly (k is f's exact integer value, which
 // f already represents as a float64), so hashFloatBits(float64(k)) ==
-// hashFloatBits(f). Integer-vs-integer equality, and node/relationship-identity
-// against an Integer carrying the raw ID, are likewise exact int64 comparisons
+// hashFloatBits(f). Integer-vs-integer equality, and node/relationship
+// identity, are likewise exact 64-bit comparisons
 // whose operands hash through the same float64 image. The [EquivalentHash]
 // invariant this file exists to satisfy — a Equivalent b ⟹ same hash —
 // therefore holds.
@@ -152,13 +154,10 @@ func hashFloatBits(f float64) uint64 {
 //   - IntegerValue, [NodeValue], [*LazyNodeValue], [RelationshipValue] and
 //     [*LazyRelationshipValue] all hash through the same float64 domain as
 //     FloatValue (see [hashFloatBits]), so any pair of these that Equal treats as
-//     equal — an Integer and a numerically-equal Float, or a node/
-//     relationship and an IntegerValue carrying its raw ID (the in-pipeline
-//     encoding NodeScan/Expand emit, per [NodeValue.Equal] /
-//     [RelationshipValue.Equal] / [LazyNodeValue.Equal]) — always lands in
-//     the same hash bucket. Each of their own [Value.Hash] methods folds
-//     raw ID/int64 bits directly, unrelated to the IEEE-754 float64 bit
-//     pattern, which is exactly why DISTINCT/grouping must call
+//     equal — an Integer and a numerically-equal Float, or the eager and the
+//     lazy form of one entity — always lands in the same hash bucket. Each of
+//     their own [Value.Hash] methods folds raw ID/int64 bits directly,
+//     unrelated to the IEEE-754 float64 bit pattern, which is exactly why DISTINCT/grouping must call
 //     EquivalentHash and never call Hash directly on any of these types.
 //     A NodeValue/RelationshipValue ID exceeding 2^53 hashes lossily (the
 //     same accepted, bounded hash-quality trade-off IntegerValue already

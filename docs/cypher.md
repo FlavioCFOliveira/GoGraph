@@ -202,6 +202,11 @@ produces one row with the path variable set to `null`. Over a multigraph,
 each relationship in the returned path reports its own type and properties
 (parallel edges of different types are not collapsed).
 
+A relationship is bound at most once in one `MATCH`: every relationship pattern of the
+clause, in all its comma-separated paths and including variable-length ones, binds a
+different relationship. Separate `MATCH` clauses are independent. The relationships of a
+`shortestPath()` or `allShortestPaths()` pattern do not take part.
+
 ### WHERE
 
 Filters rows produced by the preceding clause.
@@ -345,6 +350,9 @@ RETURN DISTINCT n.name
 ```
 
 `DISTINCT` may appear on `RETURN` or `WITH`.
+
+A node or relationship is never equal or equivalent to a number, its own `id()` included, so
+`DISTINCT` and grouping keep `n` and `id(n)` apart.
 
 ### OPTIONAL MATCH
 
@@ -544,6 +552,10 @@ MERGE (n:Person {email: 'alice@example.com'})
 `MERGE` is atomic with respect to the current transaction. It is equivalent to
 "find or create" and is safe to retry.
 
+`MERGE` matches as `MATCH` does: two node patterns may bind the same node, so an existing
+self-loop matches. A list of numbers on an indexed key is matched by a label scan, because no
+index seek answers it.
+
 ### SET
 
 Sets node properties or adds a label.
@@ -619,6 +631,11 @@ DELETE r
 MATCH (n:Person {name: 'Alice'})
 DETACH DELETE n
 ```
+
+Expressions evaluated before the clause see the graph as it was before any row was deleted.
+After it, `id()` of a deleted node still answers; reading its properties or labels raises
+`EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
+relationship.
 
 ### FOREACH
 

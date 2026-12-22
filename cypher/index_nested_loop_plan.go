@@ -107,7 +107,9 @@ func tryBuildIndexNestedLoopJoin(
 		return nil, false, nil
 	}
 	apply, ok := sel.Child.(*ir.Apply)
-	if !ok {
+	if !ok || apply.Disjoint != nil {
+		// Disjoint names a relationship of the inner arm, which below must be a
+		// bare scan; declining keeps the check with the builds that apply it.
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)

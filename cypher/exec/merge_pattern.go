@@ -411,8 +411,9 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 	return op, nil
 }
 
-// WithActions parses and attaches ON CREATE / ON MATCH SET items (the same
-// opaque-string representation [Merge] uses). Each item may target any
+// WithActions parses and attaches ON CREATE / ON MATCH SET items given as text
+// (see [parseMergeActions] for its limits; the engine uses
+// [MergePattern.WithActionItems]). Each item may target any
 // variable in the chain (a fresh node, a bound node, or a hop's relationship
 // variable) — dispatched at apply time by the parsed action's target name.
 func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergePattern, error) {
@@ -427,6 +428,15 @@ func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergeP
 	op.onCreateActions = oc
 	op.onMatchActions = om
 	return op, nil
+}
+
+// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
+// structured form, replacing any that [MergePattern.WithActions] parsed from
+// text. Returns op for chaining.
+func (op *MergePattern) WithActionItems(onCreate, onMatch []MergeItem) *MergePattern {
+	op.onCreateActions = mergeActionsOf(onCreate)
+	op.onMatchActions = mergeActionsOf(onMatch)
+	return op
 }
 
 // WithActionEvals attaches per-row RHS evaluators for ON CREATE / ON MATCH
@@ -997,6 +1007,12 @@ func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, t
 	if checkReverse {
 		for _, n := range op.mutator.InNeighbours(fromKey) {
 			tryNeighbour(n)
+		}
+		// InNeighbours leaves self-loops out, and OutNeighbours lists them only
+		// when the hop also admits the forward direction. Two node positions may
+		// bind one node, as in MATCH (rmp #3781).
+		if !checkForward {
+			tryNeighbour(fromKey)
 		}
 	}
 	return out, nil

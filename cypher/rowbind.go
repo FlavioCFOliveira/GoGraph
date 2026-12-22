@@ -124,6 +124,9 @@ const (
 	// per-row path never asks the question, so recording an answer would be a
 	// fact nothing reads.
 	bindScalarUsed
+	// bindNodeOfDelete — bopts.deleteNodeVars holds the name: the statement
+	// deletes, and the name only ever binds nodes ([nodeVarsOfDelete]).
+	bindNodeOfDelete
 )
 
 // bindEntityKinds is the subset whose reconstruction can FAIL and fall through to
@@ -831,6 +834,11 @@ func resolveBoundVar(w schemaBinding, b *buildOpts, scalarUse map[string]*nodeSc
 		if b.projAliasScalarCols != nil {
 			if _, ok := b.projAliasScalarCols[w.name]; ok {
 				v.kind |= bindProjAliasScalarCol
+			}
+		}
+		if b.deleteNodeVars != nil {
+			if _, ok := b.deleteNodeVars[w.name]; ok {
+				v.kind |= bindNodeOfDelete
 			}
 		}
 	}

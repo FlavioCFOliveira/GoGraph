@@ -216,9 +216,9 @@ func TestPatternPredicateFilter_Results(t *testing.T) {
 			"0,1;0,2;1,2;2,0"},
 		// A bound relationship variable inside the pattern.
 		{`MATCH (a:P)-[r:K]->(b:P) WHERE (b)<-[r]-(a) AND (b)-[:K]->(:P {i: 0}) RETURN a.i, b.i ORDER BY a.i, b.i`, "0,2;1,2"},
-		// Identity: a node is never equal to a float, even one of its id's magnitude.
+		// Identity: a node is never equal to a number, its own id included (rmp #3783).
 		{`MATCH (a:P {i: 0}) WITH a, toFloat(id(a)) AS f MATCH (b:P) WHERE b = f RETURN count(*)`, "0"},
-		{`MATCH (a:P {i: 0}) WITH a, id(a) AS n MATCH (b:P) WHERE b = n RETURN count(*)`, "1"},
+		{`MATCH (a:P {i: 0}) WITH a, id(a) AS n MATCH (b:P) WHERE b = n RETURN count(*)`, "0"},
 		{`MATCH (a:P)-[:K]->(b:P) WHERE a <> b RETURN count(*)`, "4"},
 		{`MATCH (a:P)-[:K]->(b:P) WHERE a = b RETURN a.i`, "3"},
 	} {

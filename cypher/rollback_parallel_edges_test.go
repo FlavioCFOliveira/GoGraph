@@ -48,7 +48,9 @@ var parallelEdgeSeed = []string{
 var parallelEdgeStatements = []string{
 	"MATCH (a:S)-[:T]->(b) CREATE (b)-[:T {w: 100}]->(:S {k: 100 + b.k}) RETURN a.k, b.k",
 	"MATCH (a:S)-[r:T]->(b) DELETE r RETURN a.k, b.k",
-	"MATCH (a:S)-[:T]->(b) DETACH DELETE b RETURN a.k",
+	// id, not a property: a is deleted too, as the b of another row, and a
+	// property of a deleted node raises DeletedEntityAccess (rmp #3782).
+	"MATCH (a:S)-[:T]->(b) DETACH DELETE b RETURN id(a)",
 	"MATCH (a:S {k: 1}) DETACH DELETE a",
 	"MATCH p = (a:S {k: 1})-[:T]->(:S {k: 2}) DETACH DELETE p",
 	"MATCH (a:S)-->(b) CREATE (a)-[:V {w: -1}]->(b) RETURN a.k, b.k",

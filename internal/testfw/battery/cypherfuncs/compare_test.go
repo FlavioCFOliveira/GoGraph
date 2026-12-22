@@ -1,10 +1,14 @@
 package cypherfuncs_test
 
 import (
+	"context"
+	"errors"
 	"math"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -69,9 +73,6 @@ func TestEquivalenceContracts(t *testing.T) {
 		expr.Null)
 	for range n {
 		a, b := vals[r.IntN(len(vals))], vals[r.IntN(len(vals))]
-		if entityNumber(a, b) {
-			continue // rmp #3783, TestEntityIntegerEquivalence
-		}
 		_, am := a.(expr.MapValue)
 		_, bm := b.(expr.MapValue)
 		if am && bm {
@@ -113,33 +114,13 @@ func TestHashRowEqualityContract(t *testing.T) {
 	}
 }
 
-// entityNumber reports a node or relationship paired with a number, on
-// which Equivalent departs from the CIP (rmp #3783).
-func entityNumber(a, b expr.Value) bool {
-	isEntity := func(v expr.Value) bool {
-		switch v.(type) {
-		case expr.NodeValue, expr.RelationshipValue:
-			return true
-		}
-		return false
-	}
-	isNumber := func(v expr.Value) bool {
-		switch v.(type) {
-		case expr.IntegerValue, expr.FloatValue:
-			return true
-		}
-		return false
-	}
-	return (isEntity(a) && isNumber(b)) || (isNumber(a) && isEntity(b))
-}
-
 // TestEntityIntegerEquivalence requires a node or relationship never to be
 // equivalent to a number (CIP2016-06-14: equivalence is equality except for
 // null and NaN; values of different types are not equal): DISTINCT and
-// grouping otherwise fold a node with the integer equal to its id.
+// grouping otherwise fold a node with the integer equal to its id. The same holds
+// for `=`, IN and a simple CASE (rmp #3783).
 func TestEntityIntegerEquivalence(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3783")
 	for _, pair := range [][2]expr.Value{
 		{expr.NodeValue{ID: 1}, expr.IntegerValue(1)},
 		{expr.RelationshipValue{ID: 2, Type: "T"}, expr.IntegerValue(2)},
@@ -148,6 +129,70 @@ func TestEntityIntegerEquivalence(t *testing.T) {
 		if expr.Equivalent(pair[0], pair[1]) {
 			t.Errorf("Equivalent(%s, %s) = true, want false", render(pair[0]), render(pair[1]))
 		}
+		for _, p := range [][2]expr.Value{pair, {pair[1], pair[0]}} {
+			if got := p[0].Equal(p[1]); got != expr.BoolValue(false) {
+				t.Errorf("%s = %s is %v, want false", render(p[0]), render(p[1]), got)
+			}
+		}
+	}
+
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+	t.Cleanup(func() {
+		if err := eng.Close(); err != nil {
+			t.Errorf("engine close: %v", err)
+		}
+	})
+	run := func(q string) []expr.Value {
+		t.Helper()
+		res, err := eng.RunInTxAny(context.Background(), q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		var first []expr.Value
+		for res.Next() {
+			if first == nil {
+				for i := range res.Columns() {
+					first = append(first, res.ValueAt(i))
+				}
+			}
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return first
+	}
+	run("CREATE (:City)-[:R]->(:Town)")
+	for _, e := range []string{"MATCH (e:City)", "MATCH ()-[e:R]->()"} {
+		for _, c := range []struct {
+			ret  string
+			want expr.Value
+		}{
+			{"RETURN e = id(e)", expr.BoolValue(false)},
+			{"RETURN id(e) = e", expr.BoolValue(false)},
+			{"RETURN e <> id(e)", expr.BoolValue(true)},
+			{"RETURN e = e", expr.BoolValue(true)},
+			{"RETURN e IN [id(e)]", expr.BoolValue(false)},
+			{"RETURN id(e) IN [e]", expr.BoolValue(false)},
+			{"RETURN [e] = [id(e)]", expr.BoolValue(false)},
+			{"RETURN CASE e WHEN id(e) THEN 1 ELSE 2 END", expr.IntegerValue(2)},
+			{"UNWIND [e, id(e)] AS x RETURN count(DISTINCT x)", expr.IntegerValue(2)},
+			{"UNWIND [e, id(e), e] AS x RETURN size(collect(DISTINCT x))", expr.IntegerValue(2)},
+			{"UNWIND [e, id(e), e] AS x WITH DISTINCT x RETURN count(*)", expr.IntegerValue(2)},
+			{"UNWIND [e, id(e), e] AS x WITH x, count(*) AS n RETURN count(n)", expr.IntegerValue(2)},
+			{"WITH e AS a, id(e) AS b WHERE a = b RETURN count(*)", expr.IntegerValue(0)},
+		} {
+			q := e + " " + c.ret
+			if got := run(q); len(got) != 1 || got[0] != c.want {
+				t.Errorf("%s = %v, want %v", q, got, c.want)
+			}
+		}
+	}
+	// One node reaching a DISTINCT through two columns, one carried as the
+	// pipeline's id and one as a node value, is one value.
+	const mixed = "MATCH (l:City) CALL { MATCH (u:City) RETURN u } UNWIND [1, 2] AS i " +
+		"WITH CASE WHEN i = 1 THEN l ELSE u END AS d WITH DISTINCT d RETURN count(*)"
+	if got := run(mixed); len(got) != 1 || got[0] != expr.IntegerValue(1) {
+		t.Errorf("%s = %v, want 1", mixed, got)
 	}
 }
 

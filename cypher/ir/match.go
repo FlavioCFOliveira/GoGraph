@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -192,6 +191,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 		return NewArgumentWithTag(childVarSlice(child), outerArgTag), nil
 	}
 
+	defer t.enterClause(pat, child)()
 	ctx := newOptionalInnerCtx(child)
 
 	var plan LogicalPlan
@@ -271,6 +271,7 @@ func (t *translator) appendOptionalInnerPath(
 	for _, v := range pathPatternVars(pp) {
 		ctx.innerBound[v] = struct{}{}
 	}
+	t.recordClauseRels(pp)
 	return plan, nil
 }
 
@@ -295,26 +296,11 @@ func (t *translator) firstOptionalPath(
 	if err != nil {
 		return nil, err
 	}
-	// destRebinding equality selections inside p reference outer-bound
-	// variables (e.g. synthetic == b where b is bound by the surrounding
-	// MATCH). Inside the inner pipeline those references resolve against
-	// inner-only rows that lack outer columns — the equality always
-	// returns NULL and the inner emits zero rows. Hoist these Selections
-	// OUT of p and re-apply them ON TOP of the plain-Apply concat, where
-	// the combined row carries both outer and inner columns and the
-	// equality can resolve.
-	outerVars := ctx.outerVars
-	body, hoisted := peelOuterDestRebinding(p, outerVars)
-	// The first path has no shared variable with the outer. Wrap the body
-	// with a plain Apply over an Argument leaf carrying the outer vars.
+	// The first path has no shared variable with the outer. Join it to an
+	// Argument leaf carrying the outer vars.
 	ctx.outerArgConsumed = true
 	argLeaf := NewArgumentWithTag(childVarSlice(child), outerArgTag)
-	var plan LogicalPlan = NewApply(argLeaf, body)
-	// Re-apply the hoisted Selections on top of the combined row.
-	for _, sel := range hoisted {
-		plan = NewSelectionExpr(sel.Predicate, sel.PredicateExpr, plan)
-	}
-	return plan, nil
+	return t.joinPath(argLeaf, p, pp, ctx.outerVars), nil
 }
 
 // peelOuterDestRebinding strips from p every Selection whose predicate reads
@@ -595,7 +581,7 @@ func (t *translator) subsequentOptionalPath(
 	if err != nil {
 		return nil, err
 	}
-	return NewApply(plan, p), nil
+	return t.joinPath(plan, p, pp, ctx.innerBound), nil
 }
 
 // copyVarSet returns a defensive copy of a variable set.
@@ -684,33 +670,15 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 			boundVars[v] = struct{}{}
 		}
 	}
-	// Snapshot the outer-scope rel vars (relationship vars bound BEFORE this
-	// matchPattern call) that THIS pattern reuses, so VarLengthExpand
-	// construction below can wire them into the no-repeated-relationships
-	// exclusion set (Match4 [7]). Only the reused ones: relationship
-	// uniqueness binds the relationships of one MATCH pattern together, and a
-	// reused variable is one of them, but a variable bound by an earlier
-	// clause that this pattern does not name is not part of it and may bind
-	// the same relationship as any hop here (openCypher 9, MATCH; rmp #2921).
-	// Save and restore so nested matchPattern calls do not bleed outer scope
-	// into deeper patterns.
-	prevOuterRels := t.outerBoundRels
-	t.outerBoundRels = reusedOuterRels(liveRelVars(child), pat)
-	defer func() { t.outerBoundRels = prevOuterRels }()
-	// Reset the per-clause cross-pattern relationship-variable accumulator
-	// (save/restore for nested matchPattern calls). It starts empty: the
-	// no-repeat-relationship rule binds the comma-separated patterns of THIS
-	// MATCH clause together, not against rels from preceding clauses.
-	prevClauseRels := t.clausePatternRels
-	prevClauseVLERels := t.clauseVLERels
-	t.clausePatternRels = map[string]struct{}{}
-	t.clauseVLERels = map[string]struct{}{}
-	defer func() {
-		t.clausePatternRels = prevClauseRels
-		t.clauseVLERels = prevClauseVLERels
-	}()
+	defer t.enterClause(pat, child)()
+	pure := pureBoundRelPath(pat, child)
+	if pure >= 0 {
+		// The path is planned as nothing, so no hop of it checks the others:
+		// record its relationship first and every other path checks it.
+		t.recordClauseRels(pat.Paths[pure])
+	}
 
-	for _, pp := range pat.Paths {
+	for i, pp := range pat.Paths {
 		// Detect whether this path's leading node variable (or, for a
 		// shortest-path binding, its trailing endpoint) is already bound by
 		// the cumulative plan. When it is, build the path with an Argument leaf
@@ -737,11 +705,10 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		// MATCH/WITH) and no inline filter narrows the match further, the
 		// path needs no Scan/Expand — the upstream row already carries
 		// every binding the pattern names.
-		if isPureBoundRelPath(pp, outputVarSet(plan)) {
+		if i == pure {
 			for _, v := range pathPatternVars(pp) {
 				boundVars[v] = struct{}{}
 			}
-			t.recordClauseRels(pp)
 			continue
 		}
 
@@ -757,65 +724,11 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 			plan = NewCorrelatedApplyWithTag(plan, innerPlan, tag)
 		} else {
 			// No shared variable — fall back to plain Apply (Cartesian product).
-			// destRebinding equality selections inside p that reference
-			// outer-bound variables would, after the fresh-schema isolation
-			// applied by buildOperator's plain-Apply branch, fail to
-			// resolve the outer reference (the inner row has only inner
-			// columns). Hoist those Selections OUT of p and re-apply them
-			// on top of the Apply, where the combined outer||inner row
-			// makes the outer reference reachable.
 			p, err := t.matchPathPattern(pp, optional, "", copyVarSet(boundVars))
 			if err != nil {
 				return nil, err
 			}
-			body, hoisted := peelOuterDestRebinding(p, boundVars)
-			var combined LogicalPlan = NewApply(plan, body)
-			for _, sel := range hoisted {
-				combined = NewSelectionExpr(sel.Predicate, sel.PredicateExpr, combined)
-			}
-			// Cross-pattern no-repeat-rel: when the inner pattern
-			// reuses a rel variable bound by the outer plan, the inner
-			// subtree's VLE steps cannot see the outer rel through plain
-			// Apply's fresh-schema isolation. Layer a post-Apply
-			// Selection above that filters out rows where any inner
-			// VLE's traversed edge list contains the outer rel's id
-			// (Match4 [7]). The predicate matches on the forward edge
-			// positions the VarLengthExpand flat list carries (one per
-			// hop triple, stride exec.VLEHopStride), so it is robust to
-			// the flat-list encoding details.
-			// Outer-scope rels (reused rel variables from preceding
-			// MATCH/WITH clauses) PLUS prior comma-separated patterns of
-			// THIS MATCH clause: an inner VLE step must not re-traverse the
-			// single edge bound to any of them. The clause-pattern rels
-			// enforce relationship-isomorphism across the comma boundary
-			// (openCypher 9 §3.2.2); they are single-hop Expand rels that
-			// live in the outer (left) side of the Apply, so the identity
-			// comparison in buildVLENoRepeatRelPredicate addresses them
-			// correctly. Single-edge rels only — the predicate compares each
-			// element with ONE relationship, so VLE clause rels are skipped
-			// here (the VLE-vs-VLE same-edge case is not exercised by the
-			// TCK).
-			noRepeatRels := keysOf(t.outerBoundRels)
-			for _, v := range keysOf(t.clausePatternRels) {
-				if _, isVLE := t.clauseVLERels[v]; isVLE {
-					continue
-				}
-				noRepeatRels = append(noRepeatRels, v)
-			}
-			vleRelVars := collectInnerVLERelVars(body)
-			seenPred := map[string]struct{}{}
-			for _, outerRel := range noRepeatRels {
-				for _, vleRel := range vleRelVars {
-					pred := buildVLENoRepeatRelPredicate(outerRel, vleRel)
-					key := pred.String()
-					if _, dup := seenPred[key]; dup {
-						continue
-					}
-					seenPred[key] = struct{}{}
-					combined = NewSelectionExpr(key, pred, combined)
-				}
-			}
-			plan = combined
+			plan = t.joinPath(plan, p, pp, boundVars)
 		}
 		for _, v := range pathPatternVars(pp) {
 			boundVars[v] = struct{}{}
@@ -823,6 +736,41 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		t.recordClauseRels(pp)
 	}
 	return plan, nil
+}
+
+// enterClause opens the relationship-uniqueness scope of one MATCH or OPTIONAL
+// MATCH clause over child and returns the function that closes it.
+//
+// Uniqueness binds the relationships of one pattern together. A relationship
+// variable bound by an earlier clause takes part only when the pattern names it
+// again; one the pattern does not name may bind the same relationship as any hop
+// here (openCypher 9, MATCH; rmp #2921).
+func (t *translator) enterClause(pat *ast.Pattern, child LogicalPlan) (leave func()) {
+	prevOuter, prevClause := t.outerBoundRels, t.clauseRels
+	t.outerBoundRels, t.clauseRels = reusedOuterRels(liveRelVars(child), pat), nil
+	return func() { t.outerBoundRels, t.clauseRels = prevOuter, prevClause }
+}
+
+// joinPath joins body, the plan of the path pp, to plan with a plain [Apply]:
+// pp shares no leading node with the variables in bound. The arms do not see each
+// other's columns, so what relates them is applied above:
+//
+//   - the predicates of body that read a variable of bound (an equality on a
+//     shared trailing node, a property map over an earlier variable) are hoisted
+//     onto the combined row, where that variable resolves;
+//   - the relationships of pp must differ from those of the clause's earlier
+//     paths ([Apply.Disjoint], rmp #3778).
+func (t *translator) joinPath(plan, body LogicalPlan, pp *ast.PathPattern, bound map[string]struct{}) LogicalPlan {
+	body, hoisted := peelOuterDestRebinding(body, bound)
+	apply := NewApply(plan, body)
+	if rels := pathRelVars(pp); len(rels) > 0 && len(t.clauseRels) > 0 {
+		apply.Disjoint = &RelDisjoint{Outer: slices.Clone(t.clauseRels), Inner: rels}
+	}
+	var out LogicalPlan = apply
+	for _, sel := range hoisted {
+		out = NewSelectionExpr(sel.Predicate, sel.PredicateExpr, out)
+	}
+	return out
 }
 
 // reusedOuterRels returns the members of outer — the relationship variables
@@ -849,128 +797,26 @@ func reusedOuterRels(outer map[string]struct{}, pat *ast.Pattern) map[string]str
 	return out
 }
 
-// recordClauseRels adds every relationship variable bound by pp (named or
-// synthetic, single-hop or variable-length) to the per-clause cross-pattern
-// accumulator t.clausePatternRels, and records which of them are VLE rels in
-// t.clauseVLERels. matchPattern calls it after each comma-separated path
-// pattern so the NEXT pattern's relationship-isomorphism enforcement excludes
-// the edges these patterns bind (openCypher 9 §3.2.2). VLE rels are tracked
-// separately because they bind a LIST of edges, which the single-edge
-// identity predicate cannot address.
+// recordClauseRels adds the relationship variables of pp to the relationships the
+// clause's later paths must differ from.
 func (t *translator) recordClauseRels(pp *ast.PathPattern) {
-	if t.clausePatternRels == nil {
-		t.clausePatternRels = map[string]struct{}{}
-	}
-	if t.clauseVLERels == nil {
-		t.clauseVLERels = map[string]struct{}{}
-	}
-	el := pp.Head
-	for el != nil {
-		if el.Relationship != nil && el.Relationship.Variable != nil {
-			if v := *el.Relationship.Variable; v != "" {
-				t.clausePatternRels[v] = struct{}{}
-				if el.Relationship.Range != nil {
-					t.clauseVLERels[v] = struct{}{}
-				}
-			}
-		}
-		el = el.Next
-	}
+	t.clauseRels = append(t.clauseRels, pathRelVars(pp)...)
 }
 
-// clauseSiblingSeed returns the stable-ordered list of single-edge
-// relationship variables bound by preceding comma-separated patterns in the
-// current MATCH clause. It seeds the within-pattern siblingRels accumulator so
-// a plain single-hop Expand excludes those edges (via SiblingRelVars →
-// exec.Expand.RelCols), enforcing relationship-isomorphism across the comma
-// boundary (openCypher 9 §3.2.2). Variable-length clause rels are excluded
-// because the RelCols mechanism addresses a single-edge column, not a list.
-func (t *translator) clauseSiblingSeed() []string {
-	if len(t.clausePatternRels) == 0 {
-		return []string{}
-	}
-	out := make([]string, 0, len(t.clausePatternRels))
-	for v := range t.clausePatternRels {
-		if _, isVLE := t.clauseVLERels[v]; isVLE {
-			continue
-		}
-		out = append(out, v)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// keysOf returns the keys of a string-set map as a stable-ordered
-// slice. Used by the cross-pattern no-repeat-rel post-filter so the
-// predicate AST is deterministic across builds.
-func keysOf(m map[string]struct{}) []string {
-	if len(m) == 0 {
+// pathRelVars returns the relationship variables of pp, in pattern order. A
+// shortestPath()/allShortestPaths() binding has none: the search it runs is not
+// a relationship pattern of the clause.
+func pathRelVars(pp *ast.PathPattern) []string {
+	if pp == nil || pp.Shortest != ast.ShortestNone {
 		return nil
 	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// collectInnerVLERelVars walks plan depth-first and returns the names
-// of every named relationship variable bound by a VarLengthExpand
-// step. Anonymous synthetic rel vars (the `__anon_N` placeholders
-// emitted when the pattern declares no rel name) are included so the
-// no-repeat-rel post-filter can address every VLE step regardless of
-// whether the user named it.
-func collectInnerVLERelVars(plan LogicalPlan) []string {
 	var out []string
-	seen := map[string]struct{}{}
-	var walk func(LogicalPlan)
-	walk = func(p LogicalPlan) {
-		if p == nil {
-			return
-		}
-		if vle, ok := p.(*VarLengthExpand); ok {
-			if vle.RelVar != "" {
-				if _, ok := seen[vle.RelVar]; !ok {
-					seen[vle.RelVar] = struct{}{}
-					out = append(out, vle.RelVar)
-				}
-			}
-		}
-		for _, c := range p.Children() {
-			walk(c)
+	for el := pp.Head; el != nil; el = el.Next {
+		if rp := el.Relationship; rp != nil && rp.Variable != nil && *rp.Variable != "" {
+			out = append(out, *rp.Variable)
 		}
 	}
-	walk(plan)
 	return out
-}
-
-// buildVLENoRepeatRelPredicate constructs the AST predicate
-//
-//	none(__crp_e_<vleRel> IN <vleRel> WHERE __crp_e_<vleRel> = <outerRel>)
-//
-// which evaluates to true iff no element of the list bound to `vleRel` is the
-// relationship bound to `outerRel`. Relationship equality is identity
-// ([expr.RelationshipValue.Equal] compares IDs), the same identity
-// relColHolds excludes on inside the operators, so the predicate is exact on a
-// multigraph — a parallel relationship between the same two nodes is a
-// different relationship and is not excluded (rmp #2915) — and independent of
-// the traversal orientation an undirected hop reports in StartID/EndID. When
-// `outerRel` is not a single relationship (a relationship list carried from an
-// earlier variable-length pattern) no element equals it and nothing is
-// excluded; a NULL `outerRel` makes the predicate NULL, as before.
-func buildVLENoRepeatRelPredicate(outerRel, vleRel string) ast.Expression {
-	eVar := "__crp_e_" + vleRel
-	comp := &ast.ListComprehension{
-		Variable: eVar,
-		Source:   &ast.Variable{Name: vleRel},
-		Predicate: &ast.BinaryOp{
-			Left:     &ast.Variable{Name: eVar},
-			Operator: "=",
-			Right:    &ast.Variable{Name: outerRel},
-		},
-	}
-	return &ast.FunctionInvocation{Name: "none", Args: []ast.Expression{comp}}
 }
 
 // setPathVarOnVLE walks the plan tree depth-first and sets PathVar on
@@ -1112,11 +958,29 @@ func correlationVar(pp *ast.PathPattern, bound map[string]struct{}) (string, boo
 	return lead, false
 }
 
-// isPureBoundRelPath reports whether every relationship in pp is already in
-// outputVars (so it was forwarded by an upstream WITH/MATCH) and every node
-// in the pattern is anonymous-with-no-filter. Such a path adds no new
+// pureBoundRelPath returns the index in pat of the one path that needs no plan
+// because child already binds it ([isPureBoundRelPath]), or -1. At most one path
+// is skipped: two of them must bind different relationships, and only a planned
+// hop checks that (rmp #3778).
+func pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
+	if child == nil {
+		return -1
+	}
+	vars := outputVarSet(child)
+	for i, pp := range pat.Paths {
+		if isPureBoundRelPath(pp, vars) {
+			return i
+		}
+	}
+	return -1
+}
+
+// isPureBoundRelPath reports whether pp is a single relationship already in
+// outputVars (so it was forwarded by an upstream WITH/MATCH) between two nodes
+// that are anonymous-with-no-filter. Such a path adds no new
 // constraints: the upstream row already binds the rel, and the anonymous
-// endpoints are trivially satisfied by the rel's actual start/end.
+// endpoints are trivially satisfied by the rel's actual start/end. A longer path
+// does add some: its relationships are adjacent and pairwise distinct.
 //
 // Bound endpoints are deliberately rejected — `MATCH (a)-[r]->(b)` with
 // every variable in scope LOOKS like a no-op but in practice an
@@ -1142,7 +1006,10 @@ func isPureBoundRelPath(pp *ast.PathPattern, outputVars map[string]struct{}) boo
 	if pp == nil || pp.Head == nil {
 		return false
 	}
-	if pp.Variable != nil {
+	if pp.Variable != nil || pp.Shortest != ast.ShortestNone {
+		return false
+	}
+	if pp.Head.Next == nil || pp.Head.Next.Next != nil {
 		return false
 	}
 	sawBoundRel := false
@@ -1595,12 +1462,10 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 	// edge column by name when later hops in the same pattern need to
 	// exclude already-traversed edges.
 	//
-	// Seed the accumulator with the single-edge relationship variables bound
-	// by PRECEDING comma-separated patterns in this MATCH clause so the first
-	// (and every) Expand of this pattern also excludes their edges —
-	// relationship-isomorphism applies across the entire MATCH clause, not
-	// just within one connected path (openCypher 9 §3.2.2).
-	siblingRels := t.clauseSiblingSeed()
+	// The relationships of the clause's preceding paths are not siblings here:
+	// this subtree is one arm of a plain Apply and does not see their columns.
+	// [translator.joinPath] checks them above the Apply.
+	var siblingRels []string
 	el = el.Next
 	for el != nil {
 		if el.Relationship != nil && el.Node != nil {
@@ -1700,11 +1565,10 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	// preceding Expand (without a name, fromVar="" forces the next step to
 	// scan from an empty schema key and the chain breaks — see Match3 [17]).
 	//
-	// Seed the accumulator with single-edge relationship variables bound by
-	// preceding comma-separated patterns in this MATCH clause so the shared-
-	// variable (CorrelatedApply) branch also enforces relationship-
-	// isomorphism across the comma boundary (openCypher 9 §3.2.2).
-	siblingRels := t.clauseSiblingSeed()
+	// The relationships of the clause's preceding paths are siblings of every
+	// hop: this subtree shares the outer row's columns (openCypher 9,
+	// Uniqueness).
+	siblingRels := slices.Clone(t.clauseRels)
 	el = el.Next
 	for el != nil {
 		if el.Relationship != nil && el.Node != nil {
@@ -2062,20 +1926,11 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 		for v := range t.outerBoundRels {
 			addExclude(v)
 		}
-		// Single-edge relationship variables bound by PRECEDING comma-
-		// separated patterns in this MATCH clause: a VLE step must not
-		// re-traverse their edges either (relationship-isomorphism across
-		// the entire MATCH clause, openCypher 9 §3.2.2). For the shared-
-		// variable (CorrelatedApply) build the inner subtree shares the
-		// schema, so the name resolves to the outer rel column here; for the
-		// plain-Apply build the name resolves to no inner column and is a
-		// soft no-op — that case is covered by the post-Apply
-		// buildVLENoRepeatRelPredicate in matchPattern instead. VLE clause
-		// rels are skipped (a list cannot be excluded by single-edge id).
-		for v := range t.clausePatternRels {
-			if _, isVLE := t.clauseVLERels[v]; isVLE {
-				continue
-			}
+		// The relationships of the clause's preceding paths. In a correlated
+		// path their names resolve to the outer row's columns; in an arm of a
+		// plain Apply they resolve to none and are dropped by the builder, and
+		// [Apply.Disjoint] holds the check instead.
+		for _, v := range t.clauseRels {
 			addExclude(v)
 		}
 		var plan LogicalPlan = vle

@@ -394,6 +394,11 @@ type buildOpts struct {
 	// mis-upgrading a count result into a graph node. buildEagerAggregation
 	// populates this set for every aggregate output name it registers in the schema.
 	scalarCols map[string]struct{}
+	// deleteNodeVars holds, in a statement that deletes, the variables that only
+	// ever bind nodes; nil in every other statement. A row cell of one of them
+	// that no longer resolves is a deleted node, not a number (rmp #3782); see
+	// [nodeVarsOfDelete]. Set once per build and read-only afterwards.
+	deleteNodeVars map[string]struct{}
 	// pendingBindPlans logs every [rowBindPlan] made since the last scope
 	// boundary, so [buildOpts.flushBindPlans] can resolve them before the
 	// boundary rewrites the maps they resolve from (see rowbind.go). It is the
@@ -2866,6 +2871,11 @@ func (e *Engine) buildReadPhysicalNotes(
 	case entry != nil:
 		bopts.hints = newHintState(entry.hints, entry.hintJoins)
 	}
+	if entry != nil {
+		// Set for the outer and the final build of a `CALL { … } IN TRANSACTIONS`
+		// that deletes; nil for a statement that only reads.
+		bopts.deleteNodeVars = entry.deleteNodeVars
+	}
 	if inTx != nil && inTx.outerPhase {
 		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.idxMgr, e.procReg, bopts)
 		return op, nil, err
@@ -4707,6 +4717,10 @@ type planCacheEntry struct {
 	// A bool needs no lazy filling and no concurrency argument beyond the entry's
 	// own: it is written before loadOrStore publishes the entry, and never again.
 	containsWrite bool
+	// deleteNodeVars is [nodeVarsOfDelete] of this plan (rmp #3782), nil for a
+	// statement that deletes nothing. Computed once at entry creation, like
+	// containsWrite, and read-only afterwards.
+	deleteNodeVars map[string]struct{}
 	// inTx is the statement's `CALL { … } IN TRANSACTIONS` node (rmp #3201), or
 	// nil when it has none. Computed once at entry creation, like containsWrite;
 	// every entry point but the autocommit write path refuses a non-nil one.
@@ -5221,6 +5235,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// validity depends on a caller's check order is a trap, and this one costs a
 		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
 		containsWrite:    ir.ContainsWrite(plan),
+		deleteNodeVars:   nodeVarsOfDelete(plan),
 		inTx:             ir.FindInTransactions(plan),
 		memRetains:       planRetainsMemory(plan),
 		literalSensitive: literalSensitive,
@@ -6912,7 +6927,7 @@ func BuildPlanWithMutator(
 	// indexSeek is set TRUE because the equality hash seek was never gated by
 	// planGates: its only condition was `idxMgr != nil`.
 	return buildPlanWithMutatorFull(plan, walker, labelSrc, reg, params, mutator, nil, nil, 0, nil,
-		planGates{indexSeek: true}, nil, nil)
+		planGates{indexSeek: true, deleteNodeVars: nodeVarsOfDelete(plan)}, nil, nil)
 }
 
 // planGates carries the ORDER-NEUTRAL planner substitutions the write-path build
@@ -6970,6 +6985,9 @@ type planGates struct {
 	trustIndexSnapshot bool
 	// hints is the statement's planner-hint state (rmp #2165); nil when none.
 	hints *hintState
+	// deleteNodeVars is [nodeVarsOfDelete] of the plan (rmp #3782); nil when the
+	// statement deletes nothing.
+	deleteNodeVars map[string]struct{}
 	// memStmt is the statement's memory account (rmp #3378), copied onto the
 	// build options; nil when the statement is not accounted.
 	memStmt *memtrack.Stmt
@@ -7053,6 +7071,7 @@ func buildPlanWithMutatorFull(
 	// property indexes it reads still described the graph as it was before the
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
+	bopts.deleteNodeVars = gates.deleteNodeVars
 	bopts.hints = gates.hints
 	if gates.inTx != nil {
 		// One hint state spans the statement's builds; its outcome is judged once,
@@ -7723,6 +7742,11 @@ func buildOperatorWriteRec(
 					needTargetEval = true
 				} else if _, isVLEPath := bopts.pathVarMeta[p.NodeVar]; isVLEPath {
 					needTargetEval = true
+				} else if _, isRel := bopts.edgeVarMeta[p.NodeVar]; isRel {
+					// The slot carries a relationship's raw id, which the
+					// schema-direct branch would read as a node id and delete the
+					// node of that number (rmp #3782).
+					needTargetEval = true
 				}
 			}
 		}
@@ -7972,9 +7996,7 @@ func buildOperatorWriteRec(
 				return nil, err
 			}
 		}
-		if mp, err = mp.WithActions(p.OnCreate, p.OnMatch); err != nil {
-			return nil, err
-		}
+		mp.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
 		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS on
 		// any chain node or relationship variable (#1965). The schema is
 		// captured AFTER every pattern column was assigned above, so it
@@ -8004,17 +8026,16 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		// Extract the labels from the pattern string; the property map is the
-		// parsed head-node map (p.NodePropsAST), whose keys are never re-read
-		// from text (rmp #3180). The bound vars become the output schema
-		// columns.
+		// The labels and the property map come from the parsed pattern, never
+		// from its printed text (rmp #3180, #3780). The bound vars become the
+		// output schema columns.
 		for _, v := range p.BoundVars {
 			if v != "" {
 				schema[v] = schemaWidth(schema)
 			}
 		}
 		schemaCopy := copySchema(schema)
-		labels := parseNodePatternLabels(p.Pattern)
+		labels := p.Labels
 		props := p.NodePropsAST
 		// MERGE with a null property literal can never match its own write —
 		// null property comparisons are tri-valued false — so the spec
@@ -8050,7 +8071,7 @@ func buildOperatorWriteRec(
 			firstVar(p.BoundVars),
 			labels,
 			props,
-			p.OnCreate, p.OnMatch,
+			nil, nil,
 			searchFn,
 			schemaCopy,
 			child,
@@ -8059,6 +8080,7 @@ func buildOperatorWriteRec(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		m.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
 		if len(params) > 0 {
 			if m, buildErr = m.WithParams(params); buildErr != nil {
 				return nil, buildErr
@@ -9549,91 +9571,17 @@ func firstVar(vars []string) string {
 	return ""
 }
 
-// parseNodePatternLabels extracts the labels from an opaque IR node-pattern
-// string of the form "(var:Label1:Label2 {key:'val',...})". The output is
-// empty when the pattern is absent or unparseable. The property map is not
-// read from this text: the caller takes the parsed map from the IR (rmp #3180).
-//
-// When the source pattern is a relationship MERGE such as
-// "(a)-[r:T {k:'v'}]->(b)", the head-node prefix has no labels or
-// properties, the leading "(...)" closes before the relationship body,
-// and the embedded "{...}" belongs to the relationship — not to the
-// head node. Both cases are handled defensively: only the head "(...)"
-// segment is scanned, and the property map is cut off by a
-// brace-balanced cursor so trailing pattern syntax never bleeds into
-// the labels.
-func parseNodePatternLabels(pattern string) (labels []string) {
-	s := strings.TrimSpace(pattern)
-	s = leadingParenSegment(s)
-	if len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
-		s = s[1 : len(s)-1]
+// mergeItems converts the ON CREATE / ON MATCH items of a MERGE plan node to the
+// operators' form.
+func mergeItems(items []ir.MergeSetItem) []exec.MergeItem {
+	if len(items) == 0 {
+		return nil
 	}
-	s, _ = extractBracedSuffix(s)
-
-	// Remaining: "var:Label1:Label2" — split on ':' and discard first token (var).
-	parts := strings.Split(s, ":")
-	for _, p := range parts[1:] {
-		lbl := strings.TrimSpace(p)
-		if lbl != "" {
-			labels = append(labels, lbl)
-		}
+	out := make([]exec.MergeItem, len(items))
+	for i := range items {
+		out[i] = exec.MergeItem(items[i])
 	}
-	return
-}
-
-// leadingParenSegment returns the leading "(...)" segment of s using
-// paren-depth tracking so a relationship pattern "(a)-[...]->(b)"
-// resolves to "(a)" instead of consuming the entire string. Strings
-// that do not start with '(' or have unbalanced parens are returned
-// unchanged.
-func leadingParenSegment(s string) string {
-	if s == "" || s[0] != '(' {
-		return s
-	}
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return s[:i+1]
-			}
-		}
-	}
-	return s
-}
-
-// extractBracedSuffix splits the first balanced "{...}" suffix out of
-// s. Returns the head (everything before the opening brace) and the
-// balanced "{...}" substring. When s contains no '{', or the braces
-// are unbalanced, the head is s unchanged and props is empty.
-func extractBracedSuffix(s string) (head, props string) {
-	braceIdx := strings.IndexByte(s, '{')
-	if braceIdx < 0 {
-		return s, ""
-	}
-	depth := 0
-	end := -1
-	for i := braceIdx; i < len(s); i++ {
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				end = i
-			}
-		}
-		if end >= 0 {
-			break
-		}
-	}
-	if end > braceIdx {
-		props = strings.TrimSpace(s[braceIdx : end+1])
-	}
-	return s[:braceIdx], props
+	return out
 }
 
 // BuildPlan converts an IR [ir.LogicalPlan] tree into a physical [exec.Operator]
@@ -10680,7 +10628,7 @@ func buildOperatorRec(
 		// The helper shifts every inner-relative metadata column, including the
 		// named-path segments and leading hops (rmp #3311). It is nil-safe.
 		shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
-		return exec.NewApply(outer, inner, arg), nil
+		return applyRelDisjoint(exec.NewApply(outer, inner, arg), p, schema, bopts)
 
 	case *ir.CorrelatedApply:
 		// Build outer first; its vars enter the schema and define the outer width.
@@ -16349,9 +16297,15 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 				}
 			}
 			slots[i] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
+			if b.kind&bindNodeOfDelete != 0 {
+				slots[i] = deletedNodeValue(slots[i])
+			}
 			continue
 		}
 		slots[i] = upgradeNodeIDToValue(row[colIdx], g)
+		if b.kind&bindNodeOfDelete != 0 {
+			slots[i] = deletedNodeValue(slots[i])
+		}
 	}
 }
 
@@ -17275,6 +17229,13 @@ func buildIRProjection(
 							evalFn = func(row exec.Row) (expr.Value, error) {
 								if idx < len(row) {
 									return row[idx], nil
+								}
+								return expr.Null, nil
+							}
+						} else if bopts.bindsNodeOfDelete(v.Name) {
+							evalFn = func(row exec.Row) (expr.Value, error) {
+								if idx < len(row) {
+									return deletedNodeValue(upgradeNodeIDToValue(row[idx], capturedG)), nil
 								}
 								return expr.Null, nil
 							}

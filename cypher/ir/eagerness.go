@@ -70,10 +70,15 @@ type readSet struct {
 	all      bool       // unknown read: conflicts with every write
 	anyProp  bool
 	anyLabel bool
+	// entity is set when an expression names a variable: whatever it reads of a
+	// node or relationship — its id, its type, its identity — is gone once the
+	// entity is deleted, so it conflicts with a delete and with nothing else
+	// (rmp #3782).
+	entity bool
 }
 
 func (r *readSet) empty() bool {
-	return !r.all && !r.anyProp && !r.anyLabel && len(r.nodes) == 0 && len(r.rels) == 0 &&
+	return !r.all && !r.anyProp && !r.anyLabel && !r.entity && len(r.nodes) == 0 && len(r.rels) == 0 &&
 		len(r.props) == 0 && len(r.labels) == 0
 }
 
@@ -100,6 +105,7 @@ func (r *readSet) merge(o *readSet) {
 	r.all = r.all || o.all
 	r.anyProp = r.anyProp || o.anyProp
 	r.anyLabel = r.anyLabel || o.anyLabel
+	r.entity = r.entity || o.entity
 	r.nodes = append(r.nodes, o.nodes...)
 	r.rels = append(r.rels, o.rels...)
 	for k := range o.props {
@@ -842,11 +848,21 @@ func planExprs(p LogicalPlan) (exprs []ast.Expression, rowLocal, known bool) {
 	case *SetLabels, *RemoveLabels, *RemoveProperty, *DeleteRelationship:
 		return nil, true, true
 	case *DeleteNode:
-		return []ast.Expression{n.TargetExpr}, true, true
+		return deleteTargetExprs(n.TargetExpr), true, true
 	case *DetachDelete:
-		return []ast.Expression{n.TargetExpr}, true, true
+		return deleteTargetExprs(n.TargetExpr), true, true
 	}
 	return nil, false, false
+}
+
+// deleteTargetExprs returns the expression a DELETE evaluates per row, or nil
+// when its target is a plain variable: deleting an entity a later clause has
+// already deleted is a no-op, so that target is not a read.
+func deleteTargetExprs(target ast.Expression) []ast.Expression {
+	if _, ok := target.(*ast.Variable); ok || target == nil {
+		return nil
+	}
+	return []ast.Expression{target}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -854,13 +870,22 @@ func planExprs(p LogicalPlan) (exprs []ast.Expression, rowLocal, known bool) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // exprReads accumulates the reads of e. A property or label read whose
-// receiver is the variable segVar goes to seg; every other read to reads.
+// receiver is the variable segVar, and a reference to segVar itself, goes to
+// seg; every other read to reads.
 // segVar is empty when e is evaluated outside the stable segment.
 func exprReads(e ast.Expression, segVar string, reads, seg *readSet) {
 	if e == nil {
 		return
 	}
 	for n := range ast.Walk(e) {
+		if v, ok := n.(*ast.Variable); ok {
+			if segVar != "" && v.Name == segVar {
+				seg.entity = true
+			} else {
+				reads.entity = true
+			}
+			continue
+		}
 		if isVar(readReceiver(n), segVar) {
 			nodeReads(n, nil, seg)
 			continue

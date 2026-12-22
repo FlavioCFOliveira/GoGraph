@@ -1031,6 +1031,21 @@ type Apply struct {
 	Outer LogicalPlan
 	// Inner is the correlated (right) subplan.
 	Inner LogicalPlan
+	// Disjoint, when non-nil, names relationship variables of the two arms that
+	// must bind different relationships: the arms are comma-separated paths of
+	// one MATCH, and neither arm sees the other's columns (rmp #3778). Whatever
+	// builds the join must apply it to the combined row.
+	Disjoint *RelDisjoint
+}
+
+// RelDisjoint requires every relationship bound by a variable of Outer to differ
+// from every relationship bound by a variable of Inner. A variable-length
+// variable binds all the relationships of its list; a null binds none.
+//
+// A RelDisjoint is immutable once its plan is built and safe for concurrent
+// reads.
+type RelDisjoint struct {
+	Outer, Inner []string
 }
 
 // NewApply creates an Apply operator.
@@ -2078,6 +2093,14 @@ func (d *DetachDelete) Vars() []string {
 // if absent. OnCreate and OnMatch hold the update expressions applied under each
 // branch (opaque strings; a dedicated expression IR is introduced later).
 type Merge struct {
+	// Labels are the labels of the merged node, exactly as the parser read them.
+	// The physical builder uses them; Pattern is display text, in which a label
+	// holding punctuation is ambiguous (rmp #3780).
+	Labels []string
+	// OnCreateItems and OnMatchItems are the property and label items of the
+	// ON CREATE SET and ON MATCH SET sub-clauses, in structured form. OnCreate
+	// and OnMatch hold the same items as display text.
+	OnCreateItems, OnMatchItems []MergeSetItem
 	// NodePropsAST carries the property-map AST of the first node pattern in
 	// the MERGE pattern, when present. The physical builder consults it to
 	// decide whether the property map contains row-driven expressions (e.g.
@@ -2116,6 +2139,20 @@ type Merge struct {
 	// (#2031).
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+}
+
+// MergeSetItem is one property item (`SET <TargetVar>.<Key> = <Value>`) or label
+// item (`SET <TargetVar>:<Labels>`) of a MERGE's ON CREATE or ON MATCH list.
+// Names are the parser's, never re-read from printed text (rmp #3780).
+type MergeSetItem struct {
+	TargetVar string
+	// Key and Value are set for a property item; Value is the printed
+	// right-hand side, which the exec layer parses when it is a literal.
+	Key, Value string
+	// Labels is set for a label item.
+	Labels []string
+	// Ord is the item's position in its list; see [MergeSetAll].
+	Ord int
 }
 
 // MergeSetAll carries a whole-entity ON CREATE / ON MATCH SET item
@@ -2373,12 +2410,13 @@ type MergePattern struct {
 	// Hops holds one entry per relationship; Hops[i] connects Nodes[i] to
 	// Nodes[i+1].
 	Hops []MergePatternHop
-	// OnCreate / OnMatch are opaque SET-item strings (the same representation
-	// [Merge] uses), parsed by the physical builder via the shared
-	// parseMergeActions helper into actions addressable by any pattern
-	// variable — any Nodes[i].Var or Hops[i].RelVar, not just one entity.
+	// OnCreate / OnMatch are the SET items as display text, the representation
+	// [Merge] uses.
 	OnCreate []string
 	OnMatch  []string
+	// OnCreateItems and OnMatchItems are those items in structured form, the one
+	// the physical builder uses; see [Merge.OnCreateItems] (rmp #3780).
+	OnCreateItems, OnMatchItems []MergeSetItem
 	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
 	// ON CREATE / ON MATCH property-set items whose right-hand side is a
 	// non-literal expression. See [MergeSetExpr]; literal RHS items are

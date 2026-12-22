@@ -511,12 +511,14 @@ func caseCarryUses(e ast.Expression, bopts *buildOpts) (map[string]*nodeScalarUs
 }
 
 // carryCaseResult returns the value a CASE item evaluated under [caseCarryUses]
-// emits: a lazy node becomes its id, which the lazy node was built from; every
-// other value — a raw cell, a node an upstream operator materialised, null — is
-// emitted unchanged.
+// emits: a node, in the lazy form its raw cell was read into or as the value an
+// upstream operator materialised, becomes its id; every other value — a raw cell,
+// null — is emitted unchanged. The item's results come from several columns, so
+// without the conversion one node could reach DISTINCT or a grouping key in both
+// forms, which are not equivalent (rmp #3783).
 func carryCaseResult(v expr.Value) expr.Value {
-	if lz, ok := v.(*expr.LazyNodeValue); ok {
-		return expr.IntegerValue(lz.ID())
+	if id, ok := expr.LazyNodeID(v); ok {
+		return expr.IntegerValue(id)
 	}
 	return v
 }

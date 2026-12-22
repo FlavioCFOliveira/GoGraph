@@ -314,6 +314,8 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 		// Carry the non-literal RHS expression ASTs so the physical builder
 		// can evaluate expression-valued ON CREATE / ON MATCH SET items per
 		// row instead of dropping them as literal-parse failures (#1965).
+		mp.OnCreateItems = extractMergeSetItems(m.OnCreate)
+		mp.OnMatchItems = extractMergeSetItems(m.OnMatch)
 		mp.OnCreateExprs = extractMergeSetExprs(m.OnCreate)
 		mp.OnMatchExprs = extractMergeSetExprs(m.OnMatch)
 		// Whole-entity ON CREATE / ON MATCH SET items (`SET n = <expr>`) on a
@@ -354,7 +356,10 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 		// with null instead of the row-driven value.
 		if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Node != nil {
 			mergeOp.NodePropsAST = m.Pattern.Head.Node.Properties
+			mergeOp.Labels = append([]string(nil), m.Pattern.Head.Node.Labels...)
 		}
+		mergeOp.OnCreateItems = extractMergeSetItems(m.OnCreate)
+		mergeOp.OnMatchItems = extractMergeSetItems(m.OnMatch)
 		// Carry the non-literal RHS expression ASTs so the physical builder
 		// can evaluate `ON MATCH SET n.num = n.num + 1` per row instead of
 		// dropping it as a literal-parse failure (fail-silent bug, #1965).
@@ -474,6 +479,33 @@ func extractRelKVActions(items []*ast.SetItem, relVar string) ([]KVAction, bool)
 		return nil, false
 	}
 	return out, true
+}
+
+// extractMergeSetItems returns a [MergeSetItem] for every property item
+// (`SET <var>.<key> = <expr>`) and label item (`SET <var>:<Label>…`) of an
+// ON CREATE / ON MATCH list, with names taken from the AST (rmp #3780).
+// Whole-entity items are carried by [extractMergeSetAll].
+func extractMergeSetItems(items []*ast.SetItem) []MergeSetItem {
+	var out []MergeSetItem
+	for ord, si := range items {
+		if si == nil {
+			continue
+		}
+		if len(si.Labels) > 0 {
+			if v, ok := si.Target.(*ast.Variable); ok {
+				out = append(out, MergeSetItem{TargetVar: v.Name, Labels: append([]string(nil), si.Labels...), Ord: ord})
+			}
+			continue
+		}
+		prop, ok := si.Target.(*ast.Property)
+		if !ok || si.Value == nil {
+			continue
+		}
+		if v, ok := prop.Receiver.(*ast.Variable); ok {
+			out = append(out, MergeSetItem{TargetVar: v.Name, Key: prop.Key, Value: si.Value.String(), Ord: ord})
+		}
+	}
+	return out
 }
 
 // extractMergeSetExprs returns a [MergeSetExpr] for every ON CREATE / ON MATCH

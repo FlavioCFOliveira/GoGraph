@@ -267,6 +267,10 @@ func tryBuildHashJoin(
 			WithByteBudget(hjMB, hjEst)
 	}
 
+	if op, err = applyRelDisjoint(op, apply, schema, bopts); err != nil {
+		return nil, false, err
+	}
+
 	// Re-apply every residual conjunct (all but the chosen key) as a Filter on
 	// the combined row, preserving Selection(fullPredicate, …) semantics.
 	residual := make([]ast.Expression, 0, len(conjuncts)-1)

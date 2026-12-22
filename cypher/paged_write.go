@@ -100,6 +100,7 @@ func (e *Engine) execPagedStatement(
 	params map[string]expr.Value,
 	prof *exec.Profiler,
 	hints *hintState,
+	deleteNodeVars map[string]struct{},
 	inTx *inTxBuild,
 	maxRows, maxBytes int64,
 ) (r *Result, notes []Notification, buildErr error) {
@@ -126,6 +127,7 @@ func (e *Engine) execPagedStatement(
 			trustIndexSnapshot: e.trustIndexSnapshotForTest,
 			countMinLabelScan:  e.countMemoHitsForTest,
 			hints:              hints,
+			deleteNodeVars:     deleteNodeVars,
 			inTx:               inTx,
 			memStmt:            memtrack.FromContext(ctx)},
 		&evals, prof)
@@ -372,7 +374,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, entry.plan, queryReg, params, prof,
-				newHintState(entry.hints, entry.hintJoins), nil, e.maxResultRows, e.maxResultBytes)
+				newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
 		}, nil)
 	if err != nil {
 		if at.buildErr != nil && errors.Is(err, at.buildErr) {
@@ -413,9 +415,10 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	if st.dry {
 		dry = func() error { return errPagedDryBatch }
 	}
+	deleteVars := nodeVarsOfDelete(cs)
 	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
-			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, st, st.maxRows, st.maxBytes)
+			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, st, st.maxRows, st.maxBytes)
 		}, dry)
 	defer at.discard()
 	switch {
@@ -480,7 +483,7 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 	p.tx.NextStatement()
 	a := newPagedMutator(memCtx, e, p.pg, p.tx, &p.st)
 	r, notes, berr := e.execPagedStatement(memCtx, a, entry.plan, queryReg, params, prof,
-		newHintState(entry.hints, entry.hintJoins), nil, e.maxResultRows, e.maxResultBytes)
+		newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
 	if berr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", berr)
 	}
