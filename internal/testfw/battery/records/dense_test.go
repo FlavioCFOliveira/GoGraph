@@ -497,6 +497,14 @@ func TestDenseCorruptionDetected(t *testing.T) {
 			defer closeDurable(t, o, true)
 			g := o.Paged()
 			comps := g.Components()
+			// Begun before the damaged page is read: a checksum mismatch
+			// fail-stops the page cache, and Begin is refused from then on
+			// (rmp #3742).
+			rd, err := g.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rollback(ctx, t, rd)
 			c := comps.Dense.SeekAll(ctx, hubID, record.Both)
 			read := 0
 			for c.Next() {
@@ -507,11 +515,6 @@ func TestDenseCorruptionDetected(t *testing.T) {
 			if !errors.Is(err, pagefile.ErrCorrupt) {
 				t.Errorf("DenseCursor over the damaged hub: %v after %d of %d entries, want pagefile.ErrCorrupt", err, read, n)
 			}
-			rd, err := g.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rollback(ctx, t, rd)
 			cl := new(mvcc.Claimant)
 			cl.Reset(comps.Status, rd.StartTS())
 			err = record.NewClaims(cl, comps.Dense).CheckDenseDelete(ctx, hubID)
