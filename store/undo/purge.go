@@ -47,13 +47,27 @@ const (
 //   - the commit timestamp of a COMMITTED head,
 //   - freeTS+1 of a ROLLED_BACK head (its entry is ABORTED(freeTS)), so the
 //     test below is mvcc.AbortedEntryReclaimable's (3390 C10),
-//   - 0 for a head whose entry is absent from the commit-status table: a
+//   - for a head whose entry is absent from the commit-status table — a
 //     transaction of a previous incarnation (no snapshot survives a restart,
-//     undo design §6.4) or one this process already forgot.
+//     undo design §6.4) — the commit timestamp its TXHDR holds, 0 for a
+//     ROLLED_BACK one. That timestamp is at or below the clock floor restored
+//     at open, so such a head precedes every head of this incarnation. A head
+//     this process already forgot is done (already purged, awaiting its
+//     ADVANCE) and keyed 0.
 //
 // A pass samples the visible frontier, then the horizon
 // (mvcc.Horizon.Oldest(frontier): the fallback is sampled first, as the
-// horizon's contract requires), and purges heap tops while key ≤ horizon. An
+// horizon's contract requires), and purges heap tops while key ≤ horizon; a
+// head absent from the table is visible to every snapshot and is purged
+// whatever its key. So committed transactions are purged in commit order
+// across all streams, after a restart too: the data-side purgers rely on it
+// (store/index.Purger and the superseded walk of store/record.SlotPurger
+// reach an earlier transaction's version only through the newer versions of
+// the same chain, which a later transaction's purge cuts or clears). Keyed 0,
+// the heads of a previous incarnation were drained stream by stream; a delete
+// purged before an earlier label removal of the same node cleared its slot,
+// and the removal's purge then found nothing to reach and left the label's
+// token-index bit for ever (rmp #3755). An
 // undo record of T is needed only by snapshots that began before T committed,
 // so T is purged when T.commitTS ≤ horizon (format §15.6).
 //
@@ -826,7 +840,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 		i := int(p.heap[0])
 		ps := &p.streams[i]
-		if ps.key > horizon && !p.abortedReclaimable(ps, frontier) {
+		if ps.key > horizon && !ps.absent && !p.abortedReclaimable(ps, frontier) {
 			break
 		}
 		if !ps.done && !p.ready(i) {
@@ -1410,8 +1424,15 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 	st, ts := p.status.Resolve(r.TxID)
 	ps.absent = st == mvcc.StatusAbsent
 	switch {
-	case ps.done || ps.absent:
+	case ps.done:
 		ps.key = 0
+	case ps.absent:
+		// Visible to every snapshot, but purged in commit order still (see
+		// the file comment, rmp #3755): the TXHDR's commit timestamp.
+		ps.key = 0
+		if r.State == TxCommitted {
+			ps.key = r.CommitTS
+		}
 	case r.State == TxCommitted && st == mvcc.StatusCommitted:
 		if ts != r.CommitTS {
 			return p.s.fail(corruptPtr(ptr, "committed TXHDR disagrees with the commit-status table"))

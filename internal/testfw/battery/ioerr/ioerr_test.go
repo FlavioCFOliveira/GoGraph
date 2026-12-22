@@ -59,7 +59,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -147,10 +146,6 @@ func closeErrAllowed(err error) bool {
 	return errors.Is(err, store.ErrStoreUnavailable) || errors.Is(err, faultfs.ErrInjected) ||
 		errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, store.ErrIOFailure)
 }
-
-// findingFalseUnique names the unexplained UNIQUE violation of an operation
-// the workload did not label as failing, seen after I/O faults.
-const findingFalseUnique = "rmp #3746 (unexpected UNIQUE violation after I/O faults)"
 
 // errProbe rolls a probe write back.
 var errProbe = errors.New("ioerr: probe rolled back")
@@ -277,10 +272,6 @@ func handleFault(ctx context.Context, tb testing.TB, s *storetest.Store[string, 
 		}
 		mi.resolve(ctx, tb, fmt.Sprintf("after the transaction-level error %v", err))
 	default:
-		if errors.Is(err, index.ErrConstraintViolation) {
-			tb.Logf("step %d (%s): %v", *i, out, err)
-			testfw.AwaitsFix(tb, findingFalseUnique)
-		}
 		tb.Fatalf("step %d (%s) returned an error matching no documented class: %v", *i, out, err)
 	}
 }

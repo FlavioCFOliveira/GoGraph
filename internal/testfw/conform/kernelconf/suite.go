@@ -55,11 +55,6 @@ func Run(t *testing.T, factory Factory) {
 	t.Helper()
 	t.Run("snapshots", func(t *testing.T) {
 		env := testfw.Begin(t)
-		// The storetest epilogue's offline check (storecheck level 3) reports,
-		// in about half the runs, a token-index bit no version justifies after
-		// this workload: a product or checker defect outside the cursors,
-		// tracked as rmp #3755 (found on rmp #3654).
-		testfw.AwaitsFix(t, "rmp #3755: stale token-index bit (storecheck L3) after the kernelconf workload")
 		s := factory(t, env, storetest.WithModel())
 		t.Cleanup(func() { closeStore(t, s) }) // after the row's snapshots end
 		runSnapshots(t, env, s)
