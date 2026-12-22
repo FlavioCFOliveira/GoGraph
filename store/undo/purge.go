@@ -69,7 +69,8 @@ const (
 //     record guarded by "the record still carries T's version", so a re-run
 //     after a crash is idempotent), or an UPDATE with FlagInserted on a node
 //     or relationship of a ROLLED_BACK T (the id returns to the free set,
-//     D5b). A committed T without TXHDR HAS_PURGE_WORK is skipped page by
+//     D5b), or an IDXINS or IDXBIT record of a ROLLED_BACK T (the index
+//     purger re-checks a no-flip record's entry, rmp #3739). A committed T without TXHDR HAS_PURGE_WORK is skipped page by
 //     page (firstTxHdrOff).
 //  3. Forget T in the commit-status table (mvcc.CommitStatus.Forget); its
 //     stamps then resolve as absent — committed and visible to every snapshot,
@@ -177,6 +178,11 @@ type PurgeTx struct {
 	CommitTS uint64
 	// State is TxCommitted or TxRolledBack.
 	State TxState
+	// Horizon is a lower bound of every snapshot a reader may still hold:
+	// the highest horizon any purge pass of this process has used, and at
+	// least the visible frontier at [Purger.Start]. No transaction with a
+	// commit timestamp above it has been purged (rmp #3739).
+	Horizon uint64
 }
 
 // ReleasedID names an id a [RecordPurger] returned to its free set (the free
@@ -200,7 +206,10 @@ type ReleasedID struct {
 //     deleted record to release;
 //   - every UPDATE record with [FlagInserted] on a [TargetNode] or
 //     [TargetRel] of a ROLLED_BACK transaction: the rollback cleared the
-//     slot, and the id returns to its free set.
+//     slot, and the id returns to its free set;
+//   - every IDXINS and IDXBIT record of a ROLLED_BACK transaction: the index
+//     purger re-checks the entry of a no-flip record, which rollback left
+//     (store/index, rmp #3739), and ignores the others.
 //
 // The implementation X-latches the target page and checks the guard — for a
 // committed transaction, the record's head still carries tx's version (stamp
@@ -424,6 +433,11 @@ type Purger struct {
 	streams []purgeStream
 	heap    []int32
 
+	// hw is the highest horizon a pass has used, at least the visible
+	// frontier at Start: no reader is below it and no transaction committed
+	// above it is purged (PurgeTx.Horizon). Purge goroutine only after Start.
+	hw uint64
+
 	// Worker scratch.
 	img      [pagefile.PageSize / 8]uint64
 	imgPage  uint64 // page held in img; 0 = none
@@ -578,6 +592,9 @@ func (p *Purger) Start(ctx context.Context) error {
 		live += n
 	}
 	p.s.addLivePages(live)
+	// Recovery has restored the clock: every snapshot taken from now on
+	// starts at or above the frontier.
+	p.hw = p.clock.ReadTS()
 	lctx, cancel := context.WithCancel(ctx)
 	p.started, p.cancel, p.done = true, cancel, make(chan struct{})
 	done := p.done
@@ -770,6 +787,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 	frontier := p.clock.ReadTS()
 	horizon := p.horizon.Oldest(frontier)
+	p.hw = max(p.hw, horizon)
 	p.imgPage = 0 // pages may have been freed and reused since the last pass
 
 	for i := range p.streams {
@@ -884,9 +902,18 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 // abortedReclaimable reports whether the rolled-back head of ps may be purged
 // although its key exceeds the horizon: no reader is registered at all (3390
 // C10's second branch).
+//
+// A rolled-back head reclaimed so is purged above the pass's horizon: the
+// horizon sampled again here, a valid bound of every reader too, raises the
+// high-water handed to the record purgers (PurgeTx.Horizon), so it is not
+// older than the decision it backs.
 func (p *Purger) abortedReclaimable(ps *purgeStream, frontier uint64) bool {
-	return ps.state == TxRolledBack && !ps.absent && ps.key > 0 &&
-		mvcc.AbortedEntryReclaimable(p.horizon, ps.key-1, frontier)
+	if ps.state != TxRolledBack || ps.absent || ps.key == 0 ||
+		!mvcc.AbortedEntryReclaimable(p.horizon, ps.key-1, frontier) {
+		return false
+	}
+	p.hw = max(p.hw, p.horizon.Oldest(frontier))
+	return true
 }
 
 // ready reports whether the ended head transaction of stream i has given up
@@ -1487,7 +1514,7 @@ func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin, worked
 // this routine).
 func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err error) {
 	ps := &p.streams[i]
-	tx := PurgeTx{TxID: ps.txid, State: ps.state}
+	tx := PurgeTx{TxID: ps.txid, State: ps.state, Horizon: p.hw}
 	if ps.state == TxCommitted {
 		tx.CommitTS = ps.commitTS
 	}
@@ -1542,7 +1569,7 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 				ps.end, ps.endSeq = MakePtr(page, uint16(off)), pi.Seq //nolint:gosec // G115: off < PageSize.
 				return true, nil
 			}
-			if needRecords && kind == KindUpdate {
+			if needRecords && (kind == KindUpdate || tx.State == TxRolledBack && (kind == KindIndexInsert || kind == KindIndexBit)) {
 				if err := p.visit(ctx, i, tx, page, off, n); err != nil {
 					return false, err
 				}
@@ -1583,10 +1610,13 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 	}
 }
 
-// visit decodes the UPDATE record at off of p.img and hands it to the
-// RecordPurger when it needs data-side work.
+// visit decodes the UPDATE record at off of p.img — or the IDXINS or IDXBIT
+// record of a rolled-back transaction — and hands it to the RecordPurger when
+// it needs data-side work.
 func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off, n int) error {
-	// Flags byte without decoding: bits 8–15 of the frame word.
+	// Kind and flags bytes without decoding: bits 0–7 and 8–15 of the frame
+	// word.
+	kind := Kind(p.img[off/8])        //nolint:gosec // G115: field extraction by design.
 	flags := Flags(p.img[off/8] >> 8) //nolint:gosec // G115: field extraction by design.
 	switch tx.State {
 	case TxCommitted:
@@ -1594,7 +1624,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 			return nil
 		}
 	case TxRolledBack:
-		if flags&FlagInserted == 0 {
+		if kind == KindUpdate && flags&FlagInserted == 0 {
 			return nil
 		}
 	default:
@@ -1607,7 +1637,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	if r.TxID != tx.TxID {
 		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
 	}
-	if tx.State == TxRolledBack && r.TargetKind != TargetNode && r.TargetKind != TargetRel &&
+	if tx.State == TxRolledBack && r.Kind == KindUpdate && r.TargetKind != TargetNode && r.TargetKind != TargetRel &&
 		(r.TargetKind != TargetSchema || len(r.Image) == 0) {
 		// Rollback restored everything else; a rolled-back schema CREATE
 		// whose record carries the created value named a backing tree, which

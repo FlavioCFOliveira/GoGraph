@@ -35,7 +35,7 @@ import (
 //     indexed before it is registered (indexbuild.go), so the entries its
 //     bulk load takes from versions replaced meanwhile are purged too.
 //
-// Inserting an entry already present writes nothing (no IDXINS undo), so a
+// Inserting an entry already present writes an undo-only no-flip IDXINS record (rmp #3739), so a
 // rollback never removes an entry another version needs. Populating indexes
 // (store/index populate.go) are maintained like any other: their build
 // relies on it.

@@ -164,60 +164,25 @@ func bulkInput(env *testfw.Env) ([]bulk.Node, []bulk.Rel) {
 // follows them (rmp #3736).
 func frequentCheckpoints(o *paged.Options) { o.CheckpointInterval = 10 * time.Millisecond }
 
-// sameStreams returns a tune that records the undo stream count drawn for a
-// store and one that reopens it with that count. A recovery open with fewer
-// streams than a loser's stream is refused (rmp #3740), so the crash-recover
-// tests keep the count across the reopen until that is fixed.
-func sameStreams() (record, reuse func(*paged.Options)) {
-	var n int
-	return func(o *paged.Options) { n = o.Streams }, func(o *paged.Options) { o.Streams = n }
-}
-
-// staleTokenBit is the detail of a token-index bit that no version of its
-// entity justifies.
-const staleTokenBit = "but no version of the entity carries the token"
-
-// dropStaleTokenBits removes from rep, and logs, the findings of a set
-// token-index bit no version justifies: a known engine defect (rmp #3739:
-// purge keeps a removed label's bit because an uncommitted version that
-// re-added the label justifies it, and that version's rollback leaves the
-// bit, which it never set). GOGRAPH_TEST_AWAITSFIX=1 keeps them.
-func dropStaleTokenBits(t *testing.T, env *testfw.Env, rep *Report) *Report {
-	t.Helper()
-	if env.Config().AwaitsFix {
-		return rep
-	}
-	kept := rep.Findings[:0]
-	for _, f := range rep.Findings {
-		if f.Kind == KindTokenIndex && strings.Contains(f.Detail, staleTokenBit) {
-			t.Logf("ignored, awaits fix rmp #3739: %s", f)
-			continue
-		}
-		kept = append(kept, f)
-	}
-	rep.Findings = kept
-	return rep
-}
-
 // TestHealthyRecovered: a store that crashed mid-workload (host crash or
 // process kill on the simulated disk) with background checkpoints taken
-// during the workload, then was recovered by an open and closed, passes
-// level 3.
+// during the workload, then was recovered by an open with freshly drawn
+// engine options (the undo stream count included, rmp #3740) and closed,
+// passes level 3.
 func TestHealthyRecovered(t *testing.T) {
 	for i, mode := range []string{"host", "process", "host", "process", "host", "process"} {
 		t.Run(fmt.Sprintf("%s/%d", mode, i), func(t *testing.T) {
 			env := testfw.Begin(t)
 			b := simBackend(t, env)
-			record, reuse := sameStreams()
-			o := openStore(t, env, b, frequentCheckpoints, record)
+			o := openStore(t, env, b, frequentCheckpoints)
 			w := workload(env.Rand(), testfw.AtLeast(env.Rand(), 60))
 			applyWorkload(t, o, w[:testfw.IntBetween(env.Rand(), 1, len(w))])
 			crash(b, mode)
 			closeCrashed(t, o)
 			b.refresh()
-			o = openStore(t, env, b, reuse)
+			o = openStore(t, env, b)
 			closeStore(t, o)
-			requireOK(t, dropStaleTokenBits(t, env, check(t, b.input(), LevelCrossRef)))
+			requireOK(t, check(t, b.input(), LevelCrossRef))
 		})
 	}
 }

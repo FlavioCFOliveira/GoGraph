@@ -50,7 +50,11 @@ import (
 //
 //     After the pass, the extent of each page allocator in
 //     [PagedConfig.Allocators] is raised over the highest page redo named in
-//     its file (pagefile.Allocator.Cover; FINDING 4952 on task 3448).
+//     its file (pagefile.Allocator.Cover; FINDING 4952 on task 3448). Then
+//     the undo streams the losers and the unpurged history occupy are read
+//     from the undo directory (paged_streams.go), and the commit-status table
+//     and the rollback pool are built over at least that many when
+//     [PagedConfig.TxTables] is set (rmp #3740).
 //  3. The clock floor and the per-stream txid sequences are restored
 //     ([mvcc.CommitStatus.RestoreFloor]).
 //  4. Count replay: the count store is opened ([PagedConfig.OpenCounts]) only
@@ -86,6 +90,12 @@ var ErrPagedCorrupt = fmt.Errorf("recovery: paged store corrupt: %w", pagefile.E
 // ErrPagedConfig reports a [PagedConfig] that lacks a required component.
 var ErrPagedConfig = errors.New("recovery: invalid paged recovery configuration")
 
+// ErrPagedStreams reports a [PagedConfig.Status] that covers fewer undo
+// streams than the store's losers and unpurged history occupy (rmp #3740).
+// Nothing but redo has run: the open may retry with a table built over the
+// stream count the error names, or pass [PagedConfig.TxTables].
+var ErrPagedStreams = errors.New("recovery: commit-status table covers fewer undo streams than the store uses")
+
 // PagedConfig carries the components [RecoverPaged] repairs and restores. The
 // caller (the store open, task 3448) builds them over the opened data files
 // and the paged WAL before the call, and starts the background services —
@@ -109,8 +119,19 @@ type PagedConfig struct {
 	Frames *pagecache.FrameTable
 	Arena  *pagecache.Arena
 	// Status is the commit-status table; Clock the MVCC clock it floors.
+	// Status must cover every undo stream that holds a loser or unpurged
+	// history (paged_streams.go): a smaller table fails RecoverPaged with an
+	// error wrapping [ErrPagedStreams]. Leave Status and Rollback nil and set
+	// TxTables to have the tables built once that stream count is known.
 	Status *mvcc.CommitStatus
 	Clock  *mvcc.Clock
+	// TxTables, when non-nil, builds the commit-status table and the rollback
+	// pool after redo, when the undo directory is current: RecoverPaged calls
+	// it once with the number of undo streams the tables must cover at least
+	// (0 when no stream holds a loser or unpurged history), and uses the
+	// returned table and pool as Status and Rollback (rmp #3740). An error
+	// fails RecoverPaged.
+	TxTables func(ctx context.Context, streams int) (*mvcc.CommitStatus, *undo.RollbackPool, error)
 	// ATT is the live active-transaction table (*checkpoint.ATT); losers are
 	// recorded in it as ABORTING.
 	ATT undo.ActiveTxTable
@@ -160,10 +181,12 @@ func (c *PagedConfig) validate() error {
 		return fmt.Errorf("%w: page cache (Pager, Frames, Arena) required", ErrPagedConfig)
 	case c.Arena.PageSize() != pagefile.PageSize || c.Arena.NumFrames() != c.Frames.NumFrames():
 		return fmt.Errorf("%w: arena does not match the page size or the frame table", ErrPagedConfig)
-	case c.Status == nil || c.Clock == nil:
-		return fmt.Errorf("%w: commit-status table and clock required", ErrPagedConfig)
-	case c.ATT == nil || c.Rollback == nil:
-		return fmt.Errorf("%w: active-transaction table and rollback pool required", ErrPagedConfig)
+	case c.Clock == nil || c.ATT == nil:
+		return fmt.Errorf("%w: clock and active-transaction table required", ErrPagedConfig)
+	case c.TxTables == nil && (c.Status == nil || c.Rollback == nil):
+		return fmt.Errorf("%w: commit-status table and rollback pool, or their builder, required", ErrPagedConfig)
+	case c.TxTables != nil && (c.Status != nil || c.Rollback != nil):
+		return fmt.Errorf("%w: commit-status table and rollback pool given with their builder", ErrPagedConfig)
 	case c.OpenCounts == nil:
 		return fmt.Errorf("%w: count store opener required", ErrPagedConfig)
 	case c.Directory == nil || c.Reclaimer == nil:
@@ -215,6 +238,10 @@ type PagedOutcome struct {
 	// MaxCommitTS is the clock floor: the checkpoint's max commit timestamp
 	// raised by every COMMIT of the scanned log.
 	MaxCommitTS uint64
+	// Streams is the number of undo streams the store's losers and unpurged
+	// history occupy: one more than the highest such stream, 0 for none. The
+	// transaction tables cover at least this many (rmp #3740).
+	Streams int
 	// Stats counts the work done.
 	Stats PagedStats
 	// CheckpointFound reports whether a CHECKPOINT record with redo LSN P0 was
@@ -290,8 +317,24 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	out.MaxCommitTS = sc.maxCommitTS
 	out.StreamHighWater = sc.highWaters()
 
+	// The streams the transaction tables must cover (rmp #3740), read from
+	// the undo directory as redo left it.
+	losers, err := sc.losers()
+	if err != nil {
+		return nil, err
+	}
+	need, err := streamsNeeded(ctx, undoPages(cfg.Pager), losers)
+	if err != nil {
+		return nil, err
+	}
+	status, rollback, err := txTables(ctx, cfg, need)
+	if err != nil {
+		return nil, err
+	}
+	out.Streams = need
+
 	// Step 5 of §15.7: clock floor and per-stream txid sequences.
-	if err := cfg.Status.RestoreFloor(cfg.Clock, out.MaxCommitTS, out.StreamHighWater); err != nil {
+	if err := status.RestoreFloor(cfg.Clock, out.MaxCommitTS, out.StreamHighWater); err != nil {
 		return nil, fmt.Errorf("%w: restore floors: %w", ErrPagedCorrupt, err)
 	}
 	// Step 6: count replay, after redo. The count store is opened only now:
@@ -304,12 +347,8 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		return nil, err
 	}
 	// Step 7: losers.
-	losers, err := sc.losers()
-	if err != nil {
-		return nil, err
-	}
 	for _, e := range losers {
-		if err := registerLoser(cfg, e); err != nil {
+		if err := registerLoser(cfg.ATT, status, rollback, e); err != nil {
 			return nil, err
 		}
 	}
@@ -362,19 +401,19 @@ func coverRedone(allocs []*pagefile.Allocator, rd *redoer) error {
 // registerLoser records loser e ABORTING in the active-transaction table and in
 // the commit-status table, then queues its rollback (§15.7 step 7). The order
 // is the one undo.RollbackPool.RecoverLoser requires.
-func registerLoser(cfg *PagedConfig, e wal.ATTEntry) error {
+func registerLoser(att undo.ActiveTxTable, status *mvcc.CommitStatus, rollback *undo.RollbackPool, e wal.ATTEntry) error {
 	e.State = wal.ATTAborting
 	e.Shard = 0
-	cfg.ATT.LockTx(e.TxID)
-	err := cfg.ATT.SetLocked(e)
-	cfg.ATT.UnlockTx(e.TxID)
+	att.LockTx(e.TxID)
+	err := att.SetLocked(e)
+	att.UnlockTx(e.TxID)
 	if err != nil {
 		return fmt.Errorf("%w: record loser %#x ABORTING: %w", ErrPagedCorrupt, e.TxID, err)
 	}
-	if err := cfg.Status.RegisterLoser(e.TxID); err != nil {
+	if err := status.RegisterLoser(e.TxID); err != nil {
 		return fmt.Errorf("%w: register loser %#x: %w", ErrPagedCorrupt, e.TxID, err)
 	}
-	if err := cfg.Rollback.RecoverLoser(e); err != nil {
+	if err := rollback.RecoverLoser(e); err != nil {
 		return fmt.Errorf("recovery: queue rollback of loser %#x: %w", e.TxID, err)
 	}
 	return nil

@@ -37,7 +37,8 @@
 //   - the index writes of a transaction with their IDXBIT and IDXINS undo
 //     records ([TokenIndex.Add], [PropIndex.Insert]), the rollback of those
 //     records ([Indexes.UndoBit], [Indexes.UndoInsert]) and the purge of
-//     stale entries ([Purger]).
+//     stale entries ([Purger]), including the re-check of a rolled-back
+//     transaction's no-flip records.
 //
 // # Boundaries
 //
@@ -58,9 +59,13 @@
 // type and indexed value its record version carries; it never removes one.
 // A token bit is cleared and a property entry deleted only by purge, once no
 // version any snapshot may still read justifies it, or by the rollback of the
-// write that created it (an IDXBIT is logged only on a 0 → 1 flip and an
-// IDXINS only for an absent entry, FINDING 4274, so a rollback never removes
-// what another version needs). Every scan and seek rechecks each candidate:
+// write that created it (FINDING 4274: a rollback removes only a bit flipped
+// 0 → 1 or an entry that was absent, never what another version needs). A
+// write over a bit or entry already present logs a no-flip IDXBIT or IDXINS
+// record instead, which its rollback ignores and purge of the rolled-back
+// transaction re-checks, so an entry kept for an uncommitted version that
+// then rolled back is not left for ever (rmp #3739). Every scan and seek
+// rechecks each candidate:
 // the entity must exist at the reader's snapshot, carry the index's label or
 // type, and, for a property index, hold a value whose key form is the
 // entry's. Purge runs in front of the record purger, so an entry keyed by an
@@ -95,7 +100,9 @@
 //
 // An add or insert is one WRITE record (§14.5): the leaf change and the undo
 // tail APPEND of its IDXBIT or IDXINS record, prepared through
-// btree.ValueFiller while the leaf's exclusive latch is held (DECISION 543).
+// btree.ValueFiller while the leaf's exclusive latch is held (DECISION 543);
+// over a bit or entry already present, the WRITE record holds only the undo
+// tail APPEND of the no-flip record.
 // A purge removal is one PURGE REMOVE record (txid of the purged transaction)
 // per entry. A rollback's change is logged through the rollback's CLR logger.
 // WAL credits are taken before any latch (3390 C8).

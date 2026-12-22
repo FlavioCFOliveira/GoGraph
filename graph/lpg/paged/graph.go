@@ -192,7 +192,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.admit = c.admit
 	if g.admit == nil {
 		// Components assembled outside Assemble carry no gate.
-		g.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
+		g.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	}
 	g.txPool.New = func() any { return newTx(g) }
 	g.startResume()

@@ -202,11 +202,16 @@ type Components struct {
 //  2. The six data files are opened and every page 0 validated against the
 //     control file's store id.
 //  3. The page cache is built (evictor → pager → evictor start), then the
-//     transaction machinery and the rollback pool. A store whose log holds no
-//     frame also builds its count store here; any other store builds it inside
-//     recovery, after redo (no page of a data file is read before redo).
+//     active-transaction table. A store whose log holds no frame also builds
+//     its count store and its transaction tables (commit-status table, undo
+//     store, rollback pool) over Options.Streams here; any other store builds
+//     them inside recovery, after redo (no page of a data file is read before
+//     redo).
 //  4. When the log holds a frame, recovery runs
-//     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the clock
+//     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the
+//     transaction tables built over max(Options.Streams, the undo streams
+//     the losers and unpurged history occupy) with only Options.Streams
+//     handed to new transactions (rmp #3740), the clock
 //     and stream floors, the count store opened and the count deltas replayed, losers recorded ABORTING and queued to
 //     the rollback pool, interrupted tree releases completed, the
 //     statistics cleanup (record.StatsStore.Recover) and the RETIRED pages
@@ -295,20 +300,24 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	c.Arena, c.Frames, c.Pages, c.Evictor, c.Pager, c.Logger = cache.Arena, cache.Frames, cache.Pages, cache.Evictor, cache.Pager, cache.Logger
 	c.Allocs, c.Reclaimer, c.Directory, c.Forest, c.Dyn, c.Chains = cache.Allocs, cache.Reclaimer, cache.Directory, cache.Forest, cache.Dyn, cache.Chains
 
-	if err := c.assembleTx(o); err != nil {
-		return err
+	if c.ATT, err = checkpoint.NewATT(0); err != nil {
+		return fmt.Errorf("paged: active-transaction table: %w", err)
 	}
+	c.Waits = &mvcc.WaitTable{}
 	// A log without any frame has nothing to redo: the data files are the
 	// whole state (a just-created store), and absent system trees may be
-	// created. Otherwise nothing is written before recovery has run.
-	fresh := c.WAL.InsertPos() == 0
-	if err := c.assembleRecoveryInputs(ctx, fresh, o.Label); err != nil {
-		return err
-	}
-	if !fresh {
-		if err := c.recover(ctx); err != nil {
+	// created. Otherwise nothing is written before recovery has run, and
+	// recovery builds the transaction tables once it knows the undo streams
+	// the store still uses (rmp #3740).
+	if c.WAL.InsertPos() == 0 {
+		if _, err := c.openCounts(ctx, true); err != nil {
 			return err
 		}
+		if err := c.assembleTx(o, o.Streams); err != nil {
+			return err
+		}
+	} else if err := c.recover(ctx, o); err != nil {
+		return err
 	}
 	if err := c.assembleRecords(ctx, o); err != nil {
 		return err
@@ -371,22 +380,22 @@ func (c *Components) openWAL(o *Options) error {
 	return nil
 }
 
-// assembleTx builds the transaction machinery: commit-status table,
-// active-transaction table and undo store.
-func (c *Components) assembleTx(o *Options) error {
+// assembleTx builds the transaction tables over streams undo streams (at
+// least o.Streams): the commit-status table, which hands only o.Streams of
+// them to new transactions, the undo store and the rollback pool (its
+// goroutines labelled store=o.Label), whose router is filled once the record
+// stores exist. A store reopened with fewer streams than its losers and
+// unpurged history occupy covers those streams too (rmp #3740).
+func (c *Components) assembleTx(o *Options, streams int) error {
 	acct, err := c.account("mvcc.commit_status")
 	if err != nil {
 		return err
 	}
-	if c.Status, err = mvcc.NewCommitStatus(mvcc.CommitStatusConfig{Streams: o.Streams, Account: acct}); err != nil {
+	if c.Status, err = mvcc.NewCommitStatus(mvcc.CommitStatusConfig{Streams: max(streams, o.Streams), Serve: o.Streams, Account: acct}); err != nil {
 		return fmt.Errorf("paged: commit-status table: %w", err)
 	}
 	c.add(func() error { c.Status.Close(); return nil })
-	c.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
-	c.Waits = &mvcc.WaitTable{}
-	if c.ATT, err = checkpoint.NewATT(0); err != nil {
-		return fmt.Errorf("paged: active-transaction table: %w", err)
-	}
+	c.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	uacct, err := c.account("undo.streams")
 	if err != nil {
 		return err
@@ -399,25 +408,8 @@ func (c *Components) assembleTx(o *Options) error {
 		return fmt.Errorf("paged: undo store: %w", err)
 	}
 	c.add(func() error { c.Undo.Close(); return nil })
-	return nil
-}
-
-// assembleRecoveryInputs builds what recovery writes through besides the
-// page cache: the rollback pool (its goroutines labelled store=label), whose
-// router is filled once the record stores exist, and, for a fresh store only,
-// the count store. A committed store's count store is opened by recovery at
-// its count-replay step, after redo ([Components.openCounts]): the COUNTS
-// tree is reached through the root-directory page (index.bin page 3), which a
-// torn write may leave unreadable until redo installs its full-page image.
-func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool, label string) error {
-	if fresh {
-		if _, err := c.openCounts(ctx, true); err != nil {
-			return err
-		}
-	}
-	var err error
 	c.router = &record.RollbackRouter{}
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: label}); err != nil {
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: o.Label}); err != nil {
 		return fmt.Errorf("paged: rollback pool: %w", err)
 	}
 	c.add(func() error { c.Rollback.Close(); return nil })
@@ -458,14 +450,20 @@ func (c *Components) openCounts(ctx context.Context, fresh bool) (*count.Counts,
 // and the queueing of the RETIRED pages. Its outcome must be clean: the WAL
 // writer already refused a log that does not end cleanly, so an unclean
 // outcome here is reported the same way.
-func (c *Components) recover(ctx context.Context) error {
+func (c *Components) recover(ctx context.Context, o *Options) error {
 	racct, err := c.account("recovery")
 	if err != nil {
 		return err
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
 		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback,
+		Clock: c.Clock, ATT: c.ATT,
+		TxTables: func(_ context.Context, streams int) (*mvcc.CommitStatus, *undo.RollbackPool, error) {
+			if err := c.assembleTx(o, streams); err != nil {
+				return nil, nil, err
+			}
+			return c.Status, c.Rollback, nil
+		},
 		OpenCounts: func(ctx context.Context) (*count.Counts, error) { return c.openCounts(ctx, false) },
 		Directory:  c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
 		BeforeReclaim: c.recoverStats, Allocators: c.Allocs[:],
@@ -638,6 +636,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	}
 	if c.Indexes, err = index.New(ctx, index.Config{
 		Dir: c.Directory, Logger: c.Logger, WAL: c.WAL, Undo: c.Undo, Vis: c.Vis,
+		Status: c.Status, Clock: c.Clock, Horizon: c.Horizon,
 		Nodes: c.Nodes, Rels: c.Rels, Chains: c.Chains,
 	}); err != nil {
 		return fmt.Errorf("paged: indexes: %w", err)

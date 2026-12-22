@@ -83,7 +83,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
-	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
 // numEncBytes is the length of the encoding of an Int64 or a Float64: class
@@ -262,7 +261,7 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 		defer func() { w.key = nil }()
 	}
 	vmu := &c.values[c.valueHash(sc)&c.vmask].mu
-	if err := w.begin(ctx, undo.IndexInsertBytes(len(key))); err != nil {
+	if err := w.begin(ctx, insertReserve(len(key))); err != nil {
 		return err
 	}
 	defer w.end(c.x)
@@ -302,12 +301,17 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 		w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: key}
 		err = p.tree.InsertUnique(ctx, btree.Entry{Key: key, Flags: flags}, len(key)-idBytes, sc.check, &w.log)
 		w.log.AbandonFill()
+		if errors.Is(err, btree.ErrKeyExists) {
+			// The entry is present: log the no-flip IDXINS record under the
+			// stripes and credits (Insert, rmp #3739).
+			err = w.logNoFlipInsert(ctx, p.def.TreeID, key)
+		}
 		// A retry waits for the value stripe again: hold no credits there.
 		c.x.wal.ReleaseCredits(&w.credits)
 		emu.Unlock()
 		vmu.Unlock()
 		switch {
-		case err == nil, errors.Is(err, btree.ErrKeyExists):
+		case err == nil:
 			return nil
 		case errors.Is(err, btree.ErrUniqueWait):
 			// An entry no resolution covered: resolve again.

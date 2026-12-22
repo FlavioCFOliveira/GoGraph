@@ -244,10 +244,17 @@ type paddedWord struct {
 
 // CommitStatusConfig configures [NewCommitStatus].
 type CommitStatusConfig struct {
-	// Streams is the number of undo streams served, 1..[MaxUndoStreams]; 0
-	// selects [DefaultUndoStreams]. It bounds the simultaneously writing
-	// transactions and sizes the table: Streams × [CommitRingSlots] entries.
+	// Streams is the number of undo streams the table covers,
+	// 1..[MaxUndoStreams]; 0 selects [DefaultUndoStreams]. It sizes the
+	// table: Streams × [CommitRingSlots] entries.
 	Streams int
+	// Serve is the number of streams, counted from stream 0, that
+	// [CommitStatus.Begin] hands to new transactions, 1..Streams; 0 serves
+	// every stream. It bounds the simultaneously writing transactions. A
+	// table covers more streams than it serves when a store reopens with
+	// fewer streams than its undo log still uses: the streams above Serve
+	// only carry recovery losers and unpurged history (rmp #3740).
+	Serve int
 	// Account is the memory account the table charges (sprint 382 D17a); nil
 	// charges nothing.
 	Account *memtrack.Account
@@ -290,7 +297,9 @@ type CommitStatusStats struct {
 // and [CommitStatus.RegisterLoser] are recovery operations, called during open
 // before any reader or writer runs.
 type CommitStatus struct {
-	nstreams  int
+	nstreams int
+	// serve is the number of streams Begin hands out (≤ nstreams).
+	serve     int
 	ring      []statusSlot
 	index     []commitIndexSlot
 	indexMask uint64
@@ -335,6 +344,13 @@ func NewCommitStatus(cfg CommitStatusConfig) (*CommitStatus, error) {
 	if n < 1 || n > MaxUndoStreams {
 		return nil, fmt.Errorf("%w: streams %d outside 1..%d", ErrCommitStatusConfig, cfg.Streams, MaxUndoStreams)
 	}
+	serve := cfg.Serve
+	if serve == 0 {
+		serve = n
+	}
+	if serve < 1 || serve > n {
+		return nil, fmt.Errorf("%w: served streams %d outside 1..%d", ErrCommitStatusConfig, cfg.Serve, n)
+	}
 	if cfg.AcquireWait < 0 || cfg.CommitSlotWait < 0 {
 		return nil, fmt.Errorf("%w: negative wait bound", ErrCommitStatusConfig)
 	}
@@ -355,6 +371,7 @@ func NewCommitStatus(cfg CommitStatusConfig) (*CommitStatus, error) {
 	}
 	t := &CommitStatus{
 		nstreams:   n,
+		serve:      serve,
 		ring:       make([]statusSlot, entries),
 		index:      make([]commitIndexSlot, idx),
 		indexMask:  uint64(idx - 1),
@@ -390,8 +407,13 @@ func (t *CommitStatus) Close() {
 	}
 }
 
-// Streams returns the number of streams the table serves.
+// Streams returns the number of streams the table covers: every stream
+// whose transactions it resolves, registers as losers and purges.
 func (t *CommitStatus) Streams() int { return t.nstreams }
+
+// Serving returns the number of streams, from stream 0, that
+// [CommitStatus.Begin] hands to new transactions (≤ [CommitStatus.Streams]).
+func (t *CommitStatus) Serving() int { return t.serve }
 
 // slot returns the ring entry of key, whose stream must be served.
 func (t *CommitStatus) slot(key uint64) *statusSlot {
@@ -489,15 +511,15 @@ func (t *CommitStatus) takeTurn(ctx context.Context, deadline time.Time) error {
 // concurrent callers spread over the ownership words. ok reports success; err
 // is set only when every stream's sequence is exhausted.
 func (t *CommitStatus) tryBegin(flags uint64) (txid uint64, info *CommitInfo, ok bool, err error) {
-	if t.exhausted.Load() >= int64(t.nstreams) {
+	if t.exhausted.Load() >= int64(t.serve) {
 		return 0, nil, false, ErrTxIDExhausted
 	}
-	words := len(t.owned)
+	words := (t.serve + 63) / 64
 	start := rand.IntN(words)
 	for i := 0; i < words; i++ {
 		w := (start + i) % words
 		valid := ^uint64(0)
-		if rem := t.nstreams - w*64; rem < 64 {
+		if rem := t.serve - w*64; rem < 64 {
 			valid = 1<<uint(rem) - 1
 		}
 		for {
@@ -528,7 +550,7 @@ func (t *CommitStatus) tryBegin(flags uint64) (txid uint64, info *CommitInfo, ok
 			valid &^= 1 << uint(b)
 		}
 	}
-	if t.exhausted.Load() >= int64(t.nstreams) {
+	if t.exhausted.Load() >= int64(t.serve) {
 		return 0, nil, false, ErrTxIDExhausted
 	}
 	return 0, nil, false, nil

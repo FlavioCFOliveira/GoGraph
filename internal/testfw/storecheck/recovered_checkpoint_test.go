@@ -12,7 +12,9 @@ package storecheck
 // GOGRAPH_TEST_PIN=ckptinterval=10ms: Close failed within the first three
 // iterations in every run. The deterministic form is
 // TestCountsFoldCancelledDeltasAcrossRedoPoint in graph/index/count. The
-// stale token-index bits of rmp #3739 are ignored (dropStaleTokenBits).
+// same reproducer found the stale token-index bits of rmp #3739 and the
+// refused reopen with fewer undo streams of rmp #3740; each reopen draws its
+// engine options afresh.
 
 import (
 	"context"
@@ -35,20 +37,19 @@ func TestRecoveredAfterCheckpoint(t *testing.T) {
 	cut := testfw.IntBetween(env.Rand(), 1, len(w))
 	for it := range recoveredIterations {
 		b := simBackend(t, env)
-		record, reuse := sameStreams()
-		o := openStore(t, env, b, frequentCheckpoints, record)
+		o := openStore(t, env, b, frequentCheckpoints)
 		applyWorkload(t, o, w[:cut])
 		b.disk.CrashHost()
 		closeCrashed(t, o)
 		b.refresh()
-		o = openStore(t, env, b, frequentCheckpoints, reuse)
+		o = openStore(t, env, b, frequentCheckpoints)
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		err := o.CloseCtx(ctx)
 		cancel()
 		if err != nil {
 			t.Fatalf("iteration %d: close of the recovered store: %v", it, err)
 		}
-		if rep := dropStaleTokenBits(t, env, check(t, b.input(), LevelCrossRef)); !rep.OK() {
+		if rep := check(t, b.input(), LevelCrossRef); !rep.OK() {
 			t.Fatalf("iteration %d: recovered store inconsistent:\n%s", it, rep)
 		}
 	}

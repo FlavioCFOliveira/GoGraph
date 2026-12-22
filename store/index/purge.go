@@ -3,10 +3,12 @@ package index
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -35,6 +37,40 @@ import (
 // transaction's purge already cut it — nothing is read of V0 and nothing is
 // removed: the cut freed V0's out-of-line storage, which may since belong to
 // another record. A re-run is idempotent and a missed removal only leaves a
+// candidate the recheck rejects.
+//
+// # Rolled-back no-flip records (rmp #3739)
+//
+// A writer that adds a bit or entry already present logs a no-flip IDXBIT or
+// IDXINS record (index.go), whose rollback changes nothing. Purge hands the
+// index records of a ROLLED_BACK transaction to the purger, which re-checks
+// the entry of every no-flip record under the entity's stripe: it walks the
+// entity's versions from the head and removes the entry, in a PURGE REMOVE
+// record of the rolled-back transaction, when none justifies it. That covers
+// the removal whose purge ran while the rolled-back version was the
+// uncommitted head: the walk above justified the entry by that version, and
+// nothing else would visit the entry again.
+//
+// The walk reads only versions a snapshot may still need, and only undo
+// records purge has not freed. It is bounded by M, the larger of
+// undo.PurgeTx.Horizon — the highest horizon a purge pass of this process
+// has used, at least the visible frontier when purge started — and the
+// horizon sampled now (mvcc.Horizon.Oldest after the clock's frontier, which
+// reads 0 while a reader slot is being claimed; the maximum discards that).
+// Two facts hold for M: no live snapshot starts below it (each term bounds
+// every reader present when it was taken and every later one), and no
+// writer committed above it has been purged (purge reaches a committed writer
+// only once its commit timestamp is at or below the horizon of its pass, and
+// that horizon is at most PurgeTx.Horizon). So a version whose writer
+// committed at or before M is visible to every reader: it is the last version
+// the walk justifies with, and its undo record is never read. A writer in
+// flight or rolling back, or committed above M, is unpurged; purge runs on
+// this goroutine, so its undo record stays live for the whole walk and is
+// read to reach the version below. A writer the commit-status table no longer
+// knows was purged or ran before the restart: its version is visible to every
+// reader too, and the walk ends there. A version of a writer whose rollback
+// has ended, which no chain should hold, ends the walk keeping the entry, as
+// does a chain longer than record.MaxSupersedeWalk: a kept entry is a
 // candidate the recheck rejects.
 
 // Purger implements [undo.RecordPurger]: it removes the stale index entries of
@@ -108,8 +144,15 @@ func (p *Purger) Stats() PurgerStats {
 	}
 }
 
-// PurgeRecord implements [undo.RecordPurger].
+// PurgeRecord implements [undo.RecordPurger]. The index records of a
+// rolled-back transaction end here: no record purger after it handles them.
 func (p *Purger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *undo.Record) (undo.ReleasedID, error) {
+	if rec.Kind == undo.KindIndexBit || rec.Kind == undo.KindIndexInsert {
+		if tx.State != undo.TxRolledBack {
+			return undo.ReleasedID{}, nil
+		}
+		return undo.ReleasedID{}, p.recheck(ctx, tx, rec)
+	}
 	if tx.State == undo.TxCommitted && rec.Kind == undo.KindUpdate && rec.Flags&undo.FlagInserted == 0 {
 		var e Entity
 		switch rec.TargetKind {
@@ -559,6 +602,171 @@ func (p *Purger) remove(ctx context.Context, tx undo.PurgeTx, e Entity, id uint6
 		c.live = false
 	}
 	return nil
+}
+
+// recheck re-checks the entry a no-flip index record of rolled-back tx names
+// and removes it when no version of its entity justifies it (see the file
+// comment). A record that set the entry was undone by rollback, and an entry
+// of an index dropped since is gone with its tree: both change nothing.
+func (p *Purger) recheck(ctx context.Context, tx undo.PurgeTx, rec *undo.Record) error {
+	if f := p.x.seam.hook.Load(); f != nil {
+		defer (*f)()()
+	}
+	p.cands, p.arena = p.cands[:0], p.arena[:0]
+	defer p.trim()
+	var (
+		e  Entity
+		id uint64
+	)
+	if rec.Kind == undo.KindIndexBit {
+		noFlip, err := checkBitKey(rec.KeyWords[0], rec.KeyWords[1], rec.Bit)
+		if err != nil || !noFlip {
+			return err
+		}
+		switch rec.TreeID {
+		case btree.TreeLabelIndex:
+			e = EntityNode
+		case btree.TreeRelTypeIndex:
+			e = EntityRel
+		default:
+			return corrupt("IDXBIT undo record names a tree that is not a token index")
+		}
+		id = rec.KeyWords[1]<<6 | uint64(rec.Bit)
+		p.addCand(nil, uint32(rec.KeyWords[0]>>32), nil, false)
+	} else {
+		if !isNoFlipKey(rec.Key) {
+			return nil
+		}
+		ix, ok := p.x.Property(rec.TreeID)
+		if !ok {
+			return nil
+		}
+		key := rec.Key[1:]
+		e, id = ix.def.Entity, binary.BigEndian.Uint64(key[len(key)-idBytes:])
+		_, f, found, err := ix.tree.Get(ctx, key, p.val[:0])
+		if err != nil || !found {
+			if errors.Is(err, btree.ErrTreeDropped) {
+				err = nil
+			}
+			return err
+		}
+		form, _, ok := splitEntryKey(key, f)
+		if !ok {
+			return corrupt("no-flip IDXINS undo record key does not match its entry")
+		}
+		p.addCand(ix, ix.def.Token, form, f&btree.FlagOversize != 0)
+	}
+	mu := p.x.lockEntity(e, id)
+	defer mu.Unlock()
+	p.visited.Add(1)
+	p.x.seam.rechecks.Add(1)
+	unjustified, err := p.walkAll(ctx, e, id, tx.Horizon)
+	if err != nil || !unjustified {
+		return err
+	}
+	return p.remove(ctx, tx, e, id)
+}
+
+// walkAll justifies the candidates against the versions of entity id that a
+// snapshot may still read (see the file comment; floor is
+// undo.PurgeTx.Horizon) and reports whether one is still unjustified and the
+// walk may conclude so. The caller holds the entity's stripe.
+func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool, error) {
+	// M: the frontier first, then the horizon capped by it
+	// (mvcc.Horizon.Oldest), never below purge's high-water.
+	oldest := max(p.x.horizon.Oldest(p.x.clock.ReadTS()), floor)
+	target := undo.TargetNode
+	var h record.Header
+	if e == EntityNode {
+		nr, err := p.x.nodes.Read(ctx, id, &p.headNB)
+		if err != nil {
+			return false, err
+		}
+		h = nr.Slot.Header
+		if h.InUse() && !h.Has(record.FlagDeleted) {
+			if err := p.justifyNode(ctx, id, nr.Slot.Desc, nr.Body); err != nil {
+				return false, err
+			}
+		}
+	} else {
+		target = undo.TargetRel
+		rr, err := p.x.rels.Read(ctx, id, &p.headRB)
+		if err != nil {
+			return false, err
+		}
+		h = rr.Slot.Header
+		if h.InUse() && !h.Has(record.FlagDeleted) {
+			if err := p.justifyRel(ctx, rr); err != nil {
+				return false, err
+			}
+		}
+	}
+	for steps := 0; ; steps++ {
+		if !p.anyLive() {
+			return false, nil
+		}
+		if !h.InUse() || h.Has(record.FlagInserted) || h.UndoPtr.IsNull() {
+			return true, nil // no older version
+		}
+		follow, stale, err := p.below(h, oldest)
+		if err != nil || !follow {
+			return stale, err
+		}
+		if steps >= record.MaxSupersedeWalk {
+			p.walkLimit.Add(1)
+			return false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: target, TargetID: id}
+		if h.Uncommitted() {
+			want.TxID = h.Stamp
+		}
+		p.x.seam.reads.Add(1)
+		u, err := p.x.undo.Read(ctx, h.UndoPtr, want, &p.rb)
+		if err != nil {
+			return false, err
+		}
+		if u.Flags&undo.FlagInserted != 0 {
+			return false, corrupt("insert undo record named by a version that is not INSERTED")
+		}
+		h = record.HeaderFromWords(u.PrevHeader)
+		if err := h.Validate(); err != nil {
+			return false, err
+		}
+		if e == EntityNode {
+			err = p.nodeVersion(ctx, id, h, u.Image, false)
+		} else {
+			err = p.relVersion(ctx, id, h, u.Image, false)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// below decides, for a version with header h in a re-check walk, whether
+// the walk reads the version below it (follow) and, when it does not, whether
+// the candidates still unjustified are stale (see the file comment); oldest
+// is the oldest snapshot a reader may hold.
+func (p *Purger) below(h record.Header, oldest uint64) (follow, stale bool, err error) {
+	if !h.Uncommitted() {
+		// A commit timestamp, or FrozenTS (§7.4 hint).
+		return h.Stamp > oldest, h.Stamp <= oldest, nil
+	}
+	st, ts := p.x.status.Resolve(h.Stamp)
+	switch st {
+	case mvcc.StatusActive, mvcc.StatusAborting:
+		return true, false, nil
+	case mvcc.StatusCommitted:
+		return ts > oldest, ts <= oldest, nil
+	case mvcc.StatusAbsent:
+		return false, true, nil
+	case mvcc.StatusAborted:
+		return false, false, nil
+	}
+	return false, false, corrupt("version stamp names a transaction never minted")
 }
 
 var _ undo.RecordPurger = (*Purger)(nil)

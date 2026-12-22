@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -35,6 +36,33 @@ const (
 // the undo tail of a WRITE record (§14.7 MaxWriteRecordBytes), or the single
 // leaf block of a PURGE record, plus the frame header.
 const recordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+
+// No-flip obligation records (rmp #3739). An add over a bit or entry that is
+// already present changes no leaf, but its transaction logs an undo-only WRITE
+// record that names the entry, marked so that its rollback changes nothing
+// (the entry may be another version's candidate, FINDING 4274) and purge of
+// the rolled-back transaction re-checks the entry against the versions that
+// remain and removes it when none justifies it ([Purger]). Without it, purge
+// of a removal that ran while the re-adding version was the uncommitted head
+// kept the entry for that version, whose rollback then left it for ever.
+const (
+	// noFlipBitMark marks an IDXBIT record of an add over a set bit: bit 0 of
+	// the low half of key word w0, the stripe word, which is 0 in every
+	// token-index key.
+	noFlipBitMark = 1
+	// noFlipKeyMark is the first key byte of an IDXINS record of an insert
+	// over an existing entry; the entry key follows. No property-index key
+	// starts with it: every value encoding starts with its class byte, 0x10
+	// or above (keys.go).
+	noFlipKeyMark byte = 0x00
+)
+
+// isNoFlipKey reports whether key, the key of an IDXINS record, is the
+// no-flip form: the mark followed by a property-index key (a value part and
+// the entity id). A KEY_BY_ID key (the id alone) is never one.
+func isNoFlipKey(key []byte) bool {
+	return len(key) > 1+idBytes && key[0] == noFlipKeyMark
+}
 
 // Errors.
 var (
@@ -112,6 +140,13 @@ type Config struct {
 	Undo *undo.Store
 	// Vis resolves the version a reader's snapshot sees (D9a recheck).
 	Vis *record.Visibility
+	// Status, Clock and Horizon bound the version walk of purge's re-check
+	// of a rolled-back transaction's no-flip records (rmp #3739): the
+	// commit status of each version's writer, and the oldest snapshot any
+	// reader may still hold.
+	Status  *mvcc.CommitStatus
+	Clock   *mvcc.Clock
+	Horizon *mvcc.Horizon
 	// Nodes, Rels and Chains read node and relationship versions, their
 	// chained label lists and property blocks and out-of-line values.
 	Nodes  *record.NodeStore
@@ -120,6 +155,15 @@ type Config struct {
 	// Stripes is the number of entity stripes per entity kind, a power of two
 	// in [1, MaxStripes]; 0 selects DefaultStripes.
 	Stripes int
+}
+
+// recheckSeam is the test seam of [Purger]'s re-check of no-flip records:
+// hook, when set, runs on the purge goroutine as a re-check starts and
+// returns a function run as it ends; rechecks counts the re-checks that
+// walked an entity and reads the undo records their walks read.
+type recheckSeam struct {
+	hook            atomic.Pointer[func() func()]
+	rechecks, reads atomic.Uint64
 }
 
 // stripe is one entity-range mutex, padded to a cache line.
@@ -149,6 +193,9 @@ type Indexes struct {
 	wal     *wal.Writer
 	undo    *undo.Store
 	vis     *record.Visibility
+	status  *mvcc.CommitStatus
+	clock   *mvcc.Clock
+	horizon *mvcc.Horizon
 	nodes   *record.NodeStore
 	rels    *record.RelStore
 	chains  *record.ChainStore
@@ -159,6 +206,10 @@ type Indexes struct {
 
 	regMu sync.Mutex
 	cat   atomic.Pointer[catalog]
+
+	// seam observes and steers purge's re-check of no-flip records in tests
+	// (export_test.go); in production only its two counters move.
+	seam recheckSeam
 
 	tokCursors  sync.Pool // *TokenCursor
 	propCursors sync.Pool // *PropCursor
@@ -171,8 +222,9 @@ type Indexes struct {
 // invalid stripe count, and with the directory's errors.
 func New(ctx context.Context, cfg Config) (*Indexes, error) {
 	if cfg.Dir == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Undo == nil || cfg.Vis == nil ||
+		cfg.Status == nil || cfg.Clock == nil || cfg.Horizon == nil ||
 		cfg.Nodes == nil || cfg.Rels == nil || cfg.Chains == nil {
-		return nil, fmt.Errorf("%w: indexes need the directory, page logger, WAL, undo store, visibility, node, relationship and chain stores", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: indexes need the directory, page logger, WAL, undo store, visibility, commit-status table, clock, horizon, node, relationship and chain stores", ErrInvalidConfig)
 	}
 	n := cfg.Stripes
 	if n == 0 {
@@ -183,7 +235,7 @@ func New(ctx context.Context, cfg Config) (*Indexes, error) {
 	}
 	x := &Indexes{
 		dir: cfg.Dir, logger: cfg.Logger, wal: cfg.WAL, undo: cfg.Undo, vis: cfg.Vis,
-		nodes: cfg.Nodes, rels: cfg.Rels, chains: cfg.Chains,
+		status: cfg.Status, clock: cfg.Clock, horizon: cfg.Horizon, nodes: cfg.Nodes, rels: cfg.Rels, chains: cfg.Chains,
 		mask: uint64(n - 1),
 	}
 	x.stripes[0] = make([]stripe, n)
@@ -350,6 +402,7 @@ type Writer struct {
 	credits wal.Credits
 	log     writeLog
 	key     []byte
+	mark    []byte // the no-flip IDXINS key: noFlipKeyMark ‖ entry key
 	tok     [tokenKeyBytes]byte
 	val     [tokenValueBytes]byte
 }
@@ -380,6 +433,38 @@ func (w *Writer) takeCredits(ctx context.Context, x *Indexes) error {
 	}
 	return nil
 }
+
+// logNoFlipBit logs the no-flip IDXBIT record of an add over a set bit of
+// tree treeID (key words w0 without the mark, w1): an undo-only WRITE record
+// (its only block is the undo tail's APPEND). The caller holds the bit's
+// stripe and the record's credits, and reserved [undo.IndexBitBytes].
+func (w *Writer) logNoFlipBit(ctx context.Context, treeID uint32, bit uint8, w0, w1 uint64) error {
+	if _, err := w.Tx.PrepareIndexBit(ctx, treeID, bit, w0|noFlipBitMark, w1); err != nil {
+		return err
+	}
+	_, err := w.Tx.LogWrite(&w.credits, nil, w.CID)
+	return err
+}
+
+// logNoFlipInsert logs the no-flip IDXINS record of an insert over the
+// existing entry key of tree treeID: an undo-only WRITE record whose key is
+// noFlipKeyMark ‖ key. The caller holds the entry's stripe and the record's
+// credits, and reserved insertReserve(len(key)).
+func (w *Writer) logNoFlipInsert(ctx context.Context, treeID uint32, key []byte) error {
+	w.mark = append(append(w.mark[:0], noFlipKeyMark), key...)
+	if cap(w.mark) > maxRetainedBytes {
+		defer func() { w.mark = nil }()
+	}
+	if _, err := w.Tx.PrepareIndexInsert(ctx, treeID, w.mark); err != nil {
+		return err
+	}
+	_, err := w.Tx.LogWrite(&w.credits, nil, w.CID)
+	return err
+}
+
+// insertReserve is the undo reservation of an insert of an entry key of n
+// bytes: its IDXINS record, or the no-flip one, a byte longer.
+func insertReserve(n int) int { return undo.IndexInsertBytes(n + 1) }
 
 // end returns the credits w did not use.
 func (w *Writer) end(x *Indexes) {
