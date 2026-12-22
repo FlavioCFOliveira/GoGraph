@@ -3,6 +3,7 @@ package centrality
 import (
 	"context"
 	"math"
+	"math/bits"
 	"runtime"
 	"unsafe"
 
@@ -32,7 +33,16 @@ import (
 // has weight zero on every edge, so it returns [ErrNonPositiveWeight].
 //
 // As for [Betweenness], the number of shortest paths between two nodes
-// does not limit the result.
+// does not limit the result. Neither does the length of a path: one above
+// the largest float64 counts like any other.
+//
+// Ties. Path lengths are float64 sums taken arc by arc from the source, and
+// two paths tie when these sums are equal. When a weight is so small that
+// adding it leaves the sum unchanged, both ends of its arc are at the same
+// distance from the source; the arc then lies on shortest paths in one
+// direction only, away from the end the search settles first. Which end that
+// is depends on the numbering of the nodes only when both are reached at that
+// distance without the arc.
 //
 // Concurrency: WeightedBetweenness is safe to invoke concurrently
 // on a shared CSR.
@@ -54,7 +64,8 @@ func WeightedBetweennessCtx(ctx context.Context, c *csr.CSR[float64]) ([]float64
 	verts := c.VerticesSlice()
 	edges := c.EdgesSlice()
 	weights := c.WeightsSlice()
-	if err := validateBrandesWeights(weights, len(edges)); err != nil {
+	rounds, err := validateBrandesWeights(weights, n, len(edges))
+	if err != nil {
 		metrics.IncCounter("search.centrality.WeightedBetweennessCtx.errors", 1)
 		return nil, err
 	}
@@ -76,32 +87,74 @@ func WeightedBetweennessCtx(ctx context.Context, c *csr.CSR[float64]) ([]float64
 		if s&0x3F == 0 {
 			runtime.Gosched()
 		}
-		weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, cb, &stack, h)
+		weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, cb, &stack, h, rounds)
 	}
 	return cb, nil
 }
 
-// validateBrandesWeights checks the weight column of a CSR of the given number
-// of edges at the public boundary: NaN and Inf silently corrupt sigma and dist,
-// and a weight that is not positive breaks the settling order the path counts
-// rely on. A missing column stands for the zero weight on every edge, as in
-// package search (rmp #1776, #3798).
-func validateBrandesWeights(weights []float64, edges int) error {
+// validateBrandesWeights checks the weight column of a CSR of n nodes and the
+// given number of edges at the public boundary: NaN and Inf silently corrupt
+// sigma and dist, and a weight that is not positive breaks the settling order the
+// path counts rely on. A missing column stands for the zero weight on every edge,
+// as in package search (rmp #1776, #3798).
+//
+// rounds reports whether some distance could overflow float64, or could be so
+// long that adding a weight leaves it unchanged; the graph then needs
+// [weightedSearchRounded].
+func validateBrandesWeights(weights []float64, n, edges int) (rounds bool, err error) {
 	if len(weights) == 0 && edges > 0 {
-		return ErrNonPositiveWeight
+		return false, ErrNonPositiveWeight
 	}
+	low, high := math.Inf(1), 0.0
 	for _, w := range weights {
 		if math.IsNaN(w) || math.IsInf(w, 0) {
-			return ErrInvalidInput
+			return false, ErrInvalidInput
 		}
 		if w <= 0 {
-			return ErrNonPositiveWeight
+			return false, ErrNonPositiveWeight
 		}
+		low, high = min(low, w), max(high, w)
 	}
-	return nil
+	// No distance exceeds farthest: a path has fewer than n arcs, and the factor
+	// 2 is more than the rounding of its sum can add. When half of the smallest
+	// weight still changes it, that weight is at least the spacing of the floats
+	// there, and changes every smaller distance.
+	farthest := 2 * high * float64(n)
+	return math.IsInf(farthest, 0) || farthest+low/2 == farthest, nil
 }
 
-func weightedBrandesSource(s, n int, verts []uint64, edges []graph.NodeID, weights, sigma, dist, delta []float64, pred *predArena, cb []float64, stack *[]int, h *weightedHeap) {
+// weightedBrandesSource adds the dependencies of source s to cb. rounds is the
+// result of [validateBrandesWeights].
+func weightedBrandesSource(s, n int, verts []uint64, edges []graph.NodeID, weights, sigma, dist, delta []float64, pred *predArena, cb []float64, stack *[]int, h *weightedHeap, rounds bool) {
+	if rounds {
+		weightedSearchRounded(s, verts, edges, weights, sigma, dist, delta, pred, stack, h)
+	} else {
+		weightedSearch(s, n, verts, edges, weights, sigma, dist, delta, pred, stack, h)
+	}
+	if overflowed(*stack, sigma) {
+		scaledDependencies(s, *stack, pred, sigma, dist, delta, cb)
+		return
+	}
+	flat := pred.flat
+	for i := len(*stack) - 1; i >= 0; i-- {
+		w := (*stack)[i]
+		// Walk w's predecessor region as a contiguous flat scan in insertion
+		// order, matching the former `range pred[w]` so the dependency sum
+		// accumulates identically and stays bit-identical.
+		for _, v := range flat[pred.off[w]:pred.pos[w]] {
+			delta[v] += (sigma[v] / sigma[w]) * (1 + delta[w])
+		}
+		if w != s {
+			cb[w] += delta[w]
+		}
+	}
+}
+
+// weightedSearch is Dijkstra's search from source s with path counting. It leaves
+// the reached nodes in stack in settling order, their distances in dist, their
+// path counts in sigma, their predecessors in pred, and delta zero. It requires
+// weights whose sums along paths neither overflow nor lose a term.
+func weightedSearch(s, n int, verts []uint64, edges []graph.NodeID, weights, sigma, dist, delta []float64, pred *predArena, stack *[]int, h *weightedHeap) {
 	// Fold the per-vertex predecessor-cursor reset into the same O(n) sweep that
 	// re-initialises sigma/dist/delta, returning each region's write cursor to
 	// its fixed base (identical to the unweighted brandesSource).
@@ -140,22 +193,82 @@ func weightedBrandesSource(s, n int, verts []uint64, edges []graph.NodeID, weigh
 			}
 		}
 	}
-	if overflowed(*stack, sigma) {
-		scaledDependencies(s, *stack, pred, sigma, dist, delta, cb)
-		return
+}
+
+// weightedSearchRounded is [weightedSearch] for weights of any size; dist may be
+// left in another unit. With weights that search admits it does the same.
+//
+// It differs in two ways. An arc to a settled node changes nothing (rmp #3815):
+// where its weight is lost to rounding, it would tie with the distance of a node
+// settled before it and give that node a predecessor settled later. And when a
+// path is longer than the largest float64, the nodes within that distance are
+// settled first and the others after them, with distances measured in a larger
+// unit, a power of two chosen so that they fit (rmp #3816). Every sum formed in
+// that unit stands for one above the largest float64, so one operand is at least
+// 2^1023: a weight or distance that underflows in the unit would be lost to
+// rounding in any case.
+func weightedSearchRounded(s int, verts []uint64, edges []graph.NodeID, weights, sigma, dist, delta []float64, pred *predArena, stack *[]int, h *weightedHeap) {
+	for i := range dist {
+		sigma[i] = 0
+		dist[i] = math.Inf(1)
+		delta[i] = 0
+		pred.reset(i)
 	}
-	flat := pred.flat
-	for i := len(*stack) - 1; i >= 0; i-- {
-		w := (*stack)[i]
-		// Walk w's predecessor region as a contiguous flat scan in insertion
-		// order, matching the former `range pred[w]` so the dependency sum
-		// accumulates identically and stays bit-identical.
-		for _, v := range flat[pred.off[w]:pred.pos[w]] {
-			delta[v] += (sigma[v] / sigma[w]) * (1 + delta[w])
+	sigma[s] = 1
+	dist[s] = 0
+	*stack = (*stack)[:0]
+	h.reset()
+	h.push(s, 0)
+
+	unit, tooFar := 1.0, false
+	// delta marks the settled nodes with 1 until the search ends.
+	relax := func(v int) {
+		for k := verts[v]; k < verts[v+1]; k++ {
+			w := int(edges[k])
+			if delta[w] != 0 {
+				continue
+			}
+			switch cand := dist[v] + weights[k]*unit; {
+			case cand > math.MaxFloat64:
+				tooFar = true
+			case cand < dist[w]:
+				dist[w] = cand
+				sigma[w] = sigma[v]
+				pred.reset(w)
+				pred.add(w, v)
+				h.push(w, cand)
+			case cand == dist[w]:
+				sigma[w] += sigma[v]
+				pred.add(w, v)
+			}
 		}
-		if w != s {
-			cb[w] += delta[w]
+	}
+	settle := func() {
+		for h.len() > 0 {
+			v, dv := h.pop()
+			if dv > dist[v] {
+				continue
+			}
+			*stack = append(*stack, v)
+			delta[v] = 1
+			relax(v)
 		}
+	}
+	settle()
+	if tooFar {
+		// A path has fewer arcs than there are nodes, each below 2^1024.
+		unit = math.Ldexp(1, -bits.Len(uint(len(dist)))-1)
+		near := *stack
+		for _, v := range near {
+			dist[v] *= unit
+		}
+		for _, v := range near {
+			relax(v)
+		}
+		settle()
+	}
+	for _, v := range *stack {
+		delta[v] = 0
 	}
 }
 

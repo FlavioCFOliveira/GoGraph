@@ -45,10 +45,17 @@ func TestScaledDependencies(t *testing.T) {
 			compare("unweighted", want, got)
 
 			want, got = make([]float64, n), make([]float64, n)
-			weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, want, &stack, h)
+			weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, want, &stack, h, false)
 			clear(delta)
 			scaledDependencies(s, stack, pred, sigma, dist, delta, got)
 			compare("weighted", want, got)
+
+			// On weights without rounding the two searches are the same.
+			got = make([]float64, n)
+			weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, got, &stack, h, true)
+			if i, same := bitsEqual(want, got); !same {
+				t.Fatalf("source %d: id %d gains %v with weightedSearchRounded, %v without\nverts %v\nedges %v\nweights %v", s, i, got[i], want[i], verts, edges, weights)
+			}
 		}
 	}
 	if positive < 1000 {
@@ -71,4 +78,28 @@ func randomArcs(r *rand.Rand, n, m int) (verts []uint64, edges []graph.NodeID, w
 		weights = append(weights, float64(1+r.IntN(3)))
 	}
 	return verts, edges, weights
+}
+
+// TestValidateBrandesWeightsRounds checks which weights send a graph to
+// weightedSearchRounded (rmp #3815, #3816).
+func TestValidateBrandesWeightsRounds(t *testing.T) {
+	testfw.Begin(t)
+	const n = 1000
+	for _, tc := range []struct {
+		name    string
+		weights []float64
+		want    bool
+	}{
+		{"no arc", nil, false},
+		{"equal", []float64{0.1, 0.1}, false},
+		{"smallest float", []float64{math.SmallestNonzeroFloat64}, true}, // its half underflows
+		{"equal, large", []float64{1e300, 1e300}, false},
+		{"far apart, sums exact enough", []float64{1, 1e-12}, false},
+		{"lost in the longest path", []float64{1, 1e-20}, true},
+		{"longest path overflows", []float64{1e308, 1e308}, true},
+	} {
+		if got, err := validateBrandesWeights(tc.weights, n, len(tc.weights)); err != nil || got != tc.want {
+			t.Errorf("%s: %t, %v; want %t", tc.name, got, err, tc.want)
+		}
+	}
 }

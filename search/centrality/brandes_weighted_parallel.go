@@ -64,7 +64,8 @@ func WeightedBetweennessParallelCtx(ctx context.Context, c *csr.CSR[float64], nu
 	verts := c.VerticesSlice()
 	edges := c.EdgesSlice()
 	weights := c.WeightsSlice()
-	if err := validateBrandesWeights(weights, len(edges)); err != nil {
+	rounds, err := validateBrandesWeights(weights, n, len(edges))
+	if err != nil {
 		metrics.IncCounter("search.centrality.WeightedBetweennessParallelCtx.errors", 1)
 		return nil, err
 	}
@@ -120,7 +121,7 @@ func WeightedBetweennessParallelCtx(ctx context.Context, c *csr.CSR[float64], nu
 							cancel()
 							return
 						}
-						weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, localCB, &stack, h)
+						weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, localCB, &stack, h, rounds)
 					}
 					results[w].cb = localCB
 				})

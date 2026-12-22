@@ -65,6 +65,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms panicked on a
   graph with edges and no weight column; the parallel forms panicked in a library goroutine, which
   ended the host process. They now return `ErrNonPositiveWeight` (rmp #3798).
+- `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms returned
+  wrong scores without an error when adding a positive weight to a distance left the distance
+  unchanged (rmp #3815), and treated a node as unreachable when its distance exceeded the largest
+  float64 (rmp #3816). Both cases now give the correct scores; other results are bit-identical.
 - `search.YenKShortest` and `YenKShortestCtx` return no path instead of panicking when the target is
   outside the id space of the graph (rmp #3812).
 - `flow.MinCostMaxFlow` and `MinCostMaxFlowCtx` return the exact answer for costs of any magnitude

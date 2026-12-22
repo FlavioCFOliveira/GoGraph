@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -477,6 +478,34 @@ func TestManyShortestPaths(t *testing.T) {
 	}
 }
 
+// form is one entry point of a kernel, bound to a graph.
+type form struct {
+	name string
+	run  func() ([]float64, error)
+}
+
+// forms returns the six entry points of k over c and src, a store with the same
+// graph.
+func (k *kernel) forms(t *testing.T, c *csr.CSR[float64], src storecsr.Source[float64]) []form {
+	t.Helper()
+	const workers = 2
+	return []form{
+		{"serial", func() ([]float64, error) { return k.serial(c) }},
+		{"ctx", func() ([]float64, error) { return k.ctx(t.Context(), c) }},
+		{"parallel", func() ([]float64, error) { return k.parallel(c, workers) }},
+		{"parallel ctx", func() ([]float64, error) { return k.parallelCtx(t.Context(), c, workers) }},
+		{"store", func() ([]float64, error) {
+			return k.store(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0))
+		}},
+		{"parallel store", func() ([]float64, error) {
+			return k.parallelStore(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0), workers)
+		}},
+	}
+}
+
+// weightedKernel returns the weighted algorithm.
+func weightedKernel() kernel { return kernels()[1] }
+
 // TestWeightlessCSR checks every weighted form on a graph without weights, which
 // csr.FromArrays defines as all-zero weights: it must be refused (rmp #3798).
 func TestWeightlessCSR(t *testing.T) {
@@ -485,32 +514,133 @@ func TestWeightlessCSR(t *testing.T) {
 	must(t, "Validate", c, c.Validate())
 	src := oracle.LoadStore(t, env, oracle.FromCSR(c)).CSRSource(nil)
 	src.Decode = nil // projects a CSR without weights
-	forms := map[string]func(k *kernel) ([]float64, error){
-		"serial":       func(k *kernel) ([]float64, error) { return k.serial(c) },
-		"ctx":          func(k *kernel) ([]float64, error) { return k.ctx(t.Context(), c) },
-		"parallel":     func(k *kernel) ([]float64, error) { return k.parallel(c, 2) },
-		"parallel ctx": func(k *kernel) ([]float64, error) { return k.parallelCtx(t.Context(), c, 2) },
-		"store": func(k *kernel) ([]float64, error) {
-			return k.store(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0))
-		},
-		"parallel store": func(k *kernel) ([]float64, error) {
-			return k.parallelStore(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0), 2)
-		},
-	}
 	arcless := csr.FromArrays[float64]([]uint64{0, 0, 0}, nil, nil, 2, 0)
 	for _, k := range kernels() {
-		for name, run := range forms {
-			got, err := run(&k)
+		for _, f := range k.forms(t, c, src) {
+			got, err := f.run()
 			if k.weighted {
 				if !errors.Is(err, centrality.ErrNonPositiveWeight) || got != nil {
-					t.Errorf("%s, %s: %v, %v; want ErrNonPositiveWeight", k.name, name, got, err)
+					t.Errorf("%s, %s: %v, %v; want ErrNonPositiveWeight", k.name, f.name, got, err)
 				}
 			} else if err != nil {
-				t.Errorf("%s, %s: %v", k.name, name, err)
+				t.Errorf("%s, %s: %v", k.name, f.name, err)
 			}
 		}
 		got, err := k.serial(arcless)
 		must(t, k.name+" without arcs", arcless, err)
 		must(t, k.name+" without arcs", arcless, oracle.Identical(make([]float64, 2), got))
+	}
+}
+
+// TestWeightsBeyondRounding checks every weighted form on weights that a float64
+// distance cannot add up: one lost to rounding (rmp #3815) and sums above the
+// largest float64 (rmp #3816).
+func TestWeightsBeyondRounding(t *testing.T) {
+	env := testfw.Begin(t)
+	const smallest = math.SmallestNonzeroFloat64
+	arc := func(from, to graph.NodeID, w float64) oracle.Arc[float64] {
+		return oracle.Arc[float64]{From: from, To: to, W: w}
+	}
+	k := weightedKernel()
+	for _, tc := range []struct {
+		name string
+		n    int
+		arcs []oracle.Arc[float64]
+		want []int64
+	}{
+		{"absorbed weight", 3, []oracle.Arc[float64]{arc(0, 1, 1), arc(1, 0, 1), arc(1, 2, 1e-20), arc(2, 1, 1e-20)}, []int64{0, 2, 0}},
+		// From 0, the self-loop ties with the distance of its own node.
+		{"absorbed self-loop", 3, []oracle.Arc[float64]{arc(0, 1, 1), arc(1, 1, 1e-20), arc(1, 2, 1)}, []int64{0, 1, 0}},
+		{"path of 2e308", 3, []oracle.Arc[float64]{arc(0, 1, 1e308), arc(1, 2, 1e308)}, []int64{0, 1, 0}},
+		// Both routes from 0 to 3 are too long; the one over 2 is shorter.
+		{"two paths above 1.8e308", 4, []oracle.Arc[float64]{
+			arc(0, 1, 1.5e308), arc(1, 3, 1.5e308), arc(0, 2, 1.2e308), arc(2, 3, 1.2e308),
+		}, []int64{0, 0, 1, 0}},
+		// The route 0-1-2 of two smallest floats beats the arc of three, also
+		// for the targets whose distance needs a larger unit.
+		{"smallest and largest", 5, []oracle.Arc[float64]{
+			arc(0, 1, smallest), arc(1, 2, smallest), arc(0, 2, 3*smallest), arc(2, 3, 1e308), arc(3, 4, 1e308),
+		}, []int64{0, 3, 4, 3, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &oracle.Graph[float64]{N: tc.n, Arcs: tc.arcs}
+			ls := oracle.LoadStore(t, env, g)
+			for _, f := range k.forms(t, g.CSR(t), ls.CSRSource(nil)) {
+				got, err := f.run()
+				must(t, f.name, g, err)
+				if strings.HasSuffix(f.name, "store") { // indexed by store id
+					scores := make([]float64, tc.n)
+					for v := range scores {
+						scores[v] = got[ls.ID[v]]
+					}
+					got = scores
+				}
+				for v, want := range tc.want {
+					if got[v] != float64(want) {
+						t.Errorf("%s: scores %v, want %v", f.name, got, tc.want)
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestExtremeWeights compares the weighted algorithm with references that do not
+// depend on the size of the weights.
+//
+//   - Scaled: a power of two that lifts the largest weight to at least 2^1023
+//     changes no comparison of path lengths, so the exact reference of the
+//     original weights holds although most paths exceed the largest float64.
+//   - Trees: the only path between two ids is the shortest whatever the weights,
+//     so weights drawn over the whole range of float64 give the unweighted score.
+func TestExtremeWeights(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	k := weightedKernel()
+	tooLong, compared := 0, 0
+	for _, d := range k.domains {
+		for range testfw.AtLeast(r, 5) {
+			// Weights of 4 to 7 eighths of 2^1024 once scaled: they tie, and
+			// every path of two arcs is too long.
+			g := k.draw(env, d, 4, 12).MapWeights(func(oracle.Arc[float64]) float64 { return float64(testfw.IntBetween(r, 4, 7)) })
+			ref := k.reference(g)
+			high := 0.0
+			for _, a := range g.Arcs {
+				high = max(high, a.W)
+			}
+			_, exp := math.Frexp(high)
+			scaled := g.MapWeights(func(a oracle.Arc[float64]) float64 { return math.Ldexp(a.W, 1024-exp) })
+			got, err := k.serial(scaled.CSR(t))
+			must(t, "scaled", scaled, err)
+			must(t, "scaled", scaled, judge(ref, got))
+			compared++
+			if m, ok := oracle.FloydWarshall(g); ok {
+				for i, far := range m.Dist {
+					if m.Found[i] && math.IsInf(math.Ldexp(far, 1024-exp), 0) {
+						tooLong++
+						break
+					}
+				}
+			}
+
+			tree := k.draw(env, oracle.DomainSparse, 4, 14)
+			ref = oracle.Betweenness(tree.Symmetric())
+			wild := tree.MapWeights(func(oracle.Arc[float64]) float64 {
+				return math.Ldexp(1+r.Float64(), testfw.IntBetween(r, -1070, 1023))
+			})
+			c := wild.CSR(t).BuildSymmetric()
+			got, err = k.serial(c)
+			must(t, "tree", wild, err)
+			must(t, "tree", wild, judge(ref, got))
+			got, err = k.parallel(c, 3)
+			must(t, "tree, parallel", wild, err)
+			must(t, "tree, parallel", wild, judge(ref, got))
+			compared += 2
+		}
+	}
+	t.Logf("%d comparisons, %d graphs with a distance above the largest float64", compared, tooLong)
+	if compared < 200 || tooLong < 20 {
+		t.Errorf("%d comparisons, %d graphs with a distance above the largest float64: too few", compared, tooLong)
 	}
 }
