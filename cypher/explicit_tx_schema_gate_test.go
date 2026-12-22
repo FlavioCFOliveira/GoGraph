@@ -77,26 +77,6 @@ func schemaGateSeed(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	return g
 }
 
-// schemaGateSeekRows runs the indexed predicate and returns the row count.
-func schemaGateSeekRows(tb testing.TB, e *Engine, name string) int {
-	tb.Helper()
-	res, err := e.Run(context.Background(),
-		`MATCH (n:Person) WHERE n.name = $n RETURN n.name`,
-		map[string]expr.Value{"n": expr.StringValue(name)})
-	if err != nil {
-		tb.Fatalf("seek %q: %v", name, err)
-	}
-	defer res.Close() // test teardown
-	rows := 0
-	for res.Next() {
-		rows++
-	}
-	if err := res.Err(); err != nil {
-		tb.Fatalf("seek %q drain: %v", name, err)
-	}
-	return rows
-}
-
 // TestExplicitTx_CommitFanOutCannotEscapeADDLBarrier is the CONSISTENCY gate
 // (ACID Mandate 2), and the reproduction this whole change exists to close. A
 // whole explicit transaction runs while a CREATE INDEX backfill is in flight; the

@@ -5,33 +5,18 @@ package cypher
 // property read is materialised as an [expr.LazyRelationshipValue] carrying no
 // property map, and each touched property is read from storage on demand.
 //
-// Three properties make that sound, and each has a test here:
+// The paged engine reads a relationship eagerly from its record, with only the
+// properties the use asks for (pagedRelValue), so no lazy value is produced today
+// and the tests of its production were removed. Two properties stay pinned:
 //
-//  1. REACHABILITY. The lazy value is actually produced for the shapes it
-//     targets. Without this the other two tests could pass over a code path that
-//     never runs — the vacuous-gate failure mode this project has been bitten by
-//     before. TestLazyRelationshipIsProducedForScalarUse drives the production
-//     materialiser with the nodeScalarUse a REAL query execution memoised, so
-//     the reachability claim is about the engine and not about a hand-built
-//     fixture.
+//  1. NON-ESCAPE. No lazy or partial relationship reaches a result row, where the
+//     result encoders type-switch on the concrete [expr.RelationshipValue].
+//     TestLazyRelationshipNeverReachesAResultRow scans every cell of every row —
+//     recursing through lists, maps and paths — of a matrix of shapes that return
+//     a relationship, each paired with a scalar read of it.
 //
-//  2. NON-ESCAPE. A lazy relationship must never reach a result row: the result
-//     encoders type-switch on the concrete [expr.RelationshipValue], so a lazy
-//     value arriving there would serialise as an unrecognised value — the
-//     relationship analogue of the truncated property map analyseNodeScalarUse
-//     exists to prevent. TestLazyRelationshipNeverReachesAResultRow scans every
-//     cell of every row — recursing through lists, maps and paths — of a matrix
-//     of shapes that return a relationship, each paired with the scalar read
-//     that would otherwise trigger the lazy path.
-//
-//  3. BYTE-IDENTITY. The value the lazy resolver returns must be the value the
-//     eager map would have held under that key, for every property kind
-//     including the tagged temporal encodings, on BOTH storage routes (per-pair
-//     and per-instance by-handle).
-//     TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap compares them
-//     directly against buildEdgeProps's own output, and
-//     TestLazyRelationshipEndToEndMatchesTheEagerProjection compares two
-//     queries that differ only in which path they take.
+//  2. IDENTITY. TestLazyRelationshipEndToEndMatchesTheEagerProjection compares two
+//     queries that differ only in how much of the relationship they read.
 
 import (
 	"context"
@@ -40,9 +25,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -137,145 +120,8 @@ func buildLazyRelByHandleGraph(t *testing.T) *lpg.Graph[string, float64] {
 	return g
 }
 
-// lazyRelCoords are the storage coordinates of the fixture's single
-// relationship, discovered from the graph rather than assumed: a Cypher CREATE
-// interns its own node keys (__cx_1, __cx_2), so the two fixtures do not share a
-// naming scheme and a hard-coded key would silently test only one of them.
-type lazyRelCoords struct {
-	view        *lpg.ReadView[string, float64]
-	srcKey      string
-	dstKey      string
-	srcID       uint64
-	dstID       uint64
-	handle      uint64
-	hasByHandle bool
-}
-
-// lazyRelEdgeCoords resolves the fixture's one edge the way
-// buildRelationshipValueFromRow does, so a test can drive the production
-// materialiser and the production resolver against the same instance.
-func lazyRelEdgeCoords(t *testing.T, g *lpg.Graph[string, float64]) lazyRelCoords {
-	t.Helper()
-	view := portBView(t, g)
-	var out lazyRelCoords
-	ctx := context.Background()
-	gv, err := g.View(ctx)
-	if err != nil {
-		t.Fatalf("View: %v", err)
-	}
-	defer gv.Close()
-	ids := make(map[string]graph.NodeID)
-	for id, key := range gv.Nodes(ctx) {
-		ids[key] = id
-	}
-	found := 0
-	for key, id := range ids {
-		for dst := range gv.Neighbours(ctx, key) {
-			did, ok := ids[dst]
-			if !ok {
-				continue
-			}
-			found++
-			out = lazyRelCoords{view: view, srcKey: key, dstKey: dst, srcID: uint64(id), dstID: uint64(did)}
-		}
-	}
-	if err := gv.Err(); err != nil {
-		t.Fatalf("View read: %v", err)
-	}
-	if found != 1 {
-		t.Fatalf("the fixture holds %d edges, this helper assumes exactly 1", found)
-	}
-	out.handle, _ = view.FirstEdgeHandle(out.srcKey, out.dstKey)
-	out.hasByHandle = len(view.EdgeLabelsByHandle(out.srcKey, out.dstKey, out.handle)) > 0
-	return out
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
-// 1. Reachability
-// ─────────────────────────────────────────────────────────────────────────────
-
-// lazyRelReachQueries are shapes whose relationship variable is dereferenced
-// ONLY through scalar property reads, so the gate must admit them. Each is run
-// through the engine so the analysis under test is the one the engine memoised,
-// not one this test synthesised.
-var lazyRelReachQueries = []string{
-	`MATCH (a:P)-[r:R]->(b:P) WHERE r.p_int < 0 RETURN count(*) AS c`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN r.p_str AS s`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN r["p_str"] AS s`,
-	`MATCH (a:P)-[r:R]->(b:P) WHERE r:R AND r.p_bool RETURN count(*) AS c`,
-	`MATCH (a:P)-[r:R]->(b:P) WITH r.p_int AS i RETURN sum(i) AS s`,
-	`MATCH (a:P)-[r:R]->(b:P) WHERE r.p_str IS NOT NULL AND r.p_int < 0 RETURN count(*) AS c`,
-}
-
-// lazyRelEagerQueries are shapes the gate must REJECT: the relationship (or its
-// whole property map, or a field the lazy value cannot serve) is needed.
-var lazyRelEagerQueries = []string{
-	`MATCH (a:P)-[r:R]->(b:P) RETURN r`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN properties(r) AS p`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN keys(r) AS k`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN type(r) AS t`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN id(r) AS i`,
-	`MATCH (a:P)-[r:R]->(b:P) RETURN startNode(r) AS s`,
-	// One EXPRESSION that both extracts a field and reads a property: the
-	// extractor type-switches on a concrete RelationshipValue, so the whole
-	// binding must stay eager. (Two SEPARATE projection items are a different
-	// case — see TestLazyRelationshipGateIsPerExpressionNotPerQuery.)
-	`MATCH (a:P)-[r:R]->(b:P) RETURN type(r) + r.p_str AS x`,
-	`MATCH (a:P)-[r:R]->(b:P) WHERE r.p_str IS NOT NULL RETURN count(*) AS c`,
-}
-
-// relUsesFromMemo runs q and returns EVERY memoised nodeScalarUse the engine
-// derived for variable v — one per analysed expression, because the gate is
-// applied per expression and a query may analyse several. Returning them all,
-// rather than an arbitrary first, is what keeps the assertions below
-// deterministic: map iteration order would otherwise decide which one a test
-// saw.
-//
-// An analysis that BAILED is reported as a nil element: a bailout nulls
-// scalarUse at the call site, so the materialiser receives a nil use, which is
-// the eager path.
-func relUsesFromMemo(t *testing.T, g *lpg.Graph[string, float64], q, v string) []*nodeScalarUse {
-	t.Helper()
-	e := NewEngine(g)
-	drainRows(t, e, q)
-	entry, ok := e.cache.get(planCacheKeyFor(q))
-	if !ok {
-		t.Fatalf("query is not in the plan cache after one execution: %s", q)
-	}
-	var out []*nodeScalarUse
-	entry.scalarUse.m.Range(func(_, val any) bool {
-		a, isAnalysis := val.(*nodeScalarAnalysis)
-		if !isAnalysis {
-			return true
-		}
-		if a.bailout {
-			out = append(out, nil)
-			return true
-		}
-		if u, has := a.uses[v]; has {
-			out = append(out, u)
-		}
-		return true
-	})
-	return out
-}
-
-// buildRelValueWithUse drives the PRODUCTION materialiser with a hand-built row
-// that carries exactly what Expand emits — (srcID, edgeHandle, dstID) — and the
-// supplied use, returning the value the engine would have bound to the variable.
-func buildRelValueWithUse(t *testing.T, c lazyRelCoords, use *nodeScalarUse) expr.Value {
-	t.Helper()
-	row := exec.Row{expr.IntegerValue(c.srcID), expr.IntegerValue(c.handle), expr.IntegerValue(c.dstID)}
-	meta := edgeVarInfo{edgeType: "R", acceptedTypes: []string{"R"}, srcCol: 0, edgeCol: 1, dstCol: 2}
-	v, ok := buildRelationshipValueFromRow(row, &meta, c.view, nil, use, nil)
-	if !ok {
-		t.Fatal("buildRelationshipValueFromRow refused the synthesised row")
-	}
-	return v
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 2. Non-escape
+// 1. Non-escape
 // ─────────────────────────────────────────────────────────────────────────────
 
 // findLazyRel reports the first path at which v contains a lazy relationship,
@@ -402,7 +248,7 @@ func TestLazyRelationshipNeverReachesAResultRow(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. Byte-identity
+// 2. Identity
 // ─────────────────────────────────────────────────────────────────────────────
 
 // TestLazyRelationshipEndToEndMatchesTheEagerProjection compares two queries

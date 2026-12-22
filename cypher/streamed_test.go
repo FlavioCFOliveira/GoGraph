@@ -419,12 +419,15 @@ func TestStreamed_DirectEntities(t *testing.T) {
 // entityAsValue rebuilds the boxed value an Entity stands for, from its accessors.
 func entityAsValue(e Entity) expr.Value {
 	var props expr.MapValue
-	e.Properties(func(k string, v lpg.PropertyValue) {
+	err := e.Properties(func(k string, v lpg.PropertyValue) {
 		if props == nil {
 			props = expr.MapValue{}
 		}
 		props[k] = PropertyToValue(v)
 	})
+	if err != nil {
+		return expr.StringValue(err.Error()) // equal to no entity
+	}
 	if e.IsRelationship() {
 		return expr.RelationshipValue{ID: e.ID(), StartID: e.StartID(), EndID: e.EndID(), Type: e.Type(), Properties: props}
 	}

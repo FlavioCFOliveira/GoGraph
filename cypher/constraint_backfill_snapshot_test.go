@@ -168,14 +168,13 @@ func newConstraintEngineAfterRollback(tb testing.TB, ddl, stmt string) *Engine {
 // constraintSnapshotSeedSize is the number of Person nodes the two gates over
 // newConstraintEngineAfterRollback start from. It covers the tags the arms
 // touch (k7, k11, k12). It is not a race window: constraintDDLInForce
-// establishes the interleaving by event. The 20 000 nodes of
-// backfillSnapshotSeed made each engine cost ~19 s under -race and gave the DDL
+// establishes the interleaving by event. An earlier seed of 20 000 nodes
+// made each engine cost ~19 s under -race and gave the DDL
 // a backfill of the same order, which a fixed deadline then failed under load
 // (rmp #3621).
 const constraintSnapshotSeedSize = 16
 
-// constraintSnapshotSeed builds the graph of backfillSnapshotSeed with
-// constraintSnapshotSeedSize nodes: Person nodes with a distinct name
+// constraintSnapshotSeed builds a graph of constraintSnapshotSeedSize nodes: Person nodes with a distinct name
 // "seed-<i>" and a tag that is the node's own key "k<i>".
 func constraintSnapshotSeed(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()

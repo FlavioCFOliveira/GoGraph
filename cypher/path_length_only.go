@@ -110,6 +110,6 @@ func vlePathHops(row exec.Row, pmeta *pathVarInfo) (int, bool) {
 	ok := pmeta.walk(row,
 		func(*pathChainStep, uint64, uint64, uint64) { nodes = true; rels++ },
 		func(uint64) { nodes = true },
-		func(*pathVarSegment, uint64, uint64, bool) { rels++ })
+		func(*pathVarSegment, uint64, uint64) { rels++ })
 	return rels, ok && nodes
 }

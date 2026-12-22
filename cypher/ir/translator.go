@@ -55,16 +55,6 @@ func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
 	return t.query(q)
 }
 
-// stopped returns the context's error once it is done. It reads the context on one
-// call in 64.
-func (t *translator) stopped() error {
-	t.checks++
-	if t.ctx == nil || t.checks&63 != 0 {
-		return nil
-	}
-	return t.ctx.Err()
-}
-
 // TranslateSubquery translates a single-query AST (the body of an EXISTS / COUNT
 // subquery) into a [LogicalPlan] rooted at an [Argument] leaf carrying the
 // supplied correlation variables and ArgTag. The returned plan is suitable as
@@ -74,7 +64,7 @@ func (t *translator) stopped() error {
 // plan's row count is the body's own output cardinality — after any DISTINCT,
 // ORDER BY, SKIP, LIMIT or aggregation the RETURN carries. That is the quantity
 // COUNT { … } counts and the one EXISTS { … } tests for emptiness; see the
-// citation at the q.Return branch below. A body with no trailing RETURN takes
+// citation in [translator.subqueryBody]. A body with no trailing RETURN takes
 // exactly the path it always did.
 //
 // outerVars is the list of variable names visible from the lexical outer
@@ -217,6 +207,16 @@ type translator struct {
 	// [translator.stopped].
 	ctx    context.Context //nolint:containedctx // the translator lives for one call of FromASTContext
 	checks uint
+}
+
+// stopped returns the context's error once it is done. It reads the context on one
+// call in 64.
+func (t *translator) stopped() error {
+	t.checks++
+	if t.ctx == nil || t.checks&63 != 0 {
+		return nil
+	}
+	return t.ctx.Err()
 }
 
 // anonVarPrefix is the reserved prefix [translator.freshAnonVar] gives every

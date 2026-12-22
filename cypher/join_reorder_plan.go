@@ -457,7 +457,8 @@ func (c *reorderCosts) of(ctx context.Context, plan ir.LogicalPlan) (componentCo
 			return componentCost{}, false, nil
 		}
 		if lo.rowsErr != 0 || hi.rowsErr != 0 {
-			// Unreachable while [isReorderBareComponent] gates what may compose: a
+			// Unreachable while the bare result of [reorderPoints.component] gates what
+			// may compose: a
 			// bare arm's estimate is exact. Declining rather than compounding two
 			// certified intervals keeps that gate the single place the restriction
 			// is expressed.

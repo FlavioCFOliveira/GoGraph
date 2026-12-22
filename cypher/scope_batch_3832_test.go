@@ -5,7 +5,6 @@ package cypher_test
 // Layer: short.
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -42,7 +41,7 @@ func checkCasesOn(t *testing.T, graph string, cases []scopeCase) {
 			if len(rows) != 1 || len(cols) != 1 {
 				t.Fatalf("%d rows of %v, want one value", len(rows), cols)
 			}
-			if got := fmt.Sprint(rows[0][cols[0]]); got != c.want {
+			if got := rows[0][cols[0]].String(); got != c.want {
 				t.Errorf("got %s, want %s", got, c.want)
 			}
 		})
@@ -69,7 +68,7 @@ func TestPathInWriteExpressions_3833(t *testing.T) {
 		fixed = "MATCH p = (a:A)-->(b:B) "
 		star  = "MATCH p = (a:A)-[r*1..1]->(b:B) "
 	)
-	var cases []scopeCase
+	cases := make([]scopeCase, 0, 31)
 	for _, m := range []string{fixed, star} {
 		cases = append(cases,
 			scopeCase{query: m + "CREATE (d:N {k: length(p)}) RETURN d.k", want: "1"},
@@ -210,7 +209,7 @@ func TestItemsAfterStar_3838(t *testing.T) {
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, droppedGraph)
 	cols, rows := mustRun3040(t, eng, "MATCH (n) RETURN *, n.k AS y ORDER BY y DESC LIMIT 1")
-	if want := []string{"n", "y"}; !equalCols3040(cols, want) || len(rows) != 1 || fmt.Sprint(rows[0]["y"]) != "2" {
+	if want := []string{"n", "y"}; !equalCols3040(cols, want) || len(rows) != 1 || rows[0]["y"].String() != "2" {
 		t.Errorf("RETURN *, n.k AS y: columns %v, rows %v; want %v and y = 2", cols, rows, want)
 	}
 }

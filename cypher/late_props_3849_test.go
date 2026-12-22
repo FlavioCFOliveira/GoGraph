@@ -6,7 +6,6 @@ package cypher_test
 // Layer: short.
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -20,11 +19,11 @@ import (
 const weightedGraph = "CREATE (a:A {k: 1})-[:R {w: 1}]->(b:B {k: 2}), (b)-[:S {w: 2}]->(a)"
 
 // bothOrders gives want for a statement and for the one with the parts swapped.
-func bothOrders(want string, late, early string) []scopeCase {
+func bothOrders(want, late, early string) []scopeCase {
 	return []scopeCase{{query: late, want: want}, {query: early, want: want}}
 }
 
-func bothFail(err string, late, early string) []scopeCase {
+func bothFail(err, late, early string) []scopeCase {
 	return []scopeCase{{query: late, err: err}, {query: early, err: err}}
 }
 
@@ -124,11 +123,11 @@ func TestMergeKeepsDirection_3849(t *testing.T) {
 	testfw.Begin(t)
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, "MERGE (a:N {k: b.k})-[:T]-(b:M {k: 7})")
-	if got := singleValue3040(t, eng, "MATCH (:N)-[r:T]->(:M) RETURN count(r) AS c", "c"); fmt.Sprint(got) != "1" {
+	if got := singleValue3040(t, eng, "MATCH (:N)-[r:T]->(:M) RETURN count(r) AS c", "c"); got.String() != "1" {
 		t.Errorf("%v relationships from the first node to the second, want 1", got)
 	}
 	mustRun3040(t, eng, "MERGE (a:N {k: b.k})-[:T]-(b:M {k: 7})")
-	if got := singleValue3040(t, eng, "MATCH ()-[r:T]->() RETURN count(r) AS c", "c"); fmt.Sprint(got) != "1" {
+	if got := singleValue3040(t, eng, "MATCH ()-[r:T]->() RETURN count(r) AS c", "c"); got.String() != "1" {
 		t.Errorf("%v relationships after a second MERGE, want 1", got)
 	}
 }
@@ -147,7 +146,7 @@ func TestCustomRegistryFunction_3850(t *testing.T) {
 		"RETURN my.fn() AS x", "RETURN My.Fn() AS x", "WITH 1 AS y WHERE my.fn(y) = 8 RETURN my.fn() AS x",
 		"RETURN COLLECT { UNWIND [my.fn()] AS y RETURN y }[0] AS x",
 	} {
-		if got := singleValue3040(t, eng, q, "x"); fmt.Sprint(got) != "7" {
+		if got := singleValue3040(t, eng, q, "x"); got.String() != "7" {
 			t.Errorf("%s = %v, want 7", q, got)
 		}
 	}

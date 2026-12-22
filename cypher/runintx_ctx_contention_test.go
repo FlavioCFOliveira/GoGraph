@@ -232,11 +232,11 @@ func countLabel3566(t *testing.T, eng *cypher.Engine, label string) int64 {
 // changed.
 func TestRunInTx_CommitsWhileAnotherTransactionIsOpen(t *testing.T) {
 	t.Parallel()
-	eng, store := newWALStoreEngineWithStore(t)
+	eng, st := newWALStoreEngineWithStore(t)
 
 	// An open, uncommitted transaction on a DISJOINT key, so nothing the engine
 	// writes can legitimately conflict with it.
-	other := store.Begin()
+	other := st.Begin()
 	if err := other.AddNode("held-by-other"); err != nil {
 		t.Fatalf("AddNode on the open transaction: %v", err)
 	}

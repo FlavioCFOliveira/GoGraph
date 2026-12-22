@@ -99,7 +99,7 @@ func TestAutocommit_PanicAfterDurable_SessionKeepsReadYourWrites(t *testing.T) {
 
 	sess := eng.NewSession()
 	armed.Store(true)
-	runErr, raised := func() (err error, r any) {
+	raised, runErr := func() (r any, err error) {
 		defer func() { r = recover() }()
 		res, err := sess.RunInTx(ctx, "CREATE (:AutoOwn)", nil)
 		if err == nil {
@@ -107,7 +107,7 @@ func TestAutocommit_PanicAfterDurable_SessionKeepsReadYourWrites(t *testing.T) {
 			}
 			err = errors.Join(res.Err(), res.Close())
 		}
-		return err, nil
+		return nil, err
 	}()
 	armed.Store(false)
 

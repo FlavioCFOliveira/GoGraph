@@ -19,8 +19,8 @@ package cypher
 //     predicate, and a type assertion on a nil interface yields ok == false.
 //     TestReorderFilteredScan_StringOnlySelectionIsNotAComponent holds the OUTCOME
 //     (a string-only Selection is never a component) whichever guard produces it.
-//   - reorderComponentCardinality's Apply DRAIN product may be written as the ROWS
-//     product with no observable difference, because [isReorderBareComponent]
+//   - The Apply DRAIN product of [reorderCosts.of] may be written as the ROWS
+//     product with no observable difference, because [reorderPoints.component]
 //     admits only arms whose drain equals their rows, and the products preserve
 //     that. TestReorderComponentCardinality_ApplyDeclinesACertifiedArm is what
 //     keeps that premise true.

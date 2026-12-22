@@ -104,7 +104,7 @@ func (pe *patternEvaluator) pathValue(p *comprehensionPath, outer, match expr.Ro
 			return fmt.Errorf("cypher: path element is %T, want a relationship", v)
 		}
 		if !whole {
-			r = pe.varLenRelValue(candidateHop{srcID: graph.NodeID(r.StartID), dstID: graph.NodeID(r.EndID), handle: r.ID}, nil)
+			r = pe.varLenRelValue(candidateHop{srcID: graph.NodeID(r.StartID), dstID: graph.NodeID(r.EndID), handle: r.ID})
 		}
 		path.Relationships = append(path.Relationships, r)
 		if next := graph.NodeID(r.EndID); next != cur {

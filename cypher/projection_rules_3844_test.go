@@ -51,7 +51,7 @@ func TestWhereAfterCollapse_3845(t *testing.T) {
 		grouped   = "MATCH (a) WITH a.k AS k, count(*) AS n WHERE "
 		distinct  = "MATCH (a) WITH DISTINCT a.k AS k WHERE "
 	)
-	var cases []scopeCase
+	cases := make([]scopeCase, 0, 36)
 	for _, with := range []string{grouped, distinct} {
 		cases = append(cases,
 			scopeCase{query: with + "a.j = 1 RETURN count(*)", err: undefined},

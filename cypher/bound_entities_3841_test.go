@@ -141,7 +141,7 @@ func TestNumberIsNoEntity_3843(t *testing.T) {
 		{"MATCH (n:A) WITH id(n) AS a MATCH (a) RETURN a", wantType},
 		{"MATCH (n) WITH count(n) AS a MATCH (a) RETURN a", wantType},
 		{"CALL { MATCH (n:A) RETURN n.k AS a } MATCH (a)-->(b) RETURN b", wantType},
-		{"FOREACH (x IN [1] | CREATE (x)-[:T]->(:C))", wantType},
+		{"WITH [1] AS l FOREACH (x IN l | CREATE (x)-[:T]->(:C))", wantType},
 		{"UNWIND [[1]] AS rs MATCH ()-[rs*]->() RETURN 1", wantType},
 		{"WITH ['x'] AS l UNWIND l AS a MATCH (a) RETURN a", wantType},
 		{"MATCH (n:A) WITH [n] AS l UNWIND l AS r MATCH ()-[r]->() RETURN 1", wantType},

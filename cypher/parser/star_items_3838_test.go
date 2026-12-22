@@ -26,7 +26,7 @@ func TestItemsAfterStar_3838(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
-		if got := tree.(*ast.SingleQuery).Return.Projection.String(); got != want { //nolint:forcetypeassert // no UNION above
+		if got := tree.(*ast.SingleQuery).Return.Projection.String(); got != want {
 			t.Errorf("%s: projection %q, want %q", q, got, want)
 		}
 	}

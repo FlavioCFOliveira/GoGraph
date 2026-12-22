@@ -474,7 +474,8 @@ func TestReorderFilteredScan_UnboundParameterStillRecognisedStructurally(t *test
 
 // TestReorderFilteredScan_RejectsForeignVariable is the correlation guard.
 // ir.Selection.Vars() delegates to its child and never exposes the predicate's
-// free variables, so reorderVarsDisjoint alone cannot see a predicate that reaches
+// free variables, so the disjointness test of [reorderPoints.component] alone cannot
+// see a predicate that reaches
 // into the other arm. The shape recogniser is what forbids it, and this pins that.
 func TestReorderFilteredScan_RejectsForeignVariable(t *testing.T) {
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}

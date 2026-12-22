@@ -496,7 +496,7 @@ func (pe *patternEvaluator) enumerateCandidates(ctx context.Context, s step, isL
 			next.Set(*s.node.Variable, pe.varLenNodeValue(dstID))
 		}
 		if s.rel != nil && s.rel.Variable != nil {
-			next.Set(*s.rel.Variable, pe.varLenRelValue(c, s.rel))
+			next.Set(*s.rel.Variable, pe.varLenRelValue(c))
 		}
 		if isLate {
 			ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next)
@@ -540,7 +540,7 @@ func (pe *patternEvaluator) lateHopQualifies(ctx context.Context, s step, c cand
 //
 // # Orientation contract
 //
-// srcID/srcKey and dstID/dstKey are ALWAYS recorded in STORAGE order — the
+// srcID and dstID are ALWAYS recorded in STORAGE order — the
 // edge's CREATE direction — never in traversal order, and forward says which
 // way the traversal crossed it. Storage order is what the by-handle type and
 // property stores are keyed by, and what startNode/endNode must report (the
@@ -552,11 +552,10 @@ func (pe *patternEvaluator) lateHopQualifies(ctx context.Context, s step, c cand
 // slot is the position of this relationship in srcID's adjacency entry, so
 // (srcID, slot) is its identity in the view — see [relInstance].
 type candidateHop struct {
-	srcKey, dstKey string
-	srcID, dstID   graph.NodeID
-	handle         uint64
-	slot           int
-	forward        bool
+	srcID, dstID graph.NodeID
+	handle       uint64
+	slot         int
+	forward      bool
 }
 
 // instance returns the identity of the relationship this hop crosses.

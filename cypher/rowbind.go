@@ -135,9 +135,8 @@ const (
 const bindEntityKinds = bindPathChain | bindPathVLE | bindVLERel | bindEdge
 
 // bindScalarPassThrough is the subset whose row cell is forwarded unchanged. The
-// two are distinct sets at BUILD time — the colliding-alias guard in
-// buildIRProjection reads scalarCols and not projAliasScalarCols — but the per-row
-// action they select is the same one, so the row path tests them together.
+// two are distinct sets at BUILD time, by the operator that made the column, but the
+// per-row action they select is the same one, so the row path tests them together.
 const bindScalarPassThrough = bindScalarCol | bindProjAliasScalarCol
 
 // bindMeta carries the metadata a resolved entity binding needs, taken by VALUE

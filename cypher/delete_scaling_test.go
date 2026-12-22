@@ -342,23 +342,6 @@ func wipeAlloc(t *testing.T) uint64 {
 	return total
 }
 
-// maxCycleRatio is the threshold separating the two measured regimes. On the
-// pre-fix build the sixth cycle cost about 5.2x the first (the growth is linear
-// in the nodes ever interned, so the ratio rises with the cycle count); on the
-// fixed build it is about 1.1x.
-//
-// 2.5 sits between them, and against the CPU instrument it has room on both
-// sides that it never had against wall clock: the measured worst-case noise is
-// 1.50x (see the file header), leaving 1.67x of headroom below the threshold
-// and 2.08x of margin above it before the defect's 5.2x. The equivalent figures
-// for wall clock were 35.9x of noise against 5.2x of signal — inverted.
-//
-// It is a THRESHOLD rather than a direction-only "must not grow", which noise
-// alone would trip.
-//
-// It judges durations; the allocation gates have [maxAllocRatio].
-const maxCycleRatio = 2.5
-
 // maxAllocRatio is the threshold of the allocation gates. The bytes a wipe
 // allocates ([wipeAlloc]) hardly depend on the scheduler, so it can be tighter:
 // TestDeleteCycleGateDetectsDegradation records both sides (rmp #3829).

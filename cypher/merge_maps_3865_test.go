@@ -9,7 +9,7 @@ import (
 // The property maps of a MERGE are evaluated in the order of their references, whatever
 // end the pattern is written from (rmp #3865).
 func TestMergeMapsReadBothWays_3865(t *testing.T) {
-	cases := []scopeCase{
+	checkScopeCases(t, append([]scopeCase{
 		{query: "MERGE (a:N {k: b.k})-[:T]->(b:N {k: 7})<-[:T]-(c:N {k: b.k}) RETURN [a.k, b.k, c.k]", want: "[7, 7, 7]"},
 		{query: "MERGE p = (a:N {k: b.k})-[:T]->(b:N {k: 7})<-[:T]-(c:N {k: b.k}) RETURN [n IN nodes(p) | n.k]", want: "[7, 7, 7]"},
 		{query: "MERGE (a:N {k: 1})-[:T]->(b:N {k: a.k + c.k})-[:T]->(c:N {k: 5}) RETURN b.k", want: "6"},
@@ -25,11 +25,9 @@ func TestMergeMapsReadBothWays_3865(t *testing.T) {
 		{query: "MERGE (a:N {k: b.k})-[:T]->(b:N {k: a.k}) RETURN a.k", err: "UndefinedVariable"},
 		{query: "MERGE (a:N {k: b.k})-[:T]->(b:N {k: c.k})<-[:T]-(c:N {k: a.k}) RETURN a.k", err: "UndefinedVariable"},
 		{query: "MERGE (a:N {k: a.k})-[:T]->(b:N {k: 7}) RETURN a.k", err: "UndefinedVariable"},
-	}
-	cases = append(cases, bothOrders("9",
+	}, bothOrders("9",
 		"MERGE p = (a:N {k: b.k + 1})-[:T]->(b:N {k: c.k + 1})<-[:T]-(c:N {k: 7}) RETURN a.k",
-		"MERGE p = (c:N {k: 7})-[:T]->(b:N {k: c.k + 1})<-[:T]-(a:N {k: b.k + 1}) RETURN a.k")...)
-	checkScopeCases(t, cases)
+		"MERGE p = (c:N {k: 7})-[:T]->(b:N {k: c.k + 1})<-[:T]-(a:N {k: b.k + 1}) RETURN a.k")...))
 }
 
 // The search applies every map: MERGE finds what it created, and only that.

@@ -1174,5 +1174,6 @@ func numericImage(v expr.Value) float64 {
 	if n, ok := v.(expr.IntegerValue); ok {
 		return float64(n)
 	}
-	return float64(v.(expr.FloatValue))
+	f, _ := v.(expr.FloatValue) // the only other kind numericOperand returns
+	return float64(f)
 }

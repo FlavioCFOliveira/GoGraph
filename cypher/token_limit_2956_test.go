@@ -89,7 +89,8 @@ func state2956(t *testing.T, g *lpg.Graph[string, float64]) string {
 func walEngine2956(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *portIStore) {
 	t.Helper()
 	st := portINewStore(t, store.Options[string, float64]{})
-	return st.eng, st.Graph(), st
+	g := st.Graph()
+	return st.eng, g, st
 }
 
 func assertRefused2956(t *testing.T, err error, query string) {

@@ -388,7 +388,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 			}
 			return nil, fmt.Errorf("cypher: build plan: %w", err)
 		}
-		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr {
+		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr { //nolint:errorlint // identity: the Result must report this very error, not one that wraps it
 			// The statement's own error or a tripped result cap, reported
 			// through its Result; the transaction is already rolled back, so
 			// the Result reports no write effect (rmp #2823).

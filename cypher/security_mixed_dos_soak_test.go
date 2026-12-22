@@ -62,7 +62,7 @@ const secCypherSoakWorkers = 8
 
 // TestSec_Cypher_MixedDoSWorkload runs the bounded mixed-workload soak.
 func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // first cleanup: runs after the graph closes
 
 	// Impose the soft memory limit for the test, restoring the prior value on
 	// exit so other tests in the same binary are unaffected.

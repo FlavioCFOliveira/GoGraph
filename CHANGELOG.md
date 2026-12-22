@@ -40,6 +40,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - A pattern that names a variable holding a value of the wrong kind raises `InvalidArgumentType`
   instead of matching the entity whose id the value equals; an element of a list literal has a type,
   so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
+- Inside a FOREACH, CREATE or MERGE of a lone node named as an outer variable is refused with
+  `VariableAlreadyBound`, as outside it. CREATE wrote nothing, and MERGE worked (rmp #3887).
 - A clause of an `EXISTS`, `COUNT` or `COLLECT` subquery that binds the name of an outer variable again is
   refused with `VariableAlreadyBound`. The alias of its final RETURN may still repeat one (rmp #3882).
 - A procedure argument whose value does not match the declared kind raises `InvalidArgumentType`; only
@@ -128,6 +130,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (rmp #3845).
 - ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
 - Registering a procedure recompiles the statements compiled before it (rmp #3848).
+- An `EXISTS` in the WHERE of an OPTIONAL MATCH sees every variable of the outer query; rows were lost
+  (rmp #3886).
+- The names, functions, types and parameters of a FOREACH are checked at compile time; an undefined name
+  was null, and the statement wrote with it (rmp #3887).
+- An aggregate function outside the items and sort keys of RETURN and WITH is refused with
+  `SyntaxError.InvalidAggregation`. SET, CREATE, MERGE, DELETE, REMOVE, FOREACH, UNWIND, LIMIT and
+  property maps accepted it, evaluated it once per row and could write the wrong value (rmp #3889).
 - A node, relationship or path held in a list, map or other value reflects later SET, REMOVE and DELETE
   clauses of the same statement, including across the batches of `CALL { } IN TRANSACTIONS`
   (rmp #3878).

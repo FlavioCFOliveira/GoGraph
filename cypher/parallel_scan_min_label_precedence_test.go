@@ -80,10 +80,6 @@ const (
 // still scalar, so [projectionItemsAreScalar] admits it.
 const mlpQuery = "MATCH (n:Common:Rare) RETURN n.k + 1 AS k"
 
-// mlpPlainQuery is the shape the defect was REPORTED on, asserted end to end
-// alongside the isolated one so the gate also covers what a user actually wrote.
-const mlpPlainQuery = "MATCH (n:Common:Rare) RETURN n.k AS k"
-
 // seedMLPGraph builds common nodes labelled :Common, of which the first rare also
 // carry :Rare, each with a unique integer property.
 func seedMLPGraph(t *testing.T, common, rare int) *lpg.Graph[string, float64] {

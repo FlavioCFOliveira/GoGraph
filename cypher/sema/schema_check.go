@@ -219,6 +219,11 @@ func (c *schemaChecker) updatingClause(uc ast.UpdatingClause) {
 		for _, item := range v.Items {
 			c.expr(item.Target)
 		}
+	case *ast.Foreach:
+		c.expr(v.Expr)
+		for _, uc := range v.Body {
+			c.updatingClause(uc)
+		}
 	case *ast.Call:
 		for _, arg := range v.Args {
 			c.expr(arg)

@@ -1,7 +1,6 @@
 package cypher_test
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -46,7 +45,7 @@ func TestComprehensionPathMatchesPlanned_3875(t *testing.T) {
 		t.Run(pattern, func(t *testing.T) {
 			list := func(q string) string {
 				t.Helper()
-				return fmt.Sprint(singleValue3040(t, eng, q, "l"))
+				return singleValue3040(t, eng, q, "l").String()
 			}
 			comp := "[p = " + pattern + " | [length(p), [n IN nodes(p) | n.k], [r IN relationships(p) | r.w]]]"
 			evaluated := list("UNWIND " + comp + " AS x WITH x ORDER BY x RETURN collect(x) AS l")

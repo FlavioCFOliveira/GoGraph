@@ -8,7 +8,6 @@ package cypher_test
 // Layer: short.
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -98,7 +97,7 @@ func TestDroppedVariableIsNewVariable_3826(t *testing.T) {
 				if len(rows) != 1 || len(cols) != 1 {
 					t.Fatalf("%s: %d rows of %v, want one value", q, len(rows), cols)
 				}
-				if got := fmt.Sprint(rows[0][cols[0]]); got != c.want {
+				if got := rows[0][cols[0]].String(); got != c.want {
 					t.Errorf("%s = %s, want %s", q, got, c.want)
 				}
 			})

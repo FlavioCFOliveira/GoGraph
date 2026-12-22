@@ -279,6 +279,16 @@ func aggregationInWhereError(pos ast.Position) *ScopeError {
 	}
 }
 
+// misplacedAggregationError constructs a KindInvalidAggregation ScopeError for a call of
+// the aggregate function name outside the items and sort keys of RETURN and WITH.
+func misplacedAggregationError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidAggregation,
+		Pos:     pos,
+		Message: fmt.Sprintf("aggregate function %s() is allowed only in an item or a sort key of RETURN or WITH, outside a comprehension", name),
+	}
+}
+
 // ambiguousAggregationError constructs a KindAmbiguousAggregationExpression
 // ScopeError for a non-grouped Variable / Property reference that appears
 // outside an aggregate call in an aggregating projection item.

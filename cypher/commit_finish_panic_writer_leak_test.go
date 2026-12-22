@@ -32,7 +32,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,7 +40,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // txnTooLargeCounter is the counter pagedCheckTxnOps increments when
@@ -222,35 +220,5 @@ func assertWriteCompletes(t *testing.T, eng *cypher.Engine) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("subsequent write did not complete within 10s: the store is still wedged")
-	}
-}
-
-// assertQuiesceCompletes runs a no-op RunUnderCommitLock under a watchdog. It is
-// the direct observation of txn.Store.inflight reaching zero: the quiesce closes
-// the admission gate and then blocks in drainInflight until the count is zero, so
-// it returns if and only if every admitted writer has been deregistered.
-func assertQuiesceCompletes(t *testing.T, store *txn.Store[string, float64], when string) {
-	t.Helper()
-	done := make(chan error, 1)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		done <- store.RunUnderCommitLock(func() error { return nil })
-	}()
-
-	select {
-	case err := <-done:
-		wg.Wait()
-		if err != nil {
-			t.Fatalf("RunUnderCommitLock %s: %v", when, err)
-		}
-	case <-time.After(10 * time.Second):
-		// Deliberately NOT waiting on wg here: the goroutine is parked in an
-		// uncancellable sync.Cond wait and will never finish. Failing is the
-		// point; goleak additionally reports the parked goroutine.
-		t.Fatalf("RunUnderCommitLock did not complete within 10s %s: the store's writer registration leaked, "+
-			"so drainInflight waits for ever and the checkpointer and DB.Close are wedged permanently "+
-			"(rmp #2707, ACID Durability/liveness)", when)
 	}
 }

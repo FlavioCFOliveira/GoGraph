@@ -155,14 +155,10 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 // resolve to — see the file comment. That is what makes the gate and the
 // Selection answer-identical rather than merely intended to be.
 //
-// The pure-snapshot gate reads labels in place: it is the label list of the
-// cached plan's own predicate ([expandDstLabels] returns the AST slice), which no
-// consumer writes — a write would already race with every concurrent execution
-// of the plan — so the per-execution copy bought nothing (rmp #3345, as rmp #3338
-// found for an Expand's accepted types). The other gates still copy, exactly as
-// the typed parse ([parseTypedPredicate]) does.
+// labels is copied: it may be the label list of the cached plan's own predicate
+// ([expandDstLabels] returns the AST slice).
 func makeExpandDstLabelAdmit(
-	labels []string, g *lpg.ReadView[string, float64], labelSrc labelResolverIface,
+	labels []string, g *lpg.ReadView[string, float64],
 ) exec.DstAdmit {
 	if g == nil || len(labels) == 0 {
 		return nil
@@ -190,8 +186,7 @@ func makeExpandDstLabelAdmit(
 // gate and it reports true; the caller then returns child in place of a Filter.
 // Otherwise it changes nothing and reports false.
 func pushDstLabelIntoExpand(
-	sel *ir.Selection, child exec.Operator, walker nodeWalkerIface,
-	labelSrc labelResolverIface, bopts *buildOpts,
+	sel *ir.Selection, child exec.Operator, walker nodeWalkerIface, bopts *buildOpts,
 ) bool {
 	if bopts == nil || !bopts.expandLabelPushEnabled || sel.PredicateExpr == nil {
 		return false
@@ -212,7 +207,7 @@ func pushDstLabelIntoExpand(
 	if !ok || exp.HasDstAdmit() {
 		return false
 	}
-	admit := makeExpandDstLabelAdmit(labels, lw.g, labelSrc)
+	admit := makeExpandDstLabelAdmit(labels, lw.g)
 	if admit == nil {
 		return false
 	}

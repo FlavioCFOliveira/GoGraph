@@ -249,15 +249,3 @@ func TestPointStore_RoundTrip(t *testing.T) {
 		}
 	}
 }
-
-func assertPointRow(t *testing.T, rows [][]string, want []string) {
-	t.Helper()
-	if len(rows) != 1 || len(rows[0]) != len(want) {
-		t.Fatalf("rows = %v, want one row %v", rows, want)
-	}
-	for i := range want {
-		if rows[0][i] != want[i] {
-			t.Errorf("column %d = %q, want %q", i, rows[0][i], want[i])
-		}
-	}
-}

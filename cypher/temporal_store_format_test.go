@@ -17,7 +17,6 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,32 +145,6 @@ func tsfRead(t *testing.T, s tsfStore) (date, bad, rel expr.Value) {
 		return res.ValueAt(0)
 	}
 	return one(`MATCH (n:N {k: 'date'}) RETURN n.v`), one(`MATCH (n:N {k: 'bad'}) RETURN n.v`), one(`MATCH ()-[r:R]->() RETURN r.w`)
-}
-
-func assertConverted(t *testing.T, s tsfStore, what string) {
-	t.Helper()
-	date, bad, rel := tsfRead(t, s)
-	if date != expr.NewDate(2020, 1, 2) {
-		t.Errorf("%s: tagged date reads back as %#v, want the Date 2020-01-02", what, date)
-	}
-	if bad != expr.StringValue("\x01not-a-date") {
-		t.Errorf("%s: unparseable tagged string reads back as %#v, want it unchanged", what, bad)
-	}
-	if rel != expr.NewLocalTime(12, 30, 0, 0) {
-		t.Errorf("%s: tagged relationship local time reads back as %#v, want 12:30", what, rel)
-	}
-}
-
-func findFile(t *testing.T, dir, name string) string {
-	t.Helper()
-	var found string
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() == name {
-			found = p
-		}
-		return nil
-	})
-	return found
 }
 
 // TestTemporalStore_CurrentFormatKeepsStrings: in a store written by this

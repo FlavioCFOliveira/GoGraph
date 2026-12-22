@@ -188,7 +188,7 @@ func TestLabelIntersect_UntrustworthyCountsVeto(t *testing.T) {
 	// trip and the plan must stay the default. This is the one veto condition that
 	// remains after the design removed the (unjustifiable) selectivity ceiling, so
 	// it is the one that has to be pinned.
-	if _, _, ok := pickLabelIntersection(sel, nil, nil); ok {
+	if _, _, ok := pickLabelIntersection(sel, nil); ok {
 		t.Fatal("pickLabelIntersection accepted a nil resolver; the exactness veto must fail closed")
 	}
 
@@ -197,7 +197,7 @@ func TestLabelIntersect_UntrustworthyCountsVeto(t *testing.T) {
 		PredicateExpr: &ast.LabelPredicate{Receiver: &ast.Variable{Name: "n"}, Labels: []string{}},
 		Child:         &ir.NodeByLabelScan{NodeVar: "n", Label: "Big"},
 	}
-	if _, _, ok := pickLabelIntersection(solo, nil, nil); ok {
+	if _, _, ok := pickLabelIntersection(solo, nil); ok {
 		t.Fatal("pickLabelIntersection accepted a single-label pattern")
 	}
 }

@@ -206,7 +206,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 		if err != nil {
 			return nil, err
 		}
-		plan, err = t.appendOptionalInnerPath(plan, pp, child, outerArgTag, ctx)
+		plan, err = t.appendOptionalInnerPath(plan, pp, outerArgTag, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -240,7 +240,6 @@ type optionalInnerCtx struct {
 func (t *translator) appendOptionalInnerPath(
 	plan LogicalPlan,
 	pp *ast.PathPattern,
-	child LogicalPlan,
 	outerArgTag uint32,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
@@ -252,7 +251,7 @@ func (t *translator) appendOptionalInnerPath(
 	}
 	if plan == nil {
 		leadVar, sharedWithOuter := correlationVar(pp, ctx.outerVars)
-		out, err := t.firstOptionalPath(pp, child, outerArgTag, leadVar, sharedWithOuter, ctx)
+		out, err := t.firstOptionalPath(pp, outerArgTag, leadVar, sharedWithOuter, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -304,7 +303,6 @@ func (t *translator) bindNodePath(pp *ast.PathPattern, plan LogicalPlan) Logical
 // the surrounding OptionalApply still has a seam to drive.
 func (t *translator) firstOptionalPath(
 	pp *ast.PathPattern,
-	child LogicalPlan,
 	outerArgTag uint32,
 	leadVar string,
 	sharedWithOuter bool,
@@ -315,7 +313,9 @@ func (t *translator) firstOptionalPath(
 	}
 	if sharedWithOuter && !ctx.outerArgConsumed {
 		ctx.outerArgConsumed = true
-		return t.matchPathPatternWithArg(pp, false, leadVar, outerArgTag, ctx.innerBound)
+		// The leaf holds the whole outer scope: the WHERE may read any of it, and an
+		// EXISTS there sees what the plan below it holds (rmp #3886).
+		return t.matchPathPatternWithArg(pp, false, leadVar, t.argument(ctx.outer, true, outerArgTag), ctx.innerBound)
 	}
 	p, err := t.matchPathPattern(pp, false, "", ctx.innerBound)
 	if err != nil {
@@ -606,7 +606,7 @@ func (t *translator) subsequentOptionalPath(
 	}
 	if sharedWithInner {
 		tag := nextArgTag()
-		p, err := t.matchPathPatternWithArg(pp, false, leadVar, tag, ctx.innerBound)
+		p, err := t.matchPathPatternWithArg(pp, false, leadVar, leadArgument(leadVar, tag), ctx.innerBound)
 		if err != nil {
 			return nil, err
 		}
@@ -702,7 +702,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 			// shared tag. The CorrelatedApply node uses the same tag so the
 			// physical builder can route the same exec.Argument instance.
 			tag := nextArgTag()
-			innerPlan, err := t.matchPathPatternWithArg(pp, optional, leadVar, tag, boundVars)
+			innerPlan, err := t.matchPathPatternWithArg(pp, optional, leadVar, leadArgument(leadVar, tag), boundVars)
 			if err != nil {
 				return nil, err
 			}
@@ -1186,7 +1186,7 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 	// dedicated ShortestPath node rather than the ordinary scan/expand chain
 	// (rmp #1692). The leading endpoint is scanned here ("" sharedLeadVar).
 	if pp.Shortest != ast.ShortestNone {
-		return t.matchShortestPath(pp, optional, "", 0, boundVars)
+		return t.matchShortestPath(pp, optional, "", nil, boundVars)
 	}
 
 	el := pp.Head
@@ -1261,18 +1261,17 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 }
 
 // matchPathPatternWithArg translates a single PathPattern whose leading node
-// is already bound (its variable appears in an outer scope). It places an
-// [Argument] leaf at the start of the subtree so the inner pipeline observes
-// the outer row, then layers Expand operators on top using sharedLeadVar as
-// the source. The Argument's Tag equals argTag so the physical builder routes
-// the matching exec.Argument instance from the enclosing CorrelatedApply or
-// OptionalApply.
+// is already bound (its variable appears in an outer scope). It places leaf at
+// the start of the subtree so the inner pipeline observes the outer row, then
+// layers Expand operators on top using sharedLeadVar as the source. The leaf's
+// Tag is that of the enclosing CorrelatedApply or OptionalApply, so the physical
+// builder routes the matching exec.Argument instance from there.
 //
 // Inline label/property predicates on the leading node still need enforcing,
 // since the outer row only guarantees a value of the right NodeID — not a
 // matching label or property. They are emitted as Selection operators on top
 // of the Argument leaf.
-func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars nameView) (LogicalPlan, error) {
+func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool, sharedLeadVar string, leaf *Argument, boundVars nameView) (LogicalPlan, error) {
 	if pp == nil || pp.Head == nil {
 		return nil, nil
 	}
@@ -1283,7 +1282,7 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	// is shared with outer scope: translate to a ShortestPath node with an
 	// Argument leaf carrying the shared tag (rmp #1692).
 	if pp.Shortest != ast.ShortestNone {
-		return t.matchShortestPath(pp, optional, sharedLeadVar, argTag, boundVars)
+		return t.matchShortestPath(pp, optional, sharedLeadVar, leaf, boundVars)
 	}
 
 	el := pp.Head
@@ -1291,7 +1290,7 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 		return nil, fmt.Errorf("ir: matchPathPatternWithArg called with mismatched shared variable")
 	}
 
-	var plan LogicalPlan = NewArgumentWithTag([]string{sharedLeadVar}, argTag)
+	var plan LogicalPlan = leaf
 	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar
 
@@ -1366,6 +1365,15 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	return plan, nil
 }
 
+// leadArgument returns the leaf of a path that joins the plan before it on the variable
+// lead ("" for none).
+func leadArgument(lead string, tag uint32) *Argument {
+	if lead == "" {
+		return NewArgumentWithTag(nil, tag)
+	}
+	return NewArgumentWithTag([]string{lead}, tag)
+}
+
 // notNull returns plan without the rows on which the variable v is null.
 func notNull(plan LogicalPlan, v string) LogicalPlan {
 	e := &ast.UnaryOp{Operator: "IS NOT NULL", Operand: &ast.Variable{Name: v}}
@@ -1379,8 +1387,8 @@ func notNull(plan LogicalPlan, v string) LogicalPlan {
 // shape.
 //
 // The Child plan must produce both endpoint columns. The leading endpoint is
-// bound either from outer scope (sharedLeadVar non-empty → an Argument leaf
-// carrying argTag, the same mechanism matchPathPatternWithArg uses) or by a
+// bound either from outer scope (sharedLeadVar non-empty → leaf, the same
+// mechanism matchPathPatternWithArg uses) or by a
 // fresh scan. When sharedLeadVar names the trailing endpoint instead (only it is
 // bound outside, rmp #3322) the roles swap: the trailing endpoint is the
 // Argument leaf and the leading one is scanned and cross-joined. The trailing
@@ -1389,7 +1397,7 @@ func notNull(plan LogicalPlan, v string) LogicalPlan {
 // otherwise scanned and cross-joined. Inline label/property predicates on
 // either endpoint are enforced as Selections so the operator only searches
 // between matching anchors.
-func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars nameView) (LogicalPlan, error) {
+func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, sharedLeadVar string, leaf *Argument, boundVars nameView) (LogicalPlan, error) {
 	from := pp.Head.Node
 	if from == nil || pp.Head.Next == nil || pp.Head.Next.Relationship == nil || pp.Head.Next.Node == nil {
 		return nil, fmt.Errorf("ir: shortestPath inner pattern is not a single relationship between two nodes")
@@ -1423,7 +1431,7 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	var child LogicalPlan
 	if sharedLeadVar != "" {
 		// Endpoint shared with outer scope: re-emit the outer row.
-		child = NewArgumentWithTag([]string{sharedLeadVar}, argTag)
+		child = leaf
 		boundVars = boundVars.with(sharedLeadVar)
 		if len(first.Labels) > 0 {
 			child = t.matchApplyNodeLabels(first, firstVar, child)
@@ -1439,10 +1447,10 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	} else {
 		child = t.matchNodeScan(first)
 		boundVars = boundVars.with(firstVar)
-		if argTag != 0 {
+		if leaf != nil {
 			// No endpoint is bound outside, but a predicate of the path may read
 			// the outer row, and it is evaluated during the search (rmp #3849).
-			child = NewApply(NewArgumentWithTag(nil, argTag), child)
+			child = NewApply(leaf, child)
 		}
 	}
 

@@ -1,7 +1,6 @@
 package cypher_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -102,7 +101,7 @@ func TestHostFunctionRunsOncePerRow_3864(t *testing.T) {
 				for _, row := range rows {
 					var vals []string
 					for _, col := range cols {
-						vals = append(vals, fmt.Sprint(row[col]))
+						vals = append(vals, row[col].String())
 					}
 					got = append(got, strings.Join(vals, "|"))
 				}

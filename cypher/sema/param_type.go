@@ -331,6 +331,11 @@ func collectParamNamesUpdatingClause(c ast.UpdatingClause, seen map[string]struc
 			// RemoveItem.Target is the property expression or variable.
 			collectParamNamesExpr(item.Target, seen)
 		}
+	case *ast.Foreach:
+		collectParamNamesExpr(v.Expr, seen)
+		for _, uc := range v.Body {
+			collectParamNamesUpdatingClause(uc, seen)
+		}
 	case *ast.Call:
 		for _, a := range v.Args {
 			collectParamNamesExpr(a, seen)

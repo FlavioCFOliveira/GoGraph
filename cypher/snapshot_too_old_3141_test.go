@@ -97,8 +97,7 @@ func TestSnapshotTooOld_ExplicitWriteTx(t *testing.T) {
 
 			churnUntilHeldByPlain(t, g)
 
-			switch step {
-			case "exec":
+			if step == "exec" {
 				// The snapshot predates every churned version of a.w: a
 				// revoked or freed history would show one of them.
 				res, err := tx.Exec("MATCH (n) WHERE n.w IS NOT NULL RETURN count(n) AS c", nil)

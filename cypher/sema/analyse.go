@@ -55,27 +55,6 @@ var knownQuantifiers = map[string]bool{
 	"single": true,
 }
 
-// isKnownFunctionName reports whether a function-call name is acceptable
-// at sema time. Aggregates and the function lookup of the [Catalogue], or
-// without one the IsKnownFunction hook, are consulted
-// in that order; an unset hook short-circuits to "known" so sema does
-// not report false positives when the engine wiring is incomplete.
-func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
-	if knownAggregates[qualifiedLower] {
-		return true
-	}
-	if knownQuantifiers[qualifiedLower] {
-		return true
-	}
-	if a.catalogue.Functions != nil {
-		return a.catalogue.Functions(qualifiedLower)
-	}
-	if IsKnownFunction == nil {
-		return true
-	}
-	return IsKnownFunction(qualifiedLower)
-}
-
 // Analyse runs the scope-analysis pass on q and returns all scope violations
 // found. An empty (or nil) slice means the query is scope-clean.
 //
@@ -97,9 +76,9 @@ func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
 //   - CALL … YIELD: each yielded item introduces a new variable.
 //   - List comprehension / pattern comprehension: variable binding is local to
 //     the comprehension; using it outside is a scope leak.
-//   - EXISTS { } / COUNT { } with a full subquery: analysed in an isolated
-//     child scope; outer variables are visible inside but inner variables do
-//     not leak out.
+//   - EXISTS { } / COUNT { } / COLLECT { }: analysed in a child scope; outer
+//     variables are visible in every clause of the body, which cannot bind them
+//     again, and inner variables do not leak out.
 //
 // It knows no procedure, so a variable from YIELD has no known type, and asks
 // [IsKnownFunction] for a function. [AnalyseWith] uses those of an engine.
@@ -160,6 +139,31 @@ type analyser struct {
 	// grouped holds the text of the grouped properties while the analyser looks for
 	// ungrouped variables ([groupingKeys.readsUngrouped]), and is nil otherwise.
 	grouped map[string]struct{}
+	// aggregates says that the expression analysed may call an aggregate function: it
+	// is, or is part of, an item or a sort key of a RETURN or WITH, and is evaluated
+	// once for a group. Everywhere else an expression has one row to read (rmp #3889).
+	aggregates bool
+}
+
+// isKnownFunctionName reports whether a function-call name is acceptable
+// at sema time. Aggregates and the function lookup of the [Catalogue], or
+// without one the IsKnownFunction hook, are consulted
+// in that order; an unset hook short-circuits to "known" so sema does
+// not report false positives when the engine wiring is incomplete.
+func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
+	if knownAggregates[qualifiedLower] {
+		return true
+	}
+	if knownQuantifiers[qualifiedLower] {
+		return true
+	}
+	if a.catalogue.Functions != nil {
+		return a.catalogue.Functions(qualifiedLower)
+	}
+	if IsKnownFunction == nil {
+		return true
+	}
+	return IsKnownFunction(qualifiedLower)
 }
 
 // nested returns the analyser of a query inside the one a analyses, over scope.
@@ -377,6 +381,8 @@ func clausePos(n ast.Node) ast.Position {
 		return v.Pos
 	case *ast.DetachDelete:
 		return v.Pos
+	case *ast.Foreach:
+		return v.Pos
 	}
 	return ast.Position{}
 }
@@ -411,6 +417,8 @@ func (a *analyser) dispatchClause(n ast.Node) {
 		a.deleteClause(v)
 	case *ast.DetachDelete:
 		a.detachDeleteClause(v)
+	case *ast.Foreach:
+		a.foreachClause(v)
 	}
 }
 
@@ -497,7 +505,7 @@ func (a *analyser) withClause(w *ast.With) {
 			a.whereClause(w.Where)
 		}
 		for _, s := range w.Projection.OrderBy {
-			a.checkExpr(s.Expr)
+			a.checkProjected(s.Expr)
 		}
 		a.checkProjectionSkipLimit("SKIP", w.Projection.Skip)
 		a.checkProjectionSkipLimit("LIMIT", w.Projection.Limit)
@@ -516,7 +524,7 @@ func (a *analyser) withClause(w *ast.With) {
 	}
 	projs := make([]projection, 0, len(w.Projection.Items))
 	for _, item := range w.Projection.Items {
-		a.checkExprForWith(item.Expr)
+		a.checkProjected(item.Expr)
 		a.checkWithItemNamed(item)
 		projs = append(projs, projection{item.Expr, item.Alias, item.Pos, a.inferProjectedType(item.Expr)})
 	}
@@ -563,7 +571,7 @@ func (a *analyser) withClause(w *ast.With) {
 		a.checkOrderByAfterCollapse(w.Projection, cols)
 	} else {
 		for _, s := range w.Projection.OrderBy {
-			a.checkExpr(s.Expr)
+			a.checkProjected(s.Expr)
 		}
 	}
 	// InvalidAggregation: an ORDER BY item containing an aggregation
@@ -809,7 +817,7 @@ func (a *analyser) checkWithItemNamed(item *ast.ProjectionItem) {
 func (a *analyser) itemsAfterStar(proj *ast.Projection) {
 	types := make([]string, len(proj.Items))
 	for i, item := range proj.Items {
-		a.checkExprForWith(item.Expr)
+		a.checkProjected(item.Expr)
 		a.checkWithItemNamed(item)
 		types[i] = a.inferProjectedType(item.Expr)
 	}
@@ -831,9 +839,9 @@ func (a *analyser) itemsAfterStar(proj *ast.Projection) {
 // has, for the WHERE and ORDER BY of the clause (rmp #3836). It hides a variable of
 // that name bound before the clause. An item that projects a variable under its own
 // name changes nothing.
-func (a *analyser) introduceAlias(expr ast.Expression, alias *string, pos ast.Position, typ string) {
-	name := projectedName(expr, alias)
-	if v, ok := expr.(*ast.Variable); name == "" || ok && v.Name == name {
+func (a *analyser) introduceAlias(e ast.Expression, alias *string, pos ast.Position, typ string) {
+	name := projectedName(e, alias)
+	if v, ok := e.(*ast.Variable); name == "" || ok && v.Name == name {
 		return
 	}
 	a.scope.redefine(name, pos, typ)
@@ -859,25 +867,17 @@ func (a *analyser) expandStar(proj *ast.Projection) *ast.Projection {
 //   - If there is an AS alias, the alias wins.
 //   - Otherwise, if the expression is a bare Variable, its name is used.
 //   - Otherwise returns "" (no name is introduced).
-func projectedName(expr ast.Expression, alias *string) string {
+func projectedName(e ast.Expression, alias *string) string {
 	if alias != nil {
 		return *alias
 	}
-	if v, ok := expr.(*ast.Variable); ok {
+	if v, ok := e.(*ast.Variable); ok {
 		return v.Name
 	}
 	return ""
 }
 
 func (a *analyser) callClause(c *ast.Call) {
-	// openCypher 9 §3.7: aggregation function calls inside procedure CALL
-	// argument expressions are illegal — the procedure dispatcher has no
-	// row group over which to fold the aggregator.
-	for _, arg := range c.Args {
-		if containsAggregation(arg) {
-			a.error(invalidAggregationError(positionOf(arg)))
-		}
-	}
 	// Arguments are evaluated in the current scope.
 	for _, arg := range c.Args {
 		a.checkExpr(arg)
@@ -1187,7 +1187,7 @@ func (a *analyser) checkMergeNoRebind(pp *ast.PathPattern) {
 // of pp, whose variables are in scope: without it an undefined variable in a map
 // reads as null and the pattern matches nothing (rmp #3845). A projected expression
 // does not stand for its column there ([analyser.projected]): the planner leaves
-// patterns as they are.
+// patterns as they are. It has no group either, so no aggregate may stand in it.
 func (a *analyser) checkPathPropertyExprs(pp *ast.PathPattern) {
 	if pp == nil {
 		return
@@ -1196,10 +1196,10 @@ func (a *analyser) checkPathPropertyExprs(pp *ast.PathPattern) {
 	a.projected = nil
 	for el := pp.Head; el != nil; el = el.Next {
 		if np := el.Node; np != nil && np.Properties != nil {
-			a.checkExpr(np.Properties)
+			a.checkPerRow(np.Properties)
 		}
 		if rp := el.Relationship; rp != nil && rp.Properties != nil {
-			a.checkExpr(rp.Properties)
+			a.checkPerRow(rp.Properties)
 		}
 	}
 	a.projected = projected
@@ -1368,6 +1368,21 @@ func (a *analyser) detachDeleteClause(d *ast.DetachDelete) {
 		a.checkExpr(e)
 		a.checkDeleteExpr(e)
 	}
+}
+
+// foreachClause analyses FOREACH (v IN list | body). The list is read before v is bound.
+// The body sees the variables of the query and v, which hides one of the same name; v
+// and what the body binds end with it (rmp #3887).
+func (a *analyser) foreachClause(f *ast.Foreach) {
+	a.checkExpr(f.Expr)
+	typ := a.elementType(f.Expr)
+	saved := a.scope
+	a.scope = saved.Child()
+	a.scope.redefine(f.Var, f.Pos, typ)
+	for _, c := range f.Body {
+		a.dispatchClause(c)
+	}
+	a.scope = saved
 }
 
 // checkDeleteExpr verifies that a DELETE / DETACH DELETE expression is a
@@ -1758,13 +1773,6 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		seenCols[name] = struct{}{}
 	}
 	for _, item := range proj.Items {
-		// An aggregation function used inside a list / pattern comprehension's
-		// projection or predicate has no group to fold over (the comprehension
-		// iterates elements lazily) — reject at compile time per openCypher 9
-		// §3.7.7 InvalidAggregation.
-		if aggInsideComprehension(item.Expr) {
-			a.error(invalidAggregationError(positionOf(item.Expr)))
-		}
 		// openCypher rejects non-deterministic function calls (rand,
 		// randomUUID) inside an aggregation argument because their value
 		// changes per call, leaving the aggregation result undefined.
@@ -1772,7 +1780,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		if pos, ok := nondetInsideAggArg(item.Expr); ok {
 			a.error(invalidBooleanOperandError("aggregation-argument", "non-constant", pos))
 		}
-		a.checkExpr(item.Expr)
+		a.checkProjected(item.Expr)
 	}
 	a.checkAmbiguousAggregation(proj)
 	a.checkNestedAggregation(proj)
@@ -1791,7 +1799,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		a.checkOrderByAfterCollapse(proj, a.returned)
 	} else { // a `*` projects every variable
 		for _, s := range proj.OrderBy {
-			a.checkExpr(s.Expr)
+			a.checkProjected(s.Expr)
 		}
 	}
 	a.checkOrderByAggregation(proj)
@@ -1869,11 +1877,24 @@ func hasVariableReference(e ast.Expression) bool {
 	return false
 }
 
-// checkExprForWith validates projection source expressions in WITH.
-// It is identical to checkExpr; the separate name makes the call-site intent
-// explicit when reading the WITH logic.
-func (a *analyser) checkExprForWith(e ast.Expression) {
+// checkProjected analyses e, an item or a sort key of a RETURN or WITH: the only places
+// where an aggregate function may stand.
+func (a *analyser) checkProjected(e ast.Expression) {
+	a.aggregates = true
 	a.checkExpr(e)
+	a.aggregates = false
+}
+
+// checkPerRow analyses expressions that stand inside e of [analyser.checkProjected] and
+// are evaluated for each element of a list or each match of a pattern: they have no group
+// to aggregate over.
+func (a *analyser) checkPerRow(parts ...ast.Expression) {
+	saved := a.aggregates
+	a.aggregates = false
+	for _, part := range parts {
+		a.checkExpr(part)
+	}
+	a.aggregates = saved
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2005,7 +2026,12 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		if !a.isKnownFunctionName(strings.ToLower(qualified)) {
 			a.error(unknownFunctionError(qualified, v.Pos))
 		}
-		if _, isAgg := extractAggregation(v); isAgg && a.projected != nil {
+		switch _, isAgg := extractAggregation(v); {
+		case isAgg && !a.aggregates:
+			// TCK List12 [7], Call1 [16], MatchWhere1 [15]; Neo4j 5.26 for the clauses
+			// the TCK does not cover.
+			a.error(misplacedAggregationError(v.Name, v.Pos))
+		case isAgg && a.projected != nil:
 			// The groups are gone: only an aggregate the clause projects has a value
 			// (openCypher 9, ORDER BY).
 			a.error(invalidAggregationError(v.Pos))
@@ -2069,7 +2095,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		if err := a.scope.Define(v.ElemVar, v.Pos, elem); err != nil {
 			a.error(err)
 		}
-		a.checkExpr(v.Projection)
+		a.checkPerRow(v.Projection)
 		a.scope = saved
 
 	case *ast.ListComprehension:
@@ -2086,8 +2112,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		if err := a.scope.Define(v.Variable, v.Pos, elem); err != nil {
 			a.error(err)
 		}
-		a.checkExpr(v.Predicate)
-		a.checkExpr(v.Projection)
+		a.checkPerRow(v.Predicate, v.Projection)
 		a.scope = saved
 
 	case *ast.PatternComprehension:
@@ -2102,8 +2127,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		}
 		a.pathPatternIntroduce(v.Pattern)
 		a.checkPathNonEmptyRelTypesAndLabels(v.Pattern)
-		a.checkExpr(v.Predicate)
-		a.checkExpr(v.Projection)
+		a.checkPerRow(v.Predicate, v.Projection)
 		a.scope = saved
 
 	case *ast.MapProjection:
@@ -2751,84 +2775,9 @@ func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection, cols []return
 		a.scope.redefine(c.name, proj.Pos, c.typ)
 	}
 	for _, s := range proj.OrderBy {
-		a.checkExpr(s.Expr)
+		a.checkProjected(s.Expr)
 	}
 	a.scope, a.projected = saved, nil
-}
-
-// aggInsideComprehension reports whether e contains a list or pattern
-// comprehension whose projection or predicate calls an aggregation
-// function. The aggregation has no group to fold over inside a
-// comprehension, so the situation is rejected as InvalidAggregation.
-func aggInsideComprehension(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch v := e.(type) {
-	case *ast.ReduceExpr:
-		if containsAggregation(v.Projection) {
-			return true
-		}
-		return aggInsideComprehension(v.Init) || aggInsideComprehension(v.Source)
-	case *ast.ListComprehension:
-		if containsAggregation(v.Projection) || containsAggregation(v.Predicate) {
-			return true
-		}
-		return aggInsideComprehension(v.Source)
-	case *ast.PatternComprehension:
-		if containsAggregation(v.Projection) || containsAggregation(v.Predicate) {
-			return true
-		}
-		return false
-	case *ast.BinaryOp:
-		return aggInsideComprehension(v.Left) || aggInsideComprehension(v.Right)
-	case *ast.UnaryOp:
-		return aggInsideComprehension(v.Operand)
-	case *ast.Property:
-		return aggInsideComprehension(v.Receiver)
-	case *ast.SubscriptExpr:
-		return aggInsideComprehension(v.Expr) || aggInsideComprehension(v.Index)
-	case *ast.SliceExpr:
-		return aggInsideComprehension(v.Expr) || aggInsideComprehension(v.From) || aggInsideComprehension(v.To)
-	case *ast.FunctionInvocation:
-		for _, arg := range v.Args {
-			if aggInsideComprehension(arg) {
-				return true
-			}
-		}
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if aggInsideComprehension(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if aggInsideComprehension(val) {
-				return true
-			}
-		}
-	case *ast.MapProjection:
-		if aggInsideComprehension(v.Subject) {
-			return true
-		}
-		for _, it := range v.Items {
-			if it != nil && aggInsideComprehension(it.Value) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if aggInsideComprehension(v.Subject) {
-			return true
-		}
-		for _, alt := range v.Alternatives {
-			if aggInsideComprehension(alt.Condition) || aggInsideComprehension(alt.Consequent) {
-				return true
-			}
-		}
-		return aggInsideComprehension(v.ElseExpr)
-	}
-	return false
 }
 
 // containsAggregation reports whether e (or any sub-expression) calls one

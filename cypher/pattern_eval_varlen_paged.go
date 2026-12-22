@@ -176,7 +176,7 @@ func pagedHopRelValue(ps exec.PagedSource, h candidateHop) expr.RelationshipValu
 
 // varLenRelValue materialises the relationship hop h crossed, on either
 // engine.
-func (pe *patternEvaluator) varLenRelValue(h candidateHop, rel *ast.RelationshipPattern) expr.RelationshipValue {
+func (pe *patternEvaluator) varLenRelValue(h candidateHop) expr.RelationshipValue {
 	ps := pagedOf(pe.g)
 	return pagedHopRelValue(ps, h)
 }

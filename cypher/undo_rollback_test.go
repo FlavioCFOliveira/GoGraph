@@ -61,7 +61,8 @@ func (v *nthSetRejector) Validate(propertyName string, _ lpg.PropertyValue) erro
 func walEngineWithGraph(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *portIStore) {
 	t.Helper()
 	s := portINewStore(t, store.Options[string, float64]{SyncLatency: synclatency.ForTest(t)})
-	return s.eng, s.Graph(), s
+	g := s.Graph()
+	return s.eng, g, s
 }
 
 // runWrite runs a write query to completion and returns the error surfaced by

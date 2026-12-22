@@ -41,14 +41,6 @@ func straddleAssertUniqueExact(t *testing.T, eng *Engine, values ...string) {
 	}
 }
 
-// straddleAssertNoNull asserts that no :L node lacks s.
-func straddleAssertNoNull(t *testing.T, eng *Engine) {
-	t.Helper()
-	if n := commitStateCount(t, eng, `MATCH (n:L) WHERE n.s IS NULL RETURN count(n) AS c`); n != 0 {
-		t.Errorf("%d :L nodes lack s under a live NOT NULL constraint", n)
-	}
-}
-
 // txExecErr runs q inside tx and returns its verdict.
 func txExecErr(tx *ExplicitTx, q string) error {
 	res, err := tx.ExecAny(q, nil)

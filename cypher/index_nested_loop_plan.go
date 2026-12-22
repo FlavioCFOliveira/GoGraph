@@ -375,10 +375,7 @@ func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label
 // store, so the non-numeric-key shortcut is not licensed and such a key takes
 // the operator's scan fallback, which reads the snapshot.
 func coverageDescribesSnapshot(snap seekSnapshot) bool {
-	if snap.paged != nil {
-		return false
-	}
-	return true
+	return snap.paged == nil
 }
 
 // indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row

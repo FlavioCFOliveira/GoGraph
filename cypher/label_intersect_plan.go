@@ -151,7 +151,6 @@ func labelCandidateLess(a, b labelCandidate) bool {
 func pickLabelIntersection(
 	sel *ir.Selection,
 	labelSrc labelResolverIface,
-	bmSrc labelCardinalitySource,
 ) (nodeVar string, ordered []string, ok bool) {
 	// Reuse the min-label recogniser so the two peepholes can never disagree
 	// about what shape they are looking at.
@@ -318,11 +317,11 @@ func buildLabelIntersectionIfEnabled(
 	// probe, declined or not (escape analysis: "&execLabelAdapter{...} escapes to
 	// heap"). The adapter is built only once the path is COMMITTED, where the
 	// operator genuinely needs it.
-	counter, canCount := labelSrc.(labelCardinalitySource)
+	_, canCount := labelSrc.(labelCardinalitySource)
 	if !canCount {
 		return nil, false, nil
 	}
-	nodeVar, ordered, ok := pickLabelIntersection(sel, labelSrc, counter)
+	nodeVar, ordered, ok := pickLabelIntersection(sel, labelSrc)
 	// USING SCAN v:L (rmp #2165) fixes the scanned label.
 	if !ok || bopts.hints.forbidsIndex(nodeVar) {
 		return nil, false, nil
@@ -382,7 +381,7 @@ func parallelIntersectionSource(
 	if ps == nil {
 		return nil, 0, false
 	}
-	nodeVar, ordered, picked := pickLabelIntersection(sel, labelSrc, nil)
+	nodeVar, ordered, picked := pickLabelIntersection(sel, labelSrc)
 	if !picked || nodeVar != leafVar {
 		return nil, 0, false
 	}

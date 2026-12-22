@@ -403,21 +403,6 @@ func (r pagedRead) relProperty(relID uint64, key string) (lpg.PropertyValue, boo
 	return pv, true, nil
 }
 
-// relEndpoints returns the stored source and target of relationship relID and
-// whether it exists at the snapshot.
-func (r pagedRead) relEndpoints(relID uint64) (src, dst uint64, ok bool, err error) {
-	rc := r.ps.PagedKernel().RelCursor()
-	defer rc.Close()
-	ok, err = rc.Single(r.ctx, r.ps.PagedSnapshot(), relID)
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("cypher: paged read of relationship %d: %w", relID, err)
-	}
-	if !ok {
-		return 0, 0, false, nil
-	}
-	return rc.Source(), rc.Target(), true, nil
-}
-
 // relPropMode returns the property materialisation a relationship variable's
 // use needs: none when the use is proven to read only identity fields
 // (id/type/startNode/endNode, #1659), every property otherwise. Every other
@@ -776,21 +761,6 @@ func pagedLabelBitmap(ctx context.Context, ps exec.PagedSource, labels []string)
 		return nil, fmt.Errorf("cypher: paged label scan: %w", err)
 	}
 	return bm, nil
-}
-
-// pagedRelInverted reports whether relationship relID is stored dst -> src
-// rather than in the traversal order src -> dst: a comparison of the record's
-// endpoints with the traversal (D6b), replacing the old engine's handle,
-// topology and slot ladder. A self-loop, an absent relationship and a read
-// failure (recorded on the view) report false.
-func pagedRelInverted(ps exec.PagedSource, src, dst graph.NodeID, relID uint64) bool {
-	r := pagedReader(ps)
-	s, t, ok, err := r.relEndpoints(relID)
-	if err != nil {
-		_ = r.fail(err) // recorded on the view, which fails the statement
-		return false
-	}
-	return ok && s != t && s == uint64(dst) && t == uint64(src)
 }
 
 // PagedNodeRanges returns the id ranges of the walker's whole-graph scan on the
