@@ -380,9 +380,11 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // the deltas, wait for it to be durable (group commit), then publish —
 // COMMITTED in the commit-status table, the deltas in the count store, the
 // frontier — and release the stream. A transaction that wrote nothing only
-// releases its snapshot. A durability failure fail-stops the store: the
-// commit is neither published nor rolled back, and every later operation is
-// refused with an error wrapping pagefile.ErrStoreUnavailable. A transaction
+// releases its snapshot. A store that has fail-stopped refuses the commit
+// with its fail-stop error and rolls the transaction back. A durability
+// failure fail-stops the store: the commit is neither published nor rolled
+// back, and every later operation is refused with an error wrapping
+// pagefile.ErrStoreUnavailable. A transaction
 // whose COMMIT record does not fit half of the WAL buffer is refused with
 // [ErrTxTooLarge] and rolled back; the store stays usable (D654).
 //
@@ -455,6 +457,11 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	if t.utx == nil {
 		return 0, nil
+	}
+	// A store that fail-stopped since the transaction began (a background
+	// page write-back failed, rmp #3742) acknowledges no further commit.
+	if err := t.g.failStopCause(); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	if err := t.MarkCommitting(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))

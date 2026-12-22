@@ -21,8 +21,9 @@ package paged
 //
 // A resumption that fails gets the outcome a failed CREATE gets (the
 // definition is dropped: a failed CREATE leaves nothing), and the failure is
-// logged and counted. A resumption stopped by Close leaves the definition
-// POPULATING for the next open to resume, so no definition stays POPULATING
+// logged and counted. A resumption stopped by Close or by a fail-stop of the
+// store leaves the definition, and every one after it, POPULATING for the
+// next open to resume, so no definition stays POPULATING
 // for longer than the store stays open with work to do. The resumption never
 // runs on the open path: opening costs one pass over the schema, which Start
 // already makes.
@@ -169,7 +170,11 @@ func (g *Graph[N, W]) resumeSchema(ctx context.Context, defs []populatingDef) {
 }
 
 // stopped reports whether a failed resumption step failed because the store
-// is closing or ctx ended, in which case the definition stays POPULATING.
+// is closing, has fail-stopped, or ctx ended, in which case the definition
+// stays POPULATING. A fail-stopped store refuses every later read and write,
+// so neither the next definitions nor the drop of this one can run (rmp
+// #3745: the resumer went on over a stopped store, logging one failure per
+// remaining definition and reporting drops that had failed).
 func (g *Graph[N, W]) stopped(ctx context.Context) bool {
-	return ctx.Err() != nil || g.c.Closing() || errors.Is(g.usable(), ErrClosed)
+	return ctx.Err() != nil || g.c.Closing() || g.failStopCause() != nil || errors.Is(g.usable(), ErrClosed)
 }

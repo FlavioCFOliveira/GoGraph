@@ -101,8 +101,10 @@ type Graph[N comparable, W any] struct {
 	// conflict once (Claimant.Doomed). It is the components' Writes, which
 	// their metrics publisher exports (D575).
 	counters *mvcc.WriteCounters
-	// failed is the fail-stop cause once a commit's durability failed; every
-	// later write refuses with it.
+	// failed is the fail-stop cause once a store-level failure was met — a
+	// commit's durability, a write's stopped page cache or undo store, or the
+	// page cache's own fail-stop ([Graph.failStopCause]); every later operation
+	// refuses with it.
 	failed atomic.Pointer[error]
 
 	// building lists the property indexes whose build has begun and that
@@ -306,13 +308,32 @@ func (g *Graph[N, W]) Close(ctx context.Context) error {
 }
 
 // usable reports the error a new transaction or read is refused with: the
-// fail-stop cause, or [ErrClosed] once Close began.
+// fail-stop cause ([Graph.failStopCause]), or [ErrClosed] once Close began.
 func (g *Graph[N, W]) usable() error {
-	if p := g.failed.Load(); p != nil {
-		return *p
+	if err := g.failStopCause(); err != nil {
+		return err
 	}
 	if g.c.Closing() {
 		return ErrClosed
+	}
+	return nil
+}
+
+// failStopCause returns the store's fail-stop cause, or nil while it runs: the
+// graph's own cause ([Graph.failStop]), else the page cache's (rmp #3742). A
+// page write-back that fails in the background — eviction or a checkpoint —
+// fail-stops the Pager with no transaction involved; the first caller to see
+// it records it as the graph's cause, so every later operation is refused
+// with the same error, which wraps pagefile.ErrStoreUnavailable
+// (pagecache.ErrFailed wraps it). Two atomic loads on the healthy path.
+func (g *Graph[N, W]) failStopCause() error {
+	if p := g.failed.Load(); p != nil {
+		return *p
+	}
+	if err := g.c.Pager.Err(); err != nil {
+		cause := err // declared here, so only a stopped store moves it to the heap
+		g.failed.CompareAndSwap(nil, &cause)
+		return *g.failed.Load()
 	}
 	return nil
 }

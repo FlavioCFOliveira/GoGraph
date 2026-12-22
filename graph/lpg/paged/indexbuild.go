@@ -174,9 +174,13 @@ type ConstraintSpec struct {
 //
 // On any failure — ctx, the budget, I/O, the store — the definition is
 // dropped (a failed CREATE leaves nothing) and the error returned, joined
-// with the drop's error when that fails too. It must not be called while the
-// caller holds a snapshot or a transaction of g.
-func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (uint32, error) {
+// with the drop's error when that fails too. A store-level failure — a
+// poisoned WAL, a stopped page cache or undo store — fail-stops the store and
+// is returned wrapping pagefile.ErrStoreUnavailable, as by a transaction
+// (rmp #3743). It must not be called while the caller holds a snapshot or a
+// transaction of g.
+func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32, err error) {
+	defer func() { err = g.stopIfFatal(err) }() // token creation, the bulk build and its registration run outside a Tx operation
 	def, err := g.indexDef(ctx, &spec)
 	if err != nil {
 		return 0, err
@@ -253,8 +257,10 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 // with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
-// the caller to drop or populate again.
-func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
+// the caller to drop or populate again. A store-level failure fail-stops the
+// store, as in [Graph.CreateIndex].
+func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) {
+	defer func() { err = g.stopIfFatal(err) }() // the bulk build and its registration run outside a Tx operation
 	c := g.c
 	def, ok, err := c.Schema.Committed(ctx, id)
 	if err != nil {
@@ -569,9 +575,11 @@ func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
 // schema id once the pre-existing data is validated and the definition is
 // ONLINE (see the file comment). A violation by the pre-existing data is
 // returned as the *index.ConstraintError of the store (or the error of the
-// UNIQUE insert); the definition is then dropped, as on any failure. It must
+// UNIQUE insert); the definition is then dropped, as on any failure. A
+// store-level failure fail-stops the store, as in [Graph.CreateIndex]. It must
 // not be called while the caller holds a snapshot or a transaction of g.
-func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (uint32, error) {
+func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (_ uint32, err error) {
+	defer func() { err = g.stopIfFatal(err) }() // token creation runs outside a Tx operation
 	switch {
 	case spec.Entity != record.SchemaNodes && spec.Entity != record.SchemaRelationships:
 		return 0, fmt.Errorf("%w: entity %d", ErrInvalidSchemaSpec, spec.Entity)

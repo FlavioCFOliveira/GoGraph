@@ -33,7 +33,11 @@ import (
 // (memtrack.Pool.Begin); a full chunk is sorted and written as one run file;
 // the runs are merged with a k-way heap of at most sortMaxFanIn readers, in
 // several passes when there are more. Every resource is bounded: the chunk,
-// the fan-in, each reader's buffer. The merge's buffers are charged to the
+// the fan-in, each reader's buffer. The buffer that writes a spilled run is
+// carved out of the chunk the build was admitted ([spillBufferFor]): the
+// entries fill the rest, and the buffer is charged to the same statement
+// while a run is written, so a spill never needs more than the admitted
+// chunk (rmp #3747). The merge's buffers are charged to the
 // same statement and sized to fit what the build can hold (task 3727): the
 // memory the chunk held plus what the shared pool has free, by smaller
 // buffers first and then a smaller fan-in (more passes), so a budget that
@@ -88,18 +92,34 @@ type keySorter struct {
 	dir   string   // the run directory, created at the first spill
 	mem   *memtrack.Local
 	pool  *memtrack.Pool // the shared pool mem draws from; nil when untracked
-	chunk int
+	chunk int            // the bytes the entries may fill: the admitted chunk less wbuf
+	wbuf  int            // the buffer that writes a spilled run
 	arena []byte
 	refs  []uint32 // offsets of the chunk's records in arena
 	runs  []string
 	held  int64 // bytes charged to mem
 }
 
-// newKeySorter returns a sorter whose chunk is charged to mem (nil: not
-// tracked), which draws from pool (nil: not tracked), and whose runs live in
-// store.
+// newKeySorter returns a sorter of chunk bytes (at least sortMinChunkBytes)
+// charged to mem (nil: not tracked), which draws from pool (nil: not
+// tracked), and whose runs live in store. The run writer's buffer is part of
+// the chunk ([spillBufferFor]).
 func newKeySorter(store runStore, mem *memtrack.Local, pool *memtrack.Pool, chunk int) *keySorter {
-	return &keySorter{store: store, mem: mem, pool: pool, chunk: max(chunk, sortMinChunkBytes)}
+	chunk = max(chunk, sortMinChunkBytes)
+	wbuf := spillBufferFor(chunk)
+	return &keySorter{store: store, mem: mem, pool: pool, chunk: chunk - wbuf, wbuf: wbuf}
+}
+
+// spillBufferFor returns the run writer's buffer of a chunk of chunk bytes:
+// sortIOBuffer, halved while it exceeds an eighth of the chunk, down to
+// sortMinIOBuffer. A sortMinChunkBytes chunk keeps 56 KiB for entries, far
+// above one entry (btree.MaxEntryBytes).
+func spillBufferFor(chunk int) int {
+	buf := sortIOBuffer
+	for buf > chunk/8 && buf > sortMinIOBuffer {
+		buf /= 2
+	}
+	return buf
 }
 
 // charge records n more bytes held in the budget. A refused charge holds
@@ -159,13 +179,19 @@ func (s *keySorter) sortChunk() {
 	})
 }
 
-// spill sorts the chunk and writes it as a run file.
+// spill sorts the chunk and writes it as a run file, through the wbuf-byte
+// buffer charged to the budget while the run is written (rmp #3747): with
+// the entries' charge it stays within the admitted chunk.
 func (s *keySorter) spill() error {
 	if len(s.refs) == 0 {
 		return nil
 	}
 	s.sortChunk()
-	path, err := s.writeRun(sortIOBuffer, func(w *bufio.Writer) error {
+	if err := s.charge(s.wbuf); err != nil {
+		return err
+	}
+	defer s.discharge(s.wbuf)
+	path, err := s.writeRun(s.wbuf, func(w *bufio.Writer) error {
 		for _, off := range s.refs {
 			n := int(binary.LittleEndian.Uint16(s.arena[off:]))
 			if _, err := w.Write(s.arena[off : int(off)+sortRecHeader+n]); err != nil {
@@ -313,6 +339,15 @@ func mergeBytes(runs, fanIn, buf int) int64 {
 		n++
 	}
 	return int64(n) * int64(buf)
+}
+
+// discharge returns n bytes that [keySorter.charge] recorded.
+func (s *keySorter) discharge(n int) {
+	if s.mem == nil || n <= 0 {
+		return
+	}
+	s.mem.Shrink(int64(n))
+	s.held -= int64(n)
 }
 
 // uncharge returns every byte charged to the budget.

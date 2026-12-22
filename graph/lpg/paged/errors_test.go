@@ -210,15 +210,16 @@ func TestSchemaValidatorRejectsWrites(t *testing.T) {
 }
 
 // faultFS is a pagefile.FS over the operating-system filesystem whose data
-// files fail or corrupt reads, or fail extensions, while armed. Safe for
-// concurrent use.
+// files fail or corrupt reads, fail extensions, or fail page writes, while
+// armed. Safe for concurrent use.
 type faultFS struct {
 	pagefile.FS
 	mu      sync.Mutex
 	eio     bool // reads fail with EIO
 	corrupt bool // reads succeed with one payload byte flipped
 	full    bool // extensions fail with ENOSPC
-	hits    int  // reads or extensions faulted
+	wio     bool // page writes fail with EIO (armWrite)
+	hits    int  // reads, extensions or writes faulted
 }
 
 func (f *faultFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefile.File, error) {
@@ -233,6 +234,13 @@ func (f *faultFS) arm(eio, corrupt, full bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.eio, f.corrupt, f.full, f.hits = eio, corrupt, full, 0
+}
+
+// armWrite arms or disarms the page-write failure alone.
+func (f *faultFS) armWrite(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wio, f.hits = on, 0
 }
 
 func (f *faultFS) faulted() int {
@@ -261,6 +269,21 @@ func (ff *faultFile) ReadAt(p []byte, off int64) (int, error) {
 		p[64] ^= 0xFF // inside the payload: the page checksum no longer matches
 	}
 	return n, err
+}
+
+// WriteAt fails with EIO while page writes are armed (armWrite): the page
+// cache writes a page back only through WriteAt.
+func (ff *faultFile) WriteAt(p []byte, off int64) (int, error) {
+	ff.fs.mu.Lock()
+	wio := ff.fs.wio
+	if wio {
+		ff.fs.hits++
+	}
+	ff.fs.mu.Unlock()
+	if wio {
+		return 0, &fs.PathError{Op: "pwrite", Path: "data", Err: syscall.EIO}
+	}
+	return ff.File.WriteAt(p, off)
 }
 
 // Truncate fails with ENOSPC while the device is "full": the allocator grows a

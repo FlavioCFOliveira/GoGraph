@@ -2,12 +2,14 @@ package paged
 
 // White-box tests of the index build's merge sizing (task 3727): the merge
 // of an external sort fits the memory the build can hold, by smaller buffers
-// and then a smaller fan-in, and gives every byte back.
+// and then a smaller fan-in, and gives every byte back; the buffer that
+// writes a spilled run is charged while the run is written (rmp #3747).
 //
 // Layer: short.
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"slices"
 	"testing"
@@ -137,5 +139,88 @@ func TestKeySorterTightBudget(t *testing.T) {
 	}
 	if u := mem.Used(); u != 0 {
 		t.Fatalf("sort still holds %d bytes after release", u)
+	}
+}
+
+// chargeProbe is a runStore that records the bytes the sort holds in its
+// budget each time a run file is created, that is while a run is written.
+type chargeProbe struct {
+	runStore
+	mem      *memtrack.Local
+	atCreate []int64
+}
+
+func (p *chargeProbe) create(dir string) (string, io.WriteCloser, error) {
+	p.atCreate = append(p.atCreate, p.mem.Used())
+	return p.runStore.create(dir)
+}
+
+// TestKeySorterChargesSpillBuffer (rmp #3747): while a full chunk is written
+// as a run, the sort holds the entries plus the run writer's buffer in its
+// budget, within the chunk it was admitted — sortIOBuffer for a 1 MiB chunk,
+// an eighth of a sortMinChunkBytes chunk under a pool that only fits that
+// chunk — and gives the buffer back once the run is written. Before the fix
+// the 64 KiB buffer was never charged, above the admitted chunk.
+func TestKeySorterChargesSpillBuffer(t *testing.T) {
+	testfw.Begin(t)
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		chunk int
+		buf   int64
+	}{
+		{"roomy", 64 << 20, 1 << 20, sortIOBuffer},
+		{"tight", sortMinChunkBytes + 32<<10, sortMinChunkBytes, sortMinChunkBytes / 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			pool := memtrack.NewPool(tc.limit)
+			_, stmt, err := pool.Begin(t.Context(), int64(tc.chunk), time.Second, 0)
+			if err != nil {
+				t.Fatalf("pool.Begin: %v", err)
+			}
+			defer stmt.Close()
+			mem := new(memtrack.Local)
+			mem.Bind(stmt)
+			defer mem.Close()
+			probe := &chargeProbe{runStore: osRuns{parent: env.TempDir()}, mem: mem}
+			s := newKeySorter(probe, mem, pool, tc.chunk)
+			defer func() {
+				if err := s.release(); err != nil {
+					t.Errorf("release: %v", err)
+				}
+			}()
+			r := env.Rand()
+			key := make([]byte, 100)
+			for n := 0; len(s.runs) == 0; n++ {
+				if n > 2*tc.chunk/len(key) {
+					t.Fatalf("no spill after %d keys of %d bytes into a %d-byte chunk", n, len(key), tc.chunk)
+				}
+				for j := range key {
+					key[j] = byte(r.Uint32())
+				}
+				before := mem.Used()
+				if err := s.add(key, btree.EntryFlags(0)); err != nil {
+					t.Fatalf("add key %d: %v", n, err)
+				}
+				if len(s.runs) == 0 {
+					continue
+				}
+				// This add spilled the chunk before appending its key, into
+				// the capacity the chunk already held: no new entry charge.
+				if buf := probe.atCreate[0] - before; buf != tc.buf {
+					t.Fatalf("run writer charged %d bytes while the run was written, want %d", buf, tc.buf)
+				}
+				if after := mem.Used(); after != before {
+					t.Fatalf("sort holds %d bytes after the spill, want the entries' %d: the writer buffer was not given back", after, before)
+				}
+			}
+			if peak := probe.atCreate[0]; peak > int64(tc.chunk) {
+				t.Fatalf("spill held %d bytes, above the admitted %d-byte chunk", peak, tc.chunk)
+			}
+			if err := stmt.Refused(); err != nil {
+				t.Fatalf("statement refused a grant: %v", err)
+			}
+		})
 	}
 }

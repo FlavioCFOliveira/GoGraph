@@ -473,7 +473,13 @@ Hence: durable before acknowledged, and durable before visible.
   by recovery at the next open.
 - `Graph.stopIfFatal` fail-stops the store on `wal.ErrDurabilityFailed`,
   `pagefile.ErrStoreUnavailable` or `undo.ErrFailed` raised by any write
-  operation (decision D606).
+  operation (decision D606) and by the schema statements `Graph.CreateIndex`,
+  `Graph.PopulateIndex` and `Graph.CreateConstraint`, whose token creation and
+  index bulk build run outside a transaction operation (rmp #3743).
+- A page write-back that fails outside any transaction (eviction, checkpoint)
+  fail-stops the pager; `Graph.usable` reads `Pager.Err` and records it as the
+  graph's fail-stop cause, so `Begin`, `Update`, reads and `Tx.Commit` are
+  refused with `pagefile.ErrStoreUnavailable` (rmp #3742).
 - Bolt maps the class to a DatabaseError, which drivers do not retry
   (`bolt/server` `TestFailureCode_DurabilityFailureIsNotRetriedByTheRealDriver`).
 

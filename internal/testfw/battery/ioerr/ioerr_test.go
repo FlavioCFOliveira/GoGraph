@@ -148,21 +148,13 @@ func closeErrAllowed(err error) bool {
 		errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, store.ErrIOFailure)
 }
 
-// findingPagerStop names the product defect a row's final close can meet:
-// a page-cache fail-stop that transaction admission does not observe.
-const findingPagerStop = "rmp #3742 (page-cache fail-stop not propagated to transaction admission)"
-
-// findingUnwrappedDurability names the product defect of a WAL durability
-// failure returned without store.ErrStoreUnavailable (seen from CreateIndex).
-const findingUnwrappedDurability = "rmp #3743 (CreateIndex durability failure not wrapped as fail-stop)"
-
 // findingFalseUnique names the unexplained UNIQUE violation of an operation
 // the workload did not label as failing, seen after I/O faults.
 const findingFalseUnique = "rmp #3746 (unexpected UNIQUE violation after I/O faults)"
 
 // findingRecoveryStall names the product defect of a recovery after a
 // data-file fail-stop that runs until its context expires.
-const findingRecoveryStall = "rmp #3745 (recovery stalls after a data-file fail-stop)"
+const findingRecoveryStall = "rmp #3751 (no checkpoint at end of recovery; redo distance grows after a data-file fail-stop)"
 
 // errProbe rolls a probe write back.
 var errProbe = errors.New("ioerr: probe rolled back")
@@ -293,10 +285,6 @@ func handleFault(ctx context.Context, tb testing.TB, s *storetest.Store[string, 
 			tb.Logf("step %d (%s): %v", *i, out, err)
 			testfw.AwaitsFix(tb, findingFalseUnique)
 		}
-		if errors.Is(err, wal.ErrDurabilityFailed) {
-			tb.Logf("step %d (%s): %v", *i, out, err)
-			testfw.AwaitsFix(tb, findingUnwrappedDurability)
-		}
 		tb.Fatalf("step %d (%s) returned an error matching no documented class: %v", *i, out, err)
 	}
 }
@@ -338,13 +326,6 @@ func finish(ctx context.Context, tb testing.TB, s *storetest.Store[string, int64
 		tb.Fatalf("probe write with faults disarmed: %v", perr)
 	}
 	if err := s.Close(ctx); err != nil && (!stopped || !closeErrAllowed(err)) {
-		if !stopped && errors.Is(err, store.ErrStoreUnavailable) && len(s.Faults().Injected()) > 0 {
-			// A background page write-back fault stopped the page cache, but
-			// the graph kept admitting writes: the probe succeeded
-			// (paged.Graph.Begin does not consult pagecache.Pager.Err).
-			tb.Logf("close after a successful probe write: %v", err)
-			testfw.AwaitsFix(tb, findingPagerStop)
-		}
 		tb.Fatalf("close (fail-stopped=%t): %v", stopped, err)
 	}
 	if err := s.Reopen(ctx); err != nil {

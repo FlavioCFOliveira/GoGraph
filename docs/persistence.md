@@ -151,6 +151,7 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 | COMMIT record larger than half the WAL buffer (more than about 260 598 distinct count deltas at 16 MiB) | refused before anything is logged with `paged.ErrTxTooLarge` (wraps `wal.ErrCreditsTooLarge`); rolled back; the store stays usable; a larger `WALBufferBytes` raises the limit (D654) |
 | `txn.Store` transaction with more ops than `MaxTxnOps` | `txn.ErrTransactionTooLarge`; nothing written |
 | WAL fsync fails | the store fail-stops: every later operation returns an error wrapping `store.ErrStoreUnavailable` |
+| page write-back fails (eviction or checkpoint) | the page cache fail-stops; every later operation, the commit of an open transaction included, returns an error wrapping `store.ErrStoreUnavailable` |
 | panic inside the commit path | before the timestamp: rolled back; after the COMMIT record is durable: published as on success; while durability is unknown: fail-stop. The panic is then re-raised (D653) |
 
 ### 5.5 Undo space and retention
