@@ -255,26 +255,26 @@ func ffCheckBaseline(t *testing.T, g *ffGraph, legacy bool) {
 	t.Helper()
 	c := g.Components()
 	var st ffState
+	// Purge runs meanwhile, and the three counts are read one after the other:
+	// they may straddle a free, so they are read again until they agree.
 	for deadline := time.Now().Add(ffWait); ; time.Sleep(time.Millisecond) {
 		if err := c.Purger.Err(); err != nil {
 			t.Fatalf("purge failed: %v", err)
 		}
 		st = ffRead(t, g, legacy)
-		if st.leftover == 0 && st.allocated == st.chained {
+		live := uint64(c.Undo.HeldUndoBytes() / pagefile.PageSize)
+		if st.leftover == 0 && st.allocated == st.chained && live == st.chained {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("purge left %d pages unfreed: %+v", st.leftover, c.Purger.Stats())
+			t.Fatalf("purge left %d pages unfreed; undo pages: %d allocated in the space map, %d in the streams, %d counted live: %+v",
+				st.leftover, st.allocated, st.chained, live, c.Purger.Stats())
 		}
 	}
 	for i, e := range st.entries {
 		if e.TailPage != 0 && e.FreeFrom != e.Head.Page() && (!legacy || e.FreeFrom != 0) {
 			t.Fatalf("stream %d: free-from page %d, head page %d", i, e.FreeFrom, e.Head.Page())
 		}
-	}
-	live := uint64(c.Undo.HeldUndoBytes() / pagefile.PageSize)
-	if st.allocated != st.chained || live != st.chained {
-		t.Fatalf("undo pages: %d allocated in the space map, %d in the streams, %d counted live", st.allocated, st.chained, live)
 	}
 	if err := c.Undo.Err(); err != nil {
 		t.Fatalf("undo store failed: %v", err)

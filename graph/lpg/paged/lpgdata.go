@@ -550,9 +550,9 @@ func (x *lpgTx[N, W]) constrainedValue(ctx context.Context, s mvcc.Snapshot, con
 	if con.Entity == index.EntityRel {
 		rc := k.RelCursor()
 		ok, err := rc.Single(ctx, s, id)
-		typ := rc.Type()
+		carries := err == nil && ok && rc.Type() == con.Token
 		rc.Close()
-		if err != nil || !ok || typ != con.Token {
+		if !carries {
 			return v, false, err
 		}
 	} else {

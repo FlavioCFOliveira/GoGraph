@@ -80,7 +80,7 @@ func (c *checker) traversals() {
 		all = append(all, tok)
 	}
 	slices.Sort(all)
-	sets := [][]uint32{nil, {math.MaxUint32 - 7}}
+	sets := [][]uint32{nil, {unknownToken}}
 	for _, tok := range all {
 		sets = append(sets, []uint32{tok})
 	}
@@ -365,7 +365,8 @@ func (q rangeQuery) match(targets []target) []uint64 {
 
 // rangeQueries draws numeric and string range seeks with bounds taken from the
 // targets' values, in ascending order three times in four (a reversed range is
-// empty, so it cannot show an engine that is off by one at a bound), and prefix seeks [p, succ(p)) of ASCII string prefixes.
+// empty, so it cannot show an engine that is off by one at a bound), and
+// prefix seeks [p, succ(p)) of ASCII string prefixes.
 func (c *checker) rangeQueries(targets []target) []rangeQuery {
 	var nums, strs []value.PropertyValue
 	for _, tg := range targets {

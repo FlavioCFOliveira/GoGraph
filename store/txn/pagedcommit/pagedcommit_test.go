@@ -84,6 +84,7 @@ func TestCommitOps_FailureBeforeCommitLeavesNothing(t *testing.T) {
 		{name: "nested-list-new-edge", last: []pOp{opEdge("r", "q", 0), {Kind: txn.OpSetEdgeProperty, Src: "r", Dst: "q", Key: "k", Value: nestedList()}}, want: txn.ErrNestedPropertyList},
 		{name: "nested-list-edge-handle", last: []pOp{{Kind: txn.OpSetEdgePropertyByHandle, Src: "p", Dst: "q", Handle: 1, Key: "k", Value: nestedList()}}, want: txn.ErrNestedPropertyList},
 		{name: "unknown-handle", last: []pOp{opEdgePropH("p", "q", 1<<40, "k", 1)}, want: paged.ErrRelNotFound},
+		{name: "unknown-handle-type", last: []pOp{opEdgeLabelH("p", "q", 1<<40, "T")}, want: paged.ErrRelNotFound},
 		{name: "cancelled-context", ctx: func(ctx context.Context) context.Context {
 			c, cancel := context.WithCancel(ctx)
 			cancel()

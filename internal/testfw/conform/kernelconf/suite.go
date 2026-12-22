@@ -2,6 +2,8 @@ package kernelconf
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -158,6 +160,7 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 		}
 		c := newChecker(ctx, t, r, g, p.snap, view)
 		c.nodeScans()
+		c.relScans()
 		c.traversals()
 		c.labelScans()
 		c.counts()
@@ -298,14 +301,18 @@ func (c *checker) idRange(ids []uint64, hw uint64) (from, to uint64) {
 // inRange reports whether id lies in [from, to), to = 0 unbounded.
 func inRange(id, from, to uint64) bool { return id >= from && (to == 0 || id < to) }
 
-// nodeScans checks NodeCursor scans of drawn id sub-ranges and Single of an
-// absent id.
-func (c *checker) nodeScans() {
-	nc := c.k.NodeCursor()
-	defer nc.Close()
-	ids := c.v.NodeIDs()
-	hw := c.k.NodeIDHighWater()
-	for range 4 {
+// idCursor is the part of a cursor that iterates entity ids.
+type idCursor interface {
+	Next() bool
+	ID() uint64
+	Err() error
+}
+
+// rangeScans checks n scans of cur, started by init over drawn id sub-ranges:
+// each must return, in ascending order, the ids of the range among ids, the
+// ascending ids the model gives for an unbounded scan.
+func (c *checker) rangeScans(n int, what string, cur idCursor, ids []uint64, hw uint64, init func(from, to uint64)) {
+	for range n {
 		from, to := c.idRange(ids, hw)
 		var want []uint64
 		for _, id := range ids {
@@ -313,18 +320,29 @@ func (c *checker) nodeScans() {
 				want = append(want, id)
 			}
 		}
+		init(from, to)
 		var got []uint64
-		nc.Scan(c.ctx, c.snap, from, to)
-		for nc.Next() {
-			got = append(got, nc.ID())
+		for cur.Next() {
+			got = append(got, cur.ID())
 		}
-		if err := nc.Err(); err != nil {
-			c.t.Fatalf("kernelconf: NodeCursor.Scan [%d, %d): %v", from, to, err)
+		if err := cur.Err(); err != nil {
+			c.t.Fatalf("kernelconf: %s [%d, %d): %v", what, from, to, err)
 		}
 		if !slices.Equal(got, want) {
-			c.t.Errorf("kernelconf: NodeCursor.Scan [%d, %d) = %v, want %v (model ids in range, ascending)", from, to, got, want)
+			c.t.Errorf("kernelconf: %s [%d, %d) = %v, want %v (model ids in range, ascending)", what, from, to, got, want)
 		}
 	}
+}
+
+// nodeScans checks NodeCursor scans of drawn id sub-ranges and Single of an
+// absent id.
+func (c *checker) nodeScans() {
+	nc := c.k.NodeCursor()
+	defer nc.Close()
+	hw := c.k.NodeIDHighWater()
+	c.rangeScans(4, "NodeCursor.Scan", nc, c.v.NodeIDs(), hw, func(from, to uint64) {
+		nc.Scan(c.ctx, c.snap, from, to)
+	})
 	for _, id := range []uint64{0, hw, hw + 1, c.r.Uint64N(hw + 2)} {
 		_, live := c.v.Node(id)
 		found, err := nc.Single(c.ctx, c.snap, id)
@@ -340,8 +358,26 @@ func (c *checker) nodeScans() {
 	}
 }
 
-// labelScans checks LabelScanCursor scans of every model label and type over
-// drawn id sub-ranges.
+// relScans checks RelCursor scans of drawn id sub-ranges.
+func (c *checker) relScans() {
+	rc := c.k.RelCursor()
+	defer rc.Close()
+	ids := c.v.RelIDs()
+	c.rangeScans(4, "RelCursor.Scan", rc, ids, endOf(ids), func(from, to uint64) {
+		rc.Scan(c.ctx, c.snap, from, to)
+	})
+}
+
+// endOf returns the first id after the ascending ids.
+func endOf(ids []uint64) uint64 {
+	if len(ids) == 0 {
+		return 0
+	}
+	return ids[len(ids)-1] + 1
+}
+
+// labelScans checks LabelScanCursor scans of every model label and type, and of
+// sets of labels, over drawn id sub-ranges.
 func (c *checker) labelScans() {
 	lc := c.k.LabelScanCursor()
 	defer lc.Close()
@@ -356,35 +392,18 @@ func (c *checker) labelScans() {
 		rel, _ := c.v.Rel(id)
 		types[rel.Type] = append(types[rel.Type], id)
 	}
-	check := func(what string, ids []uint64, hw uint64, init func(from, to uint64)) {
-		for range 2 {
-			from, to := c.idRange(ids, hw)
-			var want []uint64
-			for _, id := range ids {
-				if inRange(id, from, to) {
-					want = append(want, id)
-				}
-			}
-			init(from, to)
-			var got []uint64
-			for lc.Next() {
-				got = append(got, lc.ID())
-			}
-			if err := lc.Err(); err != nil {
-				c.t.Fatalf("kernelconf: LabelScanCursor %s [%d, %d): %v", what, from, to, err)
-			}
-			if !slices.Equal(got, want) {
-				c.t.Errorf("kernelconf: LabelScanCursor %s [%d, %d) = %v, want %v", what, from, to, got, want)
-			}
-		}
-	}
+	hw := c.k.NodeIDHighWater()
+	var toks []uint32
+	carriers := map[uint32][]uint64{}
 	for _, l := range sortedKeys(labels) {
 		tok, ok := c.token(record.TokenLabel, l)
 		if !ok {
 			c.t.Errorf("kernelconf: label %q of the model has no token", l)
 			continue
 		}
-		check("label "+strconv.Quote(l), labels[l], c.k.NodeIDHighWater(), func(from, to uint64) {
+		toks = append(toks, tok)
+		carriers[tok] = labels[l]
+		c.rangeScans(2, "LabelScanCursor label "+strconv.Quote(l), lc, labels[l], hw, func(from, to uint64) {
 			lc.InitLabel(c.ctx, c.snap, tok, from, to)
 		})
 	}
@@ -394,9 +413,54 @@ func (c *checker) labelScans() {
 			c.t.Errorf("kernelconf: type %q of the model has no token", typ)
 			continue
 		}
-		hw := slices.Max(types[typ]) + 1
-		check("type "+strconv.Quote(typ), types[typ], hw, func(from, to uint64) {
+		c.rangeScans(2, "LabelScanCursor type "+strconv.Quote(typ), lc, types[typ], endOf(types[typ]), func(from, to uint64) {
 			lc.InitRelType(c.ctx, c.snap, tok, from, to)
+		})
+	}
+	c.labelSetScans(lc, toks, carriers)
+}
+
+// unknownToken is a token id no store of the suite allocates.
+const unknownToken = math.MaxUint32 - 7
+
+// labelSetScans checks LabelScanCursor.InitLabels, which returns the nodes that
+// carry every label of a set, over drawn id sub-ranges: for each non-empty
+// subset of toks, the labels of the model (at most the 3 of the workload), in
+// random order; for a subset that names one label twice; and for the empty set,
+// an unknown label and a known label with an unknown one, which no node
+// matches. carriers holds the ascending ids of the nodes of each label.
+func (c *checker) labelSetScans(lc *kernel.LabelScanCursor, toks []uint32, carriers map[uint32][]uint64) {
+	sets := [][]uint32{{}, {unknownToken}}
+	for mask := 1; mask < 1<<len(toks); mask++ {
+		var set []uint32
+		for i, tok := range toks {
+			if mask>>i&1 == 1 {
+				set = append(set, tok)
+			}
+		}
+		testfw.Shuffle(c.r, set)
+		sets = append(sets, set)
+	}
+	if len(toks) > 0 {
+		set := testfw.Pick(c.r, sets[2:])
+		sets = append(sets, append(slices.Clone(set), set[0]), []uint32{testfw.Pick(c.r, toks), unknownToken})
+	}
+	hw := c.k.NodeIDHighWater()
+	for _, set := range sets {
+		var want []uint64
+		if len(set) > 0 {
+			for _, id := range carriers[set[0]] {
+				if !slices.ContainsFunc(set, func(tok uint32) bool { return !slices.Contains(carriers[tok], id) }) {
+					want = append(want, id)
+				}
+			}
+		}
+		c.rangeScans(2, fmt.Sprintf("LabelScanCursor labels %v", set), lc, want, hw, func(from, to uint64) {
+			arg := slices.Clone(set)
+			lc.InitLabels(c.ctx, c.snap, arg, from, to)
+			for i := range arg { // InitLabels copies its labels
+				arg[i] = unknownToken
+			}
 		})
 	}
 }

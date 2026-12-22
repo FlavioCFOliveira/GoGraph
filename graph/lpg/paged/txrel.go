@@ -159,7 +159,11 @@ func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) (err error) {
 	}
 	cur := t.g.c.Kernel.RelCursor()
 	found, err := cur.Single(ctx, t.Snapshot(), id)
-	src, dst, rt := cur.Source(), cur.Target(), cur.Type()
+	var src, dst uint64
+	var rt uint32
+	if found { // otherwise the cursor has no position to read (rmp #3764)
+		src, dst, rt = cur.Source(), cur.Target(), cur.Type()
+	}
 	cur.Close()
 	if err != nil {
 		return err
