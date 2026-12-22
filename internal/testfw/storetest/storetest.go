@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -176,7 +175,6 @@ type Store[N comparable, W any] struct {
 	o      *store.Opened[N, W]
 	stack  []byte
 	opened bool
-	dead   atomic.Bool
 
 	// abandoned counts the handles of crashed incarnations, which a crash
 	// leaves open; they are not reported as leaks.
@@ -280,20 +278,12 @@ func (s *Store[N, W]) draw() {
 }
 
 // newController returns a Controller configured by fc, with page-0
-// immutability checked, a generator forked from the test's Env, and the
-// process-kill switch of Crash.
+// immutability checked and a generator forked from the test's Env.
 func (s *Store[N, W]) newController(cfg *faultfs.Config) *faultfs.Controller {
 	fc := *cfg
 	fc.Rand = s.env.Fork()
 	fc.CheckPageZero = true
-	c := faultfs.NewController(fc)
-	c.FailOn(func(op faultfs.Op) error {
-		if s.dead.Load() && op.Kind != faultfs.KindClose {
-			return errProcessDead
-		}
-		return nil
-	})
-	return c
+	return faultfs.NewController(fc)
 }
 
 // describeFaults renders a WithFaults configuration for the NOTE line: no
@@ -475,7 +465,7 @@ func (s *Store[N, W]) Reopen(ctx context.Context) error {
 	if s.o != nil {
 		return errors.New("storetest: Reopen of an open store: Close or Crash it first")
 	}
-	s.dead.Store(false)
+	s.ctl.Revive()
 	if err := s.openStore(ctx); err != nil {
 		return err
 	}
@@ -510,7 +500,7 @@ func (s *Store[N, W]) Crash(kind CrashKind) {
 		if s.disk != nil {
 			s.disk.CrashProcess()
 		} else if o != nil {
-			s.dead.Store(true)
+			s.ctl.Kill(errProcessDead)
 		}
 	case CrashHost:
 		s.disk.CrashHost()

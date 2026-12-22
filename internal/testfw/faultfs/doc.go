@@ -46,8 +46,10 @@
 // Additions with no Lucene counterpart: [Controller.LieOnSync] (a Sync that
 // reports success without forwarding, to prove durability detectors fire),
 // [Config.CheckPageZero] (page 0 of a data file is immutable once synced,
-// docs/storage-format-v1.md §5.1), and per-kind counts with a bounded ordered
-// log ([Config.LogSize]) for ordering assertions such as WAL-before-page.
+// docs/storage-format-v1.md §5.1), [Controller.Kill] (a kill -9 on any backend:
+// nothing reaches it once Kill has returned), and per-kind counts with a
+// bounded ordered log ([Config.LogSize]) for ordering assertions such as
+// WAL-before-page.
 //
 // # Determinism
 //
@@ -65,8 +67,10 @@
 // [Controller], [PageFS], [WALFS], [OSWALFS] and every file they open are safe
 // for concurrent use: bookkeeping serialises on the Controller's mutex, and
 // the forwarded operation runs outside it, so a blocked or delayed operation
-// never holds the lock. Functions passed to [Controller.FailOn], [Config.Step]
-// and [Rule.Path] run while operations are in flight; FailOn functions run
-// outside the mutex and may call the Controller, Step and Path run under it
-// and must not.
+// never holds the lock. [Controller.Kill] waits for the operations running on
+// the backend, but not for one that a rule or a FailOn function delays, which
+// it refuses. Functions passed to [Controller.FailOn], [Config.Step] and
+// [Rule.Path] run while operations are in flight; FailOn functions run outside
+// the mutex and may call the Controller, Step and Path run under it and must
+// not.
 package faultfs

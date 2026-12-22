@@ -36,6 +36,7 @@ func (c *Controller) PageFS(inner pagefile.FS) *PageFS {
 // OpenFile opens path through the backend ([KindOpen]).
 func (p *PageFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefile.File, error) {
 	d := p.begin(&req{kind: KindOpen, path: path, off: -1, flag: flag})
+	defer p.leave(&d)
 	if d.err != nil {
 		return nil, d.err
 	}
@@ -56,6 +57,7 @@ func (p *PageFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefile
 // Remove removes path through the backend ([KindRemove]).
 func (p *PageFS) Remove(path string) error {
 	d := p.begin(&req{kind: KindRemove, path: path, off: -1})
+	defer p.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -69,6 +71,7 @@ func (p *PageFS) Remove(path string) error {
 // Rename renames oldPath onto newPath through the backend ([KindRename]).
 func (p *PageFS) Rename(oldPath, newPath string) error {
 	d := p.begin(&req{kind: KindRename, path: oldPath, off: -1, to: newPath})
+	defer p.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -82,6 +85,7 @@ func (p *PageFS) Rename(oldPath, newPath string) error {
 // SyncDir fsyncs dir through the backend ([KindSyncDir]).
 func (p *PageFS) SyncDir(dir string) error {
 	d := p.begin(&req{kind: KindSyncDir, path: dir, off: -1})
+	defer p.leave(&d)
 	if d.err != nil || d.skip {
 		return d.err
 	}
@@ -91,7 +95,9 @@ func (p *PageFS) SyncDir(dir string) error {
 // MkdirAll creates dir through the backend ([KindMkdirAll]), then applies
 // [Config.Extras].
 func (p *PageFS) MkdirAll(dir string) error {
-	if d := p.begin(&req{kind: KindMkdirAll, path: dir, off: -1}); d.err != nil {
+	d := p.begin(&req{kind: KindMkdirAll, path: dir, off: -1})
+	defer p.leave(&d)
+	if d.err != nil {
 		return d.err
 	}
 	if err := p.inner.MkdirAll(dir); err != nil {
@@ -158,6 +164,7 @@ type pageFile struct {
 
 func (pf *pageFile) ReadAt(b []byte, off int64) (int, error) {
 	d := pf.c.begin(&req{kind: KindRead, h: pf.h, off: off, n: len(b)})
+	defer pf.c.leave(&d)
 	if d.err != nil {
 		return 0, d.err
 	}
@@ -168,6 +175,7 @@ func (pf *pageFile) ReadAt(b []byte, off int64) (int, error) {
 
 func (pf *pageFile) WriteAt(b []byte, off int64) (int, error) {
 	d := pf.c.begin(&req{kind: KindWrite, h: pf.h, off: off, n: len(b)})
+	defer pf.c.leave(&d)
 	if errors.Is(d.err, os.ErrClosed) && !errors.Is(d.err, ErrInjected) {
 		return 0, d.err
 	}
@@ -187,6 +195,7 @@ func (pf *pageFile) WriteAt(b []byte, off int64) (int, error) {
 
 func (pf *pageFile) Sync() error {
 	d := pf.c.begin(&req{kind: KindSync, h: pf.h, off: -1})
+	defer pf.c.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -201,6 +210,7 @@ func (pf *pageFile) Sync() error {
 
 func (pf *pageFile) Truncate(size int64) error {
 	d := pf.c.begin(&req{kind: KindTruncate, h: pf.h, off: size})
+	defer pf.c.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -213,6 +223,7 @@ func (pf *pageFile) Truncate(size int64) error {
 
 func (pf *pageFile) Stat() (fs.FileInfo, error) {
 	d := pf.c.begin(&req{kind: KindStat, h: pf.h, off: -1})
+	defer pf.c.leave(&d)
 	if d.err != nil {
 		return nil, d.err
 	}

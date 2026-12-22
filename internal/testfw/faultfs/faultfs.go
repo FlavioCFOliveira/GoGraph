@@ -300,6 +300,14 @@ type Controller struct {
 	used, peak int64
 	sealed     map[string]bool
 	removes    uint64
+
+	// gate is held shared by every operation while it runs on the backend and
+	// exclusively by Kill, which so waits for them. It guards killed and
+	// killedWritten, is taken before mu, and is never held while a rule waits
+	// or a FailOn function runs.
+	gate          sync.RWMutex
+	killed        error
+	killedWritten int64
 }
 
 // NewController returns a Controller configured by cfg. It panics when
@@ -339,6 +347,33 @@ func (c *Controller) FailOn(fn func(Op) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.failOn = append(c.failOn, fn)
+}
+
+// Kill ends the I/O of the process, as a kill -9 does: it waits for the
+// operations already running on the backend, and from its return every other
+// operation but Close fails with a [*FaultError] wrapping err, without reaching
+// the backend, until [Controller.Revive]. A lied Sync, which never reaches it,
+// still returns nil. Kill must not be called from [Config.Extras] or from the
+// backend, which run inside an operation.
+func (c *Controller) Kill(err error) {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	c.killed, c.killedWritten = err, c.BytesWritten()
+}
+
+// Revive ends the effect of [Controller.Kill], for the next process.
+func (c *Controller) Revive() {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	c.killed = nil
+}
+
+// WrittenAtKill returns the value of [Controller.BytesWritten] at the instant
+// of the last [Controller.Kill], 0 before the first.
+func (c *Controller) WrittenAtKill() int64 {
+	c.gate.RLock()
+	defer c.gate.RUnlock()
+	return c.killedWritten
 }
 
 // LieOnSync makes every later file Sync whose path match accepts return nil
@@ -492,6 +527,7 @@ type decision struct {
 	short int   // with err, a write first transfers this many bytes
 	lie   bool  // a lied Sync: return nil without forwarding
 	skip  bool  // DisableFsync: return nil without forwarding
+	gated bool  // holds Controller.gate shared, until leave
 	// write accounting: the size before the write and the end reserved
 	prevSize, reservedEnd int64
 }
@@ -539,7 +575,7 @@ func (c *Controller) openLocked(path string) bool {
 
 // begin records the operation and decides its fate: the platform traits,
 // then the rules, the rates, the quota, the sync lies and DisableFsync, and,
-// outside the mutex, the FailOn functions.
+// outside the mutex, the FailOn functions and Kill. The caller defers leave.
 func (c *Controller) begin(r *req) decision {
 	c.mu.Lock()
 	if r.h != nil {
@@ -615,28 +651,51 @@ func (c *Controller) begin(r *req) decision {
 			<-wait.Block
 		}
 	}
-	if d.err != nil {
+	if d.err == nil {
+		for _, fn := range fns {
+			if e := fn(d.op); e != nil {
+				c.refuse(r, &d, e)
+				break
+			}
+		}
+	}
+	if d.err != nil && d.short == 0 {
+		return d // the backend is not reached
+	}
+	c.gate.RLock()
+	killed := c.killed
+	if killed == nil {
+		d.gated = true
 		return d
 	}
-	for _, fn := range fns {
-		e := fn(d.op)
-		if e == nil {
-			continue
-		}
-		d.err = &FaultError{Op: d.op, Err: e}
-		d.skip = false
-		c.mu.Lock()
-		c.injected = append(c.injected, d.op)
-		if r.kind == KindOpen {
-			c.opening--
-		}
-		if r.kind == KindWrite {
-			c.shrinkLocked(r.path, d.reservedEnd, d.prevSize, d.op.Off, 0)
-		}
-		c.mu.Unlock()
-		break
+	c.gate.RUnlock()
+	if d.err == nil {
+		c.refuse(r, &d, killed)
 	}
+	d.short = 0
 	return d
+}
+
+// leave ends an operation that begin let reach the backend.
+func (c *Controller) leave(d *decision) {
+	if d.gated {
+		c.gate.RUnlock()
+	}
+}
+
+// refuse fails with err an operation that begin had let through.
+func (c *Controller) refuse(r *req, d *decision, err error) {
+	d.err = &FaultError{Op: d.op, Err: err}
+	d.skip = false
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.injected = append(c.injected, d.op)
+	if r.kind == KindOpen {
+		c.opening--
+	}
+	if r.kind == KindWrite {
+		c.shrinkLocked(r.path, d.reservedEnd, d.prevSize, d.op.Off, 0)
+	}
 }
 
 func (c *Controller) liesLocked(path string) bool {

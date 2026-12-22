@@ -23,7 +23,9 @@ func (p *PageFS) ReadDir(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d := p.begin(&req{kind: KindReadDir, path: dir, off: -1}); d.err != nil {
+	d := p.begin(&req{kind: KindReadDir, path: dir, off: -1})
+	defer p.leave(&d)
+	if d.err != nil {
 		return nil, d.err
 	}
 	names, err := inner.ReadDir(dir)
@@ -42,7 +44,9 @@ func (p *PageFS) RemoveAll(path string) error {
 	if err != nil {
 		return err
 	}
-	if d := p.begin(&req{kind: KindRemove, path: path, off: -1}); d.err != nil {
+	d := p.begin(&req{kind: KindRemove, path: path, off: -1})
+	defer p.leave(&d)
+	if d.err != nil {
 		return d.err
 	}
 	if err := inner.RemoveAll(path); err != nil {

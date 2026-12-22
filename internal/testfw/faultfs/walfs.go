@@ -56,6 +56,7 @@ func (c *Controller) WALFS(inner WALBackend) *WALFS {
 // OpenFile opens path through the backend ([KindOpen]).
 func (w *WALFS) OpenFile(path string, flag int) (wal.WALFile, error) {
 	d := w.begin(&req{kind: KindOpen, path: path, off: -1, flag: flag})
+	defer w.leave(&d)
 	if d.err != nil {
 		return nil, d.err
 	}
@@ -90,6 +91,7 @@ func probe(f io.Seeker) (pos, size int64, err error) {
 // Rename renames oldPath onto newPath through the backend ([KindRename]).
 func (w *WALFS) Rename(oldPath, newPath string) error {
 	d := w.begin(&req{kind: KindRename, path: oldPath, off: -1, to: newPath})
+	defer w.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -103,6 +105,7 @@ func (w *WALFS) Rename(oldPath, newPath string) error {
 // Remove removes path through the backend ([KindRemove]).
 func (w *WALFS) Remove(path string) error {
 	d := w.begin(&req{kind: KindRemove, path: path, off: -1})
+	defer w.leave(&d)
 	if d.err != nil {
 		return d.err
 	}
@@ -117,6 +120,7 @@ func (w *WALFS) Remove(path string) error {
 // backend ([KindSyncDir], path childPath).
 func (w *WALFS) ParentDirSync(childPath string) error {
 	d := w.begin(&req{kind: KindSyncDir, path: childPath, off: -1})
+	defer w.leave(&d)
 	if d.err != nil || d.skip {
 		return d.err
 	}
@@ -126,7 +130,9 @@ func (w *WALFS) ParentDirSync(childPath string) error {
 // ReadDir lists dir through the backend ([KindReadDir]), in a seeded random
 // order under [Config.ShuffleReadDir].
 func (w *WALFS) ReadDir(dir string) ([]string, error) {
-	if d := w.begin(&req{kind: KindReadDir, path: dir, off: -1}); d.err != nil {
+	d := w.begin(&req{kind: KindReadDir, path: dir, off: -1})
+	defer w.leave(&d)
+	if d.err != nil {
 		return nil, d.err
 	}
 	names, err := w.inner.ReadDir(dir)
@@ -140,7 +146,9 @@ func (w *WALFS) ReadDir(dir string) ([]string, error) {
 // MkdirAll creates dir through the backend ([KindMkdirAll]), then applies
 // [Config.Extras].
 func (w *WALFS) MkdirAll(dir string) error {
-	if d := w.begin(&req{kind: KindMkdirAll, path: dir, off: -1}); d.err != nil {
+	d := w.begin(&req{kind: KindMkdirAll, path: dir, off: -1})
+	defer w.leave(&d)
+	if d.err != nil {
 		return d.err
 	}
 	if err := w.inner.MkdirAll(dir); err != nil {
@@ -214,6 +222,7 @@ type walFile struct {
 
 func (wf *walFile) Read(b []byte) (int, error) {
 	d := wf.c.begin(&req{kind: KindRead, h: wf.h, n: len(b), seqIO: true})
+	defer wf.c.leave(&d)
 	if d.err != nil {
 		return 0, d.err
 	}
@@ -224,6 +233,7 @@ func (wf *walFile) Read(b []byte) (int, error) {
 
 func (wf *walFile) Write(b []byte) (int, error) {
 	d := wf.c.begin(&req{kind: KindWrite, h: wf.h, n: len(b), seqIO: true})
+	defer wf.c.leave(&d)
 	if errors.Is(d.err, os.ErrClosed) && !errors.Is(d.err, ErrInjected) {
 		return 0, d.err
 	}
@@ -242,6 +252,7 @@ func (wf *walFile) Write(b []byte) (int, error) {
 
 func (wf *walFile) Seek(offset int64, whence int) (int64, error) {
 	d := wf.c.begin(&req{kind: KindSeek, h: wf.h, off: -1})
+	defer wf.c.leave(&d)
 	if d.err != nil {
 		return 0, d.err
 	}
@@ -254,6 +265,7 @@ func (wf *walFile) Seek(offset int64, whence int) (int64, error) {
 
 func (wf *walFile) Sync() error {
 	d := wf.c.begin(&req{kind: KindSync, h: wf.h, off: -1})
+	defer wf.c.leave(&d)
 	if d.err != nil || d.lie || d.skip {
 		return d.err
 	}
@@ -262,6 +274,7 @@ func (wf *walFile) Sync() error {
 
 func (wf *walFile) Truncate(size int64) error {
 	d := wf.c.begin(&req{kind: KindTruncate, h: wf.h, off: size})
+	defer wf.c.leave(&d)
 	if d.err != nil {
 		return d.err
 	}

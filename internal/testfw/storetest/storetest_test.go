@@ -560,10 +560,10 @@ func TestProcessCrashOnOS(t *testing.T) {
 	if err := storetest.Driver(s).Run(ctx, workload(r, testfw.AtLeast(r, lifecycleOps))); err != nil {
 		t.Fatalf("workload: %v", err)
 	}
-	before, injected := s.Faults().BytesWritten(), len(s.Faults().Injected())
+	injected := len(s.Faults().Injected())
 	s.Crash(storetest.CrashProcess)
-	if after := s.Faults().BytesWritten(); after != before {
-		t.Fatalf("%d bytes reached the disk after the process kill", after-before)
+	if late := s.Faults().BytesWritten() - s.Faults().WrittenAtKill(); late != 0 {
+		t.Fatalf("%d bytes reached the disk after the process kill", late)
 	}
 	if len(s.Faults().Injected()) == injected {
 		t.Fatalf("the killed store's close issued no refused operation: the kill switch was not exercised")
