@@ -75,7 +75,7 @@ func TestAllocsZeroSearchInto(t *testing.T) {
 		err          *error
 	}{
 		{"DijkstraInto", "", dijkstra, &errD},
-		{"BellmanFordInto", "rmp #3754: BellmanFordInto allocates its SPFA deque, inQueue and relaxes per call", bellman, &errB},
+		{"BellmanFordInto", "", bellman, &errB},
 		{"AStarInto", "", astar, &errA},
 	} {
 		tc.fn() // warm the pools; the results feed the distance check below

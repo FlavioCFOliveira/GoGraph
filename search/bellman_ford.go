@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"errors"
+	"sync"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -30,8 +31,9 @@ var ErrNegativeCycle = errors.New("search: negative cycle reachable from source"
 // typically revisits far fewer nodes on graphs without adversarial structure.
 //
 // The implementation reuses the [Distances] result type and the
-// per-W pooled state of [Dijkstra]; the inner relaxation loop is
-// zero-alloc.
+// per-W pooled state of [Dijkstra]; the SPFA deque, queued flags and queue
+// counts come from a package-level pool, so the run is zero-alloc in the
+// steady state.
 //
 // Input contract. For floating-point Weight types the routine
 // validates that no edge weight is NaN or +/-Inf and returns
@@ -179,15 +181,15 @@ func bellmanFordCore[W Weight](
 	if bufSize < 8 {
 		bufSize = 8
 	}
-	dq := make([]graph.NodeID, bufSize)
+	sc := acquireSPFAScratch(bufSize, maxID)
+	defer spfaScratchPool.Put(sc)
+	dq, inQueue, relaxes := sc.dq, sc.inQueue, sc.relaxes
 	mask := bufSize - 1
 	head := 0
 	tail := 0
 	dq[tail] = src
 	tail = (tail + 1) & mask
-	inQueue := make([]bool, maxID)
 	inQueue[uint64(src)] = true
-	relaxes := make([]uint32, maxID)
 	relaxes[uint64(src)] = 1
 	fifo := false // set once, on the first queue-count overflow
 	yieldCtr := 0
@@ -260,6 +262,47 @@ func bellmanFordCore[W Weight](
 		}
 	}
 	return nil
+}
+
+// spfaScratch is the working storage of one [bellmanFordCore] run: the SLF
+// deque (a power-of-two ring), the queued flags and the per-node queue counts.
+// It holds no logical state between runs and does not depend on W, so one
+// pool serves every instantiation.
+type spfaScratch struct {
+	dq      []graph.NodeID
+	inQueue []bool
+	relaxes []uint32
+}
+
+// spfaScratchPool recycles [spfaScratch] values across [bellmanFordCore]
+// runs, so [BellmanFordInto] allocates nothing in the steady state (rmp
+// #3754). Package-level pools of ephemeral buffers are allowed (CLAUDE.md).
+var spfaScratchPool = sync.Pool{New: func() any { return new(spfaScratch) }}
+
+// acquireSPFAScratch returns a pooled scratch whose deque holds bufSize slots
+// and whose inQueue and relaxes hold maxID zeroed entries; the backings grow
+// only when a larger graph needs them. The caller returns it to
+// spfaScratchPool.
+func acquireSPFAScratch(bufSize int, maxID uint64) *spfaScratch {
+	sc, ok := spfaScratchPool.Get().(*spfaScratch)
+	if !ok {
+		sc = new(spfaScratch)
+	}
+	if cap(sc.dq) < bufSize {
+		sc.dq = make([]graph.NodeID, bufSize)
+	}
+	sc.dq = sc.dq[:bufSize]
+	if uint64(cap(sc.inQueue)) < maxID {
+		sc.inQueue = make([]bool, maxID)
+		sc.relaxes = make([]uint32, maxID)
+	}
+	// A run that ended early (cancellation, negative cycle) leaves flags and
+	// counts set: clear both, as make did.
+	sc.inQueue = sc.inQueue[:maxID]
+	sc.relaxes = sc.relaxes[:maxID]
+	clear(sc.inQueue)
+	clear(sc.relaxes)
+	return sc
 }
 
 // BellmanFordSource is [BellmanFordCtx] over an [AdjacencySource]: SPFA over
