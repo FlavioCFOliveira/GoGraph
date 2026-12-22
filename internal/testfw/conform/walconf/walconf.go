@@ -552,10 +552,9 @@ func runCorruptInside(t *testing.T, env *testfw.Env, newTarget Factory, v versio
 	if err != nil {
 		t.Fatalf("walconf: flip a bit of %s at %d: %v", loc.Path, off, err)
 	}
-	// The reader refuses the damage either at open (a segment whose first
-	// frame is unreadable leaves the oldest retained position in no segment:
-	// wal.ErrSegmentGap) or while scanning (a corruption tail error after the
-	// intact prefix).
+	// The reader refuses the damage either at open or while scanning (a
+	// corruption tail error after the intact prefix; a damaged first frame of
+	// a segment is such a tail error, not missing segments: rmp #3730).
 	if lg, openErr := wal.OpenLogFSWithOptions(w.tg.LogFS, w.walPath, wal.LogOptions{FrameVersion: v.v}); openErr != nil {
 		env.Logf("corrupt-inside: the reader refused the log at open: %v", openErr)
 	} else {
@@ -588,13 +587,6 @@ func runCorruptInside(t *testing.T, env *testfw.Env, newTarget Factory, v versio
 	}
 	var ute *wal.UncleanTailError
 	if !errors.Is(err, wal.ErrUncleanTail) || !errors.As(err, &ute) {
-		if loc.Offset == waltest.SegmentHeaderSize && errors.Is(err, wal.ErrSegmentGap) && !env.Config().AwaitsFix {
-			// Known divergence (rmp #3730): damage to the first frame
-			// of a segment is refused as missing segments, not as an unclean
-			// tail. Checked strictly under GOGRAPH_TEST_AWAITSFIX=1.
-			t.Logf("walconf: awaits fix: RefuseUncleanTail refused the damaged first frame of %s with %v, not wal.ErrUncleanTail (rmp #3730)", baseName(loc.Path), err)
-			return
-		}
 		t.Fatalf("walconf: RefuseUncleanTail open of a corrupt log: %v, want a *wal.UncleanTailError wrapping wal.ErrUncleanTail", err)
 	}
 }
