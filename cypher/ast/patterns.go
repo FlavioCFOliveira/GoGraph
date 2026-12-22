@@ -73,18 +73,19 @@ func userWritten(v *string) bool {
 
 // String returns the Cypher node pattern.
 func (n *NodePattern) String() string {
-	out := "("
+	var b strings.Builder
+	b.WriteByte('(')
 	if userWritten(n.Variable) {
-		out += *n.Variable
+		b.WriteString(*n.Variable)
 	}
 	for _, l := range n.Labels {
-		out += ":" + l
+		b.WriteString(":" + l)
 	}
 	if n.Properties != nil {
-		out += " " + n.Properties.String()
+		b.WriteString(" " + n.Properties.String())
 	}
-	out += ")"
-	return out
+	b.WriteByte(')')
+	return b.String()
 }
 
 // RangeQuantifier represents a variable-length range on a relationship: *1..3.
@@ -211,26 +212,22 @@ func (p *PathPattern) String() string {
 	if p.Variable != nil {
 		out += *p.Variable + " = "
 	}
-	inner := ""
-	el := p.Head
-	for el != nil {
+	var inner strings.Builder
+	for el := p.Head; el != nil; el = el.Next {
 		if el.Relationship != nil {
-			inner += el.Relationship.String()
+			inner.WriteString(el.Relationship.String())
 		}
 		if el.Node != nil {
-			inner += el.Node.String()
+			inner.WriteString(el.Node.String())
 		}
-		el = el.Next
 	}
 	switch p.Shortest {
 	case ShortestSingle:
-		out += "shortestPath(" + inner + ")"
+		return out + "shortestPath(" + inner.String() + ")"
 	case ShortestAll:
-		out += "allShortestPaths(" + inner + ")"
-	default:
-		out += inner
+		return out + "allShortestPaths(" + inner.String() + ")"
 	}
-	return out
+	return out + inner.String()
 }
 
 // Pattern represents the comma-separated list of path patterns in a MATCH

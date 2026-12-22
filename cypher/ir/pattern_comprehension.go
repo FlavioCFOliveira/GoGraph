@@ -41,19 +41,15 @@ func (t *translator) translatePatternComprehension(
 ) (LogicalPlan, error) {
 	// Collect outer variables for the Argument leaf. The leaf carries an
 	// explicit tag so the physical builder routes the matching
-	// exec.Argument instance allocated by RollUpApply. Use collectAllVars
-	// (recursive) rather than outer.Vars() (top-level only) so that
+	// exec.Argument instance allocated by RollUpApply. Use every variable of
+	// the plan rather than outer.Vars() (top-level only) so that
 	// FromVar of an Expand outer — which Expand.Vars() omits — still ends
 	// up in the correlation set. Without this, matchPattern sees the
 	// leading node as unbound and falls back to a Cartesian Apply with a
 	// fresh AllNodesScan over the whole graph instead of correlating to
 	// the outer row.
-	var corrVars []string
-	if outer != nil {
-		corrVars = collectAllVars(outer)
-	}
 	tag := nextArgTag()
-	arg := NewArgumentWithTag(corrVars, tag)
+	arg := t.argument(t.facts(outer).all, true, tag)
 
 	// Translate the path pattern using the Argument leaf as the base.
 	// PatternComprehension.Pattern is a single *PathPattern; wrap it in a
@@ -152,6 +148,9 @@ func (t *translator) projectionsWithComprehensions(
 	rewrittenItems := make([]*ast.ProjectionItem, 0, len(proj.Items))
 	pcCounter := 0
 	for _, item := range proj.Items {
+		if err := t.stopped(); err != nil {
+			return nil, nil, nil, err
+		}
 		// Top-level PatternComprehension: keep the historical fast-path
 		// that collapses the projection item to a bare Variable.
 		if pc, ok := item.Expr.(*ast.PatternComprehension); ok {

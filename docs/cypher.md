@@ -522,6 +522,8 @@ rows before emitting any output. The number of distinct groups is bounded by
   `max()` do.
 - `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
   Maps equal up to Integer or Float representation share one position.
+- A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
+  which is a syntax error.
 
 ## Writing data
 
@@ -734,6 +736,9 @@ CREATE INDEX FOR (n:Person) ON (n.email)
 // idempotent
 CREATE INDEX IF NOT EXISTS person_email FOR (n:Person) ON (n.email)
 ```
+
+The words of a schema statement may be separated by any whitespace or comments. One `;` may end the
+statement; any other text after it is an error.
 
 By default a hash index is created. A BTree index is selected with an `OPTIONS`
 clause:

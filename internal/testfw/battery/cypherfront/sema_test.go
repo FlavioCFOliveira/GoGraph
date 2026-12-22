@@ -68,6 +68,13 @@ func TestInvalidStatements(t *testing.T) {
 		{"RETURN NOT 'a' AS x", sema.SubTypeInvalidArgumentType},
 		{"CREATE (a {i: 1})", sema.SubTypeVariableAlreadyBound},
 		{"MATCH ()-[a]->() RETURN 1 AS x", sema.SubTypeVariableTypeConflict},
+		{"WITH a MATCH ()-[a]->() RETURN 1 AS x", sema.SubTypeVariableTypeConflict},
+		{"WITH a AS n MATCH ()-[n]->() RETURN 1 AS x", sema.SubTypeVariableTypeConflict},
+		{"MATCH ()-[e]->() WITH e WITH e AS f MATCH (f) RETURN 1 AS x", sema.SubTypeVariableTypeConflict},
+		{"MATCH p = ()-->() WITH p AS q MATCH (q) RETURN 1 AS x", sema.SubTypeVariableTypeConflict},
+		{"MATCH ()-[e:R]->() CREATE (a)-[e:R]->(b)", sema.SubTypeVariableAlreadyBound},
+		{"UNWIND [1] AS a RETURN 1 AS x", sema.SubTypeVariableAlreadyBound},
+		{"WITH a, b AS a RETURN 1 AS x", sema.SubTypeColumnNameConflict},
 		{"MATCH (c)-[e]->()-[e]->() RETURN 1 AS x", sema.SubTypeRelationshipUniqueness},
 		{"RETURN [z IN [1] | z] AS x, z AS y", sema.SubTypeUndefinedVariable},
 		{"WITH a RETURN b", sema.SubTypeUndefinedVariable},
@@ -77,14 +84,6 @@ func TestInvalidStatements(t *testing.T) {
 			tree, err := parser.Parse(q)
 			if err != nil {
 				t.Errorf("%s does not parse: %v", q, err)
-				continue
-			}
-			if c.subType == sema.SubTypeVariableTypeConflict && strings.Contains(prefix, "WITH") {
-				t.Run("awaits", func(t *testing.T) {
-					testfw.Begin(t)
-					testfw.AwaitsFix(t, findingKind)
-					checkSemantic(t, q, tree, c.subType)
-				})
 				continue
 			}
 			checkSemantic(t, q, tree, c.subType)
@@ -120,7 +119,6 @@ func TestTCKCompileErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	checked, valid := 0, 0
-	var awaiting []string
 	for _, s := range all {
 		tree, err := parser.Parse(s.Query)
 		if err != nil {
@@ -144,24 +142,11 @@ func TestTCKCompileErrors(t *testing.T) {
 			continue
 		}
 		msg := fmt.Sprintf("%s %s: detail %q (%v), want %q\n%s", s.File, s.Name, got, serr, want, s.Query)
-		if tckDetailKnown[tckDetail{got, want}] || got == "" && strings.HasSuffix(s.File, "/Graph9.feature") {
-			awaiting = append(awaiting, msg)
-			continue
-		}
 		t.Error(msg)
 	}
-	t.Logf("%d scenarios with a detail of sema, %d without; %d await a fix", checked, valid, len(awaiting))
+	t.Logf("%d scenarios with a detail of sema, %d without", checked, valid)
 	if checked < 100 || valid < 1000 {
 		t.Fatal("the TCK scenarios are not exercised")
-	}
-	if len(awaiting) > 0 {
-		t.Run("awaits", func(t *testing.T) {
-			testfw.Begin(t)
-			testfw.AwaitsFix(t, findingTCKDetail)
-			for _, msg := range awaiting {
-				t.Error(msg)
-			}
-		})
 	}
 }
 

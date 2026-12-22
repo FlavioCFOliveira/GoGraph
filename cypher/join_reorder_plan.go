@@ -211,61 +211,6 @@ func clampComponentRows(v, drain float64) float64 {
 	return v
 }
 
-// isReorderComponent reports whether plan is a qualifying disjoint-reorder
-// component: a bare node scan, or a plain Apply composing two such components
-// with disjoint variables (a nested Cartesian). It is purely structural — no
-// counts — so it is evaluated once at parse time.
-func isReorderComponent(plan ir.LogicalPlan) bool {
-	switch n := plan.(type) {
-	case *ir.NodeByLabelScan, *ir.AllNodesScan:
-		return true
-	case *ir.Selection:
-		_, ok := reorderFilteredScan(n)
-		return ok
-	case *ir.Apply:
-		return isReorderBareComponent(n.Outer) && isReorderBareComponent(n.Inner) &&
-			reorderVarsDisjoint(n.Outer, n.Inner)
-	default:
-		return false
-	}
-}
-
-// isReorderBareComponent is [isReorderComponent] WITHOUT the filtered arm: a bare
-// node scan, or a plain Apply composing two such. It is what a COMPOSED component
-// is built from, and the restriction is deliberate.
-//
-// A composed component's drain is modelled as the product of its arms' drains,
-// which is exactly the single number the peephole computed before rmp #2766 —
-// so every plan today's code chooses over a composed component is reproduced
-// unchanged, and, because the product is commutative, a component's modelled drain
-// does NOT depend on whether its own arms were swapped. That second property is
-// what keeps the flat pre-order candidate loop in [computeReorderSwaps] sound: a
-// parent decides on a child's drain that the child's own decision cannot alter.
-//
-// Both properties hold only while every leaf inside a composed component has
-// drain == rows. Admitting a filtered arm INSIDE a composed component breaks both:
-// the true composed drain is drain(o) + rows(o)*drain(i), which is swap-DEPENDENT,
-// and against which the product is not an approximation but a gross over-estimate
-// when the outer arm is the selective one (a 10^6-row scan emitting 3, composed
-// with a 1000-row scan, is 10^9 by the product and 1.003*10^6 in truth). Fixing
-// that needs the swap-dependent drain AND a post-order pass that feeds each
-// child's POST-decision drain to its parent — a change that also moves plans the
-// current code chooses, and therefore belongs to its own task, not to this one.
-//
-// So a filtered component is admitted only as a DIRECT arm of a candidate Apply,
-// where its drain is the exact N(label) and nothing composes it further.
-func isReorderBareComponent(plan ir.LogicalPlan) bool {
-	switch n := plan.(type) {
-	case *ir.NodeByLabelScan, *ir.AllNodesScan:
-		return true
-	case *ir.Apply:
-		return isReorderBareComponent(n.Outer) && isReorderBareComponent(n.Inner) &&
-			reorderVarsDisjoint(n.Outer, n.Inner)
-	default:
-		return false
-	}
-}
-
 // reorderFilteredScan recognises the FILTERED-component shape (rmp #2766): a
 // Selection carrying a single property comparison, directly over a
 // NodeByLabelScan, on that scan's OWN node variable. It returns the underlying
@@ -300,71 +245,137 @@ func reorderFilteredScan(sel *ir.Selection) (*ir.NodeByLabelScan, bool) {
 	return nil, false
 }
 
-// reorderVarsDisjoint reports whether the variable sets introduced by two
-// subplans are disjoint. A shared variable would make the join correlated (the
-// translator emits a CorrelatedApply, a different IR type, in that case), so a
-// plain Apply of two components is expected to be disjoint; the check is an
-// explicit guard rather than an assumption.
-func reorderVarsDisjoint(a, b ir.LogicalPlan) bool {
-	av := collectPlanVars(a)
-	for v := range collectPlanVars(b) {
-		if _, ok := av[v]; ok {
-			return false
-		}
-	}
-	return true
-}
-
-// isReorderCandidate reports whether a plain Apply is a structurally-qualifying
-// reorder point: both arms are disjoint components. Order safety and the live
-// cost gate are applied separately.
-func isReorderCandidate(ap *ir.Apply) bool {
-	return isReorderComponent(ap.Outer) && isReorderComponent(ap.Inner) &&
-		reorderVarsDisjoint(ap.Outer, ap.Inner)
-}
-
 // collectReorderCandidates returns every plain Apply in the plan that is a
 // structurally-qualifying, ORDER-SAFE disjoint-reorder point, in a stable
 // pre-order. It is a pure function of the immutable plan (structure + spine
 // order-safety) and is memoised in the plan-cache entry; the per-query cost gate
 // ([computeReorderSwaps]) consumes its output.
 //
-// The spine handed to [SuppressReorder] is the candidate's ancestor chain,
-// nearest ancestor first, so a candidate inside a subquery or under a
-// pattern-comprehension collector is correctly suppressed by the boundary
-// operator on its spine.
+// The spine [SuppressReorder] is asked about is the candidate's ancestor chain, so a
+// candidate inside a subquery or under a pattern-comprehension collector is
+// correctly suppressed by the boundary operator on its spine.
 func collectReorderCandidates(root ir.LogicalPlan) []*ir.Apply {
 	if root == nil {
 		return nil
 	}
+	points := reorderPoints{}
+	points.component(root)
+	if len(points) == 0 {
+		return nil
+	}
 	var out []*ir.Apply
-	var stack []ir.LogicalPlan // ancestors, root-first (top-down)
-	var walk func(ir.LogicalPlan)
-	walk = func(p ir.LogicalPlan) {
+	var walk func(ir.LogicalPlan, *ancestry)
+	walk = func(p ir.LogicalPlan, above *ancestry) {
 		if p == nil {
 			return
 		}
-		if ap, ok := p.(*ir.Apply); ok && isReorderCandidate(ap) {
-			// Spine nearest-first = the ancestor stack reversed.
-			spine := make([]ir.LogicalPlan, len(stack))
-			for i := range stack {
-				spine[i] = stack[len(stack)-1-i]
-			}
-			if !SuppressReorder(spine) {
-				out = append(out, ap)
-			}
+		if ap, ok := p.(*ir.Apply); ok && points[ap] && !above.suppressesReorder() {
+			out = append(out, ap)
 		}
-		stack = append(stack, p)
+		below := above.under(p)
 		for _, c := range p.Children() {
-			walk(c)
+			walk(c, below)
 		}
-		stack = stack[:len(stack)-1]
 	}
-	walk(root)
+	walk(root, nil)
 	return out
 }
 
-// reorderComponentCardinality returns the drain and emitted-row cost of a
+// reorderPoints is the set of plain Applies whose two arms are disjoint reorder
+// components: the structural half of a candidate. Order safety and the live cost
+// gate are applied separately.
+type reorderPoints map[*ir.Apply]bool
+
+// component adds the reorder points of plan to s and returns, when plan is itself a
+// qualifying disjoint-reorder component, the variables it binds, and nil otherwise.
+// bare tells a component that may be composed further. It is purely structural — no
+// counts — so it is evaluated once at parse time.
+//
+// A component is a bare node scan, a [reorderFilteredScan], or a plain Apply
+// composing two bare components with disjoint variables (a nested Cartesian). A
+// shared variable would make the join correlated (the translator emits a
+// CorrelatedApply, a different type, in that case), so two components of a plain
+// Apply are expected to be disjoint; the check is an explicit guard.
+//
+// # Why a filtered scan is not bare
+//
+// A composed component's drain is modelled as the product of its arms' drains,
+// which is exactly the single number the peephole computed before rmp #2766 —
+// so every plan today's code chooses over a composed component is reproduced
+// unchanged, and, because the product is commutative, a component's modelled drain
+// does NOT depend on whether its own arms were swapped. That second property is
+// what keeps the flat pre-order candidate loop in [computeReorderSwaps] sound: a
+// parent decides on a child's drain that the child's own decision cannot alter.
+//
+// Both properties hold only while every leaf inside a composed component has
+// drain == rows. Admitting a filtered arm INSIDE a composed component breaks both:
+// the true composed drain is drain(o) + rows(o)*drain(i), which is swap-DEPENDENT,
+// and against which the product is not an approximation but a gross over-estimate
+// when the outer arm is the selective one (a 10^6-row scan emitting 3, composed
+// with a 1000-row scan, is 10^9 by the product and 1.003*10^6 in truth). Fixing
+// that needs the swap-dependent drain AND a post-order pass that feeds each
+// child's POST-decision drain to its parent — a change that also moves plans the
+// current code chooses, and therefore belongs to its own task, not to this one.
+//
+// So a filtered component is admitted only as a DIRECT arm of a candidate Apply,
+// where its drain is the exact N(label) and nothing composes it further.
+func (s reorderPoints) component(plan ir.LogicalPlan) (vars map[string]struct{}, bare bool) {
+	switch n := plan.(type) {
+	case nil:
+		return nil, false
+	case *ir.NodeByLabelScan:
+		return map[string]struct{}{n.NodeVar: {}}, true
+	case *ir.AllNodesScan:
+		return map[string]struct{}{n.NodeVar: {}}, true
+	case *ir.Apply:
+		outer, outerBare := s.component(n.Outer)
+		inner, innerBare := s.component(n.Inner)
+		if outer == nil || inner == nil {
+			return nil, false
+		}
+		// The union takes over the larger set, so a chain of n scans costs O(n).
+		if len(outer) < len(inner) {
+			outer, inner = inner, outer
+		}
+		for v := range inner {
+			if _, shared := outer[v]; shared && v != "" {
+				return nil, false
+			}
+		}
+		s[n] = true
+		if !outerBare || !innerBare {
+			return nil, false
+		}
+		for v := range inner {
+			outer[v] = struct{}{}
+		}
+		return outer, true
+	case *ir.Selection:
+		s.component(n.Child)
+		if scan, ok := reorderFilteredScan(n); ok {
+			return map[string]struct{}{scan.NodeVar: {}}, false
+		}
+		return nil, false
+	}
+	for _, c := range plan.Children() {
+		s.component(c)
+	}
+	return nil, false
+}
+
+// reorderCosts computes the costs of the components of one plan under one
+// execution's counts and parameters. It keeps the cost of every composed component:
+// the candidates of a chain of scans contain each other.
+//
+// reorderCosts is NOT safe for concurrent use.
+type reorderCosts struct {
+	labelSrc   labelResolverIface
+	params     map[string]expr.Value
+	totalNodes int64
+	composed   map[*ir.Apply]componentCost
+}
+
+// of returns the drain and emitted-row cost of a
 // qualifying component as provenance-tagged estimates, or (zero, false) when plan
 // is not a component.
 //
@@ -401,7 +412,8 @@ func collectReorderCandidates(root ir.LogicalPlan) []*ir.Apply {
 // [reorderFilteredRows] resolves the exact N under ctx — and only when a statistic
 // for the predicate exists, since the providers read N only then. ctx's error is
 // returned when the statement is cancelled while N is computed.
-func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, labelSrc labelResolverIface, params map[string]expr.Value, totalNodes int64) (componentCost, bool, error) {
+func (c *reorderCosts) of(ctx context.Context, plan ir.LogicalPlan) (componentCost, bool, error) {
+	labelSrc := c.labelSrc
 	switch n := plan.(type) {
 	case *ir.NodeByLabelScan:
 		e := labelCardinalityEstimate(labelSrc, n.Label)
@@ -410,8 +422,8 @@ func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, label
 		// A negative total is an unknown count (a declined paged counter,
 		// [liveNodeTotal]): the fallback tag makes the trustworthiness veto keep
 		// the written order.
-		e := estimate{rows: float64(totalNodes), source: estExact}
-		if totalNodes < 0 {
+		e := estimate{rows: float64(c.totalNodes), source: estExact}
+		if c.totalNodes < 0 {
 			e = estimate{source: estFallback}
 		}
 		return componentCost{drain: e, rows: e}, true, nil
@@ -421,7 +433,7 @@ func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, label
 			return componentCost{}, false, nil
 		}
 		drain := labelCardinalityEstimate(labelSrc, scan.Label)
-		rows, rowsErr, err := reorderFilteredRows(ctx, n, scan, labelSrc, params, drain)
+		rows, rowsErr, err := reorderFilteredRows(ctx, n, scan, labelSrc, c.params, drain)
 		if err != nil {
 			return componentCost{}, false, err
 		}
@@ -430,11 +442,14 @@ func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, label
 		// rows than the label now holds cannot reach the cost rule either way.
 		return componentCost{drain: drain, rows: rows, rowsErr: rowsErr}, true, nil
 	case *ir.Apply:
-		lo, ok1, err := reorderComponentCardinality(ctx, n.Outer, labelSrc, params, totalNodes)
+		if cost, ok := c.composed[n]; ok {
+			return cost, true, nil
+		}
+		lo, ok1, err := c.of(ctx, n.Outer)
 		if err != nil {
 			return componentCost{}, false, err
 		}
-		hi, ok2, err := reorderComponentCardinality(ctx, n.Inner, labelSrc, params, totalNodes)
+		hi, ok2, err := c.of(ctx, n.Inner)
 		if err != nil {
 			return componentCost{}, false, err
 		}
@@ -448,10 +463,15 @@ func reorderComponentCardinality(ctx context.Context, plan ir.LogicalPlan, label
 			// is expressed.
 			return componentCost{}, false, nil
 		}
-		return componentCost{
+		cost := componentCost{
 			drain: estimate{rows: lo.drain.rows * hi.drain.rows, source: weakerSource(lo.drain.source, hi.drain.source)},
 			rows:  estimate{rows: lo.rows.rows * hi.rows.rows, source: weakerSource(lo.rows.source, hi.rows.source)},
-		}, true, nil
+		}
+		if c.composed == nil {
+			c.composed = map[*ir.Apply]componentCost{}
+		}
+		c.composed[n] = cost
+		return cost, true, nil
 	default:
 		return componentCost{}, false, nil
 	}
@@ -755,13 +775,14 @@ func computeReorderSwaps(ctx context.Context, candidates []*ir.Apply, labelSrc l
 	if len(candidates) == 0 {
 		return nil, nil
 	}
+	costs := reorderCosts{labelSrc: labelSrc, params: params, totalNodes: totalNodes}
 	var swaps map[*ir.Apply]bool
 	for _, ap := range candidates {
-		outer, ok1, err := reorderComponentCardinality(ctx, ap.Outer, labelSrc, params, totalNodes)
+		outer, ok1, err := costs.of(ctx, ap.Outer)
 		if err != nil {
 			return nil, err
 		}
-		inner, ok2, err := reorderComponentCardinality(ctx, ap.Inner, labelSrc, params, totalNodes)
+		inner, ok2, err := costs.of(ctx, ap.Inner)
 		if err != nil {
 			return nil, err
 		}

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -225,7 +226,7 @@ func CollectParamNames(q ast.Query) []string {
 	}
 	// Deterministic order: sort so the first missing parameter reported is
 	// predictable and tests can rely on it.
-	sortStrings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -482,20 +483,6 @@ func collectParamNamesExpr(e ast.Expression, seen map[string]struct{}) {
 		*ast.BoolLiteral, *ast.NullLiteral, *ast.Variable,
 		*ast.OverflowIntLit:
 		// nothing
-	}
-}
-
-// sortStrings is a portable ascending sort for a string slice.
-func sortStrings(s []string) {
-	// insertion sort is fine for the small param-name sets expected in practice.
-	for i := 1; i < len(s); i++ {
-		key := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > key {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = key
 	}
 }
 

@@ -451,6 +451,10 @@ func localDateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 // preserved (timezone conversion). Explicit hour/minute keys on the
 // override map still win over the shift.
 //
+// A "datetime" base whose date, hour and minute no key overrides keeps its instant,
+// which its wall clock does not tell in the hour a zone repeats
+// ([dateTimeKeepingInstant]).
+//
 // A map carrying "epochSeconds" or "epochMillis" is built by
 // [dateTimeFromEpochMap].
 func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
@@ -458,6 +462,9 @@ func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 	_, hasEpochMs := m["epochMillis"]
 	if hasEpochSec || hasEpochMs {
 		return dateTimeFromEpochMap(m)
+	}
+	if v, ok := dateTimeKeepingInstant(m); ok {
+		return v, nil
 	}
 	dv, err := dateFromMap(m)
 	if err != nil {
@@ -487,6 +494,27 @@ func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 		}
 	}
 	return expr.NewDateTime(d.Year, d.Month, d.Day, h, mn, s, ns, loc), nil
+}
+
+// dateTimeKeepingInstant builds the DateTimeValue of a map that takes the date, the
+// hour and the minute from a DateTime under "datetime": that instant, in the target
+// zone, with the second and its fraction replaced when m gives them. ok is false for
+// any other map.
+func dateTimeKeepingInstant(m expr.MapValue) (v expr.DateTimeValue, ok bool) {
+	base, ok := m["datetime"].(expr.DateTimeValue)
+	if !ok {
+		return expr.DateTimeValue{}, false
+	}
+	for k := range m {
+		switch k {
+		case "datetime", "timezone", "second", "millisecond", "microsecond", "nanosecond":
+		default:
+			return expr.DateTimeValue{}, false
+		}
+	}
+	_, _, s, ns := timeComponentsFromMap(m)
+	t := base.T.Add(time.Duration(s-base.T.Second())*time.Second + time.Duration(ns-base.T.Nanosecond()))
+	return expr.DateTimeValue{T: t.In(zoneFromMap(m))}, true
 }
 
 // dateTimeFromEpochMap builds a DateTimeValue from a component map that
@@ -1501,6 +1529,9 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
 			return expr.Null, nil
 		}
+		if days, ok := zonedCalendarDays(args[0], args[1]); ok {
+			return expr.NewDuration(0, days, 0, 0), nil
+		}
 		secs, _, ok := elapsedSecsAndNanos(args[0], args[1])
 		if !ok {
 			return nil, nonTemporalError("duration.inDays", args)
@@ -1509,6 +1540,30 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 	default:
 		return nil, &ArityError{Function: "duration.inDays", Got: len(args), Want: "1..2"}
 	}
+}
+
+// zonedCalendarDays counts the whole days from a to b, two values with a date of
+// which one at least is a DateTime, on the calendar of the first DateTime's zone: a
+// day in which the zone changes its offset is one day, though it lasts 23 or 25
+// hours. It is the date part of [expr.SubDateTimes], in days. ok is false for any
+// other pair, whose days last 24 hours.
+func zonedCalendarDays(a, b expr.Value) (days int64, ok bool) {
+	if _, timeOnly := isTimeOnly(a); timeOnly {
+		return 0, false
+	}
+	if _, timeOnly := isTimeOnly(b); timeOnly {
+		return 0, false
+	}
+	from, to, ok := dstAwareInstants(a, b)
+	if !ok {
+		return 0, false
+	}
+	if _, zoned := a.(expr.DateTimeValue); !zoned {
+		from = from.In(to.Location())
+	}
+	d := expr.SubDateTimes(expr.DateTimeValue{T: to}, expr.DateTimeValue{T: from})
+	end := expr.AddDurationToDateTime(expr.DateTimeValue{T: from}, expr.NewDuration(d.Months, d.Days, 0, 0))
+	return (expr.DateFromTime(end.T).ToTime().Unix() - expr.DateFromTime(from).ToTime().Unix()) / 86_400, true
 }
 
 // fnDurationInSeconds supports two arities mirroring [fnDurationInMonths].

@@ -202,51 +202,21 @@ func typedParseError(err error) string {
 	return fmt.Sprintf("untyped error %T: %v", err, err)
 }
 
-// known is a departure of GoGraph, recorded as a FINDING: the inputs it matches
-// are checked only under testfw.AwaitsFix.
-type known struct {
-	ref   string
-	match func(q string) bool
-}
-
-// checkEach runs check on every query of src and reports the first failures. The
-// queries a known departure matches run in an "awaits" subtest.
-func checkEach(t *testing.T, src source, ks []known, check func(q string) string) {
+// checkEach runs check on every query of src. check returns "" or what is wrong; the
+// first few failures are reported.
+func checkEach(t *testing.T, src source, check func(q string) string) {
 	t.Helper()
 	const maxReported = 10
-	awaiting := map[string][]string{}
-	run := func(t *testing.T, qs []string) (failed int) {
-		t.Helper()
-		for _, q := range qs {
-			if msg := check(q); msg != "" {
-				failed++
-				if failed <= maxReported {
-					t.Errorf("%s\n  query %s", msg, abbreviate(q))
-				}
-			}
-		}
-		return failed
-	}
-	var plain []string
-next:
+	failed := 0
 	for _, q := range src.queries {
-		for _, k := range ks {
-			if k.match(q) {
-				awaiting[k.ref] = append(awaiting[k.ref], q)
-				continue next
+		if msg := check(q); msg != "" {
+			failed++
+			if failed <= maxReported {
+				t.Errorf("%s\n  query %s", msg, abbreviate(q))
 			}
 		}
-		plain = append(plain, q)
 	}
-	failed := run(t, plain)
-	t.Logf("%s: %d of %d checked statements pass; %d await a fix", src.name, len(plain)-failed, len(plain), len(src.queries)-len(plain))
-	for ref, qs := range awaiting {
-		t.Run("awaits", func(t *testing.T) {
-			testfw.Begin(t)
-			testfw.AwaitsFix(t, ref)
-			run(t, qs)
-		})
-	}
+	t.Logf("%s: %d of %d checked statements pass", src.name, len(src.queries)-failed, len(src.queries))
 }
 
 func abbreviate(q string) string {

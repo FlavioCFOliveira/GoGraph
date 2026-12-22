@@ -10,6 +10,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 - `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
   statement deleted (rmp #3793).
+- `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
 
 ### Changed
 
@@ -28,6 +29,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `properties()` and `keys()` of a node or relationship deleted earlier in the statement raise
   `EntityNotFound: DeletedEntityAccess` instead of returning its content or an empty value
   (rmp #3797).
+- Compile-time errors carry the TCK's details: a name declared twice is `VariableAlreadyBound`, a
+  duplicate WITH alias is `ColumnNameConflict`, and a property of a scalar or a list is a `TypeError`
+  (rmp #3807).
+- WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
+  (rmp #3801).
+- Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
 
 ### Removed
 
@@ -58,6 +65,18 @@ and the project follows [Semantic Versioning](https://semver.org/).
   `2018-04-01T00:30+05:00` is `P1M`, not `P1M3D` (rmp #3795).
 - `percentileDisc()` and `percentileCont()` rank NaN above every number instead of below
   (rmp #3796).
+- Translating a statement takes time linear in its length, except for chains of `WITH *`, and stops
+  when the context is done. A statement of a few kilobytes could keep the planner busy for seconds,
+  and no timeout stopped it (rmp #3800).
+- Schema statements accept any whitespace and comments between their words, and `ParseDDL` returns a
+  nil plan with every error (rmp #3803, #3808).
+- `ParseStrict` reads `shortestPath()`, `ir.Explain` accepts a plan without input, and `ast.Print`
+  writes back every construct it dropped (rmp #3804, #3805, #3806).
+- `duration.inDays()` counts calendar days across a change of offset (rmp #3810).
+- A subscript or map projection of a deleted entity raises `DeletedEntityAccess` (rmp #3811).
+- `datetime()` keeps the instant in the hour a zone repeats (rmp #3817).
+- The GraphML reader reports `ErrInputTooLarge` wherever the cap cuts the text (rmp #3818).
+- `EnableCyclicIntersect` keeps the row order when the closing hop has several types (rmp #3821).
 - `search/centrality`: `Betweenness`, `WeightedBetweenness` and their context, parallel and store
   forms returned NaN, or a finite score that was too low, without an error when the number of
   shortest paths between two nodes exceeded the largest float64. They now return the correct

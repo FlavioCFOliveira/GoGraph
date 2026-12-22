@@ -678,7 +678,7 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 	switch r := recv.(type) {
 	case NodeValue:
 		if r.Deleted {
-			return nil, &EvalError{Msg: fmt.Sprintf("EntityNotFound: DeletedEntityAccess: cannot read property %q of deleted node", n.Key)}
+			return nil, deletedPropertyError(n.Key, "node")
 		}
 		if r.Properties != nil {
 			if v, ok := r.Properties[n.Key]; ok {
@@ -697,7 +697,7 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 		return r.Property(n.Key), nil
 	case RelationshipValue:
 		if r.Deleted {
-			return nil, &EvalError{Msg: fmt.Sprintf("EntityNotFound: DeletedEntityAccess: cannot read property %q of deleted relationship", n.Key)}
+			return nil, deletedPropertyError(n.Key, "relationship")
 		}
 		if r.Properties != nil {
 			if v, ok := r.Properties[n.Key]; ok {
@@ -751,6 +751,13 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 // Subscript access
 // ─────────────────────────────────────────────────────────────────────────────
 
+// deletedPropertyError is the error of reading the property key of a node or a
+// relationship, entity, that the statement deleted: [ast.Property], a subscript and
+// a map projection read alike (TCK Return2 [15] to [17]).
+func deletedPropertyError(key, entity string) error {
+	return &EvalError{Msg: fmt.Sprintf("EntityNotFound: DeletedEntityAccess: cannot read property %q of deleted %s", key, entity)}
+}
+
 func evalSubscript(n *ast.SubscriptExpr, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
 	container, err := evalExpr(n.Expr, row, st, params, reg)
 	if err != nil {
@@ -781,8 +788,12 @@ func evalSubscript(n *ast.SubscriptExpr, row RowContext, st *evalCallState, para
 		}
 		return subscriptMap(c, idx), nil
 	case NodeValue:
-		if _, ok := idx.(StringValue); !ok {
+		sk, ok := idx.(StringValue)
+		if !ok {
 			return nil, &EvalError{Msg: fmt.Sprintf("MapElementAccessByNonString: map key must be String, got %s", idx.Kind())}
+		}
+		if c.Deleted {
+			return nil, deletedPropertyError(string(sk), "node")
 		}
 		return subscriptMap(c.Properties, idx), nil
 	case *LazyNodeValue:
@@ -796,8 +807,12 @@ func evalSubscript(n *ast.SubscriptExpr, row RowContext, st *evalCallState, para
 		}
 		return c.Property(string(sk)), nil
 	case RelationshipValue:
-		if _, ok := idx.(StringValue); !ok {
+		sk, ok := idx.(StringValue)
+		if !ok {
 			return nil, &EvalError{Msg: fmt.Sprintf("MapElementAccessByNonString: map key must be String, got %s", idx.Kind())}
+		}
+		if c.Deleted {
+			return nil, deletedPropertyError(string(sk), "relationship")
 		}
 		return subscriptMap(c.Properties, idx), nil
 	case *LazyRelationshipValue:

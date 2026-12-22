@@ -233,7 +233,7 @@ func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[s
 			{Operator: "(DDL — no query plan)", EstRows: "-"},
 		}), nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, perr := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr

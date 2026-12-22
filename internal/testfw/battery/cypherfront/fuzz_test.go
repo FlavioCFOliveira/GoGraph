@@ -116,9 +116,7 @@ func frontEnd(q string) string {
 		return ""
 	}
 	if plan, err := ir.FromAST(tree); err == nil {
-		if !hasNilChild(plan) { // see explainKnown
-			_ = ir.Explain(plan)
-		}
+		_ = ir.Explain(plan)
 		_ = sema.InferParamTypes(plan)
 	}
 	return ""

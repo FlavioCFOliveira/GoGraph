@@ -17,10 +17,10 @@
 //   - sema: statements with one deliberate defect raise the error the TCK names;
 //     parameter types inferred from a plan and CheckParams agree.
 //   - ir: every prefix of every DDL form is refused or planned, never a panic;
-//     IsDDL and IsShow agree with the plan; Explain is deterministic.
+//     IsDDL and IsShow agree with the plan; Explain is deterministic; what a
+//     translation allocates grows no faster than the statement.
 //
-// A departure of GoGraph is recorded as a FINDING; the inputs it matches run
-// under testfw.AwaitsFix. The package holds test files only (and this
+// The package holds test files only (and this
 // documentation): no exported API.
 //
 // # Concurrency contract

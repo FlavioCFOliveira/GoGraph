@@ -27,8 +27,8 @@ func newLimitReader(r io.Reader, maxBytes int64) *limitReader {
 // point alongside the error.
 //
 // When the final Read call arrives after the budget is exactly consumed,
-// the underlying reader is probed once: a clean EOF passes through as
-// (0, io.EOF), while any remaining data returns (0, ErrInputTooLarge).
+// the underlying reader is probed: a clean EOF, or a failure, passes through
+// with no bytes, while any remaining data returns (0, ErrInputTooLarge).
 func (l *limitReader) Read(p []byte) (int, error) {
 	if l.remaining <= 0 {
 		// Budget exhausted: probe one byte to distinguish "fits exactly"
@@ -40,8 +40,10 @@ func (l *limitReader) Read(p []byte) (int, error) {
 		}
 		var probe [1]byte
 		n, err := l.r.Read(probe[:])
-		if n == 0 && err == io.EOF {
-			return 0, io.EOF
+		if n == 0 {
+			// The end of the input, or a failure of the source, which says
+			// nothing of its size.
+			return 0, err
 		}
 		l.exceeded = true
 		return 0, ErrInputTooLarge

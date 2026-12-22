@@ -124,6 +124,13 @@ func (a *analyser) error(e *ScopeError) {
 	}
 }
 
+// define introduces name into the current scope, which must not hold it yet.
+func (a *analyser) define(name string, pos ast.Position, typ string) {
+	if a.scope.Define(name, pos, typ) != nil {
+		a.error(variableAlreadyBoundError(name, pos))
+	}
+}
+
 // isBound reports whether name is bound in the current scope chain.
 func (a *analyser) isBound(name string) bool {
 	_, ok := a.scope.Lookup(name)
@@ -323,7 +330,7 @@ func (a *analyser) unwindClause(u *ast.Unwind) {
 	// The source expression is evaluated in the current scope.
 	a.checkExpr(u.Expr)
 	// The AS variable is introduced into the current scope.
-	a.error(a.scope.Define(u.Variable, u.Pos, "any"))
+	a.define(u.Variable, u.Pos, "any")
 }
 
 func (a *analyser) withClause(w *ast.With) {
@@ -354,6 +361,7 @@ func (a *analyser) withClause(w *ast.With) {
 		expr  ast.Expression
 		alias *string
 		pos   ast.Position
+		typ   string // in the scope before the WITH
 	}
 	projs := make([]projection, 0, len(w.Projection.Items))
 	for _, item := range w.Projection.Items {
@@ -367,7 +375,7 @@ func (a *analyser) withClause(w *ast.With) {
 				a.error(noExpressionAliasError(item.Pos))
 			}
 		}
-		projs = append(projs, projection{item.Expr, item.Alias, item.Pos})
+		projs = append(projs, projection{item.Expr, item.Alias, item.Pos, a.inferProjectedType(item.Expr)})
 	}
 
 	// 2. WHERE and ORDER BY on WITH are both evaluated in a scope that
@@ -432,7 +440,9 @@ func (a *analyser) withClause(w *ast.With) {
 			// Non-nameable projection (e.g. a literal): skip.
 			continue
 		}
-		a.error(a.scope.Define(name, p.pos, inferProjectedType(p.expr)))
+		if a.scope.Define(name, p.pos, p.typ) != nil {
+			a.error(columnNameConflictError(name, p.pos))
+		}
 	}
 	a.checkProjectionSkipLimit("SKIP", w.Projection.Skip)
 	a.checkProjectionSkipLimit("LIMIT", w.Projection.Limit)
@@ -587,11 +597,18 @@ func isVarRef(e ast.Expression, name string) bool {
 // expression, supports property access at runtime), "list", "scalar"
 // (string / int / float / bool — no property access), "value" (general
 // non-graph literal — used by [conflictsWith] as a catch-all that does
-// not conflict with anything), and "any" (unknown). Variable references
-// would propagate the existing scope type but this function currently
-// inspects only the immediate AST node and returns "any" for them.
-func inferProjectedType(e ast.Expression) string {
-	switch e.(type) {
+// not conflict with anything), and "any" (unknown). A variable has the type
+// it has in the current scope: `WITH r` and `WITH r AS s` project the same value. A
+// variable-length relationship variable is projected as the list it holds.
+func (a *analyser) inferProjectedType(e ast.Expression) string {
+	switch e := e.(type) {
+	case *ast.Variable:
+		if sym, ok := a.scope.Lookup(e.Name); ok {
+			if sym.Type == relListType {
+				return "list"
+			}
+			return sym.Type
+		}
 	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral:
 		return "scalar"
 	case *ast.ListLiteral:
@@ -639,7 +656,7 @@ func (a *analyser) callClause(c *ast.Call) {
 		if item.Alias != nil {
 			name = *item.Alias
 		}
-		a.error(a.scope.Define(name, item.Pos, "any"))
+		a.define(name, item.Pos, "any")
 	}
 	if c.Where != nil {
 		a.whereClause(c.Where)
@@ -681,13 +698,13 @@ func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
 	for _, name := range returned {
 		if _, exists := a.scope.Lookup(name); exists {
 			a.error(&ScopeError{
-				Kind:    KindRedeclaration,
+				Kind:    KindVariableAlreadyBound,
 				Pos:     c.Pos,
 				Message: fmt.Sprintf("variable %q already exists in the outer scope; a CALL subquery cannot return it", name),
 			})
 			continue
 		}
-		a.error(a.scope.Define(name, c.Pos, "any"))
+		a.define(name, c.Pos, "any")
 	}
 }
 
@@ -727,13 +744,13 @@ func (a *analyser) createClause(c *ast.Create) {
 	// scope AND declares new labels or properties is rejected as
 	// VariableAlreadyBound.
 	a.checkCreateNoRebind(c.Pattern)
-	// CREATE introduces new variables from the pattern.
-	a.patternIntroduce(c.Pattern)
 	// CREATE-specific relationship checks: every relationship pattern
 	// must have exactly one type and an explicit direction. Zero types,
 	// union types, variable-length and undirected relationships are all
-	// rejected.
+	// rejected, as is a relationship an earlier clause bound.
 	a.checkCreateRelationshipTypes(c.Pattern, true)
+	// CREATE introduces new variables from the pattern.
+	a.patternIntroduce(c.Pattern)
 	a.checkNonEmptyRelTypesAndLabels(c.Pattern)
 	// Validate any property expressions on node or relationship patterns —
 	// in particular flag undefined-variable references (e.g.
@@ -862,12 +879,12 @@ func (a *analyser) mergeClause(m *ast.Merge) {
 	// standalone bound node in the MERGE pattern is illegal (openCypher 9
 	// §3.5.2 forbids MERGE on a variable that is already bound).
 	a.checkMergeNoRebind(m.Pattern)
-	// MERGE may introduce new variables or reuse existing ones.
-	a.pathPatternIntroduce(m.Pattern)
 	// MERGE relationship-type rule: similar to CREATE but undirected
 	// relationships are allowed (MERGE matches either direction, and
 	// creates outgoing when no match exists).
 	a.checkPathPatternRelTypes(m.Pattern, false)
+	// MERGE may introduce new variables or reuse existing nodes.
+	a.pathPatternIntroduce(m.Pattern)
 	a.checkPathPatternParameterProps(m.Pattern)
 	a.checkPathNonEmptyRelTypesAndLabels(m.Pattern)
 	// ON CREATE / ON MATCH SET items reference existing variables.
@@ -1093,14 +1110,6 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 	if pp.Shortest != ast.ShortestNone {
 		a.checkShortestPath(pp)
 	}
-	// Path variable (p = (a)-[r]->(b)) — introduce into scope. Re-using a
-	// previously-bound name as a path raises VariableTypeConflict unless the
-	// existing binding is also a path (which it cannot be in practice — path
-	// vars are unique per query — but the check is symmetric for safety).
-	if pp.Variable != nil {
-		a.checkTypeConflict(*pp.Variable, "path", pp.Pos)
-		a.error(a.scope.Define(*pp.Variable, pp.Pos, "path"))
-	}
 	// relSeen tracks named relationship variables already introduced in
 	// this uniqueness scope — this path pattern, or the whole clause when
 	// the caller owns the set. openCypher 9 §3.3.1.2 forbids re-using the
@@ -1121,6 +1130,18 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 			a.relPatternIntroduce(el.Relationship)
 		}
 		el = el.Next
+	}
+	// Path variable (p = (a)-[r]->(b)) — introduced after the path's elements, as it
+	// is always new: whatever the name is bound to, an element of the path included,
+	// the TCK's detail is VariableAlreadyBound (Match6 [21] to [25]). A subquery may name a path as
+	// its outer scope does.
+	if pp.Variable != nil {
+		name := *pp.Variable
+		if sym, ok := a.scope.Lookup(name); ok && conflictsWith(sym.Type, "path") {
+			a.error(variableAlreadyBoundError(name, pp.Pos))
+		} else {
+			a.define(name, pp.Pos, "path")
+		}
 	}
 }
 
@@ -1177,7 +1198,7 @@ func (a *analyser) nodePatternIntroduce(np *ast.NodePattern) {
 		}
 		return
 	}
-	a.error(a.scope.Define(name, np.Pos, "node"))
+	a.define(name, np.Pos, "node")
 }
 
 // validateRelRange flags negative lower or upper bounds on a variable-length
@@ -1221,7 +1242,7 @@ func (a *analyser) relPatternIntroduce(rp *ast.RelationshipPattern) {
 		}
 		return
 	}
-	a.error(a.scope.Define(name, rp.Pos, relVarType(rp)))
+	a.define(name, rp.Pos, relVarType(rp))
 }
 
 // relListType is the static type of a variable bound by a variable-length
@@ -1316,17 +1337,6 @@ func conflictsWith(have, want string) bool {
 		return false
 	}
 	return true
-}
-
-// checkTypeConflict records a redeclaration error when name is already in
-// scope with a static type incompatible with kind. Used by introducers that
-// otherwise unconditionally call [Scope.Define] (notably path patterns).
-func (a *analyser) checkTypeConflict(name, kind string, pos ast.Position) {
-	if sym, ok := a.scope.Lookup(name); ok {
-		if conflictsWith(sym.Type, kind) {
-			a.error(redeclarationError(name, pos))
-		}
-	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1524,21 +1534,24 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		switch v.Receiver.(type) {
 		case *ast.StringLiteral, *ast.ListLiteral, *ast.BoolLiteral,
 			*ast.IntLiteral, *ast.FloatLiteral:
-			a.error(invalidBooleanOperandError(".", "non-graph", v.Pos))
+			a.error(propertyAccessError(v.Pos))
 		}
 		// Transitive check: when the receiver is a Variable whose
 		// scope symbol carries a static type that cannot have
 		// properties (scalar / list / path), reject the access at
 		// compile time. Path variables (`p = (a)-[*]->(b)`) carry the
 		// path itself, not a map; openCypher requires `p.prop` to
-		// raise InvalidArgumentType at compile time (MatchWhere1
-		// [14]). Map / node / relationship / any all admit property
+		// raise a SyntaxError, InvalidArgumentType, at compile time
+		// (MatchWhere1 [14]), and a TypeError of that detail for a
+		// value (Graph6 [9], Map1 [6]). Map / node / relationship / any all admit property
 		// access (or might at runtime, for "any"), so they pass
 		// through.
 		if vref, isVar := v.Receiver.(*ast.Variable); isVar {
 			if sym, ok := a.scope.Lookup(vref.Name); ok {
 				switch sym.Type {
-				case "scalar", "list", "path":
+				case "scalar", "list":
+					a.error(propertyAccessError(v.Pos))
+				case "path":
 					a.error(invalidBooleanOperandError(".", "non-graph", v.Pos))
 				}
 			}
@@ -2838,6 +2851,7 @@ func containsNonDetCall(e ast.Expression) (ast.Position, bool) {
 //   - nodes(p), relationships(p): rejects node, relationship (must be a path)
 //   - length(x):              rejects node, relationship (length is path-only here)
 //   - size(x):                rejects node, relationship, path (size is for strings / lists)
+//   - properties(x):          rejects scalar, list, path (Graph9 [5] to [7])
 //
 // A variable-length relationship variable ([relListType]) is rejected wherever
 // a relationship is, except by size(): it holds a List (rmp #2912).
@@ -2863,6 +2877,12 @@ func (a *analyser) checkFunctionArgTypes(fn *ast.FunctionInvocation) {
 		reject = map[string]bool{"node": true, "relationship": true}
 	case "size":
 		reject = map[string]bool{"node": true, "relationship": true, "path": true}
+	case "properties":
+		switch typ := a.inferProjectedType(fn.Args[0]); typ {
+		case "scalar", "list", "path":
+			a.error(invalidBooleanOperandError(name, typ, positionOf(fn.Args[0])))
+		}
+		return
 	default:
 		return
 	}
@@ -2903,7 +2923,10 @@ func (a *analyser) checkCreateRelationshipTypes(pat *ast.Pattern, requireDirecti
 }
 
 // checkPathPatternRelTypes is the per-path implementation used by both
-// CREATE and MERGE. It reports:
+// CREATE and MERGE, before either introduces the pattern's variables. It reports:
+//   - SyntaxError(VariableAlreadyBound) for a relationship an earlier clause
+//     bound, which cannot be created (Create2 [23], Merge5 [26]). It is the only
+//     error of such a relationship.
 //   - SyntaxError(NoSingleRelationshipType) for relationships without
 //     exactly one type label (zero types or union types).
 //   - SyntaxError(CreatingVarLength) for variable-length relationships
@@ -2917,6 +2940,12 @@ func (a *analyser) checkPathPatternRelTypes(pp *ast.PathPattern, requireDirectio
 	for el := pp.Head; el != nil; el = el.Next {
 		if el.Relationship == nil {
 			continue
+		}
+		if v := el.Relationship.Variable; v != nil {
+			if sym, ok := a.scope.Lookup(*v); ok && !conflictsWith(sym.Type, "relationship") {
+				a.error(variableAlreadyBoundError(*v, el.Relationship.Pos))
+				continue
+			}
 		}
 		if el.Relationship.Range != nil {
 			a.error(invalidBooleanOperandError("relationship", "variable-length", el.Relationship.Pos))

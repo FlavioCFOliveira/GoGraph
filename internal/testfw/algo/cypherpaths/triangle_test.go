@@ -3,7 +3,6 @@ package cypherpaths
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -83,10 +82,8 @@ func TestTriangleStatements(t *testing.T) {
 						t.Errorf("%s, fused %t: %v", form.stmt, i == 0, err)
 					}
 				}
-				if ordered(end) {
-					if err := oracle.Identical(answers[1], answers[0]); err != nil {
-						t.Errorf("%s: the fused expand changes the order of rows: %v", form.stmt, err)
-					}
+				if err := oracle.Identical(answers[1], answers[0]); err != nil {
+					t.Errorf("%s: the fused expand changes the order of rows: %v", form.stmt, err)
 				}
 				if name == "triangle" && (!plans(t, on, form.stmt) || plans(t, off, form.stmt)) {
 					t.Errorf("%s: fused plan with the option %t, without it %t", form.stmt, plans(t, on, form.stmt), plans(t, off, form.stmt))
@@ -98,17 +95,11 @@ func TestTriangleStatements(t *testing.T) {
 	})
 }
 
-// ordered reports whether the paged fused expand keeps the order of rows of the
-// expands it replaces for a closing hop. With several types it does not:
-// TestTriangleOrderAcrossTypes.
-func ordered(end hop) bool { return len(end.types) == 1 }
-
 // TestTriangleOrderAcrossTypes closes one triangle by two parallel relationships
 // whose creation order is not the order of their types.
 // cypher.EngineOptions.EnableCyclicIntersect documents an identical order.
 func TestTriangleOrderAcrossTypes(t *testing.T) {
 	env := testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3821: the paged fused cyclic expand reorders closing relationships of different types")
 	f := load(t, env, &oracle.Graph[float64]{N: 3, Target: 2, Arcs: []oracle.Arc[float64]{
 		{From: 0, To: 1}, {From: 1, To: 2}, {From: 2, To: 0}, {From: 2, To: 0}, {From: 2, To: 0}, {From: 2, To: 0}, {From: 2, To: 0}, {From: 2, To: 0},
 	}})
@@ -241,7 +232,7 @@ func TestTriangleOperators(t *testing.T) {
 				if err := oracle.SameBag(want, got); err != nil {
 					t.Errorf("%s, %v then %v: %v", v.name, mid.types, end.types, err)
 				}
-				if v.fuses != "" && (ordered(end) || !strings.HasPrefix(v.name, "paged fused")) {
+				if v.fuses != "" {
 					if err := oracle.Identical(answers[v.fuses], got); err != nil {
 						t.Errorf("%s against %s, %v then %v: %v", v.name, v.fuses, mid.types, end.types, err)
 					}

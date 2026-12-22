@@ -97,6 +97,7 @@ func drainOnce(t *testing.T, eng *cypher.Engine, query string) {
 // — as the control that makes the number meaningful — that the same aggregate with a
 // coalesce-wrapped argument (which the builder declines) exceeds it.
 func TestColumnarAggArgument_UnboxedPathEngaged(t *testing.T) {
+	skipAllocationGate(t)
 	g := seedAllocGateGraph(t)
 	// DisableParallelScan keeps the serial columnar EagerAggregation as the path
 	// under test; the parallel aggregate scan is a different physical path.

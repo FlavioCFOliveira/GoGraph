@@ -93,6 +93,7 @@ func TestColumnarScalarRead_AllocationGate(t *testing.T) {
 			}
 			tc.check(t, rows)
 
+			skipAllocationGate(t)
 			drainOnce(t, eng, tc.query) // warm the plan cache and pools
 			if n := testing.AllocsPerRun(5, func() { drainOnce(t, eng, tc.query) }); n > maxScalarGateAllocs {
 				t.Fatalf("%s: %.0f allocs per query over %d rows, want <= %d (a boxed per-row read costs >= %d)",

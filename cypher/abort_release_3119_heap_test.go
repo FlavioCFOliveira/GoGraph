@@ -38,6 +38,8 @@ const (
 	bytesPerIssuedID = 8
 	// heapSlack is the fixed heap the gate tolerates; see the file comment.
 	heapSlack = 2 << 20
+	// releaseWait bounds the wait for the background purge; see [assertReleased].
+	releaseWait = 20 * time.Second
 )
 
 // streamingCreate creates 600³ nodes one row at a time: no gate lets it finish.
@@ -83,8 +85,18 @@ func cutUntilIssued(t *testing.T, g *lpg.Graph[string, float64], atLeast uint64,
 // assertReleased checks the two invariants every gate in this file shares: the
 // graph holds exactly the committed nodes, and the live heap grew by no more
 // than bound since before.
-func assertReleased(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], committed int, before, after, bound, issued uint64) {
+//
+// The heap is read until it is within bound, for at most releaseWait. The store
+// purges what a rollback left behind in the background, and a pass keeps the set of
+// what it has visited until it ends: about 1 MB for 80,000 ids, and more on a host
+// that gives the purge little time. Read once, the gate counted a pass still under way
+// as a leak now and then. Memory that is leaked stays however long the gate waits.
+func assertReleased(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], committed int, before, bound, issued uint64) {
 	t.Helper()
+	after := liveHeap()
+	for end := time.Now().Add(releaseWait); after > before+bound && time.Now().Before(end); after = liveHeap() {
+		time.Sleep(50 * time.Millisecond)
+	}
 	if got := keyedNodes(t, g); got != committed {
 		t.Errorf("graph holds %d keyed nodes, want the %d committed nodes", got, committed)
 	}
@@ -111,8 +123,7 @@ func TestCutCartesianCreateLeavesNoMemory_3119(t *testing.T) {
 	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
 		return runExpectFailure(ctx, t, eng, streamingCreate)
 	})
-	after := liveHeap()
-	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*issued, issued)
+	assertReleased(t, eng, g, committed, before, uint64(heapSlack)+bytesPerIssuedID*issued, issued)
 }
 
 // TestExplicitTxRollbackLeavesNoMemory_3119 is the gate for an EXPLICIT
@@ -156,6 +167,5 @@ func TestExplicitTxRollbackLeavesNoMemory_3119(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	after := liveHeap()
-	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*(issued+2000), issued+2000)
+	assertReleased(t, eng, g, committed, before, uint64(heapSlack)+bytesPerIssuedID*(issued+2000), issued+2000)
 }

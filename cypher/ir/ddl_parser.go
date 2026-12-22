@@ -14,12 +14,12 @@ package ir
 //   DROP INDEX name [IF EXISTS]
 //
 // IsDDL reports whether a query string is a DDL statement so that the caller
-// can bypass the ANTLR parser. The check is a fast keyword prefix scan.
+// can bypass the ANTLR parser. The check reads the first two or three words.
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -79,8 +79,105 @@ func checkSchemaIdentifier(kind, what, id string) error {
 	return nil
 }
 
-// IsDDL returns true when query (trimmed, case-insensitive) begins with a
-// known DDL keyword that the lightweight DDL parser handles. This includes the
+// The schema statements the DDL parser handles, named by the words that open them.
+const (
+	ddlCreateIndex       = "CREATE INDEX"
+	ddlCreateLookupIndex = "CREATE LOOKUP INDEX"
+	ddlDropIndex         = "DROP INDEX"
+	ddlCreateConstraint  = "CREATE CONSTRAINT"
+	ddlDropConstraint    = "DROP CONSTRAINT"
+	ddlShow              = "SHOW"
+)
+
+// classifyDDL returns the schema statement query opens with, or "", and the text
+// after the words that name it (after SHOW for [ddlShow]). The words are told apart
+// by any run of whitespace and comments and are read ignoring case, as the grammar
+// reads its keywords. It does not allocate: it runs on every statement (rmp #2240).
+//
+// SHOW is recognised by the first letters of its target, so that [parseShow] can say
+// what it expected of a near miss such as SHOW INDEXS.
+func classifyDDL(query string) (kind, rest string) {
+	first, rest := ddlWord(query)
+	second, rest2 := ddlWord(rest)
+	switch {
+	case foldsTo(first, "CREATE"):
+		if foldsTo(second, "LOOKUP") {
+			if third, rest3 := ddlWord(rest2); foldsTo(third, "INDEX") {
+				return ddlCreateLookupIndex, rest3
+			}
+			return "", ""
+		}
+		if foldsTo(second, "INDEX") {
+			return ddlCreateIndex, rest2
+		}
+		if foldsTo(second, "CONSTRAINT") {
+			return ddlCreateConstraint, rest2
+		}
+	case foldsTo(first, "DROP"):
+		if foldsTo(second, "INDEX") {
+			return ddlDropIndex, rest2
+		}
+		if foldsTo(second, "CONSTRAINT") {
+			return ddlDropConstraint, rest2
+		}
+	case foldsTo(first, "SHOW"):
+		for _, target := range [...]string{"INDEX", "CONSTRAINT"} {
+			if len(second) >= len(target) && foldsTo(second[:len(target)], target) {
+				return ddlShow, rest
+			}
+		}
+	}
+	return "", ""
+}
+
+// foldsTo reports whether word is the ASCII keyword kw, ignoring case. The lengths
+// must agree, which leaves out the letters beyond ASCII that fold to one within it.
+func foldsTo(word, kw string) bool { return len(word) == len(kw) && strings.EqualFold(word, kw) }
+
+// ddlWord returns the first word of s, after any whitespace and comments, and the
+// text that follows it. The word is empty when s goes on with punctuation or a quote.
+func ddlWord(s string) (word, rest string) {
+	s = skipBlank(s)
+	for i, r := range s {
+		if unicode.IsSpace(r) || strings.ContainsRune("(){}[]:,;`'\"", r) || startsComment(s[i:]) {
+			return s[:i], s[i:]
+		}
+	}
+	return s, ""
+}
+
+// startsComment reports whether s begins with the opening of a comment.
+func startsComment(s string) bool {
+	return len(s) > 1 && s[0] == '/' && (s[1] == '/' || s[1] == '*')
+}
+
+// skipBlank returns s from its first character that is neither whitespace nor in a
+// comment (`//` to the end of the line, `/* … */`). A block comment that does not end
+// is left in place, for the caller to refuse.
+func skipBlank(s string) string {
+	for {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		if !startsComment(s) {
+			return s
+		}
+		if s[1] == '/' {
+			i := strings.IndexAny(s, "\r\n")
+			if i < 0 {
+				return ""
+			}
+			s = s[i:]
+			continue
+		}
+		i := strings.Index(s[2:], "*/")
+		if i < 0 {
+			return s
+		}
+		s = s[2+i+2:]
+	}
+}
+
+// IsDDL returns true when query opens, after any whitespace and comments, with the
+// words of a schema statement the lightweight DDL parser handles. This includes the
 // SHOW CONSTRAINTS / SHOW INDEXES read-only schema-introspection statements
 // ([IsShow]) so they route through [ParseDDL] and bypass the ANTLR grammar
 // exactly as the CREATE/DROP DDL statements do (#1922). SHOW is DDL for
@@ -88,158 +185,63 @@ func checkSchemaIdentifier(kind, what, id string) error {
 // distinguish the two (for example, to permit SHOW on a read-only transaction)
 // use [IsShow].
 func IsDDL(query string) bool {
-	stmt := trimLeadingComments(query)
-	return hasPrefixFold(stmt, "CREATE INDEX") ||
-		hasPrefixFold(stmt, "CREATE LOOKUP INDEX") ||
-		hasPrefixFold(stmt, "DROP INDEX") ||
-		hasPrefixFold(stmt, "CREATE CONSTRAINT") ||
-		hasPrefixFold(stmt, "DROP CONSTRAINT") ||
-		isShowPrefix(stmt)
+	kind, _ := classifyDDL(query)
+	return kind != ""
 }
 
-// hasPrefixFold reports whether s begins with upper — an ASCII UPPERCASE
-// literal — ignoring case, WITHOUT allocating.
-//
-// It replaces `strings.HasPrefix(strings.ToUpper(s), upper)`, which uppercased
-// the WHOLE query to compare at most seventeen leading bytes. [IsDDL] runs on
-// every RunAny / RunInTxAny dispatch, so that copy was one heap allocation per
-// query executed — 80 bytes for a 70-character read (rmp #2240).
-//
-// Behaviour is identical, not merely similar. Unicode uppercasing is not a
-// per-byte operation: it can map a non-ASCII rune onto an ASCII one ('ı' to 'I',
-// 'ſ' to 'S') and can change a string's LENGTH ('ß' to "SS"), either of which
-// would break a byte-wise ASCII fold. So the moment a non-ASCII byte appears
-// inside the prefix window, this defers to the exact expression it replaced.
-// The fast path therefore covers every query whose leading keyword is ASCII —
-// which is every query the grammar accepts — and the slow path is reached only
-// by input that is already destined for a syntax error.
-func hasPrefixFold(s, upper string) bool {
-	if len(s) < len(upper) {
-		// A shorter string can still uppercase to a longer one ('ß' to "SS"), so
-		// only an all-ASCII s can be rejected on length alone.
-		if isASCII(s) {
-			return false
-		}
-		return strings.HasPrefix(strings.ToUpper(s), upper)
-	}
-	for i := 0; i < len(upper); i++ {
-		c := s[i]
-		if c >= utf8.RuneSelf {
-			return strings.HasPrefix(strings.ToUpper(s), upper)
-		}
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c != upper[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// isASCII reports whether s contains no byte outside the ASCII range.
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
-}
-
-// IsShow returns true when query (trimmed, case-insensitive) is a SHOW
+// IsShow returns true when query is a SHOW
 // CONSTRAINTS / SHOW INDEXES schema-introspection statement (or its singular
 // SHOW CONSTRAINT / SHOW INDEX form). SHOW is classified as DDL by [IsDDL] for
 // dispatch, but unlike CREATE/DROP it is a pure read that emits a result set and
 // mutates nothing, so it is permitted on a read-only transaction where the
 // schema-writing DDL statements are rejected (#1922).
 func IsShow(query string) bool {
-	return isShowPrefix(trimLeadingComments(query))
-}
-
-// trimLeadingComments removes leading whitespace and any run of leading
-// comments — `//` line comments and `/* … */` block comments — returning the
-// remainder of query.
-//
-// DDL dispatch is a prefix test on the raw query text rather than on a token
-// stream, so without this a statement that opens with a comment is not
-// recognised as DDL and is routed to the ANTLR grammar, which rejects it. The
-// lexer sends both comment forms to a hidden channel (CypherLexer.g4: COMMENT,
-// LINE_COMMENT), so the DML path has always accepted a comment before the first
-// keyword; this makes the DDL path agree.
-//
-// Only LEADING comments are removed, so a `//` or `/*` occurring inside a
-// string literal later in the statement is never touched. An unterminated
-// comment yields the empty string, so the caller classifies the query as
-// non-DDL and the grammar reports the syntax error.
-func trimLeadingComments(query string) string {
-	s := strings.TrimSpace(query)
-	for {
-		switch {
-		case strings.HasPrefix(s, "//"):
-			i := strings.IndexAny(s, "\r\n")
-			if i < 0 {
-				return "" // comment runs to end of input
-			}
-			s = strings.TrimSpace(s[i+1:])
-		case strings.HasPrefix(s, "/*"):
-			i := strings.Index(s[2:], "*/")
-			if i < 0 {
-				return "" // unterminated block comment
-			}
-			s = strings.TrimSpace(s[2+i+2:])
-		default:
-			return s
-		}
-	}
-}
-
-// isShowPrefix reports whether stmt (an already trimmed query) begins with a
-// supported SHOW schema-introspection keyword, ignoring case. The prefix
-// "SHOW CONSTRAINT" matches both CONSTRAINT and CONSTRAINTS, and "SHOW INDEX"
-// matches both INDEX and INDEXES; the exact singular/plural token is validated
-// by [parseShow]. Sharing this helper keeps [IsDDL] and [IsShow] in lockstep.
-func isShowPrefix(stmt string) bool {
-	return hasPrefixFold(stmt, "SHOW CONSTRAINT") ||
-		hasPrefixFold(stmt, "SHOW INDEX")
+	kind, _ := classifyDDL(query)
+	return kind == ddlShow
 }
 
 // ParseDDL parses a DDL query string and returns a LogicalPlan (one of
-// *CreateIndex, *DropIndex, *CreateConstraint, *DropConstraint). Returns an
-// error for unrecognised DDL.
-//
-// A leading comment is stripped before dispatch, so the sub-parsers see the
-// statement itself — see [trimLeadingComments].
+// *CreateIndex, *DropIndex, *CreateConstraint, *DropConstraint, *ShowIndexes,
+// *ShowConstraints). With an error, which it returns for a statement it does not
+// recognise and for one followed by text that belongs to no clause of it, the plan is
+// nil. One ';' may end the statement, as in the query grammar.
 func ParseDDL(query string) (LogicalPlan, error) {
-	stmt := trimLeadingComments(query)
-	upper := strings.ToUpper(stmt)
-	switch {
-	case strings.HasPrefix(upper, "CREATE INDEX"):
-		return parseCreateIndex(stmt)
-	case strings.HasPrefix(upper, "CREATE LOOKUP INDEX"):
-		return parseCreateLookupIndex(stmt)
-	case strings.HasPrefix(upper, "DROP INDEX"):
-		return parseDropIndex(stmt)
-	case strings.HasPrefix(upper, "CREATE CONSTRAINT"):
-		return parseCreateConstraint(stmt)
-	case strings.HasPrefix(upper, "DROP CONSTRAINT"):
-		return parseDropConstraint(stmt)
-	case isShowPrefix(stmt):
-		return parseShow(stmt)
+	kind, rest := classifyDDL(query)
+	r := &tokenReader{kind: kind}
+	if kind != ddlShow {
+		r.tokens = tokenise(rest)
 	}
-	return nil, fmt.Errorf("ir: unrecognised DDL statement: %q", query)
+	var plan LogicalPlan
+	var err error
+	switch kind {
+	case ddlShow:
+		return parseShow(rest)
+	case ddlCreateIndex:
+		plan, err = parseCreateIndex(r)
+	case ddlCreateLookupIndex:
+		plan, err = parseCreateLookupIndex(r)
+	case ddlDropIndex:
+		plan, err = parseDropIndex(r)
+	case ddlCreateConstraint:
+		plan, err = parseCreateConstraint(r)
+	case ddlDropConstraint:
+		plan, err = parseDropConstraint(r)
+	default:
+		return nil, fmt.Errorf("ir: unrecognised DDL statement: %q", query)
+	}
+	if err == nil {
+		err = r.end()
+	}
+	if err != nil {
+		// Not plan: the parsers return typed nil pointers.
+		return nil, err
+	}
+	return plan, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SHOW CONSTRAINTS / SHOW INDEXES parser (#1922)
 // ─────────────────────────────────────────────────────────────────────────────
-
-// showPrefixRe matches the SHOW CONSTRAINT(S) / SHOW INDEX(ES) command prefix
-// and captures (1) the target keyword and (2) the remaining tail. INDEXES is
-// listed before INDEX so the longer plural wins; the trailing \b rejects a
-// near-miss such as "CONSTRAINTX". (?is): case-insensitive and "." spans
-// newlines so a multi-line YIELD/WHERE/RETURN tail is captured whole.
-var showPrefixRe = regexp.MustCompile(`(?is)^\s*SHOW\s+(CONSTRAINTS?|INDEXES|INDEX)\b(.*)$`)
 
 // parseShow parses the read-only schema-introspection statements:
 //
@@ -252,32 +254,27 @@ var showPrefixRe = regexp.MustCompile(`(?is)^\s*SHOW\s+(CONSTRAINTS?|INDEXES|IND
 //	SHOW INDEXES     YIELD *
 //	SHOW CONSTRAINTS WHERE <pred>            (no YIELD: scope is every column)
 //
-// A single optional trailing ";" is tolerated. The legacy Neo4j BRIEF / VERBOSE
+// query is the text after SHOW. A single optional trailing ";" is tolerated. The legacy Neo4j BRIEF / VERBOSE
 // suffixes — and any other unrecognised trailing clause — are rejected with a
 // specific error rather than silently ignored. The parser is case-insensitive on
 // keywords, matching the rest of the DDL parser.
 func parseShow(query string) (LogicalPlan, error) {
-	m := showPrefixRe.FindStringSubmatch(query)
-	if m == nil {
-		// isShowPrefix already gated the "SHOW CONSTRAINT" / "SHOW INDEX" prefix,
-		// so reaching here means a near-miss target (e.g. "SHOW CONSTRAINTX").
-		got := ""
-		if toks := tokenise(query); len(toks) >= 2 {
-			got = toks[1]
-		}
-		return nil, fmt.Errorf("ir: SHOW: expected CONSTRAINT(S) or INDEX(ES), got %q", got)
-	}
-
-	isConstraints := strings.HasPrefix(strings.ToUpper(m[1]), "CONSTRAINT")
+	target, tail := ddlWord(query)
+	isConstraints := foldsTo(target, "CONSTRAINT") || foldsTo(target, "CONSTRAINTS")
 	columns := ShowIndexColumns
 	if isConstraints {
 		columns = ShowConstraintColumns
+	} else if !foldsTo(target, "INDEX") && !foldsTo(target, "INDEXES") {
+		return nil, fmt.Errorf("ir: SHOW: expected CONSTRAINT(S) or INDEX(ES), got %q", target)
 	}
 
-	tail := strings.TrimSpace(m[2])
-	// Tolerate a single trailing statement terminator.
-	if strings.HasSuffix(tail, ";") {
-		tail = strings.TrimSpace(tail[:len(tail)-1])
+	tail = skipBlank(tail)
+	// The query grammar reads the terminator of a longer tail.
+	if after, ok := strings.CutPrefix(tail, ";"); ok {
+		tail = skipBlank(after)
+		if tail != "" {
+			return nil, fmt.Errorf("ir: SHOW: unexpected %q after the end of the statement", firstToken(tail))
+		}
 	}
 
 	var proj *ShowProjection
@@ -308,14 +305,14 @@ func parseShow(query string) (LogicalPlan, error) {
 // normalised by injecting an explicit YIELD of every default column, so its
 // scope is the full column set and the shared extraction path handles it too.
 func parseShowProjection(tail string, columns []string) (*ShowProjection, error) {
-	upper := strings.ToUpper(tail)
+	clause, _ := ddlWord(tail)
 	var synthetic string
 	explicitYield := false
 	switch {
-	case hasKeywordPrefix(upper, "YIELD"):
+	case foldsTo(clause, "YIELD"):
 		synthetic = "CALL __g.s() " + tail
 		explicitYield = true
-	case hasKeywordPrefix(upper, "WHERE"):
+	case foldsTo(clause, "WHERE"):
 		// WHERE with no YIELD: scope is every default column. Inject an explicit
 		// YIELD of all columns so the shared extraction path below handles it.
 		synthetic = "CALL __g.s() YIELD " + strings.Join(columns, ", ") + " " + tail
@@ -545,17 +542,6 @@ func addScope(inScope map[string]bool, name string) map[string]bool {
 	return out
 }
 
-// hasKeywordPrefix reports whether upper (an already upper-cased string) begins
-// with keyword kw followed by a word boundary (whitespace or end of string), so
-// "YIELDED" does not match the "YIELD" keyword.
-func hasKeywordPrefix(upper, kw string) bool {
-	if !strings.HasPrefix(upper, kw) {
-		return false
-	}
-	rest := upper[len(kw):]
-	return rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r'
-}
-
 // firstToken returns the first whitespace-delimited token of s, for an error
 // message that names the unsupported clause.
 func firstToken(s string) string {
@@ -581,11 +567,21 @@ func containsString(list []string, s string) bool {
 
 // tokenReader is a simple cursor over a token slice used by the DDL parsers.
 type tokenReader struct {
+	kind   string // the statement, for error messages
 	tokens []string
 	pos    int
 }
 
-func newTokenReader(query string) *tokenReader { return &tokenReader{tokens: tokenise(query)} }
+// end reports an error unless nothing but an optional ';' is left.
+func (r *tokenReader) end() error {
+	if r.peek() == ";" {
+		r.pos++
+	}
+	if r.pos < len(r.tokens) {
+		return fmt.Errorf("ir: %s: unexpected %q after the end of the statement", r.kind, r.tokens[r.pos])
+	}
+	return nil
+}
 
 func (r *tokenReader) peek() string {
 	if r.pos >= len(r.tokens) {
@@ -608,7 +604,7 @@ func (r *tokenReader) consume() string {
 func (r *tokenReader) expectU(want string) error {
 	tok := strings.ToUpper(r.consume())
 	if tok != want {
-		return fmt.Errorf("ir: DDL parser: expected %q, got %q", want, tok)
+		return fmt.Errorf("ir: %s: expected %q, got %q", r.kind, want, tok)
 	}
 	return nil
 }
@@ -616,16 +612,7 @@ func (r *tokenReader) expectU(want string) error {
 // parseCreateIndex parses:
 //
 //	CREATE INDEX [IF NOT EXISTS] [name] FOR (n:Label) ON (n.prop) [OPTIONS {indexType:'hash'|'btree'}]
-func parseCreateIndex(query string) (*CreateIndex, error) {
-	r := newTokenReader(query)
-
-	if err := r.expectU("CREATE"); err != nil {
-		return nil, err
-	}
-	if err := r.expectU("INDEX"); err != nil {
-		return nil, err
-	}
-
+func parseCreateIndex(r *tokenReader) (*CreateIndex, error) {
 	// Accept BOTH clause orders around the optional name:
 	//   CREATE INDEX [name] [IF NOT EXISTS] FOR …   (Neo4j / openCypher order)
 	//   CREATE INDEX [IF NOT EXISTS] [name] FOR …   (legacy GoGraph order)
@@ -819,13 +806,7 @@ func cutUnquoted(s string, sep byte) (before, after string, found bool) {
 //
 // (Neo4j Cypher Manual 5, indexes/syntax). The node form, FOR (n) ON EACH
 // labels(n), is rejected: GoGraph's node-label index is built in and always on.
-func parseCreateLookupIndex(query string) (*CreateIndex, error) {
-	r := newTokenReader(query)
-	for _, kw := range []string{"CREATE", "LOOKUP", "INDEX"} {
-		if err := r.expectU(kw); err != nil {
-			return nil, err
-		}
-	}
+func parseCreateLookupIndex(r *tokenReader) (*CreateIndex, error) {
 	ifNotExists, err := parseIfNotExists(r)
 	if err != nil {
 		return nil, err
@@ -869,9 +850,6 @@ func parseCreateLookupIndex(query string) (*CreateIndex, error) {
 			return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: expected type(r), got %q", t)
 		}
 	}
-	if t := r.peek(); t != "" && t != ";" {
-		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: unexpected %q", t)
-	}
 	if name == "" {
 		name = "rel_type_lookup"
 	}
@@ -892,6 +870,18 @@ func parseIfNotExists(r *tokenReader) (bool, error) {
 	if err := r.expectU("NOT"); err != nil {
 		return false, err
 	}
+	if err := r.expectU("EXISTS"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// parseIfExists consumes "IF EXISTS" when present and returns true.
+func parseIfExists(r *tokenReader) (bool, error) {
+	if r.peekUpper() != "IF" {
+		return false, nil
+	}
+	r.consume() // IF
 	if err := r.expectU("EXISTS"); err != nil {
 		return false, err
 	}
@@ -1071,9 +1061,10 @@ func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
 			(*pos)++
 		}
 	}
-	if *pos < len(tokens) && tokens[*pos] == "}" {
-		(*pos)++
+	if *pos >= len(tokens) {
+		return 0, fmt.Errorf("expected '}', got end of input")
 	}
+	(*pos)++ // }
 	return idxType, nil
 }
 
@@ -1082,32 +1073,8 @@ func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // parseDropIndex parses: DROP INDEX name [IF EXISTS]
-func parseDropIndex(query string) (*DropIndex, error) {
-	tokens := tokenise(query)
-	pos := 0
-	consume := func() string {
-		if pos >= len(tokens) {
-			return ""
-		}
-		t := tokens[pos]
-		pos++
-		return t
-	}
-	expectU := func(want string) error {
-		tok := strings.ToUpper(consume())
-		if tok != want {
-			return fmt.Errorf("ir: DROP INDEX: expected %q, got %q", want, tok)
-		}
-		return nil
-	}
-
-	if err := expectU("DROP"); err != nil {
-		return nil, err
-	}
-	if err := expectU("INDEX"); err != nil {
-		return nil, err
-	}
-	name, err := unquoteIdent(consume())
+func parseDropIndex(r *tokenReader) (*DropIndex, error) {
+	name, err := unquoteIdent(r.consume())
 	if err != nil {
 		return nil, fmt.Errorf("ir: DROP INDEX: %w", err)
 	}
@@ -1124,12 +1091,9 @@ func parseDropIndex(query string) (*DropIndex, error) {
 		return nil, err
 	}
 
-	ifExists := false
-	if strings.ToUpper(consume()) == "IF" {
-		if strings.ToUpper(consume()) != "EXISTS" {
-			return nil, fmt.Errorf("ir: DROP INDEX: expected EXISTS after IF")
-		}
-		ifExists = true
+	ifExists, err := parseIfExists(r)
+	if err != nil {
+		return nil, err
 	}
 	return NewDropIndex(name, ifExists), nil
 }
@@ -1158,109 +1122,70 @@ func parseDropIndex(query string) (*DropIndex, error) {
 // specific error.
 //
 // parser function: complexity reflects DDL grammar, not hidden branching
-func parseCreateConstraint(query string) (*CreateConstraint, error) {
-	tokens := tokenise(query)
-	pos := 0
-	consume := func() string {
-		if pos >= len(tokens) {
-			return ""
-		}
-		t := tokens[pos]
-		pos++
-		return t
-	}
-	peek := func() string {
-		if pos >= len(tokens) {
-			return ""
-		}
-		return tokens[pos]
-	}
-	peekUpper := func() string { return strings.ToUpper(peek()) }
-	expectU := func(want string) error {
-		tok := strings.ToUpper(consume())
-		if tok != want {
-			return fmt.Errorf("ir: CREATE CONSTRAINT: expected %q, got %q", want, tok)
-		}
-		return nil
-	}
-
-	if err := expectU("CREATE"); err != nil {
-		return nil, err
-	}
-	if err := expectU("CONSTRAINT"); err != nil {
-		return nil, err
-	}
-
+func parseCreateConstraint(r *tokenReader) (*CreateConstraint, error) {
 	// Optional name (present unless the next token starts the constraint body:
 	// FOR/ON, or IF for IF NOT EXISTS). Excluding FOR is essential — otherwise
 	// the modern FOR … REQUIRE form mis-parses the keyword FOR as the name
 	// (#1906).
 	name := ""
-	if u := peekUpper(); u != "ON" && u != "FOR" && u != "IF" {
+	if u := r.peekUpper(); u != "ON" && u != "FOR" && u != "IF" {
 		var err error
-		if name, err = unquoteIdent(consume()); err != nil {
+		if name, err = unquoteIdent(r.consume()); err != nil {
 			return nil, fmt.Errorf("ir: CREATE CONSTRAINT: %w", err)
 		}
 	}
 
 	// Optional IF NOT EXISTS (before ON in some dialects, but we accept it here
 	// for symmetry; the more common position is after the assertion — handled below)
-	ifNotExists := false
-	if peekUpper() == "IF" {
-		consume() // IF
-		if err := expectU("NOT"); err != nil {
-			return nil, err
-		}
-		if err := expectU("EXISTS"); err != nil {
-			return nil, err
-		}
-		ifNotExists = true
+	ifNotExists, err := parseIfNotExists(r)
+	if err != nil {
+		return nil, err
 	}
 
 	// Connective: modern FOR … REQUIRE (Neo4j 4.x+/current) or legacy
 	// ON … ASSERT (Neo4j 3.x, removed in Neo4j 5). Both map to the same IR.
 	var assertKW string
-	switch peekUpper() {
+	switch r.peekUpper() {
 	case "FOR":
 		assertKW = "REQUIRE"
 	case "ON":
 		assertKW = "ASSERT"
 	default:
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected FOR or ON, got %q", name, peek())
+		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected FOR or ON, got %q", name, r.peek())
 	}
-	consume() // FOR | ON
+	r.consume() // FOR | ON
 
 	// Reject relationship constraints (FOR ()-[r:T]-() REQUIRE …): only node
 	// property UNIQUE, NOT NULL and property-type constraints are supported.
 	// Scan the pattern span up to the
 	// assert keyword for a relationship bracket so the error is specific rather
 	// than a misleading node-pattern parse failure.
-	for i := pos; i < len(tokens) && !strings.EqualFold(tokens[i], assertKW); i++ {
-		if strings.ContainsAny(tokens[i], "[]") && !strings.ContainsRune(tokens[i], '`') {
+	for i := r.pos; i < len(r.tokens) && !strings.EqualFold(r.tokens[i], assertKW); i++ {
+		if strings.ContainsAny(r.tokens[i], "[]") && !strings.ContainsRune(r.tokens[i], '`') {
 			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: relationship constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
 		}
 	}
 
 	// (n:Label)
-	label, err := parseNodePattern(tokens, &pos)
+	label, err := parseNodePattern(r.tokens, &r.pos)
 	if err != nil {
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, err)
 	}
 
-	if err := expectU(assertKW); err != nil {
+	if err := r.expectU(assertKW); err != nil {
 		return nil, err
 	}
 
 	// n.prop — a single node property. A parenthesised composite (n.a, n.b) is
 	// recognised and rejected (out of scope).
-	propKey, err := parseConstraintProp(tokens, &pos)
+	propKey, err := parseConstraintProp(r.tokens, &r.pos)
 	if err != nil {
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, err)
 	}
 
 	// `REQUIRE n.p :: <TYPE>` omits IS (rmp #2202); every other form has it.
-	if peek() != ":" {
-		if err := expectU("IS"); err != nil {
+	if r.peek() != ":" {
+		if err := r.expectU("IS"); err != nil {
 			return nil, err
 		}
 	}
@@ -1271,11 +1196,11 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	// parse failure.
 	var kind ConstraintKind
 	var propertyType string
-	switch nextKw := strings.ToUpper(consume()); nextKw {
+	switch nextKw := strings.ToUpper(r.consume()); nextKw {
 	case "UNIQUE":
 		kind = ConstraintUnique
 	case "NOT":
-		if err := expectU("NULL"); err != nil {
+		if err := r.expectU("NULL"); err != nil {
 			return nil, err
 		}
 		kind = ConstraintNotNull
@@ -1285,15 +1210,15 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: key constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
 	case ":", "TYPED":
 		if nextKw == ":" {
-			if tok := consume(); tok != ":" {
+			if tok := r.consume(); tok != ":" {
 				return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected '::', got ':%s'", name, tok)
 			}
 		}
 		// The type runs to the end of the statement, less a trailing IF NOT
 		// EXISTS (the legacy ON … ASSERT order) and a terminating ';'. The
-		// DDL tokenizer does not split '<', '>' or '|', so the tokens are
+		// DDL tokenizer does not split '<', '>' or '|', so the r.tokens are
 		// re-joined and the type grammar lexes them itself.
-		rest := tokens[pos:]
+		rest := r.tokens[r.pos:]
 		if n := len(rest); n > 0 && rest[n-1] == ";" {
 			rest = rest[:n-1]
 		}
@@ -1304,7 +1229,7 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 			}
 			rest, ifNotExists = rest[:n-3], true
 		}
-		pos = len(tokens)
+		r.pos = len(r.tokens)
 		t, terr := proptype.Parse(strings.Join(rest, " "))
 		if terr != nil {
 			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, terr)
@@ -1315,15 +1240,10 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	}
 
 	// Optional IF NOT EXISTS (after assertion)
-	if !ifNotExists && peekUpper() == "IF" {
-		consume() // IF
-		if err := expectU("NOT"); err != nil {
+	if !ifNotExists {
+		if ifNotExists, err = parseIfNotExists(r); err != nil {
 			return nil, err
 		}
-		if err := expectU("EXISTS"); err != nil {
-			return nil, err
-		}
-		ifNotExists = true
 	}
 
 	// Auto-name when not provided.
@@ -1400,32 +1320,8 @@ func propKeyFromAccess(tok string) (string, error) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // parseDropConstraint parses: DROP CONSTRAINT name [IF EXISTS]
-func parseDropConstraint(query string) (*DropConstraint, error) {
-	tokens := tokenise(query)
-	pos := 0
-	consume := func() string {
-		if pos >= len(tokens) {
-			return ""
-		}
-		t := tokens[pos]
-		pos++
-		return t
-	}
-	expectU := func(want string) error {
-		tok := strings.ToUpper(consume())
-		if tok != want {
-			return fmt.Errorf("ir: DROP CONSTRAINT: expected %q, got %q", want, tok)
-		}
-		return nil
-	}
-
-	if err := expectU("DROP"); err != nil {
-		return nil, err
-	}
-	if err := expectU("CONSTRAINT"); err != nil {
-		return nil, err
-	}
-	name, err := unquoteIdent(consume())
+func parseDropConstraint(r *tokenReader) (*DropConstraint, error) {
+	name, err := unquoteIdent(r.consume())
 	if err != nil {
 		return nil, fmt.Errorf("ir: DROP CONSTRAINT: %w", err)
 	}
@@ -1436,12 +1332,9 @@ func parseDropConstraint(query string) (*DropConstraint, error) {
 		return nil, err
 	}
 
-	ifExists := false
-	if strings.ToUpper(consume()) == "IF" {
-		if strings.ToUpper(consume()) != "EXISTS" {
-			return nil, fmt.Errorf("ir: DROP CONSTRAINT: expected EXISTS after IF")
-		}
-		ifExists = true
+	ifExists, err := parseIfExists(r)
+	if err != nil {
+		return nil, err
 	}
 	// Kind is unknown when dropping by name only; default to ConstraintUnique
 	// (the executor uses the registry to resolve the actual kind on drop).
@@ -1453,7 +1346,8 @@ func parseDropConstraint(query string) (*DropConstraint, error) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // tokenise splits a Cypher DDL string into tokens, treating whitespace as a
-// separator and punctuation characters as individual tokens.
+// separator and punctuation characters as individual tokens. A comment separates like
+// whitespace; one that does not end becomes a token, which no statement accepts.
 //
 // A backtick-quoted run (openCypher EscapedSymbolicName, a doubled backtick
 // inside it being one literal backtick) is kept INSIDE the current token with
@@ -1462,7 +1356,8 @@ func parseDropConstraint(query string) (*DropConstraint, error) {
 // quotes lets a quoted keyword (`FOR`) stay a name and lets [propKeyFromAccess]
 // find the separating dot outside the quotes; [unquoteIdent] removes them where
 // an identifier is read. An unterminated quote runs to the end of the input and
-// is reported by unquoteIdent.
+// is reported by unquoteIdent. A run in ' or " is kept whole too, so that nothing in a
+// string is read as punctuation or as a comment.
 func tokenise(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -1472,37 +1367,48 @@ func tokenise(s string) []string {
 			cur.Reset()
 		}
 	}
-	rs := []rune(s)
-	inQuote := false
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		if inQuote {
-			cur.WriteRune(r)
-			if r == '`' {
-				if i+1 < len(rs) && rs[i+1] == '`' {
-					cur.WriteRune('`')
-					i++
-					continue
-				}
-				inQuote = false
+	for s != "" {
+		if startsComment(s) {
+			flush()
+			rest := skipBlank(s)
+			if rest == s {
+				return append(tokens, s)
 			}
+			s = rest
 			continue
 		}
-		switch r {
-		case '`':
-			inQuote = true
-			cur.WriteRune(r)
-		case ' ', '\t', '\n', '\r':
+		r, size := utf8.DecodeRuneInString(s)
+		switch {
+		case r == '`' || r == '\'' || r == '"':
+			size = quotedLen(s)
+			cur.WriteString(s[:size])
+		case unicode.IsSpace(r):
 			flush()
-		case '(', ')', '{', '}', ':', ',', ';':
+		case strings.ContainsRune("(){}:,;", r):
 			flush()
-			tokens = append(tokens, string(r))
+			tokens = append(tokens, s[:size])
 		default:
-			cur.WriteRune(r)
+			cur.WriteString(s[:size])
 		}
+		s = s[size:]
 	}
 	flush()
 	return tokens
+}
+
+// quotedLen returns the length of the quoted run s begins with, or of s when the run
+// does not end. A doubled backtick reads as two adjacent runs, which leaves it in the
+// token all the same; within ' and " a backslash escapes the next character.
+func quotedLen(s string) int {
+	for i := 1; i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && s[0] != '`':
+			i++
+		case s[i] == s[0]:
+			return i + 1
+		}
+	}
+	return len(s)
 }
 
 // unquoteIdent returns raw with every backtick-quoted run unquoted (a doubled

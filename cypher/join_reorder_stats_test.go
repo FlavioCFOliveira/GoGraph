@@ -529,7 +529,7 @@ func TestReorderFilteredScan_RejectsForeignVariable(t *testing.T) {
 			if _, ok := reorderFilteredScan(sel); ok {
 				t.Fatalf("predicate was admitted as a filtered component: %s", name)
 			}
-			if isReorderComponent(sel) {
+			if isReorderComponentForTest(sel) {
 				t.Fatalf("isReorderComponent admitted it: %s", name)
 			}
 		})
@@ -570,17 +570,17 @@ func TestIsReorderBareComponent_ExcludesFilteredArms(t *testing.T) {
 	}, &ir.NodeByLabelScan{NodeVar: "a", Label: "A"})
 	bare := &ir.NodeByLabelScan{NodeVar: "b", Label: "B"}
 
-	if !isReorderComponent(filtered) {
+	if !isReorderComponentForTest(filtered) {
 		t.Fatal("a filtered label scan must be a component on its own")
 	}
-	if isReorderBareComponent(filtered) {
+	if isReorderBareComponentForTest(filtered) {
 		t.Fatal("a filtered label scan must NOT be a bare component")
 	}
 	nested := &ir.Apply{Outer: bare, Inner: filtered}
-	if isReorderComponent(nested) {
+	if isReorderComponentForTest(nested) {
 		t.Fatal("an Apply composing a filtered arm must not be a component")
 	}
-	if !isReorderComponent(&ir.Apply{Outer: bare, Inner: &ir.NodeByLabelScan{NodeVar: "c", Label: "C"}}) {
+	if !isReorderComponentForTest(&ir.Apply{Outer: bare, Inner: &ir.NodeByLabelScan{NodeVar: "c", Label: "C"}}) {
 		t.Fatal("an Apply of two bare scans must still be a component")
 	}
 }
@@ -731,4 +731,16 @@ func TestJoinReorderStats_SelectiveRangeOuterStaysPut(t *testing.T) {
 	if len(got) != 100*2000 {
 		t.Fatalf("row count = %d, want %d", len(got), 100*2000)
 	}
+}
+
+// isReorderComponentForTest and isReorderBareComponentForTest ask
+// [reorderPoints.component] for one plan.
+func isReorderComponentForTest(p ir.LogicalPlan) bool {
+	vars, _ := reorderPoints{}.component(p)
+	return vars != nil
+}
+
+func isReorderBareComponentForTest(p ir.LogicalPlan) bool {
+	_, bare := reorderPoints{}.component(p)
+	return bare
 }

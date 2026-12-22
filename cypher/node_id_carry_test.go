@@ -244,24 +244,27 @@ func TestNodeIDCarry_AllocationBound(t *testing.T) {
 		// 12.71 → 3.99.
 		{`MATCH (u:P)-[r:K]->(v:P) RETURN count(DISTINCT CASE WHEN r.w > 0 THEN v END) AS c`, 8},
 	} {
-		run := func() {
-			res, err := eng.Run(ctx, tc.q, nil)
-			if err != nil {
-				t.Fatalf("Run %q: %v", tc.q, err)
+		t.Run(tc.q, func(t *testing.T) {
+			run := func() {
+				res, err := eng.Run(ctx, tc.q, nil)
+				if err != nil {
+					t.Fatalf("Run %q: %v", tc.q, err)
+				}
+				for res.Next() {
+				}
+				if err := res.Err(); err != nil {
+					t.Fatalf("Err %q: %v", tc.q, err)
+				}
+				_ = res.Close()
 			}
-			for res.Next() {
+			run()
+			skipAllocationGate(t)
+			perRow := testing.AllocsPerRun(5, run) / rows
+			t.Logf("%q: %.2f allocs per input row", tc.q, perRow)
+			if perRow > tc.maxPerRw {
+				t.Errorf("%q: %.2f allocs per input row, want <= %.1f (whole-node materialisation is back)", tc.q, perRow, tc.maxPerRw)
 			}
-			if err := res.Err(); err != nil {
-				t.Fatalf("Err %q: %v", tc.q, err)
-			}
-			_ = res.Close()
-		}
-		run()
-		perRow := testing.AllocsPerRun(5, run) / rows
-		t.Logf("%q: %.2f allocs per input row", tc.q, perRow)
-		if perRow > tc.maxPerRw {
-			t.Errorf("%q: %.2f allocs per input row, want <= %.1f (whole-node materialisation is back)", tc.q, perRow, tc.maxPerRw)
-		}
+		})
 	}
 }
 

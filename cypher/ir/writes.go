@@ -39,10 +39,13 @@ import (
 // corrupting the schema map.
 func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan, error) {
 	plan := child
-	bound := collectPlanVars(child)
+	bound := t.facts(child).all.layer()
 	for _, pp := range c.Pattern.Paths {
-		var err error
-		plan, err = t.createPathPattern(pp, plan, bound)
+		err := t.stopped()
+		if err != nil {
+			return nil, err
+		}
+		plan, err = t.createPathPattern(pp, plan, &bound)
 		if err != nil {
 			return nil, err
 		}
@@ -64,7 +67,7 @@ func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan
 // translator threads the anchor's name forward so that re-references (where
 // no new operator is pushed) still produce a correct startVar for the next
 // CreateRelationship.
-func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, bound map[string]struct{}) (LogicalPlan, error) {
+func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, bound *nameView) (LogicalPlan, error) {
 	if pp == nil || pp.Head == nil {
 		return child, nil
 	}
@@ -79,6 +82,9 @@ func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, b
 
 	el = el.Next
 	for el != nil {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		if el.Relationship != nil && el.Node != nil {
 			// A named path needs a column for every relationship it
 			// traverses, so an anonymous relationship of a named path gets a
@@ -124,20 +130,20 @@ func (t *translator) ensureNodeVar(np *ast.NodePattern) string {
 // have had a synthetic "__anon_N" name installed on np.Variable upstream by
 // [translator.ensureNodeVar], so every anonymous occurrence resolves to a
 // fresh creation here.
-func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound map[string]struct{}) LogicalPlan {
+func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound *nameView) LogicalPlan {
 	nodeVar := ""
 	if np.Variable != nil {
 		nodeVar = *np.Variable
 	}
 	if nodeVar == "" {
 		nodeVar = t.freshAnonVar()
-	} else if _, already := bound[nodeVar]; already {
+	} else if bound.has(nodeVar) {
 		// Re-reference of a variable already bound — either from a
 		// leading MATCH/WITH/CREATE, or from an earlier pattern in
 		// this same CREATE clause. Do not emit another CreateNode.
 		return child
 	}
-	bound[nodeVar] = struct{}{}
+	*bound = bound.with(nodeVar)
 	labels := make([]string, len(np.Labels))
 	copy(labels, np.Labels)
 	props := np.Properties
@@ -159,7 +165,7 @@ func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound ma
 // re-referenced. startVar is supplied by the caller (the just-mentioned
 // anchor in the path pattern, or the destination of the previous hop) so the
 // pattern semantics survive re-references that do not push a new operator.
-func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, bound map[string]struct{}, startVar string) LogicalPlan {
+func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, bound *nameView, startVar string) LogicalPlan {
 	relVar := ""
 	if rp.Variable != nil {
 		relVar = *rp.Variable
@@ -194,32 +200,6 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 	return NewCreateRelationship(startVar, endVar, relVar, relType, props, nodePlan)
 }
 
-// collectPlanVars walks plan top-down and returns the union of every variable
-// named anywhere in the subtree. The result is a conservative
-// over-approximation of the bindings in scope at the output of plan; it is
-// suitable for "is this name already known?" lookups in [createClause] but
-// must not be used to drive correctness-sensitive scope inference, which
-// requires the operator-specific Vars() contract.
-func collectPlanVars(plan LogicalPlan) map[string]struct{} {
-	out := map[string]struct{}{}
-	var walk func(p LogicalPlan)
-	walk = func(p LogicalPlan) {
-		if p == nil {
-			return
-		}
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
-			}
-		}
-		for _, c := range p.Children() {
-			walk(c)
-		}
-	}
-	walk(plan)
-	return out
-}
-
 // mergeClause translates a MERGE clause.
 //
 // Three IR shapes are emitted, from most to least specialised:
@@ -244,18 +224,14 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// surfacing as Merge1 [14]: `MATCH (a:A) DELETE a MERGE (a2:A)
 	// RETURN a2.num` returned the second :A node's num before the
 	// second row's DELETE completed.
-	if _, isolated := child.(*Eager); child != nil && !isolated && ContainsDelete(child) {
+	if _, isolated := child.(*Eager); child != nil && !isolated && t.facts(child).deletes {
 		child = NewEager(child)
 	}
 	if child != nil {
 		if r, ok := mergeSingleHopRel(m.Pattern); ok {
-			outerVars := collectAllVars(child)
-			outer := map[string]struct{}{}
-			for _, v := range outerVars {
-				outer[v] = struct{}{}
-			}
-			if _, hasSrc := outer[r.srcVar]; hasSrc {
-				if _, hasDst := outer[r.dstVar]; hasDst {
+			outer := t.facts(child).all
+			if outer.has(r.srcVar) {
+				if outer.has(r.dstVar) {
 					// Extract ON CREATE / ON MATCH SET items whose
 					// target is the relationship variable. Other targets
 					// (the endpoint nodes or unrelated names) fall back
@@ -303,11 +279,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// the relationship). This covers one or more fresh endpoints, multi-hop
 	// chains, and node-targeted ON CREATE/ON MATCH actions.
 	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
-		outer := map[string]struct{}{}
-		for _, v := range collectAllVars(child) {
-			outer[v] = struct{}{}
-		}
-		mp, err := buildMergePatternChain(m.Pattern, outer, onCreate, onMatch, child)
+		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).all, onCreate, onMatch, child)
 		if err != nil {
 			return nil, err
 		}
@@ -666,7 +638,7 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 // present — never a bare parameter reference (checkPathPatternRelTypes /
 // checkPathPatternParameterProps), so this function only needs to defend
 // against those shapes, never actually route around them.
-func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCreate, onMatch []string, child LogicalPlan) (*MergePattern, error) {
+func buildMergePatternChain(pp *ast.PathPattern, outer nameView, onCreate, onMatch []string, child LogicalPlan) (*MergePattern, error) {
 	if pp == nil || pp.Head == nil || pp.Head.Node == nil {
 		return nil, fmt.Errorf("cypher: ir: MERGE pattern has no leading node")
 	}
@@ -676,8 +648,7 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 		if np.Variable != nil {
 			v = *np.Variable
 		}
-		_, boundOuter := outer[v]
-		bound := v != "" && boundOuter
+		bound := outer.has(v)
 		ep := MergePatternEndpoint{Var: v, Bound: bound}
 		if !bound {
 			ep.Labels = append([]string(nil), np.Labels...)
@@ -736,6 +707,9 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, error) {
 	plan := child
 	for _, item := range s.Items {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		if len(item.Labels) > 0 {
 			entityVar := item.Target.String()
 			labels := make([]string, len(item.Labels))

@@ -25,8 +25,8 @@ import (
 //     backward compatibility.
 //
 // correlationVars are the variable names that are in scope in the outer plan,
-// computed by [liveOutputVarSlice]. Neither of the two obvious shortcuts is
-// correct: outer.Vars() is too NARROW and collectAllVars(outer) is too WIDE.
+// computed by [planFacts.live]. Neither of the two obvious shortcuts is
+// correct: outer.Vars() is too NARROW and the set of every variable of outer ([planFacts.all]) is too WIDE.
 // See [existsSubPlan] for both failure modes.
 
 // translateExistsPredicate inspects predExpr and, if it is a top-level EXISTS
@@ -80,7 +80,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 // route the matching exec.Argument instance per outer row.
 //
 // The correlation set must be the outer plan's SCOPE, and it is computed by
-// [liveOutputVarSlice]. Getting it from either of the two neighbouring
+// [planFacts.live]. Getting it from either of the two neighbouring
 // definitions is wrong, in opposite directions, and each error is a silent
 // wrong answer rather than a failure (rmp #2659).
 //
@@ -103,7 +103,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 //     `id(a)`, `a` itself — lands on a slot the row does not carry and
 //     evaluates to null.
 //
-// Too WIDE — collectAllVars(outer). That walker descends every child, and
+// Too WIDE — the set of every variable of outer ([planFacts.all]). That walker descends every child, and
 // [SemiApply.Children] / [AntiSemiApply.Children] return {Outer, Inner} while
 // [SemiApply.Vars] is documented as "only outer variables are visible
 // downstream". It therefore harvests a PRIOR subquery's private bindings, and
@@ -134,8 +134,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 // (clauses/with-where/WithWhere7.feature [1] and [3]).
 func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
 	// Scope-accurate and deterministically ordered — see the doc comment.
-	corrVars := liveOutputVarSlice(outer)
-	arg := NewArgumentWithTag(corrVars, outerArgTag)
+	arg := t.argument(t.facts(outer).live, false, outerArgTag)
 
 	// EXISTS { pattern } — translate the pattern with the Argument as base.
 	if exists.Pattern != nil {

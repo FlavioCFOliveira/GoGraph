@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -18,6 +19,9 @@ import (
 //	└─ Projection [n]
 //	   └─ NodeByLabelScan [n:Person]
 func Explain(plan LogicalPlan) string {
+	if plan == nil {
+		return ""
+	}
 	var b strings.Builder
 	explainNode(&b, plan, "", true, true)
 	return b.String()
@@ -54,7 +58,9 @@ func explainNode(b *strings.Builder, plan LogicalPlan, prefix string, isRoot, is
 	b.WriteString("]")
 	b.WriteByte('\n')
 
-	children := plan.Children()
+	// An operator that opens a statement (a leading CREATE, MERGE or CALL) holds a
+	// nil child: it has no input, and nothing is written for it.
+	children := slices.DeleteFunc(slices.Clone(plan.Children()), func(c LogicalPlan) bool { return c == nil })
 	nextPrefix := prefix + childContinuation
 	for i, child := range children {
 		explainNode(b, child, nextPrefix, false, i == len(children)-1)

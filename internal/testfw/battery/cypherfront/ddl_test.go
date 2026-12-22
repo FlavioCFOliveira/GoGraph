@@ -93,7 +93,7 @@ func noPlan(p ir.LogicalPlan) bool { return p == nil || reflect.ValueOf(p).IsNil
 func TestDDLRefusalIsNil(t *testing.T) {
 	testfw.Begin(t)
 	checkEach(t, source{"refused", []string{"CREATE INDEX", "CREATE LOOKUP INDEX", "DROP INDEX", "CREATE CONSTRAINT", "DROP CONSTRAINT", "SHOW INDEXES BRIEF"}},
-		ddlNilKnown, func(q string) string {
+		func(q string) string {
 			if plan, err := ir.ParseDDL(q); err != nil && plan != nil {
 				return fmt.Sprintf("refused with the plan %T(nil), which is not nil", plan)
 			}
@@ -108,9 +108,14 @@ func TestDDLTrailingText(t *testing.T) {
 	var src source
 	src.name = "ddl"
 	for _, s := range ddlForms {
-		src.queries = append(src.queries, s+" garbage", s+" RETURN 1", s+" )")
+		src.queries = append(src.queries, s+" garbage", s+" RETURN 1", s+" )", s+";;", s+" /* no end")
+		for _, end := range []string{";", " ; // done", "/* done */", " // done"} {
+			if plan, err := ir.ParseDDL(s + end); err != nil || noPlan(plan) {
+				t.Errorf("ParseDDL(%q) = %v, %v", s+end, plan, err)
+			}
+		}
 	}
-	checkEach(t, src, ddlTrailingKnown, func(q string) string {
+	checkEach(t, src, func(q string) string {
 		if plan, err := ir.ParseDDL(q); err == nil {
 			return fmt.Sprintf("planned as %T", plan)
 		}
@@ -118,7 +123,7 @@ func TestDDLTrailingText(t *testing.T) {
 	})
 }
 
-// respace replaces the spaces of q outside quotes with other whitespace and draws
+// respace replaces the spaces of q outside quotes with other whitespace or a comment and draws
 // the case of the leading keywords, neither of which has a meaning in Cypher.
 func respace(r *rand.Rand, q string) string {
 	var b strings.Builder
@@ -132,7 +137,7 @@ func respace(r *rand.Rand, q string) string {
 		case c == '`' || c == '\'' || c == '"':
 			quote = c
 		case c == ' ':
-			b.WriteString(testfw.Pick(r, []string{" ", "  ", "\n", "\t", " \r\n "}))
+			b.WriteString(testfw.Pick(r, []string{" ", "  ", "\n", "\t", " \r\n ", "/* INDEX */", " // '\n"}))
 			continue
 		case i < 10 && r.IntN(2) == 0:
 			b.WriteString(strings.ToLower(string(c)))
@@ -173,8 +178,8 @@ func TestDDLClassification(t *testing.T) {
 			spaced.queries = append(spaced.queries, respace(r, s))
 		}
 	}
-	t.Run("leading", func(t *testing.T) { testfw.Begin(t); checkEach(t, plain, nil, classify) })
-	t.Run("whitespace", func(t *testing.T) { testfw.Begin(t); checkEach(t, spaced, ddlSpaceKnown, classify) })
+	t.Run("leading", func(t *testing.T) { testfw.Begin(t); checkEach(t, plain, classify) })
+	t.Run("whitespace", func(t *testing.T) { testfw.Begin(t); checkEach(t, spaced, classify) })
 	for _, src := range sources(t, r, 100) {
 		for _, q := range src.queries {
 			if _, err := parser.Parse(q); err == nil && (ir.IsDDL(q) || ir.IsShow(q)) {
@@ -182,17 +187,6 @@ func TestDDLClassification(t *testing.T) {
 			}
 		}
 	}
-}
-
-// hasNilChild reports whether a plan holds a nil child: a leading CREATE, MERGE or
-// CALL has no input operator.
-func hasNilChild(p ir.LogicalPlan) bool {
-	for _, c := range p.Children() {
-		if c == nil || hasNilChild(c) {
-			return true
-		}
-	}
-	return false
 }
 
 // planOf parses and translates q; it returns nil for a statement either refuses.
@@ -217,7 +211,7 @@ func TestExplainDeterministic(t *testing.T) {
 	for _, src := range sources(t, r, 100) {
 		t.Run(src.name, func(t *testing.T) {
 			testfw.Begin(t)
-			checkEach(t, src, explainKnown, func(q string) (msg string) {
+			checkEach(t, src, func(q string) (msg string) {
 				defer func() {
 					if p := recover(); p != nil {
 						msg = fmt.Sprintf("Explain panics: %v", p)

@@ -808,6 +808,10 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
+	// As in [ParseStatement]: the text as written names the unaliased items, and a
+	// shortestPath() wrapper is read as the pattern it holds.
+	original := query
+	query, spMarkers := rewriteShortestPath(query)
 	query = applyNormalizers(query)
 
 	// Lex.
@@ -871,6 +875,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 
 	// Walk the parse tree.
 	v := newVisitor()
+	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 
 	if se, ok := result.(*SemaError); ok {
@@ -878,11 +883,8 @@ func ParseStrict(query string) (ast.Query, []error) {
 	}
 
 	if q, ok := result.(ast.Query); ok {
+		applyShortestMarkers(q, spMarkers)
 		return q, nil
-	}
-
-	if sq, ok := result.(*ast.SingleQuery); ok {
-		return sq, nil
 	}
 
 	err := &ParseError{Message: "visitor produced no AST node"}

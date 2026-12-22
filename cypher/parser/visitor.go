@@ -2472,9 +2472,9 @@ func (v *visitor) VisitLhs(ctx *gen.LhsContext) interface{} {
 
 // VisitParenthesizedExpression returns the inner expression (no wrapper node).
 // When the inner expression is a list/string predicate BinaryOp (IN, CONTAINS,
-// STARTS WITH, ENDS WITH) the Parenthesized flag is set so the precedence-
-// rebalancing pass run by [Parse] knows not to lift that predicate out of an
-// enclosing arithmetic chain.
+// STARTS WITH, ENDS WITH) the Parenthesized flag is set so that
+// [liftListPredicate] does not lift that predicate out of an enclosing
+// arithmetic chain.
 func (v *visitor) VisitParenthesizedExpression(ctx *gen.ParenthesizedExpressionContext) interface{} {
 	inner := v.visit(ctx.Expression())
 	if bo, ok := inner.(*ast.BinaryOp); ok {

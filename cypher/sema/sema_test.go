@@ -804,7 +804,7 @@ func TestNeg_RedeclareViaUnwind(t *testing.T) {
 		},
 		nil, nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindVariableAlreadyBound)
 }
 
 func TestNeg_RedeclareViaYield(t *testing.T) {
@@ -821,7 +821,7 @@ func TestNeg_RedeclareViaYield(t *testing.T) {
 		},
 		nil, nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindVariableAlreadyBound)
 }
 
 func TestNeg_WithAliasShadowsExisting(t *testing.T) {
@@ -842,7 +842,7 @@ func TestNeg_WithAliasShadowsExisting(t *testing.T) {
 		},
 		nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindColumnNameConflict)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

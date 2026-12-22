@@ -395,9 +395,11 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 		if p == nil {
 			return
 		}
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, v := range p.Vars() {
+				if v != "" {
+					out[v] = struct{}{}
+				}
 			}
 		}
 		for _, c := range p.Children() {
@@ -406,6 +408,18 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 	}
 	walk(plan)
 	return out
+}
+
+// passesVarsOn reports whether every variable p.Vars returns is one a child of p
+// reports. Vars of such an operator descends the plan, so a walk that visits the
+// children anyway must not call it at every level.
+func passesVarsOn(p ir.LogicalPlan) bool {
+	switch p.(type) {
+	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach,
+		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.Union, *ir.UnionAll:
+		return true
+	}
+	return false
 }
 
 // estimateLeadingScanRows returns the cardinality of the leading scan of an arm

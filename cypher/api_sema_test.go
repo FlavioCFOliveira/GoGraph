@@ -216,7 +216,7 @@ func TestEngine_SemaCleanValidQueries(t *testing.T) {
 }
 
 // TestEngine_SemaRedeclarationPathConflict covers re-using a node
-// variable as a path-pattern path variable.
+// variable as a path-pattern path variable (TCK Match6 [21]).
 func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
@@ -228,8 +228,8 @@ func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
 	if !errors.As(err, &se) {
 		t.Fatalf("expected *sema.SemanticError, got %T: %v", err, err)
 	}
-	if se.SubType != sema.SubTypeVariableTypeConflict {
-		t.Errorf("SubType: got %q, want %q", se.SubType, sema.SubTypeVariableTypeConflict)
+	if se.SubType != sema.SubTypeVariableAlreadyBound {
+		t.Errorf("SubType: got %q, want %q", se.SubType, sema.SubTypeVariableAlreadyBound)
 	}
 }
 

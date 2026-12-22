@@ -349,6 +349,8 @@ type buildOpts struct {
 	// call. It is threaded into [expr.EvalWith] so subquery drives observe
 	// cancellation and deadlines from the outer query.
 	queryCtx context.Context //nolint:containedctx // per-query state owned by the buildOpts holder, not a long-lived field
+	// built counts the plan nodes the build has entered; see [buildOpts.stopped].
+	built uint32
 	// writeFallback, when non-nil, is invoked by [buildOperator]'s default
 	// branch on encountering a write IR node ([ir.CreateNode],
 	// [ir.SetProperty], …). [buildPlanWithMutatorFull] sets it so that a
@@ -2959,7 +2961,7 @@ func (e *Engine) ExplainCtx(ctx context.Context, query string, params map[string
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, err := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return "", err
@@ -3258,7 +3260,7 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, perr := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr
@@ -4623,9 +4625,8 @@ func bindNumeric(v any) (expr.Value, bool) {
 //
 // The semaErr field is non-nil when [sema.Analyse] reported violations;
 // callers consult it before plan execution to short-circuit with a typed
-// [*sema.SemanticError]. The logical plan is still cached even when semaErr
-// is non-nil so that [Engine.Explain] can render the plan tree for
-// diagnostic purposes without re-parsing.
+// [*sema.SemanticError]. Such an entry has no plan; [Engine.Explain], which renders
+// the plan tree of a refused statement too, builds it ([Engine.entryToExplain]).
 type planCacheEntry struct {
 	plan    ir.LogicalPlan
 	semaErr *sema.SemanticError
@@ -5015,8 +5016,31 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoPa
 	return e.parseAndAnalyseContext(context.Background(), query)
 }
 
-// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse stops when ctx
-// is done (rmp #3205): a cache miss is parsed with [parser.ParseStatementContext],
+// entryToExplain is [Engine.parseAndAnalyseContext] for the callers that render the
+// plan of a statement semantic analysis refused: the entry they get has its plan,
+// built for them alone.
+func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
+	if err != nil || entry.semaErr == nil {
+		return entry, autoParams, err
+	}
+	tree, _, err := parser.ParseStatementContext(ctx, query)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cypher: parse: %w", err)
+	}
+	plan, err := ir.FromASTContext(ctx, tree)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cypher: translate: %w", err)
+	}
+	return &planCacheEntry{
+		plan: plan, semaErr: entry.semaErr, paramRefs: sema.CollectParamNames(tree), planMode: entry.planMode,
+		containsWrite: ir.ContainsWrite(plan), deleteNodeVars: nodeVarsOfDelete(plan),
+		inTx: ir.FindInTransactions(plan), memRetains: planRetainsMemory(plan),
+	}, nil, nil
+}
+
+// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse and translation
+// stop when ctx is done (rmp #3205, #3800): a cache miss is compiled under ctx,
 // and the error then wraps ctx.Err(). A cache hit does not parse and ignores
 // ctx. The callers that hold a statement context use this form, [Engine.ExplainCtx]
 // included; the EXPLAIN siblings that take none ([Engine.ExplainLogical],
@@ -5152,7 +5176,14 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// (rmp #2399). A text with no placeholder is admitted trivially.
 	literalSensitive := parser.HasAutoParams(query) && !parser.AutoParamsAdmitted(astNode, query)
 	paramRefs := sema.CollectParamNames(astNode)
-	plan, err := ir.FromAST(astNode)
+	if semaErr != nil {
+		// The statement is refused whatever its plan would be, so it gets none;
+		// EXPLAIN, which renders one all the same, builds it ([Engine.entryToExplain]).
+		entry := &planCacheEntry{semaErr: semaErr, paramRefs: paramRefs, planMode: planMode, literalSensitive: literalSensitive}
+		actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
+		return actual, nil //nolint:nilerr // the entry carries the refusal to every execution of the text
+	}
+	plan, err := ir.FromASTContext(ctx, astNode)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: translate: %w", err)
 	}
@@ -5164,7 +5195,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	var hintErr error
 	if hs, herr := analyseHints(astNode); herr != nil {
 		hintErr = herr
-	} else if len(hs) > 0 && semaErr == nil {
+	} else if len(hs) > 0 {
 		hp := prepareHints(plan, hs)
 		plan, hints, hintJoins = hp.plan, hs, hp.joinSels
 	}
@@ -5188,52 +5219,48 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// InferParamTypes. All are pure functions of the plan (paramTypes additionally
 	// of the index schema). The entry is immutable after loadOrStore, so this is
 	// safe for concurrent cache readers; paramTypes is invalidated with the entry
-	// by ClearPlanCache on any schema-changing DDL. Skipped for
-	// semantically-invalid entries, which never reach execution.
+	// by ClearPlanCache on any schema-changing DDL.
 	//
 	// The hash join's order-safety walk used to be memoised here too. It is gone
 	// rather than cached: rmp #2234 proved the substitution order-preserving, so
 	// there was nothing left for the walk to decide (#1719 had made it cheap; #2234
 	// made it unnecessary).
-	var reorderCandidates []*ir.Apply
-	var anchorSwapCandidates []anchorSite
-	var pruneVLE map[*ir.VarLengthExpand]bool
+
+	// Disjoint-component reorder candidates (#2091): the structurally-qualifying,
+	// order-safe reorder points. The live cardinality gate runs per query at build
+	// time.
+	reorderCandidates := collectReorderCandidates(plan)
+	// Single-edge anchor-swap candidates (#2090): the structurally-qualifying,
+	// order-safe single-edge sites. The live count-store cost gate runs per query
+	// at build time.
+	anchorSwapCandidates := collectAnchorSwapCandidates(plan)
+	// Endpoint-pruning variable-length expands (#2164): structural and order-safe,
+	// with no per-query gate, so the memo is the decision.
+	pruneVLE := collectPruneVLE(plan)
 	var paramTypes map[string]expr.Kind
-	if semaErr == nil {
-		// Disjoint-component reorder candidates (#2091): the structurally-
-		// qualifying, order-safe reorder points. Pure function of the plan, so
-		// memoised here; the live cardinality gate runs per query at build time.
-		reorderCandidates = collectReorderCandidates(plan)
-		// Single-edge anchor-swap candidates (#2090): the structurally-qualifying,
-		// order-safe single-edge sites. Pure function of the plan, so memoised
-		// here; the live count-store cost gate runs per query at build time.
-		anchorSwapCandidates = collectAnchorSwapCandidates(plan)
-		// Endpoint-pruning variable-length expands (#2164): structural and
-		// order-safe, with no per-query gate, so the memo is the decision.
-		pruneVLE = collectPruneVLE(plan)
-		if len(paramRefs) > 0 {
-			reg, hook := e.constraintReg, e.paramTypeResolveHookForTest
-			resolve := func(label, property string) (expr.Kind, bool) {
-				if hook != nil {
-					hook()
-				}
-				return constrainedPropKind(reg, label, property)
+	if len(paramRefs) > 0 {
+		reg, hook := e.constraintReg, e.paramTypeResolveHookForTest
+		resolve := func(label, property string) (expr.Kind, bool) {
+			if hook != nil {
+				hook()
 			}
-			paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
+			return constrainedPropKind(reg, label, property)
 		}
+		paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
+	}
+	// The passes above are linear in the plan; a context done during them refuses
+	// the statement before its entry is published.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("cypher: plan: %w", err)
 	}
 	entry := &planCacheEntry{
-		plan: plan, semaErr: semaErr, paramRefs: paramRefs, notifications: notifications,
+		plan: plan, paramRefs: paramRefs, notifications: notifications,
 		hints: hints, hintJoins: hintJoins, hintErr: hintErr,
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
-		pruneVLE:        pruneVLE,
-		pushedSeekHints: pushedSeekHints,
-		// Computed OUTSIDE the semaErr == nil guard above, unlike its neighbours: a
-		// semantically-invalid entry never reaches execution today, but a memo whose
-		// validity depends on a caller's check order is a trap, and this one costs a
-		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
+		pruneVLE:         pruneVLE,
+		pushedSeekHints:  pushedSeekHints,
 		containsWrite:    ir.ContainsWrite(plan),
 		deleteNodeVars:   nodeVarsOfDelete(plan),
 		inTx:             ir.FindInTransactions(plan),
@@ -7312,6 +7339,9 @@ func buildOperatorWrite(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, error) {
+	if err := bopts.stopped(); err != nil {
+		return nil, err
+	}
 	op, err := buildOperatorWriteRec(plan, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	// The write-path counterpart of [buildOperator]'s single wrap point (rmp
 	// #2790): every node buildOperatorWriteRec produces passes through here on the
@@ -9907,6 +9937,9 @@ func buildOperator(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, error) {
+	if err := bopts.stopped(); err != nil {
+		return nil, err
+	}
 	op, err := buildOperatorRec(plan, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err == nil && bopts != nil {
 		endScopeAt(plan, bopts)
@@ -9934,6 +9967,21 @@ func buildOperator(
 		return op, err
 	}
 	return bopts.profiler.Wrap(op), nil
+}
+
+// stopped returns the error of the statement's context once it is done. It is called
+// for every plan node and reads the context at every 64th, so the build of a plan of
+// thousands of operators can be interrupted and that of an ordinary one pays a
+// counter.
+func (b *buildOpts) stopped() error {
+	if b == nil {
+		return nil
+	}
+	b.built++
+	if b.built%64 != 0 || b.queryCtx == nil {
+		return nil
+	}
+	return b.queryCtx.Err()
 }
 
 // endScopeAt closes the variable scope plan ends, when it ends one: a Projection

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,16 +21,28 @@ import (
 // generatedStatements is the number of generated statements per property.
 const generatedStatements = 100
 
+// printForms hold each construct a statement can be printed without by mistake.
+var printForms = source{"forms", []string{
+	`RETURN "a\nb\r\\n\"c'" AS x`,
+	"MATCH (n) WITH * ORDER BY n.k DESC SKIP 1 LIMIT 2 RETURN *",
+	"MATCH (n) WITH DISTINCT * WHERE n.k = 1 RETURN DISTINCT * LIMIT 3",
+	"MATCH (n) WITH *, n.k AS k, 1 AS z RETURN *, k + z AS s ORDER BY s",
+	"MATCH (n) WHERE EXISTS { (n)-->(m) WHERE m.k = n.k } RETURN n",
+	"MATCH (n) RETURN COUNT { (n)-->(m) WHERE m.k = 1 } AS c",
+	"MATCH (a), (b) MATCH p = shortestPath((a)-[:R*..5]->(b)) RETURN p",
+	"MATCH `p q` = allShortestPaths((a:A)-[r*]-(b {k: 1})), (c) RETURN `p q`",
+}}
+
 // TestPrintRoundTrip checks the guarantee of ast.Print: the printed form of a
 // statement parses to the same AST, and prints to the same text.
 func TestPrintRoundTrip(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
-	for _, src := range sources(t, r, testfw.AtLeast(r, generatedStatements)) {
+	for _, src := range append(sources(t, r, testfw.AtLeast(r, generatedStatements)), printForms) {
 		t.Run(src.name, func(t *testing.T) {
 			testfw.Begin(t)
 			parsed := 0
-			checkEach(t, src, printKnown, func(q string) string {
+			checkEach(t, src, func(q string) string {
 				q1, err := parser.Parse(q)
 				if err != nil {
 					if src.name != "tck" { // the TCK also holds statements to refuse
@@ -64,7 +77,7 @@ func TestPrintRoundTrip(t *testing.T) {
 func TestParseStrictAgrees(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
-	srcs := sources(t, r, testfw.AtLeast(r, generatedStatements))
+	srcs := append(sources(t, r, testfw.AtLeast(r, generatedStatements)), printForms)
 	var broken source
 	broken.name = "broken"
 	for range testfw.AtLeast(r, generatedStatements) {
@@ -73,7 +86,7 @@ func TestParseStrictAgrees(t *testing.T) {
 	for _, src := range append(srcs, broken) {
 		t.Run(src.name, func(t *testing.T) {
 			testfw.Begin(t)
-			checkEach(t, src, strictKnown, strictDisagreement)
+			checkEach(t, src, strictDisagreement)
 		})
 	}
 }
@@ -104,7 +117,7 @@ func strictDisagreement(q string) string {
 		}
 		return ""
 	}
-	if a, b := dump(tree, false), dump(strict, false); a != b {
+	if a, b := dump(tree, true), dump(strict, true); a != b {
 		return "the ASTs of Parse and ParseStrict differ " + firstDifference(a, b)
 	}
 	return ""
@@ -251,7 +264,7 @@ func TestNestingIsBounded(t *testing.T) {
 			}
 			_ = ast.Print(q)
 			if serr := sema.MapToBolt(sema.Analyse(q)); serr == nil {
-				if plan, perr := ir.FromAST(q); perr == nil && !hasNilChild(plan) {
+				if plan, perr := ir.FromAST(q); perr == nil {
 					_ = ir.Explain(plan)
 				}
 			}
@@ -280,26 +293,40 @@ func TestTranslationCostIsLinear(t *testing.T) {
 		runtime.ReadMemStats(&after)
 		return after.TotalAlloc - before.TotalAlloc
 	}
-	const n = 1000
-	for _, c := range []struct {
-		name                string
-		before, unit, after string
-		awaits              string
-	}{
-		{"list elements", "RETURN [1", ", 1", "]", ""},
-		{"projection items", "RETURN 1 AS x", ", 1", "", ""},
-		{"labels", "MATCH (n", ":A", ") RETURN n", ""},
-		{"UNWIND clauses", "", "UNWIND [1] AS x ", "RETURN 1", findingTranslation},
-		{"MATCH clauses", "", "MATCH (x) ", "RETURN 1", findingTranslation},
-		{"path hops", "MATCH ()", "--()", " RETURN 1", findingTranslation},
+	const n = 400 // below the limit of 1000 chained operators at 2n
+	for _, c := range []struct{ name, before, unit, after string }{
+		{"list elements", "RETURN [1", ", 1", "]"},
+		{"projection items", "RETURN 1 AS x", ", 1", ""},
+		{"labels", "MATCH (n", ":A", ") RETURN n"},
+		{"UNWIND clauses", "", "UNWIND [1] AS x ", "RETURN 1"},
+		{"MATCH clauses of one variable", "", "MATCH (x) ", "RETURN 1"},
+		{"MATCH clauses", "", "MATCH (x#) ", "RETURN 1"},
+		{"MATCH clauses with a hop", "", "MATCH (x)-[r#]->(y#) ", "RETURN 1"},
+		{"OPTIONAL MATCH clauses", "", "OPTIONAL MATCH (x#) ", "RETURN 1"},
+		{"WITH clauses", "UNWIND [1] AS x ", "WITH x ", "RETURN x"},
+		{"CREATE clauses", "", "CREATE (x#:A {k: 1}) ", ""},
+		{"MERGE clauses", "", "MERGE (x#:A {k: 1}) ", ""},
+		{"SET clauses", "MATCH (n) ", "SET n.k = 1 ", ""},
+		{"CALL subqueries", "", "CALL { RETURN 1 AS x# } ", "RETURN 1"},
+		{"pattern comprehensions", "MATCH (n) RETURN 1 AS r", ", [(n)-->(m) | m] AS x#", ""},
+		{"UNION parts", "RETURN 1 AS x", " UNION ALL RETURN 1 AS x", ""},
+		{"path hops", "MATCH ()", "--()", " RETURN 1"},
+		{"variable-length hops", "MATCH ()", "-[*1..2]-()", " RETURN 1"},
+		{"comma paths", "MATCH (x)", ", (x#)--()", " RETURN 1"},
+		{"chained operators", "RETURN 1", " - 1", ""},
+		{"chained properties", "WITH {a: 1} AS m RETURN m", ".a", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			testfw.Begin(t)
-			if c.awaits != "" {
-				testfw.AwaitsFix(t, c.awaits)
+			text := func(n int) string {
+				var b strings.Builder
+				b.WriteString(c.before)
+				for i := range n {
+					b.WriteString(strings.ReplaceAll(c.unit, "#", strconv.Itoa(i)))
+				}
+				return b.String() + c.after
 			}
-			one := cost(c.before + strings.Repeat(c.unit, n) + c.after)
-			two := cost(c.before + strings.Repeat(c.unit, 2*n) + c.after)
+			one, two := cost(text(n)), cost(text(2*n))
 			t.Logf("%d bytes for %d, %d for %d", one, n, two, 2*n)
 			if two > 3*one {
 				t.Errorf("translating %d %s allocates %d bytes, %d allocates %d: the cost grows faster than the statement", n, c.name, one, 2*n, two)

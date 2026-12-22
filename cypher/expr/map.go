@@ -34,6 +34,7 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 
 	// Extract the source property map from the subject.
 	var srcProps MapValue
+	deleted := "" // the kind of the subject when it is a deleted entity
 	// A detached lazy node is observed whole here (rmp #3339).
 	if lz, ok := subject.(*LazyNodeValue); ok {
 		if nv, built := lz.Materialize(); built {
@@ -43,8 +44,14 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 	switch s := subject.(type) {
 	case NodeValue:
 		srcProps = s.Properties
+		if s.Deleted {
+			deleted = "node"
+		}
 	case RelationshipValue:
 		srcProps = s.Properties
+		if s.Deleted {
+			deleted = "relationship"
+		}
 	case MapValue:
 		srcProps = s
 	default:
@@ -54,6 +61,13 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 
 	result := make(MapValue, len(n.Items))
 	for _, item := range n.Items {
+		if deleted != "" && (item.IsAll || item.Value == nil) {
+			key := item.Key
+			if item.IsAll {
+				key = "*"
+			}
+			return nil, deletedPropertyError(key, deleted)
+		}
 		if item.IsAll {
 			// .* — copy all source properties.
 			for k, v := range srcProps {

@@ -131,7 +131,9 @@ const (
 	//   - A whole-entity SET (`SET n = …` / `SET n += …`) whose right-hand side
 	//     is a statically-known non-null, non-map literal (integer, float,
 	//     string, boolean, list): the RHS must be a map, node, or relationship.
-	// openCypher/Neo4j classify both as TypeError, so this kind maps to
+	//   - A property of a scalar or a list (`WITH 1 AS x RETURN x.num`; TCK
+	//     Graph6 [9], Map1 [6]).
+	// openCypher/Neo4j classify them as TypeError, so this kind maps to
 	// [CategoryTypeError] (unlike the scope violations, which are SyntaxError).
 	KindTypeMismatch ErrorKind = "TYPE_MISMATCH"
 )
@@ -215,6 +217,16 @@ func nonListSourceError(got string, pos ast.Position) *ScopeError {
 	}
 }
 
+// propertyAccessError constructs a KindTypeMismatch ScopeError for a property of a
+// value statically known to be a scalar or a list.
+func propertyAccessError(pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindTypeMismatch,
+		Pos:     pos,
+		Message: "property access needs a map, a node or a relationship",
+	}
+}
+
 // emptyTypeOrLabelError constructs a ScopeError for an empty relationship-type
 // or node-label name (the empty backtick identifier “). openCypher's property-
 // graph data model has no empty type or label, so such a pattern predicate is
@@ -294,13 +306,13 @@ func noExpressionAliasError(pos ast.Position) *ScopeError {
 }
 
 // variableAlreadyBoundError constructs a KindVariableAlreadyBound ScopeError
-// for a CREATE node pattern that re-uses a bound variable AND attempts to
-// declare new labels or properties on it.
+// for a clause that declares a variable the scope already has, or adds labels or
+// properties to a bound node in CREATE or MERGE.
 func variableAlreadyBoundError(name string, pos ast.Position) *ScopeError {
 	return &ScopeError{
 		Kind:    KindVariableAlreadyBound,
 		Pos:     pos,
-		Message: fmt.Sprintf("variable %q is already bound; CREATE cannot augment its labels or properties", name),
+		Message: fmt.Sprintf("variable %q is already bound and cannot be declared again", name),
 	}
 }
 
@@ -539,9 +551,10 @@ type boltMapping struct {
 //   - KindUndefinedVar and KindScopeLeak both surface as "variable not in
 //     scope" to the user; the TCK consistently expects SyntaxError /
 //     UndefinedVariable for them.
-//   - KindRedeclaration is the analyser's signal that a name has been
-//     introduced twice with conflicting roles (e.g. a node variable reused
-//     as a relationship variable). The TCK label is VariableTypeConflict.
+//   - KindRedeclaration is the analyser's signal that a name is used in
+//     conflicting roles (e.g. a node variable reused as a relationship
+//     variable). The TCK label is VariableTypeConflict. A name declared where it
+//     exists already is KindVariableAlreadyBound.
 var kindMappings = []boltMapping{
 	{Kind: KindUndefinedVar, Category: CategorySyntaxError, SubType: SubTypeUndefinedVariable},
 	{Kind: KindScopeLeak, Category: CategorySyntaxError, SubType: SubTypeUndefinedVariable},

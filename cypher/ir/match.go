@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -188,15 +189,20 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 	if pat == nil || len(pat.Paths) == 0 {
 		// No paths — the inner subtree is just the Argument leaf so the outer
 		// OptionalApply has something to drive (one inner row per outer row).
-		return NewArgumentWithTag(childVarSlice(child), outerArgTag), nil
+		return t.argument(t.facts(child).all, true, outerArgTag), nil
 	}
 
 	defer t.enterClause(pat, child)()
-	ctx := newOptionalInnerCtx(child)
+	ctx := &optionalInnerCtx{outerVars: t.facts(child).all}
+	// Any name visible to the outer scope is visible to the first inner path.
+	ctx.innerBound = ctx.outerVars.layer()
 
 	var plan LogicalPlan
 	for _, pp := range pat.Paths {
-		var err error
+		err := t.stopped()
+		if err != nil {
+			return nil, err
+		}
 		plan, err = t.appendOptionalInnerPath(plan, pp, child, outerArgTag, ctx)
 		if err != nil {
 			return nil, err
@@ -208,7 +214,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 	// Argument leaf). Wrap the whole plan in a CorrelatedApply over an
 	// outerArgTag Argument so the OptionalApply has a seam to drive.
 	if !ctx.outerArgConsumed {
-		outerLeaf := NewArgumentWithTag(childVarSlice(child), outerArgTag)
+		outerLeaf := t.argument(ctx.outerVars, true, outerArgTag)
 		plan = NewCorrelatedApplyWithTag(outerLeaf, plan, nextArgTag())
 	}
 
@@ -219,27 +225,9 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 // optionalInnerPattern accumulates while walking pat.Paths. It is local
 // to the translator and never escapes.
 type optionalInnerCtx struct {
-	outerVars        map[string]struct{}
-	innerBound       map[string]struct{}
+	outerVars        nameView
+	innerBound       nameView
 	outerArgConsumed bool
-}
-
-// newOptionalInnerCtx seeds the bookkeeping with the variables bound by
-// the outer (child) scope; innerBound starts identical to outerVars
-// because any name visible to the outer is also visible to the first
-// inner path.
-func newOptionalInnerCtx(child LogicalPlan) *optionalInnerCtx {
-	outerVars := map[string]struct{}{}
-	if child != nil {
-		for _, v := range collectAllVars(child) {
-			outerVars[v] = struct{}{}
-		}
-	}
-	innerBound := make(map[string]struct{}, len(outerVars))
-	for k := range outerVars {
-		innerBound[k] = struct{}{}
-	}
-	return &optionalInnerCtx{outerVars: outerVars, innerBound: innerBound}
 }
 
 // appendOptionalInnerPath translates one pp from the OPTIONAL MATCH and
@@ -269,7 +257,7 @@ func (t *translator) appendOptionalInnerPath(
 	}
 
 	for _, v := range pathPatternVars(pp) {
-		ctx.innerBound[v] = struct{}{}
+		ctx.innerBound = ctx.innerBound.with(v)
 	}
 	t.recordClauseRels(pp)
 	return plan, nil
@@ -290,16 +278,16 @@ func (t *translator) firstOptionalPath(
 ) (LogicalPlan, error) {
 	if sharedWithOuter && !ctx.outerArgConsumed {
 		ctx.outerArgConsumed = true
-		return t.matchPathPatternWithArg(pp, false, leadVar, outerArgTag, copyVarSet(ctx.innerBound))
+		return t.matchPathPatternWithArg(pp, false, leadVar, outerArgTag, ctx.innerBound)
 	}
-	p, err := t.matchPathPattern(pp, false, "", copyVarSet(ctx.innerBound))
+	p, err := t.matchPathPattern(pp, false, "", ctx.innerBound)
 	if err != nil {
 		return nil, err
 	}
 	// The first path has no shared variable with the outer. Join it to an
 	// Argument leaf carrying the outer vars.
 	ctx.outerArgConsumed = true
-	argLeaf := NewArgumentWithTag(childVarSlice(child), outerArgTag)
+	argLeaf := t.argument(ctx.outerVars, true, outerArgTag)
 	return t.joinPath(argLeaf, p, pp, ctx.outerVars), nil
 }
 
@@ -315,7 +303,7 @@ func (t *translator) firstOptionalPath(
 // the combined outer||inner row carries every column they read. Moving a
 // Selection above the operators of a single path pattern is result-identical:
 // each of them only adds columns to the rows it keeps.
-func peelOuterDestRebinding(p LogicalPlan, outerVars map[string]struct{}) (LogicalPlan, []*Selection) {
+func peelOuterDestRebinding(p LogicalPlan, outerVars nameView) (LogicalPlan, []*Selection) {
 	var hoisted []*Selection
 	// Phase 1: peel from the very top of p (top-of-Selection-chain stripping).
 	for {
@@ -349,7 +337,7 @@ func peelOuterDestRebinding(p LogicalPlan, outerVars map[string]struct{}) (Logic
 // a fresh schema scope (Projection / EagerAggregation) because peeling
 // across such a boundary would lift a Selection above the projection
 // that produced its inner-side variable.
-func deepPeelOuterRebindings(p LogicalPlan, outerVars map[string]struct{}, hoisted *[]*Selection) LogicalPlan { // case-per-operator dispatch
+func deepPeelOuterRebindings(p LogicalPlan, outerVars nameView, hoisted *[]*Selection) LogicalPlan { // case-per-operator dispatch
 	if p == nil {
 		return nil
 	}
@@ -473,11 +461,11 @@ func deepPeelOuterRebindings(p LogicalPlan, outerVars map[string]struct{}, hoist
 // selectionReadsOuterVar reports whether sel carries a parsed predicate that
 // may read a variable in outerVars. A Selection with no parsed predicate is a
 // pass-through and is never hoisted.
-func selectionReadsOuterVar(sel *Selection, outerVars map[string]struct{}) bool {
-	return sel.PredicateExpr != nil && referencesOuterVar(sel.PredicateExpr, outerVars)
+func selectionReadsOuterVar(sel *Selection, outerVars nameView) bool {
+	return sel.PredicateExpr != nil && referencesOuterVar(sel.PredicateExpr, outerVars.has)
 }
 
-// referencesOuterVar reports whether e may read a variable in outerVars. It
+// referencesOuterVar reports whether e may read a variable isOuter accepts. It
 // decides whether an equality Selection built inside the inner arm of a plain
 // Apply must be hoisted above the Apply: that arm is built against a fresh
 // schema, so an outer variable read in place evaluates to null and the equality
@@ -493,10 +481,10 @@ func selectionReadsOuterVar(sel *Selection, outerVars map[string]struct{}) bool 
 // pattern or subquery expression, or an expression type added to the AST later
 // — answers "yes", and a variable a comprehension or reduce binds locally is not
 // told apart from an outer variable of the same name.
-func referencesOuterVar(e ast.Expression, outerVars map[string]struct{}) bool {
+func referencesOuterVar(e ast.Expression, isOuter func(name string) bool) bool {
 	anyRefs := func(es ...ast.Expression) bool {
 		for _, x := range es {
-			if referencesOuterVar(x, outerVars) {
+			if referencesOuterVar(x, isOuter) {
 				return true
 			}
 		}
@@ -506,8 +494,7 @@ func referencesOuterVar(e ast.Expression, outerVars map[string]struct{}) bool {
 	case nil:
 		return false
 	case *ast.Variable:
-		_, isOuter := outerVars[n.Name]
-		return isOuter
+		return isOuter(n.Name)
 	case *ast.Parameter, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral,
 		*ast.BoolLiteral, *ast.OverflowIntLit, *ast.NullLiteral, *ast.StarLiteral:
 		return false
@@ -571,75 +558,17 @@ func (t *translator) subsequentOptionalPath(
 ) (LogicalPlan, error) {
 	if sharedWithInner {
 		tag := nextArgTag()
-		p, err := t.matchPathPatternWithArg(pp, false, leadVar, tag, copyVarSet(ctx.innerBound))
+		p, err := t.matchPathPatternWithArg(pp, false, leadVar, tag, ctx.innerBound)
 		if err != nil {
 			return nil, err
 		}
 		return NewCorrelatedApplyWithTag(plan, p, tag), nil
 	}
-	p, err := t.matchPathPattern(pp, false, "", copyVarSet(ctx.innerBound))
+	p, err := t.matchPathPattern(pp, false, "", ctx.innerBound)
 	if err != nil {
 		return nil, err
 	}
 	return t.joinPath(plan, p, pp, ctx.innerBound), nil
-}
-
-// copyVarSet returns a defensive copy of a variable set.
-func copyVarSet(s map[string]struct{}) map[string]struct{} {
-	cp := make(map[string]struct{}, len(s))
-	for k := range s {
-		cp[k] = struct{}{}
-	}
-	return cp
-}
-
-// childVarSlice returns the cumulative set of variables introduced by child
-// and every plan in its transitive subtree. Returns nil when child is nil.
-//
-// Several IR operators (Expand, OptionalExpand, VarLengthExpand) report only
-// the variables they themselves introduce in [LogicalPlan.Vars], not their
-// child's vars — so a non-recursive `child.Vars()` misses leading-bound
-// variables (e.g. the node bound by the lowest NodeByLabelScan beneath a
-// chain of Expands). [collectAllVars] descends the whole subtree, deduping.
-func childVarSlice(child LogicalPlan) []string {
-	if child == nil {
-		return nil
-	}
-	return collectAllVars(child)
-}
-
-// collectAllVars returns the deduplicated union of [LogicalPlan.Vars] across
-// plan and every plan in its transitive [LogicalPlan.Children] subtree.
-//
-// This is the correct seed for "what does the outer scope bind" reasoning
-// (shared-variable detection in OPTIONAL MATCH and multi-pattern MATCH).
-// Order preserves first-seen position to keep diagnostic output stable.
-func collectAllVars(plan LogicalPlan) []string {
-	if plan == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	var walk func(p LogicalPlan)
-	walk = func(p LogicalPlan) {
-		if p == nil {
-			return
-		}
-		for _, v := range p.Vars() {
-			if v == "" {
-				continue
-			}
-			if _, ok := seen[v]; !ok {
-				seen[v] = struct{}{}
-				out = append(out, v)
-			}
-		}
-		for _, c := range p.Children() {
-			walk(c)
-		}
-	}
-	walk(plan)
-	return out
 }
 
 // matchPattern translates a MATCH Pattern (comma-separated path list) into a
@@ -656,22 +585,20 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 	}
 
 	var plan LogicalPlan
-	boundVars := map[string]struct{}{}
+	var boundVars nameView
 	if child != nil {
 		plan = child
-		// Use the scope-aware live-output set rather than collectAllVars:
+		// Use the variables in scope rather than every variable of the plan:
 		// after a Projection (WITH a, r) the upstream-only variables (e.g.
 		// `b`) are no longer in scope at this point, so the rebinding
 		// equality (`b = __anon_0_to_b`) must NOT fire. Without this fix
 		// the Selection evaluates Variable{b} against a row whose schema
 		// has no `b`, yielding NULL, and the rebinding always rejects —
 		// closing the entire second MATCH.
-		for v := range liveOutputVars(child) {
-			boundVars[v] = struct{}{}
-		}
+		boundVars = t.facts(child).live.layer()
 	}
 	defer t.enterClause(pat, child)()
-	pure := pureBoundRelPath(pat, child)
+	pure := t.pureBoundRelPath(pat, child)
 	if pure >= 0 {
 		// The path is planned as nothing, so no hop of it checks the others:
 		// record its relationship first and every other path checks it.
@@ -679,6 +606,9 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 	}
 
 	for i, pp := range pat.Paths {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		// Detect whether this path's leading node variable (or, for a
 		// shortest-path binding, its trailing endpoint) is already bound by
 		// the cumulative plan. When it is, build the path with an Argument leaf
@@ -688,13 +618,13 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 
 		if plan == nil {
 			// First path with no preceding child: build as a standalone subtree.
-			p, err := t.matchPathPattern(pp, optional, "", copyVarSet(boundVars))
+			p, err := t.matchPathPattern(pp, optional, "", boundVars)
 			if err != nil {
 				return nil, err
 			}
 			plan = p
 			for _, v := range pathPatternVars(pp) {
-				boundVars[v] = struct{}{}
+				boundVars = boundVars.with(v)
 			}
 			t.recordClauseRels(pp)
 			continue
@@ -707,7 +637,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		// every binding the pattern names.
 		if i == pure {
 			for _, v := range pathPatternVars(pp) {
-				boundVars[v] = struct{}{}
+				boundVars = boundVars.with(v)
 			}
 			continue
 		}
@@ -717,21 +647,21 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 			// shared tag. The CorrelatedApply node uses the same tag so the
 			// physical builder can route the same exec.Argument instance.
 			tag := nextArgTag()
-			innerPlan, err := t.matchPathPatternWithArg(pp, optional, leadVar, tag, copyVarSet(boundVars))
+			innerPlan, err := t.matchPathPatternWithArg(pp, optional, leadVar, tag, boundVars)
 			if err != nil {
 				return nil, err
 			}
 			plan = NewCorrelatedApplyWithTag(plan, innerPlan, tag)
 		} else {
 			// No shared variable — fall back to plain Apply (Cartesian product).
-			p, err := t.matchPathPattern(pp, optional, "", copyVarSet(boundVars))
+			p, err := t.matchPathPattern(pp, optional, "", boundVars)
 			if err != nil {
 				return nil, err
 			}
 			plan = t.joinPath(plan, p, pp, boundVars)
 		}
 		for _, v := range pathPatternVars(pp) {
-			boundVars[v] = struct{}{}
+			boundVars = boundVars.with(v)
 		}
 		t.recordClauseRels(pp)
 	}
@@ -747,7 +677,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 // here (openCypher 9, MATCH; rmp #2921).
 func (t *translator) enterClause(pat *ast.Pattern, child LogicalPlan) (leave func()) {
 	prevOuter, prevClause := t.outerBoundRels, t.clauseRels
-	t.outerBoundRels, t.clauseRels = reusedOuterRels(liveRelVars(child), pat), nil
+	t.outerBoundRels, t.clauseRels = reusedOuterRels(t.facts(child).rels, pat), nameView{}
 	return func() { t.outerBoundRels, t.clauseRels = prevOuter, prevClause }
 }
 
@@ -760,11 +690,11 @@ func (t *translator) enterClause(pat *ast.Pattern, child LogicalPlan) (leave fun
 //     onto the combined row, where that variable resolves;
 //   - the relationships of pp must differ from those of the clause's earlier
 //     paths ([Apply.Disjoint], rmp #3778).
-func (t *translator) joinPath(plan, body LogicalPlan, pp *ast.PathPattern, bound map[string]struct{}) LogicalPlan {
+func (t *translator) joinPath(plan, body LogicalPlan, pp *ast.PathPattern, bound nameView) LogicalPlan {
 	body, hoisted := peelOuterDestRebinding(body, bound)
 	apply := NewApply(plan, body)
-	if rels := pathRelVars(pp); len(rels) > 0 && len(t.clauseRels) > 0 {
-		apply.Disjoint = &RelDisjoint{Outer: slices.Clone(t.clauseRels), Inner: rels}
+	if rels := pathRelVars(pp); len(rels) > 0 && !t.clauseRels.empty() {
+		apply.Disjoint = &RelDisjoint{Outer: t.clauseRels.slice(), Inner: rels}
 	}
 	var out LogicalPlan = apply
 	for _, sel := range hoisted {
@@ -777,9 +707,9 @@ func (t *translator) joinPath(plan, body LogicalPlan, pp *ast.PathPattern, bound
 // bound before the MATCH clause whose pattern is pat — that pat names as a
 // relationship variable again. Those, and only those, take part in the
 // relationship uniqueness of pat (rmp #2921).
-func reusedOuterRels(outer map[string]struct{}, pat *ast.Pattern) map[string]struct{} {
+func reusedOuterRels(outer nameView, pat *ast.Pattern) map[string]struct{} {
 	out := map[string]struct{}{}
-	if len(outer) == 0 || pat == nil {
+	if outer.empty() || pat == nil {
 		return out
 	}
 	for _, pp := range pat.Paths {
@@ -788,7 +718,7 @@ func reusedOuterRels(outer map[string]struct{}, pat *ast.Pattern) map[string]str
 		}
 		for el := pp.Head; el != nil; el = el.Next {
 			if rp := el.Relationship; rp != nil && rp.Variable != nil {
-				if _, bound := outer[*rp.Variable]; bound {
+				if outer.has(*rp.Variable) {
 					out[*rp.Variable] = struct{}{}
 				}
 			}
@@ -800,7 +730,9 @@ func reusedOuterRels(outer map[string]struct{}, pat *ast.Pattern) map[string]str
 // recordClauseRels adds the relationship variables of pp to the relationships the
 // clause's later paths must differ from.
 func (t *translator) recordClauseRels(pp *ast.PathPattern) {
-	t.clauseRels = append(t.clauseRels, pathRelVars(pp)...)
+	for _, v := range pathRelVars(pp) {
+		t.clauseRels = t.clauseRels.with(v)
+	}
 }
 
 // pathRelVars returns the relationship variables of pp, in pattern order. A
@@ -942,16 +874,16 @@ func leadingNodeVar(pp *ast.PathPattern) string {
 // endpoint is bound (`MATCH (a) MATCH p = shortestPath((b)-[*]-(a))`) that
 // endpoint carries the correlation instead (rmp #3322). Any other path pattern
 // correlates through its leading node only.
-func correlationVar(pp *ast.PathPattern, bound map[string]struct{}) (string, bool) {
+func correlationVar(pp *ast.PathPattern, bound nameView) (string, bool) {
 	lead := leadingNodeVar(pp)
-	if _, ok := bound[lead]; ok {
+	if bound.has(lead) {
 		return lead, true
 	}
 	if pp == nil || pp.Shortest == ast.ShortestNone || pp.Head == nil || pp.Head.Next == nil {
 		return lead, false
 	}
 	if to := pp.Head.Next.Node; to != nil && to.Variable != nil {
-		if _, ok := bound[*to.Variable]; ok {
+		if bound.has(*to.Variable) {
 			return *to.Variable, true
 		}
 	}
@@ -962,11 +894,11 @@ func correlationVar(pp *ast.PathPattern, bound map[string]struct{}) (string, boo
 // because child already binds it ([isPureBoundRelPath]), or -1. At most one path
 // is skipped: two of them must bind different relationships, and only a planned
 // hop checks that (rmp #3778).
-func pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
+func (t *translator) pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
 	if child == nil {
 		return -1
 	}
-	vars := outputVarSet(child)
+	vars := t.facts(child).vars
 	for i, pp := range pat.Paths {
 		if isPureBoundRelPath(pp, vars) {
 			return i
@@ -1002,7 +934,7 @@ func pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
 //     carries an inline type/property predicate,
 //   - any node has inline labels, properties, or a non-anonymous
 //     variable.
-func isPureBoundRelPath(pp *ast.PathPattern, outputVars map[string]struct{}) bool {
+func isPureBoundRelPath(pp *ast.PathPattern, outputVars nameView) bool {
 	if pp == nil || pp.Head == nil {
 		return false
 	}
@@ -1026,7 +958,7 @@ func isPureBoundRelPath(pp *ast.PathPattern, outputVars map[string]struct{}) boo
 			if el.Relationship.Variable == nil {
 				return false
 			}
-			if _, ok := outputVars[*el.Relationship.Variable]; !ok {
+			if !outputVars.has(*el.Relationship.Variable) {
 				return false
 			}
 			if el.Relationship.Range != nil {
@@ -1039,263 +971,6 @@ func isPureBoundRelPath(pp *ast.PathPattern, outputVars map[string]struct{}) boo
 		}
 	}
 	return sawBoundRel
-}
-
-// liveOutputVars returns the variables that are actually in scope at the
-// top of plan, respecting Projection / EagerAggregation scoping. The
-// physical layer's post-projection schema reset deletes upstream-only
-// variables; the IR layer must mirror that pruning when deciding whether
-// a subsequent MATCH should treat a variable as bound (and emit a
-// destination- or relationship-rebinding equality Selection).
-//
-// Walker semantics:
-//   - Projection / EagerAggregation: stop and return the projected names
-//     (the operator's own Vars()). Upstream variables NOT among them are
-//     no longer in scope.
-//   - Passthrough operators (Selection, Sort, Top, Limit, Distinct,
-//     NamedPath, Eager, ProduceResults): descend to child. The operator
-//     adds no new bindings of its own beyond what child provides.
-//   - Subquery-filter operators (SemiApply, AntiSemiApply): return the
-//     OUTER side's live outputs only. Their Children() is
-//     {Outer, Inner}, but their own Vars() is documented as
-//     "only outer variables are visible downstream" (see
-//     [SemiApply.Vars] / [AntiSemiApply.Vars]), and openCypher agrees:
-//     CIP2015-05-13-EXISTS states that "any variables introduced in an
-//     <ExistentialSubquery> are not available outside the subquery
-//     context". Walking Inner would leak the subquery's private
-//     bindings into the enclosing scope.
-//   - RollUpApply: the OUTER side's live outputs plus CollectVar, which
-//     mirrors [RollUpApply.Vars] — the pattern-comprehension list is
-//     visible downstream, the Inner pattern's own variables are not.
-//   - Foreach: the OUTER side's live outputs only, mirroring
-//     [Foreach.Vars] ("FOREACH introduces no variable visible after it").
-//     The loop variable and everything the body binds are scoped to the
-//     body: foreachClause builds Inner as
-//     Argument <- Unwind(expr AS loopVar) <- body updating clauses.
-//   - Producers (Scan, Expand, OptionalExpand, VarLengthExpand, Argument,
-//     Apply, CorrelatedApply, OptionalApply, Unwind, ProcedureCall, …):
-//     return the union of self.Vars() and any in-scope child output
-//     (because these operators APPEND their own bindings to the
-//     upstream row layout).
-//
-// THE INVARIANT, for whoever adds the next operator: the default branch
-// computes self.Vars() ∪ ⋃ liveOutputVars(child), which is correct ONLY for
-// operators that forward EVERY child's bindings downstream. Any operator whose
-// Vars() drops a child needs its own arm here. That property is enforced
-// mechanically, not by review — see TestLiveOutputVarsCoversEveryOperator in
-// live_output_vars_scope_test.go, which enumerates every LogicalPlan
-// implementation in this package and fails when a new one appears
-// unclassified.
-func liveOutputVars(plan LogicalPlan) map[string]struct{} { // case-per-operator dispatch
-	if plan == nil {
-		return nil
-	}
-	out := map[string]struct{}{}
-	switch p := plan.(type) {
-	case *Projection:
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
-			}
-		}
-		return out
-	case *EagerAggregation:
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
-			}
-		}
-		return out
-	case *SemiApply:
-		// Outer only — the Inner side's bindings are private to the
-		// subquery. Without this case the default branch below walks
-		// Children(), which includes Inner.
-		return liveOutputVars(p.Outer)
-	case *AntiSemiApply:
-		return liveOutputVars(p.Outer)
-	case *RollUpApply:
-		out = liveOutputVars(p.Outer)
-		if out == nil {
-			out = map[string]struct{}{}
-		}
-		if p.CollectVar != "" {
-			out[p.CollectVar] = struct{}{}
-		}
-		return out
-	case *Foreach:
-		// Outer only. Foreach.Vars() is Outer.Vars(): the loop variable and
-		// the body's bindings are scoped to the body and are not visible
-		// after the FOREACH.
-		return liveOutputVars(p.Outer)
-	case *CallSubquery:
-		// The outer side's live outputs and the returned columns. The body's
-		// own bindings are private to it (rmp #2046).
-		out = liveOutputVars(p.Outer)
-		if out == nil {
-			out = map[string]struct{}{}
-		}
-		for _, c := range p.Columns {
-			out[c] = struct{}{}
-		}
-		return out
-	case *Selection, *Sort, *Top, *Limit, *Distinct, *Skip, *NamedPath, *Eager, *ProduceResults:
-		for _, c := range plan.Children() {
-			for k := range liveOutputVars(c) {
-				out[k] = struct{}{}
-			}
-		}
-		return out
-	default:
-		// Producer / appender: union of self Vars() and child live outputs.
-		for _, v := range plan.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
-			}
-		}
-		for _, c := range plan.Children() {
-			for k := range liveOutputVars(c) {
-				out[k] = struct{}{}
-			}
-		}
-		return out
-	}
-}
-
-// liveOutputVarSlice returns the variables in scope at the top of plan as a
-// slice, in a DETERMINISTIC order, for callers that must build an [Argument]
-// rather than test membership.
-//
-// It is the intersection of [collectAllVars] (which fixes the order:
-// first-seen in a pre-order walk) with [liveOutputVars] (which fixes the
-// membership: scope-accurate). Deriving membership from the existing walker
-// rather than duplicating its operator switch is deliberate — a second copy
-// would silently diverge the first time an operator is added to only one of
-// them. The intersection is exactly liveOutputVars, because that walker only
-// ever returns names some node in the subtree reports from Vars(), and
-// collectAllVars unions precisely those.
-//
-// Order matters because the slice becomes [Argument.Variables], which
-// [Explain] renders and the plan-stability tests compare; a map iteration
-// order would make the rendered plan differ run to run.
-//
-// The intersection is only equal to liveOutputVars while every name an arm
-// emits also appears in some node's Vars() within the subtree. That holds
-// today, but it is not structural: the [RollUpApply] arm is the one that emits
-// a name (CollectVar) DIRECTLY rather than via an operator's Vars(), and it is
-// safe purely because CollectVar happens to be in [RollUpApply.Vars] too. An
-// arm added later that emits a name with no matching Vars() entry would make
-// the intersection silently NARROWER than the scope — reintroducing the
-// too-narrow failure this helper exists to prevent.
-//
-// Rather than only detect that, the loop below repairs it: any live name the
-// ordered walk did not supply is appended in sorted order. The check is exact
-// and free — out is a deduplicated subset of live, so len(out) < len(live) iff
-// some live name was missing — and sorting keeps the result deterministic.
-// Repairing rather than panicking is deliberate: this runs on the plan-build
-// path, and a narrowed correlation set is a silent wrong answer. Note the
-// repair does NOT widen the scope: appending the unreachable names makes the
-// result exactly liveOutputVars, which is the scope set, never the wider
-// collectAllVars set whose use here was the defect in the first place.
-func liveOutputVarSlice(plan LogicalPlan) []string {
-	if plan == nil {
-		return nil
-	}
-	live := liveOutputVars(plan)
-	if len(live) == 0 {
-		return nil
-	}
-	ordered := collectAllVars(plan)
-	out := make([]string, 0, len(live))
-	for _, v := range ordered {
-		if _, ok := live[v]; ok {
-			out = append(out, v)
-		}
-	}
-	if len(out) == len(live) {
-		return out
-	}
-	// Some live name was not reachable through collectAllVars. Recover the
-	// remainder deterministically so the scope can never be narrowed.
-	seen := make(map[string]struct{}, len(out))
-	for _, v := range out {
-		seen[v] = struct{}{}
-	}
-	missing := make([]string, 0, len(live)-len(out))
-	for v := range live {
-		if _, ok := seen[v]; !ok {
-			missing = append(missing, v)
-		}
-	}
-	slices.Sort(missing)
-	return append(out, missing...)
-}
-
-// liveRelVars returns the set of relationship-variable names in scope
-// at the top of plan, by walking the same scopes as [liveOutputVars]
-// but only collecting RelVars from Expand-family operators. Used by
-// VLE construction to populate ExcludedRelVars without dragging node
-// or path variables into the exclusion list.
-func liveRelVars(plan LogicalPlan) map[string]struct{} {
-	out := map[string]struct{}{}
-	if plan == nil {
-		return out
-	}
-	switch p := plan.(type) {
-	case *Projection:
-		// After projection only the projected names remain. We cannot
-		// know which projected name was a rel variable without
-		// schema-type info, so conservatively descend into the child
-		// for rel vars and intersect with the projection's output set.
-		live := map[string]struct{}{}
-		for _, v := range p.Vars() {
-			if v != "" {
-				live[v] = struct{}{}
-			}
-		}
-		for _, c := range plan.Children() {
-			for r := range liveRelVars(c) {
-				if _, ok := live[r]; ok {
-					out[r] = struct{}{}
-				}
-			}
-		}
-		return out
-	case *EagerAggregation:
-		live := map[string]struct{}{}
-		for _, v := range p.Vars() {
-			if v != "" {
-				live[v] = struct{}{}
-			}
-		}
-		for _, c := range plan.Children() {
-			for r := range liveRelVars(c) {
-				if _, ok := live[r]; ok {
-					out[r] = struct{}{}
-				}
-			}
-		}
-		return out
-	}
-	switch n := plan.(type) {
-	case *Expand:
-		if n.RelVar != "" {
-			out[n.RelVar] = struct{}{}
-		}
-	case *OptionalExpand:
-		if n.RelVar != "" {
-			out[n.RelVar] = struct{}{}
-		}
-	case *VarLengthExpand:
-		if n.RelVar != "" {
-			out[n.RelVar] = struct{}{}
-		}
-	}
-	for _, c := range plan.Children() {
-		for r := range liveRelVars(c) {
-			out[r] = struct{}{}
-		}
-	}
-	return out
 }
 
 // lastSyntheticToFor walks plan top-down looking for an Expand-family
@@ -1335,8 +1010,32 @@ func lastSyntheticToFor(plan LogicalPlan, toVar string) string {
 	return toVar
 }
 
-// appendHopSiblings appends to siblings the relationship variables a hop just
-// translated into plan binds, for the cyphermorphism guard of the hops after it.
+// hopRels holds the relationship variables the next hop of a path must differ from.
+type hopRels struct {
+	// siblings are those of the path's hops and, when the path reads the outer row's
+	// columns, those of the clause's earlier paths: [Expand.SiblingRelVars].
+	siblings nameView
+	// excluded are those in scope of the path, those of the clause and those of
+	// earlier clauses the pattern names again: [VarLengthExpand.ExcludedRelVars].
+	excluded nameView
+	// scope is the part of excluded taken from the plan so far.
+	scope nameView
+}
+
+// hopRels returns the state before the first hop of a path that starts at plan.
+func (t *translator) hopRels(plan LogicalPlan, siblings nameView) hopRels {
+	h := hopRels{siblings: siblings, excluded: t.clauseRels, scope: t.facts(plan).rels}
+	for _, v := range h.scope.slice() {
+		h.excluded = h.excluded.with(v)
+	}
+	for _, v := range slices.Sorted(maps.Keys(t.outerBoundRels)) {
+		h.excluded = h.excluded.with(v)
+	}
+	return h
+}
+
+// addHop adds to h the relationship variables a hop just translated into plan
+// binds, for the cyphermorphism guard of the hops after it.
 // That is the hop's own variable and, when that variable was already bound
 // (`WITH r MATCH (a)-[r]->(b)<-[:R]-(a)`, or `WITH [r1, r2] AS rs MATCH
 // (a)-[rs*]->(b)<-[:R]-(c)`), also the synthetic `__anon_N_rel_<var>` column the
@@ -1345,8 +1044,13 @@ func lastSyntheticToFor(plan LogicalPlan, toVar string) string {
 // the outer name resolves to no column, so without the synthetic name a later
 // hop could re-use the relationship the bound hop matched — for a fixed hop
 // (rmp #2909) as for a variable-length one (rmp #2904).
-func appendHopSiblings(siblings []string, plan LogicalPlan, rp *ast.RelationshipPattern) []string {
-	siblings = append(siblings, *rp.Variable)
+func (t *translator) addHop(h hopRels, plan LogicalPlan, rp *ast.RelationshipPattern) hopRels {
+	scope := t.facts(plan).rels
+	for _, v := range scope.since(h.scope) {
+		h.excluded = h.excluded.with(v)
+	}
+	h.scope = scope
+	h.siblings = h.siblings.with(*rp.Variable)
 	suffix := "_rel_" + *rp.Variable
 	for cur := plan; cur != nil; {
 		relVar := ""
@@ -1362,26 +1066,11 @@ func appendHopSiblings(siblings []string, plan LogicalPlan, rp *ast.Relationship
 			relVar = n.RelVar
 		}
 		if relVar != *rp.Variable && strings.HasSuffix(relVar, suffix) {
-			siblings = append(siblings, relVar)
+			h.siblings = h.siblings.with(relVar)
 		}
-		return siblings
+		return h
 	}
-	return siblings
-}
-
-// outputVarSet returns the variables exposed by plan as a set.
-func outputVarSet(plan LogicalPlan) map[string]struct{} {
-	if plan == nil {
-		return nil
-	}
-	vs := plan.Vars()
-	out := make(map[string]struct{}, len(vs))
-	for _, v := range vs {
-		if v != "" {
-			out[v] = struct{}{}
-		}
-	}
-	return out
+	return h
 }
 
 // pathPatternVars collects all named node and relationship variables appearing
@@ -1418,13 +1107,12 @@ func pathPatternVars(pp *ast.PathPattern) []string {
 // destination variable in boundVars, the step is wrapped in a Selection that
 // equates the freshly bound value with the previously bound one — turning the
 // destination into an implicit join key rather than a redefinition.
-func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, sharedLeadVar string, boundVars map[string]struct{}) (LogicalPlan, error) {
+func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, sharedLeadVar string, boundVars nameView) (LogicalPlan, error) {
 	if pp == nil || pp.Head == nil {
 		return nil, nil
 	}
-	if boundVars == nil {
-		boundVars = map[string]struct{}{}
-	}
+	// The path binds its own names over the scope it opens in.
+	boundVars = boundVars.layer()
 
 	// A named shortestPath()/allShortestPaths() binding is translated to a
 	// dedicated ShortestPath node rather than the ordinary scan/expand chain
@@ -1446,7 +1134,7 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 		}
 		plan = t.matchNodeScan(el.Node)
 		if el.Node.Variable != nil {
-			boundVars[*el.Node.Variable] = struct{}{}
+			boundVars = boundVars.with(*el.Node.Variable)
 			prevNodeVar = *el.Node.Variable
 		}
 	}
@@ -1465,9 +1153,12 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 	// The relationships of the clause's preceding paths are not siblings here:
 	// this subtree is one arm of a plain Apply and does not see their columns.
 	// [translator.joinPath] checks them above the Apply.
-	var siblingRels []string
+	hops := t.hopRels(plan, nameView{})
 	el = el.Next
 	for el != nil {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		if el.Relationship != nil && el.Node != nil {
 			if el.Node.Variable == nil {
 				synth := t.freshAnonVar()
@@ -1477,11 +1168,8 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 				synth := t.freshAnonVar()
 				el.Relationship.Variable = &synth
 			}
-			nodeAlreadyBound := false
-			if _, ab := boundVars[*el.Node.Variable]; ab {
-				nodeAlreadyBound = true
-			}
-			plan = t.matchExpandStepBoundWithFromSiblings(el.Relationship, el.Node, plan, optional, boundVars, prevNodeVar, siblingRels)
+			nodeAlreadyBound := boundVars.has(*el.Node.Variable)
+			plan = t.matchExpandStepBoundWithFromSiblings(el.Relationship, el.Node, plan, optional, boundVars, prevNodeVar, hops)
 			next := *el.Node.Variable
 			if nodeAlreadyBound {
 				// destRebinding fired: the Expand emitted a synthetic
@@ -1495,9 +1183,8 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 				next = lastSyntheticToFor(plan, *el.Node.Variable)
 			}
 			prevNodeVar = next
-			boundVars[*el.Node.Variable] = struct{}{}
-			boundVars[*el.Relationship.Variable] = struct{}{}
-			siblingRels = appendHopSiblings(siblingRels, plan, el.Relationship)
+			boundVars = boundVars.with(*el.Node.Variable).with(*el.Relationship.Variable)
+			hops = t.addHop(hops, plan, el.Relationship)
 		}
 		el = el.Next
 	}
@@ -1517,13 +1204,12 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 // since the outer row only guarantees a value of the right NodeID — not a
 // matching label or property. They are emitted as Selection operators on top
 // of the Argument leaf.
-func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars map[string]struct{}) (LogicalPlan, error) {
+func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars nameView) (LogicalPlan, error) {
 	if pp == nil || pp.Head == nil {
 		return nil, nil
 	}
-	if boundVars == nil {
-		boundVars = map[string]struct{}{}
-	}
+	// The path binds its own names over the scope it opens in.
+	boundVars = boundVars.layer()
 
 	// A named shortestPath()/allShortestPaths() binding whose leading endpoint
 	// is shared with outer scope: translate to a ShortestPath node with an
@@ -1538,7 +1224,7 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	}
 
 	var plan LogicalPlan = NewArgumentWithTag([]string{sharedLeadVar}, argTag)
-	boundVars[sharedLeadVar] = struct{}{}
+	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar
 
 	// Enforce any label/property constraints declared on the leading node.
@@ -1568,9 +1254,12 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	// The relationships of the clause's preceding paths are siblings of every
 	// hop: this subtree shares the outer row's columns (openCypher 9,
 	// Uniqueness).
-	siblingRels := slices.Clone(t.clauseRels)
+	hops := t.hopRels(plan, t.clauseRels)
 	el = el.Next
 	for el != nil {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		if el.Relationship != nil && el.Node != nil {
 			if el.Node.Variable == nil {
 				synth := t.freshAnonVar()
@@ -1580,11 +1269,8 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 				synth := t.freshAnonVar()
 				el.Relationship.Variable = &synth
 			}
-			nodeAlreadyBound := false
-			if _, ab := boundVars[*el.Node.Variable]; ab {
-				nodeAlreadyBound = true
-			}
-			plan = t.matchExpandStepBoundWithFromSiblings(el.Relationship, el.Node, plan, optional, boundVars, prevNodeVar, siblingRels)
+			nodeAlreadyBound := boundVars.has(*el.Node.Variable)
+			plan = t.matchExpandStepBoundWithFromSiblings(el.Relationship, el.Node, plan, optional, boundVars, prevNodeVar, hops)
 			next := *el.Node.Variable
 			if nodeAlreadyBound {
 				// destRebinding fired: the Expand emitted a synthetic
@@ -1598,9 +1284,8 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 				next = lastSyntheticToFor(plan, *el.Node.Variable)
 			}
 			prevNodeVar = next
-			boundVars[*el.Node.Variable] = struct{}{}
-			boundVars[*el.Relationship.Variable] = struct{}{}
-			siblingRels = appendHopSiblings(siblingRels, plan, el.Relationship)
+			boundVars = boundVars.with(*el.Node.Variable).with(*el.Relationship.Variable)
+			hops = t.addHop(hops, plan, el.Relationship)
 		}
 		el = el.Next
 	}
@@ -1625,7 +1310,7 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 // otherwise scanned and cross-joined. Inline label/property predicates on
 // either endpoint are enforced as Selections so the operator only searches
 // between matching anchors.
-func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars map[string]struct{}) (LogicalPlan, error) {
+func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, sharedLeadVar string, argTag uint32, boundVars nameView) (LogicalPlan, error) {
 	from := pp.Head.Node
 	if from == nil || pp.Head.Next == nil || pp.Head.Next.Relationship == nil || pp.Head.Next.Node == nil {
 		return nil, fmt.Errorf("ir: shortestPath inner pattern is not a single relationship between two nodes")
@@ -1660,29 +1345,28 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	if sharedLeadVar != "" {
 		// Endpoint shared with outer scope: re-emit the outer row.
 		child = NewArgumentWithTag([]string{sharedLeadVar}, argTag)
-		boundVars[sharedLeadVar] = struct{}{}
+		boundVars = boundVars.with(sharedLeadVar)
 		if len(first.Labels) > 0 {
 			child = t.matchApplyNodeLabels(first, firstVar, child)
 		}
 		if first.Properties != nil {
 			child = buildPropertySelection(firstVar, first.Properties, child)
 		}
-	} else if _, bound := boundVars[firstVar]; bound {
+	} else if boundVars.has(firstVar) {
 		// Already bound by the cumulative plan but not the shared lead (e.g. a
 		// second path in the same MATCH). An Argument leaf with no tag re-emits
 		// it; the matchPattern driver wraps us in Apply/CorrelatedApply.
 		child = NewArgument([]string{firstVar})
 	} else {
 		child = t.matchNodeScan(first)
-		boundVars[firstVar] = struct{}{}
+		boundVars = boundVars.with(firstVar)
 	}
 
 	// Bind the other endpoint. When already in scope it travels on the row;
 	// otherwise scan it and cross-join (Apply) so both columns are present.
-	if _, bound := boundVars[secondVar]; !bound {
+	if !boundVars.has(secondVar) {
 		secondScan := t.matchNodeScan(second)
 		child = NewApply(child, secondScan)
-		boundVars[secondVar] = struct{}{}
 	} else {
 		// Re-enforce inline label/property predicates on the bound endpoint.
 		if len(second.Labels) > 0 {
@@ -1792,12 +1476,12 @@ func (t *translator) matchNodeScan(np *ast.NodePattern) LogicalPlan {
 // pattern) into the resulting Expand's SiblingRelVars field — the
 // physical builder uses that list to enforce relationship-isomorphism
 // (cyphermorphism) per openCypher 9 §3.2.2.
-func (t *translator) matchExpandStepBoundWithFromSiblings(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, optional bool, boundVars map[string]struct{}, fromVar string, siblings []string) LogicalPlan {
-	plan := t.matchExpandStepBoundWithFrom(rp, to, child, optional, boundVars, fromVar)
+func (t *translator) matchExpandStepBoundWithFromSiblings(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, optional bool, boundVars nameView, fromVar string, hops hopRels) LogicalPlan {
+	plan := t.matchExpandStepBoundWithFrom(rp, to, child, optional, boundVars, fromVar, hops.excluded)
 	// Walk down through any Selection wrappers (label / property / equality
 	// filters added by matchExpandStepBoundWithFrom) to find the underlying
 	// Expand and stamp the sibling list on it.
-	stampSiblings(plan, siblings)
+	stampSiblings(plan, hops.siblings.slice())
 	return plan
 }
 
@@ -1809,9 +1493,9 @@ func stampSiblings(plan LogicalPlan, siblings []string) {
 		switch p := plan.(type) {
 		case *Expand:
 			if len(siblings) > 0 {
-				cp := make([]string, len(siblings))
-				copy(cp, siblings)
-				p.SiblingRelVars = cp
+				// Shared, not copied: the list of the next hop is this one and
+				// a name more, and nothing writes to it.
+				p.SiblingRelVars = siblings
 			}
 			return
 		case *Selection:
@@ -1826,8 +1510,7 @@ func stampSiblings(plan LogicalPlan, siblings []string) {
 // takes fromVar explicitly because relying on firstVar(child) is unreliable
 // once child is itself an Expand (whose Vars() lead with the RelVar, often
 // the empty string for anonymous relationships).
-func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, optional bool, boundVars map[string]struct{}, fromVar string) LogicalPlan {
-
+func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, optional bool, boundVars nameView, fromVar string, excluded nameView) LogicalPlan {
 	relVar := ""
 	if rp.Variable != nil {
 		relVar = *rp.Variable
@@ -1842,11 +1525,9 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 	// synthetic variable and equate it with the existing toVar via Selection.
 	destRebinding := false
 	syntheticTo := ""
-	if toVar != "" && boundVars != nil {
-		if _, ok := boundVars[toVar]; ok {
-			destRebinding = true
-			syntheticTo = t.freshAnonVar() + "_to_" + toVar
-		}
+	if boundVars.has(toVar) {
+		destRebinding = true
+		syntheticTo = t.freshAnonVar() + "_to_" + toVar
 	}
 
 	// Detect relationship rebinding: when relVar is already bound (e.g.
@@ -1856,11 +1537,9 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 	// relationship binding with a fresh one, breaking With7 [1].
 	relRebinding := false
 	syntheticRel := ""
-	if relVar != "" && boundVars != nil {
-		if _, ok := boundVars[relVar]; ok {
-			relRebinding = true
-			syntheticRel = t.freshAnonVar() + "_rel_" + relVar
-		}
+	if boundVars.has(relVar) {
+		relRebinding = true
+		syntheticRel = t.freshAnonVar() + "_rel_" + relVar
 	}
 
 	dir := relDirection(rp.Direction)
@@ -1900,38 +1579,24 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 			maxDepth = int(*rp.Range.Max)
 		}
 		vle := NewVarLengthExpand(fromVar, expandRel, relTypes, dir, expandTo, minDepth, maxDepth, child)
-		// Collect bound relationship variables in scope at the top of
-		// the child plan PLUS outer-scope rels snapshotted by
-		// matchPattern at entry. These are foreign rels (from earlier
-		// MATCHes or pattern hops) whose bound edges must NOT be reused
-		// inside this VLE step, per the openCypher no-repeated-
-		// relationships rule across distinct rel patterns within the
-		// same MATCH (Match4 [7], Match5 [27]). The filter is rel-only
-		// (via [liveRelVars]) so node and path variables never leak
+		// The relationships in scope — of the pattern's earlier hops, of the
+		// clause's preceding paths, and of earlier clauses where the pattern names
+		// them again — whose bound edges must NOT be reused inside this VLE step,
+		// per the openCypher no-repeated-relationships rule across distinct rel
+		// patterns within the same MATCH (Match4 [7], Match5 [27]). They are rel
+		// variables only ([planFacts.rels]) so node and path variables never leak
 		// into the excluded-edges bitset at exec time.
-		seenEx := map[string]struct{}{}
-		addExclude := func(v string) {
-			if v == "" || v == expandRel || v == relVar {
-				return
-			}
-			if _, ok := seenEx[v]; ok {
-				return
-			}
-			seenEx[v] = struct{}{}
-			vle.ExcludedRelVars = append(vle.ExcludedRelVars, v)
-		}
-		for v := range liveRelVars(child) {
-			addExclude(v)
-		}
-		for v := range t.outerBoundRels {
-			addExclude(v)
-		}
-		// The relationships of the clause's preceding paths. In a correlated
-		// path their names resolve to the outer row's columns; in an arm of a
-		// plain Apply they resolve to none and are dropped by the builder, and
-		// [Apply.Disjoint] holds the check instead.
-		for _, v := range t.clauseRels {
-			addExclude(v)
+		//
+		// In a correlated path the names of the preceding paths resolve to the
+		// outer row's columns; in an arm of a plain Apply they resolve to none and
+		// are dropped by the builder, and [Apply.Disjoint] holds the check instead.
+		//
+		// Shared, not copied, unless the hop's own variable is among them.
+		vle.ExcludedRelVars = excluded.slice()
+		if excluded.has(expandRel) || excluded.has(relVar) {
+			vle.ExcludedRelVars = slices.DeleteFunc(slices.Clone(vle.ExcludedRelVars), func(v string) bool {
+				return v == expandRel || v == relVar
+			})
 		}
 		var plan LogicalPlan = vle
 		// Inline property predicate on a variable-length relationship is

@@ -2,7 +2,8 @@ package cypher_test
 
 // deleted_entity_content_3797_test.go — rmp #3797: properties(), keys() and
 // labels() of an entity the statement has deleted raise EntityNotFound:
-// DeletedEntityAccess, as a property read does (TCK Return2 [15] to [17]).
+// DeletedEntityAccess, as a property read does (TCK Return2 [15] to [17]). So do a
+// subscript and a map projection of it (rmp #3811).
 //
 // Layer: short.
 
@@ -18,8 +19,8 @@ import (
 func TestDeletedEntityContent_3797(t *testing.T) {
 	testfw.Begin(t)
 	const setup = "CREATE (:A {id: 1})-[:R {num: 7}]->(:B {id: 2}), (:Lone {id: 3})"
-	node := []string{"properties(x)", "keys(x)", "size(keys(x))", "labels(x)"}
-	rel := node[:3]
+	node := []string{"properties(x)", "keys(x)", "size(keys(x))", "x['id']", "x[toLower('NUM')]", "x {.id}", "x {.*}", "x {k: 1, .num}", "labels(x)"}
+	rel := node[:len(node)-1]
 	for _, c := range []struct {
 		name, stmt string
 		reads      []string

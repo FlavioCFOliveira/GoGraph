@@ -65,8 +65,8 @@ import (
 type readSet struct {
 	props    map[string]struct{}
 	labels   map[string]struct{}
-	nodes    [][]string // one entry per node read: the labels it requires (empty: any node)
-	rels     [][]string // one entry per relationship read: the types it admits (empty: any type)
+	nodes    tokenLists // the labels each node read requires (empty: any node)
+	rels     tokenLists // the types each relationship read admits (empty: any type)
 	all      bool       // unknown read: conflicts with every write
 	anyProp  bool
 	anyLabel bool
@@ -77,8 +77,33 @@ type readSet struct {
 	entity bool
 }
 
+// tokenLists is a set of lists of labels or types. The lists a statement holds are
+// few however many patterns it has, and a conflict test compares every pair.
+type tokenLists struct {
+	lists [][]string
+	seen  map[string]struct{}
+}
+
+func (s *tokenLists) add(list []string) {
+	key := strings.Join(list, "\x00")
+	if _, dup := s.seen[key]; dup {
+		return
+	}
+	if s.seen == nil {
+		s.seen = map[string]struct{}{}
+	}
+	s.seen[key] = struct{}{}
+	s.lists = append(s.lists, list)
+}
+
+func (s *tokenLists) merge(o *tokenLists) {
+	for _, l := range o.lists {
+		s.add(l)
+	}
+}
+
 func (r *readSet) empty() bool {
-	return !r.all && !r.anyProp && !r.anyLabel && !r.entity && len(r.nodes) == 0 && len(r.rels) == 0 &&
+	return !r.all && !r.anyProp && !r.anyLabel && !r.entity && len(r.nodes.lists) == 0 && len(r.rels.lists) == 0 &&
 		len(r.props) == 0 && len(r.labels) == 0
 }
 
@@ -106,8 +131,8 @@ func (r *readSet) merge(o *readSet) {
 	r.anyProp = r.anyProp || o.anyProp
 	r.anyLabel = r.anyLabel || o.anyLabel
 	r.entity = r.entity || o.entity
-	r.nodes = append(r.nodes, o.nodes...)
-	r.rels = append(r.rels, o.rels...)
+	r.nodes.merge(&o.nodes)
+	r.rels.merge(&o.rels)
 	for k := range o.props {
 		r.addProp(k)
 	}
@@ -121,8 +146,8 @@ type writeSet struct {
 	props   map[string]struct{}
 	labels  map[string]struct{} // labels set or removed
 	targets map[string]struct{} // variables whose entity has a property or label written, or is deleted
-	nodes   [][]string          // one entry per created node: its labels
-	rels    []string            // one entry per created relationship: its type ("" when unknown)
+	nodes   tokenLists          // the labels of each created node
+	rels    map[string]struct{} // the types of the created relationships ("" when unknown)
 	all     bool                // unknown write: conflicts with every read
 	anyProp bool
 	deletes bool
@@ -132,8 +157,15 @@ type writeSet struct {
 }
 
 func (w *writeSet) empty() bool {
-	return !w.all && !w.anyProp && !w.deletes && len(w.nodes) == 0 && len(w.rels) == 0 &&
+	return !w.all && !w.anyProp && !w.deletes && len(w.nodes.lists) == 0 && len(w.rels) == 0 &&
 		len(w.props) == 0 && len(w.labels) == 0
+}
+
+func (w *writeSet) addRel(typ string) {
+	if w.rels == nil {
+		w.rels = map[string]struct{}{}
+	}
+	w.rels[typ] = struct{}{}
 }
 
 func (w *writeSet) addProp(key string) {
@@ -170,8 +202,10 @@ func (w *writeSet) merge(o *writeSet) {
 	w.anyProp = w.anyProp || o.anyProp
 	w.deletes = w.deletes || o.deletes
 	w.unknownTarget = w.unknownTarget || o.unknownTarget
-	w.nodes = append(w.nodes, o.nodes...)
-	w.rels = append(w.rels, o.rels...)
+	w.nodes.merge(&o.nodes)
+	for typ := range o.rels {
+		w.addRel(typ)
+	}
 	for k := range o.props {
 		w.addProp(k)
 	}
@@ -210,15 +244,15 @@ func conflicts(r *readSet, w *writeSet) bool {
 	if r.all || w.all || w.deletes {
 		return true
 	}
-	for _, created := range w.nodes {
-		for _, need := range r.nodes {
+	for _, created := range w.nodes.lists {
+		for _, need := range r.nodes.lists {
 			if subset(need, created) {
 				return true
 			}
 		}
 	}
-	for _, typ := range w.rels {
-		for _, admit := range r.rels {
+	for typ := range w.rels {
+		for _, admit := range r.rels.lists {
 			if len(admit) == 0 || typ == "" || slices.Contains(admit, typ) {
 				return true
 			}
@@ -243,7 +277,7 @@ func conflicts(r *readSet, w *writeSet) bool {
 			if _, ok := r.labels[l]; ok {
 				return true
 			}
-			for _, need := range r.nodes {
+			for _, need := range r.nodes.lists {
 				if slices.Contains(need, l) {
 					return true
 				}
@@ -274,7 +308,7 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 	if child == nil {
 		return nil
 	}
-	bound := collectPlanVars(child)
+	bound := t.facts(child).all
 	if m, ok := uc.(*ast.Merge); ok {
 		if r := clauseReads(m, bound); t.readAfterWrites(&r, child) {
 			return NewEager(child)
@@ -293,7 +327,7 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 	if child == nil {
 		return nil
 	}
-	bound := collectPlanVars(child)
+	bound := t.facts(child).all
 	if r := clauseReads(rc, bound); t.readAfterWrites(&r, child) {
 		return NewEager(child)
 	}
@@ -316,92 +350,37 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 // subqueries); its other reads are of entities the row carries, and they too
 // must see the graph as the preceding updating clause left it after ALL its
 // rows: `UNWIND [1, 2, 3] AS x MATCH (a:P) SET a.c = x RETURN a.c` returns 3 on
-// every row. A read of a row-distinct variable (rowDistinctVars) is exempt when
+// every row. A read of a row-distinct variable ([planFacts.rowDistinct]) is exempt when
 // every property, label and delete write targets row-distinct variables: each
 // row then reads the entity only it wrote, after writing it, so
 // `MATCH (n:P) SET n.c = 1 RETURN n` keeps streaming.
-func (t *translator) projectionReadsAfterWrites(rc ast.Node, bound map[string]struct{}, child LogicalPlan) bool {
+func (t *translator) projectionReadsAfterWrites(rc ast.Node, bound nameView, child LogicalPlan) bool {
 	switch rc.(type) {
 	case *ast.With, *ast.Return, *ast.Unwind:
 	default:
 		return false
 	}
-	var w writeSet
-	t.pendingWrites(child, true, &w)
+	w := t.pendingOf(child)
 	if w.empty() {
 		return false
 	}
-	distinct := rowDistinctVars(child)
+	distinct := t.facts(child).rowDistinct()
 	if !w.onlyTargetsIn(distinct) {
-		distinct = nil
+		distinct = nameView{}
 	}
 	var reads readSet
 	entityReads(rc, bound, distinct, &reads)
-	return conflicts(&reads, &w)
-}
-
-// rowDistinctVars returns the variables of child whose value is a different
-// entity on every row child emits: the variables of the entities created on
-// child's spine above any operator that could repeat a row, and the variable
-// of the leaf scan or seek when every operator above it maps one row to at
-// most one row without renaming it.
-func rowDistinctVars(p LogicalPlan) map[string]struct{} {
-	out := map[string]struct{}{}
-	renamed := false
-	for p != nil {
-		switch n := p.(type) {
-		case *CreateNode:
-			out[n.NodeVar] = struct{}{}
-		case *CreateRelationship:
-			out[n.RelVar] = struct{}{}
-		case *Projection:
-			for _, it := range n.Items {
-				if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != it.Name {
-					renamed = true
-				}
-			}
-		case *Selection, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels,
-			*RemoveProperty, *DeleteNode, *DeleteRelationship, *DetachDelete:
-		case *AllNodesScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByLabelScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByIndexSeek:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByIndexRangeScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		default:
-			return out
-		}
-		ch := p.Children()
-		if len(ch) != 1 {
-			return out
-		}
-		p = ch[0]
-	}
-	return out
-}
-
-// addLeafVar adds the leaf scan's variable v to out unless a projection above
-// the leaf renamed a variable (and so may have rebound v).
-func addLeafVar(out map[string]struct{}, v string, renamed bool) {
-	if !renamed {
-		out[v] = struct{}{}
-	}
+	return conflicts(&reads, w)
 }
 
 // onlyTargetsIn reports whether every property, label and delete write touches
 // an entity bound to a variable of vars (vacuously true when there is none).
-func (w *writeSet) onlyTargetsIn(vars map[string]struct{}) bool {
+func (w *writeSet) onlyTargetsIn(vars nameView) bool {
 	if w.all || w.unknownTarget {
 		return false
 	}
 	for t := range w.targets {
-		if _, ok := vars[t]; !ok {
+		if !vars.has(t) {
 			return false
 		}
 	}
@@ -419,11 +398,11 @@ var identityFuncs = map[string]struct{}{"id": {}, "elementid": {}, "type": {}, "
 // whose receiver is a variable of exempt. A bound variable used other than as
 // the receiver of a property, a label predicate or an identity function is a
 // whole-entity read: its value carries every property and label.
-func entityReads(c ast.Node, bound, exempt map[string]struct{}, reads *readSet) {
+func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 	var discard readSet
 	route := func(recv ast.Expression) *readSet {
 		if v, ok := recv.(*ast.Variable); ok {
-			if _, skip := exempt[v.Name]; skip {
+			if exempt.has(v.Name) {
 				return &discard
 			}
 		}
@@ -452,7 +431,7 @@ func entityReads(c ast.Node, bound, exempt map[string]struct{}, reads *readSet) 
 				}
 			}
 			if recv := readReceiver(n); recv != nil {
-				nodeReads(n, nil, route(recv))
+				nodeReads(n, nameView{}, route(recv))
 			}
 		}
 		for n := range ast.Walk(e) {
@@ -463,7 +442,7 @@ func entityReads(c ast.Node, bound, exempt map[string]struct{}, reads *readSet) 
 			if _, isRecv := receivers[v]; isRecv {
 				continue
 			}
-			if _, ok := bound[v.Name]; ok {
+			if bound.has(v.Name) {
 				r := route(v)
 				r.anyProp = true
 				r.anyLabel = true
@@ -486,10 +465,14 @@ func entityReads(c ast.Node, bound, exempt map[string]struct{}, reads *readSet) 
 		return
 	}
 	if proj.All {
-		for v := range bound {
-			r := route(&ast.Variable{Name: v})
-			r.anyProp = true
-			r.anyLabel = true
+		if exempt.empty() && !bound.empty() {
+			reads.anyProp, reads.anyLabel = true, true
+		} else {
+			for _, v := range bound.slice() {
+				r := route(&ast.Variable{Name: v})
+				r.anyProp = true
+				r.anyLabel = true
+			}
 		}
 	}
 	for _, it := range proj.Items {
@@ -508,9 +491,7 @@ func (t *translator) readAfterWrites(r *readSet, child LogicalPlan) bool {
 	if r.empty() {
 		return false
 	}
-	var w writeSet
-	t.pendingWrites(child, true, &w)
-	return conflicts(r, &w)
+	return conflicts(r, t.pendingOf(child))
 }
 
 // writeAfterReads reports whether w conflicts with a read of child that is not
@@ -519,13 +500,8 @@ func (t *translator) writeAfterReads(w *writeSet, child LogicalPlan) bool {
 	if w.empty() {
 		return false
 	}
-	acc := readAcc{}
-	t.unstableReads(child, true, &acc)
-	r := acc.reads
-	if !w.onlyTargets(acc.stableVar) {
-		r.merge(&acc.seg)
-	}
-	return conflicts(&r, w)
+	acc := t.unstableOf(child)
+	return conflicts(&acc.reads, w) || !w.onlyTargets(acc.stableVar) && conflicts(&acc.seg, w)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -561,7 +537,7 @@ func (t *translator) recordMerge(plan, child LogicalPlan, fp *mergeFootprint) {
 // initialised once), a pipeline breaker completes every write below it before
 // it emits a row, so the walk stops there.
 func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
-	if p == nil {
+	if p == nil || spine && p == t.counted {
 		return
 	}
 	switch n := p.(type) {
@@ -570,9 +546,9 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 			return
 		}
 	case *CreateNode:
-		w.nodes = append(w.nodes, n.Labels)
+		w.nodes.add(n.Labels)
 	case *CreateRelationship:
-		w.rels = append(w.rels, n.RelType)
+		w.addRel(n.RelType)
 	case *SetProperty:
 		w.addProp(n.PropertyKey)
 	case *RemoveProperty:
@@ -634,6 +610,68 @@ type readAcc struct {
 	// Selection/Projection run directly above the leaf: stable only when
 	// every property and label write targets stableVar.
 	seg readSet
+	// inSeg is what unstableReads returned for the plan the accumulator covers.
+	inSeg bool
+}
+
+// spineBelow returns the plan that p's spine continues with, or nil at a leaf, at a
+// pipeline breaker, and at an operator with two sides of equal standing.
+func spineBelow(p LogicalPlan) LogicalPlan {
+	switch n := p.(type) {
+	case *Eager, *EagerAggregation, *Sort, *Top, *Union, *UnionAll, *SubqueryExists, *SubqueryCount:
+		return nil
+	case *Foreach:
+		return n.Outer
+	case *CallSubquery:
+		return n.Outer
+	case *RollUpApply:
+		return n.Outer
+	}
+	if ch := p.Children(); len(ch) > 0 {
+		return ch[0]
+	}
+	return nil
+}
+
+// takeCovered removes and returns the footprint in done of the nearest plan on p's
+// spine that has one, and that plan. The caller extends the footprint to p: each
+// clause adds the operators it stacked and never revisits the ones below.
+func takeCovered[F any](done map[LogicalPlan]*F, p LogicalPlan) (*F, LogicalPlan) {
+	for q := p; q != nil; q = spineBelow(q) {
+		if f, ok := done[q]; ok {
+			delete(done, q)
+			return f, q
+		}
+	}
+	return new(F), nil
+}
+
+// pendingOf returns the writes of p that no pipeline breaker on its spine has
+// completed. The result is valid until the next call for a plan above p.
+func (t *translator) pendingOf(p LogicalPlan) *writeSet {
+	w, below := takeCovered(t.pending, p)
+	t.counted = below
+	t.pendingWrites(p, true, w)
+	t.counted = nil
+	if t.pending == nil {
+		t.pending = map[LogicalPlan]*writeSet{}
+	}
+	t.pending[p] = w
+	return w
+}
+
+// unstableOf returns the reads of p that are not stable, under the rule of
+// [translator.pendingOf].
+func (t *translator) unstableOf(p LogicalPlan) *readAcc {
+	acc, below := takeCovered(t.unstable, p)
+	t.counted = below
+	acc.inSeg = t.unstableReads(p, true, acc)
+	t.counted = nil
+	if t.unstable == nil {
+		t.unstable = map[LogicalPlan]*readAcc{}
+	}
+	t.unstable[p] = acc
+	return acc
 }
 
 // unstableReads accumulates into acc the reads of p that are not stable, and
@@ -643,6 +681,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 	if p == nil {
 		return false
 	}
+	if spine && p == t.counted {
+		return acc.inSeg
+	}
 	switch n := p.(type) {
 	case *Argument:
 		return false
@@ -651,21 +692,21 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 			acc.stableVar = n.NodeVar
 			return true
 		}
-		acc.reads.nodes = append(acc.reads.nodes, nil)
+		acc.reads.nodes.add(nil)
 		return false
 	case *NodeByLabelScan:
 		if spine {
 			acc.stableVar = n.NodeVar
 			return true
 		}
-		acc.reads.nodes = append(acc.reads.nodes, []string{n.Label})
+		acc.reads.nodes.add([]string{n.Label})
 		return false
 	case *NodeByIndexSeek:
 		if spine {
 			acc.stableVar = n.NodeVar
 			return true
 		}
-		acc.reads.nodes = append(acc.reads.nodes, []string{n.Label})
+		acc.reads.nodes.add([]string{n.Label})
 		acc.reads.addProp(n.Property)
 		return false
 	case *NodeByIndexRangeScan:
@@ -673,7 +714,7 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 			acc.stableVar = n.NodeVar
 			return true
 		}
-		acc.reads.nodes = append(acc.reads.nodes, []string{n.Label})
+		acc.reads.nodes.add([]string{n.Label})
 		acc.reads.addProp(n.Property)
 		return false
 	case *Eager, *EagerAggregation, *Sort, *Top:
@@ -684,25 +725,25 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 		}
 	case *Expand:
 		if !spine {
-			acc.reads.rels = append(acc.reads.rels, n.RelTypes)
+			acc.reads.rels.add(n.RelTypes)
 		}
 		t.unstableReads(n.Child, spine, acc)
 		return false
 	case *OptionalExpand:
 		if !spine {
-			acc.reads.rels = append(acc.reads.rels, n.RelTypes)
+			acc.reads.rels.add(n.RelTypes)
 		}
 		t.unstableReads(n.Child, spine, acc)
 		return false
 	case *VarLengthExpand:
 		if !spine {
-			acc.reads.rels = append(acc.reads.rels, n.RelTypes)
+			acc.reads.rels.add(n.RelTypes)
 		}
 		t.unstableReads(n.Child, spine, acc)
 		return false
 	case *ShortestPath:
-		acc.reads.rels = append(acc.reads.rels, n.RelTypes)
-		acc.reads.nodes = append(acc.reads.nodes, nil)
+		acc.reads.rels.add(n.RelTypes)
+		acc.reads.nodes.add(nil)
 		t.unstableReads(n.Child, spine, acc)
 		return false
 	case *Apply:
@@ -887,10 +928,10 @@ func exprReads(e ast.Expression, segVar string, reads, seg *readSet) {
 			continue
 		}
 		if isVar(readReceiver(n), segVar) {
-			nodeReads(n, nil, seg)
+			nodeReads(n, nameView{}, seg)
 			continue
 		}
-		nodeReads(n, nil, reads)
+		nodeReads(n, nameView{}, reads)
 	}
 }
 
@@ -917,7 +958,7 @@ func readReceiver(n ast.Node) ast.Expression {
 // nodeReads accumulates into r the reads of the single node n (not of its
 // children, which ast.Walk visits separately). A node pattern whose variable is
 // in bound reads no node set, only its labels and keys.
-func nodeReads(n ast.Node, bound map[string]struct{}, r *readSet) {
+func nodeReads(n ast.Node, bound nameView, r *readSet) {
 	switch x := n.(type) {
 	case *ast.Property:
 		r.addProp(x.Key)
@@ -952,16 +993,16 @@ func nodeReads(n ast.Node, bound map[string]struct{}, r *readSet) {
 		}
 	case *ast.NodePattern:
 		if x.Variable != nil {
-			if _, ok := bound[*x.Variable]; ok {
+			if bound.has(*x.Variable) {
 				r.addLabels(x.Labels)
 				mapKeyReads(x.Properties, r)
 				return
 			}
 		}
-		r.nodes = append(r.nodes, x.Labels)
+		r.nodes.add(x.Labels)
 		mapKeyReads(x.Properties, r)
 	case *ast.RelationshipPattern:
-		r.rels = append(r.rels, x.Types)
+		r.rels.add(x.Types)
 		mapKeyReads(x.Properties, r)
 	case *ast.Call:
 		r.all = true
@@ -995,7 +1036,7 @@ func isVar(e ast.Expression, name string) bool {
 // or UNWIND reads the graph only through its pattern predicates,
 // comprehensions and subqueries (its other property reads are of entities the
 // row already carries).
-func clauseReads(c ast.Node, bound map[string]struct{}) readSet {
+func clauseReads(c ast.Node, bound nameView) readSet {
 	var r readSet
 	switch c.(type) {
 	case *ast.Match, *ast.OptionalMatch, *ast.Merge, *ast.Call, *ast.CallSubquery:
@@ -1013,7 +1054,7 @@ func clauseReads(c ast.Node, bound map[string]struct{}) readSet {
 }
 
 // collectReads accumulates every read under n.
-func collectReads(n ast.Node, bound map[string]struct{}, r *readSet) {
+func collectReads(n ast.Node, bound nameView, r *readSet) {
 	for x := range ast.Walk(n) {
 		nodeReads(x, bound, r)
 	}
@@ -1021,13 +1062,13 @@ func collectReads(n ast.Node, bound map[string]struct{}, r *readSet) {
 
 // clauseWrites returns the write footprint of an updating clause evaluated
 // after the clauses that bound the variables in bound.
-func clauseWrites(uc ast.UpdatingClause, bound map[string]struct{}) writeSet {
+func clauseWrites(uc ast.UpdatingClause, bound nameView) writeSet {
 	var w writeSet
 	addClauseWrites(uc, bound, &w)
 	return w
 }
 
-func addClauseWrites(c ast.Node, bound map[string]struct{}, w *writeSet) {
+func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
 	switch x := c.(type) {
 	case *ast.Create:
 		if x.Pattern != nil {
@@ -1061,11 +1102,7 @@ func addClauseWrites(c ast.Node, bound map[string]struct{}, w *writeSet) {
 			w.addTarget(e)
 		}
 	case *ast.Foreach:
-		inner := make(map[string]struct{}, len(bound)+1)
-		for k := range bound {
-			inner[k] = struct{}{}
-		}
-		inner[x.Var] = struct{}{}
+		inner := bound.layer().with(x.Var)
 		for _, b := range x.Body {
 			addClauseWrites(b, inner, w)
 		}
@@ -1078,7 +1115,7 @@ func addClauseWrites(c ast.Node, bound map[string]struct{}, w *writeSet) {
 // subqueryWrites returns the writes of a CALL subquery body. A variable bound
 // inside the body is conservatively treated as fresh, so a CREATE that
 // re-references it counts as creating a node.
-func subqueryWrites(cs *ast.CallSubquery, bound map[string]struct{}) writeSet {
+func subqueryWrites(cs *ast.CallSubquery, bound nameView) writeSet {
 	var w writeSet
 	for _, b := range ast.QueryBranches(cs.Query) {
 		for _, rc := range b.ReadingClauses {
@@ -1096,7 +1133,7 @@ func subqueryWrites(cs *ast.CallSubquery, bound map[string]struct{}) writeSet {
 
 // addCreatedPath records the entities a CREATE or MERGE path creates: every
 // node pattern not already bound, and every relationship.
-func addCreatedPath(pp *ast.PathPattern, bound map[string]struct{}, w *writeSet) {
+func addCreatedPath(pp *ast.PathPattern, bound nameView, w *writeSet) {
 	if pp == nil {
 		return
 	}
@@ -1106,15 +1143,15 @@ func addCreatedPath(pp *ast.PathPattern, bound map[string]struct{}, w *writeSet)
 			if len(el.Relationship.Types) == 1 {
 				typ = el.Relationship.Types[0]
 			}
-			w.rels = append(w.rels, typ)
+			w.addRel(typ)
 		}
 		if np := el.Node; np != nil {
 			if np.Variable != nil {
-				if _, ok := bound[*np.Variable]; ok {
+				if bound.has(*np.Variable) {
 					continue
 				}
 			}
-			w.nodes = append(w.nodes, np.Labels)
+			w.nodes.add(np.Labels)
 		}
 	}
 }

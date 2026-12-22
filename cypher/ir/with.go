@@ -93,7 +93,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
+			items = projectionItems(w.Projection, t.starProjectionVars(planAfterComp))
 		}
 		// When the projection contains aggregates nested inside larger
 		// expressions, rewrite the items so they reference the synthetic
@@ -109,7 +109,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
+			items = projectionItems(w.Projection, t.starProjectionVars(planAfterComp))
 		}
 		// openCypher allows ORDER BY (and SKIP/LIMIT) on a WITH to
 		// reference variables that exist BEFORE this projection but
@@ -121,8 +121,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		// these extras because it only emits its declared columns.
 		// Closes WithOrderBy4 [8] (`WITH a, sum; WITH a, mod ORDER BY
 		// sum LIMIT 3` no longer drops `sum`).
-		preVars := collectAllVars(planAfterComp)
-		items = appendOrderByPassthrough(items, w.Projection, preVars, false)
+		items = appendOrderByPassthrough(items, w.Projection, t.facts(planAfterComp).all, false)
 		plan = NewProjection(items, planAfterComp)
 		if whereAbove {
 			// Same position relative to DISTINCT, ORDER BY, SKIP and LIMIT as the
@@ -505,9 +504,9 @@ func substScoped(subst map[string]ast.Expression, local string) (map[string]ast.
 	}
 	_, shadows := subst[local]
 	captures := false
-	localSet := map[string]struct{}{local: {}}
+	isLocal := func(name string) bool { return name == local }
 	for name, repl := range subst {
-		if name != local && referencesOuterVar(repl, localSet) {
+		if name != local && referencesOuterVar(repl, isLocal) {
 			captures = true
 			break
 		}
@@ -633,9 +632,10 @@ func (c columnSubst) targets(name string) bool {
 // inside an expression that binds locals, such an expression names the local
 // variable, not the projected one.
 func (c columnSubst) without(locals map[string]struct{}) columnSubst {
+	isLocal := func(name string) bool { _, ok := locals[name]; return ok }
 	var out columnSubst
 	for k, col := range c {
-		if referencesOuterVar(col.expr, locals) {
+		if referencesOuterVar(col.expr, isLocal) {
 			if out == nil {
 				out = make(columnSubst, len(c))
 				for k2, col2 := range c {
@@ -937,16 +937,12 @@ func (c columnSubst) substPatternComprehension(n *ast.PatternComprehension) ast.
 // and the downstream Sort can resolve it. Aggregating WITHs and DISTINCT
 // projections skip this augmentation because their output schema is
 // strictly defined by the aggregation contract / DISTINCT contract.
-func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preVars []string, hoistKeys bool) []ProjectionItem {
+func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, pre nameView, hoistKeys bool) []ProjectionItem {
 	if proj == nil || len(proj.OrderBy) == 0 {
 		return items
 	}
 	if proj.Distinct {
 		return items
-	}
-	preSet := make(map[string]struct{}, len(preVars))
-	for _, v := range preVars {
-		preSet[v] = struct{}{}
 	}
 	itemNames := make(map[string]struct{}, len(items))
 	for _, it := range items {
@@ -973,19 +969,19 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preV
 	// needed, because Cypher admits a backtick-quoted identifier whose spelling
 	// is exactly a property path.
 	hoisted := make(map[string]struct{}, len(proj.OrderBy))
-	var added []string
+	var added nameView
 	for _, s := range proj.OrderBy {
 		if s == nil {
 			continue
 		}
-		if it, ok := hoistableSortKeyItem(s.Expr, preSet, itemNames, hoisted, hoistKeys); ok {
+		if it, ok := hoistableSortKeyItem(s.Expr, pre, itemNames, hoisted, hoistKeys); ok {
 			items = append(items, it)
 			hoisted[it.Name] = struct{}{}
 			continue
 		}
-		collectOrderByVars(s.Expr, preSet, itemNames, &added)
+		collectOrderByVars(s.Expr, pre, itemNames, &added)
 	}
-	for _, v := range added {
+	for _, v := range added.slice() {
 		items = append(items, ProjectionItem{
 			Name:       v,
 			Expression: v,
@@ -1036,7 +1032,7 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preV
 //
 //   - e is `variable.key` with a BARE variable receiver. A receiver that is
 //     itself an expression may not be row-local in the pre-projection scope.
-//   - The receiver is in scope BEFORE this projection (preSet). Otherwise it is
+//   - The receiver is in scope BEFORE this projection (pre). Otherwise it is
 //     an alias, which the post-projection row already carries and which
 //     irSortKeys resolves by name today.
 //   - The receiver is NOT one of the projection's own output names. `RETURN
@@ -1046,7 +1042,7 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preV
 //     expression string (the post-projection schema reset would let the later
 //     entry win and re-point a real output column), and not with a
 //     pre-projection variable that a passthrough may still add.
-func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[string]struct{}, hoistKeys bool) (ProjectionItem, bool) {
+func hoistableSortKeyItem(e ast.Expression, pre nameView, itemNames, hoisted map[string]struct{}, hoistKeys bool) (ProjectionItem, bool) {
 	if !hoistKeys {
 		return ProjectionItem{}, false
 	}
@@ -1064,7 +1060,7 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 	if !ok {
 		return ProjectionItem{}, false
 	}
-	if _, inPre := preSet[recv.Name]; !inPre {
+	if !pre.has(recv.Name) {
 		return ProjectionItem{}, false
 	}
 	if _, shadowed := itemNames[recv.Name]; shadowed {
@@ -1077,7 +1073,7 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 	if _, taken := itemNames[name]; taken {
 		return ProjectionItem{}, false
 	}
-	if _, taken := preSet[name]; taken {
+	if pre.has(name) {
 		return ProjectionItem{}, false
 	}
 	if _, dup := hoisted[name]; dup {
@@ -1094,7 +1090,7 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 }
 
 // collectOrderByVars walks the expression and appends to *out every variable
-// name that exists in preSet but not in itemNames, deduplicated. Helper for
+// name that exists in pre but not in itemNames, deduplicated. Helper for
 // appendOrderByPassthrough.
 //
 // The walk covers every expression form, including the ones that open a
@@ -1105,8 +1101,8 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 // a row without the variable, so every row sorts as NULL and the ORDER BY is
 // silently ignored (rmp #3312). The variables a comprehension or reduce binds
 // itself are local and are not collected.
-func collectOrderByVars(e ast.Expression, preSet, itemNames map[string]struct{}, out *[]string) {
-	c := orderByVarCollector{preSet: preSet, itemNames: itemNames, out: out}
+func collectOrderByVars(e ast.Expression, pre nameView, itemNames map[string]struct{}, out *nameView) {
+	c := orderByVarCollector{pre: pre, itemNames: itemNames, out: out}
 	c.expr(e)
 }
 
@@ -1114,9 +1110,9 @@ func collectOrderByVars(e ast.Expression, preSet, itemNames map[string]struct{},
 // shadow counts, per name, the enclosing comprehension or reduce scopes that
 // bind it locally; a shadowed name does not refer to the pre-projection row.
 type orderByVarCollector struct {
-	preSet    map[string]struct{}
+	pre       nameView
 	itemNames map[string]struct{}
-	out       *[]string
+	out       *nameView
 	shadow    map[string]int
 }
 
@@ -1126,18 +1122,13 @@ func (c *orderByVarCollector) name(v string) {
 	if c.shadow[v] > 0 {
 		return
 	}
-	if _, inPre := c.preSet[v]; !inPre {
+	if !c.pre.has(v) {
 		return
 	}
 	if _, exists := c.itemNames[v]; exists {
 		return
 	}
-	for _, existing := range *c.out {
-		if existing == v {
-			return
-		}
-	}
-	*c.out = append(*c.out, v)
+	*c.out = c.out.with(v)
 }
 
 // bind opens a local scope for names; the returned function closes it.
@@ -1164,7 +1155,7 @@ func (c *orderByVarCollector) optName(v *string) {
 
 // path records every variable of a path pattern and walks its property maps.
 // A pattern variable that names a pre-projection variable refers to it; any
-// other pattern variable is new and never in preSet.
+// other pattern variable is new and never in pre.
 func (c *orderByVarCollector) path(p *ast.PathPattern) {
 	if p == nil {
 		return

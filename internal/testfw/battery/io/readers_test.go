@@ -148,6 +148,39 @@ func TestInputCap(t *testing.T) {
 	}
 }
 
+// TestInputCapAtEveryByte: a small text of characters of one to four bytes, cut by the
+// cap at every offset, fails with the format's ErrInputTooLarge. A cut inside a
+// character, a tag or a quoted field is no other error (rmp #3818).
+func TestInputCapAtEveryByte(t *testing.T) {
+	testfw.Begin(t)
+	a := adjlist.New[string, int64](adjlist.Config{})
+	for _, e := range [][2]string{{"a", "é\"<&"}, {"é\"<&", "日本,"}, {"日本,", "😀 x"}} {
+		if err := a.AddEdge(e[0], e[1], 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range formats(canonFor(t)) {
+		var b bytes.Buffer
+		if err := f.conf.WriteEdges(bounded(t), &b, a); err != nil {
+			t.Fatalf("%s: write: %v", f.name, err)
+		}
+		text := bytes.TrimRight(b.Bytes(), "\n")
+		for _, rd := range f.readers {
+			t.Run(f.name+"/"+rd.name, func(t *testing.T) {
+				ctx := bounded(t)
+				for limit := range int64(len(text)) {
+					if limit == 0 {
+						continue // no cap
+					}
+					if _, err := rd.read(ctx, bytes.NewReader(text), limit); !errors.Is(err, f.tooBig) {
+						t.Errorf("cap %d, after %q: error %v, want one wrapping %v", limit, text[max(0, limit-8):limit], err, f.tooBig)
+					}
+				}
+			})
+		}
+	}
+}
+
 // largeEdges is the edge count of the cancellation payload: above the 4096-row
 // stride at which every reader checks its context.
 const largeEdges = 5000

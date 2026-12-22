@@ -867,8 +867,10 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	leftVars := map[string]struct{}{}
 	findPlanNode(left, func(p ir.LogicalPlan) bool {
-		for _, n := range p.Vars() {
-			leftVars[n] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, n := range p.Vars() {
+				leftVars[n] = struct{}{}
+			}
 		}
 		return false
 	})

@@ -189,6 +189,7 @@ func TestRowMaterialisation_AllocationBound(t *testing.T) {
 				_ = res.Close()
 			}
 			run()
+			skipAllocationGate(t)
 			perRow := testing.AllocsPerRun(3, run) / tc.rows
 			t.Logf("%q: %.2f allocs per input row", tc.q, perRow)
 			if perRow > tc.maxPerRw {

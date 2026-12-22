@@ -125,7 +125,7 @@ func TestReorderFilteredScan_StringOnlySelectionIsNotAComponent(t *testing.T) {
 	if _, ok := reorderFilteredScan(sel); ok {
 		t.Fatal("a Selection with no parsed predicate must not be a filtered component")
 	}
-	if isReorderComponent(sel) {
+	if isReorderComponentForTest(sel) {
 		t.Fatal("isReorderComponent admitted a string-only Selection")
 	}
 }
@@ -142,7 +142,7 @@ func TestReorderComponentCardinality_DeclinesAnUnsupportedOperator(t *testing.T)
 		"nil child": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, ok, _ := reorderComponentCardinality(context.Background(), plan, bareLabelResolver{}, nil, 10)
+			got, ok, _ := (&reorderCosts{labelSrc: bareLabelResolver{}, totalNodes: 10}).of(context.Background(), plan)
 			if ok {
 				t.Fatalf("admitted %s as a component: %+v", name, got)
 			}
@@ -160,7 +160,7 @@ func TestReorderComponentCardinality_ApplyTakesTheWeakerProvenance(t *testing.T)
 		Outer: &ir.AllNodesScan{NodeVar: "a"},
 		Inner: &ir.NodeByLabelScan{NodeVar: "b", Label: "B"},
 	}
-	got, ok, _ := reorderComponentCardinality(context.Background(), ap, nil, nil, 10)
+	got, ok, _ := (&reorderCosts{labelSrc: nil, totalNodes: 10}).of(context.Background(), ap)
 	if !ok {
 		t.Fatal("an Apply of two bare scans must be a component")
 	}
@@ -187,7 +187,7 @@ func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
 
 	rangeArm := ir.NewSelectionExpr("(a.x > 1980)", rangePredOn("a", "x", 1980),
 		&ir.NodeByLabelScan{NodeVar: "a", Label: "A"})
-	solo, ok, _ := reorderComponentCardinality(context.Background(), rangeArm, src, nil, 2050)
+	solo, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 2050}).of(context.Background(), rangeArm)
 	if !ok {
 		t.Fatal("a range-filtered label scan must be a component on its own")
 	}
@@ -200,7 +200,7 @@ func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
 	}
 
 	ap := &ir.Apply{Outer: &ir.NodeByLabelScan{NodeVar: "b", Label: "B"}, Inner: rangeArm}
-	if _, ok, _ := reorderComponentCardinality(context.Background(), ap, src, nil, 2050); ok {
+	if _, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 2050}).of(context.Background(), ap); ok {
 		t.Fatal("composed an interval-carrying arm into an Apply component")
 	}
 }
@@ -239,7 +239,7 @@ func TestReorderFilteredRows_NonStatsResolverIsInert(t *testing.T) {
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}
 	sel := ir.NewSelectionExpr("(a.x = 1)", eqPredOn("a", "x", 1), scan)
 	src := bareLabelResolver{counts: map[string]uint64{"A": 500}}
-	got, ok, _ := reorderComponentCardinality(context.Background(), sel, src, nil, 500)
+	got, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 500}).of(context.Background(), sel)
 	if !ok {
 		t.Fatal("the shape is a component regardless of the resolver")
 	}
