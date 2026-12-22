@@ -35,16 +35,7 @@ func TestStatementMemoryLimits(t *testing.T) {
 	base, _ := engcfg.New(t, env).Engine()
 	sortQ := fmt.Sprintf("UNWIND range(1, %d) AS x RETURN x ORDER BY x DESC", sortRows)
 	writeQ := fmt.Sprintf("CREATE (:Probe) WITH 1 AS one UNWIND range(1, %d) AS x WITH x ORDER BY x DESC RETURN count(x)", sortRows)
-	// An engine's Close closes the store-backed graph (rmp #3753):
-	// every engine is closed only after the last statement, then the
-	// store.
-	var engines []*cypher.Engine
 	defer func() {
-		for _, eng := range engines {
-			if err := eng.Close(); err != nil {
-				t.Errorf("engine close: %v", err)
-			}
-		}
 		if err := s.Close(ctx); err != nil {
 			t.Errorf("close store: %v", err)
 		}
@@ -62,7 +53,11 @@ func TestStatementMemoryLimits(t *testing.T) {
 			opts.MemoryAdmissionWait = -1
 			tc.set(&opts)
 			eng := cypher.NewEngineWithOptions(s.Opened().Graph(), opts)
-			engines = append(engines, eng)
+			t.Cleanup(func() {
+				if err := eng.Close(); err != nil {
+					t.Errorf("engine close: %v", err)
+				}
+			})
 			for run := range 2 {
 				if err := drain(ctx, eng, sortQ, false); !errors.Is(err, tc.want) {
 					t.Fatalf("run %d of the %d-row sort: %v, want %v", run, sortRows, err, tc.want)

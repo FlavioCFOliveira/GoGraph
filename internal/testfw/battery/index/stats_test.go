@@ -77,7 +77,7 @@ func TestStatisticsBundles(t *testing.T) {
 	}
 	want["A.x"], want["A.s"] = 301, 301
 	requireBundles(ctx, t, g, want)
-	closeAll(ctx, t, s, eng2, eng)
+	closeStore(ctx, t, s)
 }
 
 // bundlesOf yields bs, each truncated by one byte when truncate is set.

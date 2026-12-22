@@ -113,19 +113,6 @@ func newEngine(t *testing.T, env *testfw.Env, s *storetest.Store[string, float64
 	return eng
 }
 
-// closeAll closes the engines over s, then s. An engine's Close closes the
-// store-backed graph it was built over (rmp #3753), so engines are
-// closed only once every statement has run.
-func closeAll(ctx context.Context, t testing.TB, s *storetest.Store[string, float64], engines ...*cypher.Engine) {
-	t.Helper()
-	for _, eng := range engines {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	}
-	closeStore(ctx, t, s)
-}
-
 // runTx runs the write statement q in its own transaction and drains it.
 func runTx(ctx context.Context, eng *cypher.Engine, q string) error {
 	res, err := eng.RunInTx(ctx, q, nil)

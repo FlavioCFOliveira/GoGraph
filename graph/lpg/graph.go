@@ -150,6 +150,21 @@ func (g *Graph[N, W]) Close() error { return g.CloseCtx(context.Background()) }
 // [ErrClosed]. Safe for concurrent use.
 func (g *Graph[N, W]) CloseCtx(ctx context.Context) error { return g.backend.Close(ctx) }
 
+// InMemory reports whether g's store runs in the paged engine's in-memory
+// mode ([New], [NewCtx], or [NewWithBackend] over paged.OpenInMemory): g owns
+// that store outright and [Graph.Close] deletes it. It reports false for a
+// store opened by store.Open, whose shutdown belongs to the store.DB that
+// opened it, and for a backend that does not report its mode. A component
+// holding g without owning it — a Cypher engine — closes g only when this
+// reports true (rmp #3753).
+//
+// The result is fixed at construction and never changes; safe for concurrent
+// use.
+func (g *Graph[N, W]) InMemory() bool {
+	m, ok := g.backend.(interface{ InMemory() bool })
+	return ok && m.InMemory()
+}
+
 // Backend returns g's storage backend. Safe for concurrent use.
 func (g *Graph[N, W]) Backend() Backend[N, W] { return g.backend }
 

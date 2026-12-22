@@ -1748,33 +1748,35 @@ func (e *Engine) statsCollectorOrInit() *statsCollector {
 	return e.statsCollector.Load()
 }
 
-// Close releases the background resources the engine's graph owns — currently the
-// MVCC vacuum goroutine — and waits for them to terminate. It is the [io.Closer]
-// the engine's owner calls at shutdown.
+// Close releases what the engine's graph holds for the engine, by the graph's
+// mode ([lpg.Graph.InMemory]). It is the [io.Closer] the engine's owner calls
+// at shutdown.
 //
-// # Why the engine has this at all (rmp #2308)
+//   - In-memory graph ([lpg.New], or paged.OpenInMemory): nothing outside the
+//     graph holds its store, so Close closes the graph — it stops the paged
+//     engine's goroutines and deletes the temporary store — and waits for
+//     that to finish. Every later statement on this engine, or on any other
+//     engine over the same graph, fails with [lpg.ErrClosed].
+//   - Store-owned graph (store.Open): Close does nothing and returns nil. The
+//     store's goroutines and files belong to [store.DB.Close], which the
+//     embedder owns; this engine and every other engine over the graph stay
+//     usable until the store is closed (rmp #3753).
 //
-// The graph owns a goroutine now: reclamation moved off the commit path onto a
-// demand-started background vacuum. That vacuum exits on its own once there is
-// nothing left to reclaim, so an owner that never closes leaks nothing — but an
-// owner that wants the goroutine gone at a KNOWN instant had no way to say so,
-// because the engine holds the only reference to its graph. The metrics oracle
-// of the former deterministic simulator (removed in rmp #3723) found the gap immediately: it certifies that a workload returns
-// to its exact goroutine baseline with zero slack, and it had no teardown to call.
+// The engine's own state — the plan cache, the registries, the statistics
+// collector — spawns no goroutine and needs no teardown in either mode.
 //
-// It closes the GRAPH and nothing else. The engine's own state — the plan cache,
-// the registries, the statistics collector — spawns no goroutine and needs no
-// teardown, and the durable store's pieces belong to [store.DB.Close], which the
-// embedder owns separately.
-//
-// Idempotent and safe to call concurrently with any other operation. The engine
-// stays usable afterwards; what stops is reclamation, so an owner that closes and
-// then keeps writing accumulates versions with nothing to release them.
-func (e *Engine) Close() error { return e.g.Close() }
+// Idempotent and safe to call concurrently with any other operation.
+func (e *Engine) Close() error { return e.CloseCtx(context.Background()) }
 
-// CloseCtx is [Engine.Close] with a deadline on the join; see [lpg.Graph.CloseCtx]
-// for what the context does and does not bound.
-func (e *Engine) CloseCtx(ctx context.Context) error { return e.g.CloseCtx(ctx) }
+// CloseCtx is [Engine.Close] with ctx bounding the wait of an in-memory
+// graph's close; see [lpg.Graph.CloseCtx] for what the context does and does
+// not bound. On a store-owned graph it returns nil without waiting.
+func (e *Engine) CloseCtx(ctx context.Context) error {
+	if !e.g.InMemory() {
+		return nil
+	}
+	return e.g.CloseCtx(ctx)
+}
 
 // NewEngine creates an Engine backed by g. The default built-in function
 // registry ([funcs.DefaultRegistry]) and the default plan cache capacity

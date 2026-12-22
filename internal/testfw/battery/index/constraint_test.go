@@ -240,5 +240,5 @@ func TestConstraintWritePaths(t *testing.T) {
 	if want := []string{`"m2" | 2`, `"q" | 3`}; strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf(":P nodes %v, want %v", got, want)
 	}
-	closeAll(ctx, t, s, eng)
+	closeStore(ctx, t, s)
 }
