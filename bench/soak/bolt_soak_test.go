@@ -29,8 +29,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
-	"go.uber.org/goleak"
-
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
@@ -177,7 +175,7 @@ func runBoltSoak(t *testing.T, conns, ops int) {
 		t.Error("soak: Serve goroutine did not exit after shutdown")
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }
 
 // seedNodes pre-populates the engine with two Person nodes so MATCH returns

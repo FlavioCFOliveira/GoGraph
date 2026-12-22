@@ -1246,6 +1246,8 @@ func (s *Server) closeOwned() error {
 }
 
 // handleConn runs the full Bolt lifecycle for one accepted connection.
+//
+//nolint:gocyclo // the phases of one connection in order, each with its own way out; splitting them would hide the order
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck // close error is not actionable on teardown
 

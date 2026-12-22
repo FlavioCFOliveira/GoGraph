@@ -514,7 +514,7 @@ func genDAG(spec Spec) (*Graph, error) {
 				return nil, fmt.Errorf("csrfix: dag arc %d -> %d leaves the key range [0, %d)", key, d, n)
 			}
 			src = append(src, graph.NodeID(key)) //nolint:gosec // G115: shapegen keys are >= 0
-			dst = append(dst, graph.NodeID(d))   //nolint:gosec // G115: shapegen keys are >= 0
+			dst = append(dst, graph.NodeID(d))
 			w = append(w, float64(wt))
 		}
 	}

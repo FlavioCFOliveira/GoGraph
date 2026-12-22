@@ -148,13 +148,13 @@ func appendBundle[T any](dst []byte, s *Stats[T], conv ValueConverter[T]) ([]byt
 	if s.sampled {
 		h[3] = bundleFlagSampled
 	}
-	binary.LittleEndian.PutUint32(h[4:], uint32(len(mcv))) //nolint:gosec // G115: bounded by MaxUint32 above
+	binary.LittleEndian.PutUint32(h[4:], uint32(len(mcv)))
 	binary.LittleEndian.PutUint64(h[8:], s.g0)
-	binary.LittleEndian.PutUint64(h[16:], uint64(s.n0))        //nolint:gosec // G115: i64 field stored as its two's-complement bits (§12.8)
-	binary.LittleEndian.PutUint32(h[24:], uint32(s.b))         //nolint:gosec // G115: bounded by MaxUint32 above
-	binary.LittleEndian.PutUint32(h[28:], uint32(sparseN))     //nolint:gosec // G115: sparse size < hllSparseMax
-	binary.LittleEndian.PutUint64(h[32:], uint64(s.Delta()))   //nolint:gosec // G115: i64 field stored as its bits
-	binary.LittleEndian.PutUint64(h[40:], uint64(s.Deletes())) //nolint:gosec // G115: i64 field stored as its bits
+	binary.LittleEndian.PutUint64(h[16:], uint64(s.n0)) // an i64 field is stored as its two's-complement bits (§12.8)
+	binary.LittleEndian.PutUint32(h[24:], uint32(s.b))
+	binary.LittleEndian.PutUint32(h[28:], uint32(sparseN)) // below hllSparseMax
+	binary.LittleEndian.PutUint64(h[32:], uint64(s.Delta()))
+	binary.LittleEndian.PutUint64(h[40:], uint64(s.Deletes()))
 	dst = append(dst, h[:]...)
 
 	switch mode {
@@ -184,7 +184,7 @@ func appendBundle[T any](dst []byte, s *Stats[T], conv ValueConverter[T]) ([]byt
 	var err error
 	for i := range mcv {
 		dst = binary.LittleEndian.AppendUint64(dst, mcv[i].Hash)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(mcv[i].Count)) //nolint:gosec // G115: i64 stored as its bits
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(mcv[i].Count))
 		if dst, err = appendBundleValue(dst, mcv[i].Value, conv); err != nil {
 			return dst, err
 		}
@@ -247,6 +247,8 @@ func appendBundleValue[T any](dst []byte, v T, conv ValueConverter[T]) ([]byte, 
 //
 // DecodeBundle does not retain src; it is safe for concurrent use with a
 // ValueConverter that is.
+//
+//nolint:gocyclo // one check per field, in the order of the format (§12.8); each stands beside the read it guards
 func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) {
 	if len(src) < bundleHeaderBytes {
 		return nil, bundleCorrupt("short header")
@@ -254,11 +256,11 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 	version, mode, domN, flags := src[0], src[1], int(src[2]), src[3]
 	mcvN := binary.LittleEndian.Uint32(src[4:])
 	g0 := binary.LittleEndian.Uint64(src[8:])
-	n0 := int64(binary.LittleEndian.Uint64(src[16:])) //nolint:gosec // G115: i64 field read from its bits
+	n0 := int64(binary.LittleEndian.Uint64(src[16:]))
 	b := binary.LittleEndian.Uint32(src[24:])
 	sparseN := binary.LittleEndian.Uint32(src[28:])
-	dirty := int64(binary.LittleEndian.Uint64(src[32:]))   //nolint:gosec // G115: i64 field read from its bits
-	deletes := int64(binary.LittleEndian.Uint64(src[40:])) //nolint:gosec // G115: i64 field read from its bits
+	dirty := int64(binary.LittleEndian.Uint64(src[32:]))
+	deletes := int64(binary.LittleEndian.Uint64(src[40:]))
 	switch {
 	case version != BundleVersion:
 		return nil, bundleCorrupt("unknown bundle version")
@@ -314,7 +316,7 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 		}
 		ndv = &HLL{dense: slices.Clone(src[off : off+hllDenseLen])}
 		for i := range hllM {
-			if ndv.denseGet(uint16(i)) > hllMaxRank { //nolint:gosec // G115: i < hllM = 4096
+			if ndv.denseGet(uint16(i)) > hllMaxRank {
 				return nil, bundleCorrupt("dense HLL rank out of range")
 			}
 		}
@@ -330,7 +332,7 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 			return nil, bundleCorrupt("short MCV entry")
 		}
 		hash := binary.LittleEndian.Uint64(src[off:])
-		count := int64(binary.LittleEndian.Uint64(src[off+8:])) //nolint:gosec // G115: i64 field read from its bits
+		count := int64(binary.LittleEndian.Uint64(src[off+8:]))
 		off += mcvFixedBytes
 		if count < 0 {
 			return nil, bundleCorrupt("negative MCV count")

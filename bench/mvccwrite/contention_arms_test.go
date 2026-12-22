@@ -209,7 +209,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
@@ -632,13 +631,6 @@ func BenchmarkWriteContention(b *testing.B) {
 			}
 		})
 	}
-}
-
-// contentionAdjConfig matches the wiring newRig uses: directed so openCypher
-// relationship semantics hold, multigraph so the edge arm can add parallel
-// relationships between one pair without the engine refusing them.
-func contentionAdjConfig() adjlist.Config {
-	return adjlist.Config{}
 }
 
 // TestLabelToggle_PerWriterSessionMakesProgress answers the question rmp #2368 was

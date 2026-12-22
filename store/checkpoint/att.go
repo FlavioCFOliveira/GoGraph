@@ -192,7 +192,7 @@ func (a *ATT) Capture(dst []wal.ATTEntry, pos []uint64, insertPos func() int64) 
 		p := insertPos()
 		for stream := i; stream < len(a.entries); stream += a.n {
 			if e := a.entries[stream]; e.TxID != 0 {
-				e.Shard = uint16(i) //nolint:gosec // G115: i < a.n <= maxATTShards (4 096)
+				e.Shard = uint16(i) // i < a.n <= maxATTShards (4 096)
 				dst = append(dst, e)
 			}
 		}

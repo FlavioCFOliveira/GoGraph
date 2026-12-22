@@ -32,7 +32,7 @@ var ErrViewClosed = errors.New("graph: view closed")
 //
 // Implementations are safe for concurrent use by any number of goroutines and
 // document any stronger guarantee on their concrete types.
-type GraphV2[N comparable, W any] interface {
+type GraphV2[N comparable, W any] interface { //nolint:revive // published name: the second version of the Graph contract
 	// Order returns the number of nodes that exist at the newest committed
 	// state, or an error when the count could not be read.
 	Order(ctx context.Context) (uint64, error)

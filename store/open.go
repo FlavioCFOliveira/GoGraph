@@ -24,7 +24,7 @@ const walFileName = "wal"
 var ErrUncleanRecovery = errors.New("store: recovery did not complete cleanly; refusing to append to the WAL")
 
 // ErrReadOnlyStore is [txn.ErrReadOnlyStore], so errors.Is matches either.
-var ErrReadOnlyStore = txn.ErrReadOnlyStore
+var ErrReadOnlyStore = txn.ErrReadOnlyStore //nolint:staticcheck // SA1019: published alias, kept as long as the sentinel it names
 
 // Options configures [Open] and [OpenCtx]. It is a plain configuration value:
 // populate it before the call and do not mutate it while the call is in

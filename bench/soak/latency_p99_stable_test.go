@@ -44,8 +44,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
-	"go.uber.org/goleak"
-
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -244,7 +242,7 @@ func TestLatencyP99_Stable(t *testing.T) {
 	}
 
 	// goleak first and unconditionally — see the same note in no_growth_test.go.
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 
 	// Drop the warm-up windows ALWAYS, not only when more than p99WarmupWindows
 	// exist. The old guard (`if len(windows) > p99WarmupWindows`) meant a run

@@ -376,7 +376,7 @@ type BuildStats struct {
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.
-func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*BuildStats, error) {
+func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*BuildStats, error) { //nolint:gocritic // hugeParam: published signature, called once per build
 	start := time.Now()
 	if in == nil || in.Nodes == nil {
 		return nil, fmt.Errorf("%w: no node stream", ErrInvalidInput)

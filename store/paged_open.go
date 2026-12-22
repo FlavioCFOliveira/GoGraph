@@ -132,13 +132,8 @@ const (
 	formatLostData
 )
 
-// inspectFormat classifies dir on the operating system without writing
-// anything. version is the WAL control file's version, 0 when there is none.
-func inspectFormat(dir string) (f dirFormat, version uint16, err error) {
-	return inspectFormatWith(dir, formatProbe{})
-}
-
-// inspectFormatWith is [inspectFormat] reading through p.
+// inspectFormatWith classifies dir, reading through p, without writing anything.
+// version is the WAL control file's version, 0 when there is none.
 func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
 	walPath := filepath.Join(dir, walFileName)
 	ctl, ok, err := p.readControl(walPath)

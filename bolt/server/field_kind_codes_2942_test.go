@@ -22,6 +22,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
+// errValueTooLong is the deprecated sentinel under test: hosts may still return it or
+// match it, so its code and its place under the umbrella stay as they are.
+var errValueTooLong = txn.ErrValueTooLong //nolint:staticcheck // SA1019: the deprecated sentinel is under test
+
 func TestFailureCode_FieldKinds_2942(t *testing.T) {
 	t.Parallel()
 
@@ -45,7 +49,7 @@ func TestFailureCode_FieldKinds_2942(t *testing.T) {
 		},
 		{
 			name:       "value: property value over the fold cap",
-			err:        fmt.Errorf("cypher: commit WAL: %w", fmt.Errorf("%w: property value is 1073741825 bytes, maximum 1073741824", txn.ErrValueTooLong)),
+			err:        fmt.Errorf("cypher: commit WAL: %w", fmt.Errorf("%w: property value is 1073741825 bytes, maximum 1073741824", errValueTooLong)),
 			want:       "Neo.ClientError.Data.DataUnsupportedByStoreFormat",
 			clientSide: true,
 		},
@@ -95,7 +99,7 @@ func TestFailureCode_FieldKinds_2942(t *testing.T) {
 func TestFieldKindSentinels_MatchTheUmbrella_2942(t *testing.T) {
 	t.Parallel()
 	tok := txn.CheckSchemaField("node label", string(make([]byte, lpg.MaxTokenLen+1)))
-	val := fmt.Errorf("%w: x", txn.ErrValueTooLong)
+	val := fmt.Errorf("%w: x", errValueTooLong)
 	lpgTok := lpg.CheckToken("node label", string(make([]byte, lpg.MaxTokenLen+1)))
 	for name, c := range map[string]struct {
 		err    error
@@ -107,7 +111,7 @@ func TestFieldKindSentinels_MatchTheUmbrella_2942(t *testing.T) {
 		"lpg token is txn token":     {lpgTok, txn.ErrTokenTooLong, true},
 		"lpg token is not umbrella":  {lpgTok, txn.ErrFieldTooLong, false},
 		"value is umbrella":          {val, txn.ErrFieldTooLong, true},
-		"token is not value":         {tok, txn.ErrValueTooLong, false},
+		"token is not value":         {tok, errValueTooLong, false},
 		"value is not token":         {val, txn.ErrTokenTooLong, false},
 		"umbrella not token":         {txn.ErrFieldTooLong, txn.ErrTokenTooLong, false},
 		"sentinels are the same one": {txn.ErrTokenTooLong, lpg.ErrTokenTooLong, true},

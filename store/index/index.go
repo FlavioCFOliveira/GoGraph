@@ -220,7 +220,7 @@ type Indexes struct {
 // RELTYPE_INDEX (creating each, one SMO record, the first time). It fails
 // with an error wrapping [ErrInvalidConfig] for a missing component or an
 // invalid stripe count, and with the directory's errors.
-func New(ctx context.Context, cfg Config) (*Indexes, error) {
+func New(ctx context.Context, cfg Config) (*Indexes, error) { //nolint:gocritic // hugeParam: published signature, called once per store open
 	if cfg.Dir == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Undo == nil || cfg.Vis == nil ||
 		cfg.Status == nil || cfg.Clock == nil || cfg.Horizon == nil ||
 		cfg.Nodes == nil || cfg.Rels == nil || cfg.Chains == nil {

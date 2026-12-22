@@ -539,9 +539,9 @@ func (c *Paged) Stats() PagedStats {
 		LastDurationNS:    c.lastDuration.Load(),
 	}
 	redo := c.lastRedo.Load()
-	s.RedoLSN = uint64(max(redo, 0)) //nolint:gosec // G115: clamped non-negative
+	s.RedoLSN = uint64(max(redo, 0))
 	if d := c.wlog.InsertPos() - redo; d > 0 {
-		s.RedoDistance = uint64(d) //nolint:gosec // G115: positive
+		s.RedoDistance = uint64(d)
 	}
 	if p := c.lastErr.Load(); p != nil {
 		s.LastError = *p
@@ -620,7 +620,7 @@ func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	start := c.clk.Now()
 	pages, err := c.checkpoint(ctx, paced)
 	d := c.clk.Since(start)
-	c.lastDuration.Store(uint64(max(d, 0))) //nolint:gosec // G115: clamped non-negative
+	c.lastDuration.Store(uint64(max(d, 0)))
 	c.lastPages.Store(pages)
 	c.pagesFlushed.Add(pages)
 	c.bytesFlushed.Add(pages * pagefile.PageSize)
@@ -691,7 +691,7 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 	crashpoint.Breakpoint(CrashpointPagedMarked)
 	n, err := c.wlog.ReclaimSegments()
 	if n > 0 {
-		c.reclaimed.Add(uint64(n)) //nolint:gosec // G115: positive
+		c.reclaimed.Add(uint64(n))
 	}
 	if err != nil {
 		return pages, fmt.Errorf("checkpoint: reclaim segments: %w", err)

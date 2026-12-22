@@ -375,56 +375,6 @@ func (ps *purgeStream) freeLimit() (page, seq uint64) {
 	return ps.head.Page(), ps.headSeq
 }
 
-// syncFloor counts stream i in the store's idle-stream pages exactly while
-// purge's view of it holds no unpurged transaction — no transaction at or
-// after the head, or the head transaction purged (an advance pending or
-// deferred) — and the stream has a page (space.go, D652). An unknown state (a
-// failed refresh) is not counted: live space is then over-, never
-// under-estimated.
-func (p *Purger) syncFloor(i int, known bool) {
-	ps := &p.streams[i]
-	want := known && ps.head != 0 && (ps.tx == 0 || ps.done)
-	if want == ps.floor {
-		return
-	}
-	ps.floor = want
-	if want {
-		p.s.floorPages.Add(1)
-	} else {
-		p.s.floorPages.Add(-1)
-	}
-}
-
-// headFreed reports whether frees under a deferred advance passed the head's
-// page: the head's page is freed, and may be reused, so it must not be read.
-func (ps *purgeStream) headFreed() bool { return ps.freeSeq > ps.headSeq }
-
-// PurgeStats is a point-in-time view of purge. It is a plain value.
-type PurgeStats struct {
-	// Running reports whether the worker goroutine is alive; Starts and
-	// Exits count its lifecycle.
-	Running       bool
-	Starts, Exits uint64
-	// Passes counts passes; Transactions the transactions purged; Records
-	// the undo records visited; Actions the RecordPurger calls; IDsReleased
-	// the ids those released.
-	Passes, Transactions, Records, Actions, IDsReleased uint64
-	// Advances counts ADVANCE records; PagesFreed the undo pages they freed;
-	// Deferred the head advances deferred at a full page.
-	Advances, PagesFreed, Deferred uint64
-	// Busy counts passes a busy page latch ended early (try-acquisition,
-	// format §15.1); the pass resumes at its next run.
-	Busy uint64
-	// PurgedThrough is the purged-through commit timestamp.
-	PurgedThrough uint64
-	// History is the number of streams whose head transaction has ended and
-	// is not yet purged; LagTS is the visible frontier minus the oldest such
-	// commit timestamp at the end of the last pass (purge lag, undo design
-	// §7).
-	History int
-	LagTS   uint64
-}
-
 // Purger is the undo purge of one store: one worker goroutine walking the
 // history lists in commit order up to the horizon (see purge.go).
 //
@@ -498,6 +448,56 @@ type Purger struct {
 	// for a stream, the pass skips that stream's leftover frees, as a purge
 	// that lags behind its head advances. Nil outside tests.
 	holdFrees atomic.Pointer[func(stream int) bool]
+}
+
+// syncFloor counts stream i in the store's idle-stream pages exactly while
+// purge's view of it holds no unpurged transaction — no transaction at or
+// after the head, or the head transaction purged (an advance pending or
+// deferred) — and the stream has a page (space.go, D652). An unknown state (a
+// failed refresh) is not counted: live space is then over-, never
+// under-estimated.
+func (p *Purger) syncFloor(i int, known bool) {
+	ps := &p.streams[i]
+	want := known && ps.head != 0 && (ps.tx == 0 || ps.done)
+	if want == ps.floor {
+		return
+	}
+	ps.floor = want
+	if want {
+		p.s.floorPages.Add(1)
+	} else {
+		p.s.floorPages.Add(-1)
+	}
+}
+
+// headFreed reports whether frees under a deferred advance passed the head's
+// page: the head's page is freed, and may be reused, so it must not be read.
+func (ps *purgeStream) headFreed() bool { return ps.freeSeq > ps.headSeq }
+
+// PurgeStats is a point-in-time view of purge. It is a plain value.
+type PurgeStats struct {
+	// Running reports whether the worker goroutine is alive; Starts and
+	// Exits count its lifecycle.
+	Running       bool
+	Starts, Exits uint64
+	// Passes counts passes; Transactions the transactions purged; Records
+	// the undo records visited; Actions the RecordPurger calls; IDsReleased
+	// the ids those released.
+	Passes, Transactions, Records, Actions, IDsReleased uint64
+	// Advances counts ADVANCE records; PagesFreed the undo pages they freed;
+	// Deferred the head advances deferred at a full page.
+	Advances, PagesFreed, Deferred uint64
+	// Busy counts passes a busy page latch ended early (try-acquisition,
+	// format §15.1); the pass resumes at its next run.
+	Busy uint64
+	// PurgedThrough is the purged-through commit timestamp.
+	PurgedThrough uint64
+	// History is the number of streams whose head transaction has ended and
+	// is not yet purged; LagTS is the visible frontier minus the oldest such
+	// commit timestamp at the end of the last pass (purge lag, undo design
+	// §7).
+	History int
+	LagTS   uint64
 }
 
 // freePage is one page an ADVANCE frees.
@@ -819,10 +819,11 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 
 	budget := p.maxRecs
-	var txs, recs0, actions0, ids0 uint64 = 0, p.recs.Load(), p.actionsN.Load(), p.ids.Load()
+	txs := 0
+	recs0, actions0, ids0 := p.recs.Load(), p.actionsN.Load(), p.ids.Load()
 	defer func() {
 		if txs > 0 {
-			metrics.IncCounter("undo.purge.transactions", txs)
+			metrics.IncCounter("undo.purge.transactions", uint64(txs))
 		}
 		if d := p.recs.Load() - recs0; d > 0 {
 			metrics.IncCounter("undo.purge.records", d)
@@ -834,7 +835,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			metrics.IncCounter("undo.purge.ids_released", d)
 		}
 	}()
-	for int(txs) < p.maxTxs && budget > 0 {
+	for txs < p.maxTxs && budget > 0 {
 		if err := ctx.Err(); err != nil {
 			return progress, false, err
 		}
@@ -885,7 +886,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			return progress, false, err
 		}
 	}
-	if int(txs) >= p.maxTxs {
+	if txs >= p.maxTxs {
 		more = true
 	}
 

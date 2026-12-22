@@ -133,22 +133,22 @@ const (
 type TxStatus uint8
 
 const (
-	// StatusAbsent: the stamp has no entry. The transaction is committed and
+	// StatusAbsent means that the stamp has no entry. The transaction is committed and
 	// visible to every snapshot; the returned timestamp is [FrozenTS].
 	StatusAbsent TxStatus = iota
-	// StatusActive: the transaction is in flight. Its writes are visible only
+	// StatusActive means that the transaction is in flight. Its writes are visible only
 	// to itself; conflicting writers wait on its txid.
 	StatusActive
-	// StatusAborting: the transaction is being rolled back (at runtime or as a
+	// StatusAborting means that the transaction is being rolled back (at runtime or as a
 	// recovery loser). Its writes are invisible; conflicting writers wait on it.
 	StatusAborting
-	// StatusAborted: the rollback ended. The returned timestamp is the visible
+	// StatusAborted means that the rollback ended. The returned timestamp is the visible
 	// frontier when it ended (freeTS).
 	StatusAborted
-	// StatusCommitted: the transaction committed; the returned timestamp is its
+	// StatusCommitted means that the transaction committed; the returned timestamp is its
 	// commit timestamp. A stamp below [TxIDBase] resolves here directly.
 	StatusCommitted
-	// StatusInvalid: the stamp names a txid that was never minted (a sequence
+	// StatusInvalid means that the stamp names a txid that was never minted (a sequence
 	// at or above its stream's next sequence, or sequence 0). It can only come
 	// from a corrupt page; the caller fails stop.
 	StatusInvalid
@@ -515,7 +515,7 @@ func (t *CommitStatus) tryBegin(flags uint64) (txid uint64, info *CommitInfo, ok
 		return 0, nil, false, ErrTxIDExhausted
 	}
 	words := (t.serve + 63) / 64
-	start := rand.IntN(words)
+	start := rand.IntN(words) //nolint:gosec // G404: word choice for load spreading, not security
 	for i := 0; i < words; i++ {
 		w := (start + i) % words
 		valid := ^uint64(0)
