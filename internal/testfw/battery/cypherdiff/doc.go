@@ -28,6 +28,15 @@
 //     model under the engine's identities and keys, and model.AssertEqual
 //     compares the whole store with the model.
 //
+// TestScopeDuel compares the scope profile (cyphergen.GenScope, rmp #3856): one
+// statement at a time, over three small graphs, that binds, drops, shadows and
+// reuses variables. Its evaluator enumerates every binding, and shares neither the
+// parser nor the AST with the engine. It requires a least number of statements for
+// each shape, reduces each failure, and reports one per family; a family that is
+// known and open is a skipped subtest that names its task
+// (GOGRAPH_TEST_AWAITSFIX=1 runs it). tools/neo4jdiff -scope gives the same
+// statements to a Neo4j server as well.
+//
 // A statement the evaluator cannot judge (cyphergen.ErrUnsupported,
 // cyphergen.ErrOrderDependent) is skipped and counted; a seed must still
 // compare at least its quota of statements. The storetest epilogue then

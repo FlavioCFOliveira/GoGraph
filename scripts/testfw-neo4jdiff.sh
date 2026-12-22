@@ -10,6 +10,11 @@
 #                        it; MASTER (masked to 63 bits) becomes the decimal -seed.
 #                        Unset: a random MASTER is drawn and printed.
 #   SEQUENCES            statement sequences to run (default 300)
+#   SCOPE                statements of the scope profile (internal/testfw/cyphergen,
+#                        rmp #3856) to run instead: GoGraph, Neo4j and the reference
+#                        evaluator are compared, and only nodes of the run's own
+#                        label are created and deleted. The default campaign empties
+#                        the database.
 #
 # Exit status: 0 when no server answers (environment precondition, SKIP line) or
 # the campaign found no divergence; 1 when it found divergences; 2 on invalid
@@ -71,6 +76,15 @@ mkdir -p "$outdir"
 rev="$(git -C "$root" rev-parse HEAD)"
 
 go build -C "$root/tools/neo4jdiff" -o "$bin" .
+
+if [[ -n "${SCOPE:-}" ]]; then
+	if ! [[ "$SCOPE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+		echo "testfw-neo4jdiff: SCOPE=$SCOPE is not a positive integer" >&2
+		exit 2
+	fi
+	echo "testfw-neo4jdiff: GOGRAPH_TEST_SEED=$seedvar seed=$seed scope=$SCOPE"
+	exec "$bin" "${pwargs[@]+"${pwargs[@]}"}" -uri "bolt://127.0.0.1:$port" -seed "$seed" -scope "$SCOPE" -budget 10m
+fi
 
 echo "testfw-neo4jdiff: GOGRAPH_TEST_SEED=$seedvar seed=$seed sequences=$seqs report=$report"
 summary="$("$bin" "${pwargs[@]+"${pwargs[@]}"}" -uri "bolt://127.0.0.1:$port" -seed "$seed" \

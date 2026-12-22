@@ -30,6 +30,10 @@
 //     differential (internal/testfw/battery/cypherdiff) duels the engine
 //     against, as the Apache Lucene test framework duels optimised readers
 //     against naive ones (TestDuelingCodecs, CheckHits.checkTopScores);
+//   - GenScope, ScopeQuery and CompareScope are the scope profile (rmp #3856):
+//     statements that bind, drop, shadow and reuse variables, in a tree of their
+//     own, with a brute-force evaluator, a shrinker and the names of the shapes a
+//     statement holds;
 //   - FromEngine, CompareRows, MatchCreated, EntitySig and EquivKey are the comparison helpers the
 //     differential batteries share: engine values in the evaluator's domain,
 //     rows compared as a bag or tie group by tie group, and created entities

@@ -48,6 +48,23 @@
 // paged engine, and DisableAdjacencyCountRewrites leaves the plan shape
 // identical by design.
 //
+// # Relations between statements
+//
+// Every engine of the duel shares one parser, semantic analysis and translation,
+// so a mistake there is the same in all of them. TestRelations (rmp #3866) compares
+// two different statements that openCypher gives the same rows: one with other
+// names, a pattern over a bound relationship and one over a fresh relationship that
+// equals it, a property map and a WHERE, a variable length and its fixed lengths, a
+// pattern and its reverse, the parts of a MATCH in another order, a WITH * in
+// between, a WHERE and its predicate as a column, a null test and a test of the
+// keys. Every returned path is checked against the graph.
+//
+// The statements have a generator and a printer of their own, in which a variable is
+// the entity it stands for and gets a name only as text, so that what refers to what
+// does not come from the engine. A failure is shrunk before it is reported. The test
+// logs how often each relation applied and how often it changed the plan: a relation
+// that never does can show nothing.
+//
 // It holds test files only (and this documentation): no exported API.
 //
 // # Concurrency contract

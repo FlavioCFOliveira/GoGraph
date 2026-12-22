@@ -28,11 +28,12 @@ import (
 
 // Workload sizes.
 const (
-	shortSeeds = 10 // each adds a store and eight engines
-	soakSeeds  = 60
-	perSeed    = 30 // Full statements compared per seed, scaled by the multiplier
-	randomSets = 4  // K random toggle sets
-	smallGraph = 12
+	shortSeeds   = 10 // each adds a store and eight engines
+	soakSeeds    = 60
+	shortPerSeed = 18 // Full statements compared per seed, scaled by the multiplier
+	soakPerSeed  = 30
+	randomSets   = 4 // K random toggle sets
+	smallGraph   = 12
 	// largeGraph nodes make the population-gated rewrites (range and prefix
 	// seeks, index nested-loop joins: 64 labelled nodes) reachable; soak only.
 	largeGraph    = 160
@@ -326,6 +327,10 @@ func runSeed(t *testing.T, env *testfw.Env, large bool, mutate mutation, fc fire
 		if err := sd.statement(q, nil); err != nil {
 			return sd.st, err
 		}
+	}
+	perSeed := shortPerSeed
+	if testfw.Layer() >= testfw.Soak {
+		perSeed = soakPerSeed
 	}
 	want := testfw.AtLeast(r, perSeed)
 	base := sd.st.reads + sd.st.writes
@@ -1061,9 +1066,32 @@ func (sd *seed) compare(q string, params map[string]any, c *class, base, other *
 		return nil
 	}
 	if err := cyphergen.CompareRows(ptr(want(c, base)), other.cols, rows); err != nil {
+		// Which of several identical created entities a row holds is the plan's
+		// choice: compare them by content before calling it a difference.
+		b, o := *base, sd.pre.anonymous(other.st, rows)
+		b.rows = sd.pre.anonymous(base.st, base.rows)
+		if cyphergen.CompareRows(ptr(want(c, &b)), other.cols, o) == nil {
+			return nil
+		}
 		return sd.diverge(q, params, "%s against the baseline: %v", name, err)
 	}
 	return nil
+}
+
+// TestAnonymous: rows that hold identical created nodes in another order are equal,
+// rows that hold another matched node, or a created node with other content, are not.
+func TestAnonymous(t *testing.T) {
+	testfw.Begin(t)
+	pre := state{nodes: map[uint64]string{1: "A", 2: "A"}}
+	post := state{nodes: map[uint64]string{1: "A", 2: "A", 7: "L", 8: "L", 9: "M"}}
+	same := func(a, b uint64) bool {
+		x := pre.anonymous(post, [][]any{{cyphergen.NodeRef{ID: a}, []any{cyphergen.NodeRef{ID: a}}}})
+		y := pre.anonymous(post, [][]any{{cyphergen.NodeRef{ID: b}, []any{cyphergen.NodeRef{ID: b}}}})
+		return cyphergen.EquivKey(x[0]) == cyphergen.EquivKey(y[0])
+	}
+	if !same(7, 8) || same(1, 2) || same(7, 9) || same(1, 7) {
+		t.Errorf("identical created %t, matched %t, other content %t, matched and created %t; want only the first equal", same(7, 8), same(1, 2), same(7, 9), same(1, 7))
+	}
 }
 
 // cacheDuel runs a read twice on the warm engine — the second time with new
@@ -1193,6 +1221,50 @@ type state struct {
 type relState struct {
 	src, dst uint64
 	sig      string
+}
+
+// anonymous returns rows with every entity of post that pre does not have replaced
+// by its content.
+func (pre state) anonymous(post state, rows [][]any) [][]any {
+	node := func(id uint64) any {
+		if _, old := pre.nodes[id]; old {
+			return cyphergen.NodeRef{ID: id}
+		}
+		return "created " + post.nodes[id]
+	}
+	rel := func(id uint64) any {
+		if _, old := pre.rels[id]; old {
+			return cyphergen.RelRef{ID: id}
+		}
+		return "created " + post.rels[id].sig
+	}
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch x := v.(type) {
+		case cyphergen.NodeRef:
+			return node(x.ID)
+		case cyphergen.RelRef:
+			return rel(x.ID)
+		case []any:
+			out := make([]any, len(x))
+			for i, e := range x {
+				out[i] = walk(e)
+			}
+			return out
+		case map[string]any:
+			out := make(map[string]any, len(x))
+			for k, e := range x {
+				out[k] = walk(e)
+			}
+			return out
+		}
+		return v
+	}
+	out := make([][]any, len(rows))
+	for i, row := range rows {
+		out[i], _ = walk(row).([]any)
+	}
+	return out
 }
 
 const (

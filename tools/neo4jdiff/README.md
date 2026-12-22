@@ -51,6 +51,28 @@ go build -o /tmp/neo4jdiff .
   -budget 10m -out report.json -gograph-rev "$(git rev-parse HEAD)"
 ```
 
+### The scope profile
+
+`-scope N` runs `N` statements of `internal/testfw/cyphergen`'s scope profile
+instead of Dinkel's: statements that bind, drop, shadow and reuse variables. Each
+goes to GoGraph, to Neo4j and to the reference evaluator, over the same small
+graphs, and each engine is compared with the evaluator by entity identity.
+
+| Verdict | Meaning |
+|---|---|
+| `DEFECT` | GoGraph differs, Neo4j agrees with the evaluator |
+| `DIALECT` | Neo4j differs, GoGraph agrees with the evaluator |
+| `EVALUATOR` | both differ: check the evaluator against openCypher 9 |
+
+Statements that Neo4j is known to answer otherwise than openCypher 9 are counted
+by reason and not listed (`ScopeQuery.Neo4jDiffers`). The run creates and deletes
+only nodes with its own label, so the database may hold other data; the default
+campaign deletes every node.
+
+```bash
+SCOPE=2000 NEO4J_PASSWORD_FILE=<file> make testfw-neo4jdiff
+```
+
 ## Tests
 
 ```bash
