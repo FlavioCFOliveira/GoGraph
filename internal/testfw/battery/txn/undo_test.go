@@ -55,9 +55,12 @@ func bigValue(i int) value.PropertyValue {
 
 // writeUntil writes big values to ids, cycling, until a write fails or
 // maxWrites writes succeeded; it returns the number of successful writes and
-// the failure.
+// the failure. Each write is its own statement: within one statement a rewrite
+// of a version the transaction already wrote logs no undo (D570), so on few
+// nodes the undo would stop growing below any limit (rmp #3789).
 func writeUntil(ctx context.Context, tx *txT, ids []uint64, maxWrites int) (int, error) {
 	for i := range maxWrites {
+		tx.NextStatement()
 		if err := tx.SetNodeProperty(ctx, ids[i%len(ids)], fmt.Sprintf("b%d", i%5), bigValue(i)); err != nil {
 			return i, err
 		}
