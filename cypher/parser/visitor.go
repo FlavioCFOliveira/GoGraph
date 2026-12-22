@@ -279,8 +279,9 @@ func checkUnionColumns(parts []*ast.SingleQuery, ctx antlr.ParserRuleContext) er
 	first, firstHasAlias := unionBranchColumns(parts[0])
 	for i := 1; i < len(parts); i++ {
 		cols, hasAlias := unionBranchColumns(parts[i])
-		// Column count must always match.
-		if len(cols) != len(first) {
+		// Column count must always match; a `*` stands for columns the parser
+		// does not know.
+		if len(cols) != len(first) || returnsStar(parts[i]) != returnsStar(parts[0]) {
 			return &SemaError{
 				Rule:    "regularQuery",
 				Pos:     positionOf(ctx),
@@ -297,6 +298,11 @@ func checkUnionColumns(parts []*ast.SingleQuery, ctx antlr.ParserRuleContext) er
 		}
 	}
 	return nil
+}
+
+// returnsStar reports whether the RETURN of sq projects `*`.
+func returnsStar(sq *ast.SingleQuery) bool {
+	return sq != nil && sq.Return != nil && sq.Return.Projection != nil && sq.Return.Projection.All
 }
 
 // unionBranchColumns returns (column names, hasAlias) for the trailing
@@ -1292,12 +1298,9 @@ func (v *visitor) visitProjectionBody(ctx gen.IProjectionBodyContext) (*ast.Proj
 	return proj, nil
 }
 
-// VisitProjectionItems handles * or item, item, ….
+// VisitProjectionItems handles item, item, … and *, which items may follow.
 func (v *visitor) VisitProjectionItems(ctx *gen.ProjectionItemsContext) interface{} {
-	if ctx.MULT() != nil {
-		return &projItems{all: true}
-	}
-	pi := &projItems{}
+	pi := &projItems{all: ctx.MULT() != nil}
 	for _, item := range ctx.AllProjectionItem() {
 		r := v.visit(item)
 		if err := firstError(r); err != nil {

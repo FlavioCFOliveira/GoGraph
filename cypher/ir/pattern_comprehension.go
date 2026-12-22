@@ -41,15 +41,15 @@ func (t *translator) translatePatternComprehension(
 ) (LogicalPlan, error) {
 	// Collect outer variables for the Argument leaf. The leaf carries an
 	// explicit tag so the physical builder routes the matching
-	// exec.Argument instance allocated by RollUpApply. Use every variable of
-	// the plan rather than outer.Vars() (top-level only) so that
+	// exec.Argument instance allocated by RollUpApply. Use the variables in
+	// scope rather than outer.Vars() (top-level only) so that
 	// FromVar of an Expand outer — which Expand.Vars() omits — still ends
 	// up in the correlation set. Without this, matchPattern sees the
 	// leading node as unbound and falls back to a Cartesian Apply with a
 	// fresh AllNodesScan over the whole graph instead of correlating to
 	// the outer row.
 	tag := nextArgTag()
-	arg := t.argument(t.facts(outer).all, true, tag)
+	arg := t.argument(t.facts(outer).live, false, tag)
 
 	// Translate the path pattern using the Argument leaf as the base.
 	// PatternComprehension.Pattern is a single *PathPattern; wrap it in a

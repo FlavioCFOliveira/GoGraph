@@ -308,7 +308,7 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 	if child == nil {
 		return nil
 	}
-	bound := t.facts(child).all
+	bound := t.facts(child).live
 	if m, ok := uc.(*ast.Merge); ok {
 		if r := clauseReads(m, bound); t.readAfterWrites(&r, child) {
 			return NewEager(child)
@@ -327,7 +327,7 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 	if child == nil {
 		return nil
 	}
-	bound := t.facts(child).all
+	bound := t.facts(child).live
 	if r := clauseReads(rc, bound); t.readAfterWrites(&r, child) {
 		return NewEager(child)
 	}

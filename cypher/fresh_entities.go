@@ -60,6 +60,9 @@ type writtenNodeSource interface {
 type freshNodeReader struct {
 	written *writtenNodes
 	mut     exec.GraphMutator
+	// view is what the statement reads through; nil for a caller-supplied label
+	// resolver. The paths in a write expression are built from it (rmp #3833).
+	view *lpg.ReadView[string, float64]
 	// rewritten memoises the rewritten copy of each expression, keyed by the
 	// original node: the plan's expressions are immutable and shared, so the
 	// copy is built once per statement and site.

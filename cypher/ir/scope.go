@@ -200,24 +200,19 @@ func (v nameView) withOwn(o nameView) nameView {
 
 // planFacts is what the translator knows of one plan.
 type planFacts struct {
-	// all are the variables any operator of the plan reports, inner sides of
-	// subqueries included.
-	all nameView
-	// live are the variables in scope at the top of the plan: a Projection or an
-	// EagerAggregation ends the scope below it, and the inner side of a subquery
-	// is private.
+	// live are the variables in scope at the top of the plan, named paths
+	// included: a Projection or an EagerAggregation ends the scope below it, and
+	// the inner side of a subquery is private. It is the only set that says what a
+	// clause over the plan can name: a variable that WITH dropped is not bound, and
+	// a clause that names it binds a new one (rmp #3826).
 	live nameView
 	// vars are the variables the plan's own Vars method returns.
 	vars nameView
-	// beyond are the names Vars returns that are not in live: the path of a
-	// NamedPath and the columns of a ProduceResults, through the operators that
-	// pass their child's rows on.
+	// beyond are the names Vars returns that are not in live: the columns of a
+	// ProduceResults, through the operators that pass their child's rows on.
 	beyond []string
 	// rels are the relationship variables in scope.
 	rels nameView
-	// paths are the named paths in scope, and hidden the passthrough columns of
-	// the closest projection ([ProjectionItem.Hidden]).
-	paths, hidden nameView
 	// distinct are the variables whose value is another entity on every row
 	// ([planFacts.rowDistinct]); leaf is the variable of the scan at the bottom,
 	// which counts too unless a projection renamed a variable.
@@ -269,65 +264,45 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	}
 	f := &planFacts{}
 	for _, k := range kids {
-		f.all = f.all.union(k.all, f.all)
 		f.rels = f.rels.union(k.rels, f.rels)
-		f.paths = f.paths.union(k.paths, f.paths)
-		f.hidden = f.hidden.union(k.hidden, f.hidden)
 		f.deletes = f.deletes || k.deletes
 	}
 
 	switch n := p.(type) {
-	case *Projection:
+	case *Projection, *EagerAggregation:
 		f.vars = viewOf(p.Vars())
-		f.all = f.all.withOwn(f.vars)
 		f.live = f.vars
-		f.rels, f.paths, f.hidden = projectedRels(f.vars, first.rels), nameView{}, nameView{}
-		for _, it := range n.Items {
-			if it.Hidden {
-				f.hidden = f.hidden.with(it.Name)
-			}
-		}
-	case *EagerAggregation:
-		f.vars = viewOf(p.Vars())
-		f.all = f.all.withOwn(f.vars)
-		f.live = f.vars
-		f.rels, f.paths, f.hidden = projectedRels(f.vars, first.rels), nameView{}, nameView{}
+		f.rels = projectedRels(f.vars, first.rels)
 	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *Eager:
 		// One row out per row in: nothing is added to the child's scope.
 		f.live, f.vars, f.beyond = first.live, first.vars, first.beyond
 	case *NamedPath:
 		f.vars = viewOf(p.Vars())
-		f.all = f.all.withOwn(f.vars)
-		f.live = first.live
-		f.beyond = []string{n.PathName}
-		f.paths = f.paths.with(n.PathName)
+		f.live = first.live.with(n.PathName)
 	case *ProduceResults:
 		f.vars = viewOf(p.Vars())
-		f.all = f.all.withOwn(f.vars)
 		f.live = first.live
 		f.beyond = n.Columns
 	case *SemiApply, *AntiSemiApply:
-		t.outerOnly(f, kids[0])
+		f.outerOnly(kids[0])
 	case *Foreach:
-		t.outerOnly(f, t.facts(n.Outer))
+		f.outerOnly(t.facts(n.Outer))
 	case *RollUpApply:
-		t.outerOnly(f, t.facts(n.Outer))
+		f.outerOnly(t.facts(n.Outer))
 		f.vars, f.live = f.vars.with(n.CollectVar), f.live.with(n.CollectVar)
-		f.all = f.all.with(n.CollectVar)
 	case *CallSubquery:
-		t.outerOnly(f, t.facts(n.Outer))
+		f.outerOnly(t.facts(n.Outer))
 		for _, c := range n.Columns {
 			f.vars, f.live = f.vars.with(c), f.live.with(c)
-			f.all = f.all.with(c)
 		}
 	case *Apply, *CorrelatedApply, *OptionalApply:
 		outer, inner := kids[0], kids[1]
-		// The inner side starts from an Argument that holds variables of the
-		// outer side, all of them for an OPTIONAL MATCH, so its sets often
-		// contain the outer ones already.
-		f.live = withAll(outer.live, outer.beyond).union(inner.live, outer.all)
+		// The inner side of an OPTIONAL MATCH starts from an Argument that holds
+		// the scope of the outer side, so its sets contain the outer ones already:
+		// Vars of an operator is part of its scope.
+		f.live = withAll(outer.live.union(inner.live, outer.live), outer.beyond)
 		f.live = withAll(f.live, inner.beyond)
-		f.vars = outer.vars.union(inner.vars, outer.all)
+		f.vars = outer.vars.union(inner.vars, outer.live)
 	case *Union, *UnionAll:
 		f.live = withAll(first.live.union(kids[1].live, nameView{}), first.beyond)
 		f.vars = first.vars
@@ -335,11 +310,10 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		// Reached only for an Argument the translator did not make from a scope
 		// ([translator.argument]): its list is short.
 		f.vars = viewOf(p.Vars())
-		f.all, f.live = f.vars, f.vars
+		f.live = f.vars
 	default:
 		// The operator appends its own variables to its child's row.
 		f.vars = viewOf(p.Vars())
-		f.all = f.all.withOwn(f.vars)
 		for _, k := range kids {
 			f.live = f.live.union(k.live, f.live)
 		}
@@ -351,6 +325,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 			f.rels = f.rels.with(e.RelVar)
 		case *VarLengthExpand:
 			f.rels = f.rels.with(e.RelVar)
+			f.live = f.live.with(e.PathVar)
 		case *DeleteNode, *DeleteRelationship, *DetachDelete:
 			f.deletes = true
 		}
@@ -360,9 +335,8 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 }
 
 // outerOnly gives f the scope of outer: the other side of the operator is private.
-func (t *translator) outerOnly(f, outer *planFacts) {
+func (f *planFacts) outerOnly(outer *planFacts) {
 	f.live, f.vars, f.beyond = outer.live, outer.vars, outer.beyond
-	f.paths, f.hidden = outer.paths, outer.hidden
 }
 
 // withAll returns v extended by names.
@@ -443,20 +417,38 @@ func (f *planFacts) rowDistinct() nameView {
 	return f.distinct.with(f.leaf)
 }
 
-// argument returns an Argument leaf with the given tag that passes the variables
-// of scope into the inner side of an operator over outer.
+// argument returns an Argument leaf with the given tag that passes scope, the
+// variables in scope of the outer side of an operator, into its inner side.
 //
-// scope is either every variable of outer (all) or the ones in scope. In the first
-// case the inner side extends the same list, so uniting the two sides again costs
-// nothing.
-func (t *translator) argument(scope nameView, isAll bool, tag uint32) *Argument {
+// joined says that the inner side's variables join the outer scope, as those of an
+// OPTIONAL MATCH do. Its scope then extends the list of the outer one, so uniting
+// the two costs nothing and a chain of such clauses keeps one list. A private inner
+// side extends a layer, which leaves that list to the clauses after it.
+func (t *translator) argument(scope nameView, joined bool, tag uint32) *Argument {
 	a := &Argument{Variables: scope.slice(), Tag: tag}
-	f := &planFacts{all: scope, live: scope.layer(), vars: scope.layer()}
-	if !isAll {
-		f.all = scope.layer()
+	f := &planFacts{live: scope, vars: scope.layer()}
+	if !joined {
+		f.live = scope.layer()
 	}
 	t.remember(a, f)
 	return a
+}
+
+// expandStar returns proj with a `*` that items follow (`RETURN *, 1 AS y`) written
+// out as the variables it stands for over child. A lone `*` stays as it is.
+func (t *translator) expandStar(proj *ast.Projection, child LogicalPlan) *ast.Projection {
+	if proj == nil || !proj.All || len(proj.Items) == 0 {
+		return proj
+	}
+	vars := t.starProjectionVars(child)
+	out := *proj
+	out.All = false
+	out.Items = make([]*ast.ProjectionItem, 0, len(vars)+len(proj.Items))
+	for _, v := range vars {
+		out.Items = append(out.Items, &ast.ProjectionItem{Pos: proj.Pos, Expr: &ast.Variable{Name: v, Pos: proj.Pos}})
+	}
+	out.Items = append(out.Items, proj.Items...)
+	return &out
 }
 
 // starProjectionVars returns the variables a `*` projection (`RETURN *`,
@@ -464,20 +456,10 @@ func (t *translator) argument(scope nameView, isAll bool, tag uint32) *Argument 
 // of plan, sorted by name.
 //
 // The set is the scope, not every variable of the plan: one that an earlier WITH
-// dropped is not projected. From the scope it removes two kinds of name the query
-// author never bound:
-//
-//   - synthetic names minted by the translator — anonymous pattern entities
-//     (`__anon_N`, [IsSyntheticVar]), aggregate slots (`__agg_N`) and
-//     pattern-comprehension slots (`__pc_N`);
-//   - hidden passthrough items of the closest projection ([ProjectionItem.Hidden]),
-//     which carry a pre-projection variable only so a WITH's WHERE or ORDER BY
-//     can read it (`WITH a.name AS name WHERE a.x = 1`): `a` is not in scope
-//     after that WITH.
-//
-// It adds the named paths bound in the current scope ([NamedPath.PathName]),
-// which a NamedPath passes on without counting them as its scope, so `p` in
-// `MATCH p = (a)-->(b) RETURN *` is projected.
+// dropped is not projected. From the scope it removes the synthetic names minted by
+// the translator, which the query author never bound: anonymous pattern entities
+// (`__anon_N`, [IsSyntheticVar]), aggregate slots (`__agg_N`) and
+// pattern-comprehension slots (`__pc_N`).
 //
 // The columns are sorted because the openCypher TCK fixes that order:
 // `MATCH p = (a)-->(b) RETURN *` has header `a | b | p` (Return7 [1]), and
@@ -486,15 +468,10 @@ func (t *translator) argument(scope nameView, isAll bool, tag uint32) *Argument 
 // its reverse. The TCK reference harness compares headers as ordered lists
 // (rmp #3212, #3213).
 func (t *translator) starProjectionVars(plan LogicalPlan) []string {
-	f := t.facts(plan)
-	out := make([]string, 0, f.live.size()+f.paths.size())
-	for _, v := range f.live.slice() {
-		if !isTranslatorInternalVar(v) && !f.hidden.has(v) {
-			out = append(out, v)
-		}
-	}
-	for _, v := range f.paths.slice() {
-		if !f.live.has(v) && !isTranslatorInternalVar(v) && !f.hidden.has(v) {
+	live := t.facts(plan).live
+	out := make([]string, 0, live.size())
+	for _, v := range live.slice() {
+		if !isTranslatorInternalVar(v) {
 			out = append(out, v)
 		}
 	}

@@ -351,6 +351,12 @@ type buildOpts struct {
 	queryCtx context.Context //nolint:containedctx // per-query state owned by the buildOpts holder, not a long-lived field
 	// built counts the plan nodes the build has entered; see [buildOpts.stopped].
 	built uint32
+	// width is the row width of the column map as last known, widthOf the node that
+	// left it, and widthHanded that the next node may start from it; see
+	// build_columns.go.
+	widthHanded bool
+	width       knownWidth
+	widthOf     ir.LogicalPlan
 	// writeFallback, when non-nil, is invoked by [buildOperator]'s default
 	// branch on encountering a write IR node ([ir.CreateNode],
 	// [ir.SetProperty], …). [buildPlanWithMutatorFull] sets it so that a
@@ -5170,7 +5176,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
-	semaErr := sema.MapToBolt(sema.Analyse(astNode))
+	semaErr := sema.MapToBolt(sema.AnalyseWithProcedures(astNode, e.procedureOutputKind))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
 	// (rmp #2399). A text with no placeholder is admitted trivially.
@@ -5247,6 +5253,14 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 			return constrainedPropKind(reg, label, property)
 		}
 		paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
+	}
+	// Filters below a Cartesian product (rmp #3825), after the inference above; see
+	// product_filter_plan.go. A hinted plan keeps the shape its hints prepared.
+	if hints == nil {
+		var pushed bool
+		if plan, pushed = pushProductFilters(plan); pushed {
+			reorderCandidates = collectReorderCandidates(plan)
+		}
 	}
 	// The passes above are linear in the plan; a context done during them refuses
 	// the statement before its entry is published.
@@ -7127,6 +7141,9 @@ func buildPlanWithMutatorFull(
 		return buildOperatorWrite(child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
 	bopts.fresh = newFreshNodeReader(mutator)
+	if r, ok := labelSrc.(*lpgLabelResolver); ok && bopts.fresh != nil {
+		bopts.fresh.view = r.g
+	}
 
 	// buildWriteRoot builds a plan root that produces result columns: a
 	// ProduceResults, or a UNION / UNION ALL of such roots. Each UNION branch
@@ -7342,7 +7359,9 @@ func buildOperatorWrite(
 	if err := bopts.stopped(); err != nil {
 		return nil, err
 	}
+	bopts.enterNode()
 	op, err := buildOperatorWriteRec(plan, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+	bopts.leaveNode(plan)
 	// The write-path counterpart of [buildOperator]'s single wrap point (rmp
 	// #2790): every node buildOperatorWriteRec produces passes through here on the
 	// way out of the recursion, because the recursion calls this function, not
@@ -7390,10 +7409,17 @@ func buildOperatorWriteRec(
 		}
 		// Snapshot schema before adding NodeVar: the propsExprFn must see the
 		// input row layout (which does not include the newly created node).
-		propsSchema := copySchema(schema)
-		if p.NodeVar != "" {
-			schema[p.NodeVar] = schemaWidth(schema)
+		propsMap, _ := p.PropertiesExpr.(*ast.MapLiteral)
+		var propsSchema map[string]int
+		if propsMap != nil {
+			propsSchema = columnsFor(schema, propsMap)
 		}
+		width := bopts.columns(schema)
+		if p.NodeVar != "" {
+			schema[p.NodeVar] = width
+			width++
+		}
+		bopts.noteWidth(p, schema, width)
 		cn, buildErr := exec.NewCreateNode(p.NodeVar, p.Labels, p.Properties, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7403,11 +7429,9 @@ func buildOperatorWriteRec(
 				return nil, buildErr
 			}
 		}
-		if p.PropertiesExpr != nil {
-			if ml, ok := p.PropertiesExpr.(*ast.MapLiteral); ok {
-				if fn := buildPropsEvalFn(ml, propsSchema, params, reg, mutator, bopts, false); fn != nil {
-					cn.WithPropsEvalFn(fn)
-				}
+		if propsMap != nil {
+			if fn := buildPropsEvalFn(propsMap, propsSchema, params, reg, mutator, bopts, false); fn != nil {
+				cn.WithPropsEvalFn(fn)
 			}
 		}
 		if constraintReg != nil {
@@ -7420,14 +7444,14 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		width := bopts.columns(schema)
 		if p.RelVar != "" {
-			schema[p.RelVar] = schemaWidth(schema)
+			schema[p.RelVar] = width
+			width++
 		}
-		// Pass a copy of schema so the operator captures the current state.
-		schemaCopy := make(map[string]int, len(schema))
-		for k, v := range schema {
-			schemaCopy[k] = v
-		}
+		bopts.noteWidth(p, schema, width)
+		// The operator keeps the columns it reads, in a map of its own.
+		schemaCopy := columnsFor(schema, nil, p.StartVar, p.EndVar, p.RelVar)
 		cr, buildErr := exec.NewCreateRelationship(p.StartVar, p.EndVar, p.RelVar, p.RelType, p.Properties, schemaCopy, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7439,9 +7463,7 @@ func buildOperatorWriteRec(
 		}
 		if p.PropertiesExpr != nil {
 			if ml, ok := p.PropertiesExpr.(*ast.MapLiteral); ok {
-				// Use schemaCopy (which captures relationship endpoints) for
-				// property expression evaluation.
-				relPropsSchema := copySchema(schemaCopy)
+				relPropsSchema := columnsFor(schema, ml)
 				if p.RelVar != "" {
 					delete(relPropsSchema, p.RelVar)
 				}
@@ -7458,7 +7480,13 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		var schemaCopy map[string]int
+		if p.ValueExpr != nil {
+			schemaCopy = columnsFor(schema, p.ValueExpr, p.EntityVar)
+		} else {
+			schemaCopy = copySchema(schema)
+		}
 		sp, buildErr := exec.NewSetProperty(p.EntityVar, p.PropertyKey, p.Value, schemaCopy, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7611,7 +7639,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		sl := exec.NewSetLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			// Attaching a label puts the node under that label's UNIQUE
@@ -7627,7 +7656,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.EntityVar)
 		rp := exec.NewRemoveProperty(p.EntityVar, p.PropertyKey, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			rp.WithConstraintRegistry(constraintReg)
@@ -7645,7 +7675,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		rl := exec.NewRemoveLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			// Detaching a label frees that label's UNIQUE reservations; without
@@ -8593,7 +8624,7 @@ func buildPropsEvalFn(
 
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 	return func(row exec.Row) ([]exec.PropEntry, error) {
 		// Build a RowContext that can resolve variable bindings and node
 		// property accesses from the current row.
@@ -8767,7 +8798,7 @@ func buildMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 
 	return func(row exec.Row) ([]exec.PropEntry, []string, error) {
 		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
@@ -8834,7 +8865,7 @@ func buildExprMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, exprAST)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 	if key, value, ok := dynamicPropertyEntryArgs(exprAST); ok {
 		return func(row exec.Row) (expr.Value, error) {
 			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
@@ -9243,7 +9274,7 @@ func buildMergeActionEvals(
 		propKey := e.Key
 		itemSchema := writeEvalRowSchema(schemaCopy, valAST)
 		relSnap := edgeVarSnapshot(bopts, itemSchema)
-		mrs := newMutatorRowSchema(itemSchema)
+		mrs := newMutatorRowSchema(itemSchema).withLists(bopts)
 		out[exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)] = func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
 			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 			// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]: a
@@ -9340,6 +9371,10 @@ func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.Grap
 			continue
 		}
 		v := row[colIdx]
+		if ms.lists != nil && ms.lists[i].kind&bindListKinds != 0 {
+			slots[i] = ms.listValue(i, row)
+			continue
+		}
 		if scalarCols != nil {
 			if _, isScalar := scalarCols[varName]; isScalar {
 				slots[i] = v
@@ -9393,6 +9428,10 @@ func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.Grap
 type mutatorRowSchema struct {
 	rs     rowSchema
 	layout *expr.RowLayout
+	// lists holds, per variable of the walk, how a path or a variable-length
+	// relationship list is rebuilt from the row; nil when there is none.
+	lists []boundVar
+	bopts *buildOpts
 }
 
 // newMutatorRowSchema freezes schema, which the caller must not mutate
@@ -9400,6 +9439,63 @@ type mutatorRowSchema struct {
 func newMutatorRowSchema(schema map[string]int) mutatorRowSchema {
 	rs := newRowSchema(schema)
 	return mutatorRowSchema{rs: rs, layout: newWalkLayout(rs.walk)}
+}
+
+// bindListKinds are the bindings whose column holds the first node of a path or an
+// encoded list of hops, not the value of the variable.
+const bindListKinds = bindPathChain | bindPathVLE | bindVLERel
+
+// withLists returns ms that rebuilds the paths and variable-length relationship
+// lists bopts knows of, as a read clause does ([populateRowCtx]); without it a write
+// expression reads the raw column (rmp #3833).
+func (ms mutatorRowSchema) withLists(bopts *buildOpts) mutatorRowSchema {
+	for i, w := range ms.rs.walk {
+		v, meta := resolveBoundVar(w, bopts, nil)
+		if v.kind&bindListKinds == 0 {
+			continue
+		}
+		if ms.lists == nil {
+			ms.lists, ms.bopts = make([]boundVar, len(ms.rs.walk)), bopts
+		}
+		m := meta.owned()
+		v.meta = &m
+		ms.lists[i] = v
+	}
+	return ms
+}
+
+// listValue returns the value of variable i of the walk, a path or a list of
+// relationships, read through the statement's view. A value a projection already
+// built is kept.
+func (ms mutatorRowSchema) listValue(i int, row exec.Row) expr.Value {
+	var g *lpg.ReadView[string, float64]
+	if ms.bopts.fresh != nil {
+		g = ms.bopts.fresh.view
+	}
+	b := &ms.lists[i]
+	v := row[b.col]
+	if _, built := v.(expr.PathValue); built {
+		return v
+	}
+	if b.kind&bindPathChain != 0 {
+		if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g, ms.bopts); ok {
+			return pv
+		}
+		if chainHopNullPadded(row, b.meta.chain) {
+			return expr.Null
+		}
+	}
+	if b.kind&bindPathVLE != 0 {
+		if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, ms.bopts); ok {
+			return pv
+		}
+	}
+	if b.kind&bindVLERel != 0 {
+		if l, ok := buildVLERelListFromRow(row, b.meta.vleRel, g, ms.bopts); ok {
+			return l
+		}
+	}
+	return v
 }
 
 // txReadViewer is the optional mutator capability [buildRowCtxFromMutator] uses
@@ -9940,7 +10036,9 @@ func buildOperator(
 	if err := bopts.stopped(); err != nil {
 		return nil, err
 	}
+	bopts.enterNode()
 	op, err := buildOperatorRec(plan, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+	bopts.leaveNode(plan)
 	if err == nil && bopts != nil {
 		endScopeAt(plan, bopts)
 	}
@@ -10138,7 +10236,9 @@ func buildOperatorRec(
 	switch p := plan.(type) {
 
 	case *ir.AllNodesScan:
-		schema[p.NodeVar] = schemaWidth(schema)
+		col := bopts.columns(schema)
+		schema[p.NodeVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// A full-node scan always lowers to the serial AllNodesScan. The
 		// morsel-parallel full-scan funnel (exec.ParallelScan) is deliberately not
 		// wired here: it funnels every row through a single channel and runs the
@@ -10156,7 +10256,9 @@ func buildOperatorRec(
 		return exec.NewAllNodesScan(walker), nil
 
 	case *ir.NodeByLabelScan:
-		schema[p.NodeVar] = schemaWidth(schema)
+		col := bopts.columns(schema)
+		schema[p.NodeVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// The paged engine scans the token index (task 3451, D9a recheck).
 		if ps := pagedOfLabelSrc(labelSrc); ps != nil && p.Label != "" {
 			return exec.NewPagedLabelScan(ps, []string{p.Label}), nil
@@ -10347,6 +10449,7 @@ func buildOperatorRec(
 			if err != nil {
 				return nil, err
 			}
+			bopts.keepWidth(p) // a Filter adds no column
 			// Far-endpoint label push, row mode (rmp #3333): a Selection that is
 			// exactly a bare label test on the ToVar of the Expand below it
 			// becomes that Expand's destination gate and is not built. See
@@ -10463,7 +10566,7 @@ func buildOperatorRec(
 		// matches the actual row width — critical for downstream operators (e.g.
 		// a sibling AllNodesScan inside an Apply) that allocate schema slots
 		// based on the row width.
-		schemaBase := schemaWidth(schema)
+		schemaBase := bopts.columns(schema)
 		// srcID dup — anonymous internal slot. Its key is the same string on every
 		// execution, so a cached plan takes it from the entry's memo (rmp #3345).
 		var dupMemo *layoutMemo
@@ -10495,6 +10598,7 @@ func buildOperatorRec(
 			dirCol = schemaBase + 3
 			schema[fmt.Sprintf("__anon_reldir_%d", dirCol)] = dirCol
 		}
+		bopts.noteWidth(p, schema, max(dirCol, schemaBase+2)+1)
 
 		// Record the triplet in chain order so a *ir.NamedPath wrapper above
 		// this subtree can map its IR chain elements to the slots emitted by
@@ -10648,40 +10752,28 @@ func buildOperatorRec(
 		// schema back into the shared schema with each column offset by the
 		// outer's width so the post-Apply combined row layout (outer||inner)
 		// stays addressable downstream.
-		outerWidth := schemaWidth(schema)
+		outerWidth := bopts.columns(schema)
 		innerSchema := map[string]int{}
-		// Snapshot bopts state that records inner-relative column positions
-		// (edgeVarMeta / pathVarMeta / vleRelMeta / pathVarChain /
-		// expandTripletSeq). The inner build adds new entries indexed
-		// against innerSchema's 0-based positions; once the inner schema
-		// is merged with the outer offset those entries become stale, so
-		// we shift every metadata column by outerWidth post-merge. Closes
-		// Match8 [3] (`MATCH ()-->() WITH 1 AS x MATCH ()-[r1]->()<--()
-		// RETURN sum(r1.times)` returned NULL because edgeVarMeta[r1]
-		// still pointed at the inner-only triplet positions, which after
-		// the outer-side offset belonged to outer-or-other columns).
-		var preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys map[string]struct{}
-		var preTripletLen int
-		if bopts != nil {
-			preEdgeKeys = setSnap(bopts.edgeVarMeta)
-			prePathChainKeys = setSnap(bopts.pathVarChain)
-			prePathMetaKeys = setSnap(bopts.pathVarMeta)
-			preVLEKeys = setSnap(bopts.vleRelMeta)
-			preTripletLen = len(bopts.expandTripletSeq)
-		}
+		// The inner build records column positions of its own rows in bopts
+		// (edgeVarMeta, pathVarMeta, vleRelMeta, pathVarChain, expandTripletSeq).
+		// Once the inner schema is merged with the outer offset they are stale,
+		// so endArm shifts them by outerWidth. Closes Match8 [3] (`MATCH ()-->()
+		// WITH 1 AS x MATCH ()-[r1]->()<--() RETURN sum(r1.times)` returned NULL
+		// because edgeVarMeta[r1] still pointed at the inner-only triplet
+		// positions, which after the outer-side offset belonged to other columns).
+		outerFacts := bopts.beginArm()
 		arg := exec.NewArgument()
 		inner, err := buildOperator(innerNode, walker, labelSrc, reg, params, innerSchema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		// Resolve the arm's plans before the rebase below (see rowbind.go).
-		bopts.flushBindPlans()
+		innerWidth := bopts.columns(innerSchema)
+		// Resolves the arm's plans before it moves the facts (see rowbind.go).
+		bopts.endArm(outerFacts, outerWidth)
 		for k, v := range innerSchema {
 			schema[k] = v + outerWidth
 		}
-		// The helper shifts every inner-relative metadata column, including the
-		// named-path segments and leading hops (rmp #3311). It is nil-safe.
-		shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
+		bopts.noteWidth(p, schema, outerWidth+innerWidth)
 		return applyRelDisjoint(exec.NewApply(outer, inner, arg), p, schema, bopts)
 
 	case *ir.CorrelatedApply:
@@ -10697,6 +10789,7 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -10704,6 +10797,7 @@ func buildOperatorRec(
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
+		bopts.keepWidth(p)
 		return exec.NewCorrelatedApply(outer, inner, arg), nil
 
 	case *ir.OptionalApply:
@@ -10713,11 +10807,12 @@ func buildOperatorRec(
 		if err != nil {
 			return nil, err
 		}
-		outerWidth := schemaWidth(schema)
+		outerWidth := bopts.columns(schema)
 		arg := exec.NewArgument()
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -10729,7 +10824,8 @@ func buildOperatorRec(
 		// the real row width (max index + 1) so secondary expression-string keys
 		// (e.g. schema["date({…})"] sharing schema["x"]'s slot) do not inflate
 		// the count.
-		paddedWidth := schemaWidth(schema)
+		paddedWidth := bopts.columns(schema)
+		bopts.keepWidth(p)
 		if paddedWidth < outerWidth {
 			paddedWidth = outerWidth
 		}
@@ -10904,6 +11000,7 @@ func buildOperatorRec(
 		// or OptionalApply), reuse the same exec.Argument instance so the Apply
 		// driver and the leaf share state. Otherwise allocate a fresh, unbound
 		// Argument for standalone use.
+		bopts.keepWidth(p)
 		if argByTag != nil {
 			if a, ok := argByTag[p.Tag]; ok {
 				return a, nil
@@ -11189,7 +11286,9 @@ func buildOperatorRec(
 		// secondary expression-string keys that share an existing column index
 		// (e.g. schema["[1,2,3]"] == schema["lst"] == 0), which inflates
 		// len(schema) without widening the actual row.
-		schema[p.ElementVar] = schemaWidth(schema)
+		col := bopts.columns(schema)
+		schema[p.ElementVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// Tag the UNWIND element as a scalar column so buildIRProjection's
 		// Variable fast path does NOT upgrade an IntegerValue element into
 		// a NodeValue when the integer numerically equals a real NodeID.
@@ -11235,7 +11334,7 @@ func buildOperatorRec(
 		// Always advance the schema by 3 (including anonymous slots) so that
 		// schemaWidth(schema) tracks the actual row width — see the Expand case
 		// for rationale.
-		schemaBase := schemaWidth(schema)
+		schemaBase := bopts.columns(schema)
 		schema[p.FromVar+"__opt_dup"] = schemaBase
 		relKey := p.RelVar
 		if relKey == "" {
@@ -11303,7 +11402,7 @@ func buildOperatorRec(
 		// Always advance schema by 2 — the two emitted COLUMNS (pathList and
 		// dstNodeID), independent of the per-hop list stride; anonymous slots
 		// receive synthetic keys so schemaWidth(schema) matches the row width.
-		schemaBaseVLE := schemaWidth(schema)
+		schemaBaseVLE := bopts.columns(schema)
 		relKey := p.RelVar
 		if relKey == "" {
 			relKey = fmt.Sprintf("__anon_vlrel_%d", schemaBaseVLE)
@@ -12118,6 +12217,7 @@ func (b *buildOpts) forWorker() *buildOpts {
 	// Bind-plan log: a worker builds its subtree at execution time and must not
 	// append to the shared log's backing array; it keeps a log of its own.
 	cp.pendingBindPlans = nil
+	cp.width, cp.widthOf, cp.widthHanded = knownWidth{}, nil, false
 	// Bind-plan slab: a copied slice header would hand the worker the SAME unused
 	// slots the parent build still carves from. A worker allocates its plans one
 	// by one (rmp #3345).
@@ -14850,7 +14950,7 @@ func buildUnwindOperator(
 		g = lw.g
 	}
 
-	schemaSnap := newRowSchema(copySchema(schema))
+	schemaSnap := newRowSchema(columnsFor(schema, p.ListExpr))
 	listExpr := p.ListExpr
 	capturedParams := params
 	capturedReg := reg
@@ -14948,8 +15048,8 @@ type nodeScalarUse struct {
 	// that ALSO appears as a value use (comparison, function arg, arithmetic,
 	// bare `v.k`, …) is value-needed and is dropped from presenceKeys after the
 	// walk (the C1 invariant in [analyseNodeScalarUse]), so the two sets are
-	// always disjoint. presenceKeys is consulted only for relationship variables
-	// today; for node variables it is harmless (the node path ignores it).
+	// always disjoint. Every entity value built from a use must cover these keys
+	// as well as keys: a key left out would read as null (rmp #3831).
 	presenceKeys map[string]struct{}
 	// presenceKeyOrder and presenceMaps intern the presence path's answer (rmp
 	// #2386). The map that path returns holds one constant placeholder per
@@ -15027,12 +15127,18 @@ type nodeScalarUse struct {
 	pathLengthOnly bool
 	// keyReads counts the property reads of the variable the expression spells
 	// (n.k, n["k"], n.k IS NULL), and prefetchKeys — set by
-	// [nodeScalarUse.finishPrefetch] when there are at least two — is the sorted
+	// [nodeScalarUse.finishPrefetch] when there is at least one — is the sorted
 	// set of keys they read (rmp #3336). A lazy node drawn from a pooled arena
-	// then reads all of them in one snapshot call ([nodePropPrefetch]). Read-only
+	// then reads all of them in one snapshot call ([nodePropPrefetch]), and a
+	// concrete partial node holds exactly them ([pagedPartialNode]). Read-only
 	// once the analysis returns.
 	keyReads     int
 	prefetchKeys []string
+	// absentProps holds null under every one of prefetchKeys: the properties of a
+	// concrete partial node that has none of them (rmp #3831). Built once per
+	// analysis, so that such a row allocates no map, and read-only afterwards. nil
+	// for a variable that is never bound to a concrete partial value.
+	absentProps expr.MapValue
 	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
 	// its identity by a subquery body (rmp #3198), whose seed row carries the id,
 	// or as a node element of a pattern predicate (rmp #3319), which reads only
@@ -15378,9 +15484,10 @@ func (u *nodeScalarUse) otherwiseUnused() bool {
 // properties at all, nil otherwise (rmp #3336). Two or more reads are served by
 // one batch read. A single read is served by a batch of one key, read on first
 // use through the slot's position memo (rmp #3346): the shared resolver would
-// resolve the key's interned id and binary-search a wide bag on every row.
+// resolve the key's interned id and binary-search a wide bag on every row. It
+// also sets absentProps, so it must run after the walk set the need flags.
 func (u *nodeScalarUse) finishPrefetch() {
-	u.prefetchKeys = nil
+	u.prefetchKeys, u.absentProps = nil, nil
 	if u.keyReads < 1 || len(u.keys)+len(u.presenceKeys) == 0 {
 		return
 	}
@@ -15395,6 +15502,13 @@ func (u *nodeScalarUse) finishPrefetch() {
 	}
 	slices.Sort(ks)
 	u.prefetchKeys = ks
+	if !u.hasScalarFnNeed() {
+		return
+	}
+	u.absentProps = make(expr.MapValue, len(ks))
+	for _, k := range ks {
+		u.absentProps[k] = expr.Null
+	}
 }
 
 // presenceInternMaxKeys bounds the interned presence table at 2^4 = 16 maps per
@@ -15723,8 +15837,12 @@ var nodeKeyNamesPlaceholder = expr.BoolValue(true)
 //   - keys(n) AND a real value read (n.k) co-occur — full real map (keys(n)
 //     sees every key, n.k reads its true value);
 //   - keys(n) only — a KEY-NAMES placeholder map (no value boxing);
-//   - only value reads (n.k) — just those touched keys with real values;
+//   - only named reads (n.k, n.k IS NULL) — just those touched keys with real
+//     values, or null for a property the node does not have;
 //   - neither — nil.
+//
+// In the last two cases the node is marked partial: reading any other property
+// is an error and not null (rmp #3831).
 //
 // Returns (zero, false) when v is not a resolved NodeID (a plain integer, a
 // Deleted NodeValue stamped by DELETE, etc.), so the caller falls back to the
@@ -19154,7 +19272,7 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// row layout is a pure function of the schema.
 	// From the plan-cache entry's layout memo when the build carries one (rmp
 	// #3097, [layoutMemo]).
-	rs := bopts.filterRowSchema(predExpr, schema)
+	rs := bopts.filterRowSchema(predExpr, columnsRead(schema, predExpr))
 	scalarUse, bail := analyseNodeScalarUseFor(bopts, predExpr)
 	// Keyed on the predicate, like the layout above, so an execution of a cached
 	// plan reuses the binding program an earlier one resolved (rmp #3098). A

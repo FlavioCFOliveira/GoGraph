@@ -39,7 +39,7 @@ import (
 // corrupting the schema map.
 func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan, error) {
 	plan := child
-	bound := t.facts(child).all.layer()
+	bound := t.facts(child).live.layer()
 	for _, pp := range c.Pattern.Paths {
 		err := t.stopped()
 		if err != nil {
@@ -54,7 +54,7 @@ func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan
 		// named every element of a named path, so the NamedPath chain is
 		// complete (rmp #3212).
 		if pp.Variable != nil {
-			plan = applyPathVar(pp, plan)
+			plan = t.applyPathVar(pp, plan)
 		}
 	}
 	return plan, nil
@@ -229,7 +229,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	}
 	if child != nil {
 		if r, ok := mergeSingleHopRel(m.Pattern); ok {
-			outer := t.facts(child).all
+			outer := t.facts(child).live
 			if outer.has(r.srcVar) {
 				if outer.has(r.dstVar) {
 					// Extract ON CREATE / ON MATCH SET items whose
@@ -256,7 +256,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 						// returns null (Merge5 [10]).
 						var plan LogicalPlan = mr
 						if m.Pattern != nil && m.Pattern.Variable != nil {
-							plan = applyPathVar(m.Pattern, plan)
+							plan = t.applyPathVar(m.Pattern, plan)
 						}
 						return plan, nil
 					}
@@ -279,7 +279,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// the relationship). This covers one or more fresh endpoints, multi-hop
 	// chains, and node-targeted ON CREATE/ON MATCH actions.
 	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
-		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).all, onCreate, onMatch, child)
+		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).live, onCreate, onMatch, child)
 		if err != nil {
 			return nil, err
 		}
@@ -296,7 +296,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 		mp.OnMatchSetAll = extractMergeSetAll(m.OnMatch)
 		var plan LogicalPlan = mp
 		if m.Pattern.Variable != nil {
-			plan = applyPathVar(m.Pattern, plan)
+			plan = t.applyPathVar(m.Pattern, plan)
 		}
 		return plan, nil
 	}
@@ -349,7 +349,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// = (a {num: 1}) RETURN p` would surface only the bound node value
 	// (Merge1 [13] / Merge5 [10]).
 	if m.Pattern != nil && m.Pattern.Variable != nil {
-		plan = applyPathVar(m.Pattern, plan)
+		plan = t.applyPathVar(m.Pattern, plan)
 	}
 	return plan, nil
 }

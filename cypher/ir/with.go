@@ -2,6 +2,7 @@ package ir
 
 import (
 	"math"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sortseam"
@@ -43,6 +44,11 @@ import (
 // which has no row-by-row evaluation upstream of the aggregator. In
 // that case the Selection is wrapped on top of the projection instead.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
+	if p := t.expandStar(w.Projection, child); p != w.Projection {
+		expanded := *w
+		expanded.Projection = p
+		w = &expanded
+	}
 	_, _, _, hasAgg := detectAggregation(w.Projection)
 	// A WHERE whose pattern or subquery reads an alias cannot be pushed below
 	// the projection: substVarRefs leaves those expressions untouched, so the
@@ -83,13 +89,13 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	groupBy, groupByExprs, aggs, _ := detectAggregation(aggProj)
 
 	var plan LogicalPlan
+	var items []ProjectionItem
 	if hasAgg {
 		plan = NewEagerAggregationWithExprs(groupBy, groupByExprs, aggs, planAfterComp)
 		// Emit a covering Projection only when there are non-aggregate items that
 		// need renaming (alias not equal to the expression string). In practice the
 		// EagerAggregation already exposes the correct output names, so the
 		// Projection is needed only to preserve ordering and aliasing.
-		var items []ProjectionItem
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
@@ -105,23 +111,26 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 			plan = NewProjection(items, plan)
 		}
 	} else {
-		var items []ProjectionItem
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
 			items = projectionItems(w.Projection, t.starProjectionVars(planAfterComp))
+		}
+		if whereAbove {
+			// The predicate also sees the variables bound before the WITH
+			// (WithWhere7 [3]): carry those it reads and the WITH drops.
+			items = appendWherePassthrough(items, w.Where.Predicate, t.facts(planAfterComp).live)
 		}
 		// openCypher allows ORDER BY (and SKIP/LIMIT) on a WITH to
 		// reference variables that exist BEFORE this projection but
 		// aren't explicitly projected. To preserve them through the
 		// projection so the downstream Sort can read them, append
 		// "hidden" projection items for any pre-projection variable
-		// referenced by ORDER BY but not already in items. The final
-		// projection above ProduceResults / the next WITH will discard
-		// these extras because it only emits its declared columns.
+		// referenced by ORDER BY but not already in items; dropHidden
+		// removes them again above the Sort.
 		// Closes WithOrderBy4 [8] (`WITH a, sum; WITH a, mod ORDER BY
 		// sum LIMIT 3` no longer drops `sum`).
-		items = appendOrderByPassthrough(items, w.Projection, t.facts(planAfterComp).all, false)
+		items = appendOrderByPassthrough(items, w.Projection, t.facts(planAfterComp).live, false)
 		plan = NewProjection(items, planAfterComp)
 		if whereAbove {
 			// Same position relative to DISTINCT, ORDER BY, SKIP and LIMIT as the
@@ -130,6 +139,11 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 			plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
 			if err != nil {
 				return nil, err
+			}
+			if w.Projection.Distinct {
+				// The rows are compared by the declared columns alone. A
+				// DISTINCT carries none for its ORDER BY.
+				plan, items = dropHidden(plan, items), nil
 			}
 		}
 	}
@@ -143,7 +157,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	if hasAgg || w.Projection.Distinct {
 		tail = orderByOverProjection(tail)
 	}
-	plan = applyProjectionTail(plan, tail)
+	plan = dropHidden(applyProjectionTail(plan, tail), items)
 
 	// Aggregation HAVING-style filter: WHERE applies AFTER the
 	// EagerAggregation+Projection because it filters aggregated groups
@@ -157,6 +171,24 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	}
 
 	return plan, nil
+}
+
+// dropHidden returns plan, the tail of a WITH that projects items, without the
+// columns items holds only for its ORDER BY or WHERE ([ProjectionItem.Hidden]). The scope of
+// the clause ends there: a column left in the row is taken for the variable by the
+// next clause that names it, in `WITH b.k AS x ORDER BY b.j MATCH (b)` as in the
+// subqueries the row seeds at run time (rmp #3826).
+func dropHidden(plan LogicalPlan, items []ProjectionItem) LogicalPlan {
+	if !slices.ContainsFunc(items, func(it ProjectionItem) bool { return it.Hidden }) {
+		return plan
+	}
+	kept := make([]ProjectionItem, 0, len(items)-1)
+	for _, it := range items {
+		if !it.Hidden {
+			kept = append(kept, ProjectionItem{Name: it.Name, Expression: it.Name, Expr: &ast.Variable{Name: it.Name}})
+		}
+	}
+	return NewProjection(kept, plan)
 }
 
 // rewriteWithProjectionAliases returns a copy of pred in which every
@@ -989,6 +1021,21 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, pre 
 			Hidden:     true, // ORDER-BY passthrough; excluded from output cols (#1805)
 		})
 		itemNames[v] = struct{}{}
+	}
+	return items
+}
+
+// appendWherePassthrough appends to items a hidden passthrough of every variable of
+// pre that the WHERE predicate pred reads and items does not carry (rmp #3835).
+func appendWherePassthrough(items []ProjectionItem, pred ast.Expression, pre nameView) []ProjectionItem {
+	itemNames := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		itemNames[it.Name] = struct{}{}
+	}
+	var added nameView
+	collectOrderByVars(pred, pre, itemNames, &added)
+	for _, v := range added.slice() {
+		items = append(items, ProjectionItem{Name: v, Expression: v, Expr: &ast.Variable{Name: v}, Hidden: true})
 	}
 	return items
 }

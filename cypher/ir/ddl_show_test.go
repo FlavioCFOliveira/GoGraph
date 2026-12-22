@@ -241,6 +241,7 @@ func TestParseDDL_ShowYieldRejected(t *testing.T) {
 		"SHOW CONSTRAINTS YIELD name, type RETURN name SKIP 1",        // RETURN SKIP
 		"SHOW CONSTRAINTS YIELD name, type RETURN name LIMIT 1",       // RETURN LIMIT
 		"SHOW CONSTRAINTS YIELD name, type RETURN DISTINCT name",      // RETURN DISTINCT
+		"SHOW CONSTRAINTS YIELD name, type RETURN *, 1 AS one",        // an item after * (rmp #3838)
 		"SHOW CONSTRAINTS YIELD type RETURN count(*)",                 // aggregation
 		"SHOW CONSTRAINTS YIELD toUpper(name)",                        // expression in YIELD
 		"SHOW CONSTRAINTS YIELD name RETURN bogus",                    // RETURN refers out of scope

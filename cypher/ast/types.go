@@ -125,15 +125,15 @@ type Projection struct {
 // String returns the Cypher representation of the projection body (without the
 // leading RETURN / WITH keyword).
 func (p *Projection) String() string {
-	if p.All {
-		return "*"
-	}
 	out := ""
 	if p.Distinct {
 		out += "DISTINCT "
 	}
+	if p.All {
+		out += "*"
+	}
 	for i, item := range p.Items {
-		if i > 0 {
+		if i > 0 || p.All {
 			out += ", "
 		}
 		out += item.String()

@@ -24,6 +24,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `duration.between()`, `duration.inMonths()`, `duration.inDays()` and `duration.inSeconds()` raise a
   type error for a non-temporal argument instead of returning null (rmp #3786).
 - `keys()` returns the keys in ascending byte order (rmp #3788).
+- Conditions of a WHERE that read one side of a Cartesian product are applied before the product:
+  `MATCH (a), (b) WHERE id(a) = $s AND id(b) = $d` no longer tests every pair of nodes (rmp #3825).
 - `ORDER BY` on maps orders by size, then by the smallest key that differs, instead of by hash
   (rmp #3787).
 - `properties()` and `keys()` of a node or relationship deleted earlier in the statement raise
@@ -77,6 +79,30 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `datetime()` keeps the instant in the hour a zone repeats (rmp #3817).
 - The GraphML reader reports `ErrInputTooLarge` wherever the cap cuts the text (rmp #3818).
 - `EnableCyclicIntersect` keeps the row order when the closing hop has several types (rmp #3821).
+- A node property tested only with `IS NULL` or `IS NOT NULL` was read as missing when the same
+  expression also used `id()`, `elementId()`, `labels()`, or `=` / `<>` on that node, so the query
+  returned wrong rows without an error. The property is now loaded, and a property the engine did not
+  load can no longer be mistaken for an absent one (rmp #3831).
+- A variable that WITH drops is out of scope for every later clause. A clause that named it again
+  after an OPTIONAL MATCH, or in OPTIONAL MATCH, CREATE, MERGE, FOREACH or a pattern comprehension,
+  took it for the old variable: it returned too few rows, created nothing, or failed. The same
+  happened to a variable read only by the ORDER BY of a WITH. A named path can now be read in the
+  property map of a later MATCH (rmp #3826).
+- A variable returned by a CALL subquery keeps its kind. Reusing a returned node as a relationship, or
+  the reverse, is `SyntaxError: VariableTypeConflict` (rmp #3827).
+- The path of a variable-length pattern stays in scope for `*`, later clauses and subqueries; it was
+  read as null (rmp #3832).
+- CREATE, MERGE and SET read paths and variable-length relationship lists correctly. They failed or
+  stored a wrong number, such as 4 for the length of a path of one hop (rmp #3833).
+- A null node or relationship matches nothing, also when it is the whole pattern (rmp #3834).
+- A subquery or pattern in the WHERE of a WITH sees the variables the WITH drops (rmp #3835).
+- An alias has its type in the WHERE and ORDER BY of its own clause, and a YIELD variable has the type
+  its procedure declares. Misuse is `VariableTypeConflict` (rmp #3836, #3837).
+- Items after `*` in WITH and RETURN are kept: `RETURN *, 1 AS y` lost `y`. An item that repeats a
+  variable of the `*` is a `ColumnNameConflict` (rmp #3838).
+- Building the physical plan of a statement with thousands of `UNWIND`, `MATCH`, `CREATE`, `SET` or
+  `REMOVE` clauses took time or memory quadratic in their number. It is now linear for these chains
+  (rmp #3828).
 - `search/centrality`: `Betweenness`, `WeightedBetweenness` and their context, parallel and store
   forms returned NaN, or a finite score that was too low, without an error when the number of
   shortest paths between two nodes exceeded the largest float64. They now return the correct

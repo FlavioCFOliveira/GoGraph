@@ -239,7 +239,7 @@ func (t *translator) freshAnonVar() string {
 // [Argument] leaf. keepProduceResults is true for a branch of a UNION body; see
 // [TranslateSubquery].
 func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argTag uint32, keepProduceResults bool) (LogicalPlan, error) {
-	arg := t.argument(viewOf(outerVars), true, argTag)
+	arg := t.argument(viewOf(outerVars), false, argTag)
 	plan := LogicalPlan(arg)
 	for _, rc := range q.ReadingClauses {
 		var err error
@@ -571,7 +571,7 @@ func (t *translator) unwindClause(u *ast.Unwind, child LogicalPlan) (LogicalPlan
 // is handled by the recursive updatingClause call.
 func (t *translator) foreachClause(f *ast.Foreach, child LogicalPlan) (LogicalPlan, error) {
 	tag := nextArgTag()
-	var inner LogicalPlan = t.argument(t.facts(child).all, true, tag)
+	var inner LogicalPlan = t.argument(t.facts(child).live, false, tag)
 	inner = NewUnwindExpr(f.Expr.String(), f.Expr, f.Var, inner)
 	for _, uc := range f.Body {
 		var err error
@@ -682,7 +682,7 @@ func (t *translator) withClause(w *ast.With, child LogicalPlan) (LogicalPlan, er
 
 func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan, error) {
 	child = t.isolateReads(r, child)
-	proj := r.Projection
+	proj := t.expandStar(r.Projection, child)
 
 	// Handle pattern comprehensions first: each comprehension item becomes a
 	// RollUpApply layer. rewrittenProj carries the same items with any
@@ -724,7 +724,7 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	// when it is DISTINCT): the sort keys of a collapsing projection read its
 	// columns instead ([orderByOverProjection], rmp #3314).
 	if !hasAgg {
-		items = appendOrderByPassthrough(items, proj, t.facts(planAfterComp).all, true)
+		items = appendOrderByPassthrough(items, proj, t.facts(planAfterComp).live, true)
 	}
 	if hasAgg {
 		plan = NewEagerAggregationWithExprs(groupBy, groupByExprs, aggs, planAfterComp)
@@ -781,7 +781,7 @@ func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (L
 	case *ast.Merge:
 		plan, err := t.mergeClause(v, child)
 		if err == nil {
-			bound := t.facts(child).all
+			bound := t.facts(child).live
 			t.recordMerge(plan, child, &mergeFootprint{reads: clauseReads(v, bound), writes: clauseWrites(v, bound)})
 		}
 		return plan, err

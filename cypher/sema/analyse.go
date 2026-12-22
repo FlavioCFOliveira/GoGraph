@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 )
 
 // IsKnownFunction is an optional hook consulted by [Analyse] to decide
@@ -94,8 +95,25 @@ func isKnownFunctionName(qualifiedLower string) bool {
 //   - EXISTS { } / COUNT { } with a full subquery: analysed in an isolated
 //     child scope; outer variables are visible inside but inner variables do
 //     not leak out.
+//
+// It knows no procedure, so a variable from YIELD has no known type;
+// [AnalyseWithProcedures] checks its use too.
 func Analyse(q ast.Query) []ScopeError {
-	a := &analyser{}
+	return AnalyseWithProcedures(q, nil)
+}
+
+// ProcedureOutputResolver returns the declared kind of an output column of the
+// procedure name in namespace, and false when the procedure or the column is
+// unknown. [expr.KindNull] declares a column of any type. It must be a read-only
+// lookup.
+type ProcedureOutputResolver func(namespace []string, name, column string) (expr.Kind, bool)
+
+// AnalyseWithProcedures is [Analyse] with the declared types of the procedures:
+// a variable from YIELD has the type of its column, so `CALL db.labels() YIELD
+// label MATCH (label)` is a VariableTypeConflict (rmp #3837). A nil resolve
+// knows no procedure.
+func AnalyseWithProcedures(q ast.Query, resolve ProcedureOutputResolver) []ScopeError {
+	a := &analyser{procs: resolve}
 	a.query(q)
 	return a.errs
 }
@@ -116,6 +134,14 @@ type analyser struct {
 	scope     *Scope
 	errs      []ScopeError
 	exprDepth int // current nesting depth of checkExpr BinaryOp/UnaryOp recursion
+	procs     ProcedureOutputResolver
+	// returned are the variables the RETURN of the query binds.
+	returned []returnedVar
+}
+
+// nested returns the analyser of a query inside the one a analyses, over scope.
+func (a *analyser) nested(scope *Scope) *analyser {
+	return &analyser{scope: scope, procs: a.procs}
 }
 
 func (a *analyser) error(e *ScopeError) {
@@ -154,7 +180,7 @@ func (a *analyser) multiQuery(mq *ast.MultiQuery) {
 	// Each branch of a UNION is analysed in an independent scope; they do not
 	// share variable bindings.
 	for _, part := range mq.Parts {
-		sub := &analyser{}
+		sub := a.nested(nil)
 		sub.singleQuery(part)
 		a.errs = append(a.errs, sub.errs...)
 	}
@@ -336,14 +362,11 @@ func (a *analyser) unwindClause(u *ast.Unwind) {
 func (a *analyser) withClause(w *ast.With) {
 	// `WITH *` (Projection.All) preserves every binding currently in scope
 	// — it is a pass-through projection. We must not reset the scope, only
-	// validate the WHERE predicate (and any explicitly listed Items).
-	// The openCypher grammar does not allow mixing `*` and explicit items,
-	// but we tolerate it defensively so a future grammar widening would not
-	// silently drop bindings.
+	// validate the WHERE predicate. The items after the `*` add bindings. Every
+	// variable is a grouping key, so none can be ungrouped or undefined after an
+	// aggregation.
 	if w.Projection.All {
-		for _, item := range w.Projection.Items {
-			a.checkExprForWith(item.Expr)
-		}
+		a.itemsAfterStar(w.Projection)
 		if w.Where != nil {
 			a.whereClause(w.Where)
 		}
@@ -366,15 +389,7 @@ func (a *analyser) withClause(w *ast.With) {
 	projs := make([]projection, 0, len(w.Projection.Items))
 	for _, item := range w.Projection.Items {
 		a.checkExprForWith(item.Expr)
-		// openCypher 9 §5.1.2: every WITH item must be either a bare
-		// Variable (whose name becomes the projected name) or aliased
-		// via AS. A complex expression without an alias has no
-		// downstream name and must be rejected at compile time.
-		if item.Alias == nil {
-			if _, isVar := item.Expr.(*ast.Variable); !isVar {
-				a.error(noExpressionAliasError(item.Pos))
-			}
-		}
+		a.checkWithItemNamed(item)
 		projs = append(projs, projection{item.Expr, item.Alias, item.Pos, a.inferProjectedType(item.Expr)})
 	}
 
@@ -398,18 +413,9 @@ func (a *analyser) withClause(w *ast.With) {
 	//    scope. The reset that follows drops the pre-WITH names so subsequent
 	//    clauses only see projected ones.
 	for _, p := range projs {
-		name := projectedName(p.expr, p.alias)
-		if name == "" {
-			continue
-		}
-		if _, exists := a.scope.LookupLocal(name); exists {
-			// Alias collides with a pre-existing name (e.g. WITH n AS n):
-			// no introduction is needed; the symbol is still in scope.
-			continue
-		}
-		// We intentionally ignore redeclaration here — the post-reset block
-		// below records the canonical introduction (and its error, if any).
-		_ = a.scope.Define(name, p.pos, "any")
+		// Redeclaration is not an error here — the post-reset block below
+		// records the canonical introduction (and its error, if any).
+		a.introduceAlias(p.expr, p.alias, p.pos, p.typ)
 	}
 
 	if w.Where != nil {
@@ -622,6 +628,67 @@ func (a *analyser) inferProjectedType(e ast.Expression) string {
 	return "any"
 }
 
+// checkWithItemNamed reports a WITH item without a name. openCypher 9 §5.1.2: every
+// WITH item must be either a bare Variable (whose name becomes the projected name)
+// or aliased via AS. A complex expression without an alias has no downstream name
+// and must be rejected at compile time.
+func (a *analyser) checkWithItemNamed(item *ast.ProjectionItem) {
+	if _, isVar := item.Expr.(*ast.Variable); item.Alias == nil && !isVar {
+		a.error(noExpressionAliasError(item.Pos))
+	}
+}
+
+// itemsAfterStar analyses the items of a WITH that follow its `*` and binds their
+// names beside those in scope, none of which they may repeat. It does not write the
+// `*` out: a chain of such clauses would cost the square of its length.
+func (a *analyser) itemsAfterStar(proj *ast.Projection) {
+	types := make([]string, len(proj.Items))
+	for i, item := range proj.Items {
+		a.checkExprForWith(item.Expr)
+		a.checkWithItemNamed(item)
+		types[i] = a.inferProjectedType(item.Expr)
+	}
+	for i, item := range proj.Items {
+		name := projectedName(item.Expr, item.Alias)
+		switch {
+		case name == "":
+		case a.isBound(name):
+			a.error(columnNameConflictError(name, item.Pos))
+		default:
+			a.define(name, item.Pos, types[i])
+		}
+	}
+	a.checkNestedAggregation(proj)
+	a.checkOrderByAggregation(proj)
+}
+
+// introduceAlias binds the alias of a projection item to the type its expression
+// has, for the WHERE and ORDER BY of the clause (rmp #3836). It hides a variable of
+// that name bound before the clause. An item that projects a variable under its own
+// name changes nothing.
+func (a *analyser) introduceAlias(expr ast.Expression, alias *string, pos ast.Position, typ string) {
+	name := projectedName(expr, alias)
+	if v, ok := expr.(*ast.Variable); name == "" || ok && v.Name == name {
+		return
+	}
+	a.scope.redefine(name, pos, typ)
+}
+
+// expandStar returns proj with a `*` that items follow written out as the variables
+// it stands for. A lone `*` stays as it is.
+func (a *analyser) expandStar(proj *ast.Projection) *ast.Projection {
+	if !proj.All || len(proj.Items) == 0 {
+		return proj
+	}
+	out := *proj
+	out.All, out.Items = false, nil
+	for _, name := range a.scope.visible() {
+		out.Items = append(out.Items, &ast.ProjectionItem{Pos: proj.Pos, Expr: &ast.Variable{Name: name, Pos: proj.Pos}})
+	}
+	out.Items = append(out.Items, proj.Items...)
+	return &out
+}
+
 // projectedName returns the variable name that a WITH/RETURN projection item
 // introduces into the new scope:
 //   - If there is an AS alias, the alias wins.
@@ -656,10 +723,40 @@ func (a *analyser) callClause(c *ast.Call) {
 		if item.Alias != nil {
 			name = *item.Alias
 		}
-		a.define(name, item.Pos, "any")
+		a.define(name, item.Pos, a.yieldType(c, item.Name))
 	}
 	if c.Where != nil {
 		a.whereClause(c.Where)
+	}
+}
+
+// yieldType returns the static type of the output column of the procedure c calls,
+// in the terms of [analyser.inferProjectedType].
+func (a *analyser) yieldType(c *ast.Call, column string) string {
+	if a.procs == nil {
+		return "any"
+	}
+	kind, ok := a.procs(c.Namespace, c.Procedure, column)
+	if !ok {
+		return "any"
+	}
+	switch kind {
+	case expr.KindNode:
+		return "node"
+	case expr.KindRelationship:
+		return "relationship"
+	case expr.KindPath:
+		return "path"
+	case expr.KindList:
+		return "list"
+	case expr.KindMap:
+		return "map"
+	case expr.KindInteger, expr.KindFloat, expr.KindString, expr.KindBool:
+		return "scalar"
+	case expr.KindNull:
+		return "any"
+	default:
+		return "value" // a temporal value: no graph element, but it has properties
 	}
 }
 
@@ -674,10 +771,14 @@ func (a *analyser) callClause(c *ast.Call) {
 // scope" (Neo4j Cypher 5 manual, CALL subqueries). The column names of the
 // branches agree by construction (the parser checks a UNION's columns), so the
 // first branch names them.
+//
+// A returned variable keeps the type it has in the body, as through a WITH
+// (rmp #3827); one whose type differs between the branches of a UNION is "any".
 func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
-	var returned []string
+	var returned []returnedVar
+	types := map[string]string{}
 	for i, branch := range ast.QueryBranches(c.Query) {
-		sub := &analyser{scope: newScope()}
+		sub := a.nested(newScope())
 		if w, names := ast.ImportingWith(branch); w != nil {
 			for j, name := range names {
 				sym, ok := a.scope.Lookup(name)
@@ -691,11 +792,21 @@ func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
 		}
 		sub.singleQuery(branch)
 		a.errs = append(a.errs, sub.errs...)
-		if i == 0 && branch.Return != nil {
-			returned = returnedNames(branch.Return.Projection, sub.scope)
+		if branch.Return == nil {
+			continue
+		}
+		if i == 0 {
+			returned = sub.returned
+		}
+		for _, v := range sub.returned {
+			if typ, seen := types[v.name]; i > 0 && (!seen || typ != v.typ) {
+				v.typ = "any"
+			}
+			types[v.name] = v.typ
 		}
 	}
-	for _, name := range returned {
+	for _, v := range returned {
+		name := v.name
 		if _, exists := a.scope.Lookup(name); exists {
 			a.error(&ScopeError{
 				Kind:    KindVariableAlreadyBound,
@@ -704,29 +815,28 @@ func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
 			})
 			continue
 		}
-		a.define(name, c.Pos, "any")
+		a.define(name, c.Pos, types[name])
 	}
 }
 
-// returnedNames lists the names a RETURN projection binds: each item's alias,
-// or the name of a bare variable item, and for `RETURN *` every name in scope.
-func returnedNames(p *ast.Projection, scope *Scope) []string {
-	if p == nil {
-		return nil
-	}
-	var out []string
+// returnedVar is a variable a RETURN projection binds, with its static type.
+type returnedVar struct{ name, typ string }
+
+// returnedVars lists the variables the RETURN projection p binds, with the types
+// they have before the clause: each item's alias, or the name of a bare variable
+// item, and for a lone `*` every variable of the query.
+func (a *analyser) returnedVars(p *ast.Projection) []returnedVar {
+	var out []returnedVar
 	if p.All {
-		out = scope.Names()
-		sort.Strings(out)
+		names := a.scope.Names()
+		sort.Strings(names)
+		for _, name := range names {
+			out = append(out, returnedVar{name, a.inferProjectedType(&ast.Variable{Name: name})})
+		}
 	}
 	for _, item := range p.Items {
-		switch {
-		case item.Alias != nil:
-			out = append(out, *item.Alias)
-		default:
-			if v, ok := item.Expr.(*ast.Variable); ok {
-				out = append(out, v.Name)
-			}
+		if name := projectedName(item.Expr, item.Alias); name != "" {
+			out = append(out, returnedVar{name, a.inferProjectedType(item.Expr)})
 		}
 	}
 	return out
@@ -1361,6 +1471,10 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		if !scopeHasAnyName(a.scope) && len(proj.Items) == 0 {
 			a.error(noVariablesInScopeError(proj.Pos))
 		}
+		proj = a.expandStar(proj)
+	}
+	a.returned = a.returnedVars(proj)
+	if proj.All {
 		return
 	}
 	// Reject duplicate output column names (e.g. RETURN 1 AS a, 2 AS a).
@@ -1400,15 +1514,12 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 	// ORDER BY / SKIP / LIMIT references resolve. Redeclaration errors are
 	// suppressed here because the alias often shadows a pre-existing name
 	// (e.g. `RETURN n.id AS n`).
-	for _, item := range proj.Items {
-		name := projectedName(item.Expr, item.Alias)
-		if name == "" {
-			continue
-		}
-		if _, exists := a.scope.LookupLocal(name); exists {
-			continue
-		}
-		_ = a.scope.Define(name, item.Pos, "any")
+	types := make([]string, len(proj.Items))
+	for i, item := range proj.Items {
+		types[i] = a.inferProjectedType(item.Expr)
+	}
+	for i, item := range proj.Items {
+		a.introduceAlias(item.Expr, item.Alias, item.Pos, types[i])
 	}
 	for _, s := range proj.OrderBy {
 		a.checkExpr(s.Expr)
@@ -1777,7 +1888,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 // existsSubquery analyses an EXISTS { … } expression.  The subquery sees all
 // outer-scope variables but may not leak its own variables outwards.
 func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
-	sub := &analyser{scope: a.scope.Child()}
+	sub := a.nested(a.scope.Child())
 	if e.Pattern != nil {
 		sub.patternIntroduce(e.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(e.Pattern)
@@ -1804,7 +1915,7 @@ func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
 // community/cypher/front-end/ast/src/main/scala/org/neo4j/cypher/internal/ast/Query.scala:1157-1207).
 func (a *analyser) subqueryBranches(q ast.Query) {
 	for _, branch := range ast.QueryBranches(q) {
-		sub := &analyser{scope: a.scope.Child()}
+		sub := a.nested(a.scope.Child())
 		sub.singleQuery(branch)
 		a.errs = append(a.errs, sub.errs...)
 	}
@@ -1812,7 +1923,7 @@ func (a *analyser) subqueryBranches(q ast.Query) {
 
 // countSubquery analyses a COUNT { … } expression identically to EXISTS.
 func (a *analyser) countSubquery(c *ast.CountSubquery) {
-	sub := &analyser{scope: a.scope.Child()}
+	sub := a.nested(a.scope.Child())
 	if c.Pattern != nil {
 		sub.patternIntroduce(c.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(c.Pattern)

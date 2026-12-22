@@ -72,6 +72,42 @@ func Bind[L any](e ast.Expression, layout *L) ast.Expression {
 	return fn(e, layout)
 }
 
+// partialNode and partialRel hold the registered markers, a func(N) N and a
+// func(R) R. Written once by [RegisterPartial] during package initialisation;
+// read-only afterwards.
+var partialNode, partialRel any
+
+// RegisterPartial installs the functions that mark a node and a relationship
+// value as partial (rmp #3831). cypher/expr calls it once, from an init function.
+// A second registration is a programming error and panics. It is not safe for
+// concurrent use; it is meant for package initialisation only.
+func RegisterPartial(node, rel any) {
+	if partialNode != nil {
+		panic("exprseam: RegisterPartial called twice")
+	}
+	partialNode, partialRel = node, rel
+}
+
+// PartialNode returns the function that marks a node value of type N as partial:
+// reading a property its map does not hold is then an error of the evaluator and
+// not null. The caller stores null under every key it looked for and did not
+// find. It is a function value, resolved once, so that a caller on a per-row path
+// pays no type assertion.
+//
+// A missing registration or a mismatched type panics.
+func PartialNode[N any]() func(N) N { return partialMarker[N](partialNode) }
+
+// PartialRel is [PartialNode] for a relationship value of type R.
+func PartialRel[R any]() func(R) R { return partialMarker[R](partialRel) }
+
+func partialMarker[T any](registered any) func(T) T {
+	fn, ok := registered.(func(T) T)
+	if !ok {
+		panic(fmt.Sprintf("exprseam: no partial marker registered for type %T", *new(T)))
+	}
+	return fn
+}
+
 // indexProbe holds the registered probe setter, a func(*L, *atomic.Int64).
 // Written once by [RegisterIndexProbe] during package initialisation;
 // read-only afterwards.

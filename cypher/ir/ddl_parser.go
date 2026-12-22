@@ -431,6 +431,9 @@ func checkShowReturn(p *ast.Projection, inScope map[string]bool) error {
 		return fmt.Errorf("ir: SHOW: ORDER BY / SKIP / LIMIT are not supported")
 	}
 	if p.All {
+		if len(p.Items) > 0 {
+			return fmt.Errorf("ir: SHOW: RETURN * with further items is not supported")
+		}
 		return nil
 	}
 	for _, item := range p.Items {

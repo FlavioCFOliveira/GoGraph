@@ -45,6 +45,25 @@ func TestBind_Contract(t *testing.T) {
 	})
 }
 
+func TestPartial_Contract(t *testing.T) {
+	savedNode, savedRel := partialNode, partialRel
+	partialNode, partialRel = nil, nil
+	t.Cleanup(func() { partialNode, partialRel = savedNode, savedRel })
+
+	mustPanic(t, "no partial marker registered", func() { PartialNode[int]() })
+	mustPanic(t, "no partial marker registered", func() { PartialRel[string]() })
+
+	RegisterPartial(func(n int) int { return n + 1 }, func(s string) string { return s + "!" })
+	if got := PartialNode[int]()(1); got != 2 {
+		t.Fatalf("PartialNode = %d, want the registered marker's result", got)
+	}
+	if got := PartialRel[string]()("r"); got != "r!" {
+		t.Fatalf("PartialRel = %q, want the registered marker's result", got)
+	}
+	mustPanic(t, "no partial marker registered", func() { PartialNode[string]() })
+	mustPanic(t, "called twice", func() { RegisterPartial(nil, nil) })
+}
+
 func TestSetIndexProbe_Contract(t *testing.T) {
 	saved := indexProbe
 	indexProbe = nil

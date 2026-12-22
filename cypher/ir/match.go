@@ -189,11 +189,11 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, child LogicalPlan, o
 	if pat == nil || len(pat.Paths) == 0 {
 		// No paths — the inner subtree is just the Argument leaf so the outer
 		// OptionalApply has something to drive (one inner row per outer row).
-		return t.argument(t.facts(child).all, true, outerArgTag), nil
+		return t.argument(t.facts(child).live, true, outerArgTag), nil
 	}
 
 	defer t.enterClause(pat, child)()
-	ctx := &optionalInnerCtx{outerVars: t.facts(child).all}
+	ctx := &optionalInnerCtx{outerVars: t.facts(child).live}
 	// Any name visible to the outer scope is visible to the first inner path.
 	ctx.innerBound = ctx.outerVars.layer()
 
@@ -636,6 +636,8 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 		// path needs no Scan/Expand — the upstream row already carries
 		// every binding the pattern names.
 		if i == pure {
+			// A null relationship matches nothing (rmp #3834).
+			plan = notNull(plan, pathRelVars(pp)[0])
 			for _, v := range pathPatternVars(pp) {
 				boundVars = boundVars.with(v)
 			}
@@ -760,14 +762,18 @@ func pathRelVars(pp *ast.PathPattern) []string {
 // in order to stitch the full path. The single-VLE case behaves
 // identically to the previous "first-VLE-only" tagging because the
 // segments slice ends up with one entry.
-func setPathVarOnVLE(plan LogicalPlan, pathVar string) {
+//
+// The path is a variable of the scope from the first VLE up ([translator.derive]):
+// the facts of the plans above one are derived again. tagged reports such a plan.
+func (t *translator) setPathVarOnVLE(plan LogicalPlan, pathVar string) (tagged bool) {
 	if plan == nil {
-		return
+		return false
 	}
 	if vle, ok := plan.(*VarLengthExpand); ok {
 		if vle.PathVar == "" {
 			vle.PathVar = pathVar
 		}
+		tagged = true
 		// Continue walking so chained VLEs also get tagged.
 	}
 	if ex, ok := plan.(*Expand); ok {
@@ -779,8 +785,12 @@ func setPathVarOnVLE(plan LogicalPlan, pathVar string) {
 		// pathVarMeta as a leading segment (Match6 [14]).
 	}
 	for _, child := range plan.Children() {
-		setPathVarOnVLE(child, pathVar)
+		tagged = t.setPathVarOnVLE(child, pathVar) || tagged
 	}
+	if tagged {
+		delete(t.known, plan)
+	}
+	return tagged
 }
 
 // pathHasVarLength reports whether pp contains at least one variable-length
@@ -846,12 +856,12 @@ func buildPathChain(pp *ast.PathPattern) []PathChainElement {
 // operator carrying the explicit alternating chain so the physical builder
 // can reconstruct a PathValue from the (srcID, edgeID, dstID) triplets
 // emitted by each fixed-length Expand step.
-func applyPathVar(pp *ast.PathPattern, plan LogicalPlan) LogicalPlan {
+func (t *translator) applyPathVar(pp *ast.PathPattern, plan LogicalPlan) LogicalPlan {
 	if pp == nil || pp.Variable == nil || plan == nil {
 		return plan
 	}
 	if pathHasVarLength(pp) {
-		setPathVarOnVLE(plan, *pp.Variable)
+		t.setPathVarOnVLE(plan, *pp.Variable)
 		return plan
 	}
 	chain := buildPathChain(pp)
@@ -1188,7 +1198,7 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 		}
 		el = el.Next
 	}
-	plan = applyPathVar(pp, plan)
+	plan = t.applyPathVar(pp, plan)
 	return plan, nil
 }
 
@@ -1227,6 +1237,11 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar
 
+	if el.Next == nil && len(el.Node.Labels) == 0 {
+		// Nothing else of the path reads the node, and null matches no node
+		// (Match3 [27]; rmp #3834).
+		plan = notNull(plan, sharedLeadVar)
+	}
 	// Enforce any label/property constraints declared on the leading node.
 	// Wrap label predicates in a typed AST node so the physical builder
 	// evaluates them via expr.Eval — opaque string predicates fall through
@@ -1289,8 +1304,14 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 		}
 		el = el.Next
 	}
-	plan = applyPathVar(pp, plan)
+	plan = t.applyPathVar(pp, plan)
 	return plan, nil
+}
+
+// notNull returns plan without the rows on which the variable v is null.
+func notNull(plan LogicalPlan, v string) LogicalPlan {
+	e := &ast.UnaryOp{Operator: "IS NOT NULL", Operand: &ast.Variable{Name: v}}
+	return NewSelectionExpr(e.String(), e, plan)
 }
 
 // matchShortestPath translates a named shortestPath()/allShortestPaths()

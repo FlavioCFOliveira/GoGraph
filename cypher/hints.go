@@ -207,8 +207,11 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 			bound[m.Variable] = struct{}{}
 			continue
 		case *ast.With:
-			if m.Projection != nil && !m.Projection.All {
+			if m.Projection != nil {
 				next := map[string]struct{}{}
+				if m.Projection.All {
+					next = bound
+				}
 				for _, it := range m.Projection.Items {
 					if it.Alias != nil {
 						next[*it.Alias] = struct{}{}

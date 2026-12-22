@@ -61,8 +61,9 @@ func collectAllVars(plan LogicalPlan) []string {
 //     (the operator's own Vars()). Upstream variables NOT among them are
 //     no longer in scope.
 //   - Passthrough operators (Selection, Sort, Top, Limit, Distinct,
-//     NamedPath, Eager, ProduceResults): descend to child. The operator
+//     Eager, ProduceResults): descend to child. The operator
 //     adds no new bindings of its own beyond what child provides.
+//   - NamedPath: the child's live outputs plus the path (rmp #3826).
 //   - Subquery-filter operators (SemiApply, AntiSemiApply): return the
 //     OUTER side's live outputs only. Their Children() is
 //     {Outer, Inner}, but their own Vars() is documented as
@@ -146,7 +147,13 @@ func liveOutputVars(plan LogicalPlan) map[string]struct{} { // case-per-operator
 			out[c] = struct{}{}
 		}
 		return out
-	case *Selection, *Sort, *Top, *Limit, *Distinct, *Skip, *NamedPath, *Eager, *ProduceResults:
+	case *NamedPath:
+		out = nonNil(liveOutputVars(p.Child))
+		if p.PathName != "" {
+			out[p.PathName] = struct{}{}
+		}
+		return out
+	case *Selection, *Sort, *Top, *Limit, *Distinct, *Skip, *Eager, *ProduceResults:
 		for _, c := range plan.Children() {
 			for k := range liveOutputVars(c) {
 				out[k] = struct{}{}
@@ -154,7 +161,11 @@ func liveOutputVars(plan LogicalPlan) map[string]struct{} { // case-per-operator
 		}
 		return out
 	default:
-		// Producer / appender: union of self Vars() and child live outputs.
+		// Producer / appender: union of self Vars() and child live outputs, and
+		// the path a variable-length expansion belongs to (rmp #3832).
+		if vle, ok := plan.(*VarLengthExpand); ok && vle.PathVar != "" {
+			out[vle.PathVar] = struct{}{}
+		}
 		for _, v := range plan.Vars() {
 			if v != "" {
 				out[v] = struct{}{}
@@ -321,45 +332,6 @@ func outputVarSet(plan LogicalPlan) map[string]struct{} {
 	return out
 }
 
-// collectScopeExtras adds to hidden the hidden passthrough items, and to paths
-// the named-path variables, of the scope at the top of plan. It follows the
-// same scope edges as [liveOutputVars]: it stops at a [Projection] or an
-// [EagerAggregation] and enters only the outer side of an operator whose inner
-// side is a private subquery scope.
-func collectScopeExtras(plan LogicalPlan, hidden, paths map[string]struct{}) {
-	switch p := plan.(type) {
-	case nil:
-		return
-	case *Projection:
-		for _, it := range p.Items {
-			if it.Hidden {
-				hidden[it.Name] = struct{}{}
-			}
-		}
-	case *EagerAggregation:
-		return
-	case *NamedPath:
-		if p.PathName != "" {
-			paths[p.PathName] = struct{}{}
-		}
-		collectScopeExtras(p.Child, hidden, paths)
-	case *SemiApply:
-		collectScopeExtras(p.Outer, hidden, paths)
-	case *AntiSemiApply:
-		collectScopeExtras(p.Outer, hidden, paths)
-	case *RollUpApply:
-		collectScopeExtras(p.Outer, hidden, paths)
-	case *Foreach:
-		collectScopeExtras(p.Outer, hidden, paths)
-	case *CallSubquery:
-		collectScopeExtras(p.Outer, hidden, paths)
-	default:
-		for _, c := range plan.Children() {
-			collectScopeExtras(c, hidden, paths)
-		}
-	}
-}
-
 // rowDistinctVars returns the variables of child whose value is a different
 // entity on every row child emits: the variables of the entities created on
 // child's spine above any operator that could repeat a row, and the variable
@@ -428,6 +400,12 @@ var scopeStatements = []string{
 	"MATCH (a), (b), (a)-[r]->(c), p = (d)-[*1..2]->(b) MATCH (c)-[r]->() RETURN *",
 	"UNWIND [1] AS x UNWIND [2] AS y WITH x, count(y) AS n MATCH (y) WITH DISTINCT n, y ORDER BY n LIMIT 1 RETURN *",
 	"MATCH (a) RETURN a UNION MATCH (b) RETURN b AS a",
+	"MATCH (b) WITH 1 AS x OPTIONAL MATCH (c) MATCH (b) OPTIONAL MATCH (c)-[r]->(d) RETURN *",
+	"MATCH (b) WITH b.k AS x ORDER BY b.j OPTIONAL MATCH (b) MATCH (b)-[r]->(c) RETURN *",
+	"MATCH p = (a)-->(b) CREATE (c) WITH *, 1 AS x OPTIONAL MATCH (d {k: length(p)}) MATCH (e) RETURN *",
+	"MATCH p = (a)-[*1..2]->(b)-->(c) OPTIONAL MATCH q = (c)-[r*]->(d {k: length(p)}) MATCH (e) RETURN *",
+	"MATCH (a), q = (b)-[*]->(a) WITH a.k AS k WHERE EXISTS { MATCH (a {k: k}) } WITH *, 1 AS y MATCH (a), ()-[r]->() RETURN *",
+	"MATCH (a), (b) WITH a MERGE (a)-[:R]->(b) FOREACH (x IN [1] | MERGE (a)-[:R]->(c)) CREATE (c) RETURN *",
 }
 
 func setOf(v nameView) map[string]struct{} {
@@ -470,7 +448,6 @@ func TestPlanFactsMatchWalks(t *testing.T) {
 		for p, f := range tr.known {
 			compared++
 			for name, pair := range map[string][2]map[string]struct{}{
-				"all":      {setOf(f.all), collectPlanVars(p)},
 				"live":     {setOf(f.live), nonNil(liveOutputVars(p))},
 				"vars":     {setOf(f.vars), nonNil(outputVarSet(p))},
 				"rels":     {setOf(f.rels), liveRelVars(p)},
@@ -481,15 +458,12 @@ func TestPlanFactsMatchWalks(t *testing.T) {
 					t.Errorf("%s\n%s of %T: kept %v, walk %v", q, name, p, slices.Sorted(maps.Keys(pair[0])), slices.Sorted(maps.Keys(pair[1])))
 				}
 			}
-			hidden, paths := map[string]struct{}{}, map[string]struct{}{}
-			collectScopeExtras(p, hidden, paths)
-			if !maps.Equal(setOf(f.hidden), hidden) || !maps.Equal(setOf(f.paths), paths) || f.deletes != ContainsDelete(p) {
+			if f.deletes != ContainsDelete(p) {
 				failed++
-				t.Errorf("%s\n%T: kept hidden %v, paths %v, deletes %v; walk %v, %v, %v", q, p,
-					f.hidden.slice(), f.paths.slice(), f.deletes, hidden, paths, ContainsDelete(p))
+				t.Errorf("%s\n%T: kept deletes %v, walk %v", q, p, f.deletes, ContainsDelete(p))
 			}
-			if n := f.all.size(); n != len(setOf(f.all)) {
-				t.Errorf("%s\nall of %T holds a name twice: %v", q, p, f.all.slice())
+			if n := f.live.size(); n != len(setOf(f.live)) {
+				t.Errorf("%s\nlive of %T holds a name twice: %v", q, p, f.live.slice())
 			}
 			if failed > 10 {
 				t.FailNow()
@@ -499,14 +473,6 @@ func TestPlanFactsMatchWalks(t *testing.T) {
 	if compared < 200 {
 		t.Fatalf("%d plans compared", compared)
 	}
-}
-
-func collectPlanVars(p LogicalPlan) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, v := range collectAllVars(p) {
-		out[v] = struct{}{}
-	}
-	return out
 }
 
 func nonNil(m map[string]struct{}) map[string]struct{} {

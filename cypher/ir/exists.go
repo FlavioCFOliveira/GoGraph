@@ -26,7 +26,7 @@ import (
 //
 // correlationVars are the variable names that are in scope in the outer plan,
 // computed by [planFacts.live]. Neither of the two obvious shortcuts is
-// correct: outer.Vars() is too NARROW and the set of every variable of outer ([planFacts.all]) is too WIDE.
+// correct: outer.Vars() is too NARROW and the set of every variable of outer is too WIDE.
 // See [existsSubPlan] for both failure modes.
 
 // translateExistsPredicate inspects predExpr and, if it is a top-level EXISTS
@@ -103,7 +103,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 //     `id(a)`, `a` itself — lands on a slot the row does not carry and
 //     evaluates to null.
 //
-// Too WIDE — the set of every variable of outer ([planFacts.all]). That walker descends every child, and
+// Too WIDE — the set of every variable of outer. That walk descends every child, and
 // [SemiApply.Children] / [AntiSemiApply.Children] return {Outer, Inner} while
 // [SemiApply.Vars] is documented as "only outer variables are visible
 // downstream". It therefore harvests a PRIOR subquery's private bindings, and

@@ -1,6 +1,10 @@
 package sema
 
-import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+import (
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // Symbol records the introduction point of a variable within a scope.
 type Symbol struct {
@@ -51,6 +55,22 @@ func (s *Scope) Define(name string, pos ast.Position, typ string) *ScopeError {
 	}
 	s.symbols[name] = &Symbol{Name: name, Pos: pos, Type: typ}
 	return nil
+}
+
+// redefine binds name in this scope to a symbol of the given type, in place of the
+// one it holds, if any: the alias of a projection hides an earlier variable.
+func (s *Scope) redefine(name string, pos ast.Position, typ string) {
+	s.symbols[name] = &Symbol{Name: name, Pos: pos, Type: typ}
+}
+
+// visible returns the sorted names of this scope and its ancestors.
+func (s *Scope) visible() []string {
+	var out []string
+	for cur := s; cur != nil; cur = cur.parent {
+		out = append(out, cur.Names()...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // Lookup searches for name starting in the current scope and walking up the

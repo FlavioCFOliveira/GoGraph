@@ -486,6 +486,9 @@ type NodeValue struct {
 	// accessors (id, type) and the structural fields (ID, Type) stay
 	// readable so `RETURN type(r)` after `DELETE r` still works.
 	Deleted bool
+	// partial reports that Properties holds only the properties one expression
+	// reads. See partial.go.
+	partial bool
 }
 
 // Kind implements [Value].
@@ -816,6 +819,8 @@ type RelationshipValue struct {
 	EndID      uint64
 	// Deleted — see [NodeValue.Deleted].
 	Deleted bool
+	// partial — see NodeValue.partial.
+	partial bool
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

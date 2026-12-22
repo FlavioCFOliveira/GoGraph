@@ -680,12 +680,7 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 		if r.Deleted {
 			return nil, deletedPropertyError(n.Key, "node")
 		}
-		if r.Properties != nil {
-			if v, ok := r.Properties[n.Key]; ok {
-				return v, nil
-			}
-		}
-		return Null, nil
+		return entityProperty(r.Properties, n.Key, r.partial)
 	case *LazyNodeValue:
 		// Lazy node fast path: resolve only the touched property from
 		// storage. A LazyNodeValue is constructed solely for nodes the
@@ -699,12 +694,7 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 		if r.Deleted {
 			return nil, deletedPropertyError(n.Key, "relationship")
 		}
-		if r.Properties != nil {
-			if v, ok := r.Properties[n.Key]; ok {
-				return v, nil
-			}
-		}
-		return Null, nil
+		return entityProperty(r.Properties, n.Key, r.partial)
 	case *LazyRelationshipValue:
 		// Lazy relationship fast path: resolve only the touched property from
 		// storage. A LazyRelationshipValue is constructed solely for
@@ -795,7 +785,7 @@ func evalSubscript(n *ast.SubscriptExpr, row RowContext, st *evalCallState, para
 		if c.Deleted {
 			return nil, deletedPropertyError(string(sk), "node")
 		}
-		return subscriptMap(c.Properties, idx), nil
+		return entityProperty(c.Properties, string(sk), c.partial)
 	case *LazyNodeValue:
 		// Lazy node subscript: only a String key is valid (same TypeError
 		// surface as the eager NodeValue branch). The static analysis only
@@ -814,7 +804,7 @@ func evalSubscript(n *ast.SubscriptExpr, row RowContext, st *evalCallState, para
 		if c.Deleted {
 			return nil, deletedPropertyError(string(sk), "relationship")
 		}
-		return subscriptMap(c.Properties, idx), nil
+		return entityProperty(c.Properties, string(sk), c.partial)
 	case *LazyRelationshipValue:
 		// Lazy relationship subscript: only a String key is valid (same
 		// TypeError surface as the eager RelationshipValue branch). The static
@@ -852,9 +842,7 @@ func subscriptList(list ListValue, idx Value) Value {
 	return list[pos]
 }
 
-// subscriptMap returns m[idx] for any MapValue-shaped container (used for
-// MapValue itself and for the Properties of NodeValue / RelationshipValue).
-// Non-string keys and absent keys both yield NULL.
+// subscriptMap returns m[idx] for a MapValue. Non-string keys and absent keys both yield NULL.
 func subscriptMap(m MapValue, idx Value) Value {
 	k, ok := idx.(StringValue)
 	if !ok {

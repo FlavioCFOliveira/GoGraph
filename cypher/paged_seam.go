@@ -44,6 +44,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -100,7 +101,8 @@ const (
 	propsNone propMode = iota
 	// propsAll reads every property with its value.
 	propsAll
-	// propsKeys reads only the keys of a key set, with their values.
+	// propsKeys reads only the keys of a list, with their values. An entity that
+	// has some of them holds null under the others; one that has none has no map.
 	propsKeys
 	// propsKeyNames reads every key under a non-null placeholder value (keys()).
 	propsKeyNames
@@ -108,7 +110,7 @@ const (
 
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
-func (r pagedRead) node(id uint64, labels bool, mode propMode, keys map[string]struct{}) (expr.NodeValue, bool, error) {
+func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (expr.NodeValue, bool, error) {
 	k := r.ps.PagedKernel()
 	nc := k.NodeCursor()
 	defer nc.Close()
@@ -166,13 +168,12 @@ func (r pagedRead) labelNames(nc *kernel.NodeCursor) ([]string, error) {
 }
 
 // propMap materialises the properties pc is positioned on as mode and keys
-// select. A version with no selected property yields a nil map, as the old
-// engine's nodePropsToExprMap does.
-func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys map[string]struct{}) (expr.MapValue, error) {
+// select. An entity with no selected property yields a nil map.
+func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []string) (expr.MapValue, error) {
 	ts := r.ps.PagedTokens()
 	var props expr.MapValue
 	if mode == propsKeys {
-		for name := range keys {
+		for _, name := range keys {
 			tok, ok, err := ts.Lookup(r.ctx, record.TokenPropKey, name)
 			if err != nil {
 				return nil, fmt.Errorf("cypher: resolve property key %q: %w", name, err)
@@ -193,6 +194,9 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys map[st
 			}
 			if props == nil {
 				props = make(expr.MapValue, len(keys))
+				for _, k := range keys {
+					props[k] = expr.Null
+				}
 			}
 			props[name] = lpgPropToExpr(pv)
 		}
@@ -340,7 +344,7 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 // rel reads relationship relID: its stored endpoints and type, and its
 // properties as mode selects. ok is false when the relationship does not exist
 // at the snapshot.
-func (r pagedRead) rel(relID uint64, mode propMode, keys map[string]struct{}) (expr.RelationshipValue, bool, error) {
+func (r pagedRead) rel(relID uint64, mode propMode, keys []string) (expr.RelationshipValue, bool, error) {
 	k := r.ps.PagedKernel()
 	rc := k.RelCursor()
 	defer rc.Close()
@@ -461,8 +465,16 @@ func pagedUpgradeNodeID(ps exec.PagedSource, v expr.Value) expr.Value {
 	return nv
 }
 
+// markPartialNode and markPartialRel mark a value whose property map holds only
+// what one expression reads, so that reading any other property fails the
+// statement instead of answering null (rmp #3831).
+var (
+	markPartialNode = exprseam.PartialNode[expr.NodeValue]()
+	markPartialRel  = exprseam.PartialRel[expr.RelationshipValue]()
+)
+
 // pagedPartialNode is the paged buildPartialNodeValueForFn: a concrete node
-// carrying only what use needs.
+// carrying only what use needs, marked partial unless it holds every key.
 func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (expr.NodeValue, bool) {
 	iv, ok := v.(expr.IntegerValue)
 	if !ok || iv < 0 {
@@ -473,15 +485,21 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 	case use.needsKeyNames && len(use.keys) > 0:
 		mode = propsAll
 	case use.needsKeyNames:
-		mode = propsKeyNames
-	case len(use.keys) > 0:
+		mode = propsKeyNames // the placeholders also answer IS [NOT] NULL
+	case len(use.prefetchKeys) > 0:
 		mode = propsKeys
 	}
 	r := pagedReader(ps)
-	nv, exists, err := r.node(uint64(iv), use.needsLabelList || use.needsLabels, mode, use.keys)
+	nv, exists, err := r.node(uint64(iv), use.needsLabelList || use.needsLabels, mode, use.prefetchKeys)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return expr.NodeValue{}, false
+	}
+	if mode == propsKeys && nv.Properties == nil {
+		nv.Properties = use.absentProps
+	}
+	if mode == propsNone || mode == propsKeys {
+		nv = markPartialNode(nv)
 	}
 	return nv, exists
 }
@@ -575,12 +593,16 @@ func putPlainScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) bool {
 // resolve: the row's endpoints, the declared type and no property.
 func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredType string, use *nodeScalarUse) expr.RelationshipValue {
 	r := pagedReader(ps)
-	rv, ok, err := r.rel(relID, relPropMode(use), nil)
+	mode := relPropMode(use)
+	rv, ok, err := r.rel(relID, mode, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		ok = false
 	}
 	if ok {
+		if mode == propsNone {
+			rv = markPartialRel(rv)
+		}
 		return rv
 	}
 	if err == nil {
