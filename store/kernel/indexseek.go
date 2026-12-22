@@ -24,6 +24,7 @@ import (
 // returns it to its kernel's pool.
 type IndexSeekCursor struct {
 	k    *Kernel
+	inv  cursorInv // invariant state (gograph_invariants); empty otherwise
 	pc   *index.PropCursor
 	err  error
 	live bool
@@ -34,6 +35,8 @@ type IndexSeekCursor struct {
 // index.ErrUnsupportedSeek, a value the property store refuses — surface
 // through Next and Err.
 func (c *IndexSeekCursor) SeekEqual(ctx context.Context, s mvcc.Snapshot, idx *index.PropIndex, v value.PropertyValue) {
+	c.inv.live("IndexSeekCursor.SeekEqual")
+	c.inv.set(stateInitial)
 	c.release()
 	if idx == nil {
 		c.err = fmt.Errorf("%w: nil property index", ErrInvalidArgument)
@@ -47,6 +50,8 @@ func (c *IndexSeekCursor) SeekEqual(ctx context.Context, s mvcc.Snapshot, idx *i
 // Errors — a nil idx (ErrInvalidArgument), index.ErrUnsupportedSeek —
 // surface through Next and Err.
 func (c *IndexSeekCursor) SeekRange(ctx context.Context, s mvcc.Snapshot, idx *index.PropIndex, lo, hi *index.Bound) {
+	c.inv.live("IndexSeekCursor.SeekRange")
+	c.inv.set(stateInitial)
 	c.release()
 	if idx == nil {
 		c.err = fmt.Errorf("%w: nil property index", ErrInvalidArgument)
@@ -57,10 +62,19 @@ func (c *IndexSeekCursor) SeekRange(ctx context.Context, s mvcc.Snapshot, idx *i
 
 // Next advances to the next admitted entity and reports whether there is
 // one. It returns false at the end of the seek and on an error (see Err).
-func (c *IndexSeekCursor) Next() bool { return c.err == nil && c.pc != nil && c.pc.Next() }
+func (c *IndexSeekCursor) Next() bool {
+	c.inv.live("IndexSeekCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
+	ok := c.err == nil && c.pc != nil && c.pc.Next()
+	c.inv.set(stepState(ok))
+	return ok
+}
 
 // ID returns the current entity id.
 func (c *IndexSeekCursor) ID() uint64 {
+	c.inv.access("IndexSeekCursor.ID")
 	if c.pc == nil {
 		return 0
 	}
@@ -69,6 +83,7 @@ func (c *IndexSeekCursor) ID() uint64 {
 
 // Err returns the error that ended the seek, or nil.
 func (c *IndexSeekCursor) Err() error {
+	c.inv.live("IndexSeekCursor.Err")
 	if c.err != nil || c.pc == nil {
 		return c.err
 	}
@@ -85,12 +100,17 @@ func (c *IndexSeekCursor) release() {
 }
 
 // Close ends the seek and returns the cursor to its kernel's pool. The cursor
-// must not be used afterwards; Close is idempotent.
+// must not be used afterwards; Close is idempotent (under the
+// gograph_invariants tag a second Close panics instead, and the cursor is not
+// recycled: invariants.go).
 func (c *IndexSeekCursor) Close() {
+	c.inv.close("IndexSeekCursor.Close")
 	if !c.live {
 		return
 	}
 	c.release()
 	c.live = false
-	c.k.seekPool.Put(c)
+	if !invariantsEnabled {
+		c.k.seekPool.Put(c)
+	}
 }

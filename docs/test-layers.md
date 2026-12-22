@@ -38,6 +38,17 @@ real driver connection per check. It is excluded from the default run so
 each remaining check fails are recorded in the file's own header, which
 is the authoritative list.
 
+### Kernel cursor invariants (`gograph_invariants`)
+
+`-tags=gograph_invariants` compiles the `store/kernel` cursor state machine
+(`store/kernel/invariants.go`): accessors of unpositioned, exhausted or closed
+cursors and a second `Close` panic with `kernel: <Cursor>.<Method> in state
+<State>`, closed cursors are not recycled, and bytes lent by `RelCursor.Weight`
+and `PropertyCursor.Text` are overwritten with 0xA5 when the cursor moves.
+Default builds are unaffected. Run
+`go test -tags=gograph_invariants ./store/kernel/... ./internal/testfw/conform/kernelconf/`
+to exercise it.
+
 ### The short-layer budget, and what enforces it (rmp #2566, #2577, #2599)
 
 The per-package cost budget is **enforced on the routine gate**: `test-short`

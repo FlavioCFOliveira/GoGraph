@@ -20,6 +20,7 @@ import (
 // returns it to its kernel's pool.
 type LabelScanCursor struct {
 	k    *Kernel
+	inv  cursorInv // invariant state (gograph_invariants); empty otherwise
 	tc   *index.TokenCursor
 	live bool
 }
@@ -28,6 +29,8 @@ type LabelScanCursor struct {
 // s, among the ids in [from, to); to = 0 means no upper bound, and the range
 // supports morsel partitioning. Errors surface through Next and Err.
 func (c *LabelScanCursor) InitLabel(ctx context.Context, s mvcc.Snapshot, label uint32, from, to uint64) {
+	c.inv.live("LabelScanCursor.InitLabel")
+	c.inv.set(stateInitial)
 	c.release()
 	c.tc = c.k.idx.Labels().Scan(ctx, label, from, to, s)
 }
@@ -38,6 +41,8 @@ func (c *LabelScanCursor) InitLabel(ctx context.Context, s mvcc.Snapshot, label 
 // ([index.TokenIndex.ScanAll]), so a node is rechecked only when its bit is
 // set for every label. labels is copied. Errors surface through Next and Err.
 func (c *LabelScanCursor) InitLabels(ctx context.Context, s mvcc.Snapshot, labels []uint32, from, to uint64) {
+	c.inv.live("LabelScanCursor.InitLabels")
+	c.inv.set(stateInitial)
 	c.release()
 	c.tc = c.k.idx.Labels().ScanAll(ctx, labels, from, to, s)
 }
@@ -54,17 +59,28 @@ func (k *Kernel) LabelsCountBound(ctx context.Context, labels []uint32) (uint64,
 // snapshot s, among the ids in [from, to); to = 0 means no upper bound.
 // Errors surface through Next and Err.
 func (c *LabelScanCursor) InitRelType(ctx context.Context, s mvcc.Snapshot, relType uint32, from, to uint64) {
+	c.inv.live("LabelScanCursor.InitRelType")
+	c.inv.set(stateInitial)
 	c.release()
 	c.tc = c.k.idx.RelTypes().Scan(ctx, relType, from, to, s)
 }
 
 // Next advances to the next entity and reports whether there is one. It
 // returns false at the end of the range and on an error (see Err).
-func (c *LabelScanCursor) Next() bool { return c.tc != nil && c.tc.Next() }
+func (c *LabelScanCursor) Next() bool {
+	c.inv.live("LabelScanCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
+	ok := c.tc != nil && c.tc.Next()
+	c.inv.set(stepState(ok))
+	return ok
+}
 
 // ID returns the current entity id: a node id after InitLabel, a
 // relationship id after InitRelType.
 func (c *LabelScanCursor) ID() uint64 {
+	c.inv.access("LabelScanCursor.ID")
 	if c.tc == nil {
 		return 0
 	}
@@ -73,6 +89,7 @@ func (c *LabelScanCursor) ID() uint64 {
 
 // Err returns the error that ended the iteration, or nil.
 func (c *LabelScanCursor) Err() error {
+	c.inv.live("LabelScanCursor.Err")
 	if c.tc == nil {
 		return nil
 	}
@@ -88,12 +105,17 @@ func (c *LabelScanCursor) release() {
 }
 
 // Close ends the iteration and returns the cursor to its kernel's pool. The
-// cursor must not be used afterwards; Close is idempotent.
+// cursor must not be used afterwards; Close is idempotent (under the
+// gograph_invariants tag a second Close panics instead, and the cursor is not
+// recycled: invariants.go).
 func (c *LabelScanCursor) Close() {
+	c.inv.close("LabelScanCursor.Close")
 	if !c.live {
 		return
 	}
 	c.release()
 	c.live = false
-	c.k.scanPool.Put(c)
+	if !invariantsEnabled {
+		c.k.scanPool.Put(c)
+	}
 }

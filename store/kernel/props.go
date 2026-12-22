@@ -24,7 +24,8 @@ import (
 // use. It may be re-positioned any number of times; [PropertyCursor.Close]
 // returns it to its kernel's pool.
 type PropertyCursor struct {
-	k *Kernel
+	k   *Kernel
+	inv cursorInv // invariant state (gograph_invariants); empty otherwise
 	//nolint:containedctx // the context of the current positioning, used to read out-of-line values
 	ctx   context.Context
 	vb    record.VisBuffer
@@ -41,6 +42,10 @@ type PropertyCursor struct {
 
 // reset clears the cursor for a new positioning.
 func (c *PropertyCursor) reset(ctx context.Context) {
+	if invariantsEnabled {
+		poison(c.block) // Text bytes are valid only until re-positioning
+		c.inv.set(stateInitial)
+	}
 	c.ctx, c.err = ctx, nil
 	c.ready, c.positioned = false, false
 	c.ent = record.PropEntry{}
@@ -92,6 +97,7 @@ func (c *PropertyCursor) fromRel(ctx context.Context, rec *record.RelRecord) err
 // InitNode positions the cursor on the properties of node id as snapshot s
 // sees it and reports whether the node exists at s.
 func (c *PropertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.inv.live("PropertyCursor.InitNode")
 	c.reset(ctx)
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, nil
@@ -115,6 +121,7 @@ func (c *PropertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint6
 // InitRel positions the cursor on the properties of relationship id as
 // snapshot s sees it and reports whether the relationship exists at s.
 func (c *PropertyCursor) InitRel(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.inv.live("PropertyCursor.InitRel")
 	c.reset(ctx)
 	if _, _, ok := record.RelLocation(id); !ok {
 		return false, nil
@@ -134,15 +141,22 @@ func (c *PropertyCursor) InitRel(ctx context.Context, s mvcc.Snapshot, id uint64
 // is one. It returns false at the end of the block and on a malformed entry
 // (see Err). It allocates nothing.
 func (c *PropertyCursor) Next() bool {
+	c.inv.live("PropertyCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
 	c.positioned = false
 	if !c.ready || c.err != nil {
+		c.inv.set(stateExhausted)
 		return false
 	}
 	if !c.it.Next() {
 		c.err = c.it.Err()
+		c.inv.set(stateExhausted)
 		return false
 	}
 	c.ent, c.positioned = c.it.Entry(), true
+	c.inv.set(statePositioned)
 	return true
 }
 
@@ -150,6 +164,10 @@ func (c *PropertyCursor) Next() bool {
 // version holds it. It does not move the iteration of Next. It allocates
 // nothing.
 func (c *PropertyCursor) Find(key uint32) (bool, error) {
+	c.inv.live("PropertyCursor.Find")
+	if invariantsEnabled && c.inv.state() == statePositioned {
+		c.inv.set(stateInitial) // an unfound key leaves no position
+	}
 	c.positioned = false
 	if !c.ready {
 		if c.err != nil {
@@ -163,46 +181,75 @@ func (c *PropertyCursor) Find(key uint32) (bool, error) {
 	}
 	if found {
 		c.ent, c.positioned = e, true
+		c.inv.set(statePositioned)
 	}
 	return found, nil
 }
 
 // Err returns the error that ended the last positioning or iteration, or
 // nil.
-func (c *PropertyCursor) Err() error { return c.err }
+func (c *PropertyCursor) Err() error {
+	c.inv.live("PropertyCursor.Err")
+	return c.err
+}
 
 // Key returns the property-key token id of the current property.
-func (c *PropertyCursor) Key() uint32 { return c.ent.Key }
+func (c *PropertyCursor) Key() uint32 {
+	c.inv.access("PropertyCursor.Key")
+	return c.ent.Key
+}
 
 // Kind returns the value kind of the current property.
-func (c *PropertyCursor) Kind() record.Kind { return c.ent.Kind }
+func (c *PropertyCursor) Kind() record.Kind {
+	c.inv.access("PropertyCursor.Kind")
+	return c.ent.Kind
+}
 
 // OutOfLine reports whether the current value is stored in an overflow chain;
 // only [PropertyCursor.Value] reads it.
-func (c *PropertyCursor) OutOfLine() bool { return c.ent.OutOfLine }
+func (c *PropertyCursor) OutOfLine() bool {
+	c.inv.access("PropertyCursor.OutOfLine")
+	return c.ent.OutOfLine
+}
 
 // Int64 returns the current value when it is an inline integer.
-func (c *PropertyCursor) Int64() (int64, bool) { return c.ent.Int64() }
+func (c *PropertyCursor) Int64() (int64, bool) {
+	c.inv.access("PropertyCursor.Int64")
+	return c.ent.Int64()
+}
 
 // Float64 returns the current value when it is an inline float.
-func (c *PropertyCursor) Float64() (float64, bool) { return c.ent.Float64() }
+func (c *PropertyCursor) Float64() (float64, bool) {
+	c.inv.access("PropertyCursor.Float64")
+	return c.ent.Float64()
+}
 
 // Bool returns the current value when it is an inline boolean.
-func (c *PropertyCursor) Bool() (val, ok bool) { return c.ent.Bool() }
+func (c *PropertyCursor) Bool() (val, ok bool) {
+	c.inv.access("PropertyCursor.Bool")
+	return c.ent.Bool()
+}
 
 // Text returns the content of the current value when it is an inline string
 // or byte array. The bytes alias the cursor and stay valid until it is
 // re-positioned.
-func (c *PropertyCursor) Text() ([]byte, bool) { return c.ent.Text() }
+func (c *PropertyCursor) Text() ([]byte, bool) {
+	c.inv.access("PropertyCursor.Text")
+	return c.ent.Text()
+}
 
 // DateDays returns the day count of the current value when it is an inline
 // Date.
-func (c *PropertyCursor) DateDays() (int64, bool) { return c.ent.DateDays() }
+func (c *PropertyCursor) DateDays() (int64, bool) {
+	c.inv.access("PropertyCursor.DateDays")
+	return c.ent.DateDays()
+}
 
 // Value builds the current property value; an out-of-line value is read from
 // its overflow chain. Strings and byte arrays are copied, so the value never
 // aliases the cursor.
 func (c *PropertyCursor) Value() (value.PropertyValue, error) {
+	c.inv.live("PropertyCursor.Value")
 	if !c.positioned {
 		return value.PropertyValue{}, ErrNoPosition
 	}
@@ -210,14 +257,19 @@ func (c *PropertyCursor) Value() (value.PropertyValue, error) {
 }
 
 // Close returns the cursor to its kernel's pool. The cursor must not be used
-// afterwards; Close is idempotent.
+// afterwards; Close is idempotent (under the gograph_invariants tag a second
+// Close panics instead, and the cursor is not recycled: invariants.go).
 func (c *PropertyCursor) Close() {
+	c.inv.close("PropertyCursor.Close")
 	if !c.live {
 		return
 	}
 	c.reset(context.Background())
+	c.inv.set(stateClosed) // reset re-armed Initial
 	c.ctx = nil
 	c.block = trimBuf(c.block, 1)
 	c.live = false
-	c.k.propPool.Put(c)
+	if !invariantsEnabled {
+		c.k.propPool.Put(c)
+	}
 }

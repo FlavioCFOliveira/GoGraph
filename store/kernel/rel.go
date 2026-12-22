@@ -19,7 +19,8 @@ import (
 // to its kernel's pool. It holds no latch or pin between calls; positioned
 // data stays valid until the next Single, Scan, Next or Close.
 type RelCursor struct {
-	k *Kernel
+	k   *Kernel
+	inv cursorInv // invariant state (gograph_invariants); empty otherwise
 	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
 	ctx  context.Context
 	snap mvcc.Snapshot
@@ -35,6 +36,9 @@ type RelCursor struct {
 
 // reset clears the cursor for a new Single or Scan at snapshot s.
 func (c *RelCursor) reset(ctx context.Context, s mvcc.Snapshot) {
+	if invariantsEnabled && c.rec != nil {
+		poison(c.rec.Weight)
+	}
 	c.scan.stop()
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.scanning, c.rec = false, nil
@@ -46,7 +50,9 @@ func (c *RelCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 // waits only on latches and page I/O, honouring ctx; errors are the record
 // stores' (corruption, I/O, ctx).
 func (c *RelCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.inv.live("RelCursor.Single")
 	c.reset(ctx, s)
+	c.inv.set(stateExhausted)
 	if _, _, ok := record.RelLocation(id); !ok {
 		return false, nil
 	}
@@ -55,6 +61,7 @@ func (c *RelCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (boo
 		c.err = err
 		return false, err
 	}
+	c.inv.set(stepState(found))
 	return found, nil
 }
 
@@ -64,9 +71,12 @@ func (c *RelCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (boo
 // is called; disjoint ranges may be scanned by distinct cursors concurrently.
 // Errors surface through Next and Err.
 func (c *RelCursor) Scan(ctx context.Context, s mvcc.Snapshot, from, to uint64) {
+	c.inv.live("RelCursor.Scan")
 	c.reset(ctx, s)
+	c.inv.set(stateInitial)
 	if err := c.scan.start(c.k, pagefile.FileKindRels, from, to, c.k.relIDs.HighWater()); err != nil {
 		c.err = err
+		c.inv.set(stateExhausted)
 		return
 	}
 	c.scanning = true
@@ -77,8 +87,16 @@ func (c *RelCursor) Scan(ctx context.Context, s mvcc.Snapshot, from, to uint64) 
 // range, on an error (see Err), and after Single. It allocates nothing when
 // the pages are cached.
 func (c *RelCursor) Next() bool {
+	c.inv.live("RelCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
+	if invariantsEnabled && c.rec != nil {
+		poison(c.rec.Weight)
+	}
 	c.rec = nil
 	if !c.scanning || c.err != nil {
+		c.inv.set(stateExhausted)
 		return false
 	}
 	for {
@@ -88,6 +106,7 @@ func (c *RelCursor) Next() bool {
 		}
 		if !ok {
 			c.scanning = false
+			c.inv.set(stateExhausted)
 			return false
 		}
 		found, err := c.load(id)
@@ -95,6 +114,7 @@ func (c *RelCursor) Next() bool {
 			return c.fail(err)
 		}
 		if found {
+			c.inv.set(statePositioned)
 			return true
 		}
 	}
@@ -102,6 +122,7 @@ func (c *RelCursor) Next() bool {
 
 // fail ends the iteration with err.
 func (c *RelCursor) fail(err error) bool {
+	c.inv.set(stateExhausted)
 	c.err, c.scanning, c.rec = err, false, nil
 	c.scan.stop()
 	return false
@@ -128,10 +149,14 @@ func (c *RelCursor) load(id uint64) (bool, error) {
 }
 
 // Err returns the error that ended the last Single or iteration, or nil.
-func (c *RelCursor) Err() error { return c.err }
+func (c *RelCursor) Err() error {
+	c.inv.live("RelCursor.Err")
+	return c.err
+}
 
 // ID returns the id of the current relationship.
 func (c *RelCursor) ID() uint64 {
+	c.inv.access("RelCursor.ID")
 	if c.rec == nil {
 		return 0
 	}
@@ -140,6 +165,7 @@ func (c *RelCursor) ID() uint64 {
 
 // Type returns the type token id of the current relationship.
 func (c *RelCursor) Type() uint32 {
+	c.inv.access("RelCursor.Type")
 	if c.rec == nil {
 		return 0
 	}
@@ -148,6 +174,7 @@ func (c *RelCursor) Type() uint32 {
 
 // Source returns the source node id of the current relationship.
 func (c *RelCursor) Source() uint64 {
+	c.inv.access("RelCursor.Source")
 	if c.rec == nil {
 		return 0
 	}
@@ -157,6 +184,7 @@ func (c *RelCursor) Source() uint64 {
 // Target returns the target node id of the current relationship; equal to
 // Source for a self-loop.
 func (c *RelCursor) Target() uint64 {
+	c.inv.access("RelCursor.Target")
 	if c.rec == nil {
 		return 0
 	}
@@ -167,6 +195,7 @@ func (c *RelCursor) Target() uint64 {
 // store's weight encoding (record.RelStore.Weight); empty for a weightless
 // store. The bytes alias the cursor and stay valid until it moves.
 func (c *RelCursor) Weight() []byte {
+	c.inv.access("RelCursor.Weight")
 	if c.rec == nil {
 		return nil
 	}
@@ -177,6 +206,7 @@ func (c *RelCursor) Weight() []byte {
 // version. pc copies the property block (or reads a chained one), so it stays
 // valid after this cursor moves.
 func (c *RelCursor) Properties(pc *PropertyCursor) error {
+	c.inv.live("RelCursor.Properties")
 	if c.rec == nil {
 		return ErrNoPosition
 	}
@@ -184,13 +214,18 @@ func (c *RelCursor) Properties(pc *PropertyCursor) error {
 }
 
 // Close ends any iteration and returns the cursor to its kernel's pool. The
-// cursor must not be used afterwards; Close is idempotent.
+// cursor must not be used afterwards; Close is idempotent (under the
+// gograph_invariants tag a second Close panics instead, and the cursor is not
+// recycled: invariants.go).
 func (c *RelCursor) Close() {
+	c.inv.close("RelCursor.Close")
 	if !c.live {
 		return
 	}
 	c.reset(context.Background(), mvcc.Snapshot{})
 	c.ctx = nil
 	c.live = false
-	c.k.relPool.Put(c)
+	if !invariantsEnabled {
+		c.k.relPool.Put(c)
+	}
 }
