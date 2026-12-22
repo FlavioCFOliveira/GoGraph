@@ -320,11 +320,8 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 			continue
 		}
 		var rec Record
-		if err := json.Unmarshal(line, &rec); err != nil {
-			if scErr := sc.Err(); errors.Is(scErr, ErrInputTooLarge) {
-				return rows, scErr
-			}
-			return rows, fmt.Errorf("jsonl row %d: %w", rows, err)
+		if err := decodeLine(sc, line, rows, &rec); err != nil {
+			return rows, err
 		}
 		if err := applyRecord(ctx, &rec, rows, sink); err != nil {
 			return rows, err

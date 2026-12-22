@@ -44,13 +44,16 @@ var ErrPropertyNestingTooDeep = errors.New("jsonl: property value nesting too de
 
 // ErrInvalidUTF8 is returned by every writer when a node key or a string
 // property value (a list element included) is not valid UTF-8. Labels and
-// property keys never are: the store refuses such a name.
+// property keys never are: the store refuses such a name. Every reader
+// returns it, wrapped with the row number, for an input line that is not
+// valid UTF-8.
 //
 // JSON text is UTF-8 and [encoding/json] silently replaces each invalid byte
 // with U+FFFD, which destroys the original bytes irreversibly. The writer
 // fails with this typed error instead, as the GraphML writer does with its
-// ErrInvalidXMLChar (rmp #3763); a payload of arbitrary bytes belongs in a
-// [lpg.BytesValue], which is written as base64.
+// ErrInvalidXMLChar (rmp #3763), and so does the reader (rmp #3766); a
+// payload of arbitrary bytes belongs in a [lpg.BytesValue], which is written
+// as base64.
 var ErrInvalidUTF8 = errors.New("jsonl: string is not valid UTF-8")
 
 // checkUTF8 returns an error wrapping [ErrInvalidUTF8] when s, the field named
