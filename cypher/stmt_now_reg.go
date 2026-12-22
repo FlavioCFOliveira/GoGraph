@@ -117,6 +117,12 @@ func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, t time.Time) exp
 	return r
 }
 
+// ResolveBuiltin implements the evaluator's capability to call a built-in function the
+// host replaces.
+func (r *nowAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {
+	return funcs.DefaultRegistry.Resolve(name)
+}
+
 // Resolve implements [expr.FunctionRegistry]. For the five temporal-now
 // constructors the returned function handles the zero-argument and the
 // timezone-only map cases using r.now; all other call shapes (and all other function names) are delegated
@@ -125,6 +131,9 @@ func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	fn, ok := r.delegate.Resolve(name)
 	if !ok {
 		return nil, false
+	}
+	if !r.foldsBuiltins && replacesBuiltin(name, fn) {
+		return fn, true // the host's date is not the current instant (rmp #3883)
 	}
 	switch name {
 	case "date":

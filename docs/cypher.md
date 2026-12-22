@@ -268,6 +268,9 @@ refused at compile time.
 | Reading clauses without a `RETURN` | `EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
 | A full query with a `RETURN` | `EXISTS { MATCH (n)-[:KNOWS]->(m) RETURN m }` |
 
+The variables of the outer query are visible in every clause of the body, also after a `WITH`, and
+cannot be bound again in it.
+
 The `RETURN` is optional because the openCypher grammar makes the trailing
 result statement optional. A body may chain several reading clauses
 (`MATCH`, `UNWIND`, `CALL`), and an inner `WHERE` is applied in every form:

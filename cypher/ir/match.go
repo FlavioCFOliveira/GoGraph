@@ -244,6 +244,12 @@ func (t *translator) appendOptionalInnerPath(
 	outerArgTag uint32,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
+	named := pp
+	if boundNodePath(pp, ctx.outerVars) {
+		unnamed := *pp
+		unnamed.Variable = nil
+		pp = &unnamed
+	}
 	if plan == nil {
 		leadVar, sharedWithOuter := correlationVar(pp, ctx.outerVars)
 		out, err := t.firstOptionalPath(pp, child, outerArgTag, leadVar, sharedWithOuter, ctx)
@@ -260,11 +266,35 @@ func (t *translator) appendOptionalInnerPath(
 		plan = out
 	}
 
-	for _, v := range pathPatternVars(pp) {
+	if named != pp {
+		plan = t.bindNodePath(named, plan)
+	}
+	for _, v := range pathPatternVars(named) {
 		ctx.innerBound = ctx.innerBound.with(v)
 	}
 	t.recordClauseRels(pp)
 	return plan, nil
+}
+
+// boundNodePath reports whether pp is a named path of one node that bound holds:
+// `q = (a)`.
+func boundNodePath(pp *ast.PathPattern, bound nameView) bool {
+	return pp.Variable != nil && pp.Shortest == ast.ShortestNone && pp.Head != nil && pp.Head.Next == nil &&
+		pp.Head.Node != nil && pp.Head.Node.Variable != nil && bound.has(*pp.Head.Node.Variable)
+}
+
+// bindNodePath binds the path pp ([boundNodePath]) over plan, inside an OPTIONAL MATCH.
+//
+// A path is read from the columns of its elements. The only column here is that of the
+// node, which the outer row holds whether or not the pattern matches, so the path would
+// not be null when it does not: "either the whole pattern is matched, or nothing is
+// matched" (openCypher 9, OPTIONAL MATCH; rmp #3877). It is read from a copy of the node
+// that the optional side adds.
+func (t *translator) bindNodePath(pp *ast.PathPattern, plan LogicalPlan) LogicalPlan {
+	list := &ast.ListLiteral{Elements: []ast.Expression{&ast.Variable{Name: *pp.Head.Node.Variable}}}
+	node := t.freshAnonVar()
+	return NewNamedPath(*pp.Variable, []PathChainElement{{NodeVar: node, IsLeading: true}},
+		NewUnwindExpr(list.String(), list, node, plan))
 }
 
 // firstOptionalPath handles the first path of the OPTIONAL MATCH.
@@ -1467,8 +1497,9 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 		// Every relationship of the path satisfies the map. As a predicate of the
 		// path it restricts the search, like one in the WHERE (rmp #3849).
 		plan = t.matchApplyVarLengthRelFilter(rp, &ast.FunctionInvocation{
-			Name: "relationships",
-			Args: []ast.Expression{&ast.Variable{Name: pathVar}},
+			Name:     "relationships",
+			Args:     []ast.Expression{&ast.Variable{Name: pathVar}},
+			Internal: true,
 		}, plan)
 	}
 	return plan, nil

@@ -154,6 +154,9 @@ type analyser struct {
 	// WITH that aggregates or is DISTINCT is analysed: what is left of the row that
 	// had their variables.
 	projected map[string]struct{}
+	// outer is the scope around the EXISTS, COUNT or COLLECT subquery whose body is
+	// analysed, nil in any other query ([analyser.subquery]).
+	outer *Scope
 	// grouped holds the text of the grouped properties while the analyser looks for
 	// ungrouped variables ([groupingKeys.readsUngrouped]), and is nil otherwise.
 	grouped map[string]struct{}
@@ -162,6 +165,45 @@ type analyser struct {
 // nested returns the analyser of a query inside the one a analyses, over scope.
 func (a *analyser) nested(scope *Scope) *analyser {
 	return &analyser{scope: scope, catalogue: a.catalogue, grouped: a.grouped}
+}
+
+// subquery returns the analyser of the body of an EXISTS, COUNT or COLLECT subquery.
+//
+// The variables of the scope of a are visible in every clause of the body, and a WITH
+// drops only those the body bound (rmp #3882). No clause of the body may bind one of them
+// again ([analyser.checkShadowing]), as two variables would have one name. Neo4j 5.26 has
+// both rules; neither the TCK nor CIP2015-05-13-EXISTS covers them. Neo4j also refuses the
+// name as an alias of the final RETURN; it is accepted here, as only the sort keys of that
+// RETURN can read it, where an alias comes first. The plan follows in
+// cypher/ir/subquery_scope.go.
+func (a *analyser) subquery() *analyser {
+	sub := a.nested(a.scope.Child())
+	sub.outer = a.scope
+	return sub
+}
+
+// checkShadowing reports a clause of a subquery body that binds name anew though the
+// outer query has a variable of that name.
+func (a *analyser) checkShadowing(name string, pos ast.Position) {
+	if a.outer == nil {
+		return
+	}
+	if _, ok := a.outer.Lookup(name); ok {
+		a.error(variableAlreadyBoundError(name, pos))
+	}
+}
+
+// checkAliasShadowing is [analyser.checkShadowing] for the aliases of a WITH. One that
+// renames nothing binds nothing.
+func (a *analyser) checkAliasShadowing(proj *ast.Projection) {
+	for _, it := range proj.Items {
+		if it.Alias == nil {
+			continue
+		}
+		if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != *it.Alias {
+			a.checkShadowing(*it.Alias, it.Pos)
+		}
+	}
 }
 
 func (a *analyser) error(e *ScopeError) {
@@ -401,6 +443,7 @@ func (a *analyser) unwindClause(u *ast.Unwind) {
 	// The source expression is evaluated in the current scope.
 	a.checkExpr(u.Expr)
 	// The AS variable is introduced into the current scope.
+	a.checkShadowing(u.Variable, u.Pos)
 	a.define(u.Variable, u.Pos, a.elementType(u.Expr))
 }
 
@@ -460,6 +503,8 @@ func (a *analyser) withClause(w *ast.With) {
 		a.checkProjectionSkipLimit("LIMIT", w.Projection.Limit)
 		return
 	}
+
+	a.checkAliasShadowing(w.Projection)
 
 	// 1. Evaluate each projected expression against the pre-WITH scope.
 	//    (AS aliases are not yet in scope.)
@@ -530,6 +575,7 @@ func (a *analyser) withClause(w *ast.With) {
 
 	// 3. Reset scope: only projected names survive.
 	a.scope.reset()
+	a.scope.parent = a.outer
 
 	for _, p := range projs {
 		name := projectedName(p.expr, p.alias)
@@ -842,6 +888,7 @@ func (a *analyser) callClause(c *ast.Call) {
 		if item.Alias != nil {
 			name = *item.Alias
 		}
+		a.checkShadowing(name, item.Pos)
 		a.define(name, item.Pos, a.yieldType(c, item.Name))
 	}
 	if c.Where != nil {
@@ -1465,11 +1512,10 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 	}
 	// Path variable (p = (a)-[r]->(b)) — introduced after the path's elements, as it
 	// is always new: whatever the name is bound to, an element of the path included,
-	// the TCK's detail is VariableAlreadyBound (Match6 [21] to [25]). A subquery may name a path as
-	// its outer scope does.
+	// the TCK's detail is VariableAlreadyBound (Match6 [21] to [25]).
 	if pp.Variable != nil {
 		name := *pp.Variable
-		if sym, ok := a.scope.Lookup(name); ok && conflictsWith(sym.Type, "path") {
+		if a.isBound(name) {
 			a.error(variableAlreadyBoundError(name, pp.Pos))
 		} else {
 			a.define(name, pp.Pos, "path")
@@ -1970,7 +2016,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		// in operations compatible with the inferred element type.
 		// Arithmetic on a String / Boolean / Null list element is the
 		// canonical openCypher TCK InvalidArgumentType (Quantifier1-4).
-		if len(v.Namespace) == 0 && knownQuantifiers[strings.ToLower(v.Name)] && len(v.Args) == 1 {
+		if knownQuantifiers[v.Builtin()] && len(v.Args) == 1 {
 			if lc, ok := v.Args[0].(*ast.ListComprehension); ok && lc != nil {
 				a.checkQuantifierPredicateTypes(lc, v.Pos)
 			}
@@ -2134,7 +2180,7 @@ func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
 			a.pathPatternRefCheck(pp)
 		}
 	}
-	sub := a.nested(a.scope.Child())
+	sub := a.subquery()
 	if e.Pattern != nil {
 		sub.patternIntroduce(e.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(e.Pattern)
@@ -2162,7 +2208,7 @@ func (a *analyser) existsSubquery(e *ast.ExistsSubquery) {
 func (a *analyser) subqueryBranches(q ast.Query) {
 	var union unionColumns
 	for _, branch := range ast.QueryBranches(q) {
-		sub := a.nested(a.scope.Child())
+		sub := a.subquery()
 		sub.singleQuery(branch)
 		a.errs = append(a.errs, sub.errs...)
 		a.error(union.add(branch, sub))
@@ -2171,7 +2217,7 @@ func (a *analyser) subqueryBranches(q ast.Query) {
 
 // countSubquery analyses a COUNT { … } expression identically to EXISTS.
 func (a *analyser) countSubquery(c *ast.CountSubquery) {
-	sub := a.nested(a.scope.Child())
+	sub := a.subquery()
 	if c.Pattern != nil {
 		sub.patternIntroduce(c.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(c.Pattern)
@@ -2293,7 +2339,7 @@ func nestedAggPos(e ast.Expression) (ast.Position, bool) {
 		if x == nil || found {
 			return
 		}
-		if fn, ok := x.(*ast.FunctionInvocation); ok && len(fn.Namespace) == 0 && isAggregateFuncName(fn.Name) {
+		if fn, ok := x.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) {
 			for _, arg := range fn.Args {
 				if containsAggregation(arg) {
 					found = true
@@ -2601,10 +2647,7 @@ func extractAggregation(e ast.Expression) (*ast.FunctionInvocation, bool) {
 	if !ok {
 		return nil, false
 	}
-	if len(fn.Namespace) > 0 {
-		return nil, false
-	}
-	switch strings.ToLower(fn.Name) {
+	switch fn.Builtin() {
 	case "count", "sum", "avg", "min", "max", "collect",
 		"stdev", "stdevp", "percentilecont", "percentiledisc":
 		return fn, true
@@ -2703,6 +2746,7 @@ func positionOf(e ast.Expression) ast.Position {
 func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection, cols []returnedVar) {
 	saved := a.scope
 	a.scope, a.projected = newScope(), projectedTexts(proj)
+	a.scope.parent = a.outer
 	for _, c := range cols {
 		a.scope.redefine(c.name, proj.Pos, c.typ)
 	}
@@ -2797,15 +2841,8 @@ func containsAggregation(e ast.Expression) bool {
 	}
 	switch v := e.(type) {
 	case *ast.FunctionInvocation:
-		name := strings.ToLower(v.Name)
-		// FunctionInvocation may be namespaced (e.g. apoc.coll.sum); the
-		// canonical aggregations are unqualified.
-		if len(v.Namespace) == 0 {
-			switch name {
-			case "count", "sum", "avg", "min", "max", "collect",
-				"stdev", "stdevp", "percentilecont", "percentiledisc":
-				return true
-			}
+		if _, ok := extractAggregation(v); ok {
+			return true
 		}
 		for _, arg := range v.Args {
 			if containsAggregation(arg) {
@@ -2881,14 +2918,10 @@ func nondetInsideAggArg(e ast.Expression) (ast.Position, bool) {
 	}
 	switch v := e.(type) {
 	case *ast.FunctionInvocation:
-		if len(v.Namespace) == 0 {
-			switch strings.ToLower(v.Name) {
-			case "count", "sum", "avg", "min", "max", "collect",
-				"stdev", "stdevp", "percentilecont", "percentiledisc":
-				for _, arg := range v.Args {
-					if pos, ok := containsNonDetCall(arg); ok {
-						return pos, true
-					}
+		if _, ok := extractAggregation(v); ok {
+			for _, arg := range v.Args {
+				if pos, ok := containsNonDetCall(arg); ok {
+					return pos, true
 				}
 			}
 		}
@@ -2959,11 +2992,9 @@ func containsNonDetCall(e ast.Expression) (ast.Position, bool) {
 	}
 	switch v := e.(type) {
 	case *ast.FunctionInvocation:
-		if len(v.Namespace) == 0 {
-			switch strings.ToLower(v.Name) {
-			case "rand", "randomuuid":
-				return v.Pos, true
-			}
+		switch v.Builtin() {
+		case "rand", "randomuuid":
+			return v.Pos, true
 		}
 		for _, arg := range v.Args {
 			if pos, ok := containsNonDetCall(arg); ok {
@@ -3047,10 +3078,10 @@ func containsNonDetCall(e ast.Expression) (ast.Position, bool) {
 // The first failing argument surfaces InvalidArgumentType; subsequent
 // arguments are not re-reported for the same invocation.
 func (a *analyser) checkFunctionArgTypes(fn *ast.FunctionInvocation) {
-	if fn == nil || len(fn.Args) == 0 || len(fn.Namespace) > 0 {
+	if fn == nil || len(fn.Args) == 0 {
 		return
 	}
-	name := strings.ToLower(fn.Name)
+	name := fn.Builtin()
 	var reject map[string]bool
 	switch name {
 	case "type":

@@ -47,7 +47,6 @@ package cypher
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -197,7 +196,7 @@ func totalOperand(e ast.Expression) (variable string, ok bool) {
 			return v.Name, true
 		}
 	case *ast.FunctionInvocation:
-		if strings.EqualFold(n.Name, "id") && len(n.Namespace) == 0 && !n.Distinct && len(n.Args) == 1 {
+		if n.Builtin() == "id" && !n.Distinct && len(n.Args) == 1 {
 			if v, isVar := n.Args[0].(*ast.Variable); isVar {
 				return v.Name, true
 			}

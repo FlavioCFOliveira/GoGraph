@@ -154,7 +154,7 @@ func TestNumberIsNoEntity_3843(t *testing.T) {
 		{"MATCH (n:A) WITH collect(n) AS l UNWIND l AS a MATCH (a)-->(b) RETURN b.k", "2"},
 		{"UNWIND [null] AS a OPTIONAL MATCH (a)-->(b) RETURN b", "null"},
 		{"MATCH (n:A) WITH collect(n) AS l FOREACH (x IN l | CREATE (x)-[:T]->(:C)) RETURN count{ (:A)-->(:C) }", "1"},
-		{"UNWIND [1] AS a RETURN count{ MATCH (b) WITH b AS a MATCH (a) RETURN a }", "2"},
+		{"UNWIND [1] AS a RETURN count{ MATCH (b) WITH b AS c MATCH (c) RETURN c }", "2"},
 		// The body of a subquery reads a node carried in a value.
 		{"MATCH (n:A) UNWIND [n] AS a RETURN collect{ MATCH (a)-->(b) RETURN a.k + b.k }, collect{ RETURN a }", "[3]|[(node#1)]"},
 		{"MATCH (n:A) RETURN [x IN [n, 1] | count{ MATCH (m) WHERE m.k = x }]", "[0, 1]"},

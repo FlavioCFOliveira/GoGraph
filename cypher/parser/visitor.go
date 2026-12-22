@@ -34,6 +34,8 @@ type visitor struct {
 	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
 	// the item's Text is then left empty.
 	src *sourceMap
+	// hostExists makes exists() a call like any other ([ParseStatementHostExists]).
+	hostExists bool
 }
 
 // newVisitor allocates a zero-value visitor ready to use.
@@ -2526,6 +2528,9 @@ func (v *visitor) VisitFunctionInvocation(ctx *gen.FunctionInvocationContext) in
 			return err
 		}
 		fi.Args = args
+	}
+	if v.hostExists {
+		return fi
 	}
 	return existsFunction(fi)
 }

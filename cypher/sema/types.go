@@ -297,6 +297,9 @@ func InferType(expr ast.Expression) (CypherType, error) {
 
 	// ── Function invocation ───────────────────────────────────────────────────
 	case *ast.FunctionInvocation:
+		if v.Host {
+			return TypeAny, nil
+		}
 		return lookupFunc(v.Namespace, v.Name), nil
 
 	// ── Operators ─────────────────────────────────────────────────────────────

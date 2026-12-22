@@ -244,48 +244,12 @@ func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argT
 	// columns, drops the check of one that holds nodes ([EntityCheck]).
 	outer := viewOf(outerVars)
 	arg := t.argument(&planFacts{live: outer, loose: outer}, false, argTag)
-	plan := LogicalPlan(arg)
-	for _, rc := range q.ReadingClauses {
-		var err error
-		plan, err = t.readingClause(rc, plan)
-		if err != nil {
-			return nil, err
-		}
+	plan, err := t.subqueryBody(q, arg)
+	if err != nil {
+		return nil, err
 	}
-	// The body's TRAILING projection is PART of the body, and dropping it was a
-	// wrong ANSWER, not a lost optimisation (rmp #2675). Before this line the loop
-	// above was the whole function, so `COUNT { MATCH (a)-[:K]->(x) RETURN count(*) }`
-	// counted the two matches instead of the one row the aggregation emits, and
-	// `COUNT { … RETURN x LIMIT 1 }` counted two instead of one.
-	//
-	// A WITH was never affected — the parser appends every WITH to ReadingClauses
-	// in document order (cypher/parser/visitor.go, VisitMultiPartQ) — so only the
-	// trailing RETURN, and with it DISTINCT / ORDER BY / SKIP / LIMIT and any
-	// aggregation, was lost.
-	//
-	// The counted quantity is the row count of the body AFTER its own projection.
-	// Read at github.com/neo4j/neo4j, release tag 2026.07.1 (commit
-	// f213380f812b820a1b312e2ea52cb3d8f1931ccc),
-	// community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/CreateIrExpressions.scala:
-	// `case countExpression @ CountExpression(q)` converts the WHOLE body query,
-	// then either overrides its final horizon with `AggregatingQueryProjection(count(*))`
-	// — permitted only for a `RegularQueryProjection` with `QueryPagination.empty`
-	// and `Selections.empty`, a plain projection that cannot change the row count —
-	// or, for every other horizon, appends a TAIL carrying that aggregation over the
-	// body's own output. Either way count(*) counts the rows the body produces.
-	// `case existsExpression @ ExistsExpression(q)` in the same file converts the
-	// body with no override at all, so EXISTS is "the body produced at least one
-	// row" — which is why an aggregating body, emitting one row even over an empty
-	// input, is TRUE and not FALSE.
-	if q.Return != nil {
-		projected, err := t.returnClause(q.Return, plan)
-		if err != nil {
-			return nil, err
-		}
-		if keepProduceResults {
-			return projected, nil
-		}
-		plan = stripProduceResults(projected)
+	if !keepProduceResults {
+		plan = stripProduceResults(plan)
 	}
 	return plan, nil
 }

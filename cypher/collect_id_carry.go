@@ -372,7 +372,7 @@ func (w *idListWalk) note(v reflect.Value) {
 		}
 	case astFuncInvokeType:
 		f, _ := v.Interface().(*ast.FunctionInvocation)
-		if len(f.Namespace) == 0 && !f.Distinct && !f.CountStar && len(f.Args) == 1 && strings.EqualFold(f.Name, "size") {
+		if !f.Distinct && !f.CountStar && len(f.Args) == 1 && f.Builtin() == "size" {
 			if av, ok := f.Args[0].(*ast.Variable); ok {
 				w.safe[av.Name]++
 			}

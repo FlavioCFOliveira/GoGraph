@@ -18,8 +18,6 @@ package ir
 // to reach.
 
 import (
-	"strings"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
@@ -50,7 +48,8 @@ var nonDeterministicFuncs = map[string]struct{}{
 }
 
 // IsNonDeterministicCall reports whether fn is a call the engine must not
-// evaluate more than once and expect the same answer: rand / randomUUID (always
+// evaluate more than once and expect the same answer: a function of the host not
+// declared pure ([ast.FunctionInvocation.Volatile]), rand / randomUUID (always
 // non-deterministic), or a ZERO-ARGUMENT temporal clock constructor (date(),
 // datetime(), localdatetime(), time(), localtime(), timestamp()). The temporal
 // names are only non-deterministic in their no-argument clock form; an
@@ -60,10 +59,10 @@ func IsNonDeterministicCall(fn *ast.FunctionInvocation) bool {
 	if fn == nil {
 		return false
 	}
-	if len(fn.Namespace) != 0 {
-		return false // namespaced calls (apoc.*, …) are not the built-in clock/rand forms
+	if fn.Volatile {
+		return true // a function of the host (rmp #3864)
 	}
-	name := strings.ToLower(fn.Name)
+	name := fn.Builtin() // "" for apoc.* and for a pure function of the host
 	if _, ok := nonDeterministicFuncs[name]; !ok {
 		return false
 	}

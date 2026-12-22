@@ -124,7 +124,7 @@ func TestBoundExpr_FallbackWhenNotBindable(t *testing.T) {
 	want, _ := runBoundExprRows(t, boundExprPlan(true, &buildOpts{boundExprDisabled: true}), e, rows)
 
 	t.Run("fresh-entity statement", func(t *testing.T) {
-		bopts := &buildOpts{fresh: &freshNodeReader{written: &writtenNodes{}}}
+		bopts := &buildOpts{fresh: &freshReader{written: &writtenEntities{}}}
 		plan := boundExprPlan(true, bopts)
 		if plan.boundExpr(e) != e {
 			t.Fatal("a fresh-entity statement bound its expression")

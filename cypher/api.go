@@ -372,9 +372,9 @@ type buildOpts struct {
 	// that same node back: a node neither builder handles used to bounce
 	// between the two until the goroutine stack overflowed (rmp #3207).
 	writeDeferred ir.LogicalPlan
-	// fresh serves reads of node values nested in lists and maps after this
-	// statement has written them (rmp #3222); nil on the read path.
-	fresh *freshNodeReader
+	// fresh reads the entities values hold again once this statement has changed
+	// them (rmp #3222, #3878); nil on the read path.
+	fresh *freshReader
 	// edgeVarMeta maps a relationship variable name (e.g. "r" from
 	// `MATCH (a)-[r:R]->(b)`) to the triplet of schema columns that the Expand
 	// operator places in each output row. Used by buildIRProjection to
@@ -775,7 +775,7 @@ func evalRow(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map
 // detached lazy node.
 func evalRowExpr(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if bopts != nil && bopts.fresh != nil {
-		e, reg = bopts.fresh.prepare(e, reg)
+		e, row, reg = bopts.fresh.prepare(e, row, reg)
 	}
 	if bopts == nil || (bopts.subEval == nil && bopts.patEval == nil) {
 		return expr.Eval(e, row, params, reg)
@@ -2094,8 +2094,19 @@ func newGraphAwareRegistry(delegate expr.FunctionRegistry, g *lpg.ReadView[strin
 	return &graphAwareRegistry{delegate: delegate, g: g}
 }
 
+// ResolveBuiltin implements the evaluator's capability to call a built-in function the
+// host replaces.
+func (r *graphAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {
+	return funcs.DefaultRegistry.Resolve(name)
+}
+
 // Resolve implements [expr.FunctionRegistry].
 func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
+	if (name == "startnode" || name == "endnode") && !foldsBuiltins(r.delegate) {
+		if fn, ok := r.delegate.Resolve(name); ok && replacesBuiltin(name, fn) {
+			return fn, true // the host's own (rmp #3883)
+		}
+	}
 	switch name {
 	case "startnode":
 		fn := r.g
@@ -5023,10 +5034,11 @@ func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEn
 	if err != nil || entry.semaErr == nil {
 		return entry, autoParams, err
 	}
-	tree, _, err := parser.ParseStatementContext(ctx, query)
+	tree, _, err := e.parse(ctx, query)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cypher: parse: %w", err)
 	}
+	e.markHostCalls(tree)
 	plan, err := ir.FromASTContext(ctx, tree)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cypher: translate: %w", err)
@@ -5165,11 +5177,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// Read before anything below reads the index catalog: the entry is
 	// published only if no DDL has cleared the cache since (rmp #2854).
 	gen := e.cache.generation()
-	astNode, planMode, err := parser.ParseStatementContext(ctx, query)
+	astNode, planMode, err := e.parse(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
-	semaErr := sema.MapToBolt(sema.AnalyseWith(astNode, e.semaCatalogue()))
+	semaErr := sema.MapToBolt(e.analyse(astNode))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
 	// (rmp #2399). A text with no placeholder is admitted trivially.
@@ -5662,7 +5674,12 @@ func (r *Result) rowSlice(i int) []expr.Value {
 // returns, the Result holds no lock; iteration is served from matRows. Errors
 // encountered during the drain are recorded on the ResultSet and surfaced via
 // Result.Err(); Close still commits/rolls back.
-func (r *Result) materialize() {
+func (r *Result) materialize() { r.materializeFresh(nil) }
+
+// materializeFresh is [Result.materialize] for a writing statement: the entities a row
+// holds are read again as the row is collected, once the statement has changed them
+// (rmp #3878). A nil fresh reads none again.
+func (r *Result) materializeFresh(fresh *freshReader) {
 	r.matRowLen = len(r.cols)
 
 	// Columnar late-materialisation fast path (#1704 P2): when the plan produces
@@ -5731,7 +5748,11 @@ func (r *Result) materialize() {
 		row := r.rs.Row()
 		for i := 0; i < r.matRowLen; i++ {
 			if i < len(row) {
-				r.matRows = append(r.matRows, expr.ResolveLazyNodes(row[i]))
+				v := expr.ResolveLazyNodes(row[i])
+				if fresh != nil {
+					v = fresh.value(v)
+				}
+				r.matRows = append(r.matRows, v)
 			} else {
 				r.matRows = append(r.matRows, nil)
 			}
@@ -7137,9 +7158,12 @@ func buildPlanWithMutatorFull(
 		}
 		return buildOperatorWrite(child, walker, labelSrc, reg, params, columns, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
-	bopts.fresh = newFreshNodeReader(mutator)
+	bopts.fresh = newFreshReader(mutator)
 	if r, ok := labelSrc.(*lpgLabelResolver); ok && bopts.fresh != nil {
 		bopts.fresh.view = r.g
+	}
+	if pe, ok := bopts.patEval.(*patternEvaluator); ok {
+		pe.fresh = bopts.fresh
 	}
 
 	// buildWriteRoot builds a plan root that produces result columns: a
@@ -7957,10 +7981,9 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		// Each fresh node's / hop's inline-property evaluator is built against a
-		// schema snapshot taken at its own point in the loops below, so it
-		// includes the pattern node columns assigned to its left and can
-		// reference a fresh same-pattern node (#2024). The operator widens the
-		// row with those bindings at runtime (bindingEvalRow).
+		// schema that includes every node column of the pattern, so it can
+		// reference a fresh same-pattern node (#2024) on either side (#3865). The
+		// operator widens the row with those bindings at runtime (bindingEvalRow).
 		// p.Child == nil is the LEADING-clause plan shape: the MERGE has no
 		// driving clause, so buildOperatorWrite gave it a SingleRow leaf above
 		// and it owns the query's one initial empty row. Any other shape is
@@ -8008,15 +8031,15 @@ func buildOperatorWriteRec(
 			}
 			nodeCols[i] = outCol
 			mp.AddFreshNode(n.Var, n.Labels, n.Props, outCol)
-			// Evaluate against a schema that includes the pattern's own node
-			// columns assigned so far (this position and every earlier one), so
-			// an inline property can reference a fresh same-pattern node to its
-			// left — e.g. `(a {id:1})-[:R]->(b {k: a.id})`. The operator widens
-			// the row with those bindings at runtime (bindingEvalRow, #2024). A
-			// driving-row reference still resolves: the driving columns are a
-			// subset of this schema.
+		}
+		// A driving-row reference still resolves: the driving columns are a subset
+		// of the schema.
+		for i, n := range p.Nodes {
+			if n.Bound {
+				continue
+			}
 			if fn := maybePropsEvalFn(n.PropsAST, schema, params, reg, mutator, bopts); fn != nil {
-				mp.WithNodePropsEvalFn(fn)
+				mp.WithNodePropsReading(i, fn, p.NodesRead(n.PropsAST))
 			}
 		}
 		for i, h := range p.Hops {
@@ -8047,13 +8070,7 @@ func buildOperatorWriteRec(
 			// reference a fresh same-pattern node — e.g. `(a)-[:R {k: a.id}]->(b)`
 			// (#2024). Driving-row references still resolve (subset).
 			if fn := maybePropsEvalFn(h.RelPropsAST, schema, params, reg, mutator, bopts); fn != nil {
-				mp.WithHopPropsEvalFn(fn)
-				// A hop whose inline property map references a fresh same-pattern
-				// node must be evaluated per binding, not via the once-per-row
-				// precompute that runs before any position is bound (#2024).
-				if exprRefsAnyVar(h.RelPropsAST, mergePatternNodeVars(p)) {
-					mp.MarkHopRefsPatternNode()
-				}
+				mp.WithHopPropsReading(fn, p.NodesRead(h.RelPropsAST))
 			}
 			if bopts != nil {
 				// A path step runs in pattern order, from position i to position
@@ -8979,93 +8996,6 @@ func mergeOuterRelCols(schema map[string]int, bopts *buildOpts) map[string]exec.
 		return nil
 	}
 	return out
-}
-
-// mergePatternNodeVars returns the set of FRESH node variable names in a
-// MergePattern (those the pattern itself introduces). Only fresh nodes need the
-// per-binding property evaluation of #2024: a bound node's value already rides
-// along in the driving row, so an inline property referencing it resolves under
-// the once-per-row precomputation. Anonymous (unnamed) positions are excluded.
-func mergePatternNodeVars(p *ir.MergePattern) map[string]struct{} {
-	out := make(map[string]struct{}, len(p.Nodes))
-	for _, n := range p.Nodes {
-		if !n.Bound && n.Var != "" {
-			out[n.Var] = struct{}{}
-		}
-	}
-	return out
-}
-
-// exprRefsAnyVar reports whether e references any variable named in vars. It
-// walks the expression tree over the node kinds that can carry a variable
-// reference (mirroring the semantic analyser's variable collector). Used to
-// detect an inline property map that references a fresh same-pattern node
-// (#2024). An empty vars set short-circuits to false.
-func exprRefsAnyVar(e ast.Expression, vars map[string]struct{}) bool {
-	if e == nil || len(vars) == 0 {
-		return false
-	}
-	found := false
-	var walk func(x ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || found {
-			return
-		}
-		switch v := x.(type) {
-		case *ast.Variable:
-			if _, ok := vars[v.Name]; ok {
-				found = true
-			}
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
-		case *ast.ListComprehension:
-			walk(v.Source)
-			walk(v.Predicate)
-			walk(v.Projection)
-		case *ast.PatternComprehension:
-			walk(v.Predicate)
-			walk(v.Projection)
-		}
-	}
-	walk(e)
-	return found
 }
 
 // scalarColSnapshot returns the names of schema that are scalar columns (UNWIND element
@@ -12137,7 +12067,7 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 		*ast.ListComprehension, *ast.ReduceExpr:
 		return true
 	case *ast.FunctionInvocation:
-		if ir.IsAggregateFunc(n.Name) || n.CountStar {
+		if ir.IsAggregateFunc(n.Builtin()) || n.CountStar {
 			return true
 		}
 		if ir.IsNonDeterministicCall(n) {
@@ -12388,8 +12318,11 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		return &buildOpts{}
 	}
 	return &buildOpts{
-		subEval:  b.subEval,
-		patEval:  b.patEval,
+		subEval: b.subEval,
+		patEval: b.patEval,
+		// A subquery of a writing statement reads the entities its seed holds as the
+		// statement now sees them (rmp #3878). Scope-independent: it is keyed by entity.
+		fresh:    b.fresh,
 		queryCtx: b.queryCtx,
 		// The statement's memory account (rmp #3378). Scope-independent: an inner
 		// scope's breakers retain memory of the same statement.
@@ -15644,7 +15577,7 @@ func (u *nodeScalarUse) internPresenceMaps() {
 // lengthArgVariable reports the variable of a call length(<bare variable>): a
 // single-argument, non-DISTINCT, non-namespaced call of length.
 func lengthArgVariable(v *ast.FunctionInvocation) (string, bool) {
-	if len(v.Namespace) != 0 || v.Distinct || v.CountStar || len(v.Args) != 1 || !strings.EqualFold(v.Name, "length") {
+	if v.Distinct || v.CountStar || len(v.Args) != 1 || v.Builtin() != "length" {
 		return "", false
 	}
 	rv, ok := v.Args[0].(*ast.Variable)
@@ -15683,14 +15616,14 @@ func classifyFieldExtractor(v *ast.FunctionInvocation, get func(string) *nodeSca
 	// Only a bare, single-argument, non-DISTINCT, non-namespaced call matches:
 	// a namespaced call (apoc.id, …) is a different function, and DISTINCT /
 	// COUNT(*) are not field extractors.
-	if len(v.Namespace) != 0 || v.Distinct || v.CountStar || len(v.Args) != 1 {
+	if v.Distinct || v.CountStar || len(v.Args) != 1 {
 		return false
 	}
 	rv, ok := v.Args[0].(*ast.Variable)
 	if !ok {
 		return false
 	}
-	switch strings.ToLower(v.Name) {
+	switch v.Builtin() {
 	case "id", "elementid":
 		u := get(rv.Name)
 		u.needsIDOnly, u.idExtract = true, true

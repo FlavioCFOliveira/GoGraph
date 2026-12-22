@@ -424,7 +424,7 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 					receivers[v] = struct{}{}
 				}
 			case *ast.FunctionInvocation:
-				if _, ok := identityFuncs[strings.ToLower(x.Name)]; ok && len(x.Namespace) == 0 && len(x.Args) == 1 {
+				if _, ok := identityFuncs[x.Builtin()]; ok && len(x.Args) == 1 {
 					if v, ok := x.Args[0].(*ast.Variable); ok {
 						receivers[v] = struct{}{}
 					}
@@ -965,10 +965,7 @@ func nodeReads(n ast.Node, bound nameView, r *readSet) {
 	case *ast.LabelPredicate:
 		r.addLabels(x.Labels)
 	case *ast.FunctionInvocation:
-		if len(x.Namespace) != 0 {
-			return
-		}
-		switch strings.ToLower(x.Name) {
+		switch x.Builtin() {
 		case "properties", "keys":
 			r.anyProp = true
 		case "labels":

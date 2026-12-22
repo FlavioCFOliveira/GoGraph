@@ -36,7 +36,7 @@ func (pe *patternEvaluator) pathOf(pc *ast.PatternComprehension) *comprehensionP
 	if p, ok := pe.paths[pc]; ok {
 		return p
 	}
-	p := &comprehensionPath{name: *name, pattern: namedElements(pc.Pattern)}
+	p := &comprehensionPath{name: *name, pattern: namedElements(pc)}
 	if pe.paths == nil {
 		pe.paths = make(map[*ast.PatternComprehension]*comprehensionPath, 1)
 	}
@@ -48,12 +48,16 @@ func (pe *patternEvaluator) pathOf(pc *ast.PatternComprehension) *comprehensionP
 // without quoting it.
 const pathElementPrefix = "__path_element_"
 
-// namedElements returns a copy of pp in which every node and relationship has a
-// variable.
-func namedElements(pp *ast.PathPattern) *ast.PathPattern {
+// namedElements returns a copy of the pattern of pc in which every node and
+// relationship has a variable. The names hold the position of pc: a comprehension inside
+// another one sees the elements of the outer one, and must not take them for its own
+// (rmp #3875).
+func namedElements(pc *ast.PatternComprehension) *ast.PathPattern {
+	pp := pc.Pattern
+	prefix := pathElementPrefix + strconv.FormatUint(uint64(pc.Pos.Offset), 10) + "_"
 	n := 0
 	fresh := func() *string {
-		s := pathElementPrefix + strconv.Itoa(n)
+		s := prefix + strconv.Itoa(n)
 		n++
 		return &s
 	}

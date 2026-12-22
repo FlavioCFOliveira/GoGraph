@@ -2,7 +2,6 @@ package ir
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
@@ -334,9 +333,6 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// chains, and node-targeted ON CREATE/ON MATCH actions.
 	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
 		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).live, onCreate, onMatch, child)
-		if err == nil && readsRightward(mp) && (m.Pattern.Variable == nil || len(mp.Hops) == 1) {
-			reverseMergePattern(mp)
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -664,48 +660,6 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 		relPropsAST: step.Relationship.Properties,
 		undirected:  und,
 	}, true
-}
-
-// readsRightward reports whether the property maps of mp read variables bound to
-// their right and none bound to their left. [exec.MergePattern] binds the pattern from
-// left to right and a map reads what is bound (rmp #2024), so such a pattern is
-// planned from its other end (rmp #3849). A hop may read either of its own ends.
-func readsRightward(mp *MergePattern) bool {
-	places := make(map[string]int, len(mp.Nodes))
-	for i, n := range mp.Nodes {
-		if _, seen := places[n.Var]; !seen && !n.Bound && n.Var != "" {
-			places[n.Var] = i
-		}
-	}
-	left, right := false, false
-	look := func(props ast.Expression, from, to int) {
-		if props == nil {
-			return
-		}
-		readsName(props, func(name string) bool {
-			if p, ok := places[name]; ok {
-				left, right = left || p < from, right || p > to
-			}
-			return false
-		})
-	}
-	for i, n := range mp.Nodes {
-		look(n.PropsAST, i, i)
-	}
-	for i, h := range mp.Hops {
-		look(h.RelPropsAST, i, i+1)
-	}
-	return right && !left
-}
-
-// reverseMergePattern writes the chain of mp from its other end. Every hop keeps its
-// stored direction, an undirected one the direction it would be created in.
-func reverseMergePattern(mp *MergePattern) {
-	slices.Reverse(mp.Nodes)
-	slices.Reverse(mp.Hops)
-	for i := range mp.Hops {
-		mp.Hops[i].Reversed = !mp.Hops[i].Reversed
-	}
 }
 
 // buildMergePatternChain translates a MERGE path pattern containing at

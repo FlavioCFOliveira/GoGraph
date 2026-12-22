@@ -683,7 +683,7 @@ func Parse(query string) (ast.Query, error) {
 //
 // Errors: as [Parse].
 func ParseStatement(query string) (ast.Query, PlanMode, error) {
-	return parseStatement(context.Background(), query)
+	return parseStatement(context.Background(), query, false)
 }
 
 // ParseStatementContext is [ParseStatement] that stops when ctx is done.
@@ -700,11 +700,18 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 // builds its own lexer, parser and listeners. ctx is read, never retained after
 // the call returns.
 func ParseStatementContext(ctx context.Context, query string) (ast.Query, PlanMode, error) {
-	return parseStatement(ctx, query)
+	return parseStatement(ctx, query, false)
+}
+
+// ParseStatementHostExists is [ParseStatementContext] for a registry that replaces the
+// openCypher function exists(): a call of it stays an [ast.FunctionInvocation], with any
+// arguments, instead of becoming the null test or the subquery the function stands for.
+func ParseStatementHostExists(ctx context.Context, query string) (ast.Query, PlanMode, error) {
+	return parseStatement(ctx, query, true)
 }
 
 // parseStatement is the body of [ParseStatement] and [ParseStatementContext].
-func parseStatement(ctx context.Context, query string) (ast.Query, PlanMode, error) {
+func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Query, PlanMode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
@@ -759,6 +766,7 @@ func parseStatement(ctx context.Context, query string) (ast.Query, PlanMode, err
 
 	// Walk the parse tree.
 	v := newVisitor()
+	v.hostExists = hostExists
 	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 	if err := ctx.Err(); err != nil {

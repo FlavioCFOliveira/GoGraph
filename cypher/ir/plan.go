@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -2450,6 +2451,23 @@ type MergePattern struct {
 	// path drops. See [MergeSetAll] (#2031).
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+}
+
+// NodesRead returns the positions of the fresh nodes of m whose variables props reads,
+// the first position of a repeated one.
+func (m *MergePattern) NodesRead(props ast.Expression) []int {
+	if props == nil {
+		return nil
+	}
+	var out []int
+	readsName(props, func(name string) bool {
+		i := slices.IndexFunc(m.Nodes, func(n MergePatternEndpoint) bool { return !n.Bound && n.Var == name })
+		if i >= 0 && !slices.Contains(out, i) {
+			out = append(out, i)
+		}
+		return false
+	})
+	return out
 }
 
 // NewMergePattern creates a MergePattern operator for the chain described by

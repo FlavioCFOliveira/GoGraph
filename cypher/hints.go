@@ -984,8 +984,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	// The join key and the relationship uniqueness between the arms.
 	key := &ast.BinaryOp{Operator: "=",
-		Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
-		Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
+		Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
+		Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
 	conj := []ast.Expression{key}
 	for _, l := range leftRels {
 		if !userOrSynthRel(l) {
@@ -993,8 +993,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 		}
 		for _, r := range builtRels {
 			conj = append(conj, &ast.BinaryOp{Operator: "<>",
-				Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
-				Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
+				Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
+				Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
 		}
 	}
 	conj = append(conj, topConj...)

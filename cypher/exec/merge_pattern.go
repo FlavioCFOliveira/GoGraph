@@ -110,8 +110,10 @@ type mergePatternNode struct {
 	// in a cyclic pattern such as `MERGE (a)-[:R]->(b)-[:R]->(a)`; 0 when the
 	// position introduces its own node (rmp #3209).
 	aliasOf int
-	bound   bool
-	parsed  bool
+	// reads are the positions whose nodes the property map reads.
+	reads  []int
+	bound  bool
+	parsed bool
 }
 
 // mergePatternHop describes one relationship hop connecting chain positions
@@ -136,16 +138,15 @@ type mergePatternHop struct {
 	relProps       []propLiteral
 	relCol         int // -1 if anonymous
 	parsed         bool
-	// relPropsRefsPatternNode is true when this hop's inline property map
-	// references an earlier same-pattern node variable (e.g.
+	// reads are the positions whose nodes the property map reads (e.g.
 	// `(a)-[:R {k: a.id}]->(b)`). Such a hop cannot use the once-per-driving-row
 	// property precomputation (which is evaluated before any position is bound);
 	// it is re-evaluated per binding against a row widened with the bound nodes,
-	// on both the search and create paths (#2024). Left false for the common
+	// on both the search and create paths (#2024). Empty for the common
 	// case, which keeps the precompute fast path intact.
-	relPropsRefsPatternNode bool
-	undirected              bool
-	reversed                bool // true for `<-`: the edge runs position i+1 → position i
+	reads      []int
+	undirected bool
+	reversed   bool // true for `<-`: the edge runs position i+1 → position i
 }
 
 // storageOrder returns the (src, dst) chain-position indices in EDGE-STORAGE
@@ -223,6 +224,9 @@ type MergePattern struct {
 	// not re-evaluated once per frontier binding. Indexed by hop position; len
 	// == len(hops) after runForRow computes it.
 	hopPropsForRow [][]propLiteral
+	// nodePropsForRow is the same per node position; an entry whose map reads another
+	// position is nil.
+	nodePropsForRow [][]propLiteral
 	// handleBuf is the reusable buffer [GraphMutator.EdgeHandles] appends a
 	// pair's slot handles to while a hop's instances are enumerated, so the
 	// per-candidate enumeration does not allocate once it has grown. It starts
@@ -308,12 +312,32 @@ func (op *MergePattern) WithLabelSource(src MergeLabelSource) *MergePattern {
 // this, a node position's parameterised properties would be silently
 // dropped from both the search predicate and the created node — the same
 // defect class this operator exists to eliminate.
+//
+// The map may read every node to its left; [MergePattern.WithNodePropsReading] says
+// which ones it reads.
 func (op *MergePattern) WithNodePropsEvalFn(fn PropsEvalFn) *MergePattern {
-	if len(op.nodes) == 0 || fn == nil {
-		return op
+	last := len(op.nodes) - 1
+	return op.WithNodePropsReading(last, fn, positionsBelow(last))
+}
+
+// WithNodePropsReading is [MergePattern.WithNodePropsEvalFn] for position i and a map
+// that reads the nodes at the positions reads, on either side of i. A map that reads
+// none is evaluated once per driving row. The others are evaluated against the nodes of
+// a binding; the references must not form a cycle.
+func (op *MergePattern) WithNodePropsReading(i int, fn PropsEvalFn, reads []int) *MergePattern {
+	if i >= 0 && i < len(op.nodes) && fn != nil {
+		op.nodes[i].propsEvalFn, op.nodes[i].reads = fn, reads
 	}
-	op.nodes[len(op.nodes)-1].propsEvalFn = fn
 	return op
+}
+
+// positionsBelow returns the positions 0 to n-1.
+func positionsBelow(n int) []int {
+	out := make([]int, 0, max(n, 0))
+	for i := range n {
+		out = append(out, i)
+	}
+	return out
 }
 
 // effectiveNodeProps returns n's property predicate for childRow: its
@@ -348,8 +372,17 @@ func (op *MergePattern) WithHopPropsEvalFn(fn PropsEvalFn) *MergePattern {
 // its properties are evaluated per binding rather than via the once-per-row
 // precomputation (#2024). Returns op for chaining.
 func (op *MergePattern) MarkHopRefsPatternNode() *MergePattern {
-	if len(op.hops) > 0 {
-		op.hops[len(op.hops)-1].relPropsRefsPatternNode = true
+	if last := len(op.hops) - 1; last >= 0 {
+		op.hops[last].reads = positionsBelow(last + 1)
+	}
+	return op
+}
+
+// WithHopPropsReading is [MergePattern.WithHopPropsEvalFn] for a map that reads the nodes
+// at the positions reads, on either side of the hop.
+func (op *MergePattern) WithHopPropsReading(fn PropsEvalFn, reads []int) *MergePattern {
+	if last := len(op.hops) - 1; last >= 0 && fn != nil {
+		op.hops[last].relPropsEvalFn, op.hops[last].reads = fn, reads
 	}
 	return op
 }
@@ -690,7 +723,7 @@ func (op *MergePattern) runForRow(childRow Row) error {
 		op.hopPropsForRow = op.hopPropsForRow[:len(op.hops)]
 	}
 	for i := range op.hops {
-		if op.hops[i].relPropsRefsPatternNode {
+		if len(op.hops[i].reads) > 0 {
 			// This hop's inline properties reference a fresh same-pattern node,
 			// which is not bound until search/create binds it; evaluating here
 			// (before any binding) would read null. It is evaluated per binding
@@ -703,6 +736,18 @@ func (op *MergePattern) runForRow(childRow Row) error {
 			return hpErr
 		}
 		op.hopPropsForRow[i] = props
+	}
+	// The same for the nodes: a value computed again for the create could differ from
+	// the one the search looked for (rmp #3864).
+	op.nodePropsForRow = append(op.nodePropsForRow[:0], make([][]propLiteral, len(op.nodes))...)
+	for i := range op.nodes {
+		if n := &op.nodes[i]; !n.bound && len(n.reads) == 0 {
+			props, err := op.effectiveNodeProps(n, childRow)
+			if err != nil {
+				return err
+			}
+			op.nodePropsForRow[i] = props
+		}
 	}
 	bindings, err := op.search(childRow)
 	if err != nil {
@@ -838,6 +883,78 @@ type hopCandidate struct {
 	fwd    bool
 }
 
+// nodeProps returns the property set of position i against the binding evalRow holds, or
+// the one of the driving row when the map reads no node of the pattern.
+func (op *MergePattern) nodeProps(i int, evalRow Row) ([]propLiteral, error) {
+	if n := &op.nodes[i]; len(n.reads) > 0 {
+		return op.effectiveNodeProps(n, evalRow)
+	}
+	return op.nodePropsForRow[i], nil
+}
+
+// readsBeyond reports whether reads holds a position after last, which a binding of
+// the positions up to last does not have.
+func readsBeyond(reads []int, last int) bool {
+	for _, p := range reads {
+		if p > last {
+			return true
+		}
+	}
+	return false
+}
+
+// searchNodeProps is [MergePattern.nodeProps] while the positions up to i are bound:
+// the literal entries alone when the map reads a later one, for
+// [MergePattern.satisfiesLateMaps] to complete.
+func (op *MergePattern) searchNodeProps(i int, evalRow Row) ([]propLiteral, error) {
+	if readsBeyond(op.nodes[i].reads, i) {
+		return op.nodes[i].props, nil
+	}
+	return op.nodeProps(i, evalRow)
+}
+
+// satisfiesLateMaps reports whether the complete binding b satisfies the property maps
+// that read a position to their right, which the search could not evaluate on its way
+// (rmp #3865).
+func (op *MergePattern) satisfiesLateMaps(childRow Row, b binding) (bool, error) {
+	var evalRow Row
+	row := func() Row {
+		if evalRow == nil {
+			evalRow = op.bindingEvalRow(childRow, b, len(b))
+		}
+		return evalRow
+	}
+	for i := range op.nodes {
+		if !readsBeyond(op.nodes[i].reads, i) {
+			continue
+		}
+		props, err := op.nodeProps(i, row())
+		if err != nil {
+			return false, err
+		}
+		key, ok := op.mutator.ResolveNodeLabel(b[i].node)
+		if !ok || !nodeMatchesAllPropertiesInTx(op.mutator, key, props) {
+			return false, nil
+		}
+	}
+	for i := range op.hops {
+		if !readsBeyond(op.hops[i].reads, i) {
+			continue
+		}
+		props, err := op.effectiveHopProps(&op.hops[i], row())
+		if err != nil {
+			return false, err
+		}
+		s, d := b.hopStorageOrder(i)
+		src, okS := op.mutator.ResolveNodeLabel(b[s].node)
+		dst, okD := op.mutator.ResolveNodeLabel(b[d].node)
+		if !okS || !okD || !nodeMatchesAllProperties(props, relInstanceProps(op.mutator, src, dst, b.hopHandle(i))) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // search returns every complete joint binding of the chain against the live
 // graph, honouring childRow's bound-column values. Returns an empty slice
 // (not an error) when no joint solution exists.
@@ -859,7 +976,7 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 		}
 		frontier = []binding{{{node: id}}}
 	} else {
-		firstProps, epErr := op.effectiveNodeProps(first, childRow)
+		firstProps, epErr := op.searchNodeProps(0, childRow)
 		if epErr != nil {
 			return nil, epErr
 		}
@@ -894,7 +1011,11 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			// properties can reference an earlier same-pattern node (#2024).
 			evalRow := op.bindingEvalRow(childRow, b, len(b))
 			hopProps := op.hopPropsForRow[hopIdx]
-			if op.hops[hopIdx].relPropsRefsPatternNode {
+			switch {
+			case readsBeyond(hop.reads, hopIdx):
+				// The map reads a node this binding does not have yet.
+				hopProps = hop.relProps
+			case len(hop.reads) > 0:
 				// The hop's inline properties reference an earlier same-pattern
 				// node; evaluate them against this binding rather than the
 				// once-per-row precomputation (which cannot see the binding).
@@ -909,9 +1030,9 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			if target.aliasOf > 0 {
 				// The target repeats an earlier position of this binding: the
 				// only admissible node is the one bound there (rmp #3209).
-				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, target, evalRow, hopProps)
+				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, hopIdx+1, evalRow, hopProps)
 			} else {
-				cands, err = op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+				cands, err = op.expandCandidates(fromKey, hop, hopIdx+1, evalRow, hopProps)
 			}
 			if err != nil {
 				return nil, err
@@ -927,14 +1048,43 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 		}
 		frontier = next
 	}
-	return frontier, nil
+	if !op.hasLateMaps() {
+		return frontier, nil
+	}
+	kept := frontier[:0]
+	for _, b := range frontier {
+		ok, err := op.satisfiesLateMaps(childRow, b)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			kept = append(kept, b)
+		}
+	}
+	return kept, nil
+}
+
+// hasLateMaps reports whether [MergePattern.satisfiesLateMaps] has a map to evaluate.
+func (op *MergePattern) hasLateMaps() bool {
+	for i := range op.nodes {
+		if readsBeyond(op.nodes[i].reads, i) {
+			return true
+		}
+	}
+	for i := range op.hops {
+		if readsBeyond(op.hops[i].reads, i) {
+			return true
+		}
+	}
+	return false
 }
 
 // aliasCandidates is [MergePattern.expandCandidates] for a target position that
 // repeats an earlier position of the binding: it yields the hop's instances
 // from fromKey to that already-bound node, provided the node also satisfies
 // the repeated position's own labels and properties.
-func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, target *mergePatternNode, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, position int, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	target := &op.nodes[position]
 	key, ok := op.mutator.ResolveNodeLabel(id)
 	if !ok {
 		return nil, nil
@@ -942,7 +1092,7 @@ func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *me
 	if !nodeMatchesAllLabels(target.labels, labelsInTx(op.mutator, key)) {
 		return nil, nil
 	}
-	props, err := op.effectiveNodeProps(target, evalRow)
+	props, err := op.searchNodeProps(position, evalRow)
 	if err != nil {
 		return nil, err
 	}
@@ -957,7 +1107,8 @@ func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *me
 // (an exact-value filter when target is bound, a label/property filter when
 // fresh). Parallel matching relationships to one node yield one candidate each
 // (rmp #1875), each carrying its own instance (rmp #2939).
-func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, target *mergePatternNode, childRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, position int, childRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	target := &op.nodes[position]
 	// hopProps is the hop's effective inline relationship property predicate for
 	// THIS driving row (literals merged with any non-literal per-row values,
 	// e.g. `{kind: row.pk}`), pre-computed once per row by runForRow, so the
@@ -974,7 +1125,7 @@ func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, t
 		return op.appendHopInstances(nil, fromKey, key, id, hop, hopProps), nil
 	}
 
-	targetProps, tpErr := op.effectiveNodeProps(target, childRow)
+	targetProps, tpErr := op.searchNodeProps(position, childRow)
 	if tpErr != nil {
 		return nil, tpErr
 	}
@@ -1113,29 +1264,14 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 				return nil, fmt.Errorf("SetNodeLabel %q: %w", n.varName, err)
 			}
 		}
-		// Widen the row with the nodes created to this position's left so this
-		// fresh node's inline properties can reference an earlier same-pattern
-		// node (#2024), matching CREATE's left-to-right resolution.
-		props, epErr := op.effectiveNodeProps(n, op.bindingEvalRow(childRow, b, i))
-		if epErr != nil {
-			return nil, epErr
-		}
-		for _, p := range props {
-			// Reserved inside SetNodeProperty (rmp #2358); the labels are attached
-			// before this loop, so the reservation sees the full label set.
-			if err := op.mutator.SetNodeProperty(key, p.key, p.value); err != nil {
-				if isConstraintViolation(err) {
-					// Marked when it is the concurrent-MERGE creation race (rmp #2987).
-					return nil, classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
-				}
-				return nil, fmt.Errorf("SetNodeProperty %q.%s: %w", n.varName, p.key, err)
-			}
-		}
 		id, ok := op.mutator.ResolveNodeID(key)
 		if !ok {
 			return nil, fmt.Errorf("freshly created node %q did not resolve", n.varName)
 		}
 		b[i].node, keys[i] = id, key
+	}
+	if err := op.setNodeProps(childRow, b, keys); err != nil {
+		return nil, err
 	}
 	for i := range op.hops {
 		hop := &op.hops[i]
@@ -1165,8 +1301,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		// computed once per driving row by runForRow (op.hopPropsForRow), so a
 		// non-deterministic value is stored identically to how it was searched.
 		hopProps := op.hopPropsForRow[i]
-		if hop.relPropsRefsPatternNode {
-			// The hop's inline properties reference an earlier same-pattern node
+		if len(hop.reads) > 0 {
+			// The hop's inline properties reference a same-pattern node
 			// (e.g. `(a)-[:R {k: a.id}]->(b)`); evaluate them against the created
 			// binding so the stored value matches the search predicate (#2024).
 			hp, hpErr := op.effectiveHopProps(hop, op.bindingEvalRow(childRow, b, len(op.nodes)))
@@ -1183,6 +1319,50 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		}
 	}
 	return b, nil
+}
+
+// setNodeProps writes the properties of the fresh nodes of b, whose nodes all exist: of
+// every position after those its map reads, wherever they stand (rmp #3865).
+func (op *MergePattern) setNodeProps(childRow Row, b binding, keys []string) error {
+	done := make([]bool, len(op.nodes))
+	var set func(i int) error
+	set = func(i int) error {
+		n := &op.nodes[i]
+		if done[i] || n.bound {
+			return nil
+		}
+		done[i] = true
+		for _, j := range n.reads {
+			if err := set(j); err != nil {
+				return err
+			}
+		}
+		props := op.nodePropsForRow[i]
+		if len(n.reads) > 0 {
+			var err error
+			if props, err = op.effectiveNodeProps(n, op.bindingEvalRow(childRow, b, len(b))); err != nil {
+				return err
+			}
+		}
+		for _, p := range props {
+			// Reserved inside SetNodeProperty (rmp #2358); the labels are attached
+			// before this loop, so the reservation sees the full label set.
+			if err := op.mutator.SetNodeProperty(keys[i], p.key, p.value); err != nil {
+				if isConstraintViolation(err) {
+					// Marked when it is the concurrent-MERGE creation race (rmp #2987).
+					return classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
+				}
+				return fmt.Errorf("SetNodeProperty %q.%s: %w", n.varName, p.key, err)
+			}
+		}
+		return nil
+	}
+	for i := range op.nodes {
+		if err := set(i); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // freshNodeKey mints a synthetic node key from the same process-wide counter

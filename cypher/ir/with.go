@@ -176,7 +176,8 @@ func holdsComprehension(e ast.Expression) bool {
 //   - a pattern or subquery that reads an alias would read nothing, as
 //     [substVarRefs] leaves it untouched (rmp #3189);
 //   - after DISTINCT a pattern or subquery binds a variable anew when the WITH
-//     dropped one of that name;
+//     dropped one of that name, and a non-deterministic call runs once per kept row,
+//     or is the column whose expression it repeats (rmp #3864);
 //   - an alias of a non-deterministic expression, `WITH rand() AS r WHERE r > 0.5`,
 //     would be computed a second time for the projection.
 func filterAboveWith(w *ast.With, hasAgg bool) bool {
@@ -185,7 +186,7 @@ func filterAboveWith(w *ast.With, hasAgg bool) bool {
 		return true
 	}
 	aliases := projectionAliases(proj)
-	if patternReadsAlias(pred, aliases) || proj.Distinct && holdsPattern(pred) {
+	if patternReadsAlias(pred, aliases) || proj.Distinct && (holdsPattern(pred) || holdsNonDeterministicCall(pred)) {
 		return true
 	}
 	maps.DeleteFunc(aliases, func(_ string, source ast.Expression) bool { return !holdsNonDeterministicCall(source) })

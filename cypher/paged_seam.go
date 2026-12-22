@@ -902,7 +902,9 @@ type statementGraphAwareRegistry struct {
 // build's view: startNode or endNode, matched as [graphAwareRegistry.Resolve]
 // matches them.
 func isViewBoundCall(n *ast.FunctionInvocation) bool {
-	return len(n.Namespace) == 0 && (strings.EqualFold(n.Name, "startnode") || strings.EqualFold(n.Name, "endnode"))
+	// Asked for every call of every row, so without the copy [ast.FunctionInvocation.Builtin]
+	// makes of a name in mixed case.
+	return !n.Host && len(n.Namespace) == 0 && (strings.EqualFold(n.Name, "startnode") || strings.EqualFold(n.Name, "endnode"))
 }
 
 // LoadCallSite implements the evaluator's call-site host capability.

@@ -23,7 +23,7 @@ func TestBuildLinear_BodyRows(t *testing.T) {
 		{"exists without an outer variable", wide + `MATCH (n:N {k: x2}) WHERE EXISTS { MATCH (m:N) WHERE m.k = 5 } RETURN n.k, x11`, `2|11|`},
 		{"exists then columns", wide + `MATCH (n:N) WHERE EXISTS { MATCH (n)-[r]->(m) WHERE r.w = x3 } MATCH (n)-[s:T]->(o) RETURN n.k, s.w, o.k, x11`, `3|3|4|11|`},
 		{"not exists", wide + `MATCH (n:N) WHERE NOT EXISTS { MATCH (n)-->(m) WHERE m.k <> x1 } MATCH (o:N {k: x5}) RETURN n.k, o.k, x10`, `0|5|10|`},
-		{"exists with a returning body", wide + `MATCH (n:N) WHERE EXISTS { MATCH (n)-->(m) WITH m.k AS x1 WHERE x1 = 2 RETURN x1 } RETURN n.k, x0, x1`, `1|0|1|`},
+		{"exists with a returning body", wide + `MATCH (n:N) WHERE EXISTS { MATCH (n)-->(m) WITH m.k AS y1 WHERE y1 = 2 RETURN y1 } RETURN n.k, x0, x1`, `1|0|1|`},
 		{"nested exists", wide + `MATCH (n:N) WHERE EXISTS { MATCH (n)-->(m) WHERE EXISTS { MATCH (m)-->(o) WHERE o.k = x7 - x2 } } RETURN n.k, x11`, `3|11|`},
 		{"exists reads a relationship", wide + `MATCH (n:N)-[r:T]->(m) WHERE EXISTS { MATCH (o:N) WHERE o.k = r.w AND o.k = x2 } RETURN n.k, r.w, m.k`, `2|2|3|`},
 		{"exists reads a path", wide + `MATCH p = (n:N {k: x1})-[:T*2..2]->(m) WHERE EXISTS { MATCH (o:N) WHERE o.k = length(p) } RETURN n.k, length(p), m.k`, `1|2|3|`},

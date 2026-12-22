@@ -350,7 +350,7 @@ type pagedMutatorAdapter struct {
 	// engine's other write adapters carry inline (rmp #2339, #3222).
 	nowReg       nowAwareRegistry
 	buildScratch buildScratch
-	written      writtenNodes
+	written      writtenEntities
 	// minted is allocated by the first synthetic key the statement mints.
 	minted *pagedMintRing
 	keys   pagedKeyCache
@@ -374,7 +374,7 @@ var (
 	_ exec.NodeCreator              = (*pagedMutatorAdapter)(nil)
 	_ exec.EffectCountingSuppressor = (*pagedMutatorAdapter)(nil)
 	_ exec.SynthKeyMinter           = (*pagedMutatorAdapter)(nil)
-	_ writtenNodeSource             = (*pagedMutatorAdapter)(nil)
+	_ writtenEntitySource           = (*pagedMutatorAdapter)(nil)
 )
 
 // newPagedMutator returns the adapter of one statement of tx under ctx. st is
@@ -459,12 +459,23 @@ func (a *pagedMutatorAdapter) readFail(err error) {
 	}
 }
 
-// touchNode records a write to node id: the statement's next snapshot sees
-// it, nested node values are re-read (rmp #3222), and the commit-time checks
-// consider the node.
+// changedNode records a write to a node that may already be held by a value: the
+// value is read again when it is observed (rmp #3222, #3878).
+func (a *pagedMutatorAdapter) changedNode(id uint64) {
+	a.written.addNode(id)
+	a.touchNode(id)
+}
+
+// changedRel is changedNode for a relationship.
+func (a *pagedMutatorAdapter) changedRel(id uint64) {
+	a.written.addRel(id)
+	a.touchRel(id)
+}
+
+// touchNode records a write to node id: the statement's next snapshot sees it, and
+// the commit-time checks consider the node.
 func (a *pagedMutatorAdapter) touchNode(id uint64) {
 	a.src.wrote()
-	a.written.mark()
 	if n := len(a.st.nodes); n == 0 || a.st.nodes[n-1] != id {
 		a.st.nodes = append(a.st.nodes, id)
 	}
@@ -508,8 +519,11 @@ func (a *pagedMutatorAdapter) countLabelRemoved() {
 	}
 }
 
-// writtenNodeSet implements [writtenNodeSource].
-func (a *pagedMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+// writtenEntities implements [writtenEntitySource].
+func (a *pagedMutatorAdapter) writtenEntities() *writtenEntities { return &a.written }
+
+// readSource implements [writtenEntitySource].
+func (a *pagedMutatorAdapter) readSource() exec.PagedSource { return &a.src }
 
 // ─── node keys ──────────────────────────────────────────────────────────────
 
@@ -890,7 +904,7 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	}
 	a.countLabelAdded()
 	a.st.ops++
-	a.touchNode(id)
+	a.changedNode(id)
 	return nil
 }
 
@@ -915,7 +929,7 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 	if removed {
 		a.countLabelRemoved()
 		a.st.ops++
-		a.touchNode(id)
+		a.changedNode(id)
 	}
 	return nil
 }
@@ -947,7 +961,7 @@ func (a *pagedMutatorAdapter) RemoveNode(n string) {
 	a.counters.NodesDeleted++
 	a.st.ops++
 	a.src.wrote()
-	a.written.mark()
+	a.written.addNode(id)
 }
 
 // SetNodeProperty implements [exec.GraphMutator].
@@ -968,7 +982,7 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	}
 	a.st.ops++
 	a.countPropertySet()
-	a.touchNode(id)
+	a.changedNode(id)
 	if tracked {
 		a.recordStatsWrite(st, id, hadPrev)
 	}
@@ -999,7 +1013,7 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 	if present {
 		a.st.ops++
 		a.countPropertyRemoved()
-		a.touchNode(id)
+		a.changedNode(id)
 		if st, tracked := a.statsTarget(key); tracked {
 			a.recordStatsWrite(st, id, true) // a removed value (FINDING 5777)
 		}
@@ -1415,6 +1429,7 @@ func (a *pagedMutatorAdapter) deleteRel(id uint64) {
 		return
 	}
 	a.counters.RelationshipsDeleted++
+	a.written.addRel(id)
 	a.st.ops++
 	a.src.wrote()
 }
@@ -1534,7 +1549,7 @@ func (a *pagedMutatorAdapter) setRelProp(id uint64, key string, value lpg.Proper
 	}
 	a.st.ops++
 	a.countPropertySet()
-	a.touchRel(id)
+	a.changedRel(id)
 	return nil
 }
 
@@ -1552,7 +1567,7 @@ func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 	if present {
 		a.st.ops++
 		a.countPropertyRemoved()
-		a.touchRel(id)
+		a.changedRel(id)
 	}
 	return nil
 }

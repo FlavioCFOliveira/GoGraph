@@ -119,6 +119,10 @@ func (e *Engine) execPagedStatement(
 	// the in-memory engine's indexes. The index manager stays the planner's
 	// catalogue; no write enqueues into it (the commit fan-out maintains the
 	// paged indexes, task 3444).
+	if inTx != nil {
+		// The batch's rows were read before the batches that ran since (rmp #3878).
+		inTx.rows = freshRows(inTx.rows, &a.src)
+	}
 	op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, a, nil, e.idxMgr, e.maxCollectItems,
 		e.procReg,
 		planGates{rangeSeek: e.rangeSeekEnabled, prefixSeek: e.prefixSeekEnabled,
@@ -144,7 +148,7 @@ func (e *Engine) execPagedStatement(
 	r.globalMem = e.globalMem
 	r.mem.Bind(memtrack.FromContext(ctx))
 	r.counters = a.counters
-	r.materialize()
+	r.materializeFresh(newFreshReader(a))
 	attachWriteProfile(r, op, prof)
 	return r, notes, nil
 }

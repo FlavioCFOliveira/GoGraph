@@ -113,6 +113,10 @@ type patternEvaluator struct {
 	// own registry for its duration.
 	reg expr.FunctionRegistry
 
+	// fresh is the writing statement's reader of changed entities ([buildOpts.fresh]);
+	// nil in a read-only one.
+	fresh *freshReader
+
 	// adjacencyCountsDisabled forbids both adjacency-answered rewrites this
 	// evaluator can take — the degree count behind `size([ … ])`
 	// ([patternEvaluator.CountPatternComp]) and the labelled single hop behind
@@ -177,6 +181,15 @@ type patternEvaluator struct {
 func (pe *patternEvaluator) bind(params map[string]expr.Value, subEval expr.SubqueryEvaluator) {
 	pe.params = params
 	pe.subEval = subEval
+}
+
+// eval evaluates an expression inside a pattern: the WHERE or the projection of a
+// comprehension, or a property map.
+func (pe *patternEvaluator) eval(ctx context.Context, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	if pe.fresh != nil {
+		e, row, reg = pe.fresh.prepare(e, row, reg)
+	}
+	return expr.EvalWith(ctx, e, row, params, reg, pe.subEval, pe)
 }
 
 // newPatternEvaluator constructs the evaluator for one query run. The
@@ -343,7 +356,7 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 			// pe.subEval, not nil: a comprehension's WHERE may hold an
 			// EXISTS { … } / COUNT { … }, which without an evaluator answered
 			// false / 0 rather than being evaluated at all (rmp #2507).
-			pv, perr := expr.EvalWith(ctx, pc.Predicate, innerRow, params, reg, pe.subEval, pe)
+			pv, perr := pe.eval(ctx, pc.Predicate, innerRow, params, reg)
 			if perr != nil {
 				return perr
 			}
@@ -353,7 +366,7 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 		}
 		var projVal = expr.Null
 		if pc.Projection != nil {
-			v, perr := expr.EvalWith(ctx, pc.Projection, innerRow, params, reg, pe.subEval, pe)
+			v, perr := pe.eval(ctx, pc.Projection, innerRow, params, reg)
 			if perr != nil {
 				return perr
 			}
@@ -810,7 +823,7 @@ func (pe *patternEvaluator) resolveStep(ctx context.Context, s step, row expr.Ro
 		}
 		props := make(expr.MapValue, len(ml.Keys))
 		for i, k := range ml.Keys {
-			v, err := expr.EvalWith(ctx, ml.Values[i], row, pe.params, pe.reg, pe.subEval, pe)
+			v, err := pe.eval(ctx, ml.Values[i], row, pe.params, pe.reg)
 			if err != nil {
 				return s, false, err
 			}
@@ -819,7 +832,7 @@ func (pe *patternEvaluator) resolveStep(ctx context.Context, s step, row expr.Ro
 		s.props = props
 		return s, true, nil
 	}
-	v, err := expr.EvalWith(ctx, s.rel.Properties, row, pe.params, pe.reg, pe.subEval, pe)
+	v, err := pe.eval(ctx, s.rel.Properties, row, pe.params, pe.reg)
 	if err != nil {
 		return s, false, err
 	}
@@ -971,7 +984,7 @@ func (pe *patternEvaluator) resolveNodeProps(ctx context.Context, np *ast.NodePa
 	for i, e := range ml.Values {
 		// pe.params (rmp #2507): StripLiterals hoists a string literal inside a
 		// WHERE onto an auto-parameter, and a pattern predicate is a WHERE.
-		v, err := expr.EvalWith(ctx, e, row, pe.params, pe.reg, pe.subEval, pe)
+		v, err := pe.eval(ctx, e, row, pe.params, pe.reg)
 		if err != nil {
 			return nil, false, err
 		}

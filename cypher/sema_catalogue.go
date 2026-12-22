@@ -1,10 +1,78 @@
 package cypher
 
 import (
+	"context"
+	"reflect"
+	"strings"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 )
+
+// parse is [parser.ParseStatementContext] for the engine's registry: exists() is a
+// function of the host when the registry replaces it.
+func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, error) {
+	if !resolvesBuiltins(e.reg) && e.isHostFunction("exists") {
+		return parser.ParseStatementHostExists(ctx, query)
+	}
+	return parser.ParseStatementContext(ctx, query)
+}
+
+// analyse marks the calls of the host's functions in q and returns the semantic errors
+// of q. q is private to the compilation.
+func (e *Engine) analyse(q ast.Query) []sema.ScopeError {
+	e.markHostCalls(q)
+	return sema.AnalyseWith(q, e.semaCatalogue())
+}
+
+// markHostCalls sets [ast.FunctionInvocation.Host] on every call of a function of the
+// host (rmp #3883), and [ast.FunctionInvocation.Volatile] when the registry does not
+// declare it pure (rmp #3864).
+func (e *Engine) markHostCalls(q ast.Query) {
+	if resolvesBuiltins(e.reg) {
+		return
+	}
+	pure, declares := e.reg.(expr.PureFunctionRegistry)
+	for n := range ast.Walk(q) {
+		fn, ok := n.(*ast.FunctionInvocation)
+		if !ok || fn.CountStar || isQuantifier(fn) {
+			continue
+		}
+		name := strings.ToLower(strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), "."))
+		fn.Host = e.isHostFunction(name)
+		fn.Volatile = fn.Host && (!declares || !pure.IsPure(name))
+	}
+}
+
+// isQuantifier reports whether fn is `all(x IN list WHERE …)`, or the same with any,
+// none or single: a form of the language, not a call.
+func isQuantifier(fn *ast.FunctionInvocation) bool {
+	switch fn.Builtin() {
+	case "all", "any", "none", "single":
+		if len(fn.Args) == 1 {
+			lc, ok := fn.Args[0].(*ast.ListComprehension)
+			return ok && lc.Projection == nil
+		}
+	}
+	return false
+}
+
+// isHostFunction reports whether the engine's registry resolves name to a function that
+// is not the built-in one.
+func (e *Engine) isHostFunction(name string) bool {
+	fn, ok := e.reg.Resolve(name)
+	return ok && replacesBuiltin(name, fn)
+}
+
+// replacesBuiltin reports whether fn, which a registry gives for name, is not the
+// built-in function. A registry that passes the built-ins on returns the same ones.
+func replacesBuiltin(name string, fn expr.BuiltinFn) bool {
+	builtin, ok := funcs.DefaultRegistry.Resolve(name)
+	return !ok || reflect.ValueOf(fn).Pointer() != reflect.ValueOf(builtin).Pointer()
+}
 
 // semaCatalogue gives the analysis the engine's procedures and functions.
 func (e *Engine) semaCatalogue() sema.Catalogue {

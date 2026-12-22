@@ -25,10 +25,25 @@ import (
 
 // FunctionRegistry resolves built-in and user-defined functions by name.
 // Implementations must be safe for concurrent use (read-only after init).
+//
+// A registry may replace a function of openCypher, an aggregating one included: the
+// engine then calls the registry's function for every call of the name, once for each
+// row, and gives the name no other meaning. The forms that are not calls keep theirs:
+// count(*), and all, any, none and single over `x IN list WHERE …`.
 type FunctionRegistry interface {
 	// Resolve returns the BuiltinFn for name, or (nil, false) when unknown.
 	// name is lower-cased by the caller before lookup.
 	Resolve(name string) (BuiltinFn, bool)
+}
+
+// PureFunctionRegistry is a [FunctionRegistry] that says which of its functions are
+// pure: same arguments, same value, and no effect. The planner evaluates a call of
+// any other function that is not built in exactly where the query writes it; a call of
+// a pure one it may move below a projection or evaluate twice. The interface is
+// optional. IsPure takes the names Resolve takes, and must be safe for concurrent use.
+type PureFunctionRegistry interface {
+	FunctionRegistry
+	IsPure(name string) bool
 }
 
 // BuiltinFn is the signature of a built-in Cypher function.
@@ -1935,7 +1950,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 	// cannot change it. When the wired PatternEvaluator can answer that from a
 	// degree it does, and the list is never built (#2232). Falls through to the
 	// ordinary path — build the list, take its length — whenever it cannot.
-	if name == "size" && len(n.Args) == 1 {
+	if !n.Host && name == "size" && len(n.Args) == 1 {
 		if pc, ok := n.Args[0].(*ast.PatternComprehension); ok {
 			if ctx, patEval := st.pattern(); patEval != nil {
 				if pce, capable := patEval.(PatternCountEvaluator); capable {
@@ -1951,7 +1966,11 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		}
 	}
 
-	switch name {
+	form := name
+	if n.Host {
+		form = "" // a function of the host, not a special form
+	}
+	switch form {
 	case "all", "any", "none", "single":
 		if len(n.Args) == 1 {
 			if lc, ok := n.Args[0].(*ast.ListComprehension); ok {
@@ -1976,7 +1995,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 	if site != nil {
 		fn, ok = site.fn, site.found
 	} else {
-		fn, ok = reg.Resolve(name)
+		fn, ok = resolveFunction(n, name, reg)
 	}
 	if !ok {
 		return nil, &EvalError{Msg: fmt.Sprintf("unknown function %q", name)}
@@ -1989,7 +2008,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		result, err = memo.v, memo.err
 	} else {
 		args := make([]Value, len(n.Args))
-		structural := structuralListFunction(name)
+		structural := !n.Host && structuralListFunction(name)
 		for i, arg := range n.Args {
 			v, aerr := evalExpr(arg, row, st, params, reg)
 			if aerr != nil {

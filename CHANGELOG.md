@@ -11,6 +11,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
   statement deleted (rmp #3793).
 - `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
+- `cypher/expr.PureFunctionRegistry`: an optional interface with which a function registry declares its
+  pure functions (rmp #3864).
+- `cypher/parser.ParseStatementHostExists`, and `Host`, `Internal` and `Builtin` on
+  `cypher/ast.FunctionInvocation` (rmp #3883).
 - The openCypher 9 function `exists()`, over a property (`exists(n.name)`) or a relationship pattern
   (`exists((n)-[:KNOWS]->())`). It compiles to `IS NOT NULL` or to `EXISTS { … }`; any other argument
   is refused at compile time. Before, it passed the analysis and failed when it ran.
@@ -36,6 +40,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - A pattern that names a variable holding a value of the wrong kind raises `InvalidArgumentType`
   instead of matching the entity whose id the value equals; an element of a list literal has a type,
   so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
+- A clause of an `EXISTS`, `COUNT` or `COLLECT` subquery that binds the name of an outer variable again is
+  refused with `VariableAlreadyBound`. The alias of its final RETURN may still repeat one (rmp #3882).
 - A procedure argument whose value does not match the declared kind raises `InvalidArgumentType`; only
   literals were checked before (rmp #3857).
 - Planning memory grows linearly with the number of clauses for joins without a numeric index on the
@@ -122,6 +128,22 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (rmp #3845).
 - ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
 - Registering a procedure recompiles the statements compiled before it (rmp #3848).
+- A node, relationship or path held in a list, map or other value reflects later SET, REMOVE and DELETE
+  clauses of the same statement, including across the batches of `CALL { } IN TRANSACTIONS`
+  (rmp #3878).
+- The variables of the outer query stay visible in every clause of an `EXISTS`, `COUNT` or `COLLECT`
+  subquery; a WITH in the subquery hid them, and a later MATCH bound the name anew (rmp #3882).
+- A host function that its registry does not declare pure is evaluated once per row where the statement
+  writes it. `WITH f() AS r WHERE r = 1`, `SKIP f() LIMIT f()` and a MERGE of several nodes evaluated
+  it twice (rmp #3864).
+- A function registry that replaces an openCypher function, an aggregating one included, is honoured
+  wherever the name stands. The planner, the analysis and the evaluator could use the built-in
+  meaning, so `size([(n)-->() | 1])` returned the degree of `n` (rmp #3883).
+- A subquery no longer sees a name that `WITH p AS c` dropped (rmp #3872), and the path of a pattern
+  comprehension has its value in UNWIND and inside another comprehension (rmp #3875).
+- `OPTIONAL MATCH q = (a), …` over a bound `a` gives a null path when the pattern does not match
+  (rmp #3877).
+- The property maps of a MERGE may read nodes on both sides (rmp #3865).
 - Every item of an aggregating projection is evaluated over the row before the projection, whatever
   the aliases beside it. A renamed grouping node is returned as a node, an alias equal to a grouping
   name takes its new value, and `RETURN a AS y, a + count(*)` no longer returns null (rmp #3869, #3870,

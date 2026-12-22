@@ -276,12 +276,9 @@ func extractAggFunc(expr ast.Expression) (*ast.FunctionInvocation, bool) {
 	if !ok {
 		return nil, false
 	}
-	// Namespace-qualified calls (e.g. apoc.agg.sum) are not treated as
-	// built-in aggregates.
-	if len(fn.Namespace) > 0 {
-		return nil, false
-	}
-	if !isAggregateFunc(fn.Name) {
+	// Neither a namespace-qualified call (e.g. apoc.agg.sum) nor a call of a function
+	// of the host is a built-in aggregate.
+	if !isAggregateFunc(fn.Builtin()) {
 		return nil, false
 	}
 	return fn, true

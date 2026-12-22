@@ -61,10 +61,32 @@ type FunctionInvocation struct {
 	// "count(*)" and downstream aggregation detects it without needing
 	// a wildcard argument expression.
 	CountStar bool
+	// Volatile is true for a call whose function may give another value, or have
+	// an effect, each time: a function of the host that its registry does not
+	// declare pure. The engine sets it before the statement is planned; no pass
+	// may repeat such a call, or move it to where it runs another number of times.
+	Volatile bool
+	// Host is true for a call of a function the host's registry supplies, whatever
+	// its name: `size(x)` is not the openCypher function when the registry replaces
+	// size. The engine sets it with Volatile.
+	Host bool
+	// Internal is true for a call the planner itself writes: it calls the built-in
+	// function, whatever the host's registry gives for the name.
+	Internal bool
 }
 
 func (*FunctionInvocation) astNode()  {}
 func (*FunctionInvocation) exprNode() {}
+
+// Builtin returns the lower-cased name of the openCypher function f calls, or "" when f
+// calls a function of the host or one in a namespace. Whatever gives a call a meaning by
+// its name asks this, never Name (rmp #3883).
+func (f *FunctionInvocation) Builtin() string {
+	if f.Host || len(f.Namespace) != 0 {
+		return ""
+	}
+	return strings.ToLower(f.Name)
+}
 
 // String returns the Cypher function call.
 func (f *FunctionInvocation) String() string {

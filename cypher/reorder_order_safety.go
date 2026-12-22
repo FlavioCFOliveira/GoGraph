@@ -48,8 +48,6 @@ package cypher
 // this one.
 
 import (
-	"strings"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
@@ -217,10 +215,10 @@ func sortKeyPinnedVar(e ast.Expression) (string, bool) {
 	case *ast.Variable:
 		return n.Name, true
 	case *ast.FunctionInvocation:
-		if len(n.Namespace) != 0 || n.Distinct || n.CountStar || len(n.Args) != 1 {
+		if n.Distinct || n.CountStar || len(n.Args) != 1 {
 			return "", false
 		}
-		switch strings.ToLower(n.Name) {
+		switch n.Builtin() {
 		case "id", "elementid":
 			if v, ok := n.Args[0].(*ast.Variable); ok {
 				return v.Name, true
@@ -288,7 +286,7 @@ func exprHasOrderSensitiveConstruct(root ast.Expression) bool {
 		}
 		switch n := e.(type) {
 		case *ast.FunctionInvocation:
-			if len(n.Namespace) == 0 && normaliseAggName(n.Name) == "collect" {
+			if n.Builtin() == "collect" {
 				found = true
 				return
 			}
