@@ -27,7 +27,12 @@ import (
 // Input contract. Returns [ErrInvalidInput] when any edge weight is
 // NaN or +/-Inf; returns [ErrNonPositiveWeight] when any edge weight
 // is zero or negative (zero-weight edges can silently corrupt path
-// counts σ when two predecessors settle at equal distance).
+// counts σ when two predecessors settle at equal distance). A CSR
+// that has edges and no weight column (a nil [csr.CSR.WeightsSlice])
+// has weight zero on every edge, so it returns [ErrNonPositiveWeight].
+//
+// As for [Betweenness], the number of shortest paths between two nodes
+// does not limit the result.
 //
 // Concurrency: WeightedBetweenness is safe to invoke concurrently
 // on a shared CSR.
@@ -49,18 +54,9 @@ func WeightedBetweennessCtx(ctx context.Context, c *csr.CSR[float64]) ([]float64
 	verts := c.VerticesSlice()
 	edges := c.EdgesSlice()
 	weights := c.WeightsSlice()
-	// Input validation: NaN/Inf silently corrupt sigma and dist;
-	// negative weights break Dijkstra's correctness guarantee. Fail
-	// fast at the public-API boundary before any work is done.
-	for _, w := range weights {
-		if math.IsNaN(w) || math.IsInf(w, 0) {
-			metrics.IncCounter("search.centrality.WeightedBetweennessCtx.errors", 1)
-			return nil, ErrInvalidInput
-		}
-		if w <= 0 {
-			metrics.IncCounter("search.centrality.WeightedBetweennessCtx.errors", 1)
-			return nil, ErrNonPositiveWeight
-		}
+	if err := validateBrandesWeights(weights, len(edges)); err != nil {
+		metrics.IncCounter("search.centrality.WeightedBetweennessCtx.errors", 1)
+		return nil, err
 	}
 	sigma := make([]float64, n)
 	dist := make([]float64, n)
@@ -83,6 +79,26 @@ func WeightedBetweennessCtx(ctx context.Context, c *csr.CSR[float64]) ([]float64
 		weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, cb, &stack, h)
 	}
 	return cb, nil
+}
+
+// validateBrandesWeights checks the weight column of a CSR of the given number
+// of edges at the public boundary: NaN and Inf silently corrupt sigma and dist,
+// and a weight that is not positive breaks the settling order the path counts
+// rely on. A missing column stands for the zero weight on every edge, as in
+// package search (rmp #1776, #3798).
+func validateBrandesWeights(weights []float64, edges int) error {
+	if len(weights) == 0 && edges > 0 {
+		return ErrNonPositiveWeight
+	}
+	for _, w := range weights {
+		if math.IsNaN(w) || math.IsInf(w, 0) {
+			return ErrInvalidInput
+		}
+		if w <= 0 {
+			return ErrNonPositiveWeight
+		}
+	}
+	return nil
 }
 
 func weightedBrandesSource(s, n int, verts []uint64, edges []graph.NodeID, weights, sigma, dist, delta []float64, pred *predArena, cb []float64, stack *[]int, h *weightedHeap) {
@@ -123,6 +139,10 @@ func weightedBrandesSource(s, n int, verts []uint64, edges []graph.NodeID, weigh
 				pred.add(w, v)
 			}
 		}
+	}
+	if overflowed(*stack, sigma) {
+		scaledDependencies(s, *stack, pred, sigma, dist, delta, cb)
+		return
 	}
 	flat := pred.flat
 	for i := len(*stack) - 1; i >= 0; i-- {

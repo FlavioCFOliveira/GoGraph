@@ -2,6 +2,7 @@ package betweenness_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/big"
 	"slices"
@@ -395,46 +396,121 @@ func doubledPath(n int) (g *oracle.Graph[float64], want []*big.Rat) {
 	return g, want
 }
 
-// TestManyShortestPaths checks the scores when the number of shortest paths is
-// at, and beyond, the largest float64.
-func TestManyShortestPaths(t *testing.T) {
-	testfw.Begin(t)
-	run := func(t *testing.T, n int) {
-		g, want := doubledPath(n)
-		c := g.CSR(t)
-		for _, k := range kernels() {
-			serial, err := k.serial(c)
-			if err != nil {
-				t.Fatalf("%s: %v", k.name, err)
-			}
-			if err := oracle.WithinRat(want, serial, ratTol); err != nil {
-				t.Errorf("%s, path of %d ids with doubled arcs: %v", k.name, n, err)
-			}
-			parallel, err := k.parallel(c, 4)
-			if err != nil {
-				t.Fatalf("%s parallel: %v", k.name, err)
-			}
-			if err := oracle.WithinRat(want, parallel, ratTol); err != nil {
-				t.Errorf("%s parallel, path of %d ids with doubled arcs: %v", k.name, n, err)
+// layered is the directed graph of layers of width ids with every arc between
+// consecutive layers: width^(d−1) shortest paths join two ids d ≥ 1 layers apart.
+// By symmetry an id of layer i carries 1/width of the paths of each of the
+// width² pairs of an earlier and a later layer: i·(layers−1−i)·width in all.
+func layered(layers, width int) (g *oracle.Graph[float64], want []*big.Rat) {
+	g = &oracle.Graph[float64]{N: layers * width}
+	for i := range layers {
+		for u := range width {
+			want = append(want, big.NewRat(int64(i*(layers-1-i)*width), 1))
+			for v := 0; v < width && i+1 < layers; v++ {
+				g.Arcs = append(g.Arcs, oracle.Arc[float64]{From: graph.NodeID(i*width + u), To: graph.NodeID((i+1)*width + v), W: 1})
 			}
 		}
 	}
-	t.Run("representable", func(t *testing.T) { run(t, 1024) })
-	t.Run("beyond float64", func(t *testing.T) {
-		testfw.AwaitsFix(t, "rmp #3799: betweenness returns NaN when a shortest-path count exceeds float64")
-		run(t, 1026)
-	})
+	return g, want
 }
 
-// TestWeightlessCSR checks the weighted algorithm on a CSR without weights,
-// which csr.FromArrays defines as all-zero weights: it must be refused.
-func TestWeightlessCSR(t *testing.T) {
+// twoRoutes joins id 0 to the last id by two routes of length arcs, one with
+// every arc doubled: 2^length paths against 1. Ids 1 to length−1 lie on the
+// doubled route, the next length−1 on the single one. The share 1/(2^length+1)
+// that the end pair gives the single route is below 1e-300 and left out.
+func twoRoutes(length int) (g *oracle.Graph[float64], want []*big.Rat) {
+	last := 2*length - 1
+	g = &oracle.Graph[float64]{N: last + 1}
+	want = append(want, new(big.Rat))
+	for _, route := range []struct{ first, copies, endPair int }{{1, 2, 1}, {length, 1, 0}} {
+		prev := 0
+		for i := 1; i <= length; i++ {
+			next := route.first + i - 1
+			if i == length {
+				next = last
+			} else {
+				want = append(want, big.NewRat(int64(i*(length-i)-1+route.endPair), 1))
+			}
+			for range route.copies {
+				g.Arcs = append(g.Arcs, oracle.Arc[float64]{From: graph.NodeID(prev), To: graph.NodeID(next), W: 1})
+			}
+			prev = next
+		}
+	}
+	return g, append(want, new(big.Rat))
+}
+
+// TestManyShortestPaths checks the scores when the number of shortest paths is
+// at, just beyond and far beyond the largest float64 (rmp #3799), where the
+// counts of one graph range from 1 to more than 2^1024.
+func TestManyShortestPaths(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3798: WeightedBetweenness panics on a CSR without weights")
+	for _, input := range []struct {
+		name  string
+		build func() (*oracle.Graph[float64], []*big.Rat)
+	}{
+		{"doubled path, largest count 2^1023", func() (*oracle.Graph[float64], []*big.Rat) { return doubledPath(1024) }},
+		{"doubled path, one count of 2^1024", func() (*oracle.Graph[float64], []*big.Rat) { return doubledPath(1025) }},
+		{"doubled path, counts up to 2^1025", func() (*oracle.Graph[float64], []*big.Rat) { return doubledPath(1026) }},
+		{"layers of three, counts up to 3^658", func() (*oracle.Graph[float64], []*big.Rat) { return layered(660, 3) }},
+		{"doubled and single route", func() (*oracle.Graph[float64], []*big.Rat) { return twoRoutes(1100) }},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			g, want := input.build()
+			c := g.CSR(t)
+			for _, k := range kernels() {
+				serial, err := k.serial(c)
+				if err == nil {
+					err = oracle.WithinRat(want, serial, ratTol)
+				}
+				if err != nil {
+					t.Errorf("%s: %v", k.name, err)
+				}
+				parallel, err := k.parallel(c, 4)
+				if err == nil {
+					err = oracle.WithinRat(want, parallel, ratTol)
+				}
+				if err != nil {
+					t.Errorf("%s, parallel: %v", k.name, err)
+				}
+			}
+		})
+	}
+}
+
+// TestWeightlessCSR checks every weighted form on a graph without weights, which
+// csr.FromArrays defines as all-zero weights: it must be refused (rmp #3798).
+func TestWeightlessCSR(t *testing.T) {
+	env := testfw.Begin(t)
 	c := csr.FromArrays[float64]([]uint64{0, 1, 2, 2}, []graph.NodeID{1, 2}, nil, 3, 2)
 	must(t, "Validate", c, c.Validate())
-	(&oracle.Errors{Name: "weightless", Refused: []oracle.Refusal{
-		{Name: "serial", Want: centrality.ErrNonPositiveWeight, Run: func() error { _, err := centrality.WeightedBetweenness(c); return err }},
-		{Name: "parallel", Want: centrality.ErrNonPositiveWeight, Run: func() error { _, err := centrality.WeightedBetweennessParallel(c, 2); return err }},
-	}}).Check(t)
+	src := oracle.LoadStore(t, env, oracle.FromCSR(c)).CSRSource(nil)
+	src.Decode = nil // projects a CSR without weights
+	forms := map[string]func(k *kernel) ([]float64, error){
+		"serial":       func(k *kernel) ([]float64, error) { return k.serial(c) },
+		"ctx":          func(k *kernel) ([]float64, error) { return k.ctx(t.Context(), c) },
+		"parallel":     func(k *kernel) ([]float64, error) { return k.parallel(c, 2) },
+		"parallel ctx": func(k *kernel) ([]float64, error) { return k.parallelCtx(t.Context(), c, 2) },
+		"store": func(k *kernel) ([]float64, error) {
+			return k.store(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0))
+		},
+		"parallel store": func(k *kernel) ([]float64, error) {
+			return k.parallelStore(t.Context(), src, storecsr.Filter{}, search.ProjectOutgoing, oracle.NewAccount(t, 0), 2)
+		},
+	}
+	arcless := csr.FromArrays[float64]([]uint64{0, 0, 0}, nil, nil, 2, 0)
+	for _, k := range kernels() {
+		for name, run := range forms {
+			got, err := run(&k)
+			if k.weighted {
+				if !errors.Is(err, centrality.ErrNonPositiveWeight) || got != nil {
+					t.Errorf("%s, %s: %v, %v; want ErrNonPositiveWeight", k.name, name, got, err)
+				}
+			} else if err != nil {
+				t.Errorf("%s, %s: %v", k.name, name, err)
+			}
+		}
+		got, err := k.serial(arcless)
+		must(t, k.name+" without arcs", arcless, err)
+		must(t, k.name+" without arcs", arcless, oracle.Identical(make([]float64, 2), got))
+	}
 }
