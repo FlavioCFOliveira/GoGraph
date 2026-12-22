@@ -51,8 +51,11 @@ const (
 //     transaction of a previous incarnation (no snapshot survives a restart,
 //     undo design §6.4) — the commit timestamp its TXHDR holds, 0 for a
 //     ROLLED_BACK one. That timestamp is at or below the clock floor restored
-//     at open, so such a head precedes every head of this incarnation. A head
-//     this process already forgot is done (already purged, awaiting its
+//     at open, so such a head precedes every head of this incarnation. The
+//     refresh bounds it by the visible frontier at that moment
+//     (mvcc.Clock.ReadTS), which is never below that floor: a timestamp above
+//     it is corruption and fail-stops the store (rmp #3768). A
+//     head this process already forgot is done (already purged, awaiting its
 //     ADVANCE) and keyed 0.
 //
 // A pass samples the visible frontier, then the horizon
@@ -1431,6 +1434,16 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 		// the file comment, rmp #3755): the TXHDR's commit timestamp.
 		ps.key = 0
 		if r.State == TxCommitted {
+			// A head this process forgot is done (above), so an absent one
+			// committed in a previous incarnation, whose COMMIT recovery
+			// replayed: the clock floor restored at open is at or above it,
+			// and the visible frontier read now is never below that floor.
+			// One above the frontier would sort after every live head and
+			// starve its stream (rmp #3768). The clock, not p.hw: load
+			// refreshes before Start sets p.hw.
+			if r.CommitTS > p.clock.ReadTS() {
+				return p.s.fail(corruptPtr(ptr, "absent TXHDR committed above the clock floor"))
+			}
 			ps.key = r.CommitTS
 		}
 	case r.State == TxCommitted && st == mvcc.StatusCommitted:

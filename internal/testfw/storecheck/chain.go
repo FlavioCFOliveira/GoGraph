@@ -21,8 +21,10 @@ var errChain = errors.New("storecheck: chain invalid")
 
 // chainReader reads overflow chains and packed chains of props.bin (§10.3,
 // §10.5) from the files, validating every page. It implements
-// record.ChainLoader. A claiming reader records which owner each chain page
-// and head run belongs to, so a page referenced by two owners is reported.
+// record.ChainLoader. Every reader records the pages and head runs it
+// validated as referenced (outofline.go); a claiming reader also records
+// which owner each belongs to, so a page referenced by two owners is
+// reported.
 type chainReader struct {
 	c     *checker
 	claim bool
@@ -50,6 +52,7 @@ func (r chainReader) ReadChain(_ context.Context, ref record.ChainRef, owner uin
 	if reason != "" {
 		return dst, fmt.Errorf("%w: packed chain head: %s", errChain, reason)
 	}
+	c.s3.refRuns[ref.Ptr] = struct{}{}
 	if r.claim {
 		c.claimRun(ref.Ptr, owner)
 	}
@@ -104,6 +107,7 @@ func (r chainReader) walk(first, total, owner uint64, dst []byte) ([]byte, error
 		case (i == n-1) != (next == 0):
 			return dst, fmt.Errorf("%w: chain page %d next %d at link %d of %d", errChain, pg, next, i, n)
 		}
+		c.s3.refPages[pg] = struct{}{}
 		if r.claim {
 			c.claimChainPage(pg, owner)
 		}

@@ -48,7 +48,10 @@
 //     (§12.5–§12.6); UNIQUE, NOT NULL and PROPERTY TYPE constraints; the count
 //     store against a recount (§12.7); statistics bundles (§12.8); free ids
 //     (§12.9); undo transactions, version stamps and page LSNs against the
-//     last checkpoint and the end of the log (§7, §13.3, §14.6).
+//     last checkpoint and the end of the log (§7, §13.3, §14.6); every
+//     dynamic run and ALLOCATED overflow-chain page of props.bin against the
+//     versions, before-images and system chains that reference it, so storage
+//     purge can no longer free is reported (§10, §15.6; outofline.go).
 //
 // # Precondition and the WAL tail
 //
@@ -70,8 +73,10 @@
 // of the end of the log is read at its committed predecessor. An undo
 // pointer is followed only to an UPDATE of the same target written by the
 // transaction that wrote the version, as purge frees undo pages and the
-// allocator reuses them. The checker must not run while a store has the
-// directory open.
+// allocator reuses them; the out-of-line accounting follows the same rule
+// (outofline.go). The checker must not run while a store has the directory
+// open: no transaction may be in flight, as a chain an in-flight transaction
+// allocated is referenced only by its CHAINALLOC undo record.
 //
 // # Lucene mapping
 //

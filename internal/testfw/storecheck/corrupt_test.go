@@ -417,6 +417,7 @@ func crossRefRows() []corruptRow {
 				t.Fatalf("no ID_BY_KEY entry of node %d", victim)
 				return "", 0, nil
 			}},
+		orphanRunRow(),
 	}
 }
 

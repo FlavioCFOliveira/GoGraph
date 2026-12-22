@@ -60,8 +60,13 @@ type crossref struct {
 	rels       map[uint64]*relView
 	chainPages map[uint64]uint64
 	runOwners  map[record.PagePtr]uint64
-	liveRec    map[undo.Ptr]undoRec
-	txCommit   map[uint64]uint64
+	// refRuns and refPages are the runs and overflow-chain pages of props.bin
+	// some reader reached: a version, a before-image, a system chain
+	// (outofline.go).
+	refRuns  map[record.PagePtr]struct{}
+	refPages map[uint64]struct{}
+	liveRec  map[undo.Ptr]undoRec
+	txCommit map[uint64]uint64
 	// denseLive holds each node's live dense entries.
 	denseLive map[uint64][]record.DenseEntry
 }
@@ -75,6 +80,8 @@ func (c *checker) level3() error {
 		rels:       map[uint64]*relView{},
 		chainPages: map[uint64]uint64{},
 		runOwners:  map[record.PagePtr]uint64{},
+		refRuns:    map[record.PagePtr]struct{}{},
+		refPages:   map[uint64]struct{}{},
 		liveRec:    map[undo.Ptr]undoRec{},
 		txCommit:   map[uint64]uint64{},
 		denseLive:  map[uint64][]record.DenseEntry{},
@@ -98,6 +105,7 @@ func (c *checker) level3() error {
 		c.loadTokens, c.loadSchema, c.loadNodes, c.loadRels, c.loadDense,
 		c.checkAdjacency, c.checkUserKeys, c.checkTokenIndexes, c.checkPropertyIndexes,
 		c.checkConstraints, c.checkCounts, c.checkStats, c.checkFreeIDs, c.checkMVCC,
+		c.checkOutOfLine,
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {

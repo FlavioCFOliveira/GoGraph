@@ -89,8 +89,13 @@ const (
 	// KindPageShared: a page is reached twice: from two trees, twice in one
 	// tree, from two undo streams, or by two chains or runs.
 	KindPageShared Kind = "page-shared"
-	// KindPageLeak: an allocated page is reachable from no structure.
+	// KindPageLeak: an allocated page is reachable from no structure; at
+	// level 3, an ALLOCATED overflow-chain page of props.bin is referenced by
+	// no version, before-image or system chain (§10.3, §15.6).
 	KindPageLeak Kind = "page-leak"
+	// KindRunLeak: a dynamic run of props.bin is referenced by no version,
+	// before-image or packed chain (§10.1, §10.5, §15.6).
+	KindRunLeak Kind = "run-leak"
 	// KindUndo: the undo directory, an undo page or an undo record frame is
 	// invalid (§13).
 	KindUndo Kind = "undo"
