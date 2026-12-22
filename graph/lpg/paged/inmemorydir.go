@@ -66,5 +66,8 @@ func OpenInMemoryDir[N comparable, W any](ctx context.Context, dir string, cfg C
 	if err != nil {
 		return nil, errors.Join(err, c.Close(closeCtx))
 	}
+	if err := pg.DropUnacknowledgedSchema(ctx); err != nil {
+		return nil, errors.Join(err, pg.Close(closeCtx))
+	}
 	return pg, nil
 }

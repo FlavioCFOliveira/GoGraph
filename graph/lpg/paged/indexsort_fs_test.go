@@ -382,8 +382,8 @@ func TestIndexSpillDiskFull(t *testing.T) {
 
 // TestIndexSpillCrash: a crash while the sort creates its second run, of the
 // host or of the process, leaves after the reopen no half-built index: the
-// definition, committed before the build, is resumed to a complete ONLINE
-// index. A run directory the crash left behind is removed by the next
+// definition, committed before the build, is dropped by the reopen (rmp
+// #3752), or was completed ONLINE before the crash took effect. A run directory the crash left behind is removed by the next
 // spilling build (indexsort.go), which leaves none of its own.
 func TestIndexSpillCrash(t *testing.T) {
 	testfw.Begin(t).Parallel()
@@ -443,8 +443,9 @@ func TestIndexSpillCrash(t *testing.T) {
 	}
 }
 
-// awaitSettled waits until the definition name is no longer POPULATING: the
-// schema resumer ([paged.New]) finished it or dropped it.
+// awaitSettled waits until the definition name is no longer POPULATING; the
+// store open drops it before it returns (rmp #3752), so the first check
+// settles.
 func awaitSettled(t *testing.T, pg *paged.Graph[int, float64], name string) {
 	t.Helper()
 	deadline := time.Now().Add(time.Minute)

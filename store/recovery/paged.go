@@ -67,16 +67,19 @@ import (
 //     commit-status table ([mvcc.CommitStatus.RegisterLoser]) and queued to
 //     the rollback pool ([undo.RollbackPool.RecoverLoser]). No loser is undone
 //     before RecoverPaged returns (DECISION 4303 on task 3394).
-//  6. Interrupted tree releases are completed
-//     ([btree.Directory.ResumeReleases]), the caller's [PagedConfig.BeforeReclaim]
+//  6. Interrupted tree releases are completed and the pages of every
+//     interrupted bulk load are retired ([btree.Directory.ResumeReleases]:
+//     RELEASING root-directory entries, then the index.bin bulk-load anchor
+//     slots of storage format §5.2), the caller's [PagedConfig.BeforeReclaim]
 //     step runs (the statistics cleanup), and the RETIRED pages of the space
 //     maps are queued for freeing ([record.PageReclaimer.Recover]).
 //
 // Pages are read only through the Pager (bounded cache, bounded I/O): open
 // reads the pages the WAL tail touches, the COUNTS entries of replayed deltas,
-// the root-directory pages and one space-map page per group of dense.bin and
-// index.bin, which keeps D29 (< 1 % of the store's pages) independent of the
-// store's size and of the losers' size.
+// the root-directory pages, the index.bin meta page and the pages of the
+// interrupted releases and bulk loads, and one space-map page per group of
+// dense.bin and index.bin, which keeps D29 (< 1 % of the store's pages)
+// independent of the store's size and of the losers' size.
 
 // ErrPagedCorrupt reports a paged store that recovery cannot repair: a WAL
 // record, op stream or main data that does not decode or apply, a page that
@@ -247,6 +250,14 @@ type PagedOutcome struct {
 	// CheckpointFound reports whether a CHECKPOINT record with redo LSN P0 was
 	// found; false only for a store never checkpointed (P0 = 0).
 	CheckpointFound bool
+	// EndsAtCheckpoint reports whether the last valid record of the log is
+	// that CHECKPOINT record: everything redone was logged while that
+	// checkpoint ran (its count fold, commits concurrent with it), so the
+	// redo distance is bounded by one checkpoint. The store open skips its
+	// end-of-recovery checkpoint then (rmp #3751); any record after it makes
+	// the open checkpoint, so the WAL recovery replays never accumulates
+	// across reopens.
+	EndsAtCheckpoint bool
 }
 
 // IsClean reports whether the log ended cleanly: no tail error, or a benign
@@ -314,6 +325,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	out.End = sc.end
 	out.TailErr = sc.tailErr
 	out.CheckpointFound = sc.ckptFound
+	out.EndsAtCheckpoint = sc.lastIsCkpt
 	out.MaxCommitTS = sc.maxCommitTS
 	out.StreamHighWater = sc.highWaters()
 

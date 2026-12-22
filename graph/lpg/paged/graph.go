@@ -118,11 +118,10 @@ type Graph[N comparable, W any] struct {
 	// schemaGen counts the committed transactions that changed a schema
 	// definition ([Graph.SchemaGeneration]).
 	schemaGen atomic.Uint64
-	// resumeStop cancels the resumer of crash-interrupted schema work
-	// (resume.go) and resumeDone is closed when it has returned; both nil
-	// when nothing was POPULATING at open.
-	resumeStop context.CancelFunc
-	resumeDone chan struct{}
+	// unacked lists the unacknowledged POPULATING definitions the open found,
+	// until [Graph.DropUnacknowledgedSchema] drops them; guarded by unackedMu.
+	unackedMu sync.Mutex
+	unacked   []populatingDef
 	// statsAcct is the store's one planner-statistics memory account
 	// ([Graph.PlannerStatsAccount]), created once.
 	statsAcctOnce sync.Once
@@ -153,7 +152,11 @@ var (
 )
 
 // New builds the store-backed graph over the started components c. The
-// graph owns c from then on: [Graph.Close] closes it.
+// graph owns c from then on: [Graph.Close] closes it. New does not block: the
+// unacknowledged POPULATING definitions c's open found are dropped by
+// [Graph.DropUnacknowledgedSchema], which a caller that opened a committed
+// store calls before the graph serves any statement (rmp #3752). A store
+// created by the open (OpenInMemory) has none.
 func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], error) {
 	if c == nil || cfg.Codec == nil {
 		return nil, fmt.Errorf("%w: components and user-key codec are required", ErrInvalidConfig)
@@ -197,7 +200,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		g.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	}
 	g.txPool.New = func() any { return newTx(g) }
-	g.startResume()
+	g.unacked, c.populating = c.populating, nil
 	return g, nil
 }
 
@@ -301,7 +304,6 @@ func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget 
 // the same error.
 func (g *Graph[N, W]) Close(ctx context.Context) error {
 	g.closeOnce.Do(func() {
-		g.stopResume()
 		g.closeErr = g.c.Close(ctx)
 	})
 	return g.closeErr

@@ -69,6 +69,11 @@ func treeDefOf(def *record.SchemaDef) (index.PropDef, bool) {
 // index is registered (index.Indexes.Register) when it is ONLINE. A
 // POPULATING property index is registered by its build ([Graph.CreateIndex],
 // [Graph.PopulateIndex]); a FAILED definition by nothing.
+//
+// A definition committed POPULATING and not made ONLINE (or FAILED, or
+// dropped) in the same open of the store is dropped by the next open, before
+// that open returns ([Graph.DropUnacknowledgedSchema], rmp #3752): the store
+// treats it as the definition of a CREATE never acknowledged.
 func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ uint32, err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if def.TreeID != 0 {
@@ -117,6 +122,11 @@ func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, err
 // clears the populating mark of the backing index (index.Indexes.MarkOnline),
 // so readers use it; FAILED takes the constraint out of force and unregisters
 // the backing index. Errors are those of record.SchemaStore.SetState.
+//
+// A definition left POPULATING when the store is closed or crashes — committed
+// POPULATING and not made ONLINE in the same open — is dropped by the next
+// open, before that open returns ([Graph.DropUnacknowledgedSchema], rmp
+// #3752).
 func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.SchemaState) (err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
 	if err := t.ensureWriter(ctx); err != nil {

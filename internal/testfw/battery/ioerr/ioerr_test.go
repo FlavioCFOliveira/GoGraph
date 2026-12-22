@@ -152,10 +152,6 @@ func closeErrAllowed(err error) bool {
 // the workload did not label as failing, seen after I/O faults.
 const findingFalseUnique = "rmp #3746 (unexpected UNIQUE violation after I/O faults)"
 
-// findingRecoveryStall names the product defect of a recovery after a
-// data-file fail-stop that runs until its context expires.
-const findingRecoveryStall = "rmp #3751 (no checkpoint at end of recovery; redo distance grows after a data-file fail-stop)"
-
 // errProbe rolls a probe write back.
 var errProbe = errors.New("ioerr: probe rolled back")
 
@@ -302,10 +298,6 @@ func recoverFailStop(ctx context.Context, tb testing.TB, s *storetest.Store[stri
 		tb.Fatalf("close of the store fail-stopped by %v: %v", err, cerr)
 	}
 	if rerr := s.Reopen(ctx); rerr != nil {
-		if errors.Is(rerr, context.DeadlineExceeded) {
-			tb.Logf("reopen after the fail-stop %v: %v", err, rerr)
-			testfw.AwaitsFix(tb, findingRecoveryStall)
-		}
 		tb.Fatalf("reopen after the fail-stop %v: %v", err, rerr)
 	}
 	mi.g = s.Graph()

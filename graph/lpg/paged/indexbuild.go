@@ -62,8 +62,8 @@ import (
 //     it.
 //
 // The correctness of the result never depends on step 2: an index already
-// registered — a populating index registered again at open after a crash
-// (Components.Start), whose writers maintain it — skips steps 1a–3, because
+// registered — a populating index registered at open (Components.Start) or
+// by its caller, whose writers maintain it — skips steps 1a–3, because
 // BulkLoad must not run beside the tree's writers, and step 5 inserts
 // everything; a tree that is not empty makes BulkLoad refuse
 // (btree.ErrNotEmpty) and is likewise left to step 5.
@@ -251,10 +251,11 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 }
 
 // PopulateIndex builds the POPULATING property index schema id and makes it
-// ONLINE (steps 1a–6 of the file comment). [Graph.CreateIndex] runs it; the
-// engine may also run it — never on the open path — for a POPULATING index a
-// crash interrupted. It fails with ErrNotPopulating for any other definition,
-// with ErrBuildInProgress while another PopulateIndex of the same index runs,
+// ONLINE (steps 1a–6 of the file comment). [Graph.CreateIndex] runs it, and
+// a caller may run it for a POPULATING index it created itself
+// ([Tx.CreateSchema]) in the same open; an open drops every POPULATING
+// definition it finds instead of rebuilding it (resume.go). It fails with
+// ErrNotPopulating for any other definition, with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
 // the caller to drop or populate again. A store-level failure fail-stops the

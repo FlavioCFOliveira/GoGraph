@@ -82,6 +82,9 @@ type pagedScan struct {
 	maxCommitTS uint64
 	charged     int64
 	ckptFound   bool
+	// lastIsCkpt reports whether the last record scanned is the CHECKPOINT
+	// record whose redo LSN is p0 (PagedOutcome.EndsAtCheckpoint).
+	lastIsCkpt bool
 }
 
 // newPagedScan allocates the fixed tables, charging them to cfg.Acct.
@@ -170,6 +173,7 @@ func (sc *pagedScan) run(ctx context.Context, log *wal.Log) error {
 // record redoes and analyses the record of frame f.
 func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 	pos := f.Pos
+	sc.lastIsCkpt = false
 	rv, err := wal.DecodeRecord(f.Payload)
 	if err != nil {
 		return pagedCorrupt(pos, "v5 record", err)
@@ -425,6 +429,7 @@ func (sc *pagedScan) checkpoint(v wal.CheckpointView, pos uint64) error {
 		sc.captured[s] = e
 	}
 	sc.ckptFound = true
+	sc.lastIsCkpt = true
 	return nil
 }
 

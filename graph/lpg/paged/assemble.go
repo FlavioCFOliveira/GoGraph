@@ -167,9 +167,11 @@ type Components struct {
 	// assembled): the builds then spill to the operating system (indexsort.go).
 	spill *spillFS
 	// populating lists the ids of the definitions [Components.Start] loaded
-	// POPULATING — an index build or a constraint validation a crash
-	// interrupted — in schema order, for [New] to resume (task 3458). Set
-	// once by Start, read once by New.
+	// POPULATING — the definition of a CREATE INDEX or CREATE CONSTRAINT
+	// that was never acknowledged (a crash, or a failure whose drop the
+	// store refused) — in schema order, for
+	// [Graph.DropUnacknowledgedSchema] to drop (rmp #3752). Set once by
+	// Start, moved to the graph by New.
 	populating []populatingDef
 	// life is the lifetime context of the background goroutines; stop
 	// cancels it at Close.
@@ -220,6 +222,19 @@ type Components struct {
 //  5. The id allocators are built from the high-waters of the meta pages as
 //     recovery left them, then the record stores, the indexes, the kernel,
 //     the purge chain and the background services.
+//  6. When recovery ran, the end-of-recovery checkpoint (rmp #3751;
+//     PostgreSQL's CHECKPOINT_END_OF_RECOVERY, xlog.c) runs unthrottled on
+//     the caller's goroutine before the store accepts any work: the pages
+//     redo dirtied are written back and fsynced and the control file's redo
+//     position moves to the recovered end, so the next recovery replays only
+//     the WAL appended after this open. It is skipped when the log ended
+//     with the CHECKPOINT record recovery started from
+//     (recovery.PagedOutcome.EndsAtCheckpoint): that tail is bounded by one
+//     checkpoint and does not grow across reopens. A failure fails Open.
+//     If it fails before wal.Writer.MarkCheckpoint, the previous redo
+//     position stays in force. If it fails in or after MarkCheckpoint,
+//     either position may be in force, and each has a complete checkpoint
+//     behind it. Either way the store recovers from the WAL.
 //
 // A store whose log holds no frame (just created, nothing logged) runs no
 // recovery: its data files are its whole state, and the system trees absent
@@ -322,7 +337,23 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	if err := c.assembleRecords(ctx, o); err != nil {
 		return err
 	}
-	return c.assembleServices(ctx, o)
+	if err := c.assembleServices(ctx, o); err != nil {
+		return err
+	}
+	return c.endOfRecoveryCheckpoint(ctx)
+}
+
+// endOfRecoveryCheckpoint runs step 6 of the open protocol ([Assemble]): one
+// checkpoint after a recovery whose log did not end with the CHECKPOINT
+// record it started from.
+func (c *Components) endOfRecoveryCheckpoint(ctx context.Context) error {
+	if c.Recovery == nil || c.Recovery.EndsAtCheckpoint {
+		return nil
+	}
+	if err := c.Checkpoint.RunOnce(ctx); err != nil {
+		return fmt.Errorf("paged: end-of-recovery checkpoint of %s: %w", c.Dir, err)
+	}
+	return nil
 }
 
 // openWAL checks the control file, charges the WAL buffer to the budget and
@@ -984,11 +1015,11 @@ func (c *Components) Start(ctx context.Context) error {
 }
 
 // loadSchema registers the committed constraints and property indexes. A
-// POPULATING property index — a build a crash interrupted — and the backing
-// index of a POPULATING UNIQUE constraint are registered populating
-// (index.Indexes.RegisterPopulating): writers maintain them, readers do not
-// seek them until their build or validation makes them ONLINE
-// ([Graph.PopulateIndex]; never run from open). The backing indexes are
+// POPULATING property index — the definition of a CREATE never acknowledged
+// — and the backing index of a POPULATING UNIQUE constraint are registered
+// populating (index.Indexes.RegisterPopulating): writers maintain them,
+// readers do not seek them, until [Graph.DropUnacknowledgedSchema] drops
+// them before the open returns (resume.go, rmp #3752). The backing indexes are
 // registered before [index.Constraints.Load], whose Register then returns
 // them unchanged. A FAILED definition registers nothing.
 func (c *Components) loadSchema(ctx context.Context) error {
@@ -1001,7 +1032,7 @@ func (c *Components) loadSchema(ctx context.Context) error {
 			continue
 		case record.SchemaPopulating:
 			if def.Kind == record.SchemaConstraint || (def.Kind == record.SchemaIndex && needsTree(&def)) {
-				c.populating = append(c.populating, populatingDef{id: def.ID, constraint: def.Kind == record.SchemaConstraint})
+				c.populating = append(c.populating, populatingDef{id: def.ID})
 			}
 			if !needsTree(&def) {
 				continue

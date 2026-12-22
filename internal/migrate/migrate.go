@@ -627,6 +627,12 @@ func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate
 	if err != nil {
 		return errors.Join(fmt.Errorf("migrate: open the built store: %w", err), c.Close(context.WithoutCancel(ctx)))
 	}
+	// Every opener of a committed store drops the unacknowledged POPULATING
+	// definitions before it serves a statement (rmp #3752); a store bulk-built
+	// in staging has none today, and the call then costs one length check.
+	if err := pg.DropUnacknowledgedSchema(ctx); err != nil {
+		return errors.Join(fmt.Errorf("migrate: open the built store: %w", err), pg.Close(context.WithoutCancel(ctx)))
+	}
 	defer func() {
 		if cerr := pg.Close(context.WithoutCancel(ctx)); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("migrate: close the built store: %w", cerr))

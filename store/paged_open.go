@@ -264,8 +264,10 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // OpenPagedCtx is a one-shot bootstrap step: it must not run concurrently
 // with another open of, or a build into, the same directory (the WAL lock
 // refuses a second process with wal.ErrWALLocked). Opens of distinct
-// directories are independent. ctx bounds creation, recovery and the schema
-// load; the engine's goroutines live until Close.
+// directories are independent. ctx bounds creation, recovery, the
+// end-of-recovery checkpoint, the schema load and the drop of unacknowledged
+// schema definitions (rmp #3751, #3752); the engine's goroutines live until
+// Close.
 func OpenPagedCtx[N comparable, W any](ctx context.Context, dir string, opts Options[N, W], popts *paged.Options) (*Opened[N, W], error) {
 	defer metrics.Time("store.OpenPaged").Stop()
 	o, err := openPaged(ctx, dir, opts, popts)
@@ -359,6 +361,11 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 	})
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("store: open %q: graph: %w", dir, err), c.Close(closeCtx))
+	}
+	// Before the store is returned: no statement may list the definition of
+	// a CREATE never acknowledged (rmp #3752).
+	if err := g.DropUnacknowledgedSchema(ctx); err != nil {
+		return nil, errors.Join(fmt.Errorf("store: open %q: %w", dir, err), g.Close(closeCtx))
 	}
 	lg, err := lpg.NewWithBackend[N, W](g)
 	if err != nil {

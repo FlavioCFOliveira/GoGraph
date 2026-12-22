@@ -1,30 +1,29 @@
 package paged
 
-// Regression test of rmp #3745 (the schema resumer over a fail-stopped
-// store): a resumption step that fails because the store has fail-stopped
-// leaves that definition and every later one POPULATING, logs nothing and
-// attempts no drop. Before the fix the resumer treated the fail-stop as an
-// ordinary failure: it attempted a drop the stopped store refused, logged
-// "it was dropped", and went on with every remaining definition.
+// Regression test of rmp #3745, carried to the synchronous drop of rmp #3752:
+// over a fail-stopped store the drop of the unacknowledged POPULATING
+// definitions fails with the store's fail-stop error and keeps them listed,
+// so the open fails and the next open drops them. Before #3745 the resumer
+// treated the fail-stop as an ordinary failure: it attempted a drop the
+// stopped store refused, logged "it was dropped", and went on with every
+// remaining definition.
 //
-// Layer: short. Not parallel: it captures the default slog logger, which the
-// resumer writes to.
+// Layer: short.
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // TestResumeStopsOnFailStop: two POPULATING property-index definitions are
-// resumed after the page cache fail-stopped; the resumer returns at the first
-// failure without logging.
+// dropped after the page cache fail-stopped; the drop fails with the
+// fail-stop error and both stay listed.
 func TestResumeStopsOnFailStop(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
@@ -59,17 +58,15 @@ func TestResumeStopsOnFailStop(t *testing.T) {
 		defs = append(defs, populatingDef{id: id})
 	}
 
-	var logs bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-
 	_ = g.c.Pager.Fail(errors.New("injected page write-back failure")) // returns the Pager's fail-stop error, read below
 	if err := g.c.Pager.Err(); err == nil {
 		t.Fatal("Pager.Fail left the Pager healthy")
 	}
-	g.resumeSchema(ctx, defs)
-	if logs.Len() != 0 {
-		t.Fatalf("the resumer went on over the fail-stopped store:\n%s", logs.String())
+	g.unacked = defs
+	if err := g.DropUnacknowledgedSchema(ctx); !errors.Is(err, pagefile.ErrStoreUnavailable) {
+		t.Fatalf("drop over a fail-stopped store: %v, want an error wrapping pagefile.ErrStoreUnavailable", err)
+	}
+	if len(g.unacked) != len(defs) {
+		t.Fatalf("after the failed drop %d definitions stay listed, want %d", len(g.unacked), len(defs))
 	}
 }
