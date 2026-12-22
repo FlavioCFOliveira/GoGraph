@@ -1063,6 +1063,12 @@ func formatFloatTCK(f float64) string {
 		return "Infinity"
 	case math.IsInf(f, -1):
 		return "-Infinity"
+	case f == 0:
+		// Both zeros render as 0.0: the TCK compares floats numerically, and
+		// -0.0 = 0.0. Literals5 [9] expects `0.0` for `RETURN -0.0`, which
+		// is IEEE-754 negative zero (rmp #3735; Neo4j passes the scenario
+		// with a -0.0 value).
+		return "0.0"
 	}
 	if f == math.Trunc(f) && !math.IsInf(f, 0) {
 		// Integer-valued finite float: render with explicit ".0" so the TCK
