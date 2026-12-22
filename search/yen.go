@@ -22,7 +22,8 @@ type YenPath[W Weight] struct {
 
 // YenKShortest computes up to k loopless shortest paths from src to
 // dst on c using Yen's algorithm (1971). Returns paths sorted by
-// total cost ascending; an empty slice when src cannot reach dst.
+// total cost ascending; an empty slice when src cannot reach dst, an
+// endpoint outside the id space of c included.
 //
 // # Multigraph semantics
 //
@@ -92,6 +93,9 @@ func YenKShortestCtx[W Weight](ctx context.Context, c *csr.CSR[W], src, dst grap
 	}
 
 	maxID := uint64(c.MaxNodeID())
+	if uint64(dst) >= maxID {
+		return nil, nil // no path leads to an id c does not have
+	}
 	scr := newYenScratch[W](maxID)
 
 	if err := DijkstraInto(ctx, c, src, scr.dist, scr.parent, scr.found); err != nil {

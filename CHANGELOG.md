@@ -65,6 +65,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms panicked on a
   graph with edges and no weight column; the parallel forms panicked in a library goroutine, which
   ended the host process. They now return `ErrNonPositiveWeight` (rmp #3798).
+- `search.YenKShortest` and `YenKShortestCtx` return no path instead of panicking when the target is
+  outside the id space of the graph (rmp #3812).
+- `flow.MinCostMaxFlow` and `MinCostMaxFlowCtx` return the exact answer for costs of any magnitude
+  when the minimum cost fits int64, and `ErrCapacityOverflow` otherwise. Costs near 2^62 were
+  silently reported as no flow or as a wrapped cost, and networks whose source capacity times
+  largest cost exceeded int64 were refused even when the answer fits (rmp #3813).
+- `flow.MaxFlowCtx` checks its context every 4096 steps across augmenting paths, so a phase of many
+  short paths can be cancelled (rmp #3814).
 
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
 

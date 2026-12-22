@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/big"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -176,40 +177,138 @@ func TestMinCostFlowErrors(t *testing.T) {
 	oracle.CheckPolls(t, n-1+2, run(back))
 }
 
-// TestMinCostFlowExtremeCosts checks costs that pass the documented bound of
-// capacity times cost, or should fail it: the answer must be exact or refused
-// with ErrCapacityOverflow, never silently wrong.
+// requireExact runs both forms on a network whose minimum cost is cost, any
+// magnitude, and requires the exact answer when cost fits int64 and
+// ErrCapacityOverflow otherwise. It reports whether it fits.
+func requireExact(t *testing.T, what string, n *oracle.Network, value int, cost *big.Int) bool {
+	t.Helper()
+	if cost.IsInt64() {
+		requireCost(t, what, n, value, int(cost.Int64()))
+		return true
+	}
+	v, c, err := flow.MinCostMaxFlowCtx(context.Background(), costNetwork(n), n.Src, n.Sink)
+	if v != 0 || c != 0 || !errors.Is(err, flow.ErrCapacityOverflow) {
+		t.Fatalf("%s: MinCostMaxFlowCtx = %d at cost %d, %v, want ErrCapacityOverflow for a cost of %v\n%+v", what, v, c, err, cost, *n)
+	}
+	if v, c := flow.MinCostMaxFlow(costNetwork(n), n.Src, n.Sink); v != 0 || c != 0 {
+		t.Fatalf("%s: MinCostMaxFlow = %d at cost %d, want 0 at 0 for a cost of %v\n%+v", what, v, c, cost, *n)
+	}
+	return false
+}
+
+// TestMinCostFlowExtremeCosts checks costs up to both ends of the int range:
+// the answer is exact when it fits int64 and refused with ErrCapacityOverflow
+// otherwise, never silently wrong.
 func TestMinCostFlowExtremeCosts(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3813: MinCostMaxFlowCtx silently drops or wraps paths of extreme cost")
-	path := func(arcs, capacity, cost int) *oracle.Network {
-		n := &oracle.Network{N: arcs + 1, Src: 0, Sink: arcs}
-		for i := range arcs {
-			n.Edges = append(n.Edges, oracle.FlowEdge{From: i, To: i + 1, Cap: capacity, Cost: cost})
+	path := func(capacity int, costs ...int) *oracle.Network {
+		n := &oracle.Network{N: len(costs) + 1, Src: 0, Sink: len(costs)}
+		for i, c := range costs {
+			n.Edges = append(n.Edges, oracle.FlowEdge{From: i, To: i + 1, Cap: capacity, Cost: c})
 		}
 		return n
 	}
+	with := func(n *oracle.Network, vertices int, extra ...oracle.FlowEdge) *oracle.Network {
+		n.N += vertices
+		n.Edges = append(n.Edges, extra...)
+		return n
+	}
+	const e60, e61, e62 = 1 << 60, 1 << 61, 1 << 62
 	for _, c := range []struct {
 		name  string
 		net   *oracle.Network
-		fits  bool // the exact cost fits int64
 		value int
 		cost  int
+		over  bool // the cost does not fit int64
 	}{
-		{"one arc of 2^62", path(1, 1, 1<<62), true, 1, 1 << 62},
-		{"three arcs of 2^61", path(3, 1, 1<<61), true, 1, 3 << 61},
-		{"four arcs of 2^61", path(4, 1, 1<<61), false, 0, 0},
-		{"five arcs of -2^61", path(5, 1, -1<<61), false, 0, 0},
-		{"two units at the smallest int", path(1, 2, math.MinInt), false, 0, 0},
+		{name: "one arc of 2^62", net: path(1, e62), value: 1, cost: e62},
+		{name: "one arc at the largest int", net: path(1, math.MaxInt), value: 1, cost: math.MaxInt},
+		{name: "one arc at the smallest int", net: path(1, math.MinInt), value: 1, cost: math.MinInt},
+		{name: "three arcs of 2^61", net: path(1, e61, e61, e61), value: 1, cost: 3 * e61},
+		{name: "seven arcs just above 2^60", net: path(1, e60+1, e60+1, e60+1, e60+1, e60+1, e60+1, e60+1), value: 1, cost: 7 * (e60 + 1)},
+		{name: "seven arcs below -2^60", net: path(1, -e60-1, -e60-1, -e60-1, -e60-1, -e60-1, -e60-1, -e60-1), value: 1, cost: -7 * (e60 + 1)},
+		{name: "extremes that cancel", net: path(1, math.MaxInt, math.MaxInt, math.MinInt, math.MinInt), value: 1, cost: -2},
+		{name: "seven units of 2^60", net: path(7, e60), value: 7, cost: 7 * e60},
+		{name: "four arcs of 2^61", net: path(1, e61, e61, e61, e61), over: true},
+		{name: "five arcs of -2^61", net: path(1, -e61, -e61, -e61, -e61, -e61), over: true},
+		{name: "two units at the smallest int", net: path(2, math.MinInt), over: true},
+		{name: "eight units of 2^60", net: path(8, e60), over: true},
+		{name: "eight units of 2^60 on eight arcs", net: path(1, e60, e60, e60, e60, e60, e60, e60, e60), over: true},
+		{
+			name: "dead end beyond the range", value: 3, cost: 6,
+			net: with(path(3, 1, 1), 2, oracle.FlowEdge{From: 0, To: 3, Cap: 1, Cost: math.MaxInt}, oracle.FlowEdge{From: 3, To: 4, Cap: 1, Cost: math.MaxInt}),
+		},
+		{
+			name: "capacity far above the flow", value: 1, cost: 2 * (1 << 40),
+			net: with(path(1, 1<<40, 1<<40), 0, oracle.FlowEdge{From: 0, To: 1, Cap: 1 << 40, Cost: 1 << 41}),
+		},
+		{
+			// The cheap unit leaves the range downwards, the dear one returns.
+			name: "a partial cost below the range", value: 2, cost: -4,
+			net: with(path(1, math.MinInt, -2), 1, oracle.FlowEdge{From: 0, To: 3, Cap: 1, Cost: math.MaxInt}, oracle.FlowEdge{From: 3, To: 2, Cap: 1, Cost: -1}),
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			v, cost, err := flow.MinCostMaxFlowCtx(context.Background(), costNetwork(c.net), c.net.Src, c.net.Sink)
-			if errors.Is(err, flow.ErrCapacityOverflow) {
-				return
+			want := big.NewInt(int64(c.cost))
+			if c.over {
+				want.Lsh(big.NewInt(1), 63)
 			}
-			if err != nil || !c.fits || v != c.value || cost != c.cost {
-				t.Errorf("MinCostMaxFlowCtx = %d at cost %d, %v, want ErrCapacityOverflow or the exact answer (fits %t: %d at %d)", v, cost, err, c.fits, c.value, c.cost)
-			}
+			requireExact(t, c.name, c.net, c.value, want)
 		})
+	}
+	cycle := &oracle.Network{N: 3, Src: 0, Sink: 2, Edges: []oracle.FlowEdge{{From: 0, To: 1, Cap: 1, Cost: -e62}, {From: 1, To: 0, Cap: 1, Cost: e61}, {From: 1, To: 2, Cap: 1}}}
+	requireNegativeCycle(t, cycle)
+	loop := path(1, 1, 1)
+	for range 40 { // 40·2^59 leaves the range within one pass
+		loop.Edges = append(loop.Edges, oracle.FlowEdge{From: 0, To: 0, Cap: 1, Cost: -1 << 59})
+	}
+	requireNegativeCycle(t, loop)
+}
+
+// TestMinCostFlowScaledToTheRange scales the costs of random networks until the
+// answers straddle the int range, so runs start in either arithmetic of the
+// implementation and change from one to the other at any augmentation. The
+// reference solves the unscaled network.
+func TestMinCostFlowScaledToTheRange(t *testing.T) {
+	r := testfw.Begin(t).Rand()
+	fit, over, partial := 0, 0, 0
+	for i := range testfw.AtLeast(r, 200) {
+		n := oracle.RandomNetwork(r, oracle.NetworkSpec{N: 3 + r.IntN(8), MaxCap: 1 + r.IntN(4), MaxCost: 6, NegativeCosts: i%2 == 0})
+		if i%3 == 0 {
+			n = bipartite(r)
+		}
+		value, cost, ok := oracle.MinCostFlow(n)
+		if !ok {
+			t.Fatalf("the generator drew a negative cycle\n%+v", *n)
+		}
+		// The scaled total falls between a quarter of the range and one and
+		// a half times it. Costs are at most 8 in magnitude.
+		k := math.MaxInt / 8
+		if q := math.MaxInt / max(cost, -cost, 1); q/4 < k {
+			k = min(k, q/4+r.IntN(q/4*5))
+		}
+		scaled := n.MapEdges(func(e oracle.FlowEdge) oracle.FlowEdge { e.Cost *= k; return e })
+		want := new(big.Int).Mul(big.NewInt(int64(cost)), big.NewInt(int64(k)))
+		if !requireExact(t, "scaled costs", scaled, value, want) {
+			over++
+			continue
+		}
+		if cost != 0 {
+			fit++
+		}
+		for at := 1; i%4 == 0; at++ {
+			v, _, err := flow.MinCostMaxFlowCtx(oracle.NewPollContext(at), costNetwork(scaled), n.Src, n.Sink)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, context.Canceled) || v < 0 || v > value {
+				t.Fatalf("cancelled at poll %d: %d, %v, want a flow in [0, %d] and context.Canceled\n%+v", at, v, err, value, *scaled)
+			}
+			partial++
+		}
+	}
+	t.Logf("%d costs fit, %d do not, %d runs cancelled", fit, over, partial)
+	if fit == 0 || over == 0 || partial == 0 {
+		t.Errorf("vacuous: %d costs fit, %d do not, %d runs cancelled", fit, over, partial)
 	}
 }

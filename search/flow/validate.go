@@ -3,7 +3,6 @@ package flow
 import (
 	"errors"
 	"fmt"
-	"math/bits"
 )
 
 // capInf is the "infinite push" sentinel used as the initial bottleneck
@@ -11,22 +10,23 @@ import (
 // [MinCostMaxFlowCtx]) and as the unreachable-distance marker in the
 // successive-shortest-paths Dijkstra. A real capacity must stay strictly
 // below it, otherwise a genuine edge would be indistinguishable from the
-// sentinel and the bottleneck arithmetic would be wrong.
+// sentinel and the bottleneck arithmetic would be wrong; a real distance
+// does, because the Dijkstra works only on magnitudes below [costLimit].
 const capInf = 1 << 62
 
 // ErrCapacityOverflow is returned by the context-aware flow entry points
 // ([MaxFlowCtx], [EdmondsKarpCtx], [PushRelabelMaxFlowCtx],
-// [MinCostMaxFlowCtx]) when the input network's capacities (or, for the
-// min-cost variant, the capacity-times-cost product) cannot be summed
-// without overflowing int64.
+// [MinCostMaxFlowCtx]) when the input network's capacities cannot be
+// summed without overflowing int64, and by [MinCostMaxFlowCtx] when the
+// minimum cost itself does not fit int64.
 //
-// The residual updates and cost accumulation in the augmenting loops use
-// unchecked native int arithmetic for speed; this boundary check is the
+// The residual updates in the augmenting loops use unchecked native int
+// arithmetic for speed; the capacity check at the public boundary is the
 // single point at which an overflow-prone network is rejected, so the
-// hot loop can trust its inputs. Under the module's "fail-stop, never
-// fail-silent" contract a network that would silently produce a wrapped
-// (negative) max-flow or min-cost must be refused here rather than
-// returning a corrupt result.
+// hot loop can trust its inputs. Costs are not bounded up front, because
+// the cost of a path depends on its length: [MinCostMaxFlowCtx] checks
+// their magnitude as it runs. Under the module's "fail-stop, never
+// fail-silent" contract no wrapped max-flow or min-cost is returned.
 //
 // The non-context entry points ([MaxFlow], [EdmondsKarp],
 // [PushRelabelMaxFlow], [MinCostMaxFlow]) cannot surface an error in
@@ -131,54 +131,3 @@ func validateCapacities(g *Network, src int) error {
 	}
 	return nil
 }
-
-// validateCostCapacities extends [validateCapacities] for a
-// [CostNetwork]: in addition to bounding the flow it bounds the total
-// cost. The total cost of a min-cost max-flow is at most
-// maxFlow * maxAbsCost, where maxFlow is bounded by the source cut and
-// maxAbsCost is the largest absolute per-unit cost on any arc. The
-// product is computed with [bits.Mul64] so the overflow test itself
-// cannot overflow.
-//
-// Rejecting here keeps the totalCost += push * g.cost[e] accumulation in
-// [MinCostMaxFlowCtx] free of per-step overflow checks while still
-// honouring "fail-stop, never fail-silent".
-func validateCostCapacities(g *CostNetwork, src int) error {
-	if err := validateCapacities(g.Network, src); err != nil {
-		return err
-	}
-	if src < 0 || src >= len(g.heads) {
-		return nil
-	}
-	// Largest absolute per-unit cost over all arcs (forward and reverse;
-	// reverse arcs carry the negated cost, so the magnitude matches).
-	maxAbsCost := 0
-	for _, cst := range g.cost {
-		a := cst
-		if a < 0 {
-			a = -a
-		}
-		if a > maxAbsCost {
-			maxAbsCost = a
-		}
-	}
-	// Source-cut capacity bounds the achievable flow.
-	srcCut := 0
-	for _, e := range g.heads[src] {
-		if c := g.cap[e]; c > 0 {
-			srcCut += c
-		}
-	}
-	// maxFlow * maxAbsCost must fit a non-negative int64. Both operands
-	// are already known to be < capInf (1<<62) and non-negative, so the
-	// high word is a sufficient overflow oracle.
-	hi, lo := bits.Mul64(uint64(srcCut), uint64(maxAbsCost))
-	if hi != 0 || lo > uint64(maxInt64) {
-		return ErrCapacityOverflow
-	}
-	return nil
-}
-
-// maxInt64 is the largest representable int64; the cost-product test
-// rejects any total cost that would not fit a signed 64-bit accumulator.
-const maxInt64 = int64(^uint64(0) >> 1)

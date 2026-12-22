@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -257,9 +256,6 @@ func TestOutOfRange(t *testing.T) {
 		for _, in := range inputs {
 			t.Run(e.name+"/"+in.name, func(t *testing.T) {
 				testfw.Begin(t)
-				if strings.HasPrefix(e.name, "Yen") && in.dst >= graph.NodeID(in.g.N) {
-					testfw.AwaitsFix(t, "rmp #3812: YenKShortest and YenKShortestCtx panic on a target outside the id space")
-				}
 				defer func() {
 					if p := recover(); p != nil {
 						t.Errorf("panic: %v", p)

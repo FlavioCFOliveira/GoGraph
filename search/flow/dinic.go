@@ -81,7 +81,8 @@ func MaxFlow(g *Network, src, sink int) int {
 
 // MaxFlowCtx is the context-aware variant of [MaxFlow]. ctx.Err() is
 // checked at every BFS-level rebuild (the outer Dinic phase boundary)
-// AND inside the inner DFS augment at a 1<<12-step granularity, so
+// AND every 1<<12 steps of the inner DFS, counted across the
+// augmenting paths of the whole run, so
 // cancellation latency stays bounded even on a dense network whose
 // phases dominate the wall time. On cancellation returns
 // (totalSoFar, wrapped ctx.Err()).
@@ -102,7 +103,7 @@ func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 	level := make([]int, g.N())
 	iter := make([]int, g.N())
 	stack := make([]int, 0, g.N())
-	total := 0
+	total, tick := 0, 0
 	for {
 		if err := ctx.Err(); err != nil {
 			metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
@@ -117,7 +118,7 @@ func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 		for {
 			var f int
 			var aerr error
-			f, stack, aerr = augmentFlow(ctx, g, src, sink, capInf, level, iter, stack)
+			f, tick, stack, aerr = augmentFlow(ctx, g, src, sink, capInf, level, iter, stack, tick)
 			if aerr != nil {
 				metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
 				return total, aerr
@@ -157,18 +158,21 @@ func buildLevel(g *Network, src, sink int, level []int) bool {
 // Iterative by design — recursion would blow up on deep layered
 // residual graphs at LDBC-SF10 scale (CLAUDE.md mandate).
 //
+// tick counts the steps of every call of one run: the caller passes the
+// returned count back, because a phase can consist of many paths shorter
+// than the poll stride.
+//
 // ctx cancellation is checked at a 1<<12-iteration granularity to
 // keep latency bounded on dense phases while not adding measurable
 // overhead to the inner loop (one and-mask + one ctx.Err() call per
 // 4096 stack ops).
-func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level, iter, stack []int) (pushed int, stackOut []int, err error) {
+func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level, iter, stack []int, tick int) (pushed, tickOut int, stackOut []int, err error) {
 	stack = append(stack[:0], src)
-	tick := 0
 	for len(stack) > 0 {
 		tick++
 		if tick&0xFFF == 0 {
 			if cerr := ctx.Err(); cerr != nil {
-				return 0, stack, cerr
+				return 0, tick, stack, cerr
 			}
 		}
 		v := stack[len(stack)-1]
@@ -189,7 +193,7 @@ func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level,
 				g.cap[e] -= push
 				g.cap[e^1] += push
 			}
-			return push, stack, nil
+			return push, tick, stack, nil
 		}
 		descended := false
 		for ; iter[v] < len(g.heads[v]); iter[v]++ {
@@ -210,5 +214,5 @@ func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level,
 			}
 		}
 	}
-	return 0, stack, nil
+	return 0, tick, stack, nil
 }

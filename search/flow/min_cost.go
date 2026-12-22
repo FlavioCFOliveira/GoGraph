@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -69,8 +71,8 @@ func (g *CostNetwork) AddCostEdge(src, dst, capacity, cost int) {
 // flow magnitude — adequate for assignment-style problems with
 // modest source/sink counts.
 //
-// If the network's capacities or capacity-times-cost products could
-// overflow the int64 flow/cost accumulation (see
+// If the network's capacities could overflow the int64 flow
+// accumulation, or the minimum cost does not fit int64 (see
 // [ErrCapacityOverflow]), MinCostMaxFlow returns (0, 0) rather than
 // wrapped values; use [MinCostMaxFlowCtx] to receive the typed error.
 func MinCostMaxFlow(g *CostNetwork, src, sink int) (flow, cost int) {
@@ -80,38 +82,68 @@ func MinCostMaxFlow(g *CostNetwork, src, sink int) (flow, cost int) {
 }
 
 // MinCostMaxFlowCtx is the context-aware variant of [MinCostMaxFlow].
-// ctx.Err() is checked at every SSP iteration; on cancellation
-// returns (partialFlow, partialCost, wrapped ctx.Err()).
+// ctx.Err() is checked at every SSP iteration and every pass of a
+// Bellman-Ford run; on cancellation returns (partialFlow, partialCost,
+// wrapped ctx.Err()), a partial cost below the int range being reported
+// as the smallest int.
 //
 // Negative arc costs are supported via a Bellman-Ford bootstrap; if a
 // negative cycle is reachable from src, returns
 // (0, 0, [ErrNegativeCycle]) without performing any augmentation.
 //
 // Before any work it validates that the capacities cannot overflow the
-// int64 flow accumulation and that the worst-case total cost
-// (source-cut capacity times the largest absolute per-unit cost) fits
-// int64, returning (0, 0, [ErrCapacityOverflow]) otherwise.
-//
-// canonical SSP with potentials: BF bootstrap + per-iteration Dijkstra + augmentation
+// int64 flow accumulation, returning (0, 0, [ErrCapacityOverflow])
+// otherwise. Costs may be any int: the answer is exact when the minimum
+// cost fits int64, and (0, 0, [ErrCapacityOverflow]) when it does not.
+// When the cost of an arc, a path or the flow reaches about 2^60, the
+// run continues in arbitrary-precision arithmetic with one O(V * E)
+// shortest-path search per augmentation, which is much slower.
 func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (totalFlow, totalCost int, err error) {
 	defer metrics.Time("search.flow.MinCostMaxFlowCtx").Stop()
-	n := g.N()
-	if verr := validateEndpoints(g.Network, src, sink); verr != nil {
-		metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
-		return 0, 0, verr
+	err = validateEndpoints(g.Network, src, sink)
+	if err == nil {
+		err = validateCapacities(g.Network, src)
 	}
-	if verr := validateCostCapacities(g, src); verr != nil {
+	if err == nil {
+		totalFlow, totalCost, err = minCostFlow(ctx, g, src, sink)
+	}
+	if err != nil {
 		metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
-		return 0, 0, verr
+	}
+	return totalFlow, totalCost, err
+}
+
+// costLimit bounds the magnitudes the int arithmetic of [minCostFlow]
+// works on: with every arc cost, node potential and settled distance
+// below it, a tentative distance is the sum of four such values and stays
+// below the unreachable marker [capInf]. Larger values are handled by
+// [minCostFlowBig].
+const costLimit = 1 << 60
+
+// withinCostLimit reports |c| < costLimit.
+func withinCostLimit(c int) bool { return -costLimit < c && c < costLimit }
+
+// minCostFlow is canonical SSP with potentials: Bellman-Ford bootstrap,
+// then one Dijkstra on reduced costs per augmentation. At the first
+// magnitude it cannot handle it hands the residual network and the totals
+// over to [minCostFlowBig]; every augmentation keeps the network free of
+// negative cycles, so the run can continue from there.
+func minCostFlow(ctx context.Context, g *CostNetwork, src, sink int) (totalFlow, totalCost int, err error) {
+	n := g.N()
+	negative, small := scanCosts(g)
+	if !small {
+		return minCostFlowBig(ctx, g, src, sink, 0, 0)
 	}
 	potential := make([]int, n)
 	// Bootstrap potentials if any arc has negative cost. With purely
 	// non-negative costs the zero-initialised potential vector
 	// already satisfies the SSP invariant rc>=0.
-	if hasNegativeCost(g) {
+	if negative {
 		pot, berr := bellmanFordBootstrap(ctx, g, src)
+		if errors.Is(berr, errCostRange) {
+			return minCostFlowBig(ctx, g, src, sink, 0, 0)
+		}
 		if berr != nil {
-			metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
 			return 0, 0, berr
 		}
 		potential = pot
@@ -124,7 +156,6 @@ func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (tota
 	pq := make(mcmfHeap, 0, n)
 	for {
 		if cerr := ctx.Err(); cerr != nil {
-			metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
 			return totalFlow, totalCost, cerr
 		}
 		// Dijkstra on reduced costs.
@@ -141,6 +172,9 @@ func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (tota
 			if it.dist > dist[it.node] {
 				continue
 			}
+			if it.dist >= costLimit {
+				return minCostFlowBig(ctx, g, src, sink, totalFlow, totalCost)
+			}
 			for _, e := range g.heads[it.node] {
 				if g.cap[e] <= 0 {
 					continue
@@ -154,7 +188,6 @@ func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (tota
 				// cycle case, and the potential update at the bottom
 				// of every iteration preserves the invariant.
 				if rc < 0 {
-					metrics.IncCounter("search.flow.MinCostMaxFlowCtx.errors", 1)
 					return totalFlow, totalCost, fmt.Errorf(
 						"flow: MinCostMaxFlow internal invariant violated: rc=%d (cost=%d, potU=%d, potV=%d, u=%d, v=%d)",
 						rc, g.cost[e], potential[it.node], potential[to], it.node, to,
@@ -175,50 +208,93 @@ func MinCostMaxFlowCtx(ctx context.Context, g *CostNetwork, src, sink int) (tota
 		// Leaving unreachable nodes' potentials untouched preserves
 		// the property that their (unused) arcs are never
 		// rc-evaluated, since those nodes are never popped.
+		within := true
 		for i := range potential {
 			if dist[i] < inf {
 				potential[i] += dist[i]
+				within = within && withinCostLimit(potential[i])
 			}
 		}
-		// Bottleneck along the path.
-		push := inf
-		for v := sink; v != src; {
-			e := parentEdge[v]
-			if g.cap[e] < push {
-				push = g.cap[e]
-			}
-			v = g.edgeTo[e^1]
+		push := g.bottleneck(parentEdge, src, sink)
+		// The potential of src stays 0, so that of sink is the cost of the
+		// path.
+		cost, ok := addProduct(totalCost, push, potential[sink])
+		if !ok {
+			return minCostFlowBig(ctx, g, src, sink, totalFlow, totalCost)
 		}
-		// Apply.
-		for v := sink; v != src; {
-			e := parentEdge[v]
-			g.cap[e] -= push
-			g.cap[e^1] += push
-			totalCost += push * g.cost[e]
-			v = g.edgeTo[e^1]
-		}
+		g.augment(parentEdge, src, sink, push)
 		totalFlow += push
+		totalCost = cost
+		if !within {
+			return minCostFlowBig(ctx, g, src, sink, totalFlow, totalCost)
+		}
 	}
 }
 
-// hasNegativeCost reports whether any forward (cap>0) residual arc
-// carries a strictly negative cost. Reverse arcs always start with
-// cap=0, so they are skipped on the initial pass.
-func hasNegativeCost(g *CostNetwork) bool {
-	for e := range g.cost {
-		if g.cap[e] > 0 && g.cost[e] < 0 {
-			return true
+// bottleneck returns the smallest residual capacity on the path that
+// parentEdge records from src to sink.
+func (g *Network) bottleneck(parentEdge []int, src, sink int) int {
+	push := capInf
+	for v := sink; v != src; {
+		e := parentEdge[v]
+		push = min(push, g.cap[e])
+		v = g.edgeTo[e^1]
+	}
+	return push
+}
+
+// augment pushes push units along the path that parentEdge records.
+func (g *Network) augment(parentEdge []int, src, sink, push int) {
+	for v := sink; v != src; {
+		e := parentEdge[v]
+		g.cap[e] -= push
+		g.cap[e^1] += push
+		v = g.edgeTo[e^1]
+	}
+}
+
+// addProduct returns total + units*cost for units >= 0, and false when the
+// product or the sum leaves the int range.
+func addProduct(total, units, cost int) (int, bool) {
+	magnitude := uint64(cost)
+	if cost < 0 {
+		magnitude = -magnitude // exact for math.MinInt too
+	}
+	hi, lo := bits.Mul64(uint64(units), magnitude)
+	if hi != 0 || lo > math.MaxInt {
+		return 0, false
+	}
+	if cost < 0 {
+		return total - int(lo), total >= math.MinInt+int(lo)
+	}
+	return total + int(lo), total <= math.MaxInt-int(lo)
+}
+
+// scanCosts reports whether a residual arc (cap>0) carries a negative cost,
+// and whether the costs of all of them are within [costLimit]. Reverse arcs
+// start with cap=0; the magnitude of their cost is that of the forward arc.
+func scanCosts(g *CostNetwork) (negative, small bool) {
+	small = true
+	for e, c := range g.cost {
+		if g.cap[e] > 0 {
+			negative = negative || c < 0
+			small = small && withinCostLimit(c)
 		}
 	}
-	return false
+	return negative, small
 }
+
+// errCostRange reports that [bellmanFordBootstrap] met a distance beyond
+// [costLimit]; it never leaves the package.
+var errCostRange = errors.New("flow: path cost beyond the int arithmetic")
 
 // bellmanFordBootstrap computes shortest-path distances on the
 // residual graph of g, restricted to arcs with cap>0, starting from
 // src. Returns the potential vector to install in
-// [MinCostMaxFlowCtx]; unreachable nodes carry the zero potential.
+// [minCostFlow]; unreachable nodes carry the zero potential.
 // Returns [ErrNegativeCycle] if a negative-cost cycle reachable from
-// src is detected.
+// src is detected, and errCostRange when a distance leaves the range
+// [costLimit] allows. The arc costs must be within that range.
 //
 // canonical Bellman-Ford: V-1 relaxation passes + one cycle-detection pass + cleanup
 func bellmanFordBootstrap(ctx context.Context, g *CostNetwork, src int) ([]int, error) {
@@ -229,51 +305,49 @@ func bellmanFordBootstrap(ctx context.Context, g *CostNetwork, src int) ([]int, 
 		dist[i] = inf
 	}
 	dist[src] = 0
-	for iter := 0; iter < n-1; iter++ {
-		// Poll cancellation at each relaxation-pass boundary so a deadline on
-		// MinCostMaxFlowCtx bounds the O(V*E) potential bootstrap as well as the
-		// SSP loop that follows (which already polls per iteration). Without
-		// this, a context cancelled during the bootstrap on a large dense
-		// negative-cost network is not observed until the whole bootstrap
-		// completes.
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		changed := false
+	// relax applies every residual arc once and reports a change. The
+	// distance of u is read once, so a self-loop cannot drive it out of
+	// range within a pass.
+	relax := func() (changed bool, err error) {
 		for u := 0; u < n; u++ {
-			if dist[u] >= inf {
+			du := dist[u]
+			if du == inf {
 				continue
+			}
+			if !withinCostLimit(du) {
+				return false, errCostRange
 			}
 			for _, e := range g.heads[u] {
 				if g.cap[e] <= 0 {
 					continue
 				}
 				v := g.edgeTo[e]
-				cand := dist[u] + g.cost[e]
-				if cand < dist[v] {
+				if cand := du + g.cost[e]; cand < dist[v] {
 					dist[v] = cand
 					changed = true
 				}
 			}
 		}
+		return changed, nil
+	}
+	// Poll cancellation at each pass boundary so a deadline on
+	// MinCostMaxFlowCtx bounds the O(V*E) potential bootstrap as well as the
+	// SSP loop that follows (which already polls per iteration).
+	for pass := 0; pass < n; pass++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		changed, err := relax()
+		if err != nil {
+			return nil, err
+		}
 		if !changed {
 			break
 		}
-	}
-	// One additional relaxation pass; any further improvement reveals
-	// a negative cycle reachable from src.
-	for u := 0; u < n; u++ {
-		if dist[u] >= inf {
-			continue
-		}
-		for _, e := range g.heads[u] {
-			if g.cap[e] <= 0 {
-				continue
-			}
-			v := g.edgeTo[e]
-			if dist[u]+g.cost[e] < dist[v] {
-				return nil, ErrNegativeCycle
-			}
+		// V-1 passes settle every shortest path; a change in one more
+		// reveals a negative cycle reachable from src.
+		if pass == n-1 {
+			return nil, ErrNegativeCycle
 		}
 	}
 	// Replace inf with 0 for unreachable nodes: those nodes are never
@@ -281,7 +355,7 @@ func bellmanFordBootstrap(ctx context.Context, g *CostNetwork, src int) ([]int, 
 	// potential value is irrelevant for rc evaluation. Zero keeps the
 	// arithmetic safe and avoids a sentinel-aware Dijkstra path.
 	for i := range dist {
-		if dist[i] >= inf {
+		if dist[i] == inf {
 			dist[i] = 0
 		}
 	}

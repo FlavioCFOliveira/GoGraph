@@ -279,7 +279,6 @@ func TestMaxFlowCancellation(t *testing.T) {
 // phases dominate the time.
 func TestDinicPollsInsidePhase(t *testing.T) {
 	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3814: MaxFlowCtx restarts its step count at every augmenting path")
 	const k = 5000 // three vertices are pushed per route
 	oracle.CheckPolls(t, 2+3*k/oracle.GranularityOf("dinic").Steps, func(ctx context.Context) error {
 		n := routes(k)
