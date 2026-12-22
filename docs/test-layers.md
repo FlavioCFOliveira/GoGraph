@@ -112,7 +112,7 @@ dated measurements: that tree was removed from the module in `678ffd0e`.
 | `bench/cypher_scale` | 89.2 s | 16.7 s | 5.4× |
 | `examples/24_social_network_cli` | 86.5 s | 40.2 s | 2.2× |
 | `search` | 71.4 s | 35.2 s | 2.0× |
-| `cypher/tck` | 68.5 s | 7.9 s | 8.7× |
+| `cypher/tck` ¶ | 68.5 s → **121.9 s** | 7.9 s (not re-measured) | — |
 | `store/recovery` | 66.3 s | 58.6 s | 1.1× |
 
 Two packages exceed the 240 s hard ceiling — `cypher` and `bench/audit352` —
@@ -123,6 +123,15 @@ the one whose breach is invisible in this table, because the figure shown for it
 is standalone: its in-suite cost is recorded in the footnote. The other nine
 **warn and pass**: they are over the soft budget, which is what a soft budget is
 for.
+
+¶ **`cypher/tck`: re-measured on 2026-12-21 (rmp #3707).** With one paged store
+per scenario (rmp #3483) the package cost 216.2 s under `-race` at HEAD
+`ca6177f4` (load 3.5→7.6), 82 % of it creating the per-scenario store (159.6 s of
+the 194.7 s `TestTCKExecution`). The harness now creates one empty template
+store per suite and opens a copy per scenario: **121.9 s** under `-race`, PASS,
+3897/3897, `TestTCKExecution` 106.7 s, load 10.0 before / 7.6 after
+(`go test -race -count=1 ./cypher/tck/...`, graph data on the RAM drive). Under
+the 240 s hard ceiling, no override; warns against the 60 s soft budget.
 
 § **`cypher`: re-measured on 2026-12-17, standalone (rmp #3597).** Since every
 test runs on the paged engine, the 2026-08-25 in-suite figures no longer describe

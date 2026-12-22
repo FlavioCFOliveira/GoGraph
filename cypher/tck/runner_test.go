@@ -2116,7 +2116,7 @@ func TestTCKExecution(t *testing.T) {
 
 	suite := godog.TestSuite{
 		Name:                "openCypher TCK",
-		ScenarioInitializer: scenarioInitializer(defaultScenarioConfig()),
+		ScenarioInitializer: scenarioInitializer(defaultScenarioConfig(t)),
 		Options:             opts,
 	}
 

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 
 	"github.com/cucumber/godog"
 
@@ -26,7 +29,7 @@ const tckPagedCacheBytes = 4 << 20
 
 // scenarioConfig is the configuration every scenario of one suite run opens
 // its store and engine with. It is a value owned by the suite that builds it
-// ([scenarioInitializer]): TestTCKExecution uses [defaultScenarioConfig], and
+// ([newScenarioConfig]): TestTCKExecution uses [defaultScenarioConfig], and
 // TestTCKRandomConfig a configuration drawn by internal/testfw/engcfg. It is
 // shared by pointer and never modified once built, so the worlds of one suite
 // read it without synchronisation.
@@ -34,35 +37,115 @@ type scenarioConfig struct {
 	store  store.Options[string, float64]
 	paged  paged.Options
 	engine cypher.EngineOptions
+	// template is the data directory of an empty paged store created with
+	// store and paged and closed cleanly; every scenario opens a copy of it.
+	template string
+}
+
+// newScenarioConfig returns the configuration of one suite run and creates
+// its template store: one empty paged store opened with so and po and closed,
+// in a directory under os.TempDir that t's cleanup removes. po and eo are
+// copied.
+//
+// Creating a paged store (bulk build of the six page files, statistics and
+// checkpoint) cost 159.6 s of the 194.7 s TestTCKExecution run under -race,
+// 82 % of it, once per scenario; opening a copy of a closed empty store costs
+// about 40 % of a creation (rmp #3707). Each scenario still gets its own empty
+// store, opened through the regular open and recovery path with the suite's
+// options, so no scenario observes another's state.
+func newScenarioConfig(t testing.TB, so store.Options[string, float64], po *paged.Options, eo *cypher.EngineOptions) *scenarioConfig {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "tck-template-")
+	if err != nil {
+		t.Fatalf("tck: template store directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("tck: remove template store: %v", err)
+		}
+	})
+	cfg := &scenarioConfig{store: so, paged: *po, engine: *eo, template: filepath.Join(dir, "db")}
+	o, err := store.OpenPaged(cfg.template, cfg.store, &cfg.paged)
+	if err != nil {
+		t.Fatalf("tck: create template store: %v", err)
+	}
+	if err := o.CloseCtx(context.Background()); err != nil {
+		t.Fatalf("tck: close template store: %v", err)
+	}
+	return cfg
 }
 
 // defaultScenarioConfig returns the configuration of TestTCKExecution: the
 // string codec, a no-fsync paged store with a [tckPagedCacheBytes] page cache,
 // and [tckEngineOptions].
-func defaultScenarioConfig() *scenarioConfig {
-	return &scenarioConfig{
-		store:  store.Options[string, float64]{Codec: txn.NewStringCodec()},
-		paged:  paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes},
-		engine: tckEngineOptions(),
-	}
+func defaultScenarioConfig(t testing.TB) *scenarioConfig {
+	t.Helper()
+	return newScenarioConfig(t,
+		store.Options[string, float64]{Codec: txn.NewStringCodec()},
+		&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes},
+		new(tckEngineOptions()))
 }
 
-// openScenarioEngine opens the scenario's graph and engine on a fresh paged
-// store configured by cfg (store.OpenPaged, rmp #3483), and returns the opened
-// store and its directory, which [world.closeStore] closes and removes. The
-// directory is created under os.TempDir, so TMPDIR places it (the RAM drive
-// under the project's test rules).
+// openScenarioEngine opens the scenario's graph and engine on a fresh copy of
+// cfg's template store (store.OpenPaged, rmp #3483, #3707), and returns the
+// opened store and its directory, which [world.closeStore] closes and removes.
+// The directory is created under os.TempDir, so TMPDIR places it (the RAM
+// drive under the project's test rules).
 func openScenarioEngine(cfg *scenarioConfig) (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
 	dir, err := os.MkdirTemp("", "tck-paged-")
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
 	}
-	o, err := store.OpenPaged(filepath.Join(dir, "db"), cfg.store, &cfg.paged)
+	db := filepath.Join(dir, "db")
+	if err := copyTree(cfg.template, db); err != nil {
+		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: copy template store: %w", err), os.RemoveAll(dir))
+	}
+	o, err := store.OpenPaged(db, cfg.store, &cfg.paged)
 	if err != nil {
 		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
 	}
 	g := o.Graph()
 	return g, cypher.NewEngineWithOptions(g, cfg.engine), o, dir, nil
+}
+
+// copyTree copies the directory tree src to dst, which must not exist:
+// directories with mode 0o700, regular files with mode 0o600. Any other file
+// type is refused.
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		switch {
+		case d.IsDir():
+			return os.Mkdir(target, 0o700)
+		case d.Type().IsRegular():
+			return copyFile(path, target)
+		}
+		return fmt.Errorf("%s: not a regular file or directory", path)
+	})
+}
+
+// copyFile copies the regular file src to the new file dst.
+func copyFile(src, dst string) (err error) {
+	in, err := os.Open(src) //nolint:gosec // G304: src is a file of the suite's own template store under os.TempDir, never external input
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, in.Close()) }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: dst is a new file in the scenario's own temporary directory, never external input
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return errors.Join(err, out.Close())
+	}
+	return out.Close()
 }
 
 // tckEngineOptions returns the EngineOptions every scenario engine is built with.

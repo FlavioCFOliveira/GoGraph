@@ -66,11 +66,7 @@ func TestTCKRandomConfig(t *testing.T) {
 	popts.NoSync = true
 	eopts, echoice := d.Engine()
 	t.Logf("TCK random config: GOMAXPROCS=%d; %s; %s", procs, pchoice, echoice)
-	cfg := &scenarioConfig{
-		store:  store.Options[string, float64]{Codec: txn.NewStringCodec()},
-		paged:  popts,
-		engine: eopts,
-	}
+	cfg := newScenarioConfig(t, store.Options[string, float64]{Codec: txn.NewStringCodec()}, &popts, &eopts)
 
 	decls := scenarioDeclarations(t, tck.FeatureFiles())
 	declared := 0
