@@ -395,8 +395,9 @@ authentication `RESET` is always processed in order.
   connection closes. A failed authentication answers `FAILURE` and closes the
   connection.
 * `LOGOFF` is accepted only in `READY`: it logs the user off and moves the
-  connection to `AUTHENTICATION`, where only `LOGON`, `RESET` and `GOODBYE` are
-  legal. In any other state it answers `FAILURE`
+  connection to `AUTHENTICATION`, where only `LOGON` and `GOODBYE` are
+  legal; any other request, `RESET` included, answers `FAILURE`
+  (`Neo.ClientError.Request.Invalid`) and closes the connection. In any other state it answers `FAILURE`
   (`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and
   closes the connection.
 * Re-authentication is therefore `LOGOFF` then `LOGON`, the sequence the official
@@ -409,6 +410,9 @@ server keeps the statement's MVCC snapshot and its operator tree open across
 `PULL` round trips and produces each row when it is pulled, so a large result
 is never held in memory whole. A writing statement, and every statement of an
 explicit transaction, is executed in full at `RUN`, as before.
+A runtime error raised by such a statement inside an explicit transaction is still
+reported through its result: the `RUN` answers `SUCCESS`, and a following `PULL`
+or `DISCARD` answers `FAILURE`, possibly after some records.
 
 - Every row is read at the statement's single instant and checked before it is
   sent. If the MVCC retention budget revokes an open stream's snapshot, the
@@ -918,7 +922,8 @@ A few codes are produced directly by the session handlers rather than by the
 
 | Condition | Neo4j error code |
 |---|---|
-| Malformed message, unrecognised message type, or illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
+| Malformed or undecodable message, or unrecognised message type (the connection stays open, in its state) | `Neo.ClientError.Request.Invalid` |
+| Illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
 | In-flight cursor cap exceeded (`MaxInFlightPerConnection`) | `Neo.ClientError.General.LimitExceeded` |
 | Unknown auth scheme | `Neo.ClientError.Security.AuthProviderFailed` |
 | Context cancelled mid-request or mid-`PULL`, or statement interrupted by `RESET` | `Neo.TransientError.General.RequestInterrupted` |
