@@ -104,9 +104,10 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 // (the entry's checks), ErrTooTall, src's error, or ctx's error; on failure
 // every page built so far is handed to the Reclaimer and the tree is
 // unchanged. When retiring them fails too, the pages of an index.bin tree stay
-// named by the load's anchor slot, which stays taken, and the next open
-// retires them. BulkLoad must not run concurrently with other writers of the
-// same tree.
+// named by the load's anchor slot, which is lost until a later BulkLoad or
+// the next open retires them; with every slot lost and their pages still not
+// retirable, BulkLoad fails with ErrNoAnchorSlot. BulkLoad must not run
+// concurrently with other writers of the same tree.
 func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error {
 	old, err := t.emptyRoot(ctx)
 	if err != nil {
@@ -377,9 +378,12 @@ func (b *bulk) putSlot() {
 
 // abort releases the pages still latched and retires every page built: the
 // pages are marked RETIRED, the anchor slot is cleared, and only then are the
-// pages handed to the Reclaimer, so no page the slot still names is freed.
-// When a step fails, the pages stay named by the slot (or RETIRED), the slot
-// stays taken, and the next open retires them (anchor.go).
+// pages handed to the Reclaimer, in a second walk of the levels (no page list
+// is kept), so no page the slot still names is freed. When marking or
+// clearing fails, the pages stay named by the slot (or RETIRED) and the slot
+// is lost: the next takeAnchor or the next open retires them (anchor.go).
+// When the hand-over walk fails, the pages stay RETIRED and the Reclaimer's
+// scan of the space maps finds them at the next open.
 func (b *bulk) abort(ctx context.Context) error {
 	t := b.t
 	e := t.env
@@ -392,10 +396,9 @@ func (b *bulk) abort(ctx context.Context) error {
 		}
 	}
 	var errs []error
-	var pages []uint64
 	for i := range b.levels {
 		if first := b.levels[i].first; first != 0 {
-			if err := t.retireLevel(ctx, first, i, &pages); err != nil {
+			if err := t.retireLevel(ctx, first, i, true); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -406,19 +409,29 @@ func (b *bulk) abort(ctx context.Context) error {
 		}
 	}
 	if len(errs) > 0 {
-		if b.anchor == 0 {
+		if b.anchor != 0 {
+			e.loseAnchor(b.slot, b.anchor)
+			b.slot, b.anchor = 0, 0
+		} else {
 			b.putSlot()
 		}
 		return errors.Join(errs...)
 	}
 	b.putSlot()
-	e.retire(pages...)
-	return nil
+	for i := range b.levels {
+		if first := b.levels[i].first; first != 0 {
+			if err := t.retireLevel(ctx, first, i, false); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
-// retireLevel marks the chain of pages of level lvl starting at first
-// RETIRED, in SYS PAGE_RETIRE records (retire.go), and appends them to out.
-func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, out *[]uint64) error {
+// retireLevel walks the chain of pages of level lvl starting at first: with
+// mark set it marks them RETIRED in SYS PAGE_RETIRE records (retire.go);
+// otherwise it hands them, already RETIRED, to the Reclaimer.
+func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, mark bool) error {
 	e := t.env
 	pe, _ := e.edits.Get().(*pageEdit)
 	if pe == nil {
@@ -431,10 +444,13 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, out *[]ui
 		if nb == 0 {
 			return nil
 		}
-		if err := e.markRetired(ctx, batch[:nb]); err != nil {
-			return err
+		if mark {
+			if err := e.markRetired(ctx, batch[:nb]); err != nil {
+				return err
+			}
+		} else {
+			e.retire(batch[:nb]...)
 		}
-		*out = append(*out, batch[:nb]...)
 		nb = 0
 		return nil
 	}

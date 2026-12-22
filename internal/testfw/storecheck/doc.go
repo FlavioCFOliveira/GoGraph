@@ -36,7 +36,8 @@
 //     headers, key order within a node and within the parent's separators,
 //     sibling chains, uniform height, FIXED and SLOTTED bounds, no page
 //     reached twice or from two trees, every allocated tree page reachable;
-//     the undo directory and every stream's pages (§13.1–§13.2); dynamic
+//     the pages each index.bin bulk-load anchor slot names (§5.2), walked
+//     level by level and claimed as that pending load's; the undo directory and every stream's pages (§13.1–§13.2); dynamic
 //     pages and runs (§10.1); node and relationship slots and bodies (§7.1,
 //     §8, §9).
 //   - [LevelCrossRef] (Lucene level 3, slow cross-checks): relationship

@@ -861,7 +861,15 @@ func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) erro
 		return err
 	}
 	if holder == nil {
-		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta()})
+		// The holder page and the retired root's space-map page are latched
+		// in one ascending pass (§15.1): latching the root-directory page
+		// first and the space-map page in addRetired inverted the order of
+		// root grow and split, which latch the space map first (rmp #3758).
+		_, mp, _, ok := pagefile.SpaceMapLocate(e.kind, rpe.r.page)
+		if !ok {
+			return corrupt(e.kind, rpe.r.page, "B+tree root outside the space map")
+		}
+		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta(), mp})
 		if err != nil {
 			return err
 		}

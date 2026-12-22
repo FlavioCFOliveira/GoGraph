@@ -22,6 +22,10 @@ type Directory struct {
 }
 
 // NewDirectory returns the directory of the index.bin trees served by cfg.
+// A process must build exactly one Directory per index.bin file: the
+// Directory owns the in-memory pool of the file's bulk-load anchor slots
+// (anchor.go), and two Directories over one file would hand out the same slot
+// to two loads.
 func NewDirectory(cfg Config) (*Directory, error) {
 	e, err := newEnv(cfg, pagefile.FileKindIndex)
 	if err != nil {

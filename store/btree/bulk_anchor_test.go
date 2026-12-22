@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -95,6 +96,7 @@ func auditIndexPages(ctx context.Context, h *harness, ids []uint32) error {
 // free. Before rmp #3744 every cut between a load's first page and its
 // publish (or its abort's retirement) leaked the pages built so far.
 func TestBulkLoadCutLeavesNoAllocatedPage(t *testing.T) {
+	testfw.Begin(t)
 	ctx := testCtx(t, 5*time.Minute)
 	h := newHarness(t, harnessOpts{frames: 512})
 	es := bigBulkEntries(120)
@@ -169,6 +171,7 @@ func TestBulkLoadCutLeavesNoAllocatedPage(t *testing.T) {
 // slot is free afterwards (a second round of concurrent loads completes), and
 // no page leaks.
 func TestBulkLoadAnchorSlotsBounded(t *testing.T) {
+	testfw.Begin(t)
 	ctx := testCtx(t, 2*time.Minute)
 	h := newHarness(t, harnessOpts{frames: 1024})
 	es := bigBulkEntries(30)

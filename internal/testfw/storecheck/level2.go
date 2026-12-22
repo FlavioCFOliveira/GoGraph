@@ -103,7 +103,8 @@ func (c *checker) level2() error {
 }
 
 // usedMetaSlots is the number of leading meta slots each file uses (§5.2);
-// every later slot must be zero.
+// every later slot must be zero, except the bulk-load anchor slots of
+// index.bin (anchor.go).
 var usedMetaSlots = [7]int{
 	pagefile.FileKindNodes: 1, pagefile.FileKindRels: 1, pagefile.FileKindProps: 1,
 	pagefile.FileKindDense: 1, pagefile.FileKindIndex: 7, pagefile.FileKindUndo: 0,
@@ -126,6 +127,9 @@ func (c *checker) checkMeta() error {
 		}
 		s.meta[k], s.metaOK[k] = m, true
 		for i := usedMetaSlots[k]; i < pagefile.MetaSlots; i++ {
+			if k == pagefile.FileKindIndex && isAnchorSlot(i) {
+				continue // bulk-load anchors: checkAnchors
+			}
 			if m.Slots[i] != 0 {
 				c.addPage(KindMeta, k, pagefile.MetaPageNo, int64(64+8*i), "unused meta slot %d holds %d", i, m.Slots[i])
 			}
@@ -417,6 +421,9 @@ func (c *checker) checkTrees() error {
 		}
 		spec := treeSpec{k: pagefile.FileKindIndex, owner: uint64(id), desc: e.desc, name: fmt.Sprintf("tree %d", id), retiredOK: e.flags&treeReleasing != 0}
 		s.trees[id] = c.walkTree(spec, e.root)
+	}
+	if err := c.checkAnchors(); err != nil {
+		return err
 	}
 	if !s.metaOK[pagefile.FileKindDense] {
 		return nil

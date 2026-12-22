@@ -86,6 +86,10 @@ type env struct {
 	// (pagefile.MetaSlotBulkAnchorFirst and up; nil for dense.bin): a bulk
 	// load of a directory tree takes one for its duration (anchor.go).
 	anchors chan int
+	// lost lists the slots failed aborts left set (anchor.go), guarded by
+	// lostMu; they are neither free nor in use.
+	lostMu sync.Mutex
+	lost   []lostAnchor
 }
 
 // newEnv validates cfg for data file kind k.

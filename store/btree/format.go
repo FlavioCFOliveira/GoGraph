@@ -238,6 +238,11 @@ var (
 	ErrTooTall = errors.New("btree: tree height limit reached")
 	// ErrNotEmpty reports a bulk load into a tree that already has a root.
 	ErrNotEmpty = errors.New("btree: bulk load into a non-empty tree")
+	// ErrNoAnchorSlot reports a bulk load of an index.bin tree that found
+	// every bulk-load anchor slot lost to failed aborts whose pages still
+	// cannot be retired (anchor.go); it wraps the last retirement error.
+	// Nothing is changed; a reopen retires the pages and frees the slots.
+	ErrNoAnchorSlot = errors.New("btree: no bulk-load anchor slot")
 	// ErrUnsorted reports bulk-load input that is not strictly ascending.
 	ErrUnsorted = errors.New("btree: bulk-load keys not strictly ascending")
 	// ErrInvalidOp reports an op that does not apply to a B+tree page: a
