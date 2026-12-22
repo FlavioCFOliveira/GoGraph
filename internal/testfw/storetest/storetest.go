@@ -168,7 +168,10 @@ type Store[N comparable, W any] struct {
 	disk    *simdisk.Disk
 	ctl     *faultfs.Controller
 	sopts   store.Options[N, W]
-	popts   paged.Options
+	// popts are the drawn paged options; tunes adjust a copy of them at
+	// every open (WithTune).
+	popts paged.Options
+	tunes []func(*paged.Options)
 
 	o      *store.Opened[N, W]
 	stack  []byte
@@ -257,10 +260,7 @@ func (s *Store[N, W]) draw() {
 		s.popts, _ = d.Paged()
 	}
 	s.sopts.Codec, s.sopts.WeightCodec = codecs[N, W](t, &cfg)
-	for _, fn := range cfg.tunes {
-		fn(&s.popts)
-	}
-	s.popts.NoSync = false
+	s.tunes = cfg.tunes
 
 	fc := faultfs.Config{}
 	if cfg.faults != nil {
@@ -370,6 +370,10 @@ func (s *Store[N, W]) fsys() (pagefile.FS, paged.WALFS) {
 // openStore opens the next incarnation with the store's options.
 func (s *Store[N, W]) openStore(ctx context.Context) error {
 	popts := s.popts
+	for _, fn := range s.tunes {
+		fn(&popts)
+	}
+	popts.NoSync = false
 	popts.FS, popts.WALFS = s.fsys()
 	o, err := store.OpenPagedCtx(ctx, s.dir, s.sopts, &popts)
 	if err != nil {

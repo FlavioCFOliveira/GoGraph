@@ -46,6 +46,12 @@ const (
 	// spillExtra is the shared memory budget above the page cache and the
 	// WAL buffer of the no-bypass store: the index build's sort memory.
 	spillExtra = 5 << 20
+	// insertExtra is the shared memory added for the inserts of the
+	// no-bypass store (rmp #3777): their record working buffers are charged
+	// to the same pool and, under the race detector, which makes sync.Pool
+	// drop a quarter of its Puts, are refunded only by the GC — measured up to
+	// the whole spillExtra (4.9 MB) — so a commit could find the pool full.
+	insertExtra = 64 << 20
 	// opTimeout bounds one store operation of a test.
 	opTimeout = 2 * time.Minute
 )
@@ -125,7 +131,8 @@ func lifecycle(t *testing.T, env *testfw.Env, backend string) {
 // reopen, an index build that spills its sort runs, forced checkpoints, close,
 // reopen, close and the epilogue — creates nothing on the operating system:
 // the store's parent directory, which exists on the operating system, stays
-// empty.
+// empty. The free sort memory is measured and the index build runs under
+// spillTune; the inserts run under insertExtra more (rmp #3777).
 func TestNoBypass(t *testing.T) {
 	env := testfw.Begin(t)
 	ctx := ctxFor(t)
@@ -135,7 +142,14 @@ func TestNoBypass(t *testing.T) {
 			requireEmptyDir(t, parent, dir)
 		}
 	})
-	s := storetest.Open[string, int64](t, env, storetest.WithBackend(storetest.BackendSim), storetest.WithTune(spillTune))
+	inserting := false // read by the tune at every open
+	tune := func(o *paged.Options) {
+		spillTune(o)
+		if inserting {
+			o.MemoryBudgetBytes += insertExtra
+		}
+	}
+	s := storetest.Open[string, int64](t, env, storetest.WithBackend(storetest.BackendSim), storetest.WithTune(tune))
 	dir = s.Dir()
 	parent = filepath.Dir(dir)
 	var spills atomic.Int64
@@ -152,6 +166,14 @@ func TestNoBypass(t *testing.T) {
 	if strLen > btree.MaxKeyBytes-64 {
 		t.Fatalf("free sort memory %d bytes needs strings of %d bytes, beyond an index key", free, strLen)
 	}
+	inserting = true
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("close before the inserts: %v", err)
+	}
+	if err := s.Reopen(ctx); err != nil {
+		t.Fatalf("reopen for the inserts: %v", err)
+	}
+	g = s.Graph()
 	r := env.Rand()
 	for done := 0; done < spillNodes; {
 		n := min(100, spillNodes-done)
@@ -171,8 +193,9 @@ func TestNoBypass(t *testing.T) {
 		}
 		done += n
 	}
-	// Close and reopen: the build's sort memory is the shared pool the insert
-	// transactions' tracked memory no longer holds.
+	// Close and reopen under spillTune: the build's sort memory is the shared
+	// pool the insert transactions' tracked memory no longer holds.
+	inserting = false
 	if err := s.Close(ctx); err != nil {
 		t.Fatalf("close after the inserts: %v", err)
 	}
@@ -200,6 +223,36 @@ func TestNoBypass(t *testing.T) {
 		t.Fatalf("close after reopen: %v", err)
 	}
 	requireEmptyDir(t, parent, dir)
+}
+
+// TestTuneEveryOpen: WithTune adjusts the drawn options before every open,
+// Reopen included, so a tune can change an option between incarnations
+// (rmp #3777). Before, the tune ran once, at Open, and a Reopen reused its
+// result.
+func TestTuneEveryOpen(t *testing.T) {
+	env := testfw.Begin(t)
+	ctx := ctxFor(t)
+	budget := paged.MinPageCacheBytes + wal.MinBufferBytes + spillExtra
+	s := storetest.Open[string, int64](t, env, storetest.WithBackend(storetest.BackendSim), storetest.WithTune(func(o *paged.Options) {
+		spillTune(o)
+		o.MemoryBudgetBytes = budget
+	}))
+	if got := s.Graph().SharedMemoryBudget().Total(); got != budget {
+		t.Fatalf("first open: budget %d, want %d", got, budget)
+	}
+	budget += insertExtra
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := s.Reopen(ctx); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if got := s.Graph().SharedMemoryBudget().Total(); got != budget {
+		t.Fatalf("reopen: budget %d, want %d: the tune did not run again", got, budget)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("close after reopen: %v", err)
+	}
 }
 
 // spillTune sizes the store so that an index build over spillNodes nodes
