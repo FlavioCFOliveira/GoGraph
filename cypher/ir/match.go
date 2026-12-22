@@ -317,8 +317,8 @@ func (t *translator) firstOptionalPath(
 	sharedWithOuter bool,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
-	if !sharedWithOuter && pp.Shortest != ast.ShortestNone {
-		sharedWithOuter, leadVar = true, "" // the search reads the outer row
+	if !sharedWithOuter && readsRow(pp, ctx.innerBound) {
+		sharedWithOuter, leadVar = true, ""
 	}
 	if sharedWithOuter && !ctx.outerArgConsumed {
 		ctx.outerArgConsumed = true
@@ -610,8 +610,8 @@ func (t *translator) subsequentOptionalPath(
 	sharedWithInner bool,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
-	if !sharedWithInner && pp.Shortest != ast.ShortestNone {
-		sharedWithInner, leadVar = true, "" // the search reads the outer row
+	if !sharedWithInner && readsRow(pp, ctx.innerBound) {
+		sharedWithInner, leadVar = true, ""
 	}
 	if sharedWithInner {
 		tag := nextArgTag()
@@ -709,8 +709,8 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 			continue
 		}
 
-		if !shared && pp.Shortest != ast.ShortestNone {
-			shared, leadVar = true, "" // the search reads the outer row ([translator.matchShortestPath])
+		if !shared && readsRow(pp, boundVars) {
+			shared, leadVar = true, ""
 		}
 		if shared {
 			// Build the path's inner subtree with an Argument leaf carrying a
@@ -966,6 +966,30 @@ func correlationVar(pp *ast.PathPattern, bound nameView) (string, bool) {
 		}
 	}
 	return lead, false
+}
+
+// readsRow reports whether the search of pp reads the row the clause's earlier
+// variables are on, although pp starts at no bound node: a shortestPath()
+// ([translator.matchShortestPath]), or a variable-length hop over a list bound already
+// ([VarLengthExpand.ListVar]).
+func readsRow(pp *ast.PathPattern, bound nameView) bool {
+	if pp == nil {
+		return false
+	}
+	if pp.Shortest != ast.ShortestNone {
+		return true
+	}
+	for el := pp.Head; el != nil; el = el.Next {
+		if boundRelList(el.Relationship, bound) {
+			return true
+		}
+	}
+	return false
+}
+
+// boundRelList reports whether rp is a variable-length hop whose variable is in bound.
+func boundRelList(rp *ast.RelationshipPattern, bound nameView) bool {
+	return rp != nil && rp.Range != nil && rp.Variable != nil && bound.has(*rp.Variable)
 }
 
 // pureBoundRelPath returns the index in pat of the one path that needs no plan
@@ -1276,9 +1300,11 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 }
 
 // matchPathPatternWithArg translates a single PathPattern whose leading node
-// is already bound (its variable appears in an outer scope). It places leaf at
-// the start of the subtree so the inner pipeline observes the outer row, then
-// layers Expand operators on top using sharedLeadVar as the source. The leaf's
+// is already bound (its variable appears in an outer scope), or, when sharedLeadVar
+// is empty, one whose leading node is not bound but which reads the outer row all the
+// same ([readsRow]). It places leaf at the start of the subtree so the inner pipeline
+// observes the outer row, then layers Expand operators on top using sharedLeadVar as
+// the source. The leaf's
 // Tag is that of the enclosing CorrelatedApply or OptionalApply, so the physical
 // builder routes the matching exec.Argument instance from there.
 //
@@ -1300,16 +1326,34 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 		return t.matchShortestPath(pp, optional, sharedLeadVar, leaf, boundVars)
 	}
 
+	free := sharedLeadVar == "" && pp.Head.Node != nil
+	if free {
+		if pp.Head.Node.Variable == nil {
+			// Named in a copy: the body of a subquery is shared between executions, and
+			// its first nodes are left unnamed there ([NameSubqueryAnonymousEntities]).
+			synth := t.freshAnonVar()
+			named, head, node := *pp, *pp.Head, *pp.Head.Node
+			node.Variable, head.Node, named.Head = &synth, &node, &head
+			pp = &named
+		}
+		sharedLeadVar = *pp.Head.Node.Variable
+	}
 	el := pp.Head
 	if el.Node == nil || el.Node.Variable == nil || *el.Node.Variable != sharedLeadVar {
 		return nil, fmt.Errorf("ir: matchPathPatternWithArg called with mismatched shared variable")
 	}
 
 	var plan LogicalPlan = leaf
+	// The list of the first hop names the nodes the path can start from, unless it may
+	// be empty: then every node is one.
+	fromList := free && el.Next != nil && boundRelList(el.Next.Relationship, boundVars) && minHops(el.Next.Relationship) > 0
+	if free && !fromList {
+		plan = NewApply(leaf, t.matchNodeScan(el.Node))
+	}
 	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar
 
-	if el.Next == nil && len(el.Node.Labels) == 0 {
+	if !free && el.Next == nil && len(el.Node.Labels) == 0 {
 		// Nothing else of the path reads the node, and null matches no node
 		// (Match3 [27]; rmp #3834).
 		plan = notNull(plan, sharedLeadVar)
@@ -1318,17 +1362,8 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	// Wrap label predicates in a typed AST node so the physical builder
 	// evaluates them via expr.Eval — opaque string predicates fall through
 	// to the always-true filter.
-	if len(el.Node.Labels) > 0 {
-		labels := make([]string, len(el.Node.Labels))
-		copy(labels, el.Node.Labels)
-		lp := &ast.LabelPredicate{
-			Receiver: &ast.Variable{Name: sharedLeadVar},
-			Labels:   labels,
-		}
-		plan = NewSelectionExpr(lp.String(), lp, plan)
-	}
-	if el.Node.Properties != nil {
-		plan = buildPropertySelection(sharedLeadVar, el.Node.Properties, plan)
+	if !free {
+		plan = t.matchApplyNodeFilter(el.Node, sharedLeadVar, plan)
 	}
 
 	// Walk remaining (rel, node) pairs. prevNodeVar threads the previous node's
@@ -1358,6 +1393,11 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 			}
 			nodeAlreadyBound := boundVars.has(*el.Node.Variable)
 			plan = t.matchExpandStepBoundWithFromSiblings(el.Relationship, el.Node, plan, optional, boundVars, prevNodeVar, hops)
+			if fromList {
+				t.bindFromList(plan)
+				plan = t.matchApplyNodeFilter(pp.Head.Node, sharedLeadVar, plan)
+				fromList = false
+			}
 			next := *el.Node.Variable
 			if nodeAlreadyBound {
 				// destRebinding fired: the Expand emitted a synthetic
@@ -1378,6 +1418,32 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	}
 	plan = t.applyPathVar(pp, plan)
 	return plan, nil
+}
+
+// bindFromList makes the hop over a bound list at the top of plan, under its
+// predicates, bind its start node ([VarLengthExpand.BindsFrom]).
+func (t *translator) bindFromList(plan LogicalPlan) {
+	for {
+		delete(t.known, plan)
+		switch p := plan.(type) {
+		case *VarLengthExpand:
+			p.BindsFrom = true
+			return
+		case *Selection:
+			plan = p.Child
+		default:
+			return
+		}
+	}
+}
+
+// minHops returns the lower bound of the variable-length hop rp: one, when it is not
+// written (openCypher 9 §3.2.3.2).
+func minHops(rp *ast.RelationshipPattern) int {
+	if rp.Range.Min != nil {
+		return int(*rp.Range.Min)
+	}
+	return 1
 }
 
 // leadArgument returns the leaf of a path that joins the plan before it on the variable
@@ -1652,6 +1718,8 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 	// variable and equate it with the existing relVar via a Selection.
 	// Without this the inner Expand silently overwrites the outer
 	// relationship binding with a fresh one, breaking With7 [1].
+	// A variable-length hop walks the list the variable holds instead
+	// ([VarLengthExpand.ListVar]), which needs no such equality.
 	relRebinding := false
 	syntheticRel := ""
 	if boundVars.has(relVar) {
@@ -1687,11 +1755,8 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 		// omitted upper bound is "unbounded". The IR encodes unbounded as
 		// math.MaxInt so MaxDepth==0 unambiguously means "exactly 0 hops"
 		// (which is a legal — though degenerate — quantifier).
-		minDepth := 1
+		minDepth := minHops(rp)
 		maxDepth := math.MaxInt
-		if rp.Range.Min != nil {
-			minDepth = int(*rp.Range.Min)
-		}
 		if rp.Range.Max != nil {
 			maxDepth = int(*rp.Range.Max)
 		}
@@ -1715,6 +1780,9 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 				return v == expandRel || v == relVar
 			})
 		}
+		if relRebinding {
+			vle.ListVar = relVar
+		}
 		var plan LogicalPlan = vle
 		// Inline property predicate on a variable-length relationship is
 		// per-element: `[:T* {year: 1988}]` selects ONLY those VLE paths
@@ -1728,9 +1796,6 @@ func (t *translator) matchExpandStepBoundWithFrom(rp *ast.RelationshipPattern, t
 		plan = t.matchApplyNodeFilter(to, expandTo, plan)
 		if destRebinding {
 			plan = t.appendEqSelection(toVar, syntheticTo, plan)
-		}
-		if relRebinding {
-			plan = t.appendEqSelection(relVar, syntheticRel, plan)
 		}
 		return plan
 	}

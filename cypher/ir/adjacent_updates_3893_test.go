@@ -39,6 +39,12 @@ func TestEagerBetweenUpdates_3893(t *testing.T) {
 		{"CREATE (v)-[:R]->(u) SET v.a = 1 SET u.a = 2 DETACH DELETE v", 0},
 		{"MATCH (v)-->(u) WITH v, u LIMIT 1 SET v.a = 1 SET u.a = 2", 0},
 		{"MATCH (v)-->(u) FOREACH (x IN [v, u] | SET x.a = 1 SET v.a = 2)", 0},
+		// A new name for the same variable, and an old one for another.
+		{"MATCH (n:P) SET n.a = 1 WITH n AS m SET m.a = 2 SET m.b = m.a", 0},
+		{"MATCH (v)-[r]->(u) WITH r AS v, u AS r SET v.a = 1 SET r.a = 2", 0},
+		{"UNWIND $rows AS row CREATE (c) WITH c AS d, row SET d.a = row.x SET d.b = d.a", 0},
+		{"MATCH (v)-[r]->(u) WITH v AS r, u SET r.a = 1 SET u.a = 2", 1},
+		{"MATCH (n:P)-->(m) WITH m AS n SET n.a = 1 SET n.b = n.a", 1},
 		// A conflict.
 		{"MATCH (v)-->(u) SET v.a = 1 SET u.a = 2", 1},
 		{"MATCH (v)-->(u) SET v.a = 1 SET u.a = 2 SET v.a = 3", 2},

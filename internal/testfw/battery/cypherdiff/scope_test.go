@@ -54,13 +54,7 @@ var scopeShapes = []string{
 // scopeGates are the families of defects that are open, by the shape of the
 // reduced statement ([cyphergen.ScopeQuery.Family]). Remove a line when its fix
 // is merged: the duel then fails on the family again.
-var scopeGates = map[string]string{
-	// Found by this duel; the FINDING on rmp #3856 awaits tasks.
-	"merge-unnamed-path-after-relationship": "rmp #3901",
-	"call-rebinds-after-write":              "rmp #3902",
-	"adjacent-updates-of-retyped-name":      "rmp #3903",
-	"bound-varlen":                          "rmp #3904",
-}
+var scopeGates = map[string]string{}
 
 // scopeTarget is an engine over one graph.
 type scopeTarget struct {

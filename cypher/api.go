@@ -7937,15 +7937,6 @@ func buildOperatorWriteRec(
 		}
 		relSchema := mergeColumns(schema, actionNames, [][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, nil)
 		op = op.WithRelColumn(relCol).WithSchema(relSchema)
-		// Register the (srcCol, edgeCol, dstCol) triplet so a NamedPath
-		// wrapper above the MergeRelationship can reconstruct a PathValue
-		// for `MERGE p = (a)-[:R]->(b) RETURN p`. Without this hook the
-		// projection fast-path only sees the leading-node column and emits
-		// a single-node path (Merge5 [10]).
-		if bopts != nil {
-			step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: p.RelType}
-			bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
-		}
 		if len(p.OnCreate) > 0 {
 			actions := make([]exec.MergeRelAction, 0, len(p.OnCreate))
 			for _, kv := range p.OnCreate {
@@ -8068,18 +8059,6 @@ func buildOperatorWriteRec(
 			// (#2024). Driving-row references still resolve (subset).
 			if fn := maybePropsEvalFn(h.RelPropsAST, schema, params, reg, mutator, bopts); fn != nil {
 				mp.WithHopPropsReading(fn, p.NodesRead(h.RelPropsAST))
-			}
-			if bopts != nil {
-				// A path step runs in pattern order, from position i to position
-				// i+1, whatever the stored direction of the hop: the path's next
-				// node is position i+1, and the reconstruction resolves the stored
-				// orientation from the edge itself ([resolveHopRel]). The
-				// step used to be swapped for an incoming hop, which made
-				// `MERGE p = (a)<-[:R]-(b) …` repeat a and drop b from nodes(p)
-				// (rmp #3217).
-				srcCol, dstCol := nodeCols[i], nodeCols[i+1]
-				step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: h.RelType}
-				bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
 			}
 		}
 		if len(params) > 0 {
@@ -11353,6 +11332,23 @@ func buildOperatorRec(
 			fromCol = col
 		}
 
+		// The list a bound relationship variable holds is walked (rmp #3904). It is
+		// read as the row holds it, before the hop's own columns are added.
+		listCol, flatList := -1, false
+		if p.ListVar != "" {
+			col, ok := schema[p.ListVar]
+			if !ok {
+				return nil, fmt.Errorf("cypher: no column holds the relationship list %q", p.ListVar)
+			}
+			_, flatList = bopts.vleRelMeta[p.ListVar]
+			listCol = col
+		}
+		if p.BindsFrom {
+			// The walk emits its start node before the columns below.
+			fromCol = -1
+			schema[p.FromVar] = bopts.columns(schema)
+		}
+
 		// VarLengthExpand emits: inputRow... || pathList || dstNodeID.
 		// pathList is a flat alternating ListValue
 		// [srcID, fwdPos0, dst0, dir0, ...] (stride [exec.VLEHopStride]).
@@ -11446,6 +11442,18 @@ func buildOperatorRec(
 		// cursors over the whole type set, with its state charged to the
 		// statement's memory account; no CSR pair or position table is built.
 		ps := pagedOf(g)
+		if p.ListVar != "" {
+			return exec.NewPagedRelListWalk(child, ps, &exec.PagedRelListConfig{
+				Types:           p.RelTypes,
+				ExcludedRelCols: excludedCols,
+				InputCol:        fromCol,
+				ListCol:         listCol,
+				FlatList:        flatList,
+				MinHops:         minHops,
+				MaxHops:         maxHops,
+				Direction:       dir,
+			}), nil
+		}
 		return exec.NewPagedVarLengthExpand(child, ps, &exec.PagedVarLengthConfig{
 			Types:            p.RelTypes,
 			ExcludedRelCols:  excludedCols,
@@ -11489,12 +11497,12 @@ func buildOperatorRec(
 				info.leadingCol = col
 			}
 		}
-		// A path bound by CREATE (`CREATE p = (a)-[:T]->(b)`, rmp #3212) has
-		// no Expand triplets: every element of its chain is a variable the
-		// CREATE operators wrote into the schema (the IR names anonymous
-		// elements of a named CREATE path), so the steps are read from the
-		// chain directly, in document order.
-		if steps, ok := createPathChainSteps(p, schema); ok {
+		// A path bound by CREATE (rmp #3212) or MERGE has no Expand triplets:
+		// every element of its chain is a variable the write put in a column (the
+		// IR names the anonymous ones), so the steps are read from the chain
+		// directly, in document order. The triplets the child build registered are
+		// those of the clauses before the write (rmp #3901).
+		if steps, ok := writtenPathSteps(p, schema); ok {
 			info.steps = steps
 			if bopts.pathVarChain == nil {
 				bopts.pathVarChain = make(map[string]pathChainInfo)
@@ -11519,24 +11527,12 @@ func buildOperatorRec(
 		}
 		info.steps = make([]pathChainStep, 0, nSteps)
 		chainIdx := 0
-		prevCol := info.leadingCol
 		for i := 0; i < nSteps && chainIdx < len(p.Chain); {
 			if p.Chain[chainIdx].IsLeading {
 				chainIdx++
 				continue
 			}
 			step := added[i]
-			// A step must run from the node the path has reached to the next
-			// one. A write operator may register its hop in stored order — a
-			// MergeRelationship over two bound endpoints of an incoming
-			// pattern `(a)<-[:R]-(b)` registers (b, r, a) — which made the
-			// path repeat a and drop b (rmp #3217). Orient it from the
-			// previous node; the stored direction of the relationship itself
-			// is resolved from the edge ([resolveHopRel]).
-			if step.srcCol != prevCol && step.dstCol == prevCol {
-				step.srcCol, step.dstCol = step.dstCol, step.srcCol
-			}
-			prevCol = step.dstCol
 			// Prefer the AST-declared rel type when present; the live-graph
 			// lookup in buildIRProjection takes precedence at row time.
 			if len(p.Chain[chainIdx].RelTypes) > 0 && step.edgeType == "" {
@@ -11668,15 +11664,16 @@ func checkedDeleteTarget(eval func(exec.Row) (expr.Value, error)) func(exec.Row)
 	}
 }
 
-// createPathChainSteps returns the steps of a named path whose pattern was
-// created by the CREATE directly beneath it, read from the chain's variables in
-// document order: each step runs from the preceding node's column, through the
-// relationship's column, to the next node's column. ok is false when p does not
-// sit directly on a CREATE operator or when any chain variable has no column,
-// so the caller falls back to the Expand-triplet mapping.
-func createPathChainSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
+// writtenPathSteps returns the steps of a named path whose pattern was written by the
+// CREATE or MERGE directly beneath it, read from the chain's variables in document
+// order: each step runs from the preceding node's column, through the relationship's
+// column, to the next node's column, whatever the stored direction of the relationship,
+// which is resolved from the edge ([resolveHopRel]; rmp #3217). ok is false when p does
+// not sit directly on such an operator or when any chain variable has no column, so the
+// caller falls back to the Expand-triplet mapping.
+func writtenPathSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
 	switch p.Child.(type) {
-	case *ir.CreateRelationship, *ir.CreateNode:
+	case *ir.CreateRelationship, *ir.CreateNode, *ir.Merge, *ir.MergeRelationship, *ir.MergePattern:
 	default:
 		return nil, false
 	}

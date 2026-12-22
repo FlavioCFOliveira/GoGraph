@@ -180,6 +180,11 @@ MATCH (a)-[:KNOWS|FOLLOWS*1..3]-(b)
 RETURN b
 ```
 
+When the relationship variable is already bound to a list of relationships, the
+pattern matches only the path that list spells, in order. The `PagedRelListWalk`
+operator reads each relationship of the list once. A null, a list holding a null, and
+a list holding a relationship twice match nothing.
+
 **Shortest paths.** `shortestPath(...)` returns one minimum-hop path (an
 arbitrary one when several are tied); `allShortestPaths(...)` returns every
 minimum-hop path. Both wrap a single relationship pattern between two node

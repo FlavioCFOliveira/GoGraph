@@ -332,58 +332,49 @@ func outputVarSet(plan LogicalPlan) map[string]struct{} {
 	return out
 }
 
-// rowDistinctVars returns the variables of child whose value is a different
-// entity on every row child emits: the variables of the entities created on
-// child's spine above any operator that could repeat a row, and the variable
-// of the leaf scan or seek when every operator above it maps one row to at
-// most one row without renaming it.
+// rowDistinctVars returns the variables of p whose value is a different entity on every
+// row p emits: the variables of the entities created on p's spine above any operator that
+// could repeat a row, and the variable of the leaf scan or seek when every operator above
+// it maps one row to at most one row, each under the name of the column that holds it.
 func rowDistinctVars(p LogicalPlan) map[string]struct{} {
 	out := map[string]struct{}{}
-	renamed := false
-	for p != nil {
-		switch n := p.(type) {
-		case *CreateNode:
-			out[n.NodeVar] = struct{}{}
-		case *CreateRelationship:
-			out[n.RelVar] = struct{}{}
-		case *Projection:
-			for _, it := range n.Items {
-				if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != it.Name {
-					renamed = true
+	below := func(own string) map[string]struct{} {
+		if ch := p.Children(); len(ch) == 1 {
+			out = rowDistinctVars(ch[0])
+		}
+		out[own] = struct{}{}
+		return out
+	}
+	switch n := p.(type) {
+	case *CreateNode:
+		return below(n.NodeVar)
+	case *CreateRelationship:
+		return below(n.RelVar)
+	case *Selection, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels,
+		*RemoveProperty, *DeleteNode, *DeleteRelationship, *DetachDelete:
+		return below("")
+	case *Projection:
+		if n.Child == nil {
+			return out
+		}
+		child := rowDistinctVars(n.Child)
+		for _, it := range n.Items {
+			if v, ok := it.Expr.(*ast.Variable); ok {
+				if _, distinct := child[v.Name]; distinct {
+					out[it.Name] = struct{}{}
 				}
 			}
-		case *Selection, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels,
-			*RemoveProperty, *DeleteNode, *DeleteRelationship, *DetachDelete:
-		case *AllNodesScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByLabelScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByIndexSeek:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		case *NodeByIndexRangeScan:
-			addLeafVar(out, n.NodeVar, renamed)
-			return out
-		default:
-			return out
 		}
-		ch := p.Children()
-		if len(ch) != 1 {
-			return out
-		}
-		p = ch[0]
+	case *AllNodesScan:
+		out[n.NodeVar] = struct{}{}
+	case *NodeByLabelScan:
+		out[n.NodeVar] = struct{}{}
+	case *NodeByIndexSeek:
+		out[n.NodeVar] = struct{}{}
+	case *NodeByIndexRangeScan:
+		out[n.NodeVar] = struct{}{}
 	}
 	return out
-}
-
-// addLeafVar adds the leaf scan's variable v to out unless a projection above
-// the leaf renamed a variable (and so may have rebound v).
-func addLeafVar(out map[string]struct{}, v string, renamed bool) {
-	if !renamed {
-		out[v] = struct{}{}
-	}
 }
 
 // scopeStatements are statements whose scopes the TCK does not combine: chains of
@@ -405,6 +396,7 @@ var scopeStatements = []string{
 	"MATCH p = (a)-->(b) CREATE (c) WITH *, 1 AS x OPTIONAL MATCH (d {k: length(p)}) MATCH (e) RETURN *",
 	"MATCH p = (a)-[*1..2]->(b)-->(c) OPTIONAL MATCH q = (c)-[r*]->(d {k: length(p)}) MATCH (e) RETURN *",
 	"MATCH (a), q = (b)-[*]->(a) WITH a.k AS k WHERE EXISTS { MATCH (a {k: k}) } WITH *, 1 AS y MATCH (a), ()-[r]->() RETURN *",
+	"MATCH (a) CREATE (c) SET a.k = 1 WITH a AS c, c AS a, 1 AS x SET c.k = 2 WITH c AS a, a AS y RETURN *",
 	"MATCH (a), (b) WITH a MERGE (a)-[:R]->(b) FOREACH (x IN [1] | MERGE (a)-[:R]->(c)) CREATE (c) RETURN *",
 }
 

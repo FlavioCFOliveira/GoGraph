@@ -237,8 +237,11 @@ func bindsEntity(p ir.LogicalPlan, name string) bool {
 			p = n.Child
 		case *ir.VarLengthExpand:
 			// Its relationship variable is a list.
-			if n.RelVar == name || n.ToVar == name {
-				return n.ToVar == name
+			if n.RelVar == name {
+				return false
+			}
+			if n.ToVar == name || n.BindsFrom && n.FromVar == name {
+				return true
 			}
 			p = n.Child
 		case *ir.NamedPath:

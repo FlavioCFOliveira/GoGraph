@@ -98,6 +98,7 @@ var dbHitsCensus = map[string]struct {
 	"columnarPagedExpand":   {classMeasured, "embeds *PagedExpand and inherits its counter"},
 	"PagedExpandIntersect":  {classMeasured, "reports the adjacency entries both traversal cursors read: N_in(a) collected and N_out(b) walked (op.slots)"},
 	"PagedVarLengthExpand":  {classMeasured, "reports the relationships its traversal read over its life (op.t.reads)"},
+	"PagedRelListWalk":      {classMeasured, "reports the relationships of the lists it read (op.t.reads)"},
 	"PagedShortestPath":     {classMeasured, "reports the relationships its searches read (op.s.t.reads)"},
 	"PagedAllShortestPaths": {classMeasured, "as PagedShortestPath (op.s.t.reads)"},
 	"PagedNodeScan":         {classMeasured, "reports one record read per emitted row (op.rows); the candidates the label-conjunction form reads and discards are not counted"},

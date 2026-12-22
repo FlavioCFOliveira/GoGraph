@@ -396,7 +396,7 @@ func planNames(plan ir.LogicalPlan, names map[string]struct{}) bool {
 	case *ir.OptionalExpand:
 		add(p.FromVar, p.RelVar, p.ToVar)
 	case *ir.VarLengthExpand:
-		add(p.FromVar, p.RelVar, p.ToVar, p.PathVar)
+		add(p.FromVar, p.RelVar, p.ToVar, p.PathVar, p.ListVar)
 		add(p.ExcludedRelVars...)
 	case *ir.ShortestPath:
 		add(p.FromVar, p.ToVar, p.PathVar, p.RelVar)

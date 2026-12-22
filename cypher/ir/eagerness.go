@@ -54,6 +54,11 @@ package ir
 // a shortest-path search, expression reads anywhere else, pattern predicates
 // and subqueries, a MERGE's search, and a procedure call.
 //
+// A name is not a variable: WITH, CALL and a comprehension may give the name of one to
+// another. Every set of names here is of the scope at the top of the plan it describes,
+// or of the scope the expression stands in, and is translated where the scope changes
+// ([writeSet.rename], [boundIn], [aboveProjection]; rmp #3902, #3903).
+//
 // The footprints are coarse and conservative. A conflict that is not real
 // costs one Eager (memory proportional to the rows, bounded by the Eager caps);
 // a conflict that is missed costs a wrong answer, so every unrecognised shape
@@ -165,8 +170,8 @@ type writeSet struct {
 	//
 	// by holds the variables written for each key: propKey and labelKey, anyPropKey for
 	// a write of any property. ends are the bound ends of created relationships, and
-	// removed the deleted variables. lost says that the names are not, or no longer,
-	// those of the scope the later clause reads them in.
+	// removed the deleted variables. lost says that the names are not those of the scope
+	// the later clause reads them in.
 	by            map[string]map[string]struct{}
 	ends, removed map[string]struct{}
 	lost          bool
@@ -177,11 +182,13 @@ const anyPropKey = "."
 func propKey(name string) string  { return "." + name }
 func labelKey(name string) string { return ":" + name }
 
-func addName(to *map[string]struct{}, name string) {
-	if *to == nil {
-		*to = map[string]struct{}{}
+// withName adds name to the set, which it makes if it is nil, and returns the set.
+func withName(set map[string]struct{}, name string) map[string]struct{} {
+	if set == nil {
+		set = map[string]struct{}{}
 	}
-	(*to)[name] = struct{}{}
+	set[name] = struct{}{}
+	return set
 }
 
 // through records a write of key through the variable target.
@@ -190,7 +197,7 @@ func (w *writeSet) through(target, key string) {
 		w.by = map[string]map[string]struct{}{}
 	}
 	names := w.by[key]
-	addName(&names, target)
+	names = withName(names, target)
 	w.by[key] = names
 }
 
@@ -279,10 +286,10 @@ func (w *writeSet) merge(o *writeSet) {
 		}
 	}
 	for name := range o.ends {
-		addName(&w.ends, name)
+		w.ends = withName(w.ends, name)
 	}
 	for name := range o.removed {
-		addName(&w.removed, name)
+		w.removed = withName(w.removed, name)
 	}
 	w.nodes.merge(&o.nodes)
 	for typ := range o.rels {
@@ -424,7 +431,7 @@ func (t *translator) updatesMeet(uc ast.UpdatingClause, w *writeSet, child Logic
 		return false // its reads are those of its search, compared above
 	}
 	var r readSet
-	updateReads(uc, f.live, f.plain.has, &r)
+	updateReads(uc, f.live.has, f.plain.has, &r)
 	if !conflicts(&r, pending) {
 		return false
 	}
@@ -434,7 +441,7 @@ func (t *translator) updatesMeet(uc ast.UpdatingClause, w *writeSet, child Logic
 		return true
 	}
 	r = readSet{}
-	updateReads(uc, f.live, func(name string) bool { return distinct.has(name) || f.plain.has(name) }, &r)
+	updateReads(uc, f.live.has, func(name string) bool { return distinct.has(name) || f.plain.has(name) }, &r)
 	return conflicts(&r, pending)
 }
 
@@ -475,7 +482,7 @@ func (w *writeSet) meets(u *writeSet, f *planFacts, always bool) bool {
 		alone := !w.lost && w.onlyThrough(distinct) && u.onlyThrough(distinct) && allIn(w.ends, distinct) && allIn(u.ends, distinct)
 		// Deleting a relationship leaves the nodes, whose properties and other
 		// relationships are what is written.
-		apart := w.deletes != u.deletes && !w.lost && allIn(w.removed, f.rels) && allIn(u.removed, f.rels) &&
+		apart := w.deletes != u.deletes && !w.lost && allIn(w.removed, f.relations) && allIn(u.removed, f.relations) &&
 			w.onlyNodes(f) && u.onlyNodes(f)
 		if !alone && !apart {
 			return true
@@ -488,8 +495,9 @@ func (w *writeSet) meets(u *writeSet, f *planFacts, always bool) bool {
 		case a == b:
 			return !always && !distinct.has(a)
 		}
-		return !(distinct.has(a) && distinct.has(b) ||
-			f.nodes.has(a) && f.rels.has(b) || f.rels.has(a) && f.nodes.has(b))
+		apart := distinct.has(a) && distinct.has(b) ||
+			f.nodes.has(a) && f.relations.has(b) || f.relations.has(a) && f.nodes.has(b)
+		return !apart
 	}
 	pairs := func(as, bs map[string]struct{}, always bool) bool {
 		for a := range as {
@@ -530,19 +538,13 @@ func (w *writeSet) onlyNodes(f *planFacts) bool {
 
 // updateReads accumulates into r what the expressions of the updating clause uc read,
 // but for the variables exempt accepts. The target of a write is not read.
-func updateReads(uc ast.Node, bound nameView, exempt func(string) bool, r *readSet) {
+func updateReads(uc ast.Node, bound, exempt func(string) bool, r *readSet) {
 	read := func(e ast.Expression) {
 		if e == nil {
 			return
 		}
 		expressionReads(e, bound, exempt, r)
-		for n := range ast.Walk(e) {
-			switch n.(type) {
-			case *ast.PathPattern, *ast.PatternComprehension,
-				*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
-				collectReads(n, bound, r)
-			}
-		}
+		patternReads(e, bound, r)
 	}
 	// target reads what an expression that names an entity to write computes.
 	target := func(e ast.Expression) {
@@ -597,7 +599,7 @@ func updateReads(uc ast.Node, bound nameView, exempt func(string) bool, r *readS
 		collectReads(x, bound, r)
 	case *ast.Foreach:
 		read(x.Expr)
-		inner := bound.layer().with(x.Var)
+		inner := func(name string) bool { return name == x.Var || bound(name) }
 		for _, b := range x.Body {
 			updateReads(b, inner, func(name string) bool { return name != x.Var && exempt(name) }, r)
 		}
@@ -619,7 +621,7 @@ func (t *translator) isolateReads(rc ast.Node, child LogicalPlan) LogicalPlan {
 		return NewEager(child)
 	}
 	if cs, ok := rc.(*ast.CallSubquery); ok {
-		w := subqueryWrites(cs, bound)
+		w := subqueryWrites(cs, bound.has)
 		// The names of the body are its own.
 		if f := t.facts(child); t.writeAfterReads(&w, child) || !f.oneRow && w.touches() && t.pendingOf(child).meetsUnnamed(&w, f) {
 			return NewEager(child)
@@ -651,26 +653,12 @@ func (t *translator) projectionReadsAfterWrites(rc ast.Node, bound nameView, chi
 		return false
 	}
 	distinct := t.facts(child).rowDistinct()
-	if !w.onlyTargetsIn(distinct) {
+	if w.lost || !w.onlyThrough(distinct) {
 		distinct = nameView{}
 	}
 	var reads readSet
 	entityReads(rc, bound, distinct, &reads)
 	return conflicts(&reads, w)
-}
-
-// onlyTargetsIn reports whether every property, label and delete write touches
-// an entity bound to a variable of vars (vacuously true when there is none).
-func (w *writeSet) onlyTargetsIn(vars nameView) bool {
-	if w.all || w.unknownTarget {
-		return false
-	}
-	for t := range w.targets {
-		if !vars.has(t) {
-			return false
-		}
-	}
-	return true
 }
 
 // identityFuncs are the functions whose single variable argument is read for
@@ -694,14 +682,12 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 		}
 		return reads
 	}
-	visit := func(e ast.Expression) { expressionReads(e, bound, exempt.has, reads) }
+	visit := func(e ast.Expression) { expressionReads(e, bound.has, exempt.has, reads) }
 	var proj *ast.Projection
+	var where *ast.Where
 	switch x := c.(type) {
 	case *ast.With:
-		proj = x.Projection
-		if x.Where != nil {
-			visit(x.Where.Predicate)
-		}
+		proj, where = x.Projection, x.Where
 	case *ast.Return:
 		proj = x.Projection
 	case *ast.Unwind:
@@ -709,6 +695,14 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 	}
 	if proj == nil {
 		return
+	}
+	// A whole column is read by its item.
+	column, exemptAbove := aboveProjection(proj, exempt.has)
+	above := func(e ast.Expression) {
+		expressionReads(e, func(name string) bool { return !column(name) && bound.has(name) }, exemptAbove, reads)
+	}
+	if where != nil {
+		above(where.Predicate)
 	}
 	if proj.All {
 		if exempt.empty() && !bound.empty() {
@@ -725,21 +719,61 @@ func entityReads(c ast.Node, bound, exempt nameView, reads *readSet) {
 		visit(it.Expr)
 	}
 	for _, s := range proj.OrderBy {
-		visit(s.Expr)
+		above(s.Expr)
 	}
 	visit(proj.Skip)
 	visit(proj.Limit)
 }
 
+// aboveProjection returns what a name means to the sort keys and the WHERE of proj:
+// whether it is a column, and whether it stands for a variable exempt accepts below. The
+// names of the columns come first.
+func aboveProjection(proj *ast.Projection, exempt func(string) bool) (column, exemptAbove func(string) bool) {
+	columns := make(map[string]ast.Expression, len(proj.Items))
+	for _, it := range proj.Items {
+		columns[projectionColumnName(it)] = it.Expr
+	}
+	column = func(name string) bool { _, ok := columns[name]; return ok }
+	exemptAbove = func(name string) bool {
+		if e, ok := columns[name]; ok {
+			v, isVar := e.(*ast.Variable)
+			return isVar && exempt(v.Name)
+		}
+		return exempt(name)
+	}
+	return column, exemptAbove
+}
+
+// localNames returns the names that the comprehensions and reductions in e bind.
+func localNames(e ast.Expression) map[string]struct{} {
+	var out map[string]struct{}
+	for n := range ast.Walk(e) {
+		switch x := n.(type) {
+		case *ast.ListComprehension:
+			out = withName(out, x.Variable)
+		case *ast.ReduceExpr:
+			out = withName(out, x.AccVar)
+			out = withName(out, x.ElemVar)
+		}
+	}
+	return out
+}
+
 // expressionReads accumulates into reads the property, label and whole-entity reads of e
-// ([entityReads]), but for those of a variable exempt accepts.
-func expressionReads(e ast.Expression, bound nameView, exempt func(string) bool, reads *readSet) {
+// ([entityReads]), but for those of a variable exempt accepts. bound and exempt speak of
+// the names around e; one that e binds itself is another variable.
+func expressionReads(e ast.Expression, bound, exempt func(string) bool, reads *readSet) {
 	if e == nil {
 		return
 	}
+	local := localNames(e)
 	var discard readSet
 	route := func(recv ast.Expression) *readSet {
-		if v, ok := recv.(*ast.Variable); ok && exempt(v.Name) {
+		v, ok := recv.(*ast.Variable)
+		if !ok {
+			return reads
+		}
+		if _, isLocal := local[v.Name]; !isLocal && exempt(v.Name) {
 			return &discard
 		}
 		return reads
@@ -763,7 +797,7 @@ func expressionReads(e ast.Expression, bound nameView, exempt func(string) bool,
 			}
 		}
 		if recv := readReceiver(n); recv != nil {
-			nodeReads(n, nameView{}, route(recv))
+			nodeReads(n, nil, route(recv))
 		}
 	}
 	for n := range ast.Walk(e) {
@@ -774,7 +808,7 @@ func expressionReads(e ast.Expression, bound nameView, exempt func(string) bool,
 		if _, isRecv := receivers[v]; isRecv {
 			continue
 		}
-		if bound.has(v.Name) {
+		if bound(v.Name) {
 			r := route(v)
 			r.anyProp = true
 			r.anyLabel = true
@@ -846,8 +880,8 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 		w.nodes.add(n.Labels)
 	case *CreateRelationship:
 		w.addRel(n.RelType)
-		addName(&w.ends, n.StartVar)
-		addName(&w.ends, n.EndVar)
+		w.ends = withName(w.ends, n.StartVar)
+		w.ends = withName(w.ends, n.EndVar)
 	case *SetProperty:
 		w.addProp(n.PropertyKey)
 		w.through(n.EntityVar, propKey(n.PropertyKey))
@@ -865,13 +899,13 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 		w.throughLabels(n.NodeVar, n.Labels)
 	case *DeleteNode:
 		w.deletes = true
-		addName(&w.removed, targetName(n.TargetExpr))
+		w.removed = withName(w.removed, targetName(n.TargetExpr))
 	case *DetachDelete:
 		w.deletes = true
-		addName(&w.removed, targetName(n.TargetExpr))
+		w.removed = withName(w.removed, targetName(n.TargetExpr))
 	case *DeleteRelationship:
 		w.deletes = true
-		addName(&w.removed, n.RelVar)
+		w.removed = withName(w.removed, n.RelVar)
 	case *Merge, *MergePattern, *MergeRelationship:
 		if fp, ok := t.merges[p]; ok {
 			w.merge(&fp.writes)
@@ -909,35 +943,53 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 			t.pendingWrites(c, spine, w)
 		}
 	}
-	if pj, ok := p.(*Projection); !spine && w.touches() || ok && !w.keptBy(pj) {
-		// An inner arm has names of its own, and a projection may give one that w
-		// holds to something else.
-		w.lost = true
+	if !spine && w.touches() {
+		w.lost = true // an inner arm has names of its own
+	}
+	if pj, ok := p.(*Projection); ok {
+		w.rename(pj)
 	}
 }
 
 // touches reports whether w writes or deletes through a variable.
 func (w *writeSet) touches() bool { return len(w.by) > 0 || len(w.ends) > 0 || len(w.removed) > 0 }
 
-// keptBy reports whether every variable w names is a column of p under its own name.
-func (w *writeSet) keptBy(p *Projection) bool {
+// rename gives the names of w, which are of the scope below p, the names of the columns
+// of p that hold the same variables. An entity no column holds has none.
+func (w *writeSet) rename(p *Projection) {
 	if !w.touches() {
-		return true
+		return
 	}
-	kept := func(names map[string]struct{}) bool {
-		for name := range names {
-			if !slices.ContainsFunc(p.Items, func(it ProjectionItem) bool { return it.Name == name && targetName(it.Expr) == name }) {
-				return false
+	names := func(old map[string]struct{}) map[string]struct{} {
+		var out map[string]struct{}
+		for name := range old {
+			found := false
+			for _, it := range p.Items {
+				if v := targetName(it.Expr); v != "" && v == name {
+					out = withName(out, it.Name)
+					found = true
+				}
+			}
+			if !found {
+				out = withName(out, "")
 			}
 		}
-		return true
+		return out
 	}
-	for _, names := range w.by {
-		if !kept(names) {
-			return false
+	for key, old := range w.by {
+		w.by[key] = names(old)
+	}
+	w.ends, w.removed = names(w.ends), names(w.removed)
+}
+
+// columnOf returns the first column of p that holds the variable name, or "".
+func columnOf(p *Projection, name string) string {
+	for _, it := range p.Items {
+		if name != "" && targetName(it.Expr) == name {
+			return it.Name
 		}
 	}
-	return kept(w.ends) && kept(w.removed)
+	return ""
 }
 
 // meetsUnnamed is [writeSet.meets] for a later clause whose names are not those of f.
@@ -950,7 +1002,8 @@ func (w *writeSet) meetsUnnamed(u *writeSet, f *planFacts) bool {
 
 // readAcc accumulates the unstable reads of a plan.
 type readAcc struct {
-	// stableVar is the variable bound by the leftmost leaf scan or seek.
+	// stableVar is the variable bound by the leftmost leaf scan or seek, under the name
+	// it has at the top of the plan, or "" when a projection dropped it.
 	stableVar string
 	// reads are the unstable reads.
 	reads readSet
@@ -1178,6 +1231,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 	for _, e := range exprs {
 		exprReads(e, seg, &acc.reads, &acc.seg)
 	}
+	if pj, ok := p.(*Projection); ok && spine {
+		acc.stableVar = columnOf(pj, acc.stableVar)
+	}
 	return inSeg
 }
 
@@ -1276,10 +1332,10 @@ func exprReads(e ast.Expression, segVar string, reads, seg *readSet) {
 			continue
 		}
 		if isVar(readReceiver(n), segVar) {
-			nodeReads(n, nameView{}, seg)
+			nodeReads(n, nil, seg)
 			continue
 		}
-		nodeReads(n, nameView{}, reads)
+		nodeReads(n, nil, reads)
 	}
 }
 
@@ -1305,8 +1361,8 @@ func readReceiver(n ast.Node) ast.Expression {
 
 // nodeReads accumulates into r the reads of the single node n (not of its
 // children, which ast.Walk visits separately). A node pattern whose variable is
-// in bound reads no node set, only its labels and keys.
-func nodeReads(n ast.Node, bound nameView, r *readSet) {
+// in bound (nil for none) reads no node set, only its labels and keys.
+func nodeReads(n ast.Node, bound func(string) bool, r *readSet) {
 	switch x := n.(type) {
 	case *ast.Property:
 		r.addProp(x.Key)
@@ -1337,12 +1393,10 @@ func nodeReads(n ast.Node, bound nameView, r *readSet) {
 			r.anyProp = true
 		}
 	case *ast.NodePattern:
-		if x.Variable != nil {
-			if bound.has(*x.Variable) {
-				r.addLabels(x.Labels)
-				mapKeyReads(x.Properties, r)
-				return
-			}
+		if x.Variable != nil && bound != nil && bound(*x.Variable) {
+			r.addLabels(x.Labels)
+			mapKeyReads(x.Properties, r)
+			return
 		}
 		r.nodes.add(x.Labels)
 		mapKeyReads(x.Properties, r)
@@ -1383,23 +1437,107 @@ func isVar(e ast.Expression, name string) bool {
 // row already carries).
 func clauseReads(c ast.Node, bound nameView) readSet {
 	var r readSet
-	switch c.(type) {
+	switch x := c.(type) {
 	case *ast.Match, *ast.OptionalMatch, *ast.Merge, *ast.Call, *ast.CallSubquery:
-		collectReads(c, bound, &r)
-	case *ast.With, *ast.Return, *ast.Unwind:
-		for n := range ast.Walk(c) {
-			switch n.(type) {
-			case *ast.PathPattern, *ast.PatternComprehension,
-				*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
-				collectReads(n, bound, &r)
-			}
-		}
+		collectReads(c, bound.has, &r)
+	case *ast.Unwind:
+		patternReads(x.Expr, bound.has, &r)
+	case *ast.With:
+		projectedPatternReads(x.Projection, x.Where, bound.has, &r)
+	case *ast.Return:
+		projectedPatternReads(x.Projection, nil, bound.has, &r)
 	}
 	return r
 }
 
+// projectedPatternReads is [patternReads] for the expressions of proj and the WHERE that
+// follows it. Those above the projection see its columns, and what is below only when it
+// keeps the rows: after DISTINCT or an aggregation another name binds a new variable.
+func projectedPatternReads(proj *ast.Projection, where *ast.Where, bound func(string) bool, r *readSet) {
+	if proj == nil {
+		return
+	}
+	for _, it := range proj.Items {
+		patternReads(it.Expr, bound, r)
+	}
+	column, _ := aboveProjection(proj, bound)
+	keeps := proj.All || !proj.Distinct && !hasAggregate(proj)
+	above := func(name string) bool { return column(name) || keeps && bound(name) }
+	for _, s := range proj.OrderBy {
+		patternReads(s.Expr, above, r)
+	}
+	if where != nil {
+		patternReads(where.Predicate, above, r)
+	}
+	patternReads(proj.Skip, bound, r)
+	patternReads(proj.Limit, bound, r)
+}
+
+// patternReads accumulates into r the reads of the patterns, comprehensions and
+// subqueries in e.
+func patternReads(e ast.Expression, bound func(string) bool, r *readSet) {
+	if e == nil {
+		return
+	}
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.PatternComprehension,
+			*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			collectReads(n, bound, r)
+		}
+	}
+}
+
+// boundIn returns the names of bound that mean the same variable everywhere under n. A
+// CALL subquery sees the variables its importing WITH names and no others, and a later
+// WITH of its body drops those it does not keep: a name used after that is another
+// variable (rmp #3902). An EXISTS, COUNT or COLLECT subquery sees them all.
+func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
+	var other map[string]struct{}
+	for x := range ast.Walk(n) {
+		cs, ok := x.(*ast.CallSubquery)
+		if !ok {
+			continue
+		}
+		for _, b := range ast.QueryBranches(cs.Query) {
+			importing, kept := ast.ImportingWith(b)
+			drop := func(w *ast.With) {
+				if w == importing || w.Projection == nil || w.Projection.All {
+					return
+				}
+				kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool {
+					return !slices.ContainsFunc(w.Projection.Items, func(it *ast.ProjectionItem) bool {
+						return projectionColumnName(it) == name && targetName(it.Expr) == name
+					})
+				})
+			}
+			for _, rc := range b.ReadingClauses {
+				if w, isWith := rc.(*ast.With); isWith {
+					drop(w)
+				}
+			}
+			for _, w := range b.With {
+				drop(w)
+			}
+			for name := range mentionedNames(b) {
+				if !slices.Contains(kept, name) {
+					other = withName(other, name)
+				}
+			}
+		}
+	}
+	if other == nil {
+		return bound
+	}
+	return func(name string) bool {
+		_, isOther := other[name]
+		return !isOther && bound(name)
+	}
+}
+
 // collectReads accumulates every read under n.
-func collectReads(n ast.Node, bound nameView, r *readSet) {
+func collectReads(n ast.Node, bound func(string) bool, r *readSet) {
+	bound = boundIn(n, bound)
 	for x := range ast.Walk(n) {
 		nodeReads(x, bound, r)
 	}
@@ -1409,11 +1547,11 @@ func collectReads(n ast.Node, bound nameView, r *readSet) {
 // after the clauses that bound the variables in bound.
 func clauseWrites(uc ast.UpdatingClause, bound nameView) writeSet {
 	var w writeSet
-	addClauseWrites(uc, bound, &w)
+	addClauseWrites(uc, bound.has, &w)
 	return w
 }
 
-func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
+func addClauseWrites(c ast.Node, bound func(string) bool, w *writeSet) {
 	switch x := c.(type) {
 	case *ast.Create:
 		if x.Pattern != nil {
@@ -1441,16 +1579,16 @@ func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
 		w.deletes = true
 		for _, e := range x.Expressions {
 			w.addTarget(e)
-			addName(&w.removed, targetName(e))
+			w.removed = withName(w.removed, targetName(e))
 		}
 	case *ast.DetachDelete:
 		w.deletes = true
 		for _, e := range x.Expressions {
 			w.addTarget(e)
-			addName(&w.removed, targetName(e))
+			w.removed = withName(w.removed, targetName(e))
 		}
 	case *ast.Foreach:
-		inner := bound.layer().with(x.Var)
+		inner := func(name string) bool { return name == x.Var || bound(name) }
 		var body writeSet
 		for _, b := range x.Body {
 			addClauseWrites(b, inner, &body)
@@ -1466,8 +1604,9 @@ func addClauseWrites(c ast.Node, bound nameView, w *writeSet) {
 // subqueryWrites returns the writes of a CALL subquery body. A variable bound
 // inside the body is conservatively treated as fresh, so a CREATE that
 // re-references it counts as creating a node.
-func subqueryWrites(cs *ast.CallSubquery, bound nameView) writeSet {
+func subqueryWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
 	var w writeSet
+	bound = boundIn(cs, bound)
 	for _, b := range ast.QueryBranches(cs.Query) {
 		for _, rc := range b.ReadingClauses {
 			if inner, ok := rc.(*ast.CallSubquery); ok {
@@ -1484,7 +1623,7 @@ func subqueryWrites(cs *ast.CallSubquery, bound nameView) writeSet {
 
 // addCreatedPath records the entities a CREATE or MERGE path creates: every
 // node pattern not already bound, and every relationship.
-func addCreatedPath(pp *ast.PathPattern, bound nameView, w *writeSet) {
+func addCreatedPath(pp *ast.PathPattern, bound func(string) bool, w *writeSet) {
 	if pp == nil {
 		return
 	}
@@ -1498,9 +1637,9 @@ func addCreatedPath(pp *ast.PathPattern, bound nameView, w *writeSet) {
 		}
 		if np := el.Node; np != nil {
 			if np.Variable != nil {
-				if bound.has(*np.Variable) {
+				if bound(*np.Variable) {
 					if pp.Head.Next != nil {
-						addName(&w.ends, *np.Variable)
+						w.ends = withName(w.ends, *np.Variable)
 					}
 					continue
 				}

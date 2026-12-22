@@ -299,6 +299,7 @@ var profileCorpus = []string{
 	"MATCH (a:P)-[:K]-(b:P) RETURN b.age",
 	"MATCH (a:P)-[:K*1..2]->(b:P) RETURN b.age",
 	"MATCH p = (a:P)-[:K*1..2]->(b:P) RETURN length(p)",
+	"MATCH (a:P)-[r:K]->(b:P) WITH [r] AS rs MATCH (x)-[rs*]-(y) RETURN x.age, y.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b:P) RETURN a.age, b.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b) RETURN a.age, b.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b) RETURN a.age",

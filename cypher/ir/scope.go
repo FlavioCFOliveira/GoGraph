@@ -219,16 +219,17 @@ type planFacts struct {
 	loose, checked nameView
 	// distinct are the variables whose value is another entity on every row
 	// ([planFacts.rowDistinct]); leaf is the variable of the scan at the bottom,
-	// which counts too unless a projection renamed a variable.
+	// which counts too.
 	distinct nameView
 	leaf     string
-	renamed  bool
 	// deletes reports a DELETE anywhere in the plan.
 	deletes bool
-	// nodes are variables in scope known to hold a node, and plain those known to hold
-	// no entity, not even inside a list or a map. A variable in neither, nor in rels,
-	// may hold anything.
-	nodes, plain nameView
+	// nodes are variables in scope known to hold a node, relations those known to hold a
+	// relationship or a list of them, and plain those known to hold no entity, not even
+	// inside a list or a map. A variable in none of them may hold anything. They belong
+	// to the binding: a WITH that gives a name to something else changes them, which
+	// rels, kept by name, does not tell (rmp #3903).
+	nodes, relations, plain nameView
 	// oneRow says that the plan emits at most one row for each run of it.
 	oneRow bool
 }
@@ -279,6 +280,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.checked = f.checked.union(k.checked, f.checked)
 		f.deletes = f.deletes || k.deletes
 		f.nodes = f.nodes.union(k.nodes, f.nodes)
+		f.relations = f.relations.union(k.relations, f.relations)
 		f.plain = f.plain.union(k.plain, f.plain)
 	}
 
@@ -288,7 +290,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.live = f.vars
 		f.rels = projectedRels(f.vars, first.rels)
 		f.loose, f.checked = projectedLoose(p, &first), nameView{}
-		f.nodes, f.plain = projectedKinds(p, &first)
+		f.nodes, f.relations, f.plain = projectedKinds(p, &first)
 	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *Eager, *EntityCheck:
 		// One row out per row in: nothing is added to the child's scope.
 		f.live, f.vars, f.beyond = first.live, first.vars, first.beyond
@@ -329,6 +331,8 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	case *Union, *UnionAll:
 		f.live = withAll(first.live.union(kids[1].live, nameView{}), first.beyond)
 		f.vars = first.vars
+		// The two sides may give one column to values of two kinds.
+		f.nodes, f.relations, f.plain = nameView{}, nameView{}, nameView{}
 	case *Argument:
 		// Reached only for an Argument the translator did not make from a scope
 		// ([translator.argument]): its list is short.
@@ -350,12 +354,18 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 			f.nodes = f.nodes.with(e.NodeVar)
 		case *Expand:
 			f.rels = f.rels.with(e.RelVar)
+			f.relations = f.relations.with(e.RelVar)
 			f.nodes = f.nodes.with(e.ToVar)
 		case *OptionalExpand:
 			f.rels = f.rels.with(e.RelVar)
+			f.relations = f.relations.with(e.RelVar)
 			f.nodes = f.nodes.with(e.ToVar)
 		case *VarLengthExpand:
+			if e.BindsFrom {
+				f.nodes = f.nodes.with(e.FromVar)
+			}
 			f.rels = f.rels.with(e.RelVar)
+			f.relations = f.relations.with(e.RelVar)
 			f.nodes = f.nodes.with(e.ToVar)
 			f.live = f.live.with(e.PathVar)
 		case *Unwind:
@@ -396,12 +406,17 @@ func oneRow(p LogicalPlan, kids []*planFacts) bool {
 }
 
 // projectedKinds returns the columns of a Projection or an EagerAggregation known to hold
-// a node and those known to hold no entity ([planFacts.nodes]).
-func projectedKinds(p LogicalPlan, child *planFacts) (nodes, plain nameView) {
+// a node, those known to hold a relationship, and those known to hold no entity
+// ([planFacts.nodes]).
+func projectedKinds(p LogicalPlan, child *planFacts) (nodes, relations, plain nameView) {
 	add := func(name string, e ast.Expression) {
-		if v, ok := e.(*ast.Variable); ok && child.nodes.has(v.Name) {
+		v, isVar := e.(*ast.Variable)
+		switch {
+		case isVar && child.nodes.has(v.Name):
 			nodes = nodes.with(name)
-		} else if child.holdsNoEntity(e) {
+		case isVar && child.relations.has(v.Name):
+			relations = relations.with(name)
+		case child.holdsNoEntity(e):
 			plain = plain.with(name)
 		}
 	}
@@ -417,7 +432,7 @@ func projectedKinds(p LogicalPlan, child *planFacts) (nodes, plain nameView) {
 			}
 		}
 	}
-	return nodes, plain
+	return nodes, relations, plain
 }
 
 // holdsNoEntity reports whether the value of e over the rows of f is known to hold no
@@ -432,7 +447,7 @@ func (f *planFacts) holdsNoEntity(e ast.Expression) bool {
 	case *ast.Variable:
 		return f.plain.has(n.Name)
 	case *ast.Property:
-		if v, ok := n.Receiver.(*ast.Variable); ok && (f.nodes.has(v.Name) || f.rels.has(v.Name)) {
+		if v, ok := n.Receiver.(*ast.Variable); ok && (f.nodes.has(v.Name) || f.relations.has(v.Name)) {
 			return true
 		}
 		return all(n.Receiver)
@@ -456,7 +471,7 @@ func (f *planFacts) holdsNoEntity(e ast.Expression) bool {
 func (f *planFacts) outerOnly(outer *planFacts) {
 	f.live, f.vars, f.beyond = outer.live, outer.vars, outer.beyond
 	f.loose, f.checked = outer.loose, outer.checked
-	f.nodes, f.plain = outer.nodes, outer.plain
+	f.nodes, f.relations, f.plain = outer.nodes, outer.relations, outer.plain
 }
 
 // withAll returns v extended by names.
@@ -556,7 +571,7 @@ func projectedRels(vars, rels nameView) nameView {
 // deriveRowDistinct sets the row-distinct variables of p: those of the entities it
 // and the operators below create, above any operator that could repeat a row, and
 // the variable of the leaf scan when every operator above it maps one row to at
-// most one without renaming a variable.
+// most one. A projection gives them the names of its columns.
 func deriveRowDistinct(f *planFacts, p LogicalPlan, child *planFacts, kids int) {
 	own := ""
 	switch n := p.(type) {
@@ -565,14 +580,14 @@ func deriveRowDistinct(f *planFacts, p LogicalPlan, child *planFacts, kids int) 
 	case *CreateRelationship:
 		own = n.RelVar
 	case *Projection:
-		f.renamed = child.renamed
-		for _, it := range n.Items {
-			if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != it.Name {
-				f.renamed = true
-			}
+		below := child.rowDistinct()
+		if kids != 1 || below.empty() {
+			return
 		}
-		if kids == 1 {
-			f.distinct, f.leaf = child.distinct, child.leaf
+		for _, it := range n.Items {
+			if v, ok := it.Expr.(*ast.Variable); ok && below.has(v.Name) {
+				f.distinct = f.distinct.with(it.Name)
+			}
 		}
 		return
 	case *Selection, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels,
@@ -593,7 +608,7 @@ func deriveRowDistinct(f *planFacts, p LogicalPlan, child *planFacts, kids int) 
 		return
 	}
 	if kids == 1 {
-		f.distinct, f.leaf, f.renamed = child.distinct, child.leaf, child.renamed
+		f.distinct, f.leaf = child.distinct, child.leaf
 	}
 	f.distinct = f.distinct.with(own)
 }
@@ -601,9 +616,6 @@ func deriveRowDistinct(f *planFacts, p LogicalPlan, child *planFacts, kids int) 
 // rowDistinct returns the variables whose value is a different entity on every row
 // the plan emits.
 func (f *planFacts) rowDistinct() nameView {
-	if f.renamed {
-		return f.distinct
-	}
 	return f.distinct.with(f.leaf)
 }
 
@@ -618,7 +630,7 @@ func (t *translator) argument(outer *planFacts, joined bool, tag uint32) *Argume
 	scope := outer.live
 	a := &Argument{Variables: scope.slice(), Tag: tag}
 	f := &planFacts{live: scope, vars: scope.layer(), loose: outer.loose, checked: outer.checked,
-		nodes: outer.nodes, plain: outer.plain, oneRow: true}
+		nodes: outer.nodes, relations: outer.relations, plain: outer.plain, oneRow: true}
 	if !joined {
 		f.live = scope.layer()
 	}

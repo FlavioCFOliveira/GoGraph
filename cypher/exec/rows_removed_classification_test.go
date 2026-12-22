@@ -124,6 +124,7 @@ var rowsRemovedCensus = map[string]struct {
 	"columnarPagedExpand":   {classReportsRemoved, "embeds *PagedExpand and inherits its counter"},
 	"PagedExpandIntersect":  {classReportsRemoved, "counts the middle-leg relationships whose neighbour does not close the cycle and the legs refused by cyphermorphism (op.reject)"},
 	"PagedVarLengthExpand":  {classSilentRemoved, "GAP: as VarLengthExpand; it counts the relationships it READ, not the ones it rejected"},
+	"PagedRelListWalk":      {classSilentRemoved, "GAP: as PagedVarLengthExpand; a row whose list is no path is dropped uncounted"},
 	"PagedShortestPath":     {classSilentRemoved, "GAP: as ShortestPath"},
 	"PagedAllShortestPaths": {classSilentRemoved, "GAP: as ShortestPath"},
 	"PagedNodeScan":         {classSilentRemoved, "GAP: the all-nodes and one-label forms emit every node they read; the label-conjunction form discards the driving label's candidates that lack another label, uncounted"},

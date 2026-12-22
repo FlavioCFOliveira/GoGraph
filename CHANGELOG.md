@@ -74,8 +74,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 - Of two adjacent updating clauses that can touch the same entity, the first finishes for every row before
   the second starts. They ran row by row, and the last row could undo the second (rmp #3893).
-- A named path of a MERGE with an unnamed node holds the elements of the MERGE, inside a FOREACH too, and
-  an unnamed element no longer disturbs the clauses after the MERGE (rmp #3894, #3895).
+- A named path of a MERGE holds the elements of the MERGE, inside a FOREACH too. It could hold the nodes and
+  relationships of an earlier clause, be null or fail. An unnamed element no longer disturbs the clauses
+  after the MERGE (rmp #3894, #3895, #3901).
+- Clauses are kept apart by what their variables hold, not by name. A CALL subquery, a WITH alias or a
+  comprehension that used a name again could run before an earlier clause had finished for every row
+  (rmp #3902, #3903).
+- A variable-length pattern over a bound list of relationships walks the list. It enumerated every trail
+  and failed with `safety cap exceeded` from 9 parallel relationships on (rmp #3904).
 - `percentileDisc()` returns the chosen element exactly: Integers above 2^53 are no longer rounded,
   and an Integer in a group with Floats stays an Integer (rmp #3784).
 - `lTrim()` and `rTrim()` remove the same Unicode whitespace as `trim()` (rmp #3785).

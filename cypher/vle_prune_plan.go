@@ -134,7 +134,7 @@ func pruneChainTarget(p ir.LogicalPlan) (*ir.VarLengthExpand, bool) {
 		case *ir.CorrelatedApply:
 			p = n.Inner
 		case *ir.VarLengthExpand:
-			if n.PathVar != "" || len(n.ExcludedRelVars) != 0 || n.MinDepth > 1 || n.MinDepth < 0 {
+			if n.PathVar != "" || n.ListVar != "" || len(n.ExcludedRelVars) != 0 || n.MinDepth > 1 || n.MinDepth < 0 {
 				return nil, false
 			}
 			return n, sawProjection

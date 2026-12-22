@@ -96,6 +96,9 @@ func (w *nodeVarWalk) walk(p ir.LogicalPlan) { // one case per binding operator
 		w.bindOther(n.RelVar)
 		w.bindNode(n.ToVar)
 	case *ir.VarLengthExpand:
+		if n.BindsFrom {
+			w.bindNode(n.FromVar)
+		}
 		w.bindOther(n.RelVar)
 		w.bindOther(n.PathVar)
 		w.bindNode(n.ToVar)

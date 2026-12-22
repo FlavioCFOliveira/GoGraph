@@ -413,12 +413,21 @@ type VarLengthExpand struct {
 	// against the current schema; unresolved names are silently dropped
 	// (the variable is not yet bound).
 	ExcludedRelVars []string
+	// ListVar, when non-empty, is the variable of an earlier clause the pattern names
+	// as this hop's relationships (`WITH [r1, r2] AS rs MATCH (a)-[rs*]->(b)`). The
+	// only path the hop can match is the one its list spells, so the list is walked
+	// and no other path is searched (rmp #3904).
+	ListVar string
 	// MinDepth is the minimum number of hops (inclusive, ≥1).
 	MinDepth int
 	// MaxDepth is the maximum number of hops (inclusive). Zero means unbounded.
 	MaxDepth int
 	// Direction is the traversal direction relative to FromVar.
 	Direction Direction
+	// BindsFrom is set, with ListVar only, when nothing binds FromVar below: the ends
+	// of the list's first relationship are the only nodes the walk can start from, and
+	// this node binds FromVar to them.
+	BindsFrom bool
 }
 
 // NewVarLengthExpand creates a VarLengthExpand operator.
@@ -441,7 +450,12 @@ func NewVarLengthExpand(fromVar, relVar string, relTypes []string, dir Direction
 func (v *VarLengthExpand) Children() []LogicalPlan { return []LogicalPlan{v.Child} }
 
 // Vars implements LogicalPlan.
-func (v *VarLengthExpand) Vars() []string { return []string{v.RelVar, v.ToVar} }
+func (v *VarLengthExpand) Vars() []string {
+	if v.BindsFrom {
+		return []string{v.FromVar, v.RelVar, v.ToVar}
+	}
+	return []string{v.RelVar, v.ToVar}
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 

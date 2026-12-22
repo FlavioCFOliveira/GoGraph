@@ -49,7 +49,11 @@ func TestAdjacentUpdates_3893(t *testing.T) {
 	// rows of both statements one order, which some clauses depend on.
 	const order, barrier = " WITH v, r, u ORDER BY v.k, u.k, type(r) ", " WITH v, r, u ORDER BY 1 "
 	accepted := 0
-	for _, source := range []string{"MATCH (v)-[r]->(u)", "MATCH (v)-[r]->() MATCH (u)"} {
+	for _, source := range []string{
+		"MATCH (v)-[r]->(u)", "MATCH (v)-[r]->() MATCH (u)",
+		// Every name held something else before (rmp #3903).
+		"MATCH (r)-[v]->()-->(u), (r)-[u2]->(w) WITH w AS v, v AS r, r AS u",
+	} {
 		for _, first := range updates3893 {
 			t.Run(source+" "+first, func(t *testing.T) {
 				for _, second := range updates3893 {
