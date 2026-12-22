@@ -40,6 +40,13 @@ const (
 	heapSlack = 2 << 20
 )
 
+// streamingCreate creates 600³ nodes one row at a time: no gate lets it finish.
+// Its rows come from UNWIND, not from MATCH (a), (b), (c), the statement the
+// defects were reported on: a MATCH of what the statement creates materialises
+// its rows first (clause-at-a-time evaluation, rmp #3732) and would stop at the
+// Eager cap before it drew an id.
+const streamingCreate = `UNWIND range(1, 600) AS a UNWIND range(1, 600) AS b UNWIND range(1, 600) AS c CREATE ()`
+
 // liveHeap returns the live heap after two full collections, so objects freed
 // by the first (finalizers, sync.Pool victims) are gone too.
 func liveHeap() uint64 {
@@ -102,7 +109,7 @@ func TestCutCartesianCreateLeavesNoMemory_3119(t *testing.T) {
 
 	before := liveHeap()
 	issued := cutUntilIssued(t, g, minIssued, func(ctx context.Context) error {
-		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
+		return runExpectFailure(ctx, t, eng, streamingCreate)
 	})
 	after := liveHeap()
 	assertReleased(t, eng, g, committed, before, after, uint64(heapSlack)+bytesPerIssuedID*issued, issued)
@@ -127,7 +134,7 @@ func TestExplicitTxRollbackLeavesNoMemory_3119(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		res, err := tx.Exec(`MATCH (a), (b), (c) CREATE ()`, nil)
+		res, err := tx.Exec(streamingCreate, nil)
 		if err == nil {
 			err = res.Err()
 			_ = res.Close()

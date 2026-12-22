@@ -681,6 +681,9 @@ func classify(tree ast.Query) class {
 		if len(b.UpdatingClauses) > 0 {
 			c.write = true
 		}
+		if usesChosenID(b) {
+			return class{reason: "the id of a created entity reaches a write: each store chooses its own"}
+		}
 		for _, uc := range b.UpdatingClauses {
 			if why := orderSensitiveWrite(uc); why != "" {
 				return class{reason: why}
@@ -787,6 +790,58 @@ func orderCoversItems(p *ast.Projection) bool {
 		}
 	}
 	return true
+}
+
+// TestClassifyChosenID pins which writes the duel compares: one that stores the
+// id of an entity it creates has no fixed result (rmp #3791).
+func TestClassifyChosenID(t *testing.T) {
+	testfw.Begin(t)
+	for q, want := range map[string]bool{
+		"CREATE (n:L) SET n.p = id(n)":                    false,
+		"CREATE (n:L) WITH id(n) AS i CREATE (:M {p: i})": false,
+		"MERGE (n:L) ON CREATE SET n.p = id(n)":           false,
+		"MATCH (n:L) SET n.p = id(n)":                     true,
+		"CREATE (n:L) SET n.p = 1":                        true,
+	} {
+		tree, err := parser.Parse(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if c := classify(tree); c.ok != want {
+			t.Errorf("%s: compared = %t (%s), want %t", q, c.ok, c.reason, want)
+		}
+	}
+}
+
+// usesChosenID reports whether b creates entities and calls id() or
+// elementId() in an updating clause or a WITH. The id of a created entity is
+// the store's choice, so a write that uses it may leave another state in every
+// store. An id of a matched entity in the same place is set aside too.
+func usesChosenID(b *ast.SingleQuery) bool {
+	creates, callsID := false, false
+	look := func(root ast.Node) {
+		for n := range ast.Walk(root) {
+			if f, ok := n.(*ast.FunctionInvocation); ok && (strings.EqualFold(f.Name, "id") || strings.EqualFold(f.Name, "elementId")) {
+				callsID = true
+			}
+		}
+	}
+	for _, uc := range b.UpdatingClauses {
+		switch uc.(type) {
+		case *ast.Create, *ast.Merge:
+			creates = true
+		}
+		look(uc)
+	}
+	for _, rc := range b.ReadingClauses {
+		if w, ok := rc.(*ast.With); ok {
+			look(w)
+		}
+	}
+	for _, w := range b.With {
+		look(w)
+	}
+	return creates && callsID
 }
 
 // orderSensitiveWrite returns why an updating clause's final state can depend

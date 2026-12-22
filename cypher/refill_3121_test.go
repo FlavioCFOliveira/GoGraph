@@ -70,7 +70,7 @@ func TestRefillAfterLargeRollbackStaysSmall_3121(t *testing.T) {
 
 	before := liveHeap()
 	issued := cutUntilIssued(t, g, refillMinIssued, func(ctx context.Context) error {
-		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
+		return runExpectFailure(ctx, t, eng, streamingCreate)
 	})
 	mustRun3119(t, eng, `UNWIND range(1, $n) AS i CREATE (:R {i: i})`, map[string]any{"n": refillCreates})
 	after := liveHeap()
