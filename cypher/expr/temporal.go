@@ -553,9 +553,13 @@ func formatDuration(d DurationValue) string {
 		// even though the canonical (Seconds, Nanos) representation can
 		// hold the full ±10^9-year range exercised by openCypher's
 		// extreme-duration scenarios.
-		secs := d.Seconds
+		//
+		// The magnitude is unsigned: negating math.MinInt64 seconds in int64
+		// overflows (rmp #3775, as rmp #3770 in graph/lpg/value), while its
+		// uint64 magnitude, 2^63, is exact.
+		secs := uint64(d.Seconds)
 		nanos := int64(d.Nanos)
-		negative := secs < 0 || (secs == 0 && nanos < 0)
+		negative := d.Seconds < 0 || (d.Seconds == 0 && nanos < 0)
 		if negative {
 			// Form the magnitude on the seconds axis and re-borrow nanos
 			// so the residual nanos stays in [0, 1e9). Canonical input
@@ -581,17 +585,17 @@ func formatDuration(d DurationValue) string {
 		}
 		if hours != 0 {
 			b.WriteString(sign)
-			b.WriteString(strconv.FormatInt(hours, 10))
+			b.WriteString(strconv.FormatUint(hours, 10))
 			b.WriteByte('H')
 		}
 		if minutes != 0 {
 			b.WriteString(sign)
-			b.WriteString(strconv.FormatInt(minutes, 10))
+			b.WriteString(strconv.FormatUint(minutes, 10))
 			b.WriteByte('M')
 		}
 		if sWhole != 0 || sFrac != 0 || (hours == 0 && minutes == 0) {
 			b.WriteString(sign)
-			b.WriteString(strconv.FormatInt(sWhole, 10))
+			b.WriteString(strconv.FormatUint(sWhole, 10))
 			if sFrac != 0 {
 				fracStr := fmt.Sprintf(".%09d", sFrac)
 				fracStr = strings.TrimRight(fracStr, "0")
