@@ -150,8 +150,9 @@ fewest iterations.
   tasks and decide. Every fix carries a regression test that fails on the old
   behaviour.
 * **Wrong data comes first.** A defect that returns wrong data — missing, extra, or
-  incorrect rows or values, with or without an error — has the highest priority: its
-  task gets priority 9 and severity 9, and it is fixed before any other open work.
+  incorrect rows or values, with or without an error — has the highest priority and
+  the highest severity: its task gets priority 9 and severity 9, and it is fixed
+  before any other open work.
 * **Production standard.** Every change is production-grade, never a prototype.
 
 ### Testing
