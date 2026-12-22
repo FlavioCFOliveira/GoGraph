@@ -180,8 +180,9 @@ func writeCounter(run func(string, map[string]expr.Value) (*cypher.Result, error
 // between the read and the write.
 type rmwFunc func(ctx context.Context, sess *cypher.Session, rec *recorder, client int, key string, pause func()) (regOp, bool, error)
 
-// rmwInTransaction is the correct client: BEGIN, read, write read+1, COMMIT.
-// A serialization conflict is the engine refusing a lost update; the operation
+// rmwInTransaction is the correct client: BEGIN, read, write read+1, COMMIT,
+// and its return is recorded once the commit is visible to every session
+// (awaitOwnCommit). A serialization conflict is the engine refusing a lost update; the operation
 // then committed nothing and is left out of the history.
 func rmwInTransaction(ctx context.Context, sess *cypher.Session, rec *recorder, client int, key string, pause func()) (regOp, bool, error) {
 	call := rec.tick()
@@ -209,8 +210,43 @@ func rmwInTransaction(ctx context.Context, sess *cypher.Session, rec *recorder, 
 	if err := tx.Commit(); err != nil {
 		return refused(err)
 	}
+	if err := awaitOwnCommit(ctx, sess); err != nil {
+		return regOp{}, false, err
+	}
 	return regOp{Client: client, Value: isolationtest.RegisterTxn{Key: key, Reads: true, Read: v, Writes: true, Write: v + 1},
 		Call: call, Return: rec.tick()}, true, nil
+}
+
+// awaitOwnCommit returns once the session's last commit is visible to every
+// new snapshot, by running a read-only statement through the session, which
+// first waits for the visible frontier to reach the session's floor
+// (cypher.Session.Run).
+//
+// A commit is acknowledged before it is visible to OTHER sessions: the
+// frontier is contiguous, so it stays below a commit while an earlier commit
+// timestamp is in flight. Within one session every operation observes the
+// session's own commits; across sessions only snapshot isolation is promised
+// (graph/lpg/session.go "The guarantee, stated"; docs/isolation-design.md
+// "Read-your-own-writes across transactions"). A history that dated the
+// increment's return at its acknowledgement would therefore demand real-time
+// visibility across sessions, which the engine does not promise: rmp #3750
+// measured 16 of 40 runs where one client's autocommit read, called after
+// another client's commit returned, read the value before it — a read the
+// contract allows. Dating the return at the visibility point keeps every
+// anomaly the contract excludes (a lost update, a read of a value no visible
+// commit wrote, a read older than a commit already visible) in the check.
+func awaitOwnCommit(ctx context.Context, sess *cypher.Session) error {
+	res, err := sess.Run(ctx, "RETURN 1", nil)
+	if err != nil {
+		return err
+	}
+	for res.Next() {
+	}
+	err = res.Err()
+	if cerr := res.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // rmwLostUpdateMutant is the SEEDED LOST-UPDATE MUTANT: the same increment
