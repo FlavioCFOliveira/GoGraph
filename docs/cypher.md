@@ -514,6 +514,12 @@ rows before emitting any output. The number of distinct groups is bounded by
 - `duration.between(a, b)` counts the whole months from `a`, then the days from the shifted date, in
   both directions. `duration.between`, `inMonths`, `inDays` and `inSeconds` return null for a null
   argument and raise a type error for any other non-temporal one.
+- `duration.between` of two DateTimes counts months and days on the calendar of the first value's
+  zone; the remainder is elapsed time. `a + duration.between(a, b)` is `b`.
+- Adding or subtracting months keeps the day of the month, or takes the last day of a shorter month:
+  `date('2018-01-31') + duration('P1M')` is `2018-02-28`.
+- `percentileDisc()` and `percentileCont()` rank NaN above every number, as `ORDER BY`, `min()` and
+  `max()` do.
 - `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
   Maps equal up to Integer or Float representation share one position.
 
@@ -652,6 +658,7 @@ Expressions evaluated before the clause see the graph as it was before any row w
 After it, `id()` of a deleted node still answers; reading its properties or labels raises
 `EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
 relationship.
+`properties()`, `keys()` and `labels()` of a deleted entity raise the same error.
 
 `type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
 by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties

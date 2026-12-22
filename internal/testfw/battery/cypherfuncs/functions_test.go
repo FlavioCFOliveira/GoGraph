@@ -1194,9 +1194,11 @@ func anyDate(r *rand.Rand) expr.DateValue {
 }
 
 // TestDurationBetweenInverse pins rmp #3786: first + duration.between(first,
-// second) = second, for dates and local datetimes, in both orders, with every
-// component of the interval's sign. Half of the pairs lie within a quarter of
-// each other, where the month ends decide.
+// second) = second, for dates, local datetimes and datetimes, in both orders. The
+// addition is GoGraph's own (rmp #3794) and, for the first two, java.time's as
+// well. Every component has the interval's sign, except across a change of offset.
+// Half of the pairs lie within a quarter of each other, where the month ends
+// decide.
 func TestDurationBetweenInverse(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
@@ -1226,7 +1228,7 @@ func TestDurationBetweenInverse(t *testing.T) {
 	check := func(a, b expr.DateValue) {
 		t.Helper()
 		d := between(a, b)
-		if got := dateOf(plus(dateTime(a), d)); got != b || !sign(dateTime(b).Compare(dateTime(a)), d) {
+		if got := expr.AddDurationToDate(a, d); got != b || dateOf(plus(dateTime(a), d)) != b || !sign(dateTime(b).Compare(dateTime(a)), d) {
 			t.Errorf("duration.between(%v, %v) = %v; first + result = %v", a, b, d, got)
 		}
 	}
@@ -1234,6 +1236,16 @@ func TestDurationBetweenInverse(t *testing.T) {
 	check(expr.DateValue{Year: 2018, Month: 1, Day: 31}, expr.DateValue{Year: 2018, Month: 3, Day: 1})
 	if got, want := between(expr.DateValue{Year: 2018, Month: 3, Day: 11}, expr.DateValue{Year: 2016, Month: 6, Day: 24}), expr.NewDuration(-20, -17, 0, 0); got != want {
 		t.Errorf("duration.between(2018-03-11, 2016-06-24) = %v, want %v (Neo4j)", got, want)
+	}
+	zones := []*time.Location{time.UTC, time.FixedZone("", 5*3600), time.FixedZone("", -9*3600-1800)}
+	named := []string{"Europe/Lisbon", "America/New_York", "Australia/Sydney"}
+	zones = slices.Grow(zones, len(named))
+	for _, name := range named {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			t.Fatalf("load %s: %v (ZONEINFO)", name, err)
+		}
+		zones = append(zones, loc)
 	}
 	for range testfw.AtLeast(r, 1000) {
 		a, b := anyDate(r), anyDate(r)
@@ -1247,7 +1259,21 @@ func TestDurationBetweenInverse(t *testing.T) {
 		y := expr.NewLocalDateTime(b.Year, b.Month, b.Day, r.IntN(24), r.IntN(60), r.IntN(60), r.IntN(1_000_000_000))
 		for _, p := range [][2]expr.LocalDateTimeValue{{x, y}, {y, x}} {
 			d := between(p[0], p[1])
-			if got := plus(p[0].T, d); !got.Equal(p[1].T) || !sign(p[1].T.Compare(p[0].T), d) {
+			if got := expr.AddDurationToLocalDateTime(p[0], d).T; !got.Equal(p[1].T) || !plus(p[0].T, d).Equal(p[1].T) || !sign(p[1].T.Compare(p[0].T), d) {
+				t.Errorf("duration.between(%v, %v) = %v; first + result = %v", p[0], p[1], d, got)
+			}
+		}
+
+		// DateTimes in the same or different zones, daylight-saving ones
+		// included: the result is counted in the zone of the first (rmp #3795).
+		zoned := func(l expr.LocalDateTimeValue) expr.DateTimeValue {
+			t := l.T
+			return expr.DateTimeValue{T: time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), testfw.Pick(r, zones))}
+		}
+		zx, zy := zoned(x), zoned(y)
+		for _, p := range [][2]expr.DateTimeValue{{zx, zy}, {zy, zx}} {
+			d := between(p[0], p[1])
+			if got := expr.AddDurationToDateTime(p[0], d); !got.T.Equal(p[1].T) {
 				t.Errorf("duration.between(%v, %v) = %v; first + result = %v", p[0], p[1], d, got)
 			}
 		}

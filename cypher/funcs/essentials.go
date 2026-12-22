@@ -272,7 +272,7 @@ func fnLabels(args []expr.Value) (expr.Value, error) {
 	if nv.Deleted {
 		// openCypher 9 §3.5.8: accessing the label set of a node deleted
 		// in the same statement is EntityNotFound: DeletedEntityAccess.
-		return nil, &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read labels of deleted node"}
+		return nil, deletedAccessError("labels", "node")
 	}
 	result := make(expr.ListValue, len(nv.Labels))
 	for i, l := range nv.Labels {
@@ -390,6 +390,13 @@ func fnRelationships(args []expr.Value) (expr.Value, error) {
 // Map / collection accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
+// deletedAccessError is the error of reading what of an entity its statement has
+// deleted: EntityNotFound: DeletedEntityAccess, as for a property read (TCK
+// Return2 [15] to [17]).
+func deletedAccessError(what, entity string) error {
+	return &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read " + what + " of deleted " + entity}
+}
+
 // fnKeys returns the property keys of a map, node or relationship in ascending
 // byte order, so every evaluation over one value gives the same list (openCypher
 // 9 leaves the order open).
@@ -405,8 +412,14 @@ func fnKeys(args []expr.Value) (expr.Value, error) {
 	case expr.MapValue:
 		m = v
 	case expr.NodeValue:
+		if v.Deleted {
+			return nil, deletedAccessError("keys", "node")
+		}
 		m = v.Properties
 	case expr.RelationshipValue:
+		if v.Deleted {
+			return nil, deletedAccessError("keys", "relationship")
+		}
 		m = v.Properties
 	default:
 		return nil, &TypeError{Function: "keys", ArgIndex: 0, Got: args[0].Kind(), Want: "Map, Node, or Relationship"}
@@ -434,11 +447,17 @@ func fnProperties(args []expr.Value) (expr.Value, error) {
 	case expr.MapValue:
 		return v, nil
 	case expr.NodeValue:
+		if v.Deleted {
+			return nil, deletedAccessError("properties", "node")
+		}
 		if v.Properties == nil {
 			return expr.MapValue{}, nil
 		}
 		return v.Properties, nil
 	case expr.RelationshipValue:
+		if v.Deleted {
+			return nil, deletedAccessError("properties", "relationship")
+		}
 		if v.Properties == nil {
 			return expr.MapValue{}, nil
 		}

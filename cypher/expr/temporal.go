@@ -1465,29 +1465,39 @@ func negateDurationChecked(d DurationValue) (DurationValue, bool) {
 }
 
 // addMonthsDaysChecked applies the month and day components of a duration to
-// t on its wall clock, in that order, as [time.Time.AddDate] does. Each step
-// must land in the supported year range: the months-to-years carry is
+// t on its wall clock, in that order. A day the resulting month does not have
+// becomes the last day of that month before the days are added (CIP2015-08-06
+// date-time: "non-existing dates are truncated to the nearest existing date").
+// Each step must land in the supported year range: the months-to-years carry is
 // computed in checked integer arithmetic before t is touched, and the day
-// shift is bounded so that time.Time cannot wrap.
+// shift is bounded so that time.Time cannot wrap. With both components zero t is
+// returned as it is, so an ambiguous wall clock keeps its offset.
 func addMonthsDaysChecked(t time.Time, months, days int64) (time.Time, bool) {
+	if months == 0 && days == 0 {
+		return t, true
+	}
+	year, month, day := t.Date()
 	if months != 0 {
-		base := int64(t.Year())*12 + int64(t.Month()) - 1
+		base := int64(year)*12 + int64(month) - 1
 		if months > 0 && base > math.MaxInt64-months || months < 0 && base < math.MinInt64-months {
 			return t, false
 		}
-		total := base + months
-		year := total / 12
-		if total%12 < 0 {
-			year--
+		y, m := (base+months)/12, (base+months)%12
+		if m < 0 {
+			y, m = y-1, m+12
 		}
-		if !temporalYearInRange(year) {
+		if !temporalYearInRange(y) {
 			return t, false
 		}
+		year, month = int(y), time.Month(m+1)
+		// Day 0 of the following month is the last day of this one.
+		day = min(day, time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day())
 	}
 	if days < -maxTemporalDayShift || days > maxTemporalDayShift {
 		return t, false
 	}
-	t = t.AddDate(0, int(months), int(days))
+	h, mn, s := t.Clock()
+	t = time.Date(year, month, day+int(days), h, mn, s, t.Nanosecond(), t.Location())
 	return t, temporalYearInRange(int64(t.Year()))
 }
 
@@ -1782,14 +1792,8 @@ func calendarDateDiff(from, to DateValue) (months, days int64) {
 	case months < 0 && to.Day > from.Day:
 		months++
 	}
-	m := int64(from.Year)*12 + int64(from.Month) - 1 + months
-	year, month := m/12, m%12
-	if month < 0 {
-		year, month = year-1, month+12
-	}
-	// Day 0 of the following month is the last day of the shifted one.
-	last := time.Date(int(year), time.Month(month+2), 0, 0, 0, 0, 0, time.UTC)
-	shifted := last.AddDate(0, 0, min(from.Day-last.Day(), 0))
+	// Both dates are in the supported year range and shifted lies between them.
+	shifted, _ := addMonthsDaysChecked(from.ToTime(), months, 0)
 	return months, (to.ToTime().Unix() - shifted.Unix()) / 86_400
 }
 
@@ -1801,37 +1805,35 @@ func SubLocalDateTimes(a, b LocalDateTimeValue) DurationValue {
 	return calendarDateTimeDiff(a.T, b.T)
 }
 
-// SubDateTimes returns a-b as a duration with the same calendar-based
-// decomposition as SubLocalDateTimes, but anchored on the absolute
-// instant (both sides shifted to UTC before the calendar walk). Per
-// openCypher, the duration between two DateTime values is independent
-// of their local zones — what matters is the elapsed time on the
-// global timeline. Without the UTC shift, the wall-clock-anchored
-// diff drifts by the zone offset (e.g. 2014-07-21T21:40+0200 to
-// 2015-07-21T21:40+0100 would report P11M instead of P1Y).
+// SubDateTimes returns a-b as a duration with the same decomposition as
+// SubLocalDateTimes, on the calendar of b's zone: a is first moved to that zone,
+// so the months and days are the ones a reader of b counts, whatever the zone
+// offsets. The time part is elapsed time, so it includes a change of offset
+// between the two instants (TCK Temporal10 [1]: PT6H from 23:00+02:00 to
+// 04:00+01:00 the next morning).
+//
+// b plus the result is a ([AddDurationToDateTime]).
 func SubDateTimes(a, b DateTimeValue) DurationValue {
-	return calendarDateTimeDiff(a.T.UTC(), b.T.UTC())
+	return calendarDateTimeDiff(a.T.In(b.T.Location()), b.T)
 }
 
-// calendarDateTimeDiff computes a-b as (months, days, seconds, nanos) on the
-// wall clocks of a and b, every component zero or of the interval's sign: the
-// date part of [calendarDateDiff], once a time-of-day remainder that runs against
-// the interval has borrowed a day.
+// calendarDateTimeDiff computes a-b as (months, days, seconds, nanos), a and b in
+// one location: the date part of [calendarDateDiff], once a time of day that runs
+// against the interval has given up a day, then the time elapsed from b shifted by
+// that date part to a.
 func calendarDateTimeDiff(a, b time.Time) DurationValue {
-	const (
-		nsPerSec = int64(1_000_000_000)
-		nsPerDay = 86_400 * nsPerSec
-	)
-	tod := wallNanosOfDay(a) - wallNanosOfDay(b)
 	from, to := DateFromTime(b), DateFromTime(a)
-	switch {
-	case tod < 0 && a.After(b):
-		to, tod = DateFromTime(a.AddDate(0, 0, -1)), tod+nsPerDay
-	case tod > 0 && a.Before(b):
-		to, tod = DateFromTime(a.AddDate(0, 0, 1)), tod-nsPerDay
+	tod := wallNanosOfDay(a) - wallNanosOfDay(b)
+	switch day := to.ToTime().Compare(from.ToTime()); {
+	case day > 0 && tod < 0:
+		to = DateFromTime(to.ToTime().AddDate(0, 0, -1))
+	case day < 0 && tod > 0:
+		to = DateFromTime(to.ToTime().AddDate(0, 0, 1))
 	}
 	months, days := calendarDateDiff(from, to)
-	return NewDuration(months, days, tod/nsPerSec, int32(tod%nsPerSec))
+	// The shifted date lies between two dates of the supported range.
+	shifted, _ := addMonthsDaysChecked(b, months, days)
+	return NewDuration(months, days, a.Unix()-shifted.Unix(), int32(a.Nanosecond()-shifted.Nanosecond()))
 }
 
 // wallNanosOfDay returns the nanoseconds since midnight on t's wall clock.

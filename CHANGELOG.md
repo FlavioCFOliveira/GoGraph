@@ -25,6 +25,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `keys()` returns the keys in ascending byte order (rmp #3788).
 - `ORDER BY` on maps orders by size, then by the smallest key that differs, instead of by hash
   (rmp #3787).
+- `properties()` and `keys()` of a node or relationship deleted earlier in the statement raise
+  `EntityNotFound: DeletedEntityAccess` instead of returning its content or an empty value
+  (rmp #3797).
 
 ### Removed
 
@@ -45,6 +48,23 @@ and the project follows [Semantic Versioning](https://semver.org/).
   string or another type of the pattern, and `startNode()` and `endNode()` return its stored ends.
   Reading a property of a relationship removed by `DETACH DELETE` raises
   `EntityNotFound: DeletedEntityAccess` instead of returning null (rmp #3793).
+- Adding or subtracting a duration with months takes the last day of a shorter month instead of
+  running into the next one: `date('2018-01-31') + duration('P1M')` is `2018-02-28`, not
+  `2018-03-03`. The same holds for LocalDateTime and DateTime (rmp #3794).
+- Adding a duration without months or days to a DateTime no longer moves it by an hour when its local
+  time occurs twice at the end of daylight saving (rmp #3794).
+- `duration.between()`, `duration.inMonths()` and the subtraction of two DateTimes count months and
+  days in the zone of the first value instead of in UTC: from `2018-03-01T00:30+05:00` to
+  `2018-04-01T00:30+05:00` is `P1M`, not `P1M3D` (rmp #3795).
+- `percentileDisc()` and `percentileCont()` rank NaN above every number instead of below
+  (rmp #3796).
+- `search/centrality`: `Betweenness`, `WeightedBetweenness` and their context, parallel and store
+  forms returned NaN, or a finite score that was too low, without an error when the number of
+  shortest paths between two nodes exceeded the largest float64. They now return the correct
+  scores. Results that involved no such count are bit-identical (rmp #3799).
+- `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms panicked on a
+  graph with edges and no weight column; the parallel forms panicked in a library goroutine, which
+  ended the host process. They now return `ErrNonPositiveWeight` (rmp #3798).
 
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
 

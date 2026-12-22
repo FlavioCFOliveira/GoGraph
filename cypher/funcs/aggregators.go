@@ -610,7 +610,7 @@ func (a *PercentileContAgg) Result() expr.Value {
 	if len(a.values) == 0 {
 		return expr.Null
 	}
-	sort.Float64s(a.values)
+	sortNumbers(a.values)
 	p := clamp01(a.p)
 	n := len(a.values)
 	if n == 1 {
@@ -709,23 +709,14 @@ func (a *PercentileDiscAgg) Result() expr.Value {
 		return expr.Null
 	}
 	slices.Sort(a.ints)
-	slices.Sort(a.floats)
+	sortNumbers(a.floats)
 	return a.element(clampIndex(int(math.Ceil(clamp01(a.p)*float64(n)))-1, n))
 }
 
 // element returns the element of rank k (from 0) in the merge of the sorted
-// slices, comparing an Integer with a Float exactly ([expr.Compare]). A NaN ranks
-// before every number, where [slices.Sort] puts it.
+// slices, comparing an Integer with a Float exactly ([expr.Compare]).
 func (a *PercentileDiscAgg) element(k int) expr.Value {
 	ints, floats := a.ints, a.floats
-	nans := 0
-	for nans < len(floats) && math.IsNaN(floats[nans]) {
-		nans++
-	}
-	if k < nans {
-		return expr.FloatValue(floats[k])
-	}
-	k, floats = k-nans, floats[nans:]
 	// The k elements before the wanted one are i integers and k-i floats: i is
 	// the least count whose next integer is not below the last of those floats.
 	lo, hi := max(0, k-len(floats)), min(k, len(ints))
@@ -743,6 +734,23 @@ func (a *PercentileDiscAgg) element(k int) expr.Value {
 // ─────────────────────────────────────────────────────────────────────────────
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+// sortNumbers sorts fs in the order of [expr.Compare]: NaN after every number
+// (CIP2016-06-14), where [slices.Sort] puts it first.
+func sortNumbers(fs []float64) {
+	slices.Sort(fs)
+	nans := 0
+	for nans < len(fs) && math.IsNaN(fs[nans]) {
+		nans++
+	}
+	if nans == 0 {
+		return
+	}
+	n := copy(fs, fs[nans:])
+	for i := n; i < len(fs); i++ {
+		fs[i] = math.NaN()
+	}
+}
 
 // toFloat64 extracts a float64 from an IntegerValue or FloatValue. Returns
 // (0, false) for NULLs and all other types.

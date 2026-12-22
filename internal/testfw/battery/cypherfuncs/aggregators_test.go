@@ -211,9 +211,7 @@ func naivePercentile(vals []expr.Value, p float64, cont bool) aggOutcome {
 	if len(ns) == 0 {
 		return aggOutcome{v: expr.Null}
 	}
-	if hasNaN(ns) {
-		return aggOutcome{}
-	}
+	// NaN ranks after every number (cyphergen.Order; rmp #3796).
 	slices.SortStableFunc(ns, func(a, b expr.Value) int {
 		return cyphergen.Order(cyphergen.FromEngine(a), cyphergen.FromEngine(b))
 	})
