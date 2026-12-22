@@ -204,8 +204,8 @@ func naiveStdDev(vals []expr.Value, sample bool) aggOutcome {
 }
 
 // naivePercentile sorts the numeric values; percentileCont interpolates
-// linearly at p·(n−1), percentileDisc picks the value at ⌊p·(n−1)⌋ (cypher/funcs
-// godoc; TCK Aggregation6 [1]/[2]).
+// linearly at p·(n−1), percentileDisc picks the value at ⌈p·n⌉−1 (TCK
+// Aggregation6 [1]/[2]).
 func naivePercentile(vals []expr.Value, p float64, cont bool) aggOutcome {
 	ns := nums(vals)
 	if len(ns) == 0 {
@@ -220,8 +220,7 @@ func naivePercentile(vals []expr.Value, p float64, cont bool) aggOutcome {
 	if !cont {
 		// Neo4j 2025.12.1 PercentileFunction.computePercentileDisc: index
 		// ⌊p·n⌋, minus one when p·n is a non-zero integer (= ⌈p·n⌉−1), the
-		// last value for p = 1. GoGraph's code computes the same; its godoc's
-		// ⌊p·(n−1)⌋ is wrong (rmp #3784).
+		// last value for p = 1.
 		n := len(ns)
 		idx := n - 1
 		if p != 1 && n != 1 {
@@ -245,25 +244,6 @@ func naivePercentile(vals []expr.Value, p float64, cont bool) aggOutcome {
 		v = a
 	}
 	return aggOutcome{v: expr.FloatValue(v), tol: 1e-12 * math.Max(1, math.Max(math.Abs(a), math.Abs(b)))}
-}
-
-// discDeparture matches the groups on which percentileDisc departs from
-// returning the chosen element exactly (rmp #3784): an integer
-// beyond 2^53, or integers mixed with floats.
-func discDeparture(vals []expr.Value) bool {
-	ints, floats := false, false
-	for _, v := range vals {
-		switch x := v.(type) {
-		case expr.IntegerValue:
-			ints = true
-			if x > 1<<53 || x < -(1<<53) {
-				return true
-			}
-		case expr.FloatValue:
-			floats = true
-		}
-	}
-	return ints && floats
 }
 
 func runAgg(f funcs.AggregatorFactory, vals []expr.Value) (expr.Value, error) {
@@ -325,22 +305,22 @@ func TestAggregators(t *testing.T) {
 		{expr.IntegerValue(math.MaxInt64)}, {expr.IntegerValue(math.MinInt64)},
 		{expr.IntegerValue(math.MinInt64), expr.IntegerValue(math.MaxInt64)},
 		{expr.IntegerValue(math.MaxInt64), expr.IntegerValue(1)},
+		// An Integer no float64 holds, alone and among Floats, and an Integer
+		// next to a Float it is not equal to (rmp #3784).
+		{expr.IntegerValue(2990878854280362149)},
+		{expr.FloatValue(-1000), expr.IntegerValue(-7667715083939895001), expr.FloatValue(-1000)},
+		{expr.IntegerValue(5), expr.FloatValue(5.5)}, {expr.FloatValue(4.5), expr.IntegerValue(5)},
 	}
 	for _, a := range aggs {
 		t.Run(a.name, func(t *testing.T) {
 			testfw.Begin(t)
 			compared := 0
-			var awaiting [][]expr.Value
 			for i := range groups + len(edges) {
 				var vals []expr.Value
 				if i < len(edges) {
 					vals = edges[i]
 				} else {
 					vals = genGroup(r, a.numeric)
-				}
-				if a.name == "percentileDisc" && discDeparture(vals) {
-					awaiting = append(awaiting, vals)
-					continue
 				}
 				want := a.naive(vals)
 				got, err := runAgg(a.f, vals)
@@ -364,6 +344,9 @@ func TestAggregators(t *testing.T) {
 				switch {
 				case want.equiv:
 					ok = cyphergen.EquivKey(cyphergen.FromEngine(want.v)) == cyphergen.EquivKey(cyphergen.FromEngine(got))
+					// The result is an element of the group, in its own
+					// representation (rmp #3784).
+					ok = ok && (expr.IsNull(got) || slices.ContainsFunc(vals, func(v expr.Value) bool { return render(v) == render(got) }))
 				case want.tol > 0:
 					g, isF := got.(expr.FloatValue)
 					w := float64(want.v.(expr.FloatValue))
@@ -379,21 +362,6 @@ func TestAggregators(t *testing.T) {
 			}
 			if compared == 0 {
 				t.Fatalf("%s: no group compared", a.name)
-			}
-			if len(awaiting) > 0 {
-				t.Run("awaits", func(t *testing.T) {
-					testfw.AwaitsFix(t, "rmp #3784")
-					for _, vals := range awaiting {
-						want := a.naive(vals)
-						got, err := runAgg(a.f, vals)
-						if err != nil || want.v == nil {
-							continue
-						}
-						if render(got) != render(want.v) {
-							t.Errorf("%s over %s = %s, want the element %s", a.name, render(expr.ListValue(vals)), render(got), render(want.v))
-						}
-					}
-				})
 			}
 		})
 	}

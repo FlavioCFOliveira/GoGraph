@@ -48,6 +48,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -646,13 +647,16 @@ func (a *PercentileContAgg) Result() expr.Value {
 //
 // Returns NULL if no non-NULL values were accumulated.
 //
+// The result is the chosen element itself: an Integer stays an exact Integer,
+// whatever else the group holds. Integers and Floats are kept in one slice each,
+// 8 bytes per value.
+//
 // PercentileDiscAgg is NOT safe for concurrent use.
 type PercentileDiscAgg struct {
-	values    []float64
-	p         float64
-	budget    maxItems
-	allInt    bool
-	hasValues bool
+	ints   []int64
+	floats []float64
+	p      float64
+	budget maxItems
 }
 
 // NewPercentileDiscAgg returns an AggregatorFactory for PercentileDiscAgg with
@@ -675,9 +679,7 @@ func NewPercentileDiscAggN(p float64, limit int) AggregatorFactory {
 
 // Init resets the accumulated values.
 func (a *PercentileDiscAgg) Init() {
-	a.values = a.values[:0]
-	a.allInt = true
-	a.hasValues = false
+	a.ints, a.floats = a.ints[:0], a.floats[:0]
 }
 
 // Step appends v to the list, skipping NULLs and non-numerics. It returns
@@ -686,46 +688,56 @@ func (a *PercentileDiscAgg) Init() {
 func (a *PercentileDiscAgg) Step(v expr.Value) error {
 	switch n := v.(type) {
 	case expr.IntegerValue:
-		if a.budget.exceeded(len(a.values)) {
+		if a.budget.exceeded(len(a.ints) + len(a.floats)) {
 			return ErrCollectItemsExceeded
 		}
-		a.values = append(a.values, float64(int64(n)))
-		a.hasValues = true
+		a.ints = append(a.ints, int64(n))
 	case expr.FloatValue:
-		if a.budget.exceeded(len(a.values)) {
+		if a.budget.exceeded(len(a.ints) + len(a.floats)) {
 			return ErrCollectItemsExceeded
 		}
-		a.values = append(a.values, float64(n))
-		a.allInt = false
-		a.hasValues = true
+		a.floats = append(a.floats, float64(n))
 	}
 	return nil
 }
 
-// Result sorts the values and picks the element at the floor of p*(n-1).
-// Returns NULL if the list is empty. When every input was IntegerValue,
-// the result is also IntegerValue (PERCENTILE_DISC preserves the
-// representation of the chosen element).
+// Result sorts the n values and returns the element at index ⌈p·n⌉−1, clamped to
+// [0, n−1]. Returns NULL if the list is empty.
 func (a *PercentileDiscAgg) Result() expr.Value {
-	if !a.hasValues {
+	n := len(a.ints) + len(a.floats)
+	if n == 0 {
 		return expr.Null
 	}
-	sort.Float64s(a.values)
-	p := clamp01(a.p)
-	n := len(a.values)
-	// Index: ceil(p * n) - 1, clamped to [0, n-1].
-	idx := int(math.Ceil(p*float64(n))) - 1
-	if idx < 0 {
-		idx = 0
+	slices.Sort(a.ints)
+	slices.Sort(a.floats)
+	return a.element(clampIndex(int(math.Ceil(clamp01(a.p)*float64(n)))-1, n))
+}
+
+// element returns the element of rank k (from 0) in the merge of the sorted
+// slices, comparing an Integer with a Float exactly ([expr.Compare]). A NaN ranks
+// before every number, where [slices.Sort] puts it.
+func (a *PercentileDiscAgg) element(k int) expr.Value {
+	ints, floats := a.ints, a.floats
+	nans := 0
+	for nans < len(floats) && math.IsNaN(floats[nans]) {
+		nans++
 	}
-	if idx >= n {
-		idx = n - 1
+	if k < nans {
+		return expr.FloatValue(floats[k])
 	}
-	v := a.values[idx]
-	if a.allInt {
-		return expr.IntegerValue(int64(v))
+	k, floats = k-nans, floats[nans:]
+	// The k elements before the wanted one are i integers and k-i floats: i is
+	// the least count whose next integer is not below the last of those floats.
+	lo, hi := max(0, k-len(floats)), min(k, len(ints))
+	i := lo + sort.Search(hi-lo, func(d int) bool {
+		return expr.Compare(expr.IntegerValue(ints[lo+d]), expr.FloatValue(floats[k-lo-d-1])) >= 0
+	})
+	j := k - i
+	if j == len(floats) || i < len(ints) &&
+		expr.Compare(expr.IntegerValue(ints[i]), expr.FloatValue(floats[j])) <= 0 {
+		return expr.IntegerValue(ints[i])
 	}
-	return expr.FloatValue(v)
+	return expr.FloatValue(floats[j])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

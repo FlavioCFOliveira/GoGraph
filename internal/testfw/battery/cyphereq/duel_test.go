@@ -670,12 +670,6 @@ type class struct {
 // independently of the plan.
 func classify(tree ast.Query) class {
 	c := class{ok: true}
-	for n := range ast.Walk(tree) {
-		if f, ok := n.(*ast.FunctionInvocation); ok && strings.EqualFold(f.Name, "keys") {
-			// keys() order varies between evaluations (rmp #3788).
-			return class{reason: "keys(): order varies between evaluations"}
-		}
-	}
 	branches := ast.QueryBranches(tree)
 	for _, b := range branches {
 		if len(b.UpdatingClauses) > 0 {

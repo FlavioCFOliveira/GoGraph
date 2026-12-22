@@ -569,9 +569,10 @@ func putPlainScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) bool {
 
 // pagedRelValue is the paged buildRelationshipValueFromRow for relationship
 // relID: endpoints and type from the record (D6b), so no orientation has to be
-// recovered from a slot. A relationship absent at the snapshot yields the
-// value the old engine yields for one whose endpoints do not resolve: the
-// row's endpoints, the declared type and no property.
+// recovered from a slot. One the statement deleted keeps its endpoints and
+// type and is marked Deleted (rmp #3793). Any other relationship absent at the
+// snapshot yields the value the old engine yields for one whose endpoints do not
+// resolve: the row's endpoints, the declared type and no property.
 func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredType string, use *nodeScalarUse) expr.RelationshipValue {
 	r := pagedReader(ps)
 	rv, ok, err := r.rel(relID, relPropMode(use), nil)
@@ -579,10 +580,15 @@ func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredTy
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		ok = false
 	}
-	if !ok {
-		return expr.RelationshipValue{ID: relID, StartID: rowSrc, EndID: rowDst, Type: declaredType}
+	if ok {
+		return rv
 	}
-	return rv
+	if err == nil {
+		if rv, ok = r.deletedRel(relID); ok {
+			return rv
+		}
+	}
+	return expr.RelationshipValue{ID: relID, StartID: rowSrc, EndID: rowDst, Type: declaredType}
 }
 
 // pagedNodeResolver is the paged [expr.NodeResolver] of lazy node values.

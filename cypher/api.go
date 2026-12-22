@@ -9163,8 +9163,14 @@ func exprVarRefsAll(es []ast.Expression, refs map[string]struct{}) bool {
 // accepted, as on the read path ([pickEdgeType]). When the triplet does not
 // resolve, the value still carries the handle and the declared type, so it
 // stays a relationship: refused as a property value, never stored as an
-// integer.
+// integer. A relationship the statement deleted keeps its type and stored
+// endpoints (rmp #3793).
 func relValueFromMutator(row exec.Row, info *edgeVarInfo, mutator exec.GraphMutator, handle expr.IntegerValue) expr.Value {
+	if d, isReader := mutator.(exec.DeletedRelReader); isReader && handle >= 0 {
+		if rv, gone := d.DeletedRel(uint64(handle)); gone {
+			return rv
+		}
+	}
 	rv, types, ok := exec.RelationshipValueFromCols(mutator, exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol}, row)
 	if !ok {
 		return expr.RelationshipValue{ID: uint64(handle), Type: info.edgeType}
@@ -16507,7 +16513,8 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 	// Paged engine (task 3452): the hop carries the relationship-record id
 	// (D6b); its record gives the stored endpoints, type and properties, so
 	// reversed and the by-handle probes are not needed. A relationship absent
-	// at the snapshot keeps the traversal-order value above.
+	// at the snapshot keeps the traversal-order value above, unless the
+	// statement deleted it (rmp #3793).
 	r := pagedReader(ps)
 	pv, ok, err := r.rel(fwdPos, propsAll, nil)
 	if err != nil {
@@ -16515,7 +16522,9 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 		return rel
 	}
 	if !ok {
-		return rel
+		if pv, ok = r.deletedRel(fwdPos); !ok {
+			return rel
+		}
 	}
 	if pv.Type == "" {
 		pv.Type = declaredType

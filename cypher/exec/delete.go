@@ -112,6 +112,15 @@ type TargetEvalFn func(row Row) (expr.Value, error)
 // without misinterpreting the id as a node id.
 type RelEndpointFn func(row Row) (uint64, uint64, bool)
 
+// DeletedRelReader is an optional capability of a [GraphMutator]: the value of a
+// relationship its statement has deleted.
+type DeletedRelReader interface {
+	// DeletedRel returns the identity, stored endpoints and type of the
+	// relationship id, marked Deleted, when the statement has deleted it; ok is
+	// false otherwise.
+	DeletedRel(id uint64) (rv expr.RelationshipValue, ok bool)
+}
+
 // DeleteNode deletes an already-bound node (labels + properties stripped) from
 // the graph, provided it has no incident relationships.
 //
@@ -393,9 +402,19 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 						if intVal >= 0 {
 							handle = uint64(intVal)
 						}
-						relType, props := removeBoundRelationship(op.mutator, srcKey, dstKey, handle, true)
+						// Another row, or another item of the clause, may have
+						// removed the relationship already: its type and stored
+						// endpoints then come from the statement's own record of
+						// it (rmp #3793).
+						d, isReader := op.mutator.(DeletedRelReader)
+						relType, props := removeBoundRelationship(op.mutator, srcKey, dstKey, handle, !isReader)
 						if relType != "" {
 							snapRel.Type = relType
+						}
+						if isReader {
+							if gone, ok := d.DeletedRel(handle); ok {
+								snapRel = gone
+							}
 						}
 						snapRel.Properties = props
 					}

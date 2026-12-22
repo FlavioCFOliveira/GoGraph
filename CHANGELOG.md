@@ -6,10 +6,45 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
+  statement deleted (rmp #3793).
+
+### Changed
+
+- `ceil()`, `floor()` and `round()` of an Integer return a Float, as openCypher 9 specifies.
+  `LIMIT ceil(2)` is therefore refused; write `LIMIT toInteger(ceil(2))` (rmp #3785).
+- `sign()` of a Float returns the Integer -1, 0 or 1 instead of a Float; `sign(0.0)` is 0, not 1.0,
+  and `sign(NaN)` is 0 (rmp #3785).
+- `left()`, `right()` and `substring()` raise an error for a null length or start instead of
+  returning null. `substring()` also checks the length when the start is past the end of the string
+  (rmp #3785).
+- `duration.between()`, `duration.inMonths()`, `duration.inDays()` and `duration.inSeconds()` raise a
+  type error for a non-temporal argument instead of returning null (rmp #3786).
+- `keys()` returns the keys in ascending byte order (rmp #3788).
+- `ORDER BY` on maps orders by size, then by the smallest key that differs, instead of by hash
+  (rmp #3787).
+
 ### Removed
 
 - **Breaking:** `bolt/server.NextBookmark`. No server used it since each `Server` numbers its own
   bookmarks (rmp #3772, #3774); it kept a process-wide counter.
+
+### Fixed
+
+- `percentileDisc()` returns the chosen element exactly: Integers above 2^53 are no longer rounded,
+  and an Integer in a group with Floats stays an Integer (rmp #3784).
+- `lTrim()` and `rTrim()` remove the same Unicode whitespace as `trim()` (rmp #3785).
+- `duration.between()` and the subtraction of two temporal values count the days from the shifted
+  first date: `2018-03-11` to `2016-06-24` is `P-1Y-8M-17D`, not `P-1Y-8M-15D`, and `2018-01-31` to
+  `2018-03-01` is `P1M1D`, not `P1M-2D` (rmp #3786).
+- Maps that differ only in Integer or Float representation compare as equal in ordering (rmp #3787).
+- One map always renders its entries in the same order (rmp #3788).
+- `type()` of a relationship deleted earlier in the statement returns its type instead of an empty
+  string or another type of the pattern, and `startNode()` and `endNode()` return its stored ends.
+  Reading a property of a relationship removed by `DETACH DELETE` raises
+  `EntityNotFound: DeletedEntityAccess` instead of returning null (rmp #3793).
 
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
 

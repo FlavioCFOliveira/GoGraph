@@ -1125,10 +1125,20 @@ func TestFn_DurationBetween_NullSecond(t *testing.T) {
 	}
 }
 
-func TestFn_DurationBetween_NonTemporalReturnsNull(t *testing.T) {
-	v := mustCall(t, "duration.between", expr.IntegerValue(1), expr.IntegerValue(2))
-	if !expr.IsNull(v) {
-		t.Errorf("duration.between(int, int) = %v, want Null", v)
+func TestFn_Duration_NonTemporalIsTypeError(t *testing.T) {
+	day := expr.NewDate(2024, 1, 1)
+	for _, fn := range []string{"duration.between", "duration.inMonths", "duration.inDays", "duration.inSeconds"} {
+		for i, args := range [][]expr.Value{{expr.IntegerValue(1), day}, {day, expr.NewDuration(1, 0, 0, 0)}} {
+			_, err := call(t, fn, args...)
+			var te *funcs.TypeError
+			if !errors.As(err, &te) {
+				t.Errorf("%s%v error = %v (%T), want *funcs.TypeError", fn, args, err, err)
+				continue
+			}
+			if te.Function != fn || te.ArgIndex != i {
+				t.Errorf("%s%v names argument %d of %s, want argument %d", fn, args, te.ArgIndex, te.Function, i)
+			}
+		}
 	}
 }
 

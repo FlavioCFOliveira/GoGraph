@@ -3,7 +3,9 @@ package cypherfuncs_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -52,10 +54,8 @@ func TestCompareTotalOrder(t *testing.T) {
 
 // TestEquivalenceContracts checks that expr.Equivalent agrees with
 // expr.Compare (equivalent values have the same position under orderability,
-// CIP2016-06-14) and that the hashes keep their documented contracts:
-// HashRowEquivalent is equal for equivalent rows (grouping and DISTINCT would
-// otherwise split equal rows), HashRow is equal for rows whose elements are
-// pairwise equal.
+// CIP2016-06-14) and that HashRowEquivalent is equal for equivalent rows
+// (grouping and DISTINCT would otherwise split equal rows).
 func TestEquivalenceContracts(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
@@ -73,11 +73,6 @@ func TestEquivalenceContracts(t *testing.T) {
 		expr.Null)
 	for range n {
 		a, b := vals[r.IntN(len(vals))], vals[r.IntN(len(vals))]
-		_, am := a.(expr.MapValue)
-		_, bm := b.(expr.MapValue)
-		if am && bm {
-			continue // rmp #3787, TestMapCompareEquivalence
-		}
 		eq := expr.Equivalent(a, b)
 		if eq != expr.Equivalent(b, a) {
 			t.Fatalf("Equivalent is not symmetric on %s, %s", render(a), render(b))
@@ -92,12 +87,12 @@ func TestEquivalenceContracts(t *testing.T) {
 	}
 }
 
-// TestHashRowEqualityContract checks expr.HashRow's documented contract:
-// rows whose elements are pairwise equal hash equally. It fails for 1 and 1.0
-// (rmp #3787) and runs under AwaitsFix until fixed.
+// TestHashRowEqualityContract checks the documented contract of the two row
+// hashes (rmp #3787): HashRow is equal for rows whose elements are pairwise of the
+// same type and value, and does not follow equality (1 and 1.0 hash apart);
+// HashRowEquivalent is equal for rows whose elements are pairwise equal.
 func TestHashRowEqualityContract(t *testing.T) {
 	env := testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3787")
 	r := env.Rand()
 	vals := make([]expr.Value, 0, 69)
 	vals = append(vals, expr.IntegerValue(1), expr.FloatValue(1), expr.FloatValue(0), expr.FloatValue(math.Copysign(0, -1)), expr.StringValue("a"))
@@ -107,10 +102,16 @@ func TestHashRowEqualityContract(t *testing.T) {
 	for _, a := range vals {
 		for _, b := range vals {
 			ra, rb := []expr.Value{a, expr.IntegerValue(7)}, []expr.Value{b, expr.IntegerValue(7)}
-			if expr.IsTruthy(a.Equal(b)) && expr.HashRow(ra) != expr.HashRow(rb) {
-				t.Fatalf("HashRow differs for equal rows [%s] and [%s]", render(a), render(b))
+			if render(a) == render(b) && expr.HashRow(ra) != expr.HashRow(rb) {
+				t.Fatalf("HashRow differs for the same row [%s] and [%s]", render(a), render(b))
+			}
+			if expr.IsTruthy(a.Equal(b)) && expr.HashRowEquivalent(ra) != expr.HashRowEquivalent(rb) {
+				t.Fatalf("HashRowEquivalent differs for equal rows [%s] and [%s]", render(a), render(b))
 			}
 		}
+	}
+	if expr.HashRow([]expr.Value{expr.IntegerValue(1)}) == expr.HashRow([]expr.Value{expr.FloatValue(1)}) {
+		t.Error("HashRow([1]) = HashRow([1.0]): its godoc says they hash apart")
 	}
 }
 
@@ -197,12 +198,44 @@ func TestEntityIntegerEquivalence(t *testing.T) {
 }
 
 // TestMapCompareEquivalence requires equivalent maps to compare equal
-// (CIP2016-06-14: equivalence and orderability are aligned).
+// (CIP2016-06-14: equivalence and orderability are aligned), whatever the
+// representation of their numbers, and maps that differ in one entry to compare
+// apart, with opposite signs from the two sides (rmp #3787).
 func TestMapCompareEquivalence(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3787")
-	a, b := expr.MapValue{"a": expr.IntegerValue(2)}, expr.MapValue{"a": expr.FloatValue(2)}
-	if expr.Equivalent(a, b) && expr.Compare(a, b) != 0 {
-		t.Errorf("Equivalent(%s, %s) = true but Compare = %d", render(a), render(b), expr.Compare(a, b))
+	env := testfw.Begin(t)
+	r := env.Rand()
+	check := func(a, b expr.MapValue, equivalent bool) {
+		t.Helper()
+		if got := expr.Equivalent(a, b); got != equivalent {
+			t.Fatalf("Equivalent(%s, %s) = %v, want %v", render(a), render(b), got, equivalent)
+		}
+		ab, ba := expr.Compare(a, b), expr.Compare(b, a)
+		if (ab == 0) != equivalent || ab != -ba {
+			t.Fatalf("Compare(%s, %s) = %d, reverse %d; equivalent %v", render(a), render(b), ab, ba, equivalent)
+		}
+	}
+	check(expr.MapValue{"a": expr.IntegerValue(2)}, expr.MapValue{"a": expr.FloatValue(2)}, true)
+	check(expr.MapValue{"a": expr.Null}, expr.MapValue{"a": expr.Null}, true)
+	check(expr.MapValue{"a": expr.Null}, expr.MapValue{"b": expr.Null}, false)
+	for range testfw.AtLeast(r, 200) {
+		a, b := expr.MapValue{}, expr.MapValue{}
+		for range 1 + r.IntN(5) {
+			k := genString(r)
+			if r.IntN(2) == 0 {
+				i := r.IntN(200) - 100
+				a[k], b[k] = expr.IntegerValue(i), expr.FloatValue(i)
+			} else {
+				a[k] = genValue(r, 1)
+				b[k] = a[k]
+			}
+		}
+		check(a, b, true)
+		k := testfw.Pick(r, slices.Sorted(maps.Keys(b)))
+		delete(b, k)
+		check(a, b, false)
+		b[k+"'"] = a[k]
+		if _, clash := a[k+"'"]; !clash {
+			check(a, b, false)
+		}
 	}
 }

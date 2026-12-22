@@ -24,7 +24,7 @@
 //   - expr: Compare is a total order on random values of every kind
 //     (antisymmetric, transitive, NaN and null placed as openCypher orders
 //     them), Equivalent agrees with Compare, and HashRow and
-//     HashRowEquivalent keep their documented equality contracts.
+//     HashRowEquivalent keep their documented contracts.
 //   - procs: db.labels, db.relationshipTypes, db.propertyKeys, db.indexes,
 //     db.constraints, db.schema.visualization and db.stats.refresh against a
 //     catalogue model after random data and DDL.

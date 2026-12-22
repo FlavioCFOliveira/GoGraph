@@ -3,25 +3,27 @@ package expr
 // hash.go — row-level hashing helpers for the Cypher executor.
 //
 // HashRow produces a single uint64 fingerprint for a Row (slice of Values) by
-// combining each element's Hash() using a polynomial rolling hash. It is used
-// by the Distinct and EagerAggregation operators to form map keys without
-// allocating a composite key string.
+// combining each element's Hash() using a polynomial rolling hash. Hash() depends
+// on the representation of a value, so HashRow does not serve DISTINCT, grouping
+// or a join: those use [HashRowEquivalent], which agrees with [Equivalent].
 //
-// Collision probability follows birthday paradox at 64-bit width; operators
-// that rely on HashRow must still perform an element-wise equality check before
-// declaring two rows equal.
+// Collision probability follows birthday paradox at 64-bit width; a caller must
+// still perform an element-wise check before declaring two rows the same.
 //
 // # Concurrency
 //
 // HashRow is pure and safe for concurrent use.
 
 // HashRow returns a uint64 hash that represents the ordered sequence of values
-// in row. Two rows whose elements are pairwise equal (per openCypher equality
-// semantics) will have the same hash. The inverse is not guaranteed — callers
-// must verify equality after a hash match.
+// in row, folding each element's [Value.Hash]. Two rows whose elements are pairwise
+// of the same type and the same value have the same hash; the inverse is not
+// guaranteed.
 //
-// NULL values contribute their own hash (0) to the mix; they participate in
-// grouping but never compare equal to any value including another NULL.
+// It does NOT follow openCypher equality or equivalence: 1 and 1.0 are equal but
+// hash apart, and so do rows holding them. Use [HashRowEquivalent] to bucket rows
+// for [Equivalent].
+//
+// NULL contributes its own hash (0).
 func HashRow(row []Value) uint64 {
 	const (
 		offset uint64 = 14695981039346656037

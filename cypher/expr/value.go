@@ -32,7 +32,9 @@ package expr
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -388,24 +390,21 @@ type MapValue map[string]Value
 // Kind implements [Value].
 func (v MapValue) Kind() Kind { return KindMap }
 
-// String returns the Cypher map literal representation.
+// String returns the Cypher map literal representation, keys in ascending byte
+// order.
 func (v MapValue) String() string {
 	if len(v) == 0 {
 		return "{}"
 	}
-	// Deterministic output: iterate keys in insertion order is not guaranteed,
-	// but for diagnostics the output is acceptable.
 	b := make([]byte, 0, 2+len(v)*16)
 	b = append(b, '{')
-	first := true
-	for k, val := range v {
-		if !first {
+	for i, k := range slices.Sorted(maps.Keys(v)) {
+		if i > 0 {
 			b = append(b, ',', ' ')
 		}
-		first = false
 		b = append(b, k...)
 		b = append(b, ':', ' ')
-		b = append(b, val.String()...)
+		b = append(b, v[k].String()...)
 	}
 	b = append(b, '}')
 	return string(b)
@@ -1394,8 +1393,7 @@ func compareSameKind(k Kind, a, b Value) int {
 	case KindPath:
 		return comparePath(a.(PathValue), b.(PathValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindMap:
-		// Maps have no total natural order; use hash as a stable tiebreaker.
-		return cmpUint64(a.Hash(), b.Hash())
+		return compareMap(a.(MapValue), b.(MapValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindDate:
 		da, db := a.(DateValue), b.(DateValue) //nolint:forcetypeassert // kind pre-checked
 		if c := cmpInt64(int64(da.Year), int64(db.Year)); c != 0 {
@@ -1477,6 +1475,40 @@ func compareList(al, bl ListValue) int {
 		return 1
 	}
 	return 0
+}
+
+// compareMap orders two maps: the one with fewer entries first, then, at the
+// smallest key where they differ, the one that has that key, or the order of its
+// two values. That is the element-wise comparison of the entries sorted by key,
+// without sorting them. It returns 0 exactly when the maps are [Equivalent]
+// (CIP2016-06-14: equivalent values share one position in the order).
+func compareMap(am, bm MapValue) int {
+	if len(am) != len(bm) {
+		return cmpInt64(int64(len(am)), int64(len(bm)))
+	}
+	var at string // the smallest key found to differ, when c != 0
+	c := 0
+	for k, av := range am {
+		if c != 0 && k >= at {
+			continue
+		}
+		d := -1
+		if bv, ok := bm[k]; ok {
+			d = Compare(av, bv)
+		}
+		if d != 0 {
+			at, c = k, d
+		}
+	}
+	for k := range bm {
+		if c != 0 && k >= at {
+			continue
+		}
+		if _, ok := am[k]; !ok {
+			at, c = k, 1
+		}
+	}
+	return c
 }
 
 // comparePath compares two PathValues by node count, then element-wise by ID.

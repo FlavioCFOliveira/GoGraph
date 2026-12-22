@@ -26,8 +26,10 @@ package funcs
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -388,6 +390,9 @@ func fnRelationships(args []expr.Value) (expr.Value, error) {
 // Map / collection accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
+// fnKeys returns the property keys of a map, node or relationship in ascending
+// byte order, so every evaluation over one value gives the same list (openCypher
+// 9 leaves the order open).
 func fnKeys(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("keys", args, 1); err != nil {
 		return nil, err
@@ -395,34 +400,27 @@ func fnKeys(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
+	var m expr.MapValue
 	switch v := args[0].(type) {
 	case expr.MapValue:
-		result := make(expr.ListValue, 0, len(v))
-		for k := range v {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v
 	case expr.NodeValue:
-		if v.Properties == nil {
-			return expr.ListValue{}, nil
-		}
-		result := make(expr.ListValue, 0, len(v.Properties))
-		for k := range v.Properties {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v.Properties
 	case expr.RelationshipValue:
-		if v.Properties == nil {
-			return expr.ListValue{}, nil
-		}
-		result := make(expr.ListValue, 0, len(v.Properties))
-		for k := range v.Properties {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v.Properties
 	default:
 		return nil, &TypeError{Function: "keys", ArgIndex: 0, Got: args[0].Kind(), Want: "Map, Node, or Relationship"}
 	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	result := make(expr.ListValue, len(names))
+	for i, k := range names {
+		result[i] = expr.StringValue(k)
+	}
+	return result, nil
 }
 
 func fnProperties(args []expr.Value) (expr.Value, error) {
@@ -844,57 +842,6 @@ func fnAbs(args []expr.Value) (expr.Value, error) {
 	}
 }
 
-func fnCeil(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("ceil", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Ceil(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "ceil", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
-func fnFloor(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("floor", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Floor(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "floor", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
-func fnRound(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("round", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Round(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "round", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
 func fnSqrt(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("sqrt", args, 1); err != nil {
 		return nil, err
@@ -932,7 +879,15 @@ func fnSign(args []expr.Value) (expr.Value, error) {
 		}
 		return expr.IntegerValue(0), nil
 	case expr.FloatValue:
-		return expr.FloatValue(math.Copysign(1, float64(v))), nil
+		// An Integer for a Float too (openCypher 9, sign()). NaN has no sign
+		// and gives 0.
+		switch {
+		case v < 0:
+			return expr.IntegerValue(-1), nil
+		case v > 0:
+			return expr.IntegerValue(1), nil
+		}
+		return expr.IntegerValue(0), nil
 	default:
 		return nil, &TypeError{Function: "sign", ArgIndex: 0, Got: args[0].Kind(), Want: "Integer or Float"}
 	}
@@ -967,7 +922,7 @@ func fnLTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "ltrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimLeft(string(sv), " \t\n\r")), nil
+	return expr.StringValue(strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnRTrim(args []expr.Value) (expr.Value, error) {
@@ -981,7 +936,7 @@ func fnRTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "rtrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimRight(string(sv), " \t\n\r")), nil
+	return expr.StringValue(strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnToUpper(args []expr.Value) (expr.Value, error) {
@@ -1012,12 +967,14 @@ func fnToLower(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(strings.ToLower(string(sv))), nil
 }
 
-// fnSubstring extracts a substring: substring(string, start) or substring(string, start, length).
+// fnSubstring extracts a substring: substring(string, start) or
+// substring(string, start, length). A null string gives null; a null or negative
+// start or length is an error, wherever start falls (openCypher 9, substring()).
 func fnSubstring(args []expr.Value) (expr.Value, error) {
 	if err := requireArityRange("substring", args, 2, 3); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)
@@ -1036,13 +993,7 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 		// query, below) — only a negative start is an error.
 		return nil, &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: substring: negative start index %d", start)}
 	}
-	if start > len(runes) {
-		return expr.StringValue(""), nil
-	}
 	if len(args) == 3 {
-		if expr.IsNull(args[2]) {
-			return expr.Null, nil
-		}
 		lenV, ok := args[2].(expr.IntegerValue)
 		if !ok {
 			return nil, &TypeError{Function: "substring", ArgIndex: 2, Got: args[2].Kind(), Want: "Integer"}
@@ -1050,6 +1001,9 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 		length := int(int64(lenV))
 		if length < 0 {
 			return nil, &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: substring: negative length %d", length)}
+		}
+		if start > len(runes) {
+			return expr.StringValue(""), nil
 		}
 		// Compute the end bound overflow-safely. start ∈ [0, len(runes)] and
 		// length ≥ 0 at this point, so len(runes)-start ≥ 0 cannot underflow.
@@ -1066,6 +1020,9 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 			end = start + length
 		}
 		return expr.StringValue(string(runes[start:end])), nil
+	}
+	if start > len(runes) {
+		return expr.StringValue(""), nil
 	}
 	return expr.StringValue(string(runes[start:])), nil
 }
@@ -1156,11 +1113,13 @@ func fnSplit(args []expr.Value) (expr.Value, error) {
 	return result, nil
 }
 
+// fnLeft returns the leftmost characters of a string. A null string gives null; a
+// null or negative length is an error (openCypher 9, left()).
 func fnLeft(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("left", args, 2); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)
@@ -1182,11 +1141,13 @@ func fnLeft(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(string(runes[:n])), nil
 }
 
+// fnRight returns the rightmost characters of a string, under the rules of
+// [fnLeft].
 func fnRight(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("right", args, 2); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)

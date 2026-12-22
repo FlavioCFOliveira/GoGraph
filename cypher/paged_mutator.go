@@ -76,6 +76,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -216,6 +217,10 @@ type pagedStmtSource struct {
 	tx    *paged.Tx[string, float64]
 	mu    sync.Mutex
 	dirty atomic.Bool
+	// startCID and ownRels serve the relationships the statement deleted
+	// ([pagedStmtSource.deletedRel]).
+	startCID uint32
+	ownRels  map[uint64]expr.RelationshipValue // guarded by mu
 }
 
 // exec.PagedSource contract.
@@ -225,6 +230,7 @@ var _ exec.PagedSource = (*pagedStmtSource)(nil)
 func (s *pagedStmtSource) init(tx *paged.Tx[string, float64]) {
 	s.v, s.tx = tx.View(), tx
 	s.dirty.Store(false)
+	s.startCID, s.ownRels = tx.CID(), nil
 }
 
 // wrote records that the statement wrote since the last snapshot it handed
@@ -1395,6 +1401,12 @@ func (a *pagedMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID
 
 // deleteRel deletes relationship id; one already gone is left alone.
 func (a *pagedMutatorAdapter) deleteRel(id uint64) {
+	if a.counters.RelationshipsCreated > 0 {
+		if err := a.src.keepOwnRel(a.ctx, id); err != nil {
+			a.fail(err)
+			return
+		}
+	}
 	if err := a.tx.DeleteRel(a.ctx, id); err != nil {
 		if errors.Is(err, paged.ErrRelNotFound) {
 			return

@@ -501,6 +501,22 @@ rows before emitting any output. The number of distinct groups is bounded by
 
 ---
 
+### Function results
+
+- `ceil()`, `floor()` and `round()` return a Float, also for an Integer argument. Use
+  `toInteger(ceil(x))` where an Integer is required, as in `LIMIT`.
+- `sign()` returns the Integer -1, 0 or 1 for Integers and Floats; `sign(NaN)` is 0.
+- `left()`, `right()` and `substring()` return null for a null string. A null or negative length or
+  start is an error, as openCypher 9 requires; Neo4j returns null for a null one.
+- `trim()`, `lTrim()` and `rTrim()` remove Unicode whitespace.
+- `keys()` returns the keys in ascending byte order.
+- `percentileDisc()` returns the chosen element unchanged: an Integer stays an exact Integer.
+- `duration.between(a, b)` counts the whole months from `a`, then the days from the shifted date, in
+  both directions. `duration.between`, `inMonths`, `inDays` and `inSeconds` return null for a null
+  argument and raise a type error for any other non-temporal one.
+- `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
+  Maps equal up to Integer or Float representation share one position.
+
 ## Writing data
 
 Write queries must be executed through `Engine.RunInTx` (or via an explicit
@@ -636,6 +652,11 @@ Expressions evaluated before the clause see the graph as it was before any row w
 After it, `id()` of a deleted node still answers; reading its properties or labels raises
 `EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
 relationship.
+
+`type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
+by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties
+raises the same error. A relationship deleted by a committed batch of `CALL { … } IN TRANSACTIONS`
+is not covered: its `type()` is an empty string in the outer query.
 
 ### FOREACH
 

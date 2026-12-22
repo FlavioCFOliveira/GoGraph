@@ -1247,11 +1247,17 @@ func errDurationOverflow(component string) error {
 //   - A time-only input paired with a date-bearing input subtracts the
 //     time-of-day component; the date component is dropped.
 //
-// NULL on either side propagates to NULL.
+// NULL on either side propagates to NULL; any other non-temporal argument is a
+// [*TypeError].
 func fnDurationBetween(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("duration.between", args, 2); err != nil {
 		return nil, err
 	}
+	return durationBetween("duration.between", args)
+}
+
+// durationBetween is [fnDurationBetween] on two arguments, for the function fn.
+func durationBetween(fn string, args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
 		return expr.Null, nil
 	}
@@ -1264,7 +1270,17 @@ func fnDurationBetween(args []expr.Value) (expr.Value, error) {
 	if d, ok := durationBetweenTimeOnly(args[0], args[1]); ok {
 		return d, nil
 	}
-	return expr.Null, nil
+	return nil, nonTemporalError(fn, args)
+}
+
+// nonTemporalError reports the first of the two arguments of fn that is not a
+// temporal instant. The caller has found that at least one is not.
+func nonTemporalError(fn string, args []expr.Value) error {
+	i := 0
+	if _, ok := timeOfDayNanos(args[0], false); ok {
+		i = 1
+	}
+	return &TypeError{Function: fn, ArgIndex: i, Got: args[i].Kind(), Want: "Date, Time, LocalTime, DateTime, or LocalDateTime"}
 }
 
 // durationBetweenSameKind handles the original same-kind cases: two
@@ -1448,7 +1464,7 @@ func fnDurationInMonths(args []expr.Value) (expr.Value, error) {
 		}
 		return expr.NewDuration(d.Months, 0, 0, 0), nil
 	case 2:
-		between, err := fnDurationBetween(args)
+		between, err := durationBetween("duration.inMonths", args)
 		if err != nil {
 			return nil, err
 		}
@@ -1487,7 +1503,7 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		}
 		secs, _, ok := elapsedSecsAndNanos(args[0], args[1])
 		if !ok {
-			return expr.Null, nil
+			return nil, nonTemporalError("duration.inDays", args)
 		}
 		return expr.NewDuration(0, secs/86_400, 0, 0), nil
 	default:
@@ -1518,7 +1534,7 @@ func fnDurationInSeconds(args []expr.Value) (expr.Value, error) {
 		}
 		secs, nanos, ok := elapsedSecsAndNanos(args[0], args[1])
 		if !ok {
-			return expr.Null, nil
+			return nil, nonTemporalError("duration.inSeconds", args)
 		}
 		return expr.NewDuration(0, 0, secs, nanos), nil
 	default:

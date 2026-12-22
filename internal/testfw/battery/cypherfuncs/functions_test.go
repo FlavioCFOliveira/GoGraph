@@ -3,6 +3,7 @@ package cypherfuncs_test
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"reflect"
@@ -119,11 +120,6 @@ func specFloat(f func(float64) float64) func(r *rand.Rand) []fcase {
 			return fcase{args: args(x), want: expr.FloatValue(f(v))}
 		})
 	}
-}
-
-func isInt(args []expr.Value) bool {
-	_, ok := args[0].(expr.IntegerValue)
-	return ok
 }
 
 // isSpace is openCypher's "whitespace" for trim, lTrim and rTrim: the same
@@ -571,19 +567,16 @@ func addMath(t map[string]fnRow) {
 		})
 		return append(out, fcase{args: ints(math.MinInt64), wantErr: true})
 	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}}
-	specRounding := []known{{ref: "rmp #3785 (ceil/floor/round of an Integer)", match: isInt}}
-	t["ceil"] = fnRow{cases: specFloat(math.Ceil), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}, known: specRounding}
-	t["floor"] = fnRow{cases: specFloat(math.Floor), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}, known: specRounding}
-	t["round"] = fnRow{cases: specFloat(math.Round), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}, known: specRounding}
+	t["ceil"] = fnRow{cases: specFloat(math.Ceil), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}}
+	t["floor"] = fnRow{cases: specFloat(math.Floor), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}}
+	t["round"] = fnRow{cases: specFloat(math.Round), nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}}
 	t["sqrt"] = mathUnary(math.Sqrt, 0)
 	t["sign"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
 			x := genNumber(r)
-			if math.IsNaN(toF(x)) {
-				x = expr.FloatValue(0)
-			}
 			// openCypher 9: "0 if the number is 0, -1 for any negative
 			// number, and 1 for any positive number. Returns: An Integer."
+			// NaN is none of them; GoGraph and Neo4j give 0.
 			f := toF(x)
 			var s int64
 			switch {
@@ -594,10 +587,7 @@ func addMath(t map[string]fnRow) {
 			}
 			return fcase{args: args(x), want: expr.IntegerValue(s)}
 		})
-	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}, known: []known{{
-		ref:   "rmp #3785 (sign of a Float)",
-		match: func(a []expr.Value) bool { _, f := a[0].(expr.FloatValue); return f },
-	}}}
+	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.StringValue("1")}}}
 	t["exp"] = mathUnary(math.Exp, 0)
 	t["log"] = mathUnary(math.Log, 0)
 	t["log10"] = mathUnary(math.Log10, 0)
@@ -633,16 +623,6 @@ func addStrings(t map[string]fnRow) {
 	t["trim"] = strRow(func(s string) string { return strings.TrimFunc(s, isSpace) })
 	t["ltrim"] = strRow(func(s string) string { return strings.TrimLeftFunc(s, isSpace) })
 	t["rtrim"] = strRow(func(s string) string { return strings.TrimRightFunc(s, isSpace) })
-	asciiSpace := func(a []expr.Value) bool {
-		sv, ok := a[0].(expr.StringValue)
-		if !ok {
-			return false
-		}
-		s := string(sv)
-		return strings.TrimFunc(s, isSpace) != strings.Trim(s, " \t\n\r")
-	}
-	t["ltrim"] = withKnown(ptr(t["ltrim"]), known{ref: "rmp #3785 (lTrim/rTrim whitespace)", match: asciiSpace})
-	t["rtrim"] = withKnown(ptr(t["rtrim"]), known{ref: "rmp #3785 (lTrim/rTrim whitespace)", match: asciiSpace})
 	t["toupper"] = strRow(strings.ToUpper)
 	t["tolower"] = strRow(strings.ToLower)
 	t["substring"] = fnRow{cases: func(r *rand.Rand) []fcase {
@@ -665,9 +645,12 @@ func addStrings(t map[string]fnRow) {
 		return append(out,
 			fcase{args: args(expr.StringValue("abc"), expr.Null), wantErr: true},
 			fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(0), expr.Null), wantErr: true},
-			fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(0), expr.IntegerValue(-1)), wantErr: true})
-	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(0)}, {expr.StringValue("a"), expr.StringValue("0")}},
-		known: []known{{ref: "rmp #3785 (null start or length)", match: nullAfterFirst}}}
+			fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(0), expr.IntegerValue(-1)), wantErr: true},
+			// The rule holds for a start past the end as well.
+			fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(5), expr.Null), wantErr: true},
+			fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(5), expr.IntegerValue(-1)), wantErr: true},
+			fcase{args: args(expr.Null, expr.Null), want: expr.Null})
+	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(0)}, {expr.StringValue("a"), expr.StringValue("0")}}}
 	t["replace"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
 			s := genString(r)
@@ -707,9 +690,9 @@ func addStrings(t map[string]fnRow) {
 			// length is not a positive integer, an error is raised."
 			return append(out,
 				fcase{args: args(expr.StringValue("abc"), expr.Null), wantErr: true},
-				fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(-1)), wantErr: true})
-		}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(1)}, {expr.StringValue("a"), expr.StringValue("1")}},
-			known: []known{{ref: "rmp #3785 (null start or length)", match: nullAfterFirst}}}
+				fcase{args: args(expr.StringValue("abc"), expr.IntegerValue(-1)), wantErr: true},
+				fcase{args: args(expr.Null, expr.Null), want: expr.Null})
+		}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(1)}, {expr.StringValue("a"), expr.StringValue("1")}}}
 	}
 	t["left"] = leftRight(true)
 	t["right"] = leftRight(false)
@@ -799,9 +782,15 @@ func addTemporal(t map[string]fnRow) {
 			return fcase{args: args(m0), want: expr.NewDuration(0, int64(d), int64(h*3600+m*60+s), 0)}
 		})
 	}, nullPos: []int{0}, wrong: [][]expr.Value{{expr.BoolValue(true)}}}
+	nonTemporal := [][]expr.Value{
+		{expr.IntegerValue(1), expr.IntegerValue(2)},
+		{expr.StringValue("2018-01-01"), expr.DateValue{Year: 2018, Month: 1, Day: 1}},
+		{expr.DateValue{Year: 2018, Month: 1, Day: 1}, expr.NewDuration(1, 0, 0, 0)},
+		{expr.NewLocalTime(1, 0, 0, 0), expr.BoolValue(true)},
+	}
 	t["duration.between"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
-			a, b := genDate(r), genDate(r)
+			a, b := anyDate(r), anyDate(r)
 			return fcase{args: args(a, b), check: func(v expr.Value) error {
 				d, ok := v.(expr.DurationValue)
 				if !ok {
@@ -816,8 +805,7 @@ func addTemporal(t map[string]fnRow) {
 				return nil
 			}}
 		})
-	}, nullPos: []int{0, 1}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(2)}}, known: []known{
-		{ref: "rmp #3786", match: laterFirst}, durationTypes}}
+	}, nullPos: []int{0, 1}, wrong: nonTemporal}
 	t["duration.inmonths"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
 			a, b := genDate(r), genDate(r)
@@ -828,19 +816,19 @@ func addTemporal(t map[string]fnRow) {
 			}
 			return fcase{args: args(a, b), want: expr.NewDuration(bv.(expr.DurationValue).Months, 0, 0, 0)}
 		})
-	}, nullPos: []int{0, 1}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(2)}}, known: []known{durationTypes}}
+	}, nullPos: []int{0, 1}, wrong: nonTemporal}
 	t["duration.indays"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
 			a, b := genDate(r), genDate(r)
 			return fcase{args: args(a, b), want: expr.NewDuration(0, epochDays(b)-epochDays(a), 0, 0)}
 		})
-	}, nullPos: []int{0, 1}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(2)}}, known: []known{durationTypes}}
+	}, nullPos: []int{0, 1}, wrong: nonTemporal}
 	t["duration.inseconds"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
 			a, b := genDate(r), genDate(r)
 			return fcase{args: args(a, b), want: expr.NewDuration(0, 0, (epochDays(b)-epochDays(a))*86400, 0)}
 		})
-	}, nullPos: []int{0, 1}, wrong: [][]expr.Value{{expr.IntegerValue(1), expr.IntegerValue(2)}}, known: []known{durationTypes}}
+	}, nullPos: []int{0, 1}, wrong: nonTemporal}
 	dateUnits := []string{"millennium", "century", "decade", "year", "quarter", "month", "week", "day"}
 	t["date.truncate"] = fnRow{cases: func(r *rand.Rand) []fcase {
 		return repeat(r, fnIterations, func(r *rand.Rand) fcase {
@@ -971,40 +959,6 @@ func listOf(r *rand.Rand) expr.ListValue {
 		l[i] = genScalar(r)
 	}
 	return l
-}
-
-// withKnown returns row with one more known departure.
-func withKnown(row *fnRow, k known) fnRow {
-	out := *row
-	out.known = append(slices.Clone(row.known), k)
-	return out
-}
-
-// durationTypes is the departure of the duration functions on non-temporal
-// arguments: null instead of a type error.
-var durationTypes = known{ref: "rmp #3786", match: func(a []expr.Value) bool {
-	for _, v := range a {
-		switch v.(type) {
-		case expr.IntegerValue, expr.FloatValue, expr.StringValue, expr.BoolValue:
-			return true
-		}
-	}
-	return false
-}}
-
-// laterFirst matches duration.between of a date and an earlier one.
-func laterFirst(a []expr.Value) bool {
-	x, ok1 := a[0].(expr.DateValue)
-	y, ok2 := a[1].(expr.DateValue)
-	return ok1 && ok2 && dateTime(x).After(dateTime(y))
-}
-
-// ptr returns a pointer to a copy of v.
-func ptr[T any](v T) *T { return &v }
-
-// nullAfterFirst matches a call with a null argument after the string.
-func nullAfterFirst(a []expr.Value) bool {
-	return slices.ContainsFunc(a[1:], expr.IsNull)
 }
 
 // registeredNames returns every name of funcs.DefaultRegistry. The registry
@@ -1201,25 +1155,101 @@ func matchKnown(ks []known, a []expr.Value) (string, bool) {
 	return "", false
 }
 
-// TestKeysDeterministic pins rmp #3788: keys() of one value
-// returns the same list on every call (openCypher leaves the order
-// unspecified, not variable).
+// TestKeysDeterministic pins rmp #3788: keys() of one map, node or relationship
+// returns its keys in ascending byte order on every call (openCypher leaves the
+// order unspecified, not variable), and a map renders its entries in that order.
 func TestKeysDeterministic(t *testing.T) {
-	testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3788")
+	env := testfw.Begin(t)
+	r := env.Rand()
 	fn, _ := funcs.DefaultRegistry.Resolve("keys")
-	m := expr.MapValue{"a": expr.IntegerValue(1), "b": expr.IntegerValue(2), "c": expr.IntegerValue(3), "d": expr.IntegerValue(4), "e": expr.IntegerValue(5)}
-	first, err := fn([]expr.Value{m})
-	if err != nil {
-		t.Fatal(err)
+	for range testfw.AtLeast(r, 20) {
+		m := expr.MapValue{}
+		for range 5 + r.IntN(10) {
+			m[genString(r)] = expr.IntegerValue(genInt(r))
+		}
+		want := make(expr.ListValue, 0, len(m))
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			want = append(want, expr.StringValue(k))
+		}
+		for _, v := range []expr.Value{m, expr.NodeValue{ID: 1, Properties: m}, expr.RelationshipValue{ID: 1, Properties: m}} {
+			for range 5 {
+				got, err := fn([]expr.Value{v})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if render(got) != render(want) {
+					t.Fatalf("keys(%s) = %s, want %s", v, render(got), render(want))
+				}
+			}
+		}
+		if a, b := m.String(), maps.Clone(m).String(); a != b {
+			t.Fatalf("one map renders as %s and as %s", a, b)
+		}
 	}
-	for range 50 {
-		again, err := fn([]expr.Value{m})
+}
+
+// anyDate draws a date of years 1 to 9999 with every day of the month.
+func anyDate(r *rand.Rand) expr.DateValue {
+	return dateOf(time.Date(1+r.IntN(9999), 1, 1+r.IntN(365), 0, 0, 0, 0, time.UTC))
+}
+
+// TestDurationBetweenInverse pins rmp #3786: first + duration.between(first,
+// second) = second, for dates and local datetimes, in both orders, with every
+// component of the interval's sign. Half of the pairs lie within a quarter of
+// each other, where the month ends decide.
+func TestDurationBetweenInverse(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	fn, _ := funcs.DefaultRegistry.Resolve("duration.between")
+	between := func(a, b expr.Value) expr.DurationValue {
+		t.Helper()
+		v, err := fn([]expr.Value{a, b})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if render(again) != render(first) {
-			t.Fatalf("keys() returned %s, then %s", render(first), render(again))
+		return v.(expr.DurationValue)
+	}
+	// plus is java.time's addition, the reference: months clamp to the last day
+	// of the month, then days, then the time part.
+	plus := func(t time.Time, d expr.DurationValue) time.Time {
+		tod := t.Sub(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC))
+		day := plusMonths(t, int(d.Months)).AddDate(0, 0, int(d.Days))
+		return day.Add(tod + time.Duration(d.Seconds)*time.Second + time.Duration(d.Nanos))
+	}
+	// sign checks that no component of d runs against dir. NewDuration keeps
+	// Nanos in [0, 1e9), so the time part is judged as a whole.
+	sign := func(dir int, d expr.DurationValue) bool {
+		secs := float64(d.Seconds) + float64(d.Nanos)/1e9
+		s := float64(dir)
+		return float64(d.Months)*s >= 0 && float64(d.Days)*s >= 0 && secs*s >= 0 && math.Abs(secs) < 86400
+	}
+	check := func(a, b expr.DateValue) {
+		t.Helper()
+		d := between(a, b)
+		if got := dateOf(plus(dateTime(a), d)); got != b || !sign(dateTime(b).Compare(dateTime(a)), d) {
+			t.Errorf("duration.between(%v, %v) = %v; first + result = %v", a, b, d, got)
+		}
+	}
+	check(expr.DateValue{Year: 2018, Month: 3, Day: 11}, expr.DateValue{Year: 2016, Month: 6, Day: 24})
+	check(expr.DateValue{Year: 2018, Month: 1, Day: 31}, expr.DateValue{Year: 2018, Month: 3, Day: 1})
+	if got, want := between(expr.DateValue{Year: 2018, Month: 3, Day: 11}, expr.DateValue{Year: 2016, Month: 6, Day: 24}), expr.NewDuration(-20, -17, 0, 0); got != want {
+		t.Errorf("duration.between(2018-03-11, 2016-06-24) = %v, want %v (Neo4j)", got, want)
+	}
+	for range testfw.AtLeast(r, 1000) {
+		a, b := anyDate(r), anyDate(r)
+		if r.IntN(2) == 0 {
+			b = dateOf(dateTime(a).AddDate(0, 0, r.IntN(181)-90))
+		}
+		check(a, b)
+		check(b, a)
+
+		x := expr.NewLocalDateTime(a.Year, a.Month, a.Day, r.IntN(24), r.IntN(60), r.IntN(60), r.IntN(1_000_000_000))
+		y := expr.NewLocalDateTime(b.Year, b.Month, b.Day, r.IntN(24), r.IntN(60), r.IntN(60), r.IntN(1_000_000_000))
+		for _, p := range [][2]expr.LocalDateTimeValue{{x, y}, {y, x}} {
+			d := between(p[0], p[1])
+			if got := plus(p[0].T, d); !got.Equal(p[1].T) || !sign(p[1].T.Compare(p[0].T), d) {
+				t.Errorf("duration.between(%v, %v) = %v; first + result = %v", p[0], p[1], d, got)
+			}
 		}
 	}
 }

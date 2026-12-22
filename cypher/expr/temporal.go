@@ -1761,51 +1761,36 @@ func DivDurationFloat(d DurationValue, k float64) DurationValue {
 // duration.between(date('1984-10-11'), date('2015-06-24')) yields
 // P30Y8M13D — a calendar-anchored count of whole months between the
 // boundaries, with the leftover days projected onto the closing month.
+//
+// b plus the result is a, also when b is the later date.
 func SubDates(a, b DateValue) DurationValue {
-	months, days := calendarDateDiff(a, b)
+	months, days := calendarDateDiff(b, a)
 	return NewDuration(months, days, 0, 0)
 }
 
-// calendarDateDiff computes the calendar-based difference (a - b) as
-// (months, days). The day count is the residual after the whole-month
-// stride and carries the same sign as the months component.
-//
-// Sign normalisation: when a < b we compute |b - a| using the positive
-// arithmetic and negate both components at the end. Doing the borrow
-// logic on a negative (year, mo, dy) triple silently fed positive
-// residual days back into a negative-month diff and over-counted by one
-// month (duration.inMonths(date('2018-03-11'), date('2016-06-24'))
-// returned P-1Y-9M+13D when the openCypher reference projects the
-// borrow on the magnitude side and reports P-1Y-8M-15D).
-func calendarDateDiff(a, b DateValue) (months, days int64) {
-	neg := false
-	if a.Year < b.Year ||
-		(a.Year == b.Year && a.Month < b.Month) ||
-		(a.Year == b.Year && a.Month == b.Month && a.Day < b.Day) {
-		neg = true
-		a, b = b, a
+// calendarDateDiff splits the interval from one date to another into whole
+// months and days, both zero or of the interval's sign: the months are the most
+// that can be added to from without passing to, and the days run from that
+// shifted date to to. So from + months + days = to, in both directions, with the
+// month addition clamping to the last day of the month as [AddDurationToDate]
+// does.
+func calendarDateDiff(from, to DateValue) (months, days int64) {
+	months = int64(to.Year-from.Year)*12 + int64(to.Month-from.Month)
+	switch {
+	case months > 0 && to.Day < from.Day:
+		months--
+	case months < 0 && to.Day > from.Day:
+		months++
 	}
-	years := a.Year - b.Year
-	mo := a.Month - b.Month
-	dy := a.Day - b.Day
-	// Borrow days from the prior month of a when dy is negative.
-	if dy < 0 {
-		// Last day of the month preceding a.Month in a.Year.
-		prev := time.Date(a.Year, time.Month(a.Month), 0, 0, 0, 0, 0, time.UTC)
-		dy += prev.Day()
-		mo--
+	m := int64(from.Year)*12 + int64(from.Month) - 1 + months
+	year, month := m/12, m%12
+	if month < 0 {
+		year, month = year-1, month+12
 	}
-	// Borrow months from years when mo is negative after the day borrow.
-	if mo < 0 {
-		mo += 12
-		years--
-	}
-	months = int64(years*12 + mo)
-	days = int64(dy)
-	if neg {
-		months, days = -months, -days
-	}
-	return months, days
+	// Day 0 of the following month is the last day of the shifted one.
+	last := time.Date(int(year), time.Month(month+2), 0, 0, 0, 0, 0, time.UTC)
+	shifted := last.AddDate(0, 0, min(from.Day-last.Day(), 0))
+	return months, (to.ToTime().Unix() - shifted.Unix()) / 86_400
 }
 
 // SubLocalDateTimes returns a-b as a duration with calendar-based
@@ -1828,50 +1813,31 @@ func SubDateTimes(a, b DateTimeValue) DurationValue {
 	return calendarDateTimeDiff(a.T.UTC(), b.T.UTC())
 }
 
-// calendarDateTimeDiff computes a-b as (months, days, seconds, nanos)
-// where months and days are calendar-anchored on a's reference frame and
-// the time-of-day remainder is the residual wall-clock difference after
-// the day stride. Negative durations (b after a) are emitted with all
-// components carrying the negative sign.
+// calendarDateTimeDiff computes a-b as (months, days, seconds, nanos) on the
+// wall clocks of a and b, every component zero or of the interval's sign: the
+// date part of [calendarDateDiff], once a time-of-day remainder that runs against
+// the interval has borrowed a day.
 func calendarDateTimeDiff(a, b time.Time) DurationValue {
-	const nsPerSec = int64(1_000_000_000)
-	const nsPerHour = int64(time.Hour)
-	const nsPerMinute = int64(time.Minute)
-	// Sign-normalise: compute as |a-b| then negate at the end.
-	neg := a.Before(b)
-	lo, hi := a, b
-	if !neg {
-		lo, hi = b, a
+	const (
+		nsPerSec = int64(1_000_000_000)
+		nsPerDay = 86_400 * nsPerSec
+	)
+	tod := wallNanosOfDay(a) - wallNanosOfDay(b)
+	from, to := DateFromTime(b), DateFromTime(a)
+	switch {
+	case tod < 0 && a.After(b):
+		to, tod = DateFromTime(a.AddDate(0, 0, -1)), tod+nsPerDay
+	case tod > 0 && a.Before(b):
+		to, tod = DateFromTime(a.AddDate(0, 0, 1)), tod-nsPerDay
 	}
-	years := hi.Year() - lo.Year()
-	months := int(hi.Month()) - int(lo.Month())
-	days := hi.Day() - lo.Day()
-	// Time-of-day remainder: hi.tod - lo.tod (may be negative; borrow a day).
-	hiTod := int64(hi.Hour())*nsPerHour + int64(hi.Minute())*nsPerMinute +
-		int64(hi.Second())*nsPerSec + int64(hi.Nanosecond())
-	loTod := int64(lo.Hour())*nsPerHour + int64(lo.Minute())*nsPerMinute +
-		int64(lo.Second())*nsPerSec + int64(lo.Nanosecond())
-	tod := hiTod - loTod
-	if tod < 0 {
-		tod += 86_400 * nsPerSec
-		days--
-	}
-	if days < 0 {
-		prev := time.Date(hi.Year(), hi.Month(), 0, 0, 0, 0, 0, time.UTC)
-		days += prev.Day()
-		months--
-	}
-	if months < 0 {
-		months += 12
-		years--
-	}
-	totalMonths := int64(years*12 + months)
-	seconds := tod / nsPerSec
-	nanos := int32(tod % nsPerSec)
-	if neg {
-		return NewDuration(-totalMonths, -int64(days), -seconds, -nanos)
-	}
-	return NewDuration(totalMonths, int64(days), seconds, nanos)
+	months, days := calendarDateDiff(from, to)
+	return NewDuration(months, days, tod/nsPerSec, int32(tod%nsPerSec))
+}
+
+// wallNanosOfDay returns the nanoseconds since midnight on t's wall clock.
+func wallNanosOfDay(t time.Time) int64 {
+	return int64(t.Hour())*int64(time.Hour) + int64(t.Minute())*int64(time.Minute) +
+		int64(t.Second())*int64(time.Second) + int64(t.Nanosecond())
 }
 
 // SubLocalTimes returns a-b as a duration in (Seconds, Nanos).
