@@ -394,8 +394,11 @@ func TestGateWithdrawal(t *testing.T) {
 		var g mvcc.Gate
 		wait := time.Duration(testfw.IntBetween(r, 1, 20)) * time.Millisecond
 		slot := g.WeakLock(r.Uint64())
-		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		// start is read before the context is made: its deadline is fixed at
+		// creation, so an instant taken after it can be less than wait before
+		// the deadline (a measured 8.998958 ms against a 9 ms bound).
 		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		err := g.StrongLockCtx(ctx)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {

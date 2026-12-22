@@ -22,7 +22,7 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -47,7 +47,7 @@ step s1c: COMMIT
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -72,7 +72,7 @@ step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -96,7 +96,7 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
@@ -119,7 +119,7 @@ v
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 v
 -
@@ -149,9 +149,9 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -175,9 +175,9 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -201,9 +201,9 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -227,9 +227,9 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -251,7 +251,7 @@ v
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 v
 -
@@ -279,7 +279,7 @@ v
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 v
 -
@@ -309,9 +309,9 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -335,9 +335,9 @@ ERROR: serialization conflict
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -361,9 +361,9 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -387,9 +387,9 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -411,7 +411,7 @@ v
 step s2a: MATCH (n:Item {name:'A'}) SET n.v = 2 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 v
 -
@@ -441,7 +441,7 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
@@ -467,7 +467,7 @@ step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -492,7 +492,7 @@ step s2c: COMMIT
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-
@@ -517,7 +517,7 @@ ERROR: serialization conflict
 step s1b2: MATCH (n:Item {name:'B'}) SET n.v = 1 RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.v AS v ORDER BY name
 name|v
 ----+-

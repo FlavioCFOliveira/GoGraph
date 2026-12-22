@@ -89,47 +89,29 @@ func rollback(ctx context.Context, tx *txT, err error) error {
 
 // verdict is the classification of one history round.
 type verdict struct {
-	// violations are the anomalies snapshot isolation forbids, from the cycle
-	// check over the committed transactions and from the direct (non-cycle)
-	// phenomena of the full history.
+	// violations are the anomalies snapshot isolation forbids: the cycle
+	// phenomena over the committed transactions and the direct ones (G1a, G1b,
+	// an unwritten version) of the full history.
 	violations []anomaly.Anomaly
 	// permitted are anomalies present but legal under snapshot isolation
 	// (write skew).
 	permitted []anomaly.Anomaly
 	// truncated reports an inconclusive cycle search.
 	truncated bool
-	// report is the cycle check's rendered report.
+	// report is the check's rendered report.
 	report string
 }
 
-// classify checks h against snapshot isolation. Cycles are searched over the
-// committed transactions only: internal/anomaly keeps the versions aborted
-// transactions wrote in each key's version order and so drops every ww and rw
-// edge that crosses one (task #3661 FINDING); the aborted transactions are
-// still given to anomaly.BuildDSG, which names a read of their writes (G1a) and
-// an intermediate read (G1b).
+// classify checks the full history h, aborted transactions included, against
+// snapshot isolation. internal/anomaly builds the version order over the
+// committed transactions only and keeps the aborted ones as the writers a G1a
+// read observes (rmp #3748).
 func classify(h *anomaly.History) (verdict, error) {
-	if err := h.Validate(); err != nil {
-		return verdict{}, err
-	}
-	committed := anomaly.History{Txns: make([]anomaly.Txn, 0, len(h.Txns))}
-	for i := range h.Txns {
-		if !h.Txns[i].Aborted {
-			committed.Txns = append(committed.Txns, h.Txns[i])
-		}
-	}
-	rep, err := anomaly.Check(&committed, anomaly.SnapshotIsolation)
+	rep, err := anomaly.Check(h, anomaly.SnapshotIsolation)
 	if err != nil {
 		return verdict{}, err
 	}
-	v := verdict{violations: rep.Violations, permitted: rep.Permitted, truncated: rep.Truncated, report: rep.String()}
-	_, direct := anomaly.BuildDSG(h)
-	for _, a := range direct {
-		if a.Type == anomaly.G1a || a.Type == anomaly.G1b || a.Type == anomaly.Unwritten {
-			v.violations = append(v.violations, a)
-		}
-	}
-	return v, nil
+	return verdict{violations: rep.Violations, permitted: rep.Permitted, truncated: rep.Truncated, report: rep.String()}, nil
 }
 
 // failVerdict fails t when v holds a violation or is inconclusive, writing h

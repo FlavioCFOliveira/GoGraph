@@ -17,7 +17,7 @@ step s1c: COMMIT
 step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
 ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
 ---+----
@@ -34,7 +34,7 @@ step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
 ---+----
@@ -50,7 +50,7 @@ v
 step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
@@ -67,7 +67,7 @@ v
 step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
@@ -85,7 +85,7 @@ step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
 ---+----
@@ -102,7 +102,7 @@ step s2c: COMMIT
 step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
 ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
 ---+----

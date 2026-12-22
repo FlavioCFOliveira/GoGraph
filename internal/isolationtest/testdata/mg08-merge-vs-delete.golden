@@ -15,7 +15,7 @@ step s1c: COMMIT
 step s2m: MERGE (n:K {k:'a'}) ON MATCH SET n.v = 1 ON CREATE SET n.v = -1 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -31,7 +31,7 @@ step s2m: MERGE (n:K {k:'a'}) ON MATCH SET n.v = 1 ON CREATE SET n.v = -1 RETURN
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -46,7 +46,7 @@ deleted
 step s2m: MERGE (n:K {k:'a'}) ON MATCH SET n.v = 1 ON CREATE SET n.v = -1 RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -62,7 +62,7 @@ v
 step s1d: MATCH (n:K {k:'a'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v
@@ -80,7 +80,7 @@ step s1d: MATCH (n:K {k:'a'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v
 ---+-
@@ -97,7 +97,7 @@ step s2c: COMMIT
 step s1d: MATCH (n:K {k:'a'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v
 ---+-

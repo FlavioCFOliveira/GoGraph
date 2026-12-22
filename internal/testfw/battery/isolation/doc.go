@@ -34,6 +34,11 @@
 //     snapshot finds at least v; repeated reads inside one snapshot are equal;
 //     group sums and the two adjacency directions of a relationship are always
 //     consistent; deleted keys stay deleted and never-created keys never appear.
+//   - Scenario catalogue: the 158 deterministic MVCC scenarios of
+//     internal/isolationtest/catalogue, each run over every interleaving it
+//     declares on a fresh in-memory paged graph and diffed against its golden
+//     transcript, plus the blocking contract of the goldens (DML never blocks;
+//     DDL waits only for older snapshots).
 //   - Truth tables: mvcc.Visible and mvcc.Conflicts against their definition;
 //     mvcc.Clock frontier monotonicity and contiguity under concurrent
 //     publication; mvcc.Horizon against the minimum active start; mvcc.Gate
@@ -47,8 +52,9 @@
 //
 // # Concurrency contract
 //
-// Tests are not parallel. Each test owns the goroutines stress.Run starts for
-// it; the levels are those of stress.Levels ({1, 8} in the short layer, 64 in
-// soak, 256 and 1024 in nightly). The package holds no mutable package-level
-// state.
+// Tests are not parallel, except the catalogue's scenario subtests, which run
+// in parallel, at most 8 at a time, each on its own graphs. Each test owns the
+// goroutines stress.Run starts for it; the levels are those of stress.Levels
+// ({1, 8} in the short layer, 64 in soak, 256 and 1024 in nightly). The
+// package holds no mutable package-level state.
 package isolation

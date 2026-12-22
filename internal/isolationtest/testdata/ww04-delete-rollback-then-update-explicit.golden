@@ -72,7 +72,7 @@ deleted
 step s1u: MATCH (n:Item {name:'n'}) SET n.x = 1 RETURN n.x AS x
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2rb: ROLLBACK
 step s2dr: <vacuum drain>
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name
@@ -93,7 +93,7 @@ ERROR: serialization conflict
 step s2rb: ROLLBACK
 step s2dr: <vacuum drain>
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name
 name|x
 ----+-

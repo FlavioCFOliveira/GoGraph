@@ -60,7 +60,7 @@ step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -77,7 +77,7 @@ step s2b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -117,7 +117,7 @@ step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -134,7 +134,7 @@ deleted
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -153,7 +153,7 @@ deleted
 (1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -170,7 +170,7 @@ deleted
 1      
 (1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -183,7 +183,7 @@ step s2b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1d: MATCH (n:K {k:'u'}) DELETE n RETURN count(*) AS deleted
 deleted
 -------
@@ -228,7 +228,7 @@ step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -245,7 +245,7 @@ deleted
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -264,7 +264,7 @@ deleted
 (1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -281,7 +281,7 @@ deleted
 1      
 (1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -294,7 +294,7 @@ step s1b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1d: MATCH (n:K {k:'u'}) DELETE n RETURN count(*) AS deleted
 deleted
 -------
@@ -318,7 +318,7 @@ deleted
 (1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -335,7 +335,7 @@ deleted
 1      
 (1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
@@ -348,7 +348,7 @@ step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
 step s1b: BEGIN
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1d: MATCH (n:K {k:'u'}) DELETE n RETURN count(*) AS deleted
 deleted
 -------
@@ -365,7 +365,7 @@ step s2b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1b: BEGIN
 step s1d: MATCH (n:K {k:'u'}) DELETE n RETURN count(*) AS deleted
 deleted

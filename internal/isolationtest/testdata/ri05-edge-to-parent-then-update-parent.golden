@@ -22,7 +22,7 @@ ERROR: serialization conflict
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -63,7 +63,7 @@ step s1c: COMMIT
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -104,7 +104,7 @@ step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -144,7 +144,7 @@ ERROR: serialization conflict
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -186,7 +186,7 @@ step s1c: COMMIT
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -227,7 +227,7 @@ step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -267,7 +267,7 @@ n
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -309,7 +309,7 @@ n
 (1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -349,7 +349,7 @@ n
 1
 (1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -385,7 +385,7 @@ ERROR: serialization conflict
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 n
 -
@@ -426,7 +426,7 @@ ERROR: serialization conflict
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2u: MATCH (p:N {name:'p'}) SET p.n = 2 RETURN p.n AS n
 n
 -
@@ -472,7 +472,7 @@ n
 2
 (1 row)
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -514,7 +514,7 @@ n
 (1 row)
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -554,7 +554,7 @@ n
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -596,7 +596,7 @@ step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -637,7 +637,7 @@ step s2c: COMMIT
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -677,7 +677,7 @@ ERROR: serialization conflict
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -719,7 +719,7 @@ step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -760,7 +760,7 @@ step s2c: COMMIT
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -801,7 +801,7 @@ ERROR: serialization conflict
 step s1u: MATCH (p:N {name:'p'}) SET p.n = 1 RETURN p.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
