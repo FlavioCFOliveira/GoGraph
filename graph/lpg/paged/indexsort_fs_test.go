@@ -48,29 +48,43 @@ func spillStoreOptions() store.Options[int, float64] {
 	return store.Options[int, float64]{Codec: codec.Int()}
 }
 
+// Shared-budget headroom of the spill tests, above the page cache and the WAL
+// buffer: spillExtra leaves the index build about 5 MiB of sort memory;
+// spillTightExtra about 0.7 MiB, less than the 4.0625 MiB merge reservation
+// the sort made before task 3727 whatever its run count.
+const (
+	spillExtra      = 5 << 20
+	spillTightExtra = 1 << 20
+)
+
 // spillOptions are the engine options of the spill tests: the smallest page
-// cache and WAL buffer, a shared budget that leaves the index build about
-// 5 MiB of sort memory, and no background checkpoint. Less fails every
-// spilling build: the merge reserves (sortMaxFanIn+1)·sortIOBuffer = 4.0625
-// MiB whatever the chunk (indexsort.go, keySorter.sorted; FINDING on task
-// 3641).
-func spillOptions(fsys pagefile.FS, walFS paged.WALFS) *paged.Options {
+// cache and WAL buffer, a shared budget extra bytes above them, and no
+// background checkpoint.
+func spillOptions(fsys pagefile.FS, walFS paged.WALFS, extra int64) *paged.Options {
 	return &paged.Options{
 		FS: fsys, WALFS: walFS,
 		PageCacheBytes:     paged.MinPageCacheBytes,
 		WALBufferBytes:     wal.MinBufferBytes,
-		MemoryBudgetBytes:  paged.MinPageCacheBytes + wal.MinBufferBytes + 5<<20,
+		MemoryBudgetBytes:  paged.MinPageCacheBytes + wal.MinBufferBytes + extra,
 		Streams:            4,
 		CheckpointInterval: 1000 * time.Hour,
 		CheckpointWALBytes: 1 << 40,
 	}
 }
 
-// openSpill opens the store in dir through fsys and walFS; a cleanup closes
-// it if the test has not (the close is idempotent).
+// openSpill opens the store in dir through fsys and walFS with the
+// spillExtra budget; a cleanup closes it if the test has not (the close is
+// idempotent).
 func openSpill(t *testing.T, dir string, fsys pagefile.FS, walFS paged.WALFS) *store.Opened[int, float64] {
 	t.Helper()
-	o, err := store.OpenPagedCtx(t.Context(), dir, spillStoreOptions(), spillOptions(fsys, walFS))
+	return openSpillBudget(t, dir, fsys, walFS, spillExtra)
+}
+
+// openSpillBudget is openSpill with a shared budget extra bytes above the
+// page cache and the WAL buffer.
+func openSpillBudget(t *testing.T, dir string, fsys pagefile.FS, walFS paged.WALFS, extra int64) *store.Opened[int, float64] {
+	t.Helper()
+	o, err := store.OpenPagedCtx(t.Context(), dir, spillStoreOptions(), spillOptions(fsys, walFS, extra))
 	if err != nil {
 		t.Fatalf("store.OpenPagedCtx(%s): %v", dir, err)
 	}
@@ -272,6 +286,40 @@ func TestIndexSpillThroughFS(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(dir)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("os.Stat of the simulated store's parent = %v, want fs.ErrNotExist", err)
+	}
+	closeSpill(t, o)
+	c.CheckClosed(t)
+}
+
+// TestIndexSpillTightBudget: a spilling index build succeeds under a shared
+// budget that leaves it about 0.7 MiB (task 3727): the merge is sized to the
+// memory the build holds, with smaller buffers or more passes, instead of a
+// fixed (sortMaxFanIn+1)·sortIOBuffer reservation that the budget refused
+// ("paged: index build memory: cypher: memory pool exhausted").
+func TestIndexSpillTightBudget(t *testing.T) {
+	env := testfw.Begin(t)
+	env.Parallel()
+	d, dir := spillStore(t, env)
+	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
+	var opens atomic.Int64
+	c.FailOn(func(op faultfs.Op) error {
+		if op.Kind == faultfs.KindOpen && strings.Contains(op.Path, spillMarker) {
+			opens.Add(1)
+		}
+		return nil
+	})
+	o := openSpillBudget(t, dir, c.PageFS(d.PageFS()), c.WALFS(d.WALFS()), spillTightExtra)
+	pg := o.Paged()
+	if _, err := pg.CreateIndex(t.Context(), indexSpec("p_k", "k")); err != nil {
+		t.Fatalf("CreateIndex under a %d-byte headroom: %v", spillTightExtra, err)
+	}
+	// Non-vacuity: the build spilled (each run opened to write and to merge).
+	if n := opens.Load(); n < 4 {
+		t.Fatalf("%d run-file opens, want at least 4 (2 runs): the build did not spill", n)
+	}
+	requireOnline(t, pg, "p_k", spillNodes)
+	if left := runDirs(t, d, dir); len(left) != 0 {
+		t.Fatalf("run directories left after the build: %v", left)
 	}
 	closeSpill(t, o)
 	c.CheckClosed(t)

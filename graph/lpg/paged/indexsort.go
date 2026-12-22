@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,7 +33,11 @@ import (
 // (memtrack.Pool.Begin); a full chunk is sorted and written as one run file;
 // the runs are merged with a k-way heap of at most sortMaxFanIn readers, in
 // several passes when there are more. Every resource is bounded: the chunk,
-// the fan-in, each reader's buffer. Run files live in a private directory
+// the fan-in, each reader's buffer. The merge's buffers are charged to the
+// same statement and sized to fit what the build can hold (task 3727): the
+// memory the chunk held plus what the shared pool has free, by smaller
+// buffers first and then a smaller fan-in (more passes), so a budget that
+// admits the sort also admits its merge. Run files live in a private directory
 // (mode 0700, files 0600) under the store directory and are removed by
 // release. Prior art: the external sorter of the paged bulk builder
 // (store/bulk/build_sort.go) and PostgreSQL REL_18_7 tuplesort.c (sorted runs,
@@ -64,6 +69,10 @@ const (
 	sortMaxFanIn = 64
 	// sortIOBuffer is the buffer of one run reader or writer.
 	sortIOBuffer = 64 << 10
+	// sortMinIOBuffer is the smallest merge buffer: one page of I/O. The
+	// smallest merge, two readers and one writer, holds three; that is below
+	// sortMinChunkBytes, so a build that spilled can always hold its merge.
+	sortMinIOBuffer = 4 << 10
 	// sortRecHeader is the header of one entry: key length u16, flags u16.
 	sortRecHeader = 4
 )
@@ -78,6 +87,7 @@ type keySorter struct {
 	store runStore // where the run directory and runs live
 	dir   string   // the run directory, created at the first spill
 	mem   *memtrack.Local
+	pool  *memtrack.Pool // the shared pool mem draws from; nil when untracked
 	chunk int
 	arena []byte
 	refs  []uint32 // offsets of the chunk's records in arena
@@ -86,17 +96,20 @@ type keySorter struct {
 }
 
 // newKeySorter returns a sorter whose chunk is charged to mem (nil: not
-// tracked) and whose runs live in store.
-func newKeySorter(store runStore, mem *memtrack.Local, chunk int) *keySorter {
-	return &keySorter{store: store, mem: mem, chunk: max(chunk, sortMinChunkBytes)}
+// tracked), which draws from pool (nil: not tracked), and whose runs live in
+// store.
+func newKeySorter(store runStore, mem *memtrack.Local, pool *memtrack.Pool, chunk int) *keySorter {
+	return &keySorter{store: store, mem: mem, pool: pool, chunk: max(chunk, sortMinChunkBytes)}
 }
 
-// charge records n more bytes held in the budget.
+// charge records n more bytes held in the budget. A refused charge holds
+// nothing: Grow counts the bytes before it asks the statement for them.
 func (s *keySorter) charge(n int) error {
 	if s.mem == nil || n <= 0 {
 		return nil
 	}
 	if err := s.mem.Grow(int64(n)); err != nil {
+		s.mem.Shrink(int64(n))
 		return fmt.Errorf("paged: index build memory: %w", err)
 	}
 	s.held += int64(n)
@@ -152,7 +165,7 @@ func (s *keySorter) spill() error {
 		return nil
 	}
 	s.sortChunk()
-	path, err := s.writeRun(func(w *bufio.Writer) error {
+	path, err := s.writeRun(sortIOBuffer, func(w *bufio.Writer) error {
 		for _, off := range s.refs {
 			n := int(binary.LittleEndian.Uint16(s.arena[off:]))
 			if _, err := w.Write(s.arena[off : int(off)+sortRecHeader+n]); err != nil {
@@ -169,8 +182,9 @@ func (s *keySorter) spill() error {
 	return nil
 }
 
-// writeRun creates a new run file and fills it through fill.
-func (s *keySorter) writeRun(fill func(w *bufio.Writer) error) (path string, err error) {
+// writeRun creates a new run file and fills it through fill, buffered by buf
+// bytes.
+func (s *keySorter) writeRun(buf int, fill func(w *bufio.Writer) error) (path string, err error) {
 	if s.dir == "" {
 		if s.dir, err = s.store.mkdir(); err != nil {
 			return "", fmt.Errorf("paged: index build scratch directory: %w", err)
@@ -185,7 +199,7 @@ func (s *keySorter) writeRun(fill func(w *bufio.Writer) error) (path string, err
 			_ = s.store.remove(path) // best effort: release removes the directory
 		}
 	}()
-	w := bufio.NewWriterSize(f, sortIOBuffer)
+	w := bufio.NewWriterSize(f, buf)
 	err = fill(w)
 	if err == nil {
 		err = w.Flush()
@@ -201,7 +215,8 @@ func (s *keySorter) writeRun(fill func(w *bufio.Writer) error) (path string, err
 
 // sorted returns the entries in ascending key order. With no run spilled it
 // iterates the sorted chunk; otherwise it spills the chunk and merges every
-// run, in several passes when there are more than sortMaxFanIn.
+// run, in several passes when there are more than the fan-in [mergePlan]
+// fits in the memory the build can hold ([keySorter.mergeBudget]).
 func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], error) {
 	if len(s.runs) == 0 {
 		s.sortChunk()
@@ -217,20 +232,22 @@ func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], 
 	if err := s.spill(); err != nil {
 		return nil, err
 	}
-	// The chunk is no longer needed: give its memory back before the merge.
+	// The chunk is no longer needed: give its memory back before the merge,
+	// which is sized to what the chunk held plus what the pool has free.
+	avail := s.mergeBudget()
 	s.arena, s.refs = nil, nil
 	s.uncharge()
-	// The merge holds one buffer per run read and one for the run written.
-	if err := s.charge((sortMaxFanIn + 1) * sortIOBuffer); err != nil {
+	fanIn, buf := mergePlan(len(s.runs), avail)
+	if err := s.charge(int(mergeBytes(len(s.runs), fanIn, buf))); err != nil {
 		return nil, err
 	}
-	for len(s.runs) > sortMaxFanIn {
+	for len(s.runs) > fanIn {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		group := s.runs[:sortMaxFanIn]
-		path, err := s.writeRun(func(w *bufio.Writer) error {
-			return mergeRuns(ctx, s.store, group, func(k []byte, f btree.EntryFlags) error {
+		group := s.runs[:fanIn]
+		path, err := s.writeRun(buf, func(w *bufio.Writer) error {
+			return mergeRuns(ctx, s.store, group, buf, func(k []byte, f btree.EntryFlags) error {
 				return writeRec(w, k, f)
 			})
 		})
@@ -240,12 +257,12 @@ func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], 
 		for _, p := range group {
 			_ = s.store.remove(p) // merged: release removes what remains
 		}
-		s.runs = append(s.runs[sortMaxFanIn:], path)
+		s.runs = append(s.runs[fanIn:], path)
 	}
 	runs := s.runs
 	return func(yield func(btree.Entry, error) bool) {
 		stop := errors.New("stop")
-		err := mergeRuns(ctx, s.store, runs, func(k []byte, f btree.EntryFlags) error {
+		err := mergeRuns(ctx, s.store, runs, buf, func(k []byte, f btree.EntryFlags) error {
 			if !yield(btree.Entry{Key: k, Flags: f}, nil) {
 				return stop
 			}
@@ -255,6 +272,47 @@ func (s *keySorter) sorted(ctx context.Context) (iter.Seq2[btree.Entry, error], 
 			yield(btree.Entry{}, err)
 		}
 	}, nil
+}
+
+// mergeBudget returns the bytes the merge may hold: those the chunk holds
+// now, which stay granted to mem once it gives them back ([memtrack.Local.Shrink]
+// keeps the grant), plus what the shared pool has free. It is unbounded when
+// the sort is not tracked or the pool only tracks (limit 0). Another statement
+// may take the pool's free bytes before the merge charges them; the charge is
+// then refused with the pool's typed error.
+func (s *keySorter) mergeBudget() int64 {
+	if s.mem == nil || s.pool == nil || s.pool.Limit() <= 0 {
+		return math.MaxInt64
+	}
+	return s.held + max(s.pool.Limit()-s.pool.Used(), 0)
+}
+
+// mergePlan returns the fan-in and the reader and writer buffer size of the
+// merge of runs runs (at least one) whose memory, [mergeBytes], fits avail:
+// fan-in min(runs, sortMaxFanIn) with sortIOBuffer buffers when it fits;
+// otherwise the buffer halves down to sortMinIOBuffer, then the fan-in drops
+// down to 2, each lower fan-in adding merge passes. The floor, three
+// sortMinIOBuffer buffers, is returned even when it exceeds avail.
+func mergePlan(runs int, avail int64) (fanIn, buf int) {
+	fanIn, buf = min(runs, sortMaxFanIn), sortIOBuffer
+	for mergeBytes(runs, fanIn, buf) > avail && buf > sortMinIOBuffer {
+		buf /= 2
+	}
+	for mergeBytes(runs, fanIn, buf) > avail && fanIn > 2 {
+		fanIn--
+	}
+	return fanIn, buf
+}
+
+// mergeBytes is the memory of a merge of runs runs with fan-in fanIn and
+// buffers of buf bytes: one buffer per run read, and one for the run written
+// when the runs need more than one pass (the final pass writes no run).
+func mergeBytes(runs, fanIn, buf int) int64 {
+	n := fanIn
+	if runs > fanIn {
+		n++
+	}
+	return int64(n) * int64(buf)
 }
 
 // uncharge returns every byte charged to the budget.
@@ -344,9 +402,10 @@ func (h *runHeap) Pop() any {
 	return r
 }
 
-// mergeRuns merges paths (each sorted, in store) and hands every record to
-// emit in ascending key order. It honours ctx.
-func mergeRuns(ctx context.Context, store runStore, paths []string, emit func(k []byte, f btree.EntryFlags) error) (err error) {
+// mergeRuns merges paths (each sorted, in store), reading each through a
+// buffer of buf bytes, and hands every record to emit in ascending key order.
+// It honours ctx.
+func mergeRuns(ctx context.Context, store runStore, paths []string, buf int, emit func(k []byte, f btree.EntryFlags) error) (err error) {
 	h := make(runHeap, 0, len(paths))
 	defer func() {
 		for _, r := range h {
@@ -360,7 +419,7 @@ func mergeRuns(ctx context.Context, store runStore, paths []string, emit func(k 
 		if err != nil {
 			return fmt.Errorf("paged: open index build run: %w", err)
 		}
-		r := &runReader{f: f, r: bufio.NewReaderSize(f, sortIOBuffer)}
+		r := &runReader{f: f, r: bufio.NewReaderSize(f, buf)}
 		ok, err := r.next()
 		if err != nil || !ok {
 			cerr := f.Close()

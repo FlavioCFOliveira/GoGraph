@@ -366,11 +366,15 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 	if err != nil {
 		return err
 	}
-	var mem *memtrack.Local
+	var (
+		mem  *memtrack.Local
+		pool *memtrack.Pool
+	)
 	chunk := int64(sortChunkBytes)
 	if c.Budget != nil {
-		chunk = sortChunk(c.Budget.Pool())
-		bctx, stmt, berr := c.Budget.Pool().Begin(ctx, chunk, buildAdmissionWait, 0)
+		pool = c.Budget.Pool()
+		chunk = sortChunk(pool)
+		bctx, stmt, berr := pool.Begin(ctx, chunk, buildAdmissionWait, 0)
 		if berr != nil {
 			return fmt.Errorf("paged: index build memory: %w", berr)
 		}
@@ -380,7 +384,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		mem.Bind(stmt)
 		defer mem.Close()
 	}
-	s := newKeySorter(c.runStore(), mem, int(chunk))
+	s := newKeySorter(c.runStore(), mem, pool, int(chunk))
 	defer func() {
 		if rerr := s.release(); err == nil {
 			err = rerr
