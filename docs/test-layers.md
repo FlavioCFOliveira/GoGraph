@@ -761,6 +761,9 @@ serially for the subset of tests whose assertion is a duration, a rate, or a
 ratio of them — the phase in which that measurement is valid. `make ci`,
 `make ci-soak` and `make ci-nightly` all invoke it, so those assertions gate
 every push. See [`RequireQuietMachine` and the `test-timing` phase](#requirequietmachine-and-the-test-timing-phase).
+Set `TIMING_TMPDIR` to a directory on a real disk when `TMPDIR` is a RAM drive:
+`TestWALWriteScalingGate` measures what group commit saves on `fsync`, which costs
+nothing on a RAM drive.
 
 `test-uninstrumented` is not a fourth layer either. It is the **same** short layer
 re-run for the packages whose assertions are defeated by *either* instrumentation
@@ -768,8 +771,8 @@ the project applies — the race detector and coverage counters — so it applie
 neither. Since 2026-09-15 it is also the only phase built **without** `-race`,
 which makes it the only phase in which the repository's `//go:build !race` files
 compile at all; its package list is chosen on that basis and the Makefile records
-the measurement. Cost: **50 s** for the seven packages listed today (2026-09-15,
-reference host).
+the measurement. Cost: **50 s** for seven packages (2026-09-15, reference host);
+`bench/cyclicjoin`, the eighth, adds about 22 s.
 
 ### Why every layer passes an explicit `-timeout`
 

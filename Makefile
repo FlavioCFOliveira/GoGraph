@@ -265,12 +265,17 @@ TIMING_RUN ?= TestE2E_ConcurrentAutocommitReadsRunInParallel|TestCyclicJoin_Fitt
 
 TIMING_TIMEOUT ?= 20m
 
+# TIMING_TMPDIR, when set, holds the files of test-timing instead of TMPDIR. Name a
+# directory on a real disk when TMPDIR is a RAM drive: TestWALWriteScalingGate measures
+# what group commit saves on fsync, which costs nothing there (rmp #3900).
+TIMING_TMPDIR ?=
+
 # test-timing deliberately does NOT set GOGRAPH_PARALLEL_SUITE, and runs with
 # -p 1 so the packages do not compete with each other. This is the phase in which
 # every guarded wall-clock assertion actually asserts.
 .PHONY: test-timing
 test-timing: ## [layer: short] Serially re-run the wall-clock/throughput gates on a quiet machine, where their measurement is valid (rmp #2517)
-	$(GO) test $(RACE_FLAGS) -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)
+	$(if $(TIMING_TMPDIR),TMPDIR='$(TIMING_TMPDIR)') $(GO) test $(RACE_FLAGS) -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)
 
 # test-short-timings DELEGATES to test-short rather than restating its command.
 # It used to carry its own copy, and the two drifted: the copy omitted
@@ -360,7 +365,11 @@ test-short-timings: ## [layer: short] Alias for test-short, kept as the named en
 # 11.1 s, graph/lpg 6.2 s, store/wal 1.1 s, bolt/packstream 0.37 s, bolt/proto
 # 0.36 s, cypher/explain 0.36 s. That is what preserving the assurance of a
 # ~20-minute second full-suite run costs.
-UNINSTR_PKGS = ./bolt/packstream ./bolt/proto ./cypher ./cypher/explain ./graph/lpg ./store/snapshot ./store/wal
+#
+# bench/cyclicjoin is here since rmp #3900: TestCyclicJoin_FittedExponents and
+# TestCyclicJoin_FusedArmAllocatesLess skip under -race, and only -race stages ran
+# their package, so they checked nothing from 13a95857 on.
+UNINSTR_PKGS = ./bench/cyclicjoin ./bolt/packstream ./bolt/proto ./cypher ./cypher/explain ./graph/lpg ./store/snapshot ./store/wal
 
 UNINSTR_TIMEOUT ?= 5m
 
