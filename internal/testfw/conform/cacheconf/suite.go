@@ -179,9 +179,8 @@ func runScript(t *testing.T, h *harness, c *Cache, script []op, m model, maxPins
 			}
 			j := int(o.pick) % len(pins)
 			p := pins[j]
-			if got := c.Frames.Binding(p.f); got != p.b || c.Frames.State(p.f).FrameState() != pagecache.FrameBound {
-				fail("frame %d pinned for (file %d, page %d) now holds (file %d, page %d) in state %d: a pinned frame was evicted",
-					p.f, p.b.File(), p.b.Page(), got.File(), got.Page(), c.Frames.State(p.f).FrameState())
+			if err := stillHolds(h.ctx, c, p.f, p.b); err != nil {
+				fail("unpin: %v", err)
 			}
 			c.Frames.Unpin(p.f)
 			pins = slices.Delete(pins, j, j+1)
@@ -197,12 +196,12 @@ func runScript(t *testing.T, h *harness, c *Cache, script []op, m model, maxPins
 		}
 	}
 	for _, p := range pins {
-		if got := c.Frames.Binding(p.f); got != p.b {
-			fail("frame %d pinned for page %d was evicted (now page %d)", p.f, p.b.Page(), got.Page())
+		if err := stillHolds(h.ctx, c, p.f, p.b); err != nil {
+			fail("last pins: %v", err)
 		}
 		c.Frames.Unpin(p.f)
 	}
-	if n := c.Frames.Census().Pinned; n != 0 {
+	if n := lingeringPins(c); n != 0 {
 		fail("%d frames pinned after every pin was released", n)
 	}
 	return obs
@@ -555,11 +554,11 @@ func runConcurrent(t *testing.T, env *testfw.Env, newCache Factory, _ Caps) {
 					return err
 				}
 				if ok {
-					if got := c.Frames.Binding(f); got != pagecache.MakeBinding(uint8(k), p) {
-						c.Frames.Unpin(f)
-						return fmt.Errorf("pinned frame %d of %s page %d rebound to page %d", f, k, p, got.Page())
-					}
+					err := stillHolds(ctx, c, f, pagecache.MakeBinding(uint8(k), p))
 					c.Frames.Unpin(f)
+					if err != nil {
+						return err
+					}
 				}
 			default:
 				if err := c.Pager.WriteBack(ctx, g.Rand.Uint32N(c.Frames.NumFrames())); err != nil {
@@ -609,6 +608,9 @@ func runValidate(t *testing.T, env *testfw.Env, newCache Factory, _ Caps) {
 		t.Fatalf("cacheconf: pin: ok=%v err=%v", ok, err)
 	}
 	defer c.Frames.Unpin(f)
+	// Stop the evictor: an attempt to evict f, although the pin defeats it,
+	// takes the exclusive latch and so changes the version this row compares.
+	c.Evictor.Close()
 	v, ok := c.Frames.OptimisticBegin(f, b)
 	if !ok {
 		t.Fatalf("cacheconf: OptimisticBegin on a pinned, bound, unlatched frame failed")

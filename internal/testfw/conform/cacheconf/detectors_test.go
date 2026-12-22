@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,6 +89,42 @@ func (s hangingSource) AcquireFree(ctx context.Context) (uint32, error) {
 	return f, err
 }
 
+// pinningFile leaks one pin during its first page write: it pins a resident
+// frame and never releases it.
+type pinningFile struct {
+	pagefile.File
+	frames func() *pagecache.FrameTable
+	once   *sync.Once
+}
+
+func (f pinningFile) WriteAt(b []byte, off int64) (int, error) {
+	f.once.Do(func() {
+		ft := f.frames()
+		for i := range ft.NumFrames() {
+			if ft.State(i).FrameState() == pagecache.FrameBound && ft.Pin(i) {
+				return
+			}
+		}
+	})
+	return f.File.WriteAt(b, off)
+}
+
+// leakPin builds a correct cache of at least 16 frames, so that a row runs to
+// its end with one frame lost, over files that leak a pin.
+func leakPin(_ *testing.T, cfg cacheconf.Config, deps cacheconf.Deps) (*cacheconf.Cache, error) {
+	cfg.Frames = max(cfg.Frames, 16)
+	var c *cacheconf.Cache // set before the first write
+	once := &sync.Once{}
+	files := map[pagefile.FileKind]pagefile.File{}
+	for k, f := range deps.Files {
+		files[k] = pinningFile{File: f, frames: func() *pagecache.FrameTable { return c.Frames }, once: once}
+	}
+	deps.Files = files
+	var err error
+	c, err = build(cfg, deps, nil)
+	return c, err
+}
+
 // mutants are deliberately broken compositions; each must make the named row
 // of the suite fail in a child process.
 var mutants = map[string]struct {
@@ -115,6 +152,10 @@ var mutants = map[string]struct {
 		},
 		want: []string{"after eviction pressure", "want"},
 	},
+	// The two checks of a leaked pin: at the end of a script, and at the close
+	// of a row that counts none itself.
+	"leaks-a-pin":            {row: "model", factory: leakPin, want: []string{"1 frames pinned after every pin was released"}},
+	"leaks-a-pin-to-the-end": {row: "concurrent", factory: leakPin, want: []string{"1 frames still pinned when the cache closes"}},
 	"hangs-on-exhaustion": {
 		row: "exhaustion",
 		factory: func(_ *testing.T, cfg cacheconf.Config, deps cacheconf.Deps) (*cacheconf.Cache, error) {

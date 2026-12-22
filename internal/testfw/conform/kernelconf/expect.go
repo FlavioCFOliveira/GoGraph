@@ -307,16 +307,6 @@ func numKey(v value.PropertyValue) (*big.Float, bool) {
 	return nil, false
 }
 
-// strKey returns v as a string and true for a string that cannot be read as
-// a legacy temporal tag (first byte 0x01..0x06).
-func strKey(v value.PropertyValue) (string, bool) {
-	s, ok := v.String()
-	if !ok || (s != "" && s[0] >= 0x01 && s[0] <= 0x06) {
-		return "", false
-	}
-	return s, true
-}
-
 // match returns the ids of targets inside q, ascending: openCypher range
 // semantics compare numbers with numbers and strings with strings only.
 func (q rangeQuery) match(targets []target) []uint64 {
@@ -324,7 +314,7 @@ func (q rangeQuery) match(targets []target) []uint64 {
 	for _, tg := range targets {
 		var lo, hi int // comparison of the value with each bound
 		if q.str {
-			s, ok := strKey(tg.val)
+			s, ok := tg.val.String()
 			if !ok {
 				continue
 			}
@@ -370,7 +360,7 @@ func (c *checker) rangeQueries(targets []target) []rangeQuery {
 		if _, ok := numKey(tg.val); ok {
 			nums = append(nums, tg.val)
 		}
-		if _, ok := strKey(tg.val); ok {
+		if _, ok := tg.val.String(); ok {
 			strs = append(strs, tg.val)
 		}
 	}

@@ -27,7 +27,7 @@ type Store = storetest.Store[string, int64]
 // storetest.WithModel). The suite closes it.
 type Factory func(t *testing.T, env *testfw.Env, opts ...storetest.Option) *Store
 
-// Workload sizes: the base step counts of the two workload phases (scaled by
+// Workload sizes: the base step counts of the workload's two phases (scaled by
 // testfw.AtLeast) and the number of pinned snapshots. They are the smallest
 // that still give every cursor kind inline and multi-type adjacency, deleted
 // entities and several versions to check.
@@ -99,10 +99,16 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	d := storetest.Driver(s)
 	spec := randgen.WorkloadSpec{MaxOps: maxOps, RollbackProb: 0.1, Labels: 3, RelTypes: 3, PropKeys: 3, Keys: 64, MaxValueBytes: 24}
 
+	// Both phases are cut from one workload: randgen decides which operations
+	// must fail from the steps before them, starting from an empty graph, so a
+	// second workload would mislabel operations on nodes the first one left.
+	setup := testfw.AtLeast(r, setupSteps)
+	spec.Txs = setup + testfw.AtLeast(r, pinnedSteps)
+	w := randgen.Workload(r, spec)
+
 	// Phase 1: data, then the property indexes, before any snapshot is pinned
 	// (a schema change waits for every older snapshot).
-	spec.Txs = testfw.AtLeast(r, setupSteps)
-	if err := d.Run(ctx, randgen.Workload(r, spec)); err != nil {
+	if err := d.Run(ctx, w[:setup]); err != nil {
 		t.Fatalf("kernelconf: setup workload: %v", err)
 	}
 	m := s.Model()
@@ -113,8 +119,7 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	}
 
 	// Phase 2: no schema change; a snapshot pinned after each chunk.
-	spec.Txs = testfw.AtLeast(r, pinnedSteps)
-	w := randgen.Workload(r, spec)
+	w = w[setup:]
 	var pins []pinned
 	t.Cleanup(func() {
 		for _, p := range pins {
@@ -133,9 +138,6 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	pin()
 	for c := range pinnedChunks {
 		lo, hi := c*len(w)/pinnedChunks, (c+1)*len(w)/pinnedChunks
-		// The workload's expectations assume serial application from empty:
-		// a fresh generator would not continue phase 1, so phase 2 is one
-		// workload cut into chunks.
 		if err := d.Run(ctx, w[lo:hi]); err != nil {
 			t.Fatalf("kernelconf: workload chunk %d: %v", c, err)
 		}

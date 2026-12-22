@@ -85,6 +85,9 @@ const (
 	bodyWords = 6
 	// opTimeout bounds every blocking cache call of a row.
 	opTimeout = 30 * time.Second
+	// unpinBound bounds the wait for the write-backs in flight to release
+	// their pins; no row writes for longer.
+	unpinBound = 5 * time.Second
 	// exhaustedRetries bounds the retries of a transient ErrCacheExhausted.
 	exhaustedRetries = 500
 	// pageWords is the page size in words.
@@ -315,10 +318,11 @@ func (h *harness) open(cfg Config) *Cache {
 			c.Prefetcher.Close()
 		}
 		pcancel()
+		// Close waits for the write-back workers, whose pins are not leaks.
+		c.Evictor.Close()
 		if n := c.Frames.Census().Pinned; n != 0 {
 			t.Errorf("cacheconf: %d frames still pinned when the cache closes; every pin must be released", n)
 		}
-		c.Evictor.Close()
 		if err := c.Pager.Close(); err != nil {
 			t.Errorf("cacheconf: Pager.Close: %v", err)
 		}
@@ -337,6 +341,19 @@ func (h *harness) open(cfg Config) *Cache {
 		}
 	}
 	return c
+}
+
+// lingeringPins returns the number of pinned frames, once every pin the caller
+// took is released: 0, or the pins that outlive unpinBound. A write-back in
+// flight pins its frame until its write ends (Pager.WriteBack), so a single
+// reading taken while the evictor runs can count a pin nobody leaked.
+func lingeringPins(c *Cache) int64 {
+	for deadline := time.Now().Add(unpinBound); ; time.Sleep(100 * time.Microsecond) {
+		n := c.Frames.Census().Pinned
+		if n == 0 || time.Now().After(deadline) {
+			return n
+		}
+	}
 }
 
 // drawConfig draws a cache configuration of at most maxFrames frames (at
@@ -460,6 +477,24 @@ func pin(ctx context.Context, c *Cache, k pagefile.FileKind, p uint64) (uint32, 
 		c.Frames.Unpin(f)
 	}
 	return 0, false, fmt.Errorf("pin of %s page %d never confirmed its binding in 1000 faults", k, p)
+}
+
+// stillHolds returns an error unless frame f, which the caller pinned while it
+// held page b, still holds it. It reads the frame under its shared latch: an
+// eviction attempt clears the binding under the exclusive latch before it looks
+// at the pins, and restores it when it finds one (Evictor.detach), so a reading
+// without the latch can see a pinned frame unbound.
+func stillHolds(ctx context.Context, c *Cache, f uint32, b pagecache.Binding) error {
+	if err := c.Frames.SharedAcquire(ctx, f); err != nil {
+		return fmt.Errorf("SharedAcquire(frame %d): %w", f, err)
+	}
+	got, state := c.Frames.Binding(f), c.Frames.State(f).FrameState()
+	c.Frames.SharedRelease(f)
+	if got != b || state != pagecache.FrameBound {
+		return fmt.Errorf("frame %d pinned for (file %d, page %d) now holds (file %d, page %d) in state %d: a pinned frame was evicted",
+			f, b.File(), b.Page(), got.File(), got.Page(), state)
+	}
+	return nil
 }
 
 // flush writes back every dirty frame until none is left and fsyncs the data
