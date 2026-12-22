@@ -79,7 +79,7 @@ func rows() []row {
 			row{name: "unique/" + l.String(), fn: func(t *testing.T, w *world) { runUnique(t, w, l) }})
 	}
 	rs = append(rs,
-		row{name: "empty-key", fn: runEmptyKey, awaitsFix: "rmp #3741: btree stores a 0-byte SLOTTED key, storecheck level 2 refuses it"},
+		row{name: "empty-key", fn: runEmptyKey},
 		row{name: "reclaim", fn: runReclaim},
 		row{name: "reopen", fn: runReopen},
 		row{name: "crash/host", fn: func(t *testing.T, w *world) { runCrash(t, w, crashHost) }},

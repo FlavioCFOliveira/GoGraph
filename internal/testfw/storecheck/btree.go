@@ -330,7 +330,7 @@ func (w *treeWalk) entryAt(p *page, h *nodeHdr, i int) (key, val []byte, f btree
 		return nil, nil, 0, off, "entry header reserved bits set"
 	case f&^btFlagsKnown != 0:
 		return nil, nil, 0, off, fmt.Sprintf("entry flags %#x unknown", uint16(f))
-	case kb == 0 || kb > btree.MaxKeyBytes:
+	case kb == 0 || kb > btree.MaxKeyBytes: // §11.4: a stored key has 1 to MaxKeyBytes bytes (rmp #3741)
 		return nil, nil, 0, off, fmt.Sprintf("key of %d bytes", kb)
 	case size > btree.MaxEntryBytes || size > pageSize-off:
 		return nil, nil, 0, off, fmt.Sprintf("entry of %d bytes beyond its bounds", size)

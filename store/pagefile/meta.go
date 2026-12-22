@@ -46,6 +46,14 @@ const (
 	// MetaSlotSynthKeyHighWater (index.bin): the largest synthetic node-key
 	// value the store may have handed out; 0 = none (D585, task 3488).
 	MetaSlotSynthKeyHighWater = 6
+	// MetaSlotBulkAnchorFirst (index.bin) is the first of MetaBulkAnchorSlots
+	// slots, each naming the anchor page of one B+tree bulk load in progress
+	// (the first page of the highest level built so far); 0 = free (rmp
+	// #3744). Open retires the pages of every load a slot still names.
+	MetaSlotBulkAnchorFirst = 16
+	// MetaBulkAnchorSlots is the number of bulk-load anchor slots of
+	// index.bin: the bound on concurrent bulk loads of its trees.
+	MetaBulkAnchorSlots = 8
 	// FirstUserTreeID is the first user tree id (§5.2).
 	FirstUserTreeID = 16
 )

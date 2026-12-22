@@ -25,8 +25,9 @@ const (
 
 // Entry is one key/value pair of a tree. For a FIXED tree Key is exactly
 // KeyWidth bytes (WORDS: little-endian u64 words) and Value exactly EntryWidth
-// − KeyWidth bytes, with no flags; for a SLOTTED tree Key is at most
-// MaxKeyBytes bytes and the whole entry at most MaxEntryBytes.
+// − KeyWidth bytes, with no flags; for a SLOTTED tree Key is 1 to MaxKeyBytes
+// bytes and the whole entry at most MaxEntryBytes. A lookup key or cursor
+// bound may be empty; a stored key may not (§11.4).
 //
 // An Entry is a plain value whose slices are borrowed; it is not safe for
 // concurrent mutation.
@@ -82,6 +83,10 @@ func (t *Tree) checkEntry(e Entry) error {
 			return fmt.Errorf("%w: value of %d bytes, tree values are %d", ErrInvalidKey, len(e.Value), t.desc.EntryWidth-t.desc.KeyWidth)
 		}
 		return nil
+	}
+	if len(e.Key) == 0 {
+		// §11.4: a stored BYTES key has at least one byte (rmp #3741).
+		return fmt.Errorf("%w: empty key", ErrInvalidKey)
 	}
 	if e.Flags&^entryFlagsMask != 0 {
 		return fmt.Errorf("%w: entry flags %#x", ErrInvalidKey, uint16(e.Flags))

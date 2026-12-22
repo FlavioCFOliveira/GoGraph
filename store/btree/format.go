@@ -211,8 +211,8 @@ var (
 	// ErrEntryTooLarge reports a key or entry above the format's maximum
 	// (MaxKeyBytes, MaxEntryBytes, or the FIXED widths). Nothing is changed.
 	ErrEntryTooLarge = errors.New("btree: entry too large")
-	// ErrInvalidKey reports a key of the wrong width for a FIXED tree, or a
-	// value of the wrong width.
+	// ErrInvalidKey reports a key of the wrong width for a FIXED tree, an
+	// empty key to store in a SLOTTED tree, or a value of the wrong width.
 	ErrInvalidKey = errors.New("btree: invalid key or value width")
 	// ErrKeyExists reports an insert of a key already present.
 	ErrKeyExists = errors.New("btree: key already present")

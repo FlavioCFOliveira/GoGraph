@@ -206,24 +206,48 @@ func runBoundaries(t *testing.T, w *world, l layout) {
 	}
 }
 
-// runEmptyKey: a SLOTTED tree stores, finds and scans the empty key, and the
-// store holding it passes storecheck level 2.
+// runEmptyKey: a SLOTTED tree refuses to store the empty key
+// (docs/storage-format-v1.md §11.4: a stored BYTES key has at least one byte,
+// rmp #3741) through Insert, InsertUnique and BulkLoad with ErrInvalidKey and
+// stays unchanged; the shortest legal keys are stored, found and scanned in
+// order; the empty key is still a valid lookup key and lower cursor bound;
+// the store passes storecheck level 2.
 func runEmptyKey(t *testing.T, w *world) {
 	ctx := w.ctx()
 	tr := w.userTree(0)
 	m := newModel(tr.Descriptor())
 	lg := w.logger()
-	for _, k := range [][]byte{{}, {0}, {0, 0}, {1}} {
+	for _, k := range [][]byte{{0}, {0, 0}, {1}} {
 		v := bytes.Repeat([]byte{7}, len(k)+1)
 		if err := tr.Insert(ctx, btree.Entry{Key: k, Value: v}, lg); err != nil {
 			t.Fatalf("Insert %x: %v", k, err)
 		}
 		m.put(k, v)
 	}
-	if v, _, ok, err := tr.Get(ctx, []byte{}, nil); err != nil || !ok || !bytes.Equal(v, []byte{7}) {
-		t.Fatalf("Get of the empty key: %x, ok %v, %v", v, ok, err)
+	empty := btree.Entry{Key: []byte{}, Value: []byte{7}}
+	if err := tr.Insert(ctx, empty, lg); !errors.Is(err, btree.ErrInvalidKey) {
+		t.Fatalf("Insert of the empty key: %v, want btree.ErrInvalidKey", err)
 	}
-	w.verify(tr, m, "tree holding the empty key")
+	ok := func(btree.Entry) btree.UniqueVerdict { return btree.UniqueOK }
+	if err := tr.InsertUnique(ctx, empty, 0, ok, lg); !errors.Is(err, btree.ErrInvalidKey) {
+		t.Fatalf("InsertUnique of the empty key: %v, want btree.ErrInvalidKey", err)
+	}
+	if _, _, found, err := tr.Get(ctx, []byte{}, nil); err != nil || found {
+		t.Fatalf("Get of the empty key: found %v, %v; want absent", found, err)
+	}
+	w.verify(tr, m, "tree after refused empty-key writes")
+	bulk := w.userTree(1)
+	src := func(yield func(btree.Entry, error) bool) {
+		for _, e := range []btree.Entry{empty, {Key: []byte{1}, Value: []byte{7}}} {
+			if !yield(e, nil) {
+				return
+			}
+		}
+	}
+	if err := bulk.BulkLoad(ctx, src); !errors.Is(err, btree.ErrInvalidKey) {
+		t.Fatalf("BulkLoad of the empty key: %v, want btree.ErrInvalidKey", err)
+	}
+	w.verify(bulk, newModel(bulk.Descriptor()), "tree after a refused empty-key bulk load")
 }
 
 // minKey and maxKey return keys below and above every key a tree of shape d

@@ -81,6 +81,11 @@ type env struct {
 	// nest admits one two-page allocation at a time to the window in which
 	// it holds one allocator slot and waits for a second (newPages).
 	nest chan struct{}
+
+	// anchors holds the free bulk-load anchor slots of index.bin
+	// (pagefile.MetaSlotBulkAnchorFirst and up; nil for dense.bin): a bulk
+	// load of a directory tree takes one for its duration (anchor.go).
+	anchors chan int
 }
 
 // newEnv validates cfg for data file kind k.
@@ -100,6 +105,12 @@ func newEnv(cfg Config, k pagefile.FileKind) (*env, error) {
 		alloc: cfg.Alloc, reclaim: cfg.Reclaim, kind: k,
 	}
 	e.nest = make(chan struct{}, 1)
+	if k == pagefile.FileKindIndex {
+		e.anchors = make(chan int, pagefile.MetaBulkAnchorSlots)
+		for i := range pagefile.MetaBulkAnchorSlots {
+			e.anchors <- pagefile.MetaSlotBulkAnchorFirst + i
+		}
+	}
 	e.edits.New = func() any { return new(pageEdit) }
 	e.smos.New = func() any { return new(smo) }
 	e.scans.New = func() any { return new(scan) }
@@ -851,20 +862,28 @@ func (e *env) take(s *smo, p *allocPage) (*pageEdit, error) {
 func (e *env) addMeta(ctx context.Context, s *smo, pages []allocPage, extra []uint64) ([]*pageEdit, error) {
 	var list [4]uint64
 	n := 0
-	push := func(p uint64) {
+	push := func(p uint64) bool {
 		for i := range n {
 			if list[i] == p {
-				return
+				return true
 			}
+		}
+		if n == len(list) {
+			return false
 		}
 		list[n] = p
 		n++
+		return true
 	}
 	for i := range pages {
-		push(pages[i].al.MapPage)
+		if !push(pages[i].al.MapPage) {
+			return nil, errors.New("btree: structure modification names too many metadata pages")
+		}
 	}
 	for _, p := range extra {
-		push(p)
+		if !push(p) {
+			return nil, errors.New("btree: structure modification names too many metadata pages")
+		}
 	}
 	// Ascending page order (§15.1); n <= 4.
 	for i := 1; i < n; i++ {
@@ -886,7 +905,10 @@ func (e *env) addMeta(ctx context.Context, s *smo, pages []allocPage, extra []ui
 			return nil, err
 		}
 	}
-	var out [2]*pageEdit
+	var out [4]*pageEdit
+	if len(extra) > len(out) {
+		return nil, errors.New("btree: structure modification names too many metadata pages")
+	}
 	for i, p := range extra {
 		out[i] = s.find(p)
 	}

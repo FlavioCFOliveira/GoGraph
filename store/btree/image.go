@@ -162,13 +162,17 @@ func imgEntrySize(img *[PageSize]byte, off, upper int) (int, error) {
 }
 
 // checkEntry checks the bytes of a SLOTTED entry to store: 8-aligned, at most
-// MaxEntryBytes, and its header consistent with its length.
+// MaxEntryBytes, a key of at least one byte (§11.4) and its header consistent
+// with its length.
 func checkEntry(entry []byte) error {
 	n := len(entry)
 	if n < entryHeaderBytes || n%8 != 0 || n > MaxEntryBytes {
 		return opErr("entry of %d bytes", n)
 	}
 	h := le.Uint64(entry)
+	if lo16(h) == 0 {
+		return opErr("entry with an empty key")
+	}
 	if slottedEntrySize(int(lo16(h)), int(lo16(h>>16))) != n || EntryFlags(lo16(h>>32))&^entryFlagsMask != 0 || h>>48 != 0 {
 		return opErr("entry header does not match its %d bytes", n)
 	}

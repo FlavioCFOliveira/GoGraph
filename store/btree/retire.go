@@ -28,7 +28,10 @@ import (
 //     a crash, [Directory.ResumeReleases] completes every RELEASING entry;
 //   - a bulk load's replaced empty root is marked in the root-grow SMO record
 //     that publishes the new root; the pages of an aborted bulk load are
-//     marked in SYS PAGE_RETIRE records before they are handed over.
+//     marked in SYS PAGE_RETIRE records, and a load of an index.bin tree then
+//     clears its anchor slot, before they are handed over. After a crash,
+//     [Directory.ResumeReleases] retires the pages of every anchored load
+//     (anchor.go).
 //
 // The Reclaimer frees a RETIRED page (RETIRED → FREE) once no reader can hold
 // its number. After a crash every page still RETIRED is found by scanning the
@@ -248,10 +251,13 @@ func (t *Tree) walkPages(ctx context.Context, root uint64, fn func(pages []uint6
 
 // ResumeReleases completes every release a crash interrupted: each
 // root-directory entry marked RELEASING is released again
-// ([Directory.Release] is idempotent on such an entry). The engine calls it
-// once after recovery and before the [Reclaimer] scans the space maps for
-// RETIRED pages, so no page of a tree still named by a RELEASING entry is
-// freed. It reads the five root-directory pages.
+// ([Directory.Release] is idempotent on such an entry). It then retires the
+// pages of every bulk load the crash interrupted: each bulk-load anchor slot
+// of the meta page still set (anchor.go). The engine calls it once after
+// recovery and before the [Reclaimer] scans the space maps for RETIRED pages,
+// so no page of a tree still named by a RELEASING entry or an anchor is
+// freed. It reads the five root-directory pages and the meta page, plus the
+// pages of the interrupted releases and loads.
 func (dir *Directory) ResumeReleases(ctx context.Context) error {
 	e := dir.env
 	pe, _ := e.edits.Get().(*pageEdit)
@@ -286,7 +292,7 @@ func (dir *Directory) ResumeReleases(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return dir.resumeBulkLoads(ctx)
 }
 
 // DropEmpty removes nodeID's sub-tree when every one of its leaves is empty

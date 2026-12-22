@@ -4,7 +4,7 @@ package ioerr_test
 // store's epilogue) without failing the outer test, so a detector test can
 // assert that a broken store makes the body fail. Copied from the storetest
 // tests (internal/testfw/storetest/helpers_test.go), whose test helpers are
-// not importable. runGated uses it to gate known product defects.
+// not importable. runGated uses it to run a cycle and its epilogue.
 // This file is shared, byte for byte, with internal/testfw/battery/ioerr.
 
 import (
@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // recTB records failures, skips and cleanups instead of acting on the real
@@ -26,7 +24,6 @@ type recTB struct {
 	failed   bool
 	skipped  bool
 	msgs     []string
-	failMsgs []string
 	cleanups []func()
 }
 
@@ -38,7 +35,6 @@ func (r *recTB) record(msg string, fail bool) {
 	r.msgs = append(r.msgs, msg)
 	if fail {
 		r.failed = true
-		r.failMsgs = append(r.failMsgs, msg)
 	}
 }
 
@@ -122,66 +118,20 @@ func runGoexit(f func()) {
 	<-done
 }
 
-// Known product defects runGated gates, by storecheck signature.
-const (
-	findingPageLeak = "rmp #3744 (index.bin page leak after I/O errors)"
-)
-
-// knownDefect returns the defect that explains every failure in msgs: each
-// failure is a storecheck report whose every finding carries the signature
-// of one known defect. It returns "" when any failure or finding is not
-// explained.
-func knownDefect(msgs []string) string {
-	refs := map[string]bool{}
-	for _, m := range msgs {
-		if !strings.Contains(m, "fails storecheck") {
-			return ""
-		}
-		findings := 0
-		for l := range strings.Lines(m) {
-			l = strings.TrimSpace(l)
-			if !strings.HasPrefix(l, "L1 ") && !strings.HasPrefix(l, "L2 ") && !strings.HasPrefix(l, "L3 ") {
-				continue
-			}
-			switch {
-			case strings.Contains(l, "page-leak pages/index.bin") && strings.Contains(l, "reachable from no structure"):
-				refs[findingPageLeak] = true
-			default:
-				return ""
-			}
-			findings++
-		}
-		if findings == 0 {
-			return ""
-		}
-	}
-	var out []string
-	for _, r := range []string{findingPageLeak} {
-		if refs[r] {
-			out = append(out, r)
-		}
-	}
-	return strings.Join(out, "; ")
-}
-
 // runGated runs body, which may open storetest stores, with a recording TB
-// and then its cleanups (the stores' epilogues). A failure that consists only
-// of known-defect storecheck signatures skips t through testfw.AwaitsFix
-// (with GOGRAPH_TEST_AWAITSFIX=1 it fails t); any other failure fails t with
-// the recorded output; a body that skipped skips t.
+// and then its cleanups (the stores' epilogues). A failure fails t with the
+// recorded output; a body that skipped (a testfw.AwaitsFix gate inside it, or
+// a pin conflict) skips t. No storecheck signature is gated: the index.bin
+// page leak it gated was fixed by rmp #3744.
 func runGated(t *testing.T, body func(tb testing.TB)) {
 	t.Helper()
 	rec := runInner(t, body)
 	out := rec.output()
 	if !rec.Failed() {
-		if rec.Skipped() { // a gate inside the body (testfw.AwaitsFix) or a pin conflict
+		if rec.Skipped() {
 			t.Skipf("%s", out)
 		}
 		return
-	}
-	if ref := knownDefect(rec.failMsgs); ref != "" {
-		t.Logf("%s", out)
-		testfw.AwaitsFix(t, ref)
 	}
 	t.Fatalf("%s", out)
 }
