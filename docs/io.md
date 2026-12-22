@@ -48,6 +48,8 @@ csv.Write(out, g, csv.DefaultOptions())
 
 A third optional column is parsed as an `int64` edge weight.
 
+The byte cap (`Options.MaxBytes`) draws at most cap+1 bytes from the source; once exceeded, every later read fails with `ErrInputTooLarge` without reading.
+
 ## GraphML
 
 The reader accepts the conventional shape:
