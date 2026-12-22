@@ -707,10 +707,19 @@ func (p *Pager) zero(f uint32) {
 // fail-stops the Pager. Eviction (3402), the checkpoint (3446) and the
 // write-back rings call it.
 func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
+	return p.writeBack(ctx, f, true)
+}
+
+// errLatchBusy reports that a write-back that does not wait found its frame latched.
+var errLatchBusy = errors.New("pagecache: frame latched")
+
+// writeBack is [Pager.WriteBack]. With wait false it returns errLatchBusy, the frame
+// untouched, instead of waiting for the frame's latch.
+func (p *Pager) writeBack(ctx context.Context, f uint32, wait bool) error {
 	if err := p.Err(); err != nil {
 		return err
 	}
-	slot, err := p.slotAndShared(ctx, f)
+	slot, err := p.slotAndShared(ctx, f, wait)
 	if err != nil {
 		return err
 	}
@@ -797,7 +806,9 @@ func (p *Pager) writeOrdered(f uint32, ticket uint64, file pagefile.File, img *[
 // latch is busy it gives the slot back, waits for the latch (holding no
 // slot), and try-takes a slot; when none is free it gives the latch back and
 // starts again. An uncontended call costs what slot-then-latch cost.
-func (p *Pager) slotAndShared(ctx context.Context, f uint32) (uint32, error) {
+//
+// With wait false a busy latch ends the call with errLatchBusy.
+func (p *Pager) slotAndShared(ctx context.Context, f uint32, wait bool) (uint32, error) {
 	for {
 		slot, err := p.acquireSlot(ctx)
 		if err != nil {
@@ -807,6 +818,9 @@ func (p *Pager) slotAndShared(ctx context.Context, f uint32) (uint32, error) {
 			return slot, nil
 		}
 		p.releaseSlot(slot)
+		if !wait {
+			return 0, errLatchBusy
+		}
 		if err := p.frames.SharedAcquire(ctx, f); err != nil {
 			return 0, err
 		}

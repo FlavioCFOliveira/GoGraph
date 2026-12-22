@@ -23,8 +23,8 @@ Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page
 * **Fault**: a page not resident is read once, however many goroutines fault on it; its CRC and structure are verified under the frame's exclusive latch (format §4.3, §4.4). A failure fail-stops the Pager.
 * **Cancellation**: a fault checks the caller's context before it takes a frame to read a page and before it waits for a page being filled; `Pager.ReadPage` and `Pager.LatchExclusive` check it once per call; every latch, frame and I/O-slot wait honours it. A `Pager.Fault` or `Ring.Fault` that finds its page resident does not check it, nor does `Pager.ReadResident`, the hit-and-copy the record stores try first on every read without a ring. Loops that read many resident pages check the context themselves: once per id page in node and relationship scans, once per step in B+tree cursors and undo version walks, once per page in B+tree sibling and level walks (`btree` `copyPage`) and in page-chain walks (`Pager.ReadPage`), and once per row in the Cypher operators. The undo supersede walk of record purge has no check of its own; it is bounded by `record.MaxSupersedeWalk` records.
 * **Write**: under the exclusive latch the change is applied and logged (format §15.1); no wait happens inside an exclusive latch, and no metrics call is made while a page latch is held (D658).
-* **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
-* **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor at most 16 times before it returns `ErrCacheExhausted`.
+* **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. A background write-back worker does not wait for a latched frame: it leaves it dirty for a later lap. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
+* **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor and the write-back workers. It returns `ErrCacheExhausted` when an evictor pass begun after that found no frame to evict or write back, or after 16 wake-ups in a row without a frame written back or evicted; while write-back advances it keeps waiting, until its context ends.
 * **Background eviction**: the evictor goroutine is woken when the total number of free frames falls below `EvictionReserve` (or the free list is empty), and a pass refills the free list to min(`EvictionReserve` + 64, max(`EvictionReserve`, frames/2)) frames. `EvictionReserve` is the floor; the 64-frame gap above it lets one wake serve a batch of faults instead of one.
 
 ## 3. Configuration
@@ -57,7 +57,7 @@ The write-admission limit is derived from the shared remainder ([`persistence.md
 
 | Condition | Result |
 |---|---|
-| No frame after bounded laps (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient |
+| No frame, and no progress of eviction or write-back (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient |
 | Page fails its checksum or structural checks on read; data-file write or fsync fails; WAL reports its sticky failure | the Pager fail-stops (`pagecache.ErrFailed`, wraps `pagefile.ErrStoreUnavailable`) |
 | Panic in the page logger | the Pager fail-stops, so no unlogged change reaches disk (D658) |
 | Panic in a write-back goroutine (metrics backend) | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |

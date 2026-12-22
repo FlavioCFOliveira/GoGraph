@@ -72,6 +72,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- With many concurrent writers a statement no longer fails with `ErrCacheExhausted` while the page cache is
+  being written back: it waits as long as write-back advances, or until its context ends. A write-back
+  worker could also wait for a page whose writer waited for a free frame (rmp #3905).
 - Of two adjacent updating clauses that can touch the same entity, the first finishes for every row before
   the second starts. They ran row by row, and the last row could undo the second (rmp #3893).
 - A named path of a MERGE holds the elements of the MERGE, inside a FOREACH too. It could hold the nodes and
