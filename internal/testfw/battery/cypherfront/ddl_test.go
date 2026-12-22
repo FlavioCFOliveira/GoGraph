@@ -180,9 +180,9 @@ func TestDDLClassification(t *testing.T) {
 	}
 	t.Run("leading", func(t *testing.T) { testfw.Begin(t); checkEach(t, plain, classify) })
 	t.Run("whitespace", func(t *testing.T) { testfw.Begin(t); checkEach(t, spaced, classify) })
-	for _, src := range sources(t, r, 100) {
+	for _, src := range sources(t, r, generatedStatements()) {
 		for _, q := range src.queries {
-			if _, err := parser.Parse(q); err == nil && (ir.IsDDL(q) || ir.IsShow(q)) {
+			if _, err := parse(q); err == nil && (ir.IsDDL(q) || ir.IsShow(q)) {
 				t.Errorf("%s is a statement of the grammar and classified as DDL", abbreviate(q))
 			}
 		}
@@ -208,7 +208,7 @@ func TestExplainDeterministic(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	planned := 0
-	for _, src := range sources(t, r, 100) {
+	for _, src := range sources(t, r, generatedStatements()) {
 		t.Run(src.name, func(t *testing.T) {
 			testfw.Begin(t)
 			checkEach(t, src, func(q string) (msg string) {

@@ -231,8 +231,9 @@ func TestAccountShared(t *testing.T) {
 
 // TestStatementGrants: statements admitted against pools of random limits,
 // with and without a per-statement limit, grow operator memory through a
-// Local until the first refusal. A refusal is ErrStatementExceeded when the
-// statement limit binds first and ErrPoolExhausted when the pool does; the
+// Local until the first refusal. A refusal is ErrStatementExceeded when what the
+// statement asks for exceeds its own limit, whatever the pool has free, and
+// ErrPoolExhausted when only the pool is short (memtrack.Stmt); the
 // statement never holds more than its limit nor the pool more than its own;
 // a Local below LocalSlack draws nothing; Finish returns the peak and the
 // refusal and gives every byte back.
@@ -266,16 +267,16 @@ func TestStatementGrants(t *testing.T) {
 				t.Fatalf("pool holds %d above its limit %d", pool.Used(), limit)
 			}
 		}
-		wantErr := memtrack.ErrPoolExhausted
-		if stmtLimit > 0 && stmtLimit < limit {
+		// The Local is the only one, so the refused request would have made the
+		// statement hold what the Local counts. One Grow can cross both limits.
+		asked, wantErr := loc.Used(), memtrack.ErrPoolExhausted
+		if stmtLimit > 0 && asked > stmtLimit {
 			wantErr = memtrack.ErrStatementExceeded
+		} else if asked <= limit {
+			t.Fatalf("pool limit %d, statement limit %d: a request for %d bytes in all is refused: %v", limit, stmtLimit, asked, refusal)
 		}
-		if stmtLimit > 0 && stmtLimit == limit {
-			if !errors.Is(refusal, memtrack.ErrPoolExhausted) && !errors.Is(refusal, memtrack.ErrStatementExceeded) {
-				t.Fatalf("refusal at equal limits %d: %v", limit, refusal)
-			}
-		} else if !errors.Is(refusal, wantErr) {
-			t.Fatalf("pool limit %d, statement limit %d: refusal %v, want %v", limit, stmtLimit, refusal, wantErr)
+		if !errors.Is(refusal, wantErr) {
+			t.Fatalf("pool limit %d, statement limit %d, %d bytes asked for: refusal %v, want %v", limit, stmtLimit, asked, refusal, wantErr)
 		}
 		if stmt.Refused() == nil {
 			t.Fatalf("Stmt.Refused() = %v after refusal %v", stmt.Refused(), refusal)

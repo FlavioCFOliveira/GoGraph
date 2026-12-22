@@ -120,7 +120,7 @@ func TestTCKCompileErrors(t *testing.T) {
 	}
 	checked, valid := 0, 0
 	for _, s := range all {
-		tree, err := parser.Parse(s.Query)
+		tree, err := parse(s.Query)
 		if err != nil {
 			continue // refused earlier; the TCK runner checks which are
 		}

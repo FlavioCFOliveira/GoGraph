@@ -32,7 +32,7 @@ import "testing"
 // TestDeleteWallTimeDoesNotDegradeAcrossCycles is the wall-clock form of the
 // rmp #2400 gate, on a quiet machine.
 func TestDeleteWallTimeDoesNotDegradeAcrossCycles(t *testing.T) {
-	got := deleteCycles(t, 20_000, 5_000, 6, false, false)
+	got := deleteCycles(t, 20_000, 5_000, 6, false, false, false)
 	wall := wallOf(got)
 	r := ratio(wall)
 	if r > maxCycleRatio {
@@ -45,7 +45,7 @@ func TestDeleteWallTimeDoesNotDegradeAcrossCycles(t *testing.T) {
 // TestDetachDeleteWallTimeDoesNotDegradeAcrossCycles is the wall-clock form of
 // the rmp #2418 gate, on a quiet machine.
 func TestDetachDeleteWallTimeDoesNotDegradeAcrossCycles(t *testing.T) {
-	got := deleteCycles(t, 5_000, 1_000, 6, true, false)
+	got := deleteCycles(t, 5_000, 1_000, 6, true, false, false)
 	wall := wallOf(got)
 	r := ratio(wall)
 	if r > maxCycleRatio {

@@ -14,6 +14,9 @@ import (
 // join the planner builds between them: nested loop, hash join, index seek in an
 // arm, the join of a USING JOIN hint. The duel compares configurations with each
 // other, which a defect common to all of them passes; here the counts are known.
+// An engine whose plan for a statement is the plan of an earlier one would only
+// repeat its execution, so it is skipped, unless its option acts without showing in
+// the plan.
 func TestRelationshipUniquenessEveryPlan(t *testing.T) {
 	testfw.Begin(t)
 	g := lpgtest.StringFloat64(t)
@@ -51,7 +54,9 @@ func TestRelationshipUniquenessEveryPlan(t *testing.T) {
 		{"MATCH (z:H)-[r1:S]->(a:X), (a)<-[r2:S]-(v:H)-[r3:S]->(b) RETURN count(*)", 2},
 		{"MATCH (z:H)-[r1:S]->(a:X), (a)<-[r2:S]-(v:H)-[r3:S]->(b) USING JOIN ON v RETURN count(*)", 2},
 	}
+	hidden := map[string]bool{} // configurations whose option no plan shows
 	for _, tg := range toggles {
+		hidden[tg.name] = tg.profile || !tg.observable
 		o := baselineOptions()
 		for _, dep := range tg.deps {
 			toggleNamed(dep).set(&o, true)
@@ -66,8 +71,19 @@ func TestRelationshipUniquenessEveryPlan(t *testing.T) {
 			}
 		}
 	})
+	ran := map[[2]string]bool{} // statement and plan
 	for _, c := range configs {
 		for _, s := range statements {
+			plan, err := c.eng.ExplainCtx(context.Background(), s.q, nil)
+			if err != nil {
+				t.Errorf("%s: EXPLAIN %s: %v", c.name, s.q, err)
+				continue
+			}
+			key := [2]string{s.q, plan}
+			if ran[key] && !hidden[c.name] {
+				continue
+			}
+			ran[key] = true
 			rows, err := runFixed(c.eng, s.q)
 			if err != nil {
 				t.Errorf("%s: %s: %v", c.name, s.q, err)
@@ -78,6 +94,7 @@ func TestRelationshipUniquenessEveryPlan(t *testing.T) {
 			}
 		}
 	}
+	t.Logf("%d plans of %d statements", len(ran), len(statements))
 }
 
 // runFixed runs q in its own transaction and returns its rows.

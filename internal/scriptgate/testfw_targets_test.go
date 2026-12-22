@@ -106,6 +106,11 @@ func TestTestfwPackageLists(t *testing.T) {
 		if dir == "internal/testfw" {
 			return
 		}
+		// The tagged file of package cypher only switches its allocation gates off
+		// (rmp #3764); the whole package takes 49 minutes with the tag and -race.
+		if dir == "cypher" {
+			return
+		}
 		for tag, dirs := range tagged {
 			if needsTag(text, tag) {
 				dirs[dir] = true

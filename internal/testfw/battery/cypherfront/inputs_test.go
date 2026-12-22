@@ -73,6 +73,39 @@ func tckQueries(t testing.TB) []string {
 	return out
 }
 
+// parsed is the outcome of parser.Parse for one statement.
+type parsed struct {
+	tree ast.Query
+	err  error
+}
+
+// tckParsed parses the statements of the TCK once: several tests read their ASTs,
+// and parsing them is most of the time of this package.
+var tckParsed = sync.OnceValue(func() map[string]parsed {
+	all, err := tckScenarios()
+	if err != nil {
+		return nil // tckQueries reports it
+	}
+	out := make(map[string]parsed, len(all))
+	for _, s := range all {
+		if _, dup := out[s.Query]; !dup {
+			tree, err := parser.Parse(s.Query)
+			out[s.Query] = parsed{tree, err}
+		}
+	}
+	return out
+})
+
+// parse is parser.Parse with the ASTs of the TCK shared between tests. The caller
+// must only read the AST: ir.FromAST, which names the anonymous entities of its
+// argument, needs one of its own.
+func parse(q string) (ast.Query, error) {
+	if p, ok := tckParsed()[q]; ok {
+		return p.tree, p.err
+	}
+	return parser.Parse(q)
+}
+
 // schema is the vocabulary of the generated statements and of the engine
 // fixture of the AutoParam test.
 var schema = cyphergen.Schema{

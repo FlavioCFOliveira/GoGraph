@@ -17,41 +17,26 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 const (
 	// spillNodes and spillValueBytes size the populated store of
-	// TestIndexBuildSpill: about 1.7 MB of index entries, above the sort chunk
-	// the hog leaves (spillChunk), so the sort writes at least two runs.
+	// TestIndexBuildSpill: about 3.3 MB of index entries, more than the sort can
+	// hold (spillShared), so it writes at least two runs.
 	spillNodes      = 8000
-	spillValueBytes = 200
-	// spillChunk is the shared-pool memory the hog leaves free: the index
-	// build's sort chunk (sortChunk: the pool's free bytes, at least 64 KiB)
-	// plus headroom for the metadata the build charges meanwhile.
-	spillChunk = 1 << 20
+	spillValueBytes = 400
+	// spillShared is the shared memory of the store that builds the index, above
+	// its page cache and WAL buffer: a bound on the build's sort chunk (the free
+	// bytes of the pool) that holds whatever the engine releases meanwhile.
+	spillShared = 2 << 20
 	// spillBatch is the number of nodes one load transaction creates.
 	spillBatch = 1000
 )
 
-// budgetTune gives a store without a memory bound a finite budget: the page
-// cache, the WAL buffer and 64 MiB of shared remainder.
-func budgetTune(o *paged.Options) {
-	if o.MemoryBudgetBytes > 0 {
-		return
-	}
-	pc, wb := o.PageCacheBytes, o.WALBufferBytes
-	if pc == 0 {
-		pc = paged.DefaultPageCacheBytes
-	}
-	if wb == 0 {
-		wb = 16 << 20
-	}
-	o.MemoryBudgetBytes = pc + wb + 64<<20
-}
-
 // TestIndexBuildSpill: CreateIndex on a store holding 8 000 nodes with a
-// distinct 200-byte indexed value, while a hog account holds all of the shared
-// memory pool but 1 MiB, builds the index through the external sort: the build
+// distinct 400-byte indexed value, reopened with 2 MiB of shared memory, builds
+// the index through the external sort: the build
 // creates its run directory (.index-build-*) through the store's data
 // filesystem, and the index then holds exactly the nodes: an equality seek of
 // every value returns its node alone, and a seek of every string returns all
@@ -61,7 +46,17 @@ func TestIndexBuildSpill(t *testing.T) {
 	env := testfw.Begin(t)
 	ctx := ctxFor(t)
 	r := env.Rand()
-	s := storetest.Open[string, int64](t, env, storetest.WithTune(budgetTune))
+	building := false // read by the tune at every open
+	s := storetest.Open[string, int64](t, env, storetest.WithTune(func(o *paged.Options) {
+		// The options that size memory are fixed: drawn ones move what is shared.
+		o.PageCacheBytes, o.EvictionReserve = 4<<20, 0
+		o.WALBufferBytes, o.Streams = wal.MinBufferBytes, 4
+		shared := int64(64 << 20)
+		if building {
+			shared = spillShared
+		}
+		o.MemoryBudgetBytes = o.PageCacheBytes + o.WALBufferBytes + shared
+	}))
 	var spills atomic.Int64
 	s.Faults().FailOn(func(op faultfs.Op) error {
 		if op.Kind == faultfs.KindMkdirAll && strings.Contains(op.Path, ".index-build-") {
@@ -94,30 +89,20 @@ func TestIndexBuildSpill(t *testing.T) {
 		}
 		nodes = nodes[:len(nodes)+len(batch)]
 	}
-	budget := g.SharedMemoryBudget()
-	pool := budget.Pool()
-	if pool.Limit() <= 0 {
-		t.Fatalf("the store's memory pool is unbounded (limit %d): the tune did not apply", pool.Limit())
+	building = true
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("close before the build: %v", err)
 	}
-	hog, err := budget.Account("battery-index-hog")
-	if err != nil {
-		t.Fatal(err)
+	if err := s.Reopen(ctx); err != nil {
+		t.Fatalf("reopen for the build: %v", err)
 	}
-	held := pool.Limit() - pool.Used() - spillChunk
-	if held <= 0 {
-		t.Fatalf("the pool has %d bytes free, below the %d-byte chunk", pool.Limit()-pool.Used(), spillChunk)
-	}
-	if err := hog.Reserve(held); err != nil {
-		t.Fatalf("hog reserve %d: %v", held, err)
-	}
+	g = s.Graph()
 	spec := paged.IndexSpec{Name: "sp_v", Token: "Sp", PropKey: "v", Entity: record.SchemaNodes, Kind: 2}
-	_, err = g.CreateIndex(ctx, spec)
-	hog.Release(held)
-	if err != nil {
-		t.Fatalf("CreateIndex under a %d-byte chunk: %v", spillChunk, err)
+	if _, err := g.CreateIndex(ctx, spec); err != nil {
+		t.Fatalf("CreateIndex with %d bytes of shared memory: %v", spillShared, err)
 	}
 	if spills.Load() == 0 {
-		t.Fatalf("CreateIndex of %d entries of %d bytes under a %d-byte chunk created no run directory: the external sort did not spill", spillNodes, spillValueBytes, spillChunk)
+		t.Fatalf("CreateIndex of %d entries of %d bytes with %d bytes of shared memory created no run directory: the external sort did not spill", spillNodes, spillValueBytes, spillShared)
 	}
 	tok, _ := tokenID(ctx, t, g, record.TokenLabel, "Sp")
 	pk, _ := tokenID(ctx, t, g, record.TokenPropKey, "v")

@@ -388,9 +388,14 @@ func drawProps(r *rand.Rand) []record.Prop {
 	return ps
 }
 
-// runRef is a well-formed dynamic-run reference (§10.1: 64 + 64·unit).
+// runRef is a well-formed dynamic-run reference (§10.1: 64 + 64·unit) into a page
+// that may hold runs, so not a fixed page of the file (§5.3).
 func runRef(r *rand.Rand) record.PagePtr {
-	p, ok := record.MakePagePtr(randgen.Uint64(r, 3, 1<<40), uint16(64+64*r.IntN(record.DynUnitsPerPage)))
+	page := randgen.Uint64(r, 3, 1<<40)
+	for pagefile.IsReservedPage(pagefile.FileKindProps, page) {
+		page = randgen.Uint64(r, 3, 1<<40)
+	}
+	p, ok := record.MakePagePtr(page, uint16(64+64*r.IntN(record.DynUnitsPerPage)))
 	if !ok {
 		panic("runRef: invalid PagePtr")
 	}
@@ -583,8 +588,10 @@ func TestRelSlot(t *testing.T) {
 		if err := record.EncodeRelSlot(we, &spec, nil, &img); err != nil {
 			t.Fatalf("EncodeRelSlot(%+v, weight %d bytes, props %d bytes): %v", we, len(spec.Weight), len(pb), err)
 		}
+		var run record.PagePtr
 		if img.InRun {
-			img.SetRun(runRef(r))
+			run = runRef(r)
+			img.SetRun(run)
 		}
 		s, err := record.DecodeRelSlot(&img.Words, we)
 		if err != nil {
@@ -596,6 +603,9 @@ func TestRelSlot(t *testing.T) {
 		}
 		if s.Header != wantHdr || s.Src != spec.Src || s.Dst != spec.Dst || s.Type != spec.Type || s.Loop() != (spec.Src == spec.Dst) {
 			t.Fatalf("DecodeRelSlot: %+v, want header %+v src %d dst %d type %d", s, wantHdr, spec.Src, spec.Dst, spec.Type)
+		}
+		if s.DynRef != run {
+			t.Fatalf("DecodeRelSlot: run reference %#x, want %#x", s.DynRef, run)
 		}
 		uv := binary.AppendUvarint(nil, uint64(len(spec.Weight)))
 		switch {

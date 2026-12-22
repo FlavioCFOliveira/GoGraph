@@ -25,5 +25,6 @@
 //
 // # Concurrency contract
 //
-// The tests share no state beyond the immutable input lists, built once.
+// The tests share no state beyond the input lists and the ASTs of the TCK
+// statements, built once and only read.
 package cypherfront

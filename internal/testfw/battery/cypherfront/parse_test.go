@@ -18,8 +18,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/stress"
 )
 
-// generatedStatements is the number of generated statements per property.
-const generatedStatements = 100
+// generatedStatements is the number of generated statements per property: a
+// generated one takes many times as long to parse as one of the TCK.
+func generatedStatements() int {
+	if testfw.Layer() >= testfw.Soak {
+		return 100
+	}
+	return 40
+}
 
 // printForms hold each construct a statement can be printed without by mistake.
 var printForms = source{"forms", []string{
@@ -38,12 +44,12 @@ var printForms = source{"forms", []string{
 func TestPrintRoundTrip(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
-	for _, src := range append(sources(t, r, testfw.AtLeast(r, generatedStatements)), printForms) {
+	for _, src := range append(sources(t, r, testfw.AtLeast(r, generatedStatements())), printForms) {
 		t.Run(src.name, func(t *testing.T) {
 			testfw.Begin(t)
 			parsed := 0
 			checkEach(t, src, func(q string) string {
-				q1, err := parser.Parse(q)
+				q1, err := parse(q)
 				if err != nil {
 					if src.name != "tck" { // the TCK also holds statements to refuse
 						return "does not parse: " + err.Error()
@@ -77,10 +83,10 @@ func TestPrintRoundTrip(t *testing.T) {
 func TestParseStrictAgrees(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
-	srcs := append(sources(t, r, testfw.AtLeast(r, generatedStatements)), printForms)
+	srcs := append(sources(t, r, testfw.AtLeast(r, generatedStatements())), printForms)
 	var broken source
 	broken.name = "broken"
-	for range testfw.AtLeast(r, generatedStatements) {
+	for range testfw.AtLeast(r, generatedStatements()) {
 		broken.queries = append(broken.queries, mutate(r, testfw.Pick(r, testfw.Pick(r, srcs).queries)))
 	}
 	for _, src := range append(srcs, broken) {
@@ -93,7 +99,7 @@ func TestParseStrictAgrees(t *testing.T) {
 
 // strictDisagreement returns how Parse and ParseStrict differ on q, or "".
 func strictDisagreement(q string) string {
-	tree, err := parser.Parse(q)
+	tree, err := parse(q)
 	strict, errs := parser.ParseStrict(q)
 	for _, e := range errs {
 		if why := typedParseError(e); why != "" {
@@ -155,7 +161,7 @@ func mutate(r *rand.Rand, q string) string {
 func TestPlanMode(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
-	qs := append(corpusStatements(t), generated(r, 50)...)
+	qs := append(corpusStatements(t), generated(r, generatedStatements()/2)...)
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, q := range qs {
@@ -188,8 +194,13 @@ func TestParseConcurrent(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	inputs := append(corpusStatements(t), generated(r, 15)...)
+	every := 40 // one statement of the TCK in so many
+	if testfw.Layer() < testfw.Soak {
+		testfw.Shuffle(r, inputs)
+		inputs, every = inputs[:len(inputs)/2], 80
+	}
 	for _, q := range tckQueries(t) {
-		if r.IntN(40) == 0 {
+		if r.IntN(every) == 0 {
 			inputs = append(inputs, q, mutate(r, q))
 		}
 	}
@@ -209,14 +220,19 @@ func TestParseConcurrent(t *testing.T) {
 	stress.SameAsSerial(t, env, stress.MaxShortLevel, work, func(a, b string) bool { return a == b })
 }
 
-// TestNestingIsBounded feeds each construct that nests or chains 10 000 deep, far
-// beyond any real statement. Bracket nesting must be refused with a ParseError
+// TestNestingIsBounded feeds each construct that nests or chains 10 000 deep
+// (chains of clauses 2 500 deep in the short layer), far beyond any real statement. Bracket nesting must be refused with a ParseError
 // before it recurses. A chain may be accepted, and then the passes behind the
 // parser must take it too. A stack overflow cannot be recovered from: it would end
 // the test process.
 func TestNestingIsBounded(t *testing.T) {
 	testfw.Begin(t)
 	const depth = 10_000
+	// The passes behind the parser take seconds over this many clauses.
+	clauses := depth
+	if testfw.Layer() < testfw.Soak {
+		clauses = depth / 4
+	}
 	nest := func(before, open, mid, end, after string) string {
 		return before + strings.Repeat(open, depth) + mid + strings.Repeat(end, depth) + after
 	}
@@ -245,8 +261,8 @@ func TestNestingIsBounded(t *testing.T) {
 		{"label chain", nest("MATCH (n", ":A", "", "", ") RETURN n"), false},
 		{"path chain", nest("MATCH ()", "--()", "", "", " RETURN 1"), false},
 		{"IS NULL chain", nest("RETURN 1", " IS NULL", "", "", ""), false},
-		{"UNWIND clauses", nest("", "UNWIND [1] AS x ", "RETURN 1", "", ""), false},
-		{"UNION branches", nest("RETURN 1 AS x", " UNION RETURN 1 AS x", "", "", ""), false},
+		{"UNWIND clauses", strings.Repeat("UNWIND [1] AS x ", clauses) + "RETURN 1", false},
+		{"UNION branches", "RETURN 1 AS x" + strings.Repeat(" UNION RETURN 1 AS x", clauses), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			testfw.Begin(t)

@@ -34,7 +34,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
+	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 )
 
 // wantTxQuotaCode mirrors server.txQuotaRefusalCode, which is unexported and so
@@ -104,14 +106,17 @@ func TestAbandonedTx_IdleReaperBoundsTheReaderStall(t *testing.T) {
 // idle bound is the right instrument: a transaction that keeps talking must NOT
 // be killed by the idle bound, however long it lives. Without this the fix would
 // simply be a shorter total timeout wearing a different name.
+//
+// The server runs on a fake clock, so the time between two messages is what the
+// test says, not what a loaded host makes of it (rmp #3863).
 func TestAbandonedTx_BusyTransactionIsNotReaped(t *testing.T) {
 	t.Parallel()
 	const idleBound = 300 * time.Millisecond
-	addr := startTestServer(t, server.Options{
-		ConnTimeout:      30 * time.Second,
+	clk := clock.NewFake(time.Unix(0, 0))
+	addr := startTestServerWithClock(t, server.Options{
 		DefaultTxTimeout: 20 * time.Second,
 		MaxTxIdleTime:    idleBound,
-	})
+	}, clk)
 
 	c := newBoltTestClient(t, addr)
 	defer c.close(t)
@@ -119,21 +124,33 @@ func TestAbandonedTx_BusyTransactionIsNotReaped(t *testing.T) {
 	c.hello(t)
 	c.begin(t)
 
-	// Live for several multiples of the idle bound, sending a message in each
-	// interval. Every one must succeed.
-	const rounds = 6
-	for i := 0; i < rounds; i++ {
-		time.Sleep(idleBound / 2)
+	// Live for three times the idle bound, sending a message in each interval.
+	// Every one must succeed.
+	for range 6 {
+		clk.Advance(idleBound / 2)
 		c.run(t, "CREATE (:Busy {v: 1})", nil)
 		c.pullAll(t)
 	}
-	total := time.Duration(rounds) * (idleBound / 2)
-	if total <= idleBound {
-		t.Fatalf("test misconfigured: the transaction lived %v, not longer than the %v idle bound",
-			total, idleBound)
-	}
 	// The transaction must still be alive and committable.
 	c.commit(t)
+
+	// The bound was in force: a transaction silent for longer is reaped. Real time
+	// only bounds the wait for the server to notice.
+	c.begin(t)
+	clk.Advance(idleBound + time.Millisecond)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		resp, err := c.pingTx()
+		if err != nil {
+			return // the connection was closed
+		}
+		switch resp.(type) {
+		case *proto.Failure, *proto.Ignored:
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a transaction silent for more than the idle bound (%v) was not reaped", idleBound)
+		}
+	}
 }
 
 // TestAbandonedTx_PerPrincipalCapRejectsWithTypedError pins acceptance criterion

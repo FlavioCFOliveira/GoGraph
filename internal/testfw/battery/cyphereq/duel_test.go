@@ -28,7 +28,7 @@ import (
 
 // Workload sizes.
 const (
-	shortSeeds = 20
+	shortSeeds = 10 // each adds a store and eight engines
 	soakSeeds  = 60
 	perSeed    = 30 // Full statements compared per seed, scaled by the multiplier
 	randomSets = 4  // K random toggle sets

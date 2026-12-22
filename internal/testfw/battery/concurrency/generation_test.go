@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -21,6 +22,7 @@ type genRun struct {
 	known        map[*csr.CSR[float64]]bool // read-only once the run starts
 	closeStarted atomic.Bool
 	closeDone    atomic.Bool
+	anyPublished atomic.Bool
 	published    [][]*generation.Generation[float64] // goroutine i writes only [i]
 }
 
@@ -86,6 +88,7 @@ func (s *genRun) publisher(_ context.Context, g *stress.Goroutine) error {
 				return errors.New("Publish returned a generation not holding the published CSR")
 			}
 			mine = append(mine, gen)
+			s.anyPublished.Store(true)
 		case errors.Is(err, generation.ErrClosed):
 			if !s.closeStarted.Load() {
 				return errors.New("Publish returned ErrClosed before Close started")
@@ -97,14 +100,20 @@ func (s *genRun) publisher(_ context.Context, g *stress.Goroutine) error {
 	return nil
 }
 
-// closer reads for half its operations, closes the publisher, then keeps
-// reading to check the post-close contract.
+// closer reads for half its operations, closes the publisher once a generation
+// was published, then keeps reading to check the post-close contract.
 func (s *genRun) closer(_ context.Context, g *stress.Goroutine) error {
 	for i := range g.Ops {
 		if g.Stopped() {
 			return nil
 		}
 		if i == g.Ops/2 {
+			for !s.anyPublished.Load() {
+				if g.Stopped() {
+					return nil
+				}
+				runtime.Gosched()
+			}
 			s.closeStarted.Store(true)
 			s.p.Close()
 			s.closeDone.Store(true)

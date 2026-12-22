@@ -195,7 +195,23 @@ func busiest[W comparable](f *Fixture[W], out bool) graph.NodeID {
 	return best
 }
 
-// runBusy is the busy row: nested Out and In calls inside an open iteration.
+// withArcs returns the nodes with an arc in the direction asked (out: Out).
+func withArcs[W comparable](f *Fixture[W], out bool) []graph.NodeID {
+	m := f.In
+	if out {
+		m = f.Out
+	}
+	var nodes []graph.NodeID
+	for _, n := range f.Nodes {
+		if len(m[n]) > 0 {
+			nodes = append(nodes, n)
+		}
+	}
+	return nodes
+}
+
+// runBusy is the busy row: nested Out and In calls inside an open iteration, on
+// nodes with arcs, of which a source that ignores the rule yields some.
 func runBusy[W comparable](t *testing.T, env *testfw.Env, f *Fixture[W]) {
 	ctx := t.Context()
 	r := env.Rand()
@@ -213,8 +229,8 @@ func runBusy[W comparable](t *testing.T, env *testfw.Env, f *Fixture[W]) {
 		var got []search.Arc[W]
 		for arc := range outer {
 			if len(got) == at {
-				other := testfw.Pick(r, f.Nodes)
 				innerOut := r.IntN(2) == 0
+				other := testfw.Pick(r, withArcs(f, innerOut))
 				inner := f.Source.In(ctx, other)
 				if innerOut {
 					inner = f.Source.Out(ctx, other)
