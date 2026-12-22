@@ -5,6 +5,8 @@ package boltserver
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
@@ -38,7 +40,7 @@ func (c *client) writeWithBookmark(q string) string {
 // TestBookmarks checks docs/bolt.md, Protocol conformance notes, bookmark: an
 // autocommit statement's terminal SUCCESS and a COMMIT SUCCESS carry a
 // bookmark, a statement inside an explicit transaction does not; bookmarks
-// increase (server.NextBookmark: a monotonically increasing counter); a read
+// increase (each Server numbers its own, rmp #3772); a read
 // that presents the bookmark of a write, on another connection, sees the
 // write; an unknown bookmark is accepted (incoming bookmarks are logged and
 // otherwise ignored).
@@ -219,5 +221,50 @@ func TestRoute(t *testing.T) {
 	awaitNoTransactions(t, srv, boundWithin)
 	if n := f.mustCount(ctx, t, "RouteTx"); n != 0 {
 		t.Fatalf("%d :RouteTx nodes after ROUTE in a transaction, want 0 (rolled back)", n)
+	}
+}
+
+// bookmarkNumber parses the counter of a bookmark "FB:kXXXXXXXX".
+func bookmarkNumber(t *testing.T, bm string) uint64 {
+	t.Helper()
+	n, err := strconv.ParseUint(strings.TrimPrefix(bm, "FB:k"), 16, 64)
+	if err != nil || !strings.HasPrefix(bm, "FB:k") {
+		t.Fatalf("bookmark %q is not FB:k<hex>: %v", bm, err)
+	}
+	return n
+}
+
+// TestBookmarkNumberingPerServer starts two servers in one process: each
+// numbers its own bookmarks from 1, and commits on one never advance the
+// other's numbering (rmp #3772). Autocommit and COMMIT bookmarks share a
+// server's sequence.
+func TestBookmarkNumberingPerServer(t *testing.T) {
+	env := testfw.Begin(t)
+	f := newFixture(t, env)
+	ver := testfw.Pick(env.Rand(), modernVersions())
+	env.AddNote(fmt.Sprintf("bolt=%d.%d", ver.Major, ver.Minor))
+	servers := [2]*client{
+		login(t, startServer(t, f.eng, &server.Options{}).addr, ver),
+		login(t, startServer(t, f.eng, &server.Options{}).addr, ver),
+	}
+	var want [2]uint64
+	for i := range testfw.AtLeast(env.Rand(), 8) {
+		s := env.Rand().IntN(2)
+		if i < 2 {
+			s = i // both servers commit before any other draw
+		}
+		c := servers[s]
+		var bm string
+		if env.Rand().IntN(2) == 0 {
+			bm = c.writeWithBookmark(fmt.Sprintf("CREATE (:BMN {i: %d}) RETURN 1", i))
+		} else {
+			c.expect("BEGIN", beginMsg(nil), kSuccess)
+			c.value(fmt.Sprintf("CREATE (:BMN {i: %d}) RETURN 1", i))
+			bm = bookmarkOf(c.expect("COMMIT", &proto.Commit{}, kSuccess).meta)
+		}
+		want[s]++
+		if got := bookmarkNumber(t, bm); got != want[s] {
+			t.Fatalf("commit %d on server %d: bookmark %s (number %d), want number %d: the servers share a numbering", i, s, bm, got, want[s])
+		}
 	}
 }

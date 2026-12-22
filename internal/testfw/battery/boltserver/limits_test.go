@@ -6,8 +6,10 @@ package boltserver
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -420,47 +422,133 @@ func limitDefaultTxTimeout(t *testing.T, f *fixture, srv *boltServer, ver proto.
 	}
 }
 
-// TestAutocommitTxTimeoutKey sends the autocommit timeout under the key the
-// Bolt specification defines for RUN, tx_timeout (bolt/message.adoc, "Request
-// message RUN": extra::Dictionary(bookmarks, tx_timeout, ...); the official Go
-// driver v6.4.0 sends it, neo4j/internal/bolt/bolt5.go toMeta), on a server
-// with no default and no cap: the statement must time out.
-func TestAutocommitTxTimeoutKey(t *testing.T) {
-	env := testfw.Begin(t)
-	testfw.AwaitsFix(t, "rmp #3771: bolt/server reads the autocommit RUN timeout from extra key \"timeout\" (session.go handleRun), not the specified \"tx_timeout\", so a driver's autocommit timeout is ignored")
-	f := newFixture(t, env)
-	srv := startServer(t, f.eng, &server.Options{})
-	c := login(t, srv.addr, testfw.Pick(env.Rand(), modernVersions()))
-	run := runMsg(slowQuery, nil)
-	run.Extra["tx_timeout"] = int64(timeBound / time.Millisecond)
-	c.expect("RUN", run, kSuccess)
-	if err := c.send(pullAll); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.nc.SetReadDeadline(time.Now().Add(boundWithin)); err != nil {
-		t.Fatal(err)
-	}
-	b, err := c.cr.ReadMessage()
-	if err != nil {
-		// Still counting: interrupt it so the test ends.
-		_ = c.nc.SetReadDeadline(time.Time{})
-		if err := c.send(&proto.Reset{}); err != nil {
-			t.Fatal(err)
+// stillRunning sends msgs (a slow statement and its PULL) and requires that no
+// FAILURE and no completion arrive within d; it then interrupts the statement
+// with RESET and drains to the RESET SUCCESS. RESET jumps the queue here: at
+// most one message sits between it and the one executing (docs/bolt.md,
+// Message support).
+func (c *client) stillRunning(what string, d time.Duration, msgs ...any) {
+	c.t.Helper()
+	for _, m := range msgs {
+		if err := c.send(m); err != nil {
+			c.t.Fatal(err)
 		}
-		for range 2 {
-			if _, err := c.recv(); err != nil {
-				t.Errorf("draining after RESET: %v", err)
+	}
+	if err := c.nc.SetReadDeadline(time.Now().Add(d)); err != nil {
+		c.t.Fatal(err)
+	}
+	replies := 0
+	for {
+		b, err := c.cr.ReadMessage()
+		if err != nil {
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				c.t.Fatalf("%s: connection ended: %v", what, err)
+			}
+			break
+		}
+		m, err := proto.DecodeResponse(packstream.NewDecoder(bytes.NewReader(b)))
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		switch x := m.(type) {
+		case *proto.Failure:
+			c.t.Fatalf("%s: FAILURE %s %q within %v, want the statement still running", what, x.Code, x.Message, d)
+		case *proto.Success:
+			replies++
+			if replies == len(msgs) {
+				c.t.Fatalf("%s: the slow statement completed", what)
 			}
 		}
-		t.Fatalf("an autocommit statement with tx_timeout %v still runs after %v", timeBound, boundWithin)
 	}
-	m, err := proto.DecodeResponse(packstream.NewDecoder(bytes.NewReader(b)))
-	if err != nil {
-		t.Fatal(err)
+	if err := c.send(&proto.Reset{}); err != nil {
+		c.t.Fatal(err)
 	}
-	if fl, ok := m.(*proto.Failure); !ok || fl.Code != codeTimedOut {
-		t.Fatalf("PULL of a statement with tx_timeout: %#v, want FAILURE %s", m, codeTimedOut)
+	// The requests still unanswered draw FAILURE (interrupted) or IGNORED;
+	// the RESET draws SUCCESS {} (docs/bolt.md, Message support).
+	for {
+		rep, err := c.recv()
+		if err != nil {
+			c.t.Fatalf("%s: draining after RESET: %v", what, err)
+		}
+		switch {
+		case rep.kind == kClosed:
+			c.t.Fatalf("%s: connection closed after RESET", what)
+		case rep.kind == kSuccess && len(rep.meta) == 0:
+			return
+		}
 	}
+}
+
+// slowRun is RUN slowQuery with the given extra entries.
+func slowRun(extra map[string]packstream.Value) *proto.Run {
+	r := runMsg(slowQuery, nil)
+	for k, v := range extra {
+		r.Extra[k] = v
+	}
+	return r
+}
+
+// TestAutocommitTxTimeoutKey checks the timeout of an autocommit RUN (rmp
+// #3771). The key is tx_timeout, in milliseconds (bolt/message.adoc,
+// "Request message RUN": extra::Dictionary(bookmarks, tx_timeout, ...); the
+// official Go driver v6.4.0 sends it, neo4j/internal/bolt/bolt5.go toMeta);
+// the key "timeout" is honoured only when tx_timeout is absent; a tx_timeout
+// that is not a positive Integer within the Duration range counts as unset
+// (the server default applies) and still suppresses the fallback; the value
+// binds one RUN only; and inside an explicit transaction it is not used.
+func TestAutocommitTxTimeoutKey(t *testing.T) {
+	env := testfw.Begin(t)
+	f := newFixture(t, env)
+	ver := testfw.Pick(env.Rand(), modernVersions())
+	env.AddNote(fmt.Sprintf("bolt=%d.%d", ver.Major, ver.Minor))
+	ms := int64(timeBound / time.Millisecond)
+	long := int64(10 * 60 * 1000)
+	// runFor stays below boundWithin and far above timeBound, so a statement
+	// bounded by timeBound would have failed long before.
+	const runFor = 1500 * time.Millisecond
+	unbounded := startServer(t, f.eng, &server.Options{})
+	defaulted := startServer(t, f.eng, &server.Options{DefaultStatementTimeout: timeBound})
+	rows := []struct {
+		name  string
+		srv   *boltServer
+		extra map[string]packstream.Value
+		bound bool // the statement must time out at timeBound
+	}{
+		{"tx_timeout", unbounded, map[string]packstream.Value{"tx_timeout": ms}, true},
+		{"tx_timeout over timeout", unbounded, map[string]packstream.Value{"tx_timeout": ms, "timeout": long}, true},
+		{"timeout fallback", unbounded, map[string]packstream.Value{"timeout": ms}, true},
+		{"unusable tx_timeout suppresses the fallback", unbounded, map[string]packstream.Value{"tx_timeout": "300", "timeout": ms}, false},
+		{"overflowing tx_timeout leaves the default", defaulted, map[string]packstream.Value{"tx_timeout": int64(math.MaxInt64)}, true},
+		{"wrapping tx_timeout leaves the default", defaulted, map[string]packstream.Value{"tx_timeout": int64(1 << 62)}, true},
+		{"negative tx_timeout leaves the default", defaulted, map[string]packstream.Value{"tx_timeout": int64(-1)}, true},
+		{"no timeout, no default", unbounded, nil, false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			c := login(t, row.srv.addr, ver)
+			if row.bound {
+				c.expectTimedOut(row.name, slowRun(row.extra))
+			} else {
+				c.stillRunning(row.name, runFor, slowRun(row.extra), pullAll)
+			}
+			c.alive("the session after the statement")
+		})
+	}
+	t.Run("binds one RUN only", func(t *testing.T) {
+		c := login(t, unbounded.addr, ver)
+		// Both keys: a timeout must not stick to the connection.
+		c.expectTimedOut("RUN with timeout", slowRun(map[string]packstream.Value{"timeout": ms}))
+		c.stillRunning("the next RUN, without a timeout", runFor, slowRun(nil), pullAll)
+		c.expectTimedOut("RUN with tx_timeout", slowRun(map[string]packstream.Value{"tx_timeout": ms}))
+		c.stillRunning("the next RUN, without a timeout", runFor, slowRun(nil), pullAll)
+	})
+	t.Run("not used inside a transaction", func(t *testing.T) {
+		c := login(t, unbounded.addr, ver)
+		c.expect("BEGIN", beginMsg(nil), kSuccess)
+		c.stillRunning("RUN with tx_timeout inside BEGIN", runFor, slowRun(map[string]packstream.Value{"tx_timeout": ms}), pullAll)
+		c.alive("the session after RESET")
+	})
 }
 
 // nestedList returns depth nested single-element lists around 1.

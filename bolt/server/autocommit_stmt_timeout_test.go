@@ -167,7 +167,7 @@ func TestSession_CarriesTheConfiguredStmtTimeout(t *testing.T) {
 		if sess.defaultStmtTimeout != configured {
 			t.Fatalf("session defaultStmtTimeout = %v; want the configured %v", sess.defaultStmtTimeout, configured)
 		}
-		if got := resolveStmtTimeout(sess.stmtTimeout, sess.defaultStmtTimeout, sess.maxStmtTimeout); got != configured {
+		if got := resolveStmtTimeout(0, sess.defaultStmtTimeout, sess.maxStmtTimeout); got != configured {
 			t.Fatalf("effective autocommit bound = %v; want the configured %v", got, configured)
 		}
 	})
@@ -175,7 +175,7 @@ func TestSession_CarriesTheConfiguredStmtTimeout(t *testing.T) {
 	t.Run("unconfigured-is-unbounded", func(t *testing.T) {
 		t.Parallel()
 		sess := newReadySession(t)
-		if got := resolveStmtTimeout(sess.stmtTimeout, sess.defaultStmtTimeout, sess.maxStmtTimeout); got != 0 {
+		if got := resolveStmtTimeout(0, sess.defaultStmtTimeout, sess.maxStmtTimeout); got != 0 {
 			t.Fatalf("effective autocommit bound on an UNconfigured session = %v; want 0. "+
 				"rmp #2807 set DefaultStatementTimeout to 0, matching PostgreSQL's statement_timeout; "+
 				"see the constant's godoc for what that costs", got)

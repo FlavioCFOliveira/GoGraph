@@ -169,12 +169,13 @@ type Session struct {
 	// connection; used to populate the routing table in ROUTE responses.
 	localAddr string
 
+	// bookmarks mints the bookmarks this session sends: its Server's sequence
+	// (setBookmarkSeq), or a sequence of its own when constructed directly.
+	bookmarks *bookmarkSeq
+
 	// columns holds the ordered column names of the current result, matching
 	// result.Columns() at the time RUN was processed.
 	columns []string
-
-	// stmtTimeout is extracted from RUN extra metadata ("timeout" key, ms).
-	stmtTimeout time.Duration
 
 	// maxStmtTimeout is the server-side cap applied to client-supplied timeouts.
 	// Zero means no cap.
@@ -201,7 +202,7 @@ type Session struct {
 
 	// defaultStmtTimeout is the bounded timeout applied to an AUTOCOMMIT
 	// statement (a bare RUN outside an explicit transaction) when the client
-	// supplies no per-statement "timeout" of its own. It is the autocommit
+	// supplies no timeout of its own (see [runClientTimeout]). It is the autocommit
 	// counterpart of defaultTxTimeout: a finite value guarantees an
 	// authenticated client cannot pin a CPU core indefinitely with a
 	// super-linear-runtime / single-row-result statement (a disconnected
@@ -335,6 +336,17 @@ func newSession(eng *cypher.Engine, auth AuthHandler, localAddr string) *Session
 		defaultStmtTimeout: DefaultStatementTimeout,
 		clk:                clock.Real(),
 		serverDatabase:     DefaultDatabaseName,
+		bookmarks:          &bookmarkSeq{},
+	}
+}
+
+// setBookmarkSeq makes the session mint its bookmarks from q, the sequence of
+// its Server, so every session of one Server shares one numbering and no two
+// Servers share any. A nil q is ignored, leaving the session's own sequence
+// (a session constructed directly, as in unit tests).
+func (s *Session) setBookmarkSeq(q *bookmarkSeq) {
+	if q != nil {
+		s.bookmarks = q
 	}
 }
 
@@ -452,7 +464,7 @@ func (s *Session) setDefaultTxTimeout(d time.Duration) {
 }
 
 // setDefaultStmtTimeout sets the wall-clock bound applied to an autocommit
-// statement when the client supplies no per-statement "timeout". Non-positive
+// statement when the client supplies no timeout (see [runClientTimeout]). Non-positive
 // values are ignored, leaving [DefaultStatementTimeout] in place — which since
 // rmp #2807 is 0, so the bound stays DISABLED unless an operator sets a positive
 // [Options.DefaultStatementTimeout]. Intended for the server bootstrap path.
@@ -488,6 +500,34 @@ func resolveStmtTimeout(client, def, hardCap time.Duration) time.Duration {
 		effective = hardCap
 	}
 	return effective
+}
+
+// runClientTimeout returns the timeout, in force for this statement only, that
+// an autocommit RUN asks for, or 0 when it asks for none. The key is
+// tx_timeout, in milliseconds (bolt/message.adoc, "Request message RUN": the
+// auto-commit extra carries bookmarks, tx_timeout, tx_metadata, mode, db,
+// imp_user and the notification filters), as the official drivers send it.
+// The key "timeout", which this server read before rmp #3771, is honoured
+// only when tx_timeout is absent. The value gets the checks BEGIN applies to
+// its tx_timeout: anything but a positive Integer that converts to a Duration
+// without overflow (#1484) is treated as unset, so the server default applies
+// — and a tx_timeout that is present but unusable still suppresses the
+// fallback key. Inside an explicit transaction the value is not used: the
+// transaction carries the deadline installed at BEGIN.
+func runClientTimeout(extra map[string]packstream.Value) time.Duration {
+	v, ok := extra["tx_timeout"]
+	if !ok {
+		v, ok = extra["timeout"]
+	}
+	if !ok {
+		return 0
+	}
+	ms, ok := v.(int64)
+	if !ok {
+		return 0
+	}
+	d, _ := clientMillisToDuration(ms)
+	return d
 }
 
 // maxClientTimeoutMillis is the largest client-supplied timeout, in
@@ -1240,19 +1280,10 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 			slog.Any("bookmarks", bms))
 	}
 
-	// Extract optional statement timeout from extra metadata and apply the
-	// server-side cap (maxStmtTimeout). When the client supplies no timeout
-	// but maxStmtTimeout is set, the cap is applied unconditionally.
-	if v, ok := m.Extra["timeout"]; ok {
-		if ms, ok := v.(int64); ok {
-			// Convert overflow-safely (#1484); a non-positive or overflowing
-			// per-statement timeout is ignored rather than wrapping to a
-			// non-positive duration.
-			if d, ok := clientMillisToDuration(ms); ok {
-				s.stmtTimeout = d
-			}
-		}
-	}
+	// The client's timeout for this autocommit statement ([runClientTimeout]):
+	// it applies to this RUN only, and the server-side cap (maxStmtTimeout)
+	// clamps it. When the client supplies no timeout but maxStmtTimeout is set,
+	// the cap is applied unconditionally.
 	// Resolve the effective wall-clock bound for this autocommit statement. A
 	// client-supplied timeout wins; otherwise the server default applies, which
 	// since rmp #2807 is 0 — no bound. #1828 added that default as a mandatory
@@ -1264,7 +1295,7 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// The bound here governs only the autocommit RunAny path below (an explicit
 	// transaction carries its own deadline installed at BEGIN and ignores
 	// runCtx).
-	effective := resolveStmtTimeout(s.stmtTimeout, s.defaultStmtTimeout, s.maxStmtTimeout)
+	effective := resolveStmtTimeout(runClientTimeout(m.Extra), s.defaultStmtTimeout, s.maxStmtTimeout)
 
 	// Record the client's database selection for this statement. Inside an
 	// explicit transaction BEGIN already recorded it and RUN carries no `db`
@@ -1615,7 +1646,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// is written — csess.RunAny commits internally — so a token minted here
 		// names work that is durable, not work in flight.
 		if s.autocommitStmt {
-			s.bookmark = NextBookmark()
+			s.bookmark = s.bookmarks.next()
 			meta["bookmark"] = s.bookmark
 		}
 		// This is the SUCCESS the driver turns into the ResultSummary, so `db`
@@ -1743,7 +1774,7 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	if !hasMore {
 		// Same contract as the PULL terminal SUCCESS; see the note there (rmp #2563).
 		if s.autocommitStmt {
-			s.bookmark = NextBookmark()
+			s.bookmark = s.bookmarks.next()
 			meta["bookmark"] = s.bookmark
 		}
 		// A DISCARD terminates the stream just as a PULL does, and the driver
@@ -1993,7 +2024,7 @@ func (s *Session) handleCommit() ([]any, error) {
 	}
 	s.state = next
 	s.txActive = false
-	s.bookmark = NextBookmark()
+	s.bookmark = s.bookmarks.next()
 	return []any{&proto.Success{Metadata: map[string]packstream.Value{
 		"bookmark": s.bookmark,
 	}}}, nil

@@ -622,7 +622,9 @@ type Options struct {
 
 	// DefaultStatementTimeout is the wall-clock bound applied to an AUTOCOMMIT
 	// statement (a bare RUN outside an explicit transaction) when the client
-	// supplies no per-statement `timeout` of its own. It is the autocommit
+	// supplies no timeout of its own: the RUN extra `tx_timeout` (milliseconds,
+	// per the Bolt specification), or, only when `tx_timeout` is absent, the
+	// key `timeout` this server read before rmp #3771. It is the autocommit
 	// counterpart of DefaultTxTimeout.
 	//
 	// Three-way contract, the same for all four timeout fields:
@@ -856,9 +858,12 @@ type Server struct {
 	// connection's pooled decoder (nil-safe; disabled when the resolved limit is
 	// <= 0). It bounds aggregate pre-auth decode memory across connections.
 	inbound *packstream.InboundBudget
-	cancel  context.CancelFunc // guarded by mu; stops the accept loop
-	opts    Options
-	wg      sync.WaitGroup
+	// bookmarks numbers the bookmarks of every session of this Server, and of
+	// no other Server (rmp #3772). Safe for concurrent use.
+	bookmarks *bookmarkSeq
+	cancel    context.CancelFunc // guarded by mu; stops the accept loop
+	opts      Options
+	wg        sync.WaitGroup
 	// closeOnce guards the one-and-only Close of closer: Serve's drained-exit
 	// path and Shutdown's drain-success branch may both reach closeOwned (ctx
 	// cancellation plus an explicit Shutdown, or a double Shutdown), and the
@@ -952,6 +957,8 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 		txQuota: newTxQuota(opts.MaxOpenTxPerPrincipal),
 		txReg:   newTxRegistry(clock.Real()),
 		inbound: packstream.NewInboundBudget(resolveMaxInboundDecodeBytesReserved(opts.MaxInboundDecodeBytes, enginePageCacheBytes(eng))),
+		// The per-Server bookmark sequence (rmp #3772).
+		bookmarks: &bookmarkSeq{},
 	}, nil
 }
 
@@ -1353,6 +1360,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	sess.setMaxTxIdle(s.opts.MaxTxIdleTime)
 	sess.setTxQuota(s.txQuota)
 	sess.setTxRegistry(s.txReg, remote)
+	sess.setBookmarkSeq(s.bookmarks)
 
 	// Stream RECORD messages incrementally: handlePull hands each record to
 	// this sink, which encodes and writes it to the connection immediately
