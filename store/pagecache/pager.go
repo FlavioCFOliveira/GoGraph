@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -90,7 +92,8 @@ type PagerConfig struct {
 	// selects DefaultMaxConcurrentIO.
 	MaxConcurrentIO int
 	// Acct, when non-nil, is charged for the I/O scratch buffers
-	// (MaxConcurrentIO pages).
+	// (MaxConcurrentIO pages) and the write-back ordering state (24 bytes
+	// per frame).
 	Acct *memtrack.Account
 }
 
@@ -111,8 +114,9 @@ type PagerConfig struct {
 //     images and WILL_INIT blocks use it;
 //   - [Pager.WriteBack] copies a dirty frame under its shared latch, releases
 //     the latch, makes the WAL durable up to the copy's page LSN, sets the
-//     checksum on the copy and writes it, then clears DIRTY only if the frame
-//     did not change meanwhile;
+//     checksum on the copy and writes it unless a newer copy of the frame was
+//     already written, then clears DIRTY only if the frame did not change
+//     meanwhile; the frame stays pinned until the write-back ends;
 //   - [Pager.SyncFile] fsyncs a data file; an fsync failure is fail-stop,
 //     never retried (docs/isolation-design.md fsync policy).
 //
@@ -147,6 +151,7 @@ type Pager struct {
 
 	scratch *Arena      // one page per I/O slot
 	slots   chan uint32 // I/O admission limiter: free scratch slots
+	wb      []wbFrame   // per-frame write-back ordering, indexed by frame
 
 	acct      *memtrack.Account
 	acctBytes int64
@@ -157,9 +162,25 @@ type Pager struct {
 	hits  stripedCounter
 }
 
+// wbFrame orders the write-backs of one frame (rmp #3729). Two write-backs of
+// a frame overlap freely while they wait for the WAL; their data-file writes
+// do not: each write-back draws a ticket with its copy, and writes its copy
+// under mu only if no write of a later ticket has completed. Without it, an
+// older copy delayed in the WAL force could overwrite a newer image another
+// write-back had already written and marked clean (a lost write).
+type wbFrame struct {
+	mu      sync.Mutex    // held across one data-file write of the frame's page
+	written uint64        // guarded by mu: the newest ticket written to the file
+	tickets atomic.Uint64 // the last ticket drawn; drawn under the shared latch
+}
+
+// wbFrameBytes is the RAM of one frame's write-back ordering state, charged
+// with the I/O buffers.
+const wbFrameBytes = int64(unsafe.Sizeof(wbFrame{}))
+
 // NewPager returns the I/O layer over cfg. It validates the configuration
-// (wrapping [ErrInvalidConfig]) and allocates the scratch buffers, charged to
-// cfg.Acct when set.
+// (wrapping [ErrInvalidConfig]) and allocates the scratch buffers and the
+// per-frame write-back ordering state, charged to cfg.Acct when set.
 func NewPager(cfg *PagerConfig) (*Pager, error) {
 	switch {
 	case cfg == nil:
@@ -199,19 +220,20 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		}
 		p.files[k] = f
 	}
-	bytes := int64(n) * pagefile.PageSize
+	bytes := int64(n)*pagefile.PageSize + int64(cfg.Frames.NumFrames())*wbFrameBytes
 	if p.acct != nil {
 		if err := p.acct.Reserve(bytes); err != nil {
 			return nil, fmt.Errorf("pagecache: pager I/O buffers: %w", err)
 		}
 		p.acctBytes = bytes
 	}
-	scratch, err := NewArena(bytes, pagefile.PageSize)
+	scratch, err := NewArena(int64(n)*pagefile.PageSize, pagefile.PageSize)
 	if err != nil {
 		p.releaseAcct()
 		return nil, fmt.Errorf("pagecache: pager I/O buffers: %w", err)
 	}
 	p.scratch = scratch
+	p.wb = make([]wbFrame, cfg.Frames.NumFrames())
 	p.slots = make(chan uint32, n)
 	for i := range uint32(n) {
 		p.slots <- i
@@ -657,17 +679,33 @@ func (p *Pager) zero(f uint32) {
 // WriteBack writes dirty frame f to its data file (§15.1): it takes an I/O
 // slot and the frame's shared latch together ([Pager.slotAndShared]), and
 // returns nil at once when the frame is not BOUND or not dirty. Otherwise it
-// copies the page into the slot's buffer, releases the latch, calls
-// [WALGate.EnsureDurable] with the copy's page LSN, sets the checksum on the
-// copy (a stable image, PostgreSQL PageSetChecksumCopy, bufpage.c:1509) and
-// writes it; it then clears DIRTY only if no exclusive latch was taken since
-// the copy ([FrameTable.CleanIfUnchanged]). No latch is held across the WAL
-// force or the write, and no I/O slot is held while it waits for the latch.
+// pins the frame, copies the page into the slot's buffer, releases the latch,
+// calls [WALGate.EnsureDurable] with the copy's page LSN, sets the checksum on
+// the copy (a stable image, PostgreSQL PageSetChecksumCopy, bufpage.c:1509)
+// and writes it; it then clears DIRTY only if no exclusive latch was taken
+// since the copy ([FrameTable.CleanIfUnchanged]). No latch is held across the
+// WAL force or the write, and no I/O slot is held while it waits for the
+// latch.
+//
+// Concurrent write-backs of one frame (an evictor worker, the checkpoint, a
+// bulk-write ring) are ordered (rmp #3729): each copy draws a ticket under
+// the shared latch, so ticket order is content order (only an exclusive latch
+// holder changes logged content); the data-file writes of a frame are
+// serialised, and a copy is written only if no copy with a later ticket has
+// been written, so the file never goes back to an older image. A skipped copy
+// does not clear DIRTY. When WriteBack returns nil, the file holds an image at
+// least as new as the frame was when WriteBack copied it, which is what the
+// checkpoint's flush needs before it fsyncs the data files (§15.3 step 2).
+// The pin keeps the frame bound to its page until the write-back ends, so no
+// eviction can rebind it while a copy of its page is in flight; if the pin
+// count is saturated the shared latch is kept instead, across the WAL force
+// and the write, which blocks eviction the same way.
 //
 // It honours ctx while it waits for the slot and the latch; once the copy is
 // taken it completes. ENOSPC yields an error wrapping [pagefile.ErrDiskFull]
 // and leaves the frame dirty; every other write error, and a WAL gate error,
-// fail-stops the Pager. Eviction (3402) and the checkpoint (3446) call it.
+// fail-stops the Pager. Eviction (3402), the checkpoint (3446) and the
+// write-back rings call it.
 func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 	if err := p.Err(); err != nil {
 		return err
@@ -690,26 +728,57 @@ func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 		p.frames.SharedRelease(f)
 		return err
 	}
+	pinned := p.frames.Pin(f)
+	ticket := p.wb[f].tickets.Add(1)
 	v := p.frames.VersionOf(f)
 	words := p.scratch.Words(slot)
 	p.arena.CopyWords(f, 0, words)
-	p.frames.SharedRelease(f)
+	if pinned {
+		p.frames.SharedRelease(f)
+		defer p.frames.Unpin(f)
+	} else {
+		defer p.frames.SharedRelease(f)
+	}
 
 	if err := p.wal.EnsureDurable(words[0]); err != nil {
 		return p.fail(fmt.Errorf("WAL before %s page %d: %w", k, page, err))
 	}
 	img := (*[pagefile.PageSize]byte)(p.scratch.Frame(slot))
 	pagefile.SetCRC(img, page, k)
-	if _, err := file.WriteAt(img[:], int64(page)*pagefile.PageSize); err != nil { //nolint:gosec // G115: page <= MaxPageNo, so the offset is below 2^62.
-		p.stats.writeErrors.Add(1)
-		if wrapped := pagefile.WrapDiskFull(err); errors.Is(wrapped, pagefile.ErrDiskFull) {
-			return fmt.Errorf("pagecache: write %s page %d: %w", k, page, wrapped)
-		}
-		return p.fail(fmt.Errorf("write %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err))
+	wrote, err := p.writeOrdered(f, ticket, file, img, k, page)
+	if err != nil || !wrote {
+		return err
 	}
 	p.frames.CleanIfUnchanged(f, v)
 	p.stats.pagesWritten.Add(1)
 	return nil
+}
+
+// writeOrdered writes img, the copy of frame f that drew ticket, to page of
+// data file k unless a copy of f with a later ticket has already been
+// written; it reports whether it wrote. The frame's write mutex is held
+// across the write only: its holders never wait for a latch or an I/O slot,
+// so a write-back waiting for it always progresses (the I/O-slot rule of
+// [Pager.slotAndShared] holds).
+func (p *Pager) writeOrdered(f uint32, ticket uint64, file pagefile.File, img *[pagefile.PageSize]byte, k pagefile.FileKind, page uint64) (bool, error) {
+	w := &p.wb[f]
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.written >= ticket {
+		return false, nil
+	}
+	if err := p.Err(); err != nil {
+		return false, err
+	}
+	if _, err := file.WriteAt(img[:], int64(page)*pagefile.PageSize); err != nil { //nolint:gosec // G115: page <= MaxPageNo, so the offset is below 2^62.
+		p.stats.writeErrors.Add(1)
+		if wrapped := pagefile.WrapDiskFull(err); errors.Is(wrapped, pagefile.ErrDiskFull) {
+			return false, fmt.Errorf("pagecache: write %s page %d: %w", k, page, wrapped)
+		}
+		return false, p.fail(fmt.Errorf("write %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err))
+	}
+	w.written = ticket
+	return true, nil
 }
 
 // slotAndShared returns an I/O slot with frame f's shared latch held, never

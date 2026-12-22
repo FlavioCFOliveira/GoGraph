@@ -659,7 +659,6 @@ func runValidate(t *testing.T, env *testfw.Env, newCache Factory, _ Caps) {
 // since the copy that reached the disk), so the file must hold version 2
 // unless the frame is still dirty.
 func runRacingWriteBacks(t *testing.T, env *testfw.Env, newCache Factory, _ Caps) {
-	testfw.AwaitsFix(t, "rmp #3729: Pager.WriteBack lets a stale concurrent write-back overwrite a newer page after the frame was cleaned (fix task to be opened)")
 	r := env.Rand()
 	h := newHarness(t, env, newCache, 0)
 	c := h.open(Config{Frames: 8, Reserve: 1, WriteBackWorkers: 1})

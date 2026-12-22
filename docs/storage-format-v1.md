@@ -902,7 +902,7 @@ WAL credits are taken before the data X latch (3390 C8) **per record shape**, no
 * Before the data X latch, holding nothing: make the page resident; ensure the stream's tail undo page has at least the caller's reserved bound free — the largest undo record the write can append, ≤ `MaxUndoRecordBytes` — else `UNDO_PAGE_INIT` (task 3414, DECISION 4464); take the WAL credits of the record's shape (§14.7). Waits honour `ctx`.
 * Latch order (outermost first): B+tree pages top-down, siblings left to right (upward only by restart); one data-record page; **that record's dynamic-run page** (amendment); own undo tail, then a new undo page; shared metadata pages (directory, space map, meta, root directory) ascending page id; ATT shard; WAL reservation. Purge, rollback and recovery copy an undo record out and release the undo latch before latching data. Background paths use try-acquisition only. A versioned B+tree entry (dense entry, schema record) is written leaf first: the undo record is prepared, latching the undo tail, while the leaf's X latch is held, and the header with its undo pointer is stored in the entry before the leaf change is applied [D543, 3418, 3422]. A purge record that cuts a back-link (§13.3) latches the undo page after the data and dynamic pages and before the space-map pages.
 * Inside X: if the frame is clean, set DIRTY and `recLSN` = insert position read now; reserve the record (FPI decision re-checked); apply the change; set page LSN = record end; copy the record.
-* Write-back: S latch, copy, release, CRC on the copy, `SyncGroup(copy's pageLSN)`, `pwrite`; clear DIRTY by CAS only if the frame version is unchanged. No latch across force or `pwrite`.
+* Write-back: S latch, pin, draw the frame's write ticket, copy, release, CRC on the copy, `SyncGroup(copy's pageLSN)`, then under the frame's write mutex `pwrite` only if no later ticket of the frame was written; clear DIRTY by CAS only if this write-back wrote and the frame version is unchanged; unpin. No latch across force or `pwrite`; the pin keeps the frame bound while the write-back is in flight (rmp #3729).
 
 ### 15.2 FPI horizon
 `FPIHorizon` = P0 of the latest begun checkpoint (0 before the first). A block gets an image iff page LSN ≤ `FPIHorizon` (PG `needs_backup`, `xloginsert.c:604-610`).
@@ -964,7 +964,7 @@ Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregi
 | Binding word (u64) | bits 0–47 page number; 48–55 file kind; 56–63 reserved; all ones = unbound |
 | recLSN | separate `[]uint64`, valid iff DIRTY |
 | Page-table entry | `uint32` frame index; `0xFFFFFFFF` unmapped |
-| Metadata cost | 16 B per frame dense (state + binding), + 8 B recLSN; pointer-free arrays (3392 R5) |
+| Metadata cost | 16 B per frame dense (state + binding), + 8 B recLSN; pointer-free arrays (3392 R5); + 24 B per frame of write-back ordering (mutex, ticket, written ticket) in the Pager, charged with the I/O buffers |
 | Arena | anonymous `mmap` of exactly `PageCacheBytes`; validated: multiple of `PageSize`, ≥ 1 frame, ≤ `MaxUint32` frames, overflow-checked (3392 R4) |
 | Frame release | `mmap(MAP_FIXED)` over VM-page-aligned extents only; at 16 KiB one frame = one Darwin arm64 VM page (3384 DECISION 4206) |
 | Rings | scan 16 frames, bulk write 1 024, purge 128 |
