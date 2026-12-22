@@ -26,6 +26,7 @@ modelled on PostgreSQL's `src/test/isolation` — see
    - [`internal/crashpoint` and `internal/crashinject`](#internalcrashpoint-and-internalcrashinject)
    - [`internal/subproc`](#internalsubproc)
 7. [Golden-file helper (`internal/goldens`)](#golden-file-helper-internalgoldens)
+   - [Algorithm oracles and goldens](#algorithm-oracles-and-goldens)
    - [Isolation harness (`internal/isolationtest`)](#isolation-harness-internalisolationtest)
    - [Anomaly classifier (`internal/anomaly`)](#anomaly-classifier-internalanomaly)
 8. [Test layers quick-reference](#test-layers-quick-reference)
@@ -403,6 +404,29 @@ On mismatch, reports a unified diff. With `-update` or
 `GOGRAPH_UPDATE_GOLDENS=1`, overwrites the file atomically
 (temp file + rename) and continues. Call `goldens.UpdateRequested()`
 in `TestMain` to gate conditional generation logic.
+
+### Algorithm oracles and goldens
+
+`internal/testfw/oracle` judges the graph algorithms: seeded input domains, independent reference
+implementations, certificates, variant duels and error-contract harnesses. Its references read the
+generated arc list and call no production algorithm.
+
+`internal/testfw/golden` holds 710 results computed offline by networkx 3.2.1, scipy 1.13.1 and
+numpy 2.0.2. Tests read the JSON and never run Python. After changing
+`testdata/corpus/MANIFEST.json`, an oracle generator or `gen/nx_goldens.py`, regenerate from the
+module root:
+
+```bash
+python3 -m venv <dir>
+<dir>/bin/python -m pip install networkx==3.2.1 scipy==1.13.1 numpy==2.0.2
+go run ./internal/testfw/golden/emitcorpus
+<dir>/bin/python -I internal/testfw/golden/gen/nx_goldens.py \
+    --corpus internal/testfw/golden/testdata/corpus \
+    --out internal/testfw/golden/testdata
+```
+
+`TestGoldenCorpusDrift` fails when a generator no longer reproduces a stored graph from its seed;
+`TestGoldens` fails when a golden is missing, malformed or written by another version of the script.
 
 ### Isolation harness (`internal/isolationtest`)
 

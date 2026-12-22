@@ -1,0 +1,1 @@
+{"schema":1,"family":"matching","name":"bip-20","seed":"A86EA1CAAB5CAB1A","generator_sha256":"62ca027bd11156ac4890fc1ce448f4abd7a0f7a7cb7d9d23122eee91ba089fe4","networkx":"3.2.1","scipy":"1.13.1","numpy":"2.0.2","graph":{"domain":"bip","n":3,"arcs":[[0,1],[0,2]],"weights":["0x1.09708p+19","0x0p+00"],"source":2,"target":0,"nleft":1},"params":{},"values":{"size":1}}
