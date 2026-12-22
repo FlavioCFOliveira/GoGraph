@@ -12,11 +12,13 @@ import (
 // Task 315: Bookmark tests
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestNextBookmark_MonotonicallyIncreasing verifies that successive calls to
-// NextBookmark return strictly increasing values even under concurrent access.
+// TestBookmarkSeq_MonotonicallyIncreasing verifies that successive calls to
+// bookmarkSeq.next return strictly increasing values even under concurrent access.
 // The race detector is relied upon to catch any data race.
-func TestNextBookmark_MonotonicallyIncreasing(t *testing.T) {
+func TestBookmarkSeq_MonotonicallyIncreasing(t *testing.T) {
 	t.Parallel()
+
+	var seq bookmarkSeq
 
 	const goroutines = 64
 	const perGoroutine = 100
@@ -31,7 +33,7 @@ func TestNextBookmark_MonotonicallyIncreasing(t *testing.T) {
 			defer wg.Done()
 			local := make([]string, perGoroutine)
 			for i := range perGoroutine {
-				local[i] = NextBookmark()
+				local[i] = seq.next()
 			}
 			mu.Lock()
 			copy(bookmarks[gid*perGoroutine:], local)
@@ -44,7 +46,7 @@ func TestNextBookmark_MonotonicallyIncreasing(t *testing.T) {
 	seen := make(map[string]struct{}, len(bookmarks))
 	for _, bm := range bookmarks {
 		if bm == "" {
-			t.Fatal("NextBookmark returned empty string")
+			t.Fatal("bookmarkSeq.next returned empty string")
 		}
 		if !strings.HasPrefix(bm, "FB:k") {
 			t.Errorf("bookmark %q does not start with FB:k", bm)

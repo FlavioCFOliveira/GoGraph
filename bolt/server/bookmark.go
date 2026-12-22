@@ -19,28 +19,14 @@ type bookmarkSeq struct {
 	n atomic.Uint64
 }
 
-// next returns the sequence's next bookmark, in the format of [NextBookmark].
+// next returns the sequence's next bookmark: "FB:kXXXXXXXX", where XXXXXXXX is
+// the counter as a zero-padded 8-digit hexadecimal value.
 func (q *bookmarkSeq) next() string {
 	return formatBookmark(q.n.Add(1))
 }
 
 func formatBookmark(n uint64) string {
 	return fmt.Sprintf("FB:k%08x", n)
-}
-
-// bookmarkCounter backs [NextBookmark] only. No Server uses it since rmp #3772:
-// each Server numbers its bookmarks with its own sequence.
-var bookmarkCounter atomic.Uint64
-
-// NextBookmark generates a new bookmark string from a process-wide counter.
-// The format is "FB:kXXXXXXXX" where XXXXXXXX is a monotonically increasing
-// counter expressed as a zero-padded 8-digit hexadecimal value. A [Server]
-// does not use it: since rmp #3772 every Server numbers its own bookmarks in
-// this format, from 1.
-//
-// NextBookmark is safe for concurrent use.
-func NextBookmark() string {
-	return formatBookmark(bookmarkCounter.Add(1))
 }
 
 // ExtractBookmarks returns the bookmark list from RUN/BEGIN extra metadata.

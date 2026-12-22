@@ -6,6 +6,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** `bolt/server.NextBookmark`. No server used it since each `Server` numbers its own
+  bookmarks (rmp #3772, #3774); it kept a process-wide counter.
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
 
 ## [0.19.0] — 2026-12-11
