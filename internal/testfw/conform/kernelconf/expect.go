@@ -307,6 +307,17 @@ func numKey(v value.PropertyValue) (*big.Float, bool) {
 	return nil, false
 }
 
+// above reports whether a > b, two values of one class.
+func above(a, b value.PropertyValue) bool {
+	if x, ok := numKey(a); ok {
+		y, _ := numKey(b)
+		return x.Cmp(y) > 0
+	}
+	x, _ := a.String()
+	y, _ := b.String()
+	return x > y
+}
+
 // match returns the ids of targets inside q, ascending: openCypher range
 // semantics compare numbers with numbers and strings with strings only.
 func (q rangeQuery) match(targets []target) []uint64 {
@@ -353,7 +364,8 @@ func (q rangeQuery) match(targets []target) []uint64 {
 }
 
 // rangeQueries draws numeric and string range seeks with bounds taken from the
-// targets' values, and prefix seeks [p, succ(p)) of ASCII string prefixes.
+// targets' values, in ascending order three times in four (a reversed range is
+// empty, so it cannot show an engine that is off by one at a bound), and prefix seeks [p, succ(p)) of ASCII string prefixes.
 func (c *checker) rangeQueries(targets []target) []rangeQuery {
 	var nums, strs []value.PropertyValue
 	for _, tg := range targets {
@@ -386,6 +398,9 @@ func (c *checker) rangeQueries(targets []target) []rangeQuery {
 		}
 		for range 3 {
 			q := rangeQuery{lo: bound(class.vals), hi: bound(class.vals), str: class.str}
+			if q.lo != nil && q.hi != nil && c.r.IntN(4) != 0 && above(q.lo.Value, q.hi.Value) {
+				q.lo, q.hi = q.hi, q.lo
+			}
 			if q.lo == nil && q.hi == nil {
 				q.lo = &index.Bound{Value: class.vals[0]}
 			}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/model"
@@ -36,7 +37,9 @@ const (
 	pinnedSteps  = 24
 	pinnedChunks = 4
 	maxOps       = 8
-	timeout      = 2 * time.Minute
+	// maxValueBytes bounds the payload of one property value.
+	maxValueBytes = 24
+	timeout       = 2 * time.Minute
 )
 
 // Run runs the kernel cursor conformance suite against the stores factory
@@ -97,7 +100,7 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	r := env.Rand()
 	g := s.Graph()
 	d := storetest.Driver(s)
-	spec := randgen.WorkloadSpec{MaxOps: maxOps, RollbackProb: 0.1, Labels: 3, RelTypes: 3, PropKeys: 3, Keys: 64, MaxValueBytes: 24}
+	spec := randgen.WorkloadSpec{MaxOps: maxOps, RollbackProb: 0.1, Labels: 3, RelTypes: 3, PropKeys: 3, Keys: 64, MaxValueBytes: maxValueBytes}
 
 	// Both phases are cut from one workload: randgen decides which operations
 	// must fail from the steps before them, starting from an empty graph, so a
@@ -105,6 +108,7 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	setup := testfw.AtLeast(r, setupSteps)
 	spec.Txs = setup + testfw.AtLeast(r, pinnedSteps)
 	w := randgen.Workload(r, spec)
+	addSeekable(r, w)
 
 	// Phase 1: data, then the property indexes, before any snapshot is pinned
 	// (a schema change waits for every older snapshot).
@@ -164,29 +168,63 @@ func runSnapshots(t *testing.T, env *testfw.Env, s *Store) {
 	}
 }
 
-// indexDDL returns a property index on the most frequent (label, key) pair
-// of the nodes of model version v and, when relationships hold properties,
-// one on the most frequent (type, key) pair: the indexes whose range seeks
-// the snapshots row checks.
+// addSeekable replaces half of the property values of w by strings and numbers,
+// the only values a range seek returns: drawn over every kind they are too few
+// for each seed to give both classes of seek something at their bounds. The
+// expected errors of w stay right, because without a UNIQUE constraint none
+// depends on a value.
+func addSeekable(r *rand.Rand, w []randgen.Tx) {
+	kinds := []value.PropertyKind{value.PropString, value.PropInt64, value.PropFloat64}
+	redraw := func(key string, v *value.PropertyValue) {
+		if key != randgen.UniqueKey && r.IntN(2) == 0 {
+			*v = randgen.PropertyValue(r, kinds, maxValueBytes)
+		}
+	}
+	for i := range w {
+		for j := range w[i].Ops {
+			op := &w[i].Ops[j]
+			if op.Kind == randgen.OpSetNodeProperty || op.Kind == randgen.OpSetRelProperty {
+				redraw(op.PropKey, &op.Value)
+			}
+			for k := range op.Props {
+				redraw(op.Props[k].Key, &op.Props[k].Value)
+			}
+		}
+	}
+}
+
+// indexDDL returns the property indexes whose range seeks the snapshots row
+// checks: for the nodes of model version v, and for its relationships, one on
+// the (label or type, key) pair with the most strings and one on the pair with
+// the most numbers, or a single one when the pairs are the same. A range seek
+// compares only strings or numbers, so an index chosen without looking at the
+// kinds of its values can leave a class of seeks with nothing to find.
 func indexDDL(m *model.Graph[string, int64], v uint64) []paged.IndexSpec {
 	view, _ := m.At(v)
 	type pair struct{ tok, key string }
-	nodes, rels := map[pair]int{}, map[pair]int{}
+	type counts map[pair]int
+	count := func(strs, nums counts, tok string, props map[string]value.PropertyValue) {
+		for k, val := range props {
+			if _, ok := val.String(); ok {
+				strs[pair{tok, k}]++
+			}
+			if _, ok := numKey(val); ok {
+				nums[pair{tok, k}]++
+			}
+		}
+	}
+	nodeStrs, nodeNums, relStrs, relNums := counts{}, counts{}, counts{}, counts{}
 	for _, id := range view.NodeIDs() {
 		n, _ := view.Node(id)
 		for _, l := range n.Labels {
-			for k := range n.Props {
-				nodes[pair{l, k}]++
-			}
+			count(nodeStrs, nodeNums, l, n.Props)
 		}
 	}
 	for _, id := range view.RelIDs() {
 		rel, _ := view.Rel(id)
-		for k := range rel.Props {
-			rels[pair{rel.Type, k}]++
-		}
+		count(relStrs, relNums, rel.Type, rel.Props)
 	}
-	best := func(c map[pair]int) (pair, bool) {
+	best := func(c counts) (pair, bool) {
 		var out pair
 		n := 0
 		for p, k := range c {
@@ -197,12 +235,20 @@ func indexDDL(m *model.Graph[string, int64], v uint64) []paged.IndexSpec {
 		return out, n > 0
 	}
 	var out []paged.IndexSpec
-	if p, ok := best(nodes); ok {
-		out = append(out, paged.IndexSpec{Name: "kc_node", Token: p.tok, PropKey: p.key, Entity: record.SchemaNodes, Kind: 2})
+	add := func(strs, nums counts, spec paged.IndexSpec) {
+		name := spec.Name
+		s, okS := best(strs)
+		if okS {
+			spec.Name, spec.Token, spec.PropKey = name+"_str", s.tok, s.key
+			out = append(out, spec)
+		}
+		if n, ok := best(nums); ok && (!okS || n != s) {
+			spec.Name, spec.Token, spec.PropKey = name+"_num", n.tok, n.key
+			out = append(out, spec)
+		}
 	}
-	if p, ok := best(rels); ok {
-		out = append(out, paged.IndexSpec{Name: "kc_rel", Token: p.tok, PropKey: p.key, Entity: record.SchemaRelationships, Kind: 4})
-	}
+	add(nodeStrs, nodeNums, paged.IndexSpec{Name: "kc_node", Entity: record.SchemaNodes, Kind: 2})
+	add(relStrs, relNums, paged.IndexSpec{Name: "kc_rel", Entity: record.SchemaRelationships, Kind: 4})
 	return out
 }
 
@@ -231,18 +277,28 @@ func (c *checker) token(kind record.TokenKind, name string) (uint32, bool) {
 }
 
 // idRange draws a sub-range [from, to) of [0, hw], to = 0 meaning unbounded.
-func (c *checker) idRange(hw uint64) (from, to uint64) {
-	from = c.r.Uint64N(hw + 1)
+// Half of the bounds lie on one of ids, the ids the scan can return, or just
+// after it: ids are sparse, so a uniform bound rarely has one beside it and
+// an engine that is off by one at a bound would answer correctly.
+func (c *checker) idRange(ids []uint64, hw uint64) (from, to uint64) {
+	bound := func() uint64 {
+		if len(ids) > 0 && c.r.IntN(2) == 0 {
+			return testfw.Pick(c.r, ids) + c.r.Uint64N(2)
+		}
+		return c.r.Uint64N(hw + 1)
+	}
+	from = bound()
 	if c.r.IntN(3) == 0 {
 		return from, 0
 	}
-	return from, from + c.r.Uint64N(hw-from+1)
+	to = bound()
+	return min(from, to), max(from, to)
 }
 
 // inRange reports whether id lies in [from, to), to = 0 unbounded.
 func inRange(id, from, to uint64) bool { return id >= from && (to == 0 || id < to) }
 
-// nodeScans checks NodeCursor scans of random id sub-ranges and Single of an
+// nodeScans checks NodeCursor scans of drawn id sub-ranges and Single of an
 // absent id.
 func (c *checker) nodeScans() {
 	nc := c.k.NodeCursor()
@@ -250,7 +306,7 @@ func (c *checker) nodeScans() {
 	ids := c.v.NodeIDs()
 	hw := c.k.NodeIDHighWater()
 	for range 4 {
-		from, to := c.idRange(hw)
+		from, to := c.idRange(ids, hw)
 		var want []uint64
 		for _, id := range ids {
 			if inRange(id, from, to) {
@@ -285,7 +341,7 @@ func (c *checker) nodeScans() {
 }
 
 // labelScans checks LabelScanCursor scans of every model label and type over
-// random id sub-ranges.
+// drawn id sub-ranges.
 func (c *checker) labelScans() {
 	lc := c.k.LabelScanCursor()
 	defer lc.Close()
@@ -301,23 +357,25 @@ func (c *checker) labelScans() {
 		types[rel.Type] = append(types[rel.Type], id)
 	}
 	check := func(what string, ids []uint64, hw uint64, init func(from, to uint64)) {
-		from, to := c.idRange(hw)
-		var want []uint64
-		for _, id := range ids {
-			if inRange(id, from, to) {
-				want = append(want, id)
+		for range 2 {
+			from, to := c.idRange(ids, hw)
+			var want []uint64
+			for _, id := range ids {
+				if inRange(id, from, to) {
+					want = append(want, id)
+				}
 			}
-		}
-		init(from, to)
-		var got []uint64
-		for lc.Next() {
-			got = append(got, lc.ID())
-		}
-		if err := lc.Err(); err != nil {
-			c.t.Fatalf("kernelconf: LabelScanCursor %s [%d, %d): %v", what, from, to, err)
-		}
-		if !slices.Equal(got, want) {
-			c.t.Errorf("kernelconf: LabelScanCursor %s [%d, %d) = %v, want %v", what, from, to, got, want)
+			init(from, to)
+			var got []uint64
+			for lc.Next() {
+				got = append(got, lc.ID())
+			}
+			if err := lc.Err(); err != nil {
+				c.t.Fatalf("kernelconf: LabelScanCursor %s [%d, %d): %v", what, from, to, err)
+			}
+			if !slices.Equal(got, want) {
+				c.t.Errorf("kernelconf: LabelScanCursor %s [%d, %d) = %v, want %v", what, from, to, got, want)
+			}
 		}
 	}
 	for _, l := range sortedKeys(labels) {

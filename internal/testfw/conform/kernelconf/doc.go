@@ -14,12 +14,13 @@
 //   - model.AssertEqual over the whole read surface (NodeCursor and RelCursor
 //     scans and point reads, PropertyCursor, LabelScanCursor, equality seeks,
 //     the count store);
-//   - NodeCursor scans of random id sub-ranges and Single of absent ids;
+//   - NodeCursor scans of id sub-ranges, half of whose bounds lie beside a live
+//     id, and Single of absent ids;
 //   - RelTraversalCursor ExpandAll per direction (Outgoing, Incoming, Both)
 //     and per type set (all, each single type, a random subset, an unknown
 //     type), and ExpandInto per neighbour, in the documented kernel order
 //     (type, direction segment, neighbour, relationship id);
-//   - LabelScanCursor scans of random id sub-ranges;
+//   - LabelScanCursor scans of id sub-ranges drawn the same way;
 //   - IndexSeekCursor numeric and string range seeks and string prefix seeks
 //     (a range [p, succ(p)): the kernel has no prefix seek of its own)
 //     against a brute-force evaluation of the model;
