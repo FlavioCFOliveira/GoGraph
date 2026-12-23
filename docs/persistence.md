@@ -156,7 +156,7 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 
 ### 5.5 Undo space and retention
 
-Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6).
+Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. Below the limit, while live undo exceeds `UndoRetentionBytes` and purge has not yet freed all that no snapshot needs, a new first write waits the same bounded time for purge and then proceeds; it does not wait for history a reader holds. A reader is revoked only after a purge pass that left nothing else to free. Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6).
 
 ## 6. Durability
 

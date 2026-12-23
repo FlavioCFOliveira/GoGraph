@@ -72,6 +72,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Undo history stays near the retention budget (`UndoRetentionBytes`) when purge gets too little processor
+  time: a new writer waits a bounded time for purge and then proceeds. A reader is cancelled with
+  `ErrSnapshotTooOld` only for history that it holds, no longer because purge is behind (rmp #3906).
 - With many concurrent writers a statement no longer fails with `ErrCacheExhausted` while the page cache is
   being written back: it waits as long as write-back advances, or until its context ends. A write-back
   worker could also wait for a page whose writer waited for a free frame (rmp #3905).

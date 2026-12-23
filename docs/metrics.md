@@ -415,7 +415,8 @@ once per checkpoint by `Paged.RunOnce` and by the trigger loop.
 ### `store/undo`
 
 Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
-(`undo.space.*`, `undo.purge.*`), `store/undo/retention.go`
+(`undo.space.live_bytes`, `undo.purge.*`), `store/undo/space.go`
+(`undo.space.pace_waits`), `store/undo/retention.go`
 (`undo.retention.*`) and `store/undo/rollback.go` (`undo.rollback.*`); task
 3472. None is emitted while a page latch is held.
 
@@ -423,6 +424,7 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | --- | --- | --- |
 | `undo.pages.allocated` | counter | Undo pages linked into a stream. |
 | `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass. |
+| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
 | `undo.purge.failures` | counter | Purge fail-stops. |

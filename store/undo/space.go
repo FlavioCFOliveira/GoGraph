@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -46,6 +47,16 @@ import (
 //     then fails with [ErrUndoSpace]; an in-flight writer that needs a new
 //     undo page fails with ErrUndoSpace at once and rolls back, which needs no
 //     undo space.
+//
+// # Below the limit: writers wait for purge above the retention budget
+//
+// Purge is one goroutine. With more writers than processors it gets too little time
+// to keep up, and the history grows to the limit although no reader needs it (rmp
+// #3906: 8 writers on one processor were 12 000 transactions ahead after 4 s). So a
+// new first write waits, within the same bound, while the live bytes exceed the
+// retention budget ([Retention]) and purge has not reached its horizon
+// ([Purger.behind]). It never fails for this, and it does not wait for history that a
+// reader holds: no wait frees that.
 //
 // The limit is soft by at most one page per stream: a writer admitted below
 // the limit may still link pages until its own MaxTxUndoBytes, but each new
@@ -96,9 +107,11 @@ func (s *Store) wakePurge() {
 // undo space is below the limit; otherwise it wakes purge and waits, bounded and
 // honouring ctx, for the space to fall below the limit, then fails with
 // [ErrUndoSpace].
+//
+// Below the limit it waits for a purge that is behind ([Store.pace]).
 func (s *Store) admit(ctx context.Context) error {
 	if !s.overSpace() {
-		return nil
+		return s.pace(ctx)
 	}
 	s.admitWait.Add(1)
 	s.wakePurge()
@@ -127,6 +140,51 @@ func (s *Store) admit(ctx context.Context) error {
 	return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit)
 }
 
+// pace makes a new writer wait, no longer than admit does, while the live undo bytes
+// exceed the retention budget and purge has history it may free. It fails only with
+// ctx's error. The caller holds no latch; its snapshot holds the horizon at most where
+// it is, which purge can reach.
+func (s *Store) pace(ctx context.Context) error {
+	p := s.purger.Load()
+	if p == nil || p.ret == nil || !p.ret.Over() || !p.behind() {
+		return nil
+	}
+	s.paceWait.Add(1)
+	metrics.IncCounter("undo.space.pace_waits", 1)
+	passes, txs := p.reached.Load(), p.txs.Load()
+	// Two passes that ran to their end since the wait began and purged nothing:
+	// what is left waits for something else, such as the next page of a stream.
+	over := func() bool {
+		return !p.ret.Over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
+	}
+	p.Notify()
+	for range admitYields {
+		runtime.Gosched()
+		if over() {
+			return nil
+		}
+	}
+	timer := time.NewTimer(admitSleep)
+	defer timer.Stop()
+	for i := range admitSleeps {
+		// Every time: with the writers waiting no commit wakes purge, which backs
+		// off after a busy latch.
+		p.Notify()
+		if i > 0 {
+			timer.Reset(admitSleep)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if over() {
+			return nil
+		}
+	}
+	return nil
+}
+
 // SpaceStats is a point-in-time view of the live undo space. It is a plain
 // value.
 type SpaceStats struct {
@@ -136,6 +194,9 @@ type SpaceStats struct {
 	// AdmitWaits counts new writers that found the space at its limit and
 	// waited; AdmitFailures those that gave up with [ErrUndoSpace].
 	AdmitWaits, AdmitFailures uint64
+	// PaceWaits counts new writers below the limit that waited because the live
+	// bytes exceeded the retention budget and purge was behind its horizon.
+	PaceWaits uint64
 }
 
 // SpaceStats returns the live undo space and the admission counters. It takes
@@ -147,5 +208,6 @@ func (s *Store) SpaceStats() SpaceStats {
 		Limit:         s.spaceLimit,
 		AdmitWaits:    s.admitWait.Load(),
 		AdmitFailures: s.admitFail.Load(),
+		PaceWaits:     s.paceWait.Load(),
 	}
 }

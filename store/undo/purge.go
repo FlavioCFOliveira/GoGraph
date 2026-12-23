@@ -431,8 +431,11 @@ type Purger struct {
 	failed        atomic.Pointer[error]
 	running       atomic.Bool
 	purgedThrough atomic.Uint64
-	history       atomic.Int64
-	lag           atomic.Uint64
+	// reached counts the passes that ran to their end: neither a busy latch nor an
+	// error stopped them.
+	reached atomic.Uint64
+	history atomic.Int64
+	lag     atomic.Uint64
 
 	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
 
@@ -835,6 +838,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			metrics.IncCounter("undo.purge.ids_released", d)
 		}
 	}()
+	blocked := false // a head that is due could not be purged yet
 	for txs < p.maxTxs && budget > 0 {
 		if err := ctx.Err(); err != nil {
 			return progress, false, err
@@ -856,6 +860,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 				// their undo pages while a newer version still links to
 				// them, and this head's superseded walk would follow that
 				// link into a freed page (task 3474 FINDING).
+				blocked = true
 				break
 			}
 			p.heapRemove(i)
@@ -911,10 +916,25 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 
 	p.publish(horizon, frontier)
-	if p.ret != nil && p.ret.enforce() {
+	p.reached.Add(1)
+	// A reader is revoked for the history it holds, so only once the history
+	// it does not hold is gone: a pass that a bound or an unreleased head
+	// stopped has not purged all the horizon allows (rmp #3906).
+	if p.ret != nil && !more && !blocked && p.ret.enforce() {
 		more = true
 	}
 	return progress, more, nil
+}
+
+// behind reports whether history that no reader needs is still to be purged: some
+// transaction committed at or below the horizon may be unpurged. It is false while a
+// reader holds the horizon and purge has reached it. O(active readers).
+func (p *Purger) behind() bool {
+	if !p.running.Load() {
+		return false
+	}
+	frontier := p.clock.ReadTS() // before the horizon, as [mvcc.Horizon.Oldest] requires
+	return p.purgedThrough.Load() < p.horizon.Oldest(frontier)
 }
 
 // abortedReclaimable reports whether the rolled-back head of ps may be purged
