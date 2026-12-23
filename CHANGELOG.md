@@ -135,11 +135,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   store as corrupt and stop it, when a dropped index or the emptied relationship tree of a node was freed at
   the same time (rmp #3952).
 - `DROP INDEX` while the same index is being built or checked no longer leaks a page of the index file, or stops
-  the reuse of its pages until the store is opened again. Purge no longer stops in the same way when it meets
-  an index that was just dropped (rmp #3956).
+  the reuse of its pages until the store is opened again (rmp #3956).
 - Purge drops the empty relationship tree of a node also when a busy page, the end of its context or a crash
   stopped it after it had removed the last entry; the tree and its pages stayed in the store for good
   (rmp #3961).
+- A write or a query that runs at the moment of a `DROP INDEX` or of the `DROP CONSTRAINT` of a UNIQUE
+  constraint no longer fails with "btree: tree not found" (rmp #3962).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
   could report a valid page as corrupt ("run does not belong to the record that references it") or return
   the rolled-back values, and a write could then commit them. Purge could free a large property value, or

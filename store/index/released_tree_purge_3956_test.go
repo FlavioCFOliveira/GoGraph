@@ -11,12 +11,12 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// TestPurgeAfterTreeRelease is a regression test of rmp #3956. The commit of a
-// DROP INDEX is published before the index leaves the registry, so purge may
-// release the tree and then purge a transaction that wrote to the index while
-// it is still registered. Purge took the missing tree for a failure and
-// stopped until the store was opened again. The test releases the tree of a
-// registered index and purges both kinds of records that lead to it.
+// TestPurgeAfterTreeRelease is a regression test of rmp #3956. Purge of a
+// transaction that wrote to an index takes a missing tree for entries that are
+// gone, not for a failure, which stops purge until the store is opened again.
+// The engine unregisters an index before purge can release its tree (rmp
+// #3962), so the test releases the tree of a registered index itself, and
+// purges both kinds of records that lead to it.
 func TestPurgeAfterTreeRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

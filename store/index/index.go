@@ -323,9 +323,10 @@ func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*
 }
 
 // Unregister removes property index treeID from the registry; the schema
-// layer calls it before it drops the tree. Writers that loaded the registry
-// earlier may still finish an insert into the tree, which the drop then
-// discards. Unregistering an unknown id does nothing.
+// layer calls it once the DROP is durable and before it is published, so that
+// only transactions purge waits for can hold the index (rmp #3962). Writers
+// that loaded the registry earlier may still finish an insert into the tree,
+// which the drop then discards. Unregistering an unknown id does nothing.
 func (x *Indexes) Unregister(treeID uint32) {
 	x.regMu.Lock()
 	defer x.regMu.Unlock()

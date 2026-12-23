@@ -634,8 +634,8 @@ func (p *Purger) justifyProp(ctx context.Context, c *cand, block []byte, id uint
 // remove deletes every candidate still live, each in its own PURGE REMOVE
 // record of tx, taking its WAL credits before the tree latches the leaf
 // (§15.1, 3390 C8). An entry of an index whose tree was dropped or released is
-// gone with it: the DROP is published before the index leaves the registry
-// (rmp #3956). The caller holds the entity's stripe.
+// gone with it (rmp #3956); the engine unregisters an index before purge can
+// release its tree. The caller holds the entity's stripe.
 func (p *Purger) remove(ctx context.Context, tx undo.PurgeTx, e Entity, id uint64) error {
 	tok := &p.x.labels
 	if e == EntityRel {

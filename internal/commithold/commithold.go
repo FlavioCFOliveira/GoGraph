@@ -21,4 +21,9 @@ type Hooks struct {
 	// in-order publication, every later commit's visibility — until it
 	// returns.
 	AfterDurable func(txid, commitTS uint64)
+
+	// AfterPublish runs on the committing goroutine once the commit is
+	// published and before the transaction applies the rest of its schema
+	// changes to the registries (rmp #3962).
+	AfterPublish func(txid, commitTS uint64)
 }

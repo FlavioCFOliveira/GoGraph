@@ -150,8 +150,9 @@ func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.Sche
 }
 
 // DropSchema drops definition id as part of the transaction (a DELETED schema
-// version); once the transaction commits, the constraint is taken out of force
-// and the property index unregistered. Purge of the committed drop
+// version); once the transaction's commit is durable, and before it is
+// published, the constraint is taken out of force and the property index
+// unregistered. Purge of the committed drop
 // (record.SchemaPurger) releases the backing tree and frees the text chain.
 func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) (err error) {
 	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
@@ -172,8 +173,24 @@ func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) (err error) {
 	return nil
 }
 
-// applySchema brings the registries in line with the schema changes of the
-// committed transaction, in commit order. A failure leaves the durable schema
+// unapplyDrops takes the definitions the transaction drops out of the
+// registries. The commit is durable and not yet published: from its publication
+// on, a transaction may start that does not hold back the purge of the drop, and
+// it must not find an index whose tree purge releases (rmp #3962). An older
+// transaction that found the index before holds purge back until it ends. One
+// that looks the index up afterwards scans instead, and a write that is no
+// longer checked against a dropped UNIQUE constraint commits after the drop.
+func (t *Tx[N, W]) unapplyDrops() {
+	for i := range t.schema {
+		if t.schema[i].drop {
+			unapplySchema(t.g.c, &t.schema[i].def)
+		}
+	}
+}
+
+// applySchema brings the registries in line with the other schema changes of
+// the committed transaction, in commit order; its drops are applied already
+// ([Tx.unapplyDrops]). A failure leaves the durable schema
 // committed and the registry behind it: it is reported, and the next open
 // loads the committed schema whole (Components.Start). ts is the
 // transaction's commit timestamp, recorded on an index it makes ONLINE so
@@ -185,7 +202,7 @@ func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 	for _, ch := range t.schema {
 		switch {
 		case ch.drop:
-			unapplySchema(c, &ch.def)
+			// Applied before the publication.
 		case ch.state:
 			switch ch.def.State {
 			case record.SchemaOnline:

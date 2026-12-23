@@ -51,8 +51,12 @@ func (p *PropIndex) Def() PropDef { return p.def }
 // write-before-index protocol, doc.go) and holds no page latch. Insert waits
 // for id's stripe, page I/O, undo space and WAL credits, honouring ctx. It
 // fails with an error wrapping record.ErrInvalidValue for a value the property
-// store refuses, btree.ErrTreeDropped once the index is dropped, and the
-// errors of the undo handle, the tree and the WAL.
+// store refuses, btree.ErrTreeDropped or btree.ErrTreeNotFound once purge has
+// dropped or released the tree of an index the caller still holds, and the
+// errors of the undo handle, the tree and the WAL. A transaction that takes the
+// index from the registry does not meet that error: a DROP unregisters the
+// index before it is published, and purge waits for the older transactions
+// (rmp #3962).
 func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue, id uint64) error {
 	if w == nil {
 		return ErrInvalidConfig

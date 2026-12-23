@@ -510,6 +510,9 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	stage = commitPublished
+	if h := g.c.commitHooks; h != nil && h.AfterPublish != nil {
+		h.AfterPublish(txid, ts) // test seam (rmp #3962); nil in production
+	}
 	return ts, t.applySchema(ctx, ts)
 }
 
@@ -536,9 +539,12 @@ func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 // publishCommit publishes the durable commit of transaction txid at ts
 // (format §15.4): COMMITTED in the commit-status table, the count deltas in
 // the count store, the clock's frontier; then it releases the undo stream,
-// the waiters it blocked and the writer. A failure fail-stops the store.
+// the waiters it blocked and the writer. A failure fail-stops the store. The
+// indexes and constraints the transaction drops leave the registries first
+// ([Tx.unapplyDrops]).
 func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	g := t.g
+	t.unapplyDrops()
 	if err := g.c.Status.Commit(txid, ts); err != nil {
 		return g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
