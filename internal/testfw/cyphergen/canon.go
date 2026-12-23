@@ -145,68 +145,123 @@ func renderRow(r []any) string {
 	return strings.Join(parts, " | ")
 }
 
+// rowClass is a set of equal rows: one of them and, while a matching is built, how many
+// are not matched yet.
+type rowClass struct {
+	row  []any
+	left int
+}
+
+// classesOf groups rows by their rendering, in order of appearance.
+func classesOf(rows [][]any) []*rowClass {
+	at := map[string]*rowClass{}
+	var out []*rowClass
+	for _, r := range rows {
+		k := renderRow(r)
+		c := at[k]
+		if c == nil {
+			c = &rowClass{row: r}
+			at[k] = c
+			out = append(out, c)
+		}
+		c.left++
+	}
+	return out
+}
+
 // bagMatch reports whether got can be matched one-to-one into want (every got
 // row to a distinct want row it satisfies); with exact, every want row must
-// be matched too. It solves the bipartite matching by augmenting paths.
+// be matched too. Only the columns where a want row has a tolerance or
+// alternatives need a search: rows that differ in another column never match, so
+// each group of rows equal there is matched on its own.
 func bagMatch(want, got [][]any, exact bool) bool {
 	if len(got) > len(want) || (exact && len(got) != len(want)) {
 		return false
 	}
-	// Exact rows first: equal renders pair off without search.
-	wantLeft := map[string]int{}
-	var fuzzyWant [][]any
+	loose := map[int]bool{} // the columns that need a search
 	for _, w := range want {
-		if slices.ContainsFunc(w, fuzzy) {
-			fuzzyWant = append(fuzzyWant, w)
-			continue
-		}
-		wantLeft[renderRow(w)]++
-	}
-	var restGot [][]any
-	for _, g := range got {
-		k := renderRow(g)
-		if wantLeft[k] > 0 {
-			wantLeft[k]--
-			continue
-		}
-		restGot = append(restGot, g)
-	}
-	var restWant [][]any
-	for _, w := range want {
-		if slices.ContainsFunc(w, fuzzy) {
-			continue
-		}
-		k := renderRow(w)
-		if wantLeft[k] > 0 {
-			wantLeft[k]--
-			restWant = append(restWant, w)
+		for j, c := range w {
+			if fuzzy(c) {
+				loose[j] = true
+			}
 		}
 	}
-	restWant = append(restWant, fuzzyWant...)
-	if exact && len(restGot) != len(restWant) {
-		return false
+	groupBy := func(rows [][]any) map[string][][]any {
+		out := map[string][][]any{}
+		for _, r := range rows {
+			var k strings.Builder
+			fmt.Fprint(&k, len(r))
+			for j, c := range r {
+				if !loose[j] {
+					k.WriteString(" | ")
+					k.WriteString(Render(c))
+				}
+			}
+			out[k.String()] = append(out[k.String()], r)
+		}
+		return out
 	}
-	match := make([]int, len(restWant)) // want index -> got index
-	for i := range match {
-		match[i] = -1
+	wantBy := groupBy(want)
+	for k, g := range groupBy(got) {
+		w := wantBy[k]
+		if len(g) > len(w) || len(loose) > 0 && !classMatch(classesOf(w), classesOf(g)) {
+			return false
+		}
 	}
-	var try func(g int, seen []bool) bool
-	try = func(g int, seen []bool) bool {
-		for w := range restWant {
-			if seen[w] || !rowMatch(restWant[w], restGot[g]) {
+	return true
+}
+
+// classMatch reports whether every row of the classes got can be matched to a row of its
+// own in the classes want. Equal rows are interchangeable, so it is a flow between the
+// classes, found by augmenting paths; each pair of classes is compared once.
+func classMatch(want, got []*rowClass) bool {
+	edges := make([][]int, len(got)) // the want classes that each got class satisfies
+	for g, gc := range got {
+		for w, wc := range want {
+			if rowMatch(wc.row, gc.row) {
+				edges[g] = append(edges[g], w)
+			}
+		}
+	}
+	flow := make([]map[int]int, len(want)) // want class -> got class -> rows matched
+	for w := range flow {
+		flow[w] = map[int]int{}
+	}
+	// push matches up to n rows of the class g and returns how many it did.
+	var push func(g, n int, seen []bool) int
+	push = func(g, n int, seen []bool) int {
+		for _, w := range edges[g] {
+			if m := min(n, want[w].left); m > 0 {
+				want[w].left -= m
+				flow[w][g] += m
+				return m
+			}
+		}
+		for _, w := range edges[g] {
+			if seen[w] {
 				continue
 			}
 			seen[w] = true
-			if match[w] < 0 || try(match[w], seen) {
-				match[w] = g
-				return true
+			for _, other := range slices.Sorted(maps.Keys(flow[w])) {
+				if other == g || flow[w][other] == 0 {
+					continue
+				}
+				if m := push(other, min(n, flow[w][other]), seen); m > 0 {
+					flow[w][other] -= m
+					flow[w][g] += m
+					return m
+				}
 			}
 		}
-		return false
+		return 0
 	}
-	for g := range restGot {
-		if !try(g, make([]bool, len(restWant))) {
-			return false
+	for g, gc := range got {
+		for gc.left > 0 {
+			m := push(g, gc.left, make([]bool, len(want)))
+			if m == 0 {
+				return false
+			}
+			gc.left -= m
 		}
 	}
 	return true
