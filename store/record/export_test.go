@@ -49,7 +49,7 @@ func SetOnStep(s *DynStore, f func(at Step, id uint64)) {
 
 // SlotCheck copies the slot of node id from s in an optimistic section and
 // returns a check of that copy: same reports whether the slot still holds the
-// copied words ([NodeStore.slotUnchangedSince]), and byVersion whether the
+// copied words ([NodeStore.slotUnchanged]), and byVersion whether the
 // page's optimistic version answered without a new copy. Test-only seam (task
 // 3604).
 func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVersion bool, err error), error) {
@@ -61,7 +61,7 @@ func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVe
 	}
 	return func() (bool, bool, error) {
 		byVersion := s.io.unchangedSince(sc)
-		same, err := s.slotUnchangedSince(ctx, id, sc, &w, &check)
+		same, err := s.slotUnchanged(ctx, nil, id, &w, &check)
 		return same, byVersion, err
 	}, nil
 }

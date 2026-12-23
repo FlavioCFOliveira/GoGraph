@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -102,6 +103,22 @@ func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pa
 // never reported unchanged.
 func (io *frameIO) unchangedSince(sc copySection) bool {
 	return sc.ok && io.frames.Validate(sc.frame, sc.version)
+}
+
+// stampedBy reports whether the record header whose first word is word of page
+// of file k is stamped by the uncommitted transaction stamp.
+func (io *frameIO) stampedBy(ctx context.Context, k pagefile.FileKind, page uint64, word int, stamp uint64) (bool, error) {
+	var w [1]uint64
+	if err := io.copyWords(ctx, k, page, nil, word, w[:]); err != nil {
+		return false, err
+	}
+	return sameWriter(w[0], stamp), nil
+}
+
+// sameWriter reports whether the stamps a and b name one uncommitted
+// transaction.
+func sameWriter(a, b uint64) bool {
+	return a >= mvcc.TxIDBase && b >= mvcc.TxIDBase && mvcc.SameTx(a, b)
 }
 
 // fault makes page of file k resident through ring r, or through the pager's

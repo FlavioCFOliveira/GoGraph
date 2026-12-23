@@ -270,11 +270,11 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 		}
 		b, berr := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
 		if !img.HasBody {
-			same, err := s.nodes.slotUnchanged(ctx, nil, node, &rec.words, &w.node.cur.check)
+			stands, err := s.nodes.headStampedBy(ctx, node, stamp)
 			if err != nil {
 				return false, err
 			}
-			if !same {
+			if !stands {
 				return false, errRetry
 			}
 		}

@@ -409,7 +409,8 @@ func (p *Purger) nodeVersion(ctx context.Context, id uint64, prev record.Header,
 // make the version the head again, and a later write may rewrite the version's
 // run in place before it is read ([record.NodeStore.VersionBody]); an entry the
 // version justifies would then be removed. olderNode therefore returns
-// errHeadMoved when the head changed (rmp #3940). A relationship's run is never
+// errHeadMoved when the head is no longer a version of that writer (rmp #3940);
+// its new writes do not matter (rmp #3944). A relationship's run is never
 // rewritten in place, so relVersion needs no such check.
 func (p *Purger) olderNode(ctx context.Context, id uint64, head, succ, prev record.Header, img []byte) error {
 	err := p.nodeVersion(ctx, id, prev, img, false)
@@ -421,7 +422,7 @@ func (p *Purger) olderNode(ctx context.Context, id uint64, head, succ, prev reco
 	switch {
 	case serr != nil:
 		return serr
-	case now.Header != head:
+	case !now.Header.Uncommitted() || !mvcc.SameTx(now.Header.Stamp, head.Stamp):
 		return errHeadMoved
 	}
 	return err

@@ -321,7 +321,7 @@ func (s *NodeStore) readSlotTo(ctx context.Context, id uint64, w *[NodeSlotWords
 }
 
 // readSlotSection is [NodeStore.readSlotTo] returning the optimistic section
-// of the copy, for [NodeStore.slotUnchangedSince].
+// of the copy, for [NodeStore.runTied].
 func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
@@ -334,15 +334,23 @@ func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlot
 	return sc, decodeNodeSlotTo(w, sl)
 }
 
-// slotUnchangedSince reports whether the slot of node id still holds the
-// words w copied in section sc: without a copy when the node page has not
-// changed since sc ([frameIO.unchangedSince]), else by [NodeStore.slotUnchanged]
-// (another slot of the page may have changed, or the copy had no section).
-func (s *NodeStore) slotUnchangedSince(ctx context.Context, id uint64, sc copySection, w, check *[NodeSlotWords]uint64) (bool, error) {
-	if s.io.unchangedSince(sc) {
-		return true, nil
+// headStampedBy reports whether the newest version of node id is still a
+// version of the uncommitted transaction whose stamp is stamp.
+//
+// It is the check of a read of the committed version V that such a transaction
+// T replaced. Rollback undoes T's records newest first, so V is the newest
+// version again only when every version T wrote of the node is undone, and no
+// later version carries T's stamp: a txid is never used again. While the head
+// has T's stamp, V has therefore not been the head since T replaced it, and
+// nothing has rewritten V's run in place. New versions written by T do not
+// matter (rmp #3944). A stamp rewritten to a commit timestamp (§7.4) answers
+// false; the caller walks again and finds T committed.
+func (s *NodeStore) headStampedBy(ctx context.Context, id, stamp uint64) (bool, error) {
+	page, slot, ok := NodeLocation(id)
+	if !ok {
+		return false, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	return s.slotUnchanged(ctx, nil, id, w, check)
+	return s.io.stampedBy(ctx, pagefile.FileKindNodes, page, slotWord(slot), stamp)
 }
 
 // slotUnchanged reports whether the slot of node id still holds the words w:
@@ -407,8 +415,9 @@ func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, b
 // version stands: once that write is rolled back the version is the newest
 // again, and a later write may rewrite the run in place. A caller that has not
 // established that the replacing write is committed must check afterwards that
-// the node's slot is still the one its walk started from, and walk again when
-// it is not, whatever VersionBody returned (rmp #3940).
+// the node's newest version is still one of that write's transaction
+// ([NodeStore.headStampedBy]), and walk again when it is not, whatever
+// VersionBody returned (rmp #3940).
 func (s *NodeStore) VersionBody(ctx context.Context, id uint64, img *NodeImage, buf *NodeBuffer) ([]byte, error) {
 	if img.HasBody || !img.Slot.Header.InUse() {
 		return img.Body, nil

@@ -95,10 +95,10 @@ type Version struct {
 	// Exists reports that the record exists at the snapshot: a visible
 	// version that is in use and not a delete stamp.
 	Exists bool
-	// revertible reports that the write that replaced this older version was
-	// not seen committed: its rollback would make this version the newest
-	// again ([NodeStore.VersionBody]).
-	revertible bool
+	// revertibleBy is the stamp of the write that replaced this older version
+	// when that write was not seen committed, else 0: its rollback would make
+	// this version the newest again ([NodeStore.VersionBody]).
+	revertibleBy uint64
 }
 
 // VisibilityConfig configures [NewVisibility].
@@ -297,7 +297,9 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 			ver := Version{Header: h, Older: older, Exists: !h.Has(FlagDeleted)}
 			if older {
 				ver.Image = b.rec.Image
-				ver.revertible = prevTS >= mvcc.TxIDBase
+				if prevTS >= mvcc.TxIDBase {
+					ver.revertibleBy = prevStamp
+				}
 			}
 			return ver, nil
 		}
@@ -425,12 +427,12 @@ func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Sn
 		}
 		buf := b.nodeBuf()
 		body, berr := v.nodes.VersionBody(ctx, rec.ID, &img, buf)
-		if ver.revertible && !img.HasBody {
-			same, err := v.nodes.slotUnchanged(ctx, nil, rec.ID, &rec.words, &buf.check)
+		if ver.revertibleBy != 0 && !img.HasBody {
+			stands, err := v.nodes.headStampedBy(ctx, rec.ID, ver.revertibleBy)
 			if err != nil {
 				return nil, false, err
 			}
-			if !same {
+			if !stands {
 				if rec, err = v.nodes.Read(ctx, rec.ID, buf); err != nil {
 					return nil, false, err
 				}
@@ -572,12 +574,12 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 					return NodeLabels{}, false, err
 				}
 				l, _, lerr := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
-				if ver.revertible && !img.HasBody {
-					same, err := v.nodes.slotUnchangedSince(ctx, id, sc, &b.slot, &buf.check)
+				if ver.revertibleBy != 0 && !img.HasBody {
+					stands, err := v.nodes.headStampedBy(ctx, id, ver.revertibleBy)
 					if err != nil {
 						return NodeLabels{}, false, err
 					}
-					if !same {
+					if !stands {
 						continue // the replacing write may have been rolled back
 					}
 				}

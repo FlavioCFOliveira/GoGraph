@@ -70,7 +70,7 @@ import (
 // 0, [undo.Store.CutBackLink]) in the same PURGE REMOVE record, which holds the
 // dynamic pages, R2's undo page and the space-map pages (§15.1 order). While
 // R2's writer is uncommitted purge also holds the record page, latched first,
-// and starts again when the head changed: a rollback restores R2's back-link
+// and starts again when the head is no longer that writer's: a rollback restores R2's back-link
 // into the slot, and would bring back the link the cut removes (rmp #3942). The cut
 // is the idempotency marker: a re-run finds no record naming R. Purge runs in
 // commit order, so every version above V1 belongs to a transaction not yet
@@ -360,16 +360,16 @@ const (
 )
 
 // cutSpec names the back-link a superseded purge cuts: the UPDATE record at
-// ptr, of transaction txid, whose prevHeader.undoPtr is want. head is nil when
-// that transaction is committed. Otherwise it is the head slot purge read, a
-// version of the transaction: its rollback restores want into the slot, so the
-// cut is made under the record page's latch while the slot still holds head
-// ([undo.CLRLogger.CurrentBackLink]; rmp #3942).
+// ptr, of transaction txid, whose prevHeader.undoPtr is want. inFlight reports
+// that the transaction was not seen committed: its rollback restores want into
+// the slot, so the cut is made under the record page's latch while the head is
+// still a version of the transaction ([undo.CLRLogger.CurrentBackLink]; rmp
+// #3942).
 type cutSpec struct {
-	head      *[NodeSlotWords]uint64
 	ptr, want undo.Ptr
 	txid      uint64
 	kind      undo.TargetKind
+	inFlight  bool
 }
 
 // purgeCommitted runs the delete or overwrite work of a committed T.
@@ -727,7 +727,7 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	}
 	// V1: the version r2 replaced (its prevHeader and before-image, which
 	// alias p.rb); then V0, rec's before-image (purge's own buffer).
-	head, headHdr := p.head.Slot, p.head.Header
+	headHdr := p.head.Header
 	p.head.reset()
 	verr := t.PurgeImage(ctx, id, HeaderFromWords(r2.PrevHeader), r2.Image, &p.head)
 	inFlight := headHdr.Uncommitted() && mvcc.SameTx(headHdr.Stamp, r2.TxID)
@@ -736,21 +736,24 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 		// and a later write may rewrite V1's run in place before the run is
 		// read above ([NodeStore.VersionBody]): the references then found are
 		// not V1's, and a chain V1 still uses would be freed (rmp #3940).
-		same, err := p.headUnchanged(ctx, t, id, &head)
+		// Its new writes do not matter ([NodeStore.headStampedBy]).
+		fk, _, _ := t.PurgeKinds()
+		page, word, _, ok := t.PurgeSlot(id)
+		if !ok {
+			return fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
+		}
+		stands, err := p.nodes.io.stampedBy(ctx, fk, page, word, r2.TxID)
 		if err != nil {
 			return err
 		}
-		if !same {
+		if !stands {
 			return errRetry
 		}
 	}
 	if verr != nil {
 		return verr
 	}
-	cut := cutSpec{ptr: r2.Ptr, want: rec.Ptr, txid: r2.TxID, kind: r2.TargetKind}
-	if inFlight {
-		cut.head = &head
-	}
+	cut := cutSpec{ptr: r2.Ptr, want: rec.Ptr, txid: r2.TxID, kind: r2.TargetKind, inFlight: inFlight}
 	p.prev.reset()
 	if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 		return err
@@ -768,21 +771,6 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	return p.apply(ctx, t, tx, id, applySuperseded, nil, &cut)
 }
 
-// headUnchanged reports whether the slot of id still holds the words head that
-// [PurgeTarget.PurgeHead] read.
-func (p *SlotPurger) headUnchanged(ctx context.Context, t PurgeTarget, id uint64, head *[NodeSlotWords]uint64) (bool, error) {
-	fk, _, _ := t.PurgeKinds()
-	page, word, words, ok := t.PurgeSlot(id)
-	if !ok || words > NodeSlotWords {
-		return false, fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
-	}
-	var now [NodeSlotWords]uint64
-	if err := p.nodes.io.copyWords(ctx, fk, page, nil, word, now[:words]); err != nil {
-		return false, err
-	}
-	return now == *head, nil
-}
-
 // purgeRunPage is one dynamic page of a PURGE REMOVE record: its latched
 // frame, its free units after the record's run frees, and whether the record
 // retires it (it becomes empty).
@@ -793,8 +781,9 @@ type purgeRunPage struct {
 	retire    bool
 }
 
-// apply latches the record page (for applySuperseded only when cut.head is set)
-// and re-checks that the slot is the version purge read (errRetry when not), latches the
+// apply latches the record page (for applySuperseded only when cut.inFlight is
+// set) and re-checks that the slot is the version purge read or, for
+// applySuperseded, one of the same transaction (errRetry when not), latches the
 // dynamic pages of the freed runs, then — for applySuperseded — the undo page
 // of the back-link cut (errPurgeSkip when the link is gone), then the
 // space-map pages, checks every field before changing anything, then applies
@@ -814,11 +803,8 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 	defer p.releaseAll()
 
 	// 1. The record page; the slot must be the version collect read.
-	df, read := pagecache.UnmappedFrame, &p.head.Slot
-	if mode == applySuperseded {
-		read = cut.head
-	}
-	if read != nil {
+	df := pagecache.UnmappedFrame
+	if mode != applySuperseded || cut.inFlight {
 		var err error
 		df, err = io.latchX(ctx, fk, page)
 		if err != nil {
@@ -827,7 +813,7 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 		p.frames = append(p.frames, df)
 		var now [NodeSlotWords]uint64
 		io.arena.CopyWords(df, word, now[:words])
-		if now != *read {
+		if mode == applySuperseded && !sameWriter(now[0], cut.txid) || mode != applySuperseded && now != p.head.Slot {
 			return errRetry
 		}
 	}
