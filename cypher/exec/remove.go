@@ -381,15 +381,16 @@ func resolveRelBindingFromRow(rc *RelCols, row Row, mut GraphMutator) (resolvedE
 	if srcCol >= len(row) || dstCol >= len(row) {
 		return resolvedEntity{}, fmt.Errorf("relationship endpoint columns (%d, %d) out of range (row len %d)", srcCol, dstCol, len(row))
 	}
-	srcIV, srcOK := row[srcCol].(expr.IntegerValue)
-	dstIV, dstOK := row[dstCol].(expr.IntegerValue)
+	// A clause below may have put the node itself there, as DELETE does (rmp #3938).
+	srcID, srcOK := nodeIDFromValue(row[srcCol])
+	dstID, dstOK := nodeIDFromValue(row[dstCol])
 	if !srcOK || !dstOK {
-		return resolvedEntity{}, fmt.Errorf("relationship endpoint columns hold non-IntegerValue (%T, %T)", row[srcCol], row[dstCol])
+		return resolvedEntity{}, fmt.Errorf("relationship endpoint columns hold no node (%T, %T)", row[srcCol], row[dstCol])
 	}
-	srcKey, srcResolved := mut.ResolveNodeLabel(graph.NodeID(srcIV))
-	dstKey, dstResolved := mut.ResolveNodeLabel(graph.NodeID(dstIV))
+	srcKey, srcResolved := mut.ResolveNodeLabel(srcID)
+	dstKey, dstResolved := mut.ResolveNodeLabel(dstID)
 	if !srcResolved || !dstResolved {
-		return resolvedEntity{}, fmt.Errorf("cannot resolve relationship endpoint NodeIDs (%d, %d)", graph.NodeID(srcIV), graph.NodeID(dstIV))
+		return resolvedEntity{}, fmt.Errorf("cannot resolve relationship endpoint NodeIDs (%d, %d)", srcID, dstID)
 	}
 	// The endpoint columns carry TRAVERSAL order; the reverse hop of an
 	// undirected pattern swaps them relative to how the relationship is stored,

@@ -128,6 +128,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   DELETE it failed (rmp #3936).
 - `MERGE … ON MATCH SET x = q`, `ON CREATE SET x = q` and `SET x = coalesce(q, …)` followed by a write to `q`
   copy `q` as it was before that write on every row (rmp #3937).
+- `SET` and `REMOVE` on a relationship whose node the statement has deleted (`DETACH DELETE b SET r.k = 9`)
+  do nothing; they failed with an internal error (rmp #3938).
 - Arithmetic of durations without a valid result is an error: a division by zero (`duration('P1D') / 0` gave
   `PT0S`), a NaN or infinite factor, and a sum, difference, product or `sum()` longer than `duration()`
   accepts, which was clamped, wrapped or returned (rmp #3929).
