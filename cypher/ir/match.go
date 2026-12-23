@@ -1348,7 +1348,13 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	// be empty: then every node is one.
 	fromList := free && el.Next != nil && boundRelList(el.Next.Relationship, boundVars) && minHops(el.Next.Relationship) > 0
 	if free && !fromList {
-		plan = NewApply(leaf, t.matchNodeScan(el.Node))
+		// The scan does not see the columns of the row it is joined to: what the node's
+		// map reads of them is checked above the join (rmp #3911).
+		scan, late := peelOuterDestRebinding(t.matchNodeScan(el.Node), boundVars)
+		plan = NewApply(leaf, scan)
+		for _, sel := range late {
+			plan = NewSelectionExpr(sel.Predicate, sel.PredicateExpr, plan)
+		}
 	}
 	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar

@@ -403,10 +403,10 @@ type buildOpts struct {
 	// mis-upgrading a count result into a graph node. buildEagerAggregation
 	// populates this set for every aggregate output name it registers in the schema.
 	scalarCols map[string]struct{}
-	// deleteNodeVars holds, in a statement that deletes, the variables that only
-	// ever bind nodes; nil in every other statement. A row cell of one of them
-	// that no longer resolves is a deleted node, not a number (rmp #3782); see
-	// [nodeVarsOfDelete]. Set once per build and read-only afterwards.
+	// deleteNodeVars holds, in a statement that deletes, the variables that can
+	// bind a node; nil in every other statement. A row cell of one that does in
+	// its scope ([buildOpts.bindsNodeOfDelete]) and no longer resolves is a deleted
+	// node, not a number (rmp #3782); see [nodeVarsOfDelete]. Set once per build and read-only afterwards.
 	deleteNodeVars map[string]struct{}
 	// pendingBindPlans logs every [rowBindPlan] made since the last scope
 	// boundary, so [buildOpts.flushBindPlans] can resolve them before the
@@ -7608,6 +7608,12 @@ func buildOperatorWriteRec(
 		schemaCopy := columnsFor(schema, nil, p.EntityVar, p.SourceVar)
 		var sap *exec.SetAllProperties
 		switch {
+		case p.SourceVar != "" && bopts.aliasHasScalarFact(p.SourceVar):
+			// The variable holds a value an expression computed, and an integer in
+			// its column is a number, not the id of a node (rmp #3908).
+			src := &ast.Variable{Name: p.SourceVar}
+			sap = exec.NewSetAllPropertiesFromExpr(p.EntityVar, p.IsReplace, schemaCopy, child, mutator)
+			sap = sap.WithExprEvalFn(buildExprMapEvalFn(src, columnsFor(schema, src), params, reg, mutator, bopts))
 		case p.SourceVar != "":
 			sap = exec.NewSetAllPropertiesFromEntity(p.EntityVar, p.SourceVar, p.IsReplace, schemaCopy, child, mutator)
 		case p.ParamName != "":
@@ -7927,15 +7933,7 @@ func buildOperatorWriteRec(
 		}
 		schema[relKey] = relCol
 		bopts.noteWidth(p, schema, relCol+1)
-		// The operator looks up the entity an action copies from (`SET r = a`),
-		// which the action carries as its value; an evaluator, what it reads.
-		actionNames := []string{p.RelVar}
-		for _, kvs := range [][]ir.KVAction{p.OnCreate, p.OnMatch} {
-			for i := range kvs {
-				actionNames = append(actionNames, kvs[i].Value)
-			}
-		}
-		relSchema := mergeColumns(schema, actionNames, [][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, nil)
+		relSchema := mergeColumns(schema, []string{p.RelVar}, [][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, nil)
 		op = op.WithRelColumn(relCol).WithSchema(relSchema)
 		if len(p.OnCreate) > 0 {
 			actions := make([]exec.MergeRelAction, 0, len(p.OnCreate))
@@ -7977,6 +7975,7 @@ func buildOperatorWriteRec(
 		// and it owns the query's one initial empty row. Any other shape is
 		// driven by a real subplan and must fire once per row that subplan
 		// delivers — zero rows, zero firings (rmp #2512).
+		childWidth := bopts.columns(schema)
 		mp := exec.NewMergePattern(child, mutator).
 			WithLabelSource(mergeLabelSource(labelSrc)).
 			WithLeadingClause(p.Child == nil)
@@ -8078,7 +8077,8 @@ func buildOperatorWriteRec(
 		// ON MATCH action may name a variable a PRECEDING clause bound and not
 		// only one this pattern introduces (rmp #2511). Without it such a target
 		// resolved to nothing and its write was dropped silently.
-		mp.WithSchema(actionSchema).WithOuterRelCols(mergeOuterRelCols(actionSchema, bopts))
+		mp.WithSchema(actionSchema).WithOuterRelCols(mergeOuterRelCols(actionSchema, bopts)).
+			WithTargetCheck(mergeTargetCheck(actionSchema, childWidth, bopts))
 		mp.WithActionEvals(
 			buildMergeActionEvals(p.OnCreateExprs, actionSchema, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, actionSchema, params, reg, mutator, bopts),
@@ -8100,6 +8100,7 @@ func buildOperatorWriteRec(
 		// The labels and the property map come from the parsed pattern, never
 		// from its printed text (rmp #3180, #3780). The bound vars become the
 		// output schema columns.
+		childWidth := bopts.columns(schema)
 		for _, v := range p.BoundVars {
 			if v != "" {
 				col := bopts.columns(schema)
@@ -8178,7 +8179,8 @@ func buildOperatorWriteRec(
 		// preceding clause. The operator resolves a node target through
 		// schemaCopy already; a relationship needs its endpoint/handle triplet
 		// too, and without it the write was dropped silently (rmp #2511).
-		m.WithOuterRelCols(mergeOuterRelCols(schemaCopy, bopts))
+		m.WithOuterRelCols(mergeOuterRelCols(schemaCopy, bopts)).
+			WithTargetCheck(mergeTargetCheck(schemaCopy, childWidth, bopts))
 		// Row-aware property map: when the IR carried a *ast.MapLiteral whose
 		// values include non-literal expressions (variable references,
 		// property accesses, parameter forms outside `$name`), install a
@@ -8945,6 +8947,30 @@ func buildMergeSetAllActions(
 		})
 	}
 	return out
+}
+
+// mergeTargetCheck returns the check a MERGE makes of an ON CREATE / ON MATCH target that
+// a preceding clause computed, as [guardWriteTarget] does for SET, or nil when schema has
+// none. The columns from width up are those of the pattern itself.
+func mergeTargetCheck(schema map[string]int, width int, bopts *buildOpts) exec.MergeTargetCheck {
+	var cols map[string]int
+	for name, col := range schema {
+		if col < width && bopts.aliasHasScalarFact(name) {
+			if cols == nil {
+				cols = make(map[string]int)
+			}
+			cols[name] = col
+		}
+	}
+	if cols == nil {
+		return nil
+	}
+	return func(varName string, row exec.Row) error {
+		if col, ok := cols[varName]; ok && col < len(row) {
+			return checkEntityTarget(row[col], false)
+		}
+		return nil
+	}
 }
 
 // mergeOuterRelCols returns, for every relationship variable that is visible in
@@ -11606,12 +11632,8 @@ func guardEntityTarget(child exec.Operator, varName string, schema map[string]in
 	if bopts == nil {
 		return child
 	}
-	_, scalar := bopts.scalarCols[varName]
-	if !scalar {
-		_, scalar = bopts.projAliasScalarCols[varName]
-	}
 	col, inSchema := schema[varName]
-	if !scalar || !inSchema {
+	if !inSchema || !bopts.aliasHasScalarFact(varName) {
 		return child
 	}
 	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {

@@ -526,22 +526,12 @@ func (op *SetAllProperties) applyExprValue(target entityBinding, v expr.Value) e
 	switch src := v.(type) {
 	case expr.MapValue:
 		return op.applyMapValue(target, src)
-	case expr.NodeValue:
-		nodeKey, ok := op.mutator.ResolveNodeLabel(graph.NodeID(src.ID))
-		if !ok {
-			return nil // unresolvable source: no-op (null-source semantics)
+	case expr.NodeValue, expr.RelationshipValue:
+		props, ok, err := entitySourceProps(op.mutator, src)
+		if err != nil || !ok {
+			return err
 		}
-		return op.copyFromSource(target, entityBinding{nodeKey: nodeKey})
-	case expr.RelationshipValue:
-		srcKey, srcOK := op.mutator.ResolveNodeLabel(graph.NodeID(src.StartID))
-		dstKey, dstOK := op.mutator.ResolveNodeLabel(graph.NodeID(src.EndID))
-		if !srcOK || !dstOK {
-			return nil
-		}
-		// Since rmp #2317 the value's ID IS the stable handle: carry it so
-		// copyFromSource reads the evaluated instance's own slot, not the
-		// per-pair aggregate (#2503).
-		return op.copyFromSource(target, entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: src.ID})
+		return op.copyProps(target, props)
 	default:
 		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", op.entityVar, v.Kind())
 	}
@@ -619,46 +609,38 @@ func (op *SetAllProperties) targetIsNullRow(row Row) bool {
 // target. The full property snapshot is taken before any write, so reading
 // from a relationship and writing to the same relationship is safe.
 //
-// When the source variable is bound to a MAP value (rather than a node or
-// relationship) — e.g. `UNWIND [{x:1}] AS r … SET n = r` — the map is applied
-// as a whole-entity map, mirroring `SET n = {…}`. Without this the map value
-// falls through resolveEntityBinding's non-entity default and is silently
-// swallowed as a no-op, a fail-silent Consistency defect (#2030).
+// A cell that holds a value and not the id of an entity is applied as the same value
+// written in the statement is ([SetAllProperties.applyExprValue]): a map
+// (`UNWIND [{x:1}] AS r … SET n = r`, #2030), a node or relationship a projection
+// carried, null, or anything else, which is a TypeError.
 func (op *SetAllProperties) applyEntityCopy(target entityBinding, row Row) error {
-	if colIdx, ok := op.schema[op.sourceVar]; ok && colIdx < len(row) {
-		if mv, isMap := row[colIdx].(expr.MapValue); isMap {
-			return op.applyMapValue(target, mv)
-		}
+	colIdx, ok := op.schema[op.sourceVar]
+	if !ok || colIdx >= len(row) {
+		return op.applyExprValue(target, expr.Null)
 	}
-
+	if _, isID := row[colIdx].(expr.IntegerValue); !isID {
+		return op.applyExprValue(target, row[colIdx])
+	}
 	src, err := resolveEntityBinding(op.sourceVar, op.schema, op.srcRelCols, row, op.mutator)
 	if err != nil {
-		// Source is missing/null/unbound: treat as no-op (openCypher's
-		// null-source semantics).
-		return nil //nolint:nilerr // missing source variable is a no-op
+		return nil //nolint:nilerr // an entity whose nodes do not resolve is copied from as nothing
 	}
-	return op.copyFromSource(target, src)
+	var props map[string]lpg.PropertyValue
+	if src.isRel {
+		props, err = relSourceProps(op.mutator, src)
+	} else {
+		props, err = nodeSourceProps(op.mutator, src.nodeKey)
+	}
+	if err != nil {
+		return err
+	}
+	return op.copyProps(target, props)
 }
 
-// copyFromSource writes every property of the resolved source entity to the
-// target. The full property snapshot is taken before any write, so copying a
-// relationship onto itself is safe. Existing target properties are cleared
-// first for `=` (replace) semantics.
-//
-// A relationship source is read exactly as reads route: the cells of the bound
-// instance's own slot when a slot carries its handle, the per-pair store
-// otherwise ([relInstanceProps]). Copying from the aggregate leaked a
-// parallel TWIN's keys into the target — `SET x = r` copied a map that
-// `RETURN properties(r)` never showed (#2503, the source-side sibling of the
-// #2502 refresh routing).
-func (op *SetAllProperties) copyFromSource(target, src entityBinding) error {
-	var sourceProps map[string]lpg.PropertyValue
-	if src.isRel {
-		sourceProps = relInstanceProps(op.mutator, src.relSrcKey, src.relDstKey, src.relHandle)
-	} else {
-		sourceProps = op.mutator.NodeProperties(src.nodeKey)
-	}
-
+// copyProps writes sourceProps, a snapshot of every property of the source entity, to
+// the target: copying an entity onto itself is safe. Existing target properties are
+// cleared first for `=` (replace) semantics.
+func (op *SetAllProperties) copyProps(target entityBinding, sourceProps map[string]lpg.PropertyValue) error {
 	if op.isReplace {
 		if err := op.clearTarget(target); err != nil {
 			return err

@@ -1338,7 +1338,8 @@ func TestSetProperty_NodeValueBinding(t *testing.T) {
 }
 
 // TestSetProperty_RelationshipBinding verifies that SetProperty dispatches to
-// SetEdgeProperty when the row carries an expr.RelationshipValue.
+// SetEdgeProperty when the row carries an expr.RelationshipValue without a
+// handle.
 func TestSetProperty_RelationshipBinding(t *testing.T) {
 	t.Parallel()
 	mut := newStubMutator()
@@ -1346,7 +1347,6 @@ func TestSetProperty_RelationshipBinding(t *testing.T) {
 
 	schema := map[string]int{"r": 0}
 	row := exec.Row{expr.RelationshipValue{
-		ID:      1,
 		StartID: uint64(srcID),
 		EndID:   uint64(dstID),
 		Type:    "KNOWS",
@@ -1394,7 +1394,8 @@ func TestRemoveProperty_NodeValueBinding(t *testing.T) {
 }
 
 // TestRemoveProperty_RelationshipBinding verifies that RemoveProperty dispatches
-// to DelEdgeProperty when the row carries an expr.RelationshipValue.
+// to DelEdgeProperty when the row carries an expr.RelationshipValue without a
+// handle.
 func TestRemoveProperty_RelationshipBinding(t *testing.T) {
 	t.Parallel()
 	mut := newStubMutator()
@@ -1405,7 +1406,6 @@ func TestRemoveProperty_RelationshipBinding(t *testing.T) {
 
 	schema := map[string]int{"r": 0}
 	row := exec.Row{expr.RelationshipValue{
-		ID:      2,
 		StartID: uint64(srcID),
 		EndID:   uint64(dstID),
 		Type:    "LINK",

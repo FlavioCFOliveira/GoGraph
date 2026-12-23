@@ -167,7 +167,19 @@ var scopeFamilies = []scopeFamily{
 		}
 		return false
 	}},
-	{"call-rebinds-after-write", func(q *ScopeQuery, shapes map[string]bool) bool { return shapes["call-reuses-name"] && q.Writes() }},
+	{"call-rebinds-after-write", func(q *ScopeQuery, shapes map[string]bool) bool {
+		return shapes["call-reuses-name"] && slices.ContainsFunc(q.clauses, isUpdate)
+	}},
+	// The body of a CALL writes, and binds a name that the outer query has and the
+	// body does not import.
+	{"call-writes-reused-name", shape("call-writes-reused-name")},
+	{"merge-relationship-map-null", shape("merge-relationship-map-null")},
+	{"bound-varlen-after-row-read", func(_ *ScopeQuery, shapes map[string]bool) bool {
+		return shapes["bound-varlen"] && shapes["props-read-variable"]
+	}},
+	{"foreach-merge-and-write", shape("foreach-merge-and-write")},
+	{"foreach-deletes-shadowed", shape("foreach-deletes-shadowed")},
+	{"merge-node-copies-relationship", shape("merge-node-copies-relationship")},
 	{"adjacent-updates-of-retyped-name", func(q *ScopeQuery, shapes map[string]bool) bool {
 		return shapes["alias-changes-type"] && adjacentUpdates(q, shapes)
 	}},
@@ -432,6 +444,10 @@ func (q *ScopeQuery) Neo4jDiffers() string {
 		return "refuses a path after DISTINCT or an aggregation"
 	}
 	shapes, _, _ := q.check()
+	if (shapes["delete"] || shapes["delete@subquery"]) && (shapes["set-label"] || shapes["remove-label"] || shapes["set-from-entity"] ||
+		shapes["set-label@subquery"] || shapes["remove-label@subquery"] || shapes["set-from-entity@subquery"]) {
+		return "fails on a label write to a deleted node and copies from a deleted entity"
+	}
 	if shapes["list-comprehension-shadows@subquery"] || shapes["quantifier-shadows@subquery"] {
 		return "refuses a list variable that shadows an outer name inside a subquery"
 	}

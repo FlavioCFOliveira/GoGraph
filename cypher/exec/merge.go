@@ -98,6 +98,7 @@ type Merge struct {
 	// they are applied separately via [applyWholeEntityValueToNode] (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
+	checkTarget    MergeTargetCheck
 	// outerRelCols carries the endpoint/handle triplet an [Expand] leaves in the
 	// row for each relationship variable a PRECEDING clause bound. An action
 	// naming one is a legitimate target — `MATCH ()-[rr:U]->() MERGE (z:P)
@@ -269,6 +270,13 @@ func (op *Merge) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *Merg
 	return op
 }
 
+// WithTargetCheck attaches the check of the action targets a preceding clause
+// computed; see [MergeTargetCheck]. Returns op for chaining.
+func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
+	op.checkTarget = check
+	return op
+}
+
 // WithSetAllActions attaches whole-entity ON CREATE / ON MATCH SET actions
 // (`SET n = <expr>` / `SET n += <expr>`), which the per-property action path
 // cannot represent. Each is evaluated per row and applied via
@@ -354,6 +362,9 @@ func (op *Merge) resolveActionRel(targetVar string, row Row) (entityBinding, boo
 func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction, row Row) error {
 	return applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
+			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
+				return err
+			}
 			if err := op.applyAction(a, evals, row); err != nil {
 				return err
 			}
@@ -361,6 +372,9 @@ func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn,
 			return nil
 		},
 		func(a MergeSetAllAction) error {
+			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
+				return err
+			}
 			if err := op.applySetAllAction(a, row); err != nil {
 				return err
 			}
@@ -773,9 +787,8 @@ func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row R
 		return nil
 	}
 	if !ok {
-		// Literal null (preserve prior skip behaviour), a non-literal RHS
-		// with no evaluator, or an evaluator no-op (eval error / unstorable
-		// type — matching regular SET). No write.
+		// A non-literal RHS with no evaluator, or an evaluator no-op (eval
+		// error / unstorable type — matching regular SET). No write.
 		return nil
 	}
 	// Released-then-reserved inside SetNodeProperty (rmp #2358), which is what
@@ -795,8 +808,8 @@ func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row R
 //
 // It returns (value, ok, remove, err):
 //   - a literal RHS returns (pv, true, false, nil) — the fast path;
-//   - a literal null RHS returns (_, false, false, nil) — preserving the prior
-//     skip behaviour of the node-only Merge operator;
+//   - a literal null RHS returns (_, false, true, nil), a removal request, as SET
+//     does (rmp #3908);
 //   - a non-literal RHS with a registered evaluator returns the evaluated
 //     value (pv, true, false, nil), a removal request (_, false, true, nil)
 //     when it evaluates to null, or a no-op (_, false, false, nil) when the
@@ -816,7 +829,7 @@ func (op *Merge) resolveActionValue(a *mergeAction, evals map[string]ValueEvalFn
 	case perr == nil:
 		return lit, true, false, nil
 	case isNullPropertyValueErr(perr):
-		return lpg.PropertyValue{}, false, false, nil
+		return lpg.PropertyValue{}, false, true, nil
 	case isInvalidPropertyValueErr(perr):
 		// A nested collection, or a list with a null element, is a hard
 		// InvalidPropertyType error, not a deferrable non-literal RHS:

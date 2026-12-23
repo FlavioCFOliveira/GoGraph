@@ -298,7 +298,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// surfacing as Merge1 [14]: `MATCH (a:A) DELETE a MERGE (a2:A)
 	// RETURN a2.num` returned the second :A node's num before the
 	// second row's DELETE completed.
-	if _, isolated := child.(*Eager); child != nil && !isolated && t.facts(child).deletes {
+	if _, isolated := child.(*Eager); child != nil && !isolated && !t.inForeach && t.facts(child).deletes {
 		child = NewEager(child)
 	}
 	child = t.checkEntities(child, m.Pattern)
@@ -445,16 +445,11 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 //     before applying the writes (true openCypher REPLACE, #1687). The
 //     `+=` (mutate) form is purely additive and emits no sentinel. Closes
 //     Merge6 [7].
-//   - Entity-copy form on relVar: `SET <relVar> = <otherVar>` or
-//     `SET <relVar> += <otherVar>` — a single sentinel KVAction with
-//     Key="" and Value="<otherVar>"; for the `=` form Replace=true so the
-//     exec layer first clears keys absent from the source entity. Closes
-//     Merge6 [6] / Merge7 [4].
 //
-// Returns ok=false when any item is on a different target (label
-// assignment, entity copy from another bound entity, property on a
-// different variable, etc.) so the caller falls back to the node-only
-// Merge path. relVar="" returns ok=false unless items is empty.
+// Returns ok=false when any item is of another form or on a different target, so
+// the caller falls back to [MergePattern], which evaluates it. A variable
+// (`SET <relVar> = <otherVar>`) is such a form: it may hold a node, a relationship,
+// a map, a null or anything else (rmp #3908). relVar="" returns ok=false unless items is empty.
 func extractRelKVActions(items []*ast.SetItem, relVar string) ([]KVAction, bool) {
 	if len(items) == 0 {
 		return nil, true
@@ -479,18 +474,6 @@ func extractRelKVActions(items []*ast.SetItem, relVar string) ([]KVAction, bool)
 		// Whole-entity form on relVar: SET relVar = … or SET relVar += ….
 		if v, isVar := item.Target.(*ast.Variable); isVar && v.Name == relVar {
 			isReplace := item.Operator == "="
-			// Entity-copy form: SET relVar = otherVar — copy every
-			// property of otherVar (a bound node or relationship) onto
-			// the relationship. Encoded as a single sentinel KVAction
-			// with Key="" and Value="<otherVar>"; the exec layer
-			// resolves the source variable from the row at write time.
-			// For the `=` form Replace=true so the exec layer first
-			// clears keys absent from the source entity (true REPLACE,
-			// #1687). Closes Merge6 [6] / Merge7 [4].
-			if src, isSrcVar := item.Value.(*ast.Variable); isSrcVar && src.Name != relVar {
-				out = append(out, KVAction{Key: "", Value: src.Name, Replace: isReplace, Ord: ord})
-				continue
-			}
 			ml, isMap := item.Value.(*ast.MapLiteral)
 			if !isMap {
 				return nil, false

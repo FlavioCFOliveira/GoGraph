@@ -40,6 +40,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // MergeRelationship matches-or-creates a single-hop directed relationship
@@ -551,10 +552,7 @@ func (op *MergeRelationship) emitRow(row Row, srcID, dstID graph.NodeID, srcKey,
 // applyRelActions applies each ON MATCH / ON CREATE SET action to the edge
 // (srcKey, dstKey) via the graph mutator. Value parsing reuses parsePropValue
 // (the same helper the literal-property paths use) so the formats accepted are
-// consistent across MERGE / CREATE / SET. A null property value is silently
-// skipped — openCypher SET name = null on a missing property is a no-op (and on
-// an existing property the SET-clause translator routes ErrPropertyValueIsNull
-// to DelEdgeProperty; the merge path simply skips).
+// consistent across MERGE / CREATE / SET. A null value removes the property.
 //
 // Every per-pair property write is mirrored onto the edge's by-handle store
 // (#1684) under handle, so the by-handle READ path reports the post-action value
@@ -587,51 +585,30 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 			continue
 		}
 		// Entity-copy sentinel: key=="" carries the source variable name in
-		// value. Resolve the variable to a node in the current row and
-		// copy every property of that node onto the relationship. Closes
-		// Merge6 [6] / Merge7 [4]: `ON CREATE/MATCH SET r = a`.
+		// value. Resolve the variable to an entity in the current row and
+		// copy every property of it onto the relationship. The engine sends
+		// this form to [MergePattern] (rmp #3908).
 		if act.key == "" {
 			srcVar := act.value
 			if srcVar == "" {
 				continue
 			}
-			var nodeID graph.NodeID
-			var resolved bool
-			if op.schema != nil {
-				if col, ok := op.schema[srcVar]; ok && col < len(row) {
-					nodeID, resolved = nodeIDFromValue(row[col])
-				}
-			}
-			if !resolved {
-				// Fall back to the canonical src/dst columns when the
-				// schema lookup did not yield a NodeID — covers the
-				// common cases SET r = <srcVar> / SET r = <dstVar> when
-				// the planner did not thread a schema.
-				continue
-			}
-			nodeKey, ok := op.mutator.ResolveNodeLabel(nodeID)
+			ent, ok := resolveRowEntity(srcVar, op.schema, nil, row, op.mutator)
 			if !ok {
 				continue
 			}
-			srcProps := op.mutator.NodeProperties(nodeKey)
-			// REPLACE (`SET r = node`): clear the edge's properties absent
-			// from the source entity before the copy, so the edge ends up
-			// with exactly the source's property set (#1687). The mutate
-			// form (`SET r += node`) skips the clear and is additive.
-			if act.replace {
-				retain := make([]string, 0, len(srcProps))
-				for k := range srcProps {
-					retain = append(retain, k)
-				}
-				if err := op.clearRelPropsAbsent(srcKey, dstKey, handle, retain); err != nil {
-					return err
-				}
+			var props map[string]lpg.PropertyValue
+			var err error
+			if ent.isRel {
+				props, err = relSourceProps(op.mutator, ent)
+			} else {
+				props, err = nodeSourceProps(op.mutator, ent.nodeKey)
 			}
-			// Copy key by key onto the bound relationship alone (rmp #3137).
-			for k, v := range srcProps {
-				if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, k, v); setErr != nil {
-					return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty(entity-copy) %q: %w", k, setErr)
-				}
+			if err != nil {
+				return err
+			}
+			if err := copyPropsToEdge(op.mutator, props, srcKey, dstKey, handle, act.replace); err != nil {
+				return err
 			}
 			continue
 		}
@@ -642,10 +619,11 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 		v, err := parsePropValue(act.value)
 		if err != nil {
 			if errors.Is(err, ErrPropertyValueIsNull) {
-				// Literal null RHS: preserve this fast path's prior no-op
-				// (the compound MergePattern and the SET-clause translator
-				// remove the property, but this operator has always skipped;
-				// left unchanged to keep the fix in scope — #1965).
+				// A null removes the property, on its own (`SET r.k = null`) and
+				// in a map (`SET r += {k: null}`), as SET does (rmp #3908).
+				if err := op.delEdgeProp(srcKey, dstKey, handle, act.key); err != nil {
+					return err
+				}
 				continue
 			}
 			if isInvalidPropertyValueErr(err) {
@@ -683,8 +661,7 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 // delEdgeProp removes key from the bound relationship: the cell of its own
 // slot when a slot carries handle, the per-pair store otherwise (rmp #3137). Used when an
 // ON CREATE / ON MATCH SET RHS evaluates to null (openCypher removes the
-// property). Previously a null literal on this fast path was a silent skip;
-// removal matches the regular SET operator and the node MERGE path.
+// property), as the regular SET operator and the node MERGE path do.
 //
 // When a slot carries handle and the mutator implements [relInstancePropRemover],
 // the mutator removes the key from that slot alone, so -properties is gated on

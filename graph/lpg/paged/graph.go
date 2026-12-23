@@ -32,6 +32,11 @@ var (
 	// ErrNodeNotFound reports a node id that does not exist at the
 	// transaction's snapshot.
 	ErrNodeNotFound = errors.New("paged: node not found")
+	// ErrNodeDeleted reports a write to a node whose deletion the transaction
+	// sees: its own, or one committed before its snapshot. It wraps
+	// [ErrNodeNotFound]. A deletion the snapshot does not see is a
+	// serialization conflict instead.
+	ErrNodeDeleted = fmt.Errorf("%w: deleted", ErrNodeNotFound)
 	// ErrRelNotFound reports a relationship id that does not exist at the
 	// transaction's snapshot.
 	ErrRelNotFound = errors.New("paged: relationship not found")

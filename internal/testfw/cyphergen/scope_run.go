@@ -105,12 +105,16 @@ func renderScopeRows(rows [][]any) string {
 	return "{" + strings.Join(parts, "; ") + "}"
 }
 
-// difference returns the elements of the sorted list a that b does not hold.
+// difference returns the elements of the sorted list a that the sorted list b does
+// not hold.
 func difference(a, b []string) []string {
 	var out []string
 	for _, x := range a {
-		if i, ok := slices.BinarySearch(b, x); ok {
-			b = slices.Delete(slices.Clone(b), i, i+1)
+		for len(b) > 0 && b[0] < x {
+			b = b[1:]
+		}
+		if len(b) > 0 && b[0] == x {
+			b = b[1:]
 			continue
 		}
 		out = append(out, x)

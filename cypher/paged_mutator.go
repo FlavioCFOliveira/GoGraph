@@ -751,6 +751,11 @@ func (a *pagedMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 }
 
 // ─── node writes ────────────────────────────────────────────────────────────
+//
+// A property or label write to a node this transaction has deleted does nothing, as one
+// to a deleted relationship (cypher/exec/rel_instance.go; rmp #3913). The kernel rules on
+// the claim first, so a node that another transaction deleted is still a serialization
+// conflict. A relationship cannot be created at a deleted node: that stays an error.
 
 // AddNode implements [exec.GraphMutator]: a synthetic key creates the node
 // keyed by it, a user key interns (or revives) the keyed node, and a
@@ -896,6 +901,9 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 		return err
 	}
 	added, err := a.tx.AddLabel(a.ctx, id, label)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
@@ -923,6 +931,9 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 		return err
 	}
 	removed, err := a.tx.RemoveLabel(a.ctx, id, label)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -978,6 +989,9 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	st, tracked := a.statsTarget(key)
 	hadPrev := tracked && a.hadValue(st, id)
 	if err := a.tx.SetNodeProperty(a.ctx, id, key, value); err != nil {
+		if errors.Is(err, paged.ErrNodeDeleted) {
+			return nil
+		}
 		return exec.FromPagedConstraintError(err, a.names())
 	}
 	a.st.ops++
@@ -1007,6 +1021,9 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 		return err
 	}
 	present, err := a.tx.RemoveNodeProperty(a.ctx, id, key)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

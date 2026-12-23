@@ -394,8 +394,8 @@ func subset(a, b []string) bool {
 // clause uc cannot change what child reads and, for a MERGE, so that its search
 // sees every write of child.
 func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) LogicalPlan {
-	if child == nil {
-		return nil
+	if child == nil || t.inForeach {
+		return child
 	}
 	bound := t.facts(child).live
 	if m, ok := uc.(*ast.Merge); ok {
@@ -404,7 +404,7 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 		}
 	}
 	w := clauseWrites(uc, bound)
-	if t.writeAfterReads(&w, child) || !t.inForeach && t.updatesMeet(uc, &w, child) {
+	if t.writeAfterReads(&w, child) || t.updatesMeet(uc, &w, child) {
 		return NewEager(child)
 	}
 	return child

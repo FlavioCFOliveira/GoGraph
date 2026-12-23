@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -30,11 +31,17 @@ const (
 	crossedMin   = 9000
 	// shrinkLimit bounds the statements run to reduce one failure.
 	shrinkLimit = 200
+	// scopeLimit bounds a statement, whose answer the evaluator has found to be small;
+	// shrinkTime bounds one that is tried while a failure is reduced.
+	scopeLimit = 30 * time.Second
+	shrinkTime = 2 * time.Second
+	noAnswer   = "no answer in "
 )
 
 // scopeShapes are the shapes a run must draw, each in shapeMin statements
 // (rmp #3856). "@subquery" marks a shape inside EXISTS, COUNT or CALL.
 var scopeShapes = []string{
+	"reads-deleted", "call-unit", "call-writes", "call-writes-reused-name", "foreach-create", "foreach-merge", "merge-on-map", "merge-node-copies-relationship", "merge-relationship-map-null", "foreach-merge-and-write",
 	"create-paths", "merge-undirected", "remove-label", "set-add-map", "set-from-entity", "set-label", "set-map",
 	"three-updates", "union-order-by",
 	"create", "delete", "match-after-create", "match-after-delete", "match-after-merge", "match-after-remove",
@@ -58,8 +65,10 @@ var scopeGates = map[string]string{}
 
 // scopeTarget is an engine over one graph.
 type scopeTarget struct {
+	t     *testing.T
 	eng   *cypher.Engine
 	graph *cyphergen.ScopeGraph
+	limit time.Duration
 }
 
 func newScopeTarget(t *testing.T, g *cyphergen.ScopeGraph) *scopeTarget {
@@ -88,7 +97,7 @@ func newScopeTarget(t *testing.T, g *cyphergen.ScopeGraph) *scopeTarget {
 			}
 		}
 	}
-	return &scopeTarget{eng: eng, graph: g}
+	return &scopeTarget{t: t, eng: eng, graph: g, limit: scopeLimit}
 }
 
 func newScopeTargets(t *testing.T, r *rand.Rand) []*scopeTarget {
@@ -103,7 +112,17 @@ func newScopeTargets(t *testing.T, r *rand.Rand) []*scopeTarget {
 
 // RunScope implements [cyphergen.ScopeRunner].
 func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][]any, state *cyphergen.ScopeGraph, err error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), s.limit)
+	defer cancel()
+	defer func() {
+		if ctx.Err() != nil {
+			err = fmt.Errorf(noAnswer+"%s: %w", s.limit, errors.Join(err, ctx.Err()))
+			// What the statement created and rolled back slows down every later scan.
+			fresh := newScopeTarget(s.t, s.graph)
+			fresh.limit = s.limit
+			*s = *fresh
+		}
+	}()
 	if !q.Writes() {
 		cols, rows, err = drain(s.eng.RunAny(ctx, q.String(), nil))
 		return cols, rows, nil, err
@@ -212,10 +231,17 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 			if fail == nil {
 				continue
 			}
-			small := q.Shrink(shrinkLimit, func(c *cyphergen.ScopeQuery) bool {
+			s.limit = shrinkTime
+			tries := shrinkLimit
+			if strings.HasPrefix(fail.Got, noAnswer) {
+				tries = 0
+				t.Logf("%s\n  graph     %s\n  STATEMENT %s", fail.Got, s.graph.CreateText(), q) // also when a gate holds its shape
+			}
+			small := q.Shrink(tries, func(c *cyphergen.ScopeQuery) bool {
 				f, _ := cyphergen.CompareScope(c, s.graph, s)
 				return f != nil && f.Kind == fail.Kind
 			})
+			s.limit = scopeLimit
 			key, gate := small.Skeleton()+"/"+fail.Kind, ""
 			for _, f := range small.Families() {
 				if g, ok := scopeGates[f]; ok {
@@ -225,7 +251,13 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 			}
 			if !reported[key] {
 				reported[key] = true
-				f, _ := cyphergen.CompareScope(small, s.graph, s)
+				f := fail
+				if tries > 0 {
+					f, _ = cyphergen.CompareScope(small, s.graph, s)
+				}
+				if f == nil { // it fails now and then: show what was drawn
+					small, f = q, fail
+				}
 				t.Run(strings.ReplaceAll(key, " ", "_"), func(t *testing.T) {
 					if gate != "" {
 						testfw.AwaitsFix(t, gate)
@@ -429,6 +461,183 @@ func crossedPairsOfWrites() []string {
 	return out
 }
 
+// deletedCase is a statement that reads an entity after a DELETE. by names what bound
+// the entity, and read the form that reads it.
+type deletedCase struct{ by, read, text string }
+
+// crossedDeleted binds k with each kind of operator, deletes it on an earlier row or
+// clause, under its own name or another, and reads or writes it in every form.
+func crossedDeleted() []deletedCase {
+	type bind struct{ by, text string }
+	nodes := []bind{
+		{"MATCH", "MATCH (z), (k:B)"},
+		{"MATCH", "MATCH (z)-[]-(k)"},
+		{"MATCH", "MATCH (z)-[*1..2]->(k)"},
+		{"OPTIONAL MATCH", "MATCH (z) OPTIONAL MATCH (z)-[]->(k)"},
+		{"OPTIONAL MATCH", "MATCH (z) OPTIONAL MATCH (k:B)"},
+		{"MERGE", "MATCH (z) MERGE (k:B)"},
+		{"MERGE", "MATCH (z) MERGE (k:B {k: 9})"},
+		{"MERGE", "MATCH (z) MERGE (:A)-[:S]->(k)"},
+		{"CREATE", "MATCH (z) CREATE (k:B {k: 9})"},
+		{"CREATE", "MATCH (z) CREATE (z)-[:R]->(k)"},
+		{"CALL", "MATCH (z) CALL { MATCH (k:B) RETURN k }"},
+		{"CALL", "MATCH (z) CALL { MERGE (k:B) RETURN k } WITH z, k"},
+		{"UNWIND", "MATCH (z), (y:B) UNWIND [y] AS k"},
+		{"UNWIND", "MATCH q = (z)-[]->() UNWIND nodes(q) AS k"},
+		{"comprehension", "MATCH (z), (y:B) UNWIND [x IN [y, z] | x] AS k"},
+		{"comprehension", "MATCH (z) UNWIND [(z)-[]->(m) | m] AS k"},
+		{"WITH alias", "MATCH (z), (y:B) WITH z, y AS k"},
+		{"WITH alias", "MATCH (z) MERGE (y:B) WITH z, y AS k"},
+	}
+	rels := []bind{
+		{"MATCH", "MATCH (z), ()-[k]->()"},
+		{"MATCH", "MATCH (z)-[k]-()"},
+		{"OPTIONAL MATCH", "MATCH (z) OPTIONAL MATCH (z)-[k]->()"},
+		{"MERGE", "MATCH (z) MERGE (:A)-[k:S]->(:B)"},
+		{"MERGE", "MATCH (z) MERGE (z)-[k:S]-(:B)"},
+		{"CREATE", "MATCH (z) CREATE (z)-[k:R {k: 9}]->()"},
+		{"CALL", "MATCH (z) CALL { MATCH ()-[k:R]->() RETURN k }"},
+		{"UNWIND", "MATCH (z), ()-[y:R]->() UNWIND [y] AS k"},
+		{"UNWIND", "MATCH q = (z)-[]->() UNWIND relationships(q) AS k"},
+		{"comprehension", "MATCH (z), ()-[y:R]->() UNWIND [x IN [y] | x] AS k"},
+		{"comprehension", "MATCH (z) UNWIND [(z)-[y]->() | y] AS k"},
+		{"WITH alias", "MATCH (z), ()-[y:R]->() WITH z, y AS k"},
+	}
+	both := []string{
+		"DETACH DELETE z", "WITH z, k MATCH (d) DETACH DELETE d", "WITH k, k AS d DELETED d", "FOREACH (a IN [k] | DELETED a)",
+		"WITH k CALL { WITH k DELETED k }", "DELETED k", "WITH k CALL { MATCH (d) DETACH DELETE d }",
+	}
+	reads := []struct{ form, text string }{
+		{"k", "RETURN k"},
+		{"k", "RETURN DISTINCT k"},
+		{"k", "RETURN *"},
+		{"k", "RETURN k, count(*) AS n"},
+		{"[k]", "RETURN [k] AS l"},
+		{"[k]", "RETURN [x IN [k] | x] AS l"},
+		{"id(k)", "RETURN id(k) AS n"},
+		{"id(k)", "RETURN id(k) = id(k) AS n"},
+		{"id(k)", "RETURN [x IN [k] | id(x)] AS l"},
+		{"k = k", "RETURN k = k AS n"},
+		{"IS NULL", "RETURN k IS NULL AS n"},
+		{"count(k)", "RETURN count(k) AS n"},
+		{"WITH", "WITH k AS m RETURN m"},
+		{"WITH", "WITH k AS m, count(*) AS n RETURN m, n"},
+		{"UNWIND", "WITH [k] AS l UNWIND l AS m RETURN m"},
+		{"CALL", "WITH k CALL { WITH k RETURN id(k) AS n } RETURN n"},
+		{"CALL", "WITH k CALL { WITH k RETURN k AS n } RETURN n"},
+		{"FOREACH", "FOREACH (a IN [k] | DELETED a) RETURN 1 AS n"},
+		{"DELETE", "DELETED k RETURN 1 AS n"},
+		{"k.k", "RETURN k.k AS n"},
+		{"type(k)", "RETURN type(k) AS n"},
+		{"SET property", "SET k.w = 5 RETURN 1 AS n"},
+		{"SET property", "SET k.w = 5 WITH 1 AS o MATCH (n) RETURN n, n.w AS w"},
+		{"SET map", "SET k = {j: 1} RETURN 1 AS n"},
+		{"SET map", "SET k += {j: 1} RETURN 1 AS n"},
+		{"REMOVE property", "REMOVE k.k RETURN 1 AS n"},
+		{"SET property in FOREACH", "FOREACH (a IN [k] | SET a.w = 5) RETURN 1 AS n"},
+		{"label", "SET k:B RETURN 1 AS n"},
+		{"label", "REMOVE k:B RETURN 1 AS n"},
+		{"copy", "WITH k CREATE (m:A) SET m += k RETURN 1 AS n"},
+		{"copy", "WITH k CREATE (m:A) SET m = k RETURN 1 AS n"},
+		{"CREATE at", "CREATE (k)-[:R]->() RETURN 1 AS n"},
+	}
+	var out []deletedCase
+	add := func(kind, del string, binds []bind) {
+		for _, b := range binds {
+			for _, d := range both {
+				for _, r := range reads {
+					if kind == "node" && r.form == "type(k)" || kind != "node" && (r.form == "label" || r.form == "CREATE at") {
+						continue
+					}
+					out = append(out, deletedCase{kind + " by " + b.by, r.form, b.text + " " + strings.ReplaceAll(d+" "+r.text, "DELETED", del)})
+				}
+			}
+		}
+	}
+	add("node", "DETACH DELETE", nodes)
+	add("relationship", "DELETE", rels)
+	return out
+}
+
+// TestScopeDuel_CrossedDeleted reads what an earlier row or clause has deleted
+// (rmp #3914).
+func TestScopeDuel_CrossedDeleted(t *testing.T) {
+	env := testfw.Begin(t)
+	cases := crossedDeleted()
+	graphs := []*cyphergen.ScopeGraph{cyphergen.ScopeGraphs(env.Rand())[0], cyphergen.ScopeMultigraph()}
+	soak := testfw.Layer() >= testfw.Soak
+	if !soak {
+		env.Rand().Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] })
+		cases = cases[:150]
+	}
+	for _, g := range graphs {
+		target := newScopeTarget(t, g)
+		judged := map[string]int{}
+		queries := make([]*cyphergen.ScopeQuery, 0, len(cases))
+		for _, c := range cases {
+			q, err := cyphergen.ParseScope(c.text)
+			if err != nil {
+				judged[c.by] += 0
+				continue
+			}
+			queries = append(queries, q)
+			if q.Judged(target.graph) {
+				judged[c.by]++
+				judged["read "+c.read]++
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(judged)) {
+			t.Logf("%6d %s", judged[k], k)
+			if soak && judged[k] == 0 {
+				t.Errorf("no statement is judged: %s", k)
+			}
+		}
+		runCrossed(t, target, queries)
+	}
+}
+
+// crossedRenames gives entities the names that others had, of the same kind or not,
+// and then writes and reads. $V and $U stand for the names of two nodes.
+func crossedRenames() []string {
+	carries := []struct{ text, v, u string }{
+		{"MATCH ()-[s]-(), (b)-[]-(c) WITH b AS s, c", "s", "c"},
+		{"MATCH ()-[r]->() MATCH (b)-[s]->(c) WITH c AS r, b", "r", "b"},
+		{"MATCH p = ()-[]->(b) MATCH (c) WITH b AS p, c AS b", "p", "b"},
+		{"MATCH (a)-[]->(b) WITH b AS a, a AS b", "a", "b"},
+		{"UNWIND [1, 2] AS x MATCH (b)-[]-(c) WITH b AS x, c", "x", "c"},
+		{"MATCH (a), (b) WITH a, b", "a", "b"},
+		{"MATCH ()-[r]->(b) WITH b AS r, r AS b", "b", "r"},
+	}
+	writes := []string{
+		"SET $V.k = 7 SET $U.k = 8", "SET $V = {k: 7}", "SET $U += {j: null}", "SET $V:B REMOVE $U:B", "CREATE ($V)-[:R]->()", "CREATE q = ()-[:R]->($U)",
+		"MERGE ()-[:S]->($V)", "MERGE ($V)-[:S]-($U) ON CREATE SET $V.w = 1", "MERGE (n1:B {k: 9}) ON CREATE SET n1 += {w: 1} ON MATCH SET n1 = {k: 9, w: 2}",
+		"MERGE ($V)-[e:T]->($U) ON CREATE SET e += {k: 1} ON MATCH SET e:X", "FOREACH (r IN [1, 2] | CREATE ($V)-[:R {k: r}]->())",
+		"FOREACH (s IN [1, 1] | MERGE (:B {k: s}))", "FOREACH (n1 IN [$V, $U] | SET n1.w = 5)", "FOREACH (n1 IN [$V] | MERGE (n1)-[:S]->(:A) SET n1.k = 7)",
+		"MERGE (n1:B {k: 9}) ON CREATE SET n1 += $V", "MERGE ($V)-[e:T]->($U) ON CREATE SET e = $U", "SET $V = $U", "FOREACH (n1 IN [1, 2] | MERGE (:B) CREATE (:B))", "FOREACH ($V IN [$V] | DETACH DELETE $V)", "MERGE ($V)-[e:R]-($U) ON MATCH SET e = {k: null} ON CREATE SET e += {j: null}", "FOREACH (n1 IN [$V] | SET n1 += $U)",
+		"DETACH DELETE $U", "MERGE q = ()-[:S]->($V)",
+	}
+	calls := []string{
+		"CALL { WITH $V SET $V.k = 7 }", "CALL { WITH $V CREATE ($V)-[:R]->() }", "CALL { WITH $V, $U MERGE ($V)-[:S]->($U) }", "CALL { CREATE (:B {k: 7}) }",
+		"CALL { WITH $V CREATE ($U:B {k: 7}) RETURN 1 AS o1 }", "CALL { WITH $U MATCH ($U)-[]->($V) SET $V.w = 1 RETURN count(*) AS o1 }",
+		"CALL { MERGE ($V:B {k: 9}) RETURN $V.k AS o1 }", "CALL { MATCH ($U) RETURN count(*) AS o1 }", "CALL { WITH $V DETACH DELETE $V }",
+		"CALL { WITH $V MERGE (n1 {k: 3}) ON CREATE SET n1.w = 1 ON MATCH SET n1 += {w: 2} RETURN n1 }",
+	}
+	reads := []string{
+		"RETURN count(*) AS c", "RETURN $V, $U", "RETURN $V.k AS c, $U.k AS d", "WITH $V, $U MATCH ($V)-[e]-(m) RETURN m, e", "WITH 1 AS o MATCH (n) RETURN n, n.k AS c",
+		"RETURN COUNT { MATCH ($V)-[]-() } AS c", "WITH $U CALL { WITH $U MATCH ($V)-[]->($U) RETURN count(*) AS c } RETURN c", "RETURN size([()-[]->($V) | 1]) AS c",
+	}
+	out := make([]string, 0, len(carries)*(len(writes)+len(calls))*len(reads))
+	for _, c := range carries {
+		name := strings.NewReplacer("$V", c.v, "$U", c.u)
+		for _, w := range slices.Concat(writes, calls) {
+			for _, r := range reads {
+				out = append(out, c.text+" "+name.Replace(w)+" "+name.Replace(r))
+			}
+		}
+	}
+	return out
+}
+
 // crossedSubqueryWith puts a WITH inside each kind of subquery, under each binding
 // of the outer names.
 func crossedSubqueryWith() []string {
@@ -516,6 +725,8 @@ func TestScopeDuel_CrossedWrites(t *testing.T) {
 	runCrossed(t, target, readCrossed(t, env, crossedWrites(), 40, 1500))
 	runCrossed(t, many, readCrossed(t, env, crossedWrites(), 40, 1500))
 	runCrossed(t, many, readCrossed(t, env, crossedPairsOfWrites(), 60, 2000))
+	runCrossed(t, target, readCrossed(t, env, crossedRenames(), 60, 700))
+	runCrossed(t, many, readCrossed(t, env, crossedRenames(), 60, 700))
 	runCrossed(t, target, readCrossed(t, env, crossedSubqueryWith(), 30, 150))
 	unions := crossedUnions()
 	if testfw.Layer() < testfw.Soak {
@@ -557,6 +768,12 @@ var scopeExamples = map[string]string{
 	"bound-rel-in-subquery":                    "MATCH ()-[s]->() RETURN COUNT { MATCH ()-[s]->() } AS a",
 	"unnamed-element-reads-variable":           "MATCH (b) MATCH ({k: b.k}) RETURN count(*) AS n",
 	"comprehension-path":                       "UNWIND [p = ()-[]-() | length(p)] AS x RETURN x",
+	"call-writes-reused-name":                  "MATCH (b) MATCH () CALL { CREATE (b) } RETURN count(*) AS n",
+	"merge-node-copies-relationship":           "MATCH ()-[c {i: 2}]->() MERGE (b:B {k: 9}) ON CREATE SET b += c RETURN 1 AS n",
+	"merge-relationship-map-null":              "MATCH (a)-[r {i: 0}]->(b) MERGE (a)-[s:R]->(b) ON MATCH SET s = {k: null} RETURN 1 AS n",
+	"foreach-merge-and-write":                  "FOREACH (b IN [1, 2] | MERGE () CREATE ()) RETURN 1 AS n",
+	"foreach-deletes-shadowed":                 "MATCH ()-[]-(r) FOREACH (r IN [r] | DETACH DELETE r) RETURN 1 AS n",
+	"bound-varlen-after-row-read":              "MATCH ()-[p*1..2]-(a) MATCH ({k: a.k})-[]-()-[p*]-() RETURN count(*) AS n",
 	"foreach-list-reads-shadowed":              "MATCH (b) FOREACH (b IN [b] | SET b.w = 5) RETURN 1 AS n",
 	"optional-path-of-bound-node":              "MATCH (a) OPTIONAL MATCH (:Z), q = (a) RETURN length(q) AS n",
 	"foreach-shadows-path-or-relationship":     "MATCH q = (b) FOREACH (q IN [2] | SET b.w = q) RETURN 1 AS n",

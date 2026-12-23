@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -43,8 +44,10 @@ type scopeEval struct {
 	steps       int
 	wrote       map[scopeCell]scopeWrite // what the current clause has set
 	made        bool                     // the current clause, a MERGE, has created its path
-	row         int                      // the row the current clause is at
-	order       int                      // the order in which an updating clause takes its rows; see rowAt
+	inCall      bool                     // the clause is in the body of a CALL, whose runs count as rows
+	callRow     int
+	row         int // the row the current clause is at
+	order       int // the order in which an updating clause takes its rows; see rowAt
 	readDeleted bool
 }
 
@@ -111,7 +114,7 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 	last := len(q.clauses) - 1
 	rows, err := e.clauses(q.clauses[:last], []row{{}})
 	if err != nil {
-		return nil, err
+		return nil, e.unlessOpen(err)
 	}
 	ret, ok := q.clauses[last].(*cProj)
 	if !ok {
@@ -119,7 +122,7 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 	}
 	out, err := e.project(ret, rows)
 	if err != nil {
-		return nil, err
+		return nil, e.unlessOpen(err)
 	}
 	res := &ScopeResult{Star: ret.star, Before: g}
 	res.Rows.Columns = projectedNames(ret, q)
@@ -152,6 +155,15 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 		return nil, fmt.Errorf("%w: reads a deleted entity", ErrUnsupported)
 	}
 	return res, nil
+}
+
+// unlessOpen returns err, or that the answer is open when the statement has read a
+// deleted entity before: an engine may have dropped the row that fails.
+func (e *scopeEval) unlessOpen(err error) error {
+	if e.readDeleted && errors.Is(err, errScopeFails) {
+		return fmt.Errorf("%w: reads a deleted entity, and fails", ErrUnsupported)
+	}
+	return err
 }
 
 // settled replaces the unordered lists inside a returned value. One of several
@@ -191,6 +203,9 @@ func projectedNames(p *cProj, q *ScopeQuery) []string {
 
 func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
 	for _, cl := range cs {
+		if _, proj := cl.(*cProj); !proj { // project notes its own
+			e.noteReads(cl, rows)
+		}
 		var out []row
 		var err error
 		switch cl := cl.(type) {
@@ -242,7 +257,17 @@ func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
 				}
 			}
 		case *cCall:
-			for _, r := range rows {
+			writes := slices.ContainsFunc(cl.body, writesGraph)
+			if writes {
+				e.wrote, e.made, e.inCall = map[scopeCell]scopeWrite{}, false, true
+			}
+			parts := make([][]row, len(rows))
+			for i := range rows {
+				if writes {
+					i = rowAt(i, len(rows), e.order)
+					e.callRow = i
+				}
+				r := rows[i]
 				in := row{}
 				for _, v := range cl.imports {
 					in[v] = r[v]
@@ -254,12 +279,18 @@ func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
 				if err != nil {
 					return nil, err
 				}
+				if isUpdate(cl.body[len(cl.body)-1]) {
+					parts[i] = []row{r}
+					continue
+				}
 				for _, s := range sub {
 					m := maps.Clone(r)
 					maps.Copy(m, s)
-					out = append(out, m)
+					parts[i] = append(parts[i], m)
 				}
 			}
+			e.inCall, e.callRow = false, 0
+			out = slices.Concat(parts...)
 		default:
 			if out, err = e.update(cl, rows); err != nil {
 				return nil, err
@@ -281,17 +312,84 @@ func elements(v any) []any {
 	return nil
 }
 
-// noteDeleted notes a returned value that holds a deleted entity.
+func isEntity(v any) bool {
+	switch v.(type) {
+	case NodeRef, RelRef:
+		return true
+	}
+	return false
+}
+
+// readOf matches the variable of a property or a label that an expression reads.
+var readOf = regexp.MustCompile(`(\w+)(?:\.\w|:[A-Z])`)
+
+// writeReads writes the parts of a clause that read: for a SET, a REMOVE or a DELETE
+// that is not the entity it writes to.
+func writeReads(b *scopeWriter, c scopeClause) {
+	b.put(" ")
+	switch c := c.(type) {
+	case *cSet:
+		c.x.write(b)
+	case *cSetMap:
+		for _, p := range c.props {
+			p.x.write(b)
+			b.put(" ")
+		}
+	case *cRemove, *cLabel, *cDelete:
+	case *cMerge:
+		c.path.write(b)
+		for _, s := range slices.Concat(c.onCreate, c.onMatch) {
+			writeReads(b, s)
+		}
+	case *cForeach:
+		c.list.write(b)
+		for _, u := range c.body {
+			writeReads(b, u)
+		}
+	case *cCall:
+		for _, u := range c.body {
+			writeReads(b, u)
+		}
+	default:
+		writeClauses(b, []scopeClause{c})
+	}
+}
+
+// noteReads notes a clause that names a property or a label of a deleted entity, on
+// any of rows. Whether an engine that need not reach the read fails is open; only a
+// property that RETURN lists by itself is always read (see project).
+func (e *scopeEval) noteReads(c scopeClause, rows []row) {
+	if len(e.dead) == 0 {
+		return
+	}
+	if p, ok := c.(*cProj); ok && p.ret && p.skip < 0 && p.limit < 0 {
+		rest := *p
+		rest.items = slices.DeleteFunc(slices.Clone(p.items), func(it scopeItem) bool { _, bare := it.x.(xProp); return bare })
+		c = &rest
+	}
+	var b scopeWriter
+	writeReads(&b, c)
+	for _, m := range readOf.FindAllStringSubmatch(b.String(), -1) {
+		for _, r := range rows {
+			if v := r[m[1]]; isEntity(v) && e.dead[v] {
+				e.readDeleted = true
+				return
+			}
+		}
+	}
+}
+
+// noteDeleted notes a value whose reading openCypher and docs/cypher.md leave open: a
+// path with a deleted element. A deleted node or relationship keeps its identity and,
+// the relationship, its type (TCK Return2 [14]; docs/cypher.md, DELETE).
 func (e *scopeEval) noteDeleted(v any) {
 	switch v := v.(type) {
-	case NodeRef, RelRef:
-		e.readDeleted = e.readDeleted || e.dead[v]
 	case PathRef:
 		for _, id := range v.Nodes {
-			e.noteDeleted(NodeRef{ID: id})
+			e.readDeleted = e.readDeleted || e.dead[NodeRef{ID: id}]
 		}
 		for _, id := range v.Rels {
-			e.noteDeleted(RelRef{ID: id})
+			e.readDeleted = e.readDeleted || e.dead[RelRef{ID: id}]
 		}
 	case []any:
 		for _, x := range v {
@@ -323,6 +421,7 @@ func (e *scopeEval) match(r row, paths []*scopePath, where scopeExpr, emit func(
 	for _, p := range paths {
 		for _, v := range pathNames(p) {
 			e.noteDeleted(r[v])
+			e.readDeleted = e.readDeleted || r[v] != nil && isEntity(r[v]) && e.dead[r[v]]
 			if _, number := r[v].(int64); number {
 				return fmt.Errorf("%w: %s is a number", errScopeFails, v)
 			}
@@ -554,7 +653,7 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 			return nil, err
 		}
 		n, _ := v.(NodeRef)
-		e.noteDeleted(n)
+		e.readDeleted = e.readDeleted || e.dead[n]
 		return hasLabel(e.g.Nodes[e.byID[n.ID]].Label, x.label), nil
 	case *xBin:
 		return e.binary(x, r)
@@ -781,6 +880,7 @@ func rowKey(r row) string {
 }
 
 func (e *scopeEval) project(p *cProj, in []row) (scopeProjected, error) {
+	e.noteReads(p, in)
 	cells := make([]row, 0, len(in)) // the projected variables
 	sees := make([]row, 0, len(in))  // what ORDER BY and WHERE read
 	if slices.ContainsFunc(p.items, func(it scopeItem) bool { _, agg := it.x.(*xAgg); return agg }) {
@@ -796,9 +896,16 @@ func (e *scopeEval) project(p *cProj, in []row) (scopeProjected, error) {
 				c = maps.Clone(r)
 			}
 			for _, it := range p.items {
+				open := e.readDeleted
 				v, err := e.eval(it.x, r)
 				if err != nil {
 					return scopeProjected{}, err
+				}
+				// TCK Return2 [15], [17]. Inside an expression, or under a LIMIT, an
+				// engine need not reach the property.
+				if x, bare := it.x.(xProp); bare && p.ret && p.skip < 0 && p.limit < 0 && !open && isEntity(r[x.v]) && e.dead[r[x.v]] {
+					e.readDeleted = false
+					return scopeProjected{}, fmt.Errorf("%w: a property of a deleted entity", errScopeFails)
 				}
 				c[it.alias] = v
 			}

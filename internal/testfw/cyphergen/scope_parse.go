@@ -91,10 +91,10 @@ func (p *scopeParser) clause(n ast.Node) scopeClause {
 	case *ast.Merge:
 		c := &cMerge{path: p.path(n.Pattern)}
 		for _, it := range n.OnCreate {
-			c.onCreate = append(c.onCreate, p.set(&ast.Set{Items: []*ast.SetItem{it}}))
+			c.onCreate = append(c.onCreate, p.clause(&ast.Set{Items: []*ast.SetItem{it}}))
 		}
 		for _, it := range n.OnMatch {
-			c.onMatch = append(c.onMatch, p.set(&ast.Set{Items: []*ast.SetItem{it}}))
+			c.onMatch = append(c.onMatch, p.clause(&ast.Set{Items: []*ast.SetItem{it}}))
 		}
 		return c
 	case *ast.Remove:
@@ -119,12 +119,7 @@ func (p *scopeParser) clause(n ast.Node) scopeClause {
 	case *ast.Foreach:
 		c := &cForeach{v: n.Var, list: p.expr(n.Expr)}
 		for _, u := range n.Body {
-			s, ok := u.(*ast.Set)
-			if !ok {
-				p.fail(u)
-				return c
-			}
-			c.sets = append(c.sets, p.set(s))
+			c.body = append(c.body, p.clause(u))
 		}
 		return c
 	}

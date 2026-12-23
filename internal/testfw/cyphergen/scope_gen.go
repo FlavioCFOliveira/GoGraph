@@ -109,6 +109,9 @@ var scopeNames = map[scopeType][]string{
 // fresh returns a name that is not in scope.
 func (g *scopeGen) fresh(t scopeType) string {
 	pool := scopeNames[t]
+	if g.chance(20) {
+		pool = []string{"a", "b", "c", "r", "s", "p", "x"} // a name that suggests another kind
+	}
 	if len(g.dropped) > 0 && g.chance(55) {
 		pool = g.dropped
 	}
@@ -129,7 +132,17 @@ func (g *scopeGen) inner() *scopeGen {
 }
 
 func (g *scopeGen) clause(first bool, before []scopeClause) []scopeClause {
-	updated := len(before) > 0 && isUpdate(before[len(before)-1])
+	updated := len(before) > 0 && writesGraph(before[len(before)-1])
+	if !first && g.chance(22) {
+		// Rename what is in scope before the next clause, so that names and bindings
+		// come apart.
+		out := []scopeClause{g.renames()}
+		if c := g.update(); c != nil && g.chance(60) {
+			g.wrote = true
+			return append(out, c)
+		}
+		return append(out, g.call())
+	}
 	if updated && g.chance(12) || !updated && g.wrote && !first && g.chance(35) {
 		if c := g.update(); c != nil {
 			return []scopeClause{c}
@@ -160,6 +173,39 @@ func (g *scopeGen) clause(first bool, before []scopeClause) []scopeClause {
 	return []scopeClause{g.match(g.chance(30), true)}
 }
 
+// renames draws a WITH that carries the variables in scope under names that others
+// had, whatever their kind.
+func (g *scopeGen) renames() scopeClause {
+	c := &cProj{skip: -1, limit: -1}
+	names := slices.Sorted(maps.Keys(g.vars))
+	next := scopeVars{}
+	for _, v := range names {
+		if !g.chance(75) {
+			continue
+		}
+		alias := v
+		if g.chance(60) {
+			alias = pickOf(g.r, append([]string{"a", "b", "c", "r", "s", "p", "x"}, names...)...)
+		}
+		if next[alias] == tyAny {
+			c.items = append(c.items, scopeItem{x: xVar(v), alias: alias})
+			next[alias] = g.vars[v]
+		}
+	}
+	if len(c.items) == 0 {
+		c.items = []scopeItem{{x: xInt(1), alias: "x"}}
+		next["x"] = tyInt
+	}
+	for _, v := range names {
+		if next[v] == tyAny && !slices.Contains(g.dropped, v) {
+			g.dropped = append(slices.Clone(g.dropped), v)
+		}
+	}
+	g.dropped = slices.DeleteFunc(slices.Clone(g.dropped), func(v string) bool { return next[v] != tyAny })
+	g.vars = next
+	return c
+}
+
 func (g *scopeGen) match(optional, where bool) *cMatch {
 	c := &cMatch{optional: optional}
 	used := map[string]bool{}
@@ -177,7 +223,7 @@ func (g *scopeGen) match(optional, where bool) *cMatch {
 // only variables that are in scope.
 func (g *scopeGen) path(used map[string]bool, open bool, maxHops int) *scopePath {
 	p := &scopePath{}
-	unnamed := g.chance(20) // no node has a name
+	unnamed := g.chance(30) // no node has a name
 	node := func() {
 		n := &scopeNode{}
 		if unnamed {
@@ -456,7 +502,22 @@ func (g *scopeGen) call() scopeClause {
 			in.dropped = append(in.dropped, v)
 		}
 	}
-	c.body = append(c.body, in.match(g.chance(25), true))
+	if g.chance(70) {
+		c.body = append(c.body, in.match(g.chance(25), true))
+	}
+	writes := g.chance(40)
+	if writes {
+		if u := in.update(); u != nil {
+			c.body = append(c.body, u)
+			g.wrote = true
+			if g.chance(45) {
+				return c
+			}
+		}
+	}
+	if len(c.body) == 0 {
+		c.body = append(c.body, in.match(false, true))
+	}
 	name := g.fresh(tyInt)
 	it := scopeItem{alias: name}
 	if g.chance(50) {
@@ -497,14 +558,14 @@ func (g *scopeGen) foreach() scopeClause {
 	in := g.inner()
 	in.vars[c.v] = elemOf[t]
 	if t == tyNodes || t == tyRels {
-		c.sets = []*cSet{{v: c.v, key: "w", x: xInt(5)}}
+		c.body = []scopeClause{&cSet{v: c.v, key: "w", x: xInt(5)}}
 		return c
 	}
 	entities = append(in.named(tyNode), in.named(tyRel)...)
 	if len(entities) == 0 {
 		return nil
 	}
-	c.sets = []*cSet{{v: pickOf(g.r, entities...), key: "w", x: pickOf[scopeExpr](g.r, xInt(5), xVar(c.v))}}
+	c.body = []scopeClause{&cSet{v: pickOf(g.r, entities...), key: "w", x: pickOf[scopeExpr](g.r, xInt(5), xVar(c.v))}}
 	return c
 }
 
@@ -739,4 +800,11 @@ func ScopeStudyGraph() *ScopeGraph {
 			r(2, 1, "S", map[string]any{"i": int64(7), "w": math.NaN()}),
 		},
 	}
+}
+
+// Judged reports whether the evaluator gives q an answer over g, or an error that
+// the engine has to give too.
+func (q *ScopeQuery) Judged(g *ScopeGraph) bool {
+	_, err := q.Eval(g)
+	return err == nil || errors.Is(err, errScopeFails)
 }

@@ -19,10 +19,11 @@ import (
 
 type (
 	cCreate struct{ paths []*scopePath }
-	// cMerge is MERGE path, with ON CREATE SET and ON MATCH SET.
+	// cMerge is MERGE path, with ON CREATE SET and ON MATCH SET of a property, a map
+	// or a label.
 	cMerge struct {
 		path              *scopePath
-		onCreate, onMatch []*cSet
+		onCreate, onMatch []scopeClause // SET clauses
 	}
 	cRemove struct{ v, key string }
 	// cSetMap is SET v = map, or SET v += map with add; from, when set, is the
@@ -74,7 +75,7 @@ func (c *cMerge) write(b *scopeWriter) {
 	c.path.write(b)
 	for _, a := range []struct {
 		on   string
-		sets []*cSet
+		sets []scopeClause
 	}{{" ON CREATE ", c.onCreate}, {" ON MATCH ", c.onMatch}} {
 		for _, s := range a.sets {
 			b.put(a.on)
@@ -107,7 +108,7 @@ func (c *scopeChecker) checkUnion(q *ScopeQuery) {
 	var cols []string
 	for i, cs := range q.branches() {
 		p, ok := cs[len(cs)-1].(*cProj)
-		if !ok || !p.ret || p.star || slices.ContainsFunc(cs, isUpdate) {
+		if !ok || !p.ret || p.star || slices.ContainsFunc(cs, writesGraph) {
 			c.bad()
 			return
 		}
@@ -187,8 +188,25 @@ func (c *scopeChecker) updating(cl scopeClause, vars scopeVars) scopeVars {
 		if len(cl.onCreate)+len(cl.onMatch) > 0 {
 			c.tag("merge-on")
 		}
-		for _, s := range append(slices.Clone(cl.onCreate), cl.onMatch...) {
-			c.set(s, vars)
+		for _, s := range slices.Concat(cl.onCreate, cl.onMatch) {
+			switch s := s.(type) {
+			case *cSet:
+			case *cSetMap:
+				c.tag("merge-on-map")
+				if vars[s.v] == tyNode && vars[s.from] == tyRel {
+					c.tag("merge-node-copies-relationship")
+				}
+				if vars[s.v] == tyRel && slices.ContainsFunc(s.props, func(p scopeProp) bool { _, null := p.x.(xNull); return null }) {
+					c.tag("merge-relationship-map-null")
+				}
+			case *cLabel:
+				if s.remove {
+					c.bad()
+				}
+			default:
+				c.bad()
+			}
+			c.updating(s, vars)
 		}
 	case *cSet:
 		c.tag("set")
@@ -204,9 +222,6 @@ func (c *scopeChecker) updating(cl scopeClause, vars scopeVars) scopeVars {
 		if t != tyNode && (t != tyRel || cl.detach) {
 			c.bad()
 		}
-		// Nothing reads a deleted entity again.
-		vars = maps.Clone(vars)
-		delete(vars, cl.v)
 		c.gone[cl.v] = true
 	}
 	return vars
@@ -223,8 +238,6 @@ func (c *scopeChecker) creates(p *scopePath, vars scopeVars, merge bool) scopeVa
 	bind := func(v string, t scopeType, bare bool) {
 		have, ok := vars[v]
 		switch {
-		case c.gone[v]:
-			c.bad()
 		case v == "":
 		case !ok:
 			vars[v] = t
@@ -347,10 +360,12 @@ func rowAt(i, n, order int) int {
 // update runs one updating clause over rows, in the order the evaluator tries.
 func (e *scopeEval) update(cl scopeClause, rows []row) ([]row, error) {
 	out := make([][]row, len(rows))
-	e.wrote, e.made = map[scopeCell]scopeWrite{}, false
+	if !e.inCall {
+		e.wrote, e.made = map[scopeCell]scopeWrite{}, false
+	}
 	for i := range rows {
 		i = rowAt(i, len(rows), e.order)
-		e.row = i
+		e.row = e.callRow<<16 + i
 		var err error
 		if out[i], err = e.updateRow(cl, rows[i]); err != nil {
 			return nil, err
@@ -377,7 +392,9 @@ func (e *scopeEval) updateRow(cl scopeClause, r row) ([]row, error) {
 		if !ok {
 			return same, nil
 		}
-		e.noteDeleted(n)
+		if e.dead[n] {
+			return same, nil
+		}
 		node := &e.g.Nodes[e.byID[n.ID]]
 		labels := slices.DeleteFunc(strings.Split(node.Label, ":"), func(l string) bool { return l == cl.label || l == "" })
 		if !cl.remove {
@@ -391,6 +408,9 @@ func (e *scopeEval) updateRow(cl scopeClause, r row) ([]row, error) {
 	case *cSet:
 		return same, e.set(cl, r)
 	case *cRemove:
+		if v := r[cl.v]; isEntity(v) && e.dead[v] {
+			return same, nil
+		}
 		if props := e.propsOf(r[cl.v]); props != nil {
 			delete(props, cl.key)
 		}
@@ -419,10 +439,17 @@ func (e *scopeEval) updateRow(cl scopeClause, r row) ([]row, error) {
 		for _, el := range elements(v) {
 			inner := maps.Clone(r)
 			inner[cl.v] = el
-			for _, s := range cl.sets {
-				if err := e.set(s, inner); err != nil {
-					return nil, err
+			rows := []row{inner}
+			for _, u := range cl.body {
+				var next []row
+				for _, in := range rows {
+					out, err := e.updateRow(u, in)
+					if err != nil {
+						return nil, err
+					}
+					next = append(next, out...)
 				}
+				rows = next
 			}
 		}
 		return same, nil
@@ -443,6 +470,9 @@ type (
 )
 
 func (e *scopeEval) set(s *cSet, r row) error {
+	if v := r[s.v]; isEntity(v) && e.dead[v] {
+		return nil // a write to a deleted entity does nothing (rmp #3913)
+	}
 	props := e.propsOf(r[s.v])
 	if props == nil {
 		return nil // SET on null has no effect
@@ -476,6 +506,18 @@ func (e *scopeEval) noteWrite(entity any, key string, v any) error {
 // setMap replaces the properties of an entity, or adds to them; a null value
 // removes the property (TCK Set4, Set5).
 func (e *scopeEval) setMap(s *cSetMap, r row) error {
+	to, from := r[s.v], r[s.from]
+	gone := isEntity(to) && e.dead[to]
+	if s.from != "" && isEntity(from) && e.dead[from] {
+		if gone || to == nil {
+			e.readDeleted = true // whether the copy is reached is open
+			return nil
+		}
+		return fmt.Errorf("%w: a copy of a deleted entity", errScopeFails) // rmp #3913
+	}
+	if gone {
+		return nil
+	}
 	props := e.propsOf(r[s.v])
 	if props == nil {
 		return nil
@@ -553,8 +595,14 @@ func (e *scopeEval) literalProps(ps []scopeProp, r row) (map[string]any, error) 
 	return out, nil
 }
 
+// maxScopeNodes bounds the graph that a statement may make.
+const maxScopeNodes = 400
+
 // create creates the elements of p that r does not bind, and binds them in r.
 func (e *scopeEval) create(p *scopePath, r row) error {
+	if len(e.g.Nodes) > maxScopeNodes {
+		return fmt.Errorf("%w: too many nodes", ErrUnsupported)
+	}
 	ref := PathRef{}
 	prev := -1
 	for i, n := range p.nodes {
@@ -563,7 +611,7 @@ func (e *scopeEval) create(p *scopePath, r row) error {
 		switch node := have.(type) {
 		case NodeRef:
 			if e.dead[node] {
-				return fmt.Errorf("%w: CREATE from a deleted node", ErrUnsupported)
+				return fmt.Errorf("%w: CREATE from a deleted node", errScopeFails)
 			}
 			at = e.byID[node.ID]
 		case int64:
@@ -610,6 +658,19 @@ func (e *scopeEval) create(p *scopePath, r row) error {
 	return nil
 }
 
+// writtenVar returns the variable that a SET clause writes.
+func writtenVar(c scopeClause) string {
+	switch c := c.(type) {
+	case *cSet:
+		return c.v
+	case *cSetMap:
+		return c.v
+	case *cLabel:
+		return c.v
+	}
+	return ""
+}
+
 func (e *scopeEval) merge(cl *cMerge, r row) ([]row, error) {
 	for _, n := range cl.path.nodes {
 		have, bound := r[n.v]
@@ -635,7 +696,7 @@ func (e *scopeEval) merge(cl *cMerge, r row) ([]row, error) {
 	}
 	// The row that comes first creates and the others match, so an action on a
 	// variable of the row depends on their order.
-	if e.made && slices.ContainsFunc(slices.Concat(cl.onCreate, cl.onMatch), func(s *cSet) bool { _, outer := r[s.v]; return outer }) {
+	if e.made && slices.ContainsFunc(slices.Concat(cl.onCreate, cl.onMatch), func(s scopeClause) bool { _, outer := r[writtenVar(s)]; return outer }) {
 		return nil, ErrOrderDependent
 	}
 	sets := cl.onMatch
@@ -647,9 +708,14 @@ func (e *scopeEval) merge(cl *cMerge, r row) ([]row, error) {
 		}
 		out, sets = []row{m}, cl.onCreate
 	}
-	for _, m := range out {
+	defer func(was int) { e.row = was }(e.row)
+	first := e.row
+	for i, m := range out {
+		if len(out) > 1 { // the matches of a row come in any order too
+			e.row = -(first<<10 + i + 1)
+		}
 		for _, s := range sets {
-			if err := e.set(s, m); err != nil {
+			if _, err := e.updateRow(s, m); err != nil {
 				return nil, err
 			}
 		}
@@ -858,7 +924,40 @@ func (g *scopeGen) newPath(maxHops int) *scopePath {
 	return p
 }
 
-func (g *scopeGen) oneSet() *cSet {
+// action draws what ON CREATE or ON MATCH does, or nil.
+func (g *scopeGen) action() scopeClause {
+	entities := append(g.named(tyNode), g.named(tyRel)...)
+	if len(entities) == 0 {
+		return nil
+	}
+	if g.chance(50) {
+		return g.oneSet()
+	}
+	c := g.mapOrLabel(entities)
+	if l, ok := c.(*cLabel); ok {
+		l.remove = false
+	}
+	return c
+}
+
+// foreachWrite draws a FOREACH that creates or merges, over one list or another.
+func (g *scopeGen) foreachWrite() scopeClause {
+	x, t := g.list()
+	if x == nil {
+		return nil
+	}
+	c := &cForeach{v: g.compVar(elemOf[t]), list: x}
+	in := g.inner()
+	in.vars[c.v] = elemOf[t]
+	for range 1 + g.r.IntN(2) {
+		if u := in.update(); u != nil {
+			c.body = append(c.body, u)
+		}
+	}
+	return c
+}
+
+func (g *scopeGen) oneSet() scopeClause {
 	entities := append(g.named(tyNode), g.named(tyRel)...)
 	if len(entities) == 0 {
 		return nil
@@ -905,11 +1004,11 @@ func (g *scopeGen) update() scopeClause {
 				r.dir = 0
 			}
 		}
-		if s := g.oneSet(); s != nil && g.chance(50) {
-			c.onCreate = []*cSet{s}
+		if s := g.action(); s != nil && g.chance(50) {
+			c.onCreate = []scopeClause{s}
 		}
-		if s := g.oneSet(); s != nil && g.chance(50) {
-			c.onMatch = []*cSet{s}
+		if s := g.action(); s != nil && g.chance(50) {
+			c.onMatch = []scopeClause{s}
 		}
 		return c
 	case len(entities) == 0:
@@ -923,8 +1022,10 @@ func (g *scopeGen) update() scopeClause {
 	case n < 9:
 		c := &cDelete{v: pickOf(g.r, entities...)}
 		c.detach = g.vars[c.v] == tyNode && g.chance(90)
-		delete(g.vars, c.v)
 		return c
+	}
+	if g.chance(50) {
+		return g.foreachWrite()
 	}
 	return g.foreach()
 }
@@ -990,14 +1091,7 @@ func (g *scopeGen) innerWith(outer scopeVars) *cProj {
 
 // ─── reduction ──────────────────────────────────────────────────────────────
 
-func reduceSets(sets []*cSet) [][]*cSet {
-	return reduceSlice(sets, func(s *cSet) []*cSet {
-		if _, lit := s.x.(xInt); lit {
-			return nil
-		}
-		return []*cSet{{v: s.v, key: s.key, x: xInt(1)}}
-	})
-}
+func reduceSets(sets []scopeClause) [][]scopeClause { return reduceSlice(sets, reduceUpdate) }
 
 func reduceUpdate(c scopeClause) []scopeClause {
 	var out []scopeClause
@@ -1026,10 +1120,8 @@ func reduceUpdate(c scopeClause) []scopeClause {
 			out = append(out, with(c, func(c *cMerge) { c.onMatch = s }))
 		}
 	case *cSet:
-		for _, s := range reduceSets([]*cSet{c}) {
-			if len(s) == 1 {
-				out = append(out, s[0])
-			}
+		if _, lit := c.x.(xInt); !lit {
+			out = append(out, &cSet{v: c.v, key: c.key, x: xInt(1)})
 		}
 	}
 	return out

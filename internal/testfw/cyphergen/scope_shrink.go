@@ -142,6 +142,11 @@ func reduceClause(c scopeClause) []scopeClause {
 		for _, x := range reduceExpr(c.list) {
 			out = append(out, with(c, func(c *cForeach) { c.list = x }))
 		}
+		for _, b := range reduceSets(c.body) {
+			if len(b) > 0 {
+				out = append(out, with(c, func(c *cForeach) { c.body = b }))
+			}
+		}
 	}
 	return out
 }

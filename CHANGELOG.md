@@ -8,6 +8,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
+  `ErrNodeNotFound` (rmp #3913).
 - `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
   statement deleted (rmp #3793).
 - `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
@@ -22,6 +24,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
+  (rmp #3908).
 - `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
   (rmp #3908).
 - `ceil()`, `floor()` and `round()` of an Integer return a Float, as openCypher 9 specifies.
@@ -74,6 +78,19 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A node bound by MERGE and deleted on an earlier row stays a node; it was read as an integer (rmp #3914).
+- A property or label write to a node deleted in the same statement does nothing instead of failing, and a
+  copy of all properties from one is an error; it emptied the target (rmp #3913).
+- A write to a relationship deleted earlier in the statement no longer reaches a parallel relationship, and
+  copying from it is an error. A MERGE action that copies a relationship onto a node takes the properties of
+  that relationship (rmp #3907).
+- `ON CREATE SET` and `ON MATCH SET` write what `SET` writes for the same items: a null removes the
+  property, and a relationship or a map in a variable is copied. An integer is never taken for a node; SET
+  did so too (rmp #3908).
+- The body of a FOREACH runs for one element after the other, also when it has a MERGE, so the MERGE sees
+  what the body wrote for the element before (rmp #3909).
+- A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
+  (rmp #3910).
 - A scan of all nodes or relationships passes over pages whose ids are all free. After a large delete, or
   the rollback of a large create, every later scan read all those pages again, also after the store was
   opened again (rmp #3912).

@@ -138,7 +138,8 @@ type (
 		x scopeExpr
 		v string
 	}
-	// cCall is CALL { WITH imports body }; body ends with a RETURN.
+	// cCall is CALL { WITH imports body }. A body that ends with a RETURN adds its
+	// columns; one that ends with a write leaves the rows as they are.
 	cCall struct {
 		imports []string
 		body    []scopeClause
@@ -150,7 +151,7 @@ type (
 	cForeach struct {
 		v    string
 		list scopeExpr
-		sets []*cSet
+		body []scopeClause // updating clauses
 	}
 )
 
@@ -183,7 +184,15 @@ func (q *ScopeQuery) LabelledString(label string) string {
 
 // Writes reports whether the statement has an updating clause.
 func (q *ScopeQuery) Writes() bool {
-	return slices.ContainsFunc(q.clauses, isUpdate)
+	return slices.ContainsFunc(q.clauses, writesGraph)
+}
+
+// writesGraph reports an updating clause, or a CALL whose body holds one.
+func writesGraph(c scopeClause) bool {
+	if call, ok := c.(*cCall); ok {
+		return slices.ContainsFunc(call.body, writesGraph)
+	}
+	return isUpdate(c)
 }
 
 func isUpdate(c scopeClause) bool {
@@ -460,7 +469,7 @@ func (c *cForeach) write(b *scopeWriter) {
 	b.put("FOREACH (" + c.v + " IN ")
 	c.list.write(b)
 	b.put(" | ")
-	for i, s := range c.sets {
+	for i, s := range c.body {
 		if i > 0 {
 			b.put(" ")
 		}

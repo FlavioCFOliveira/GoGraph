@@ -124,8 +124,8 @@ const (
 	// per-row path never asks the question, so recording an answer would be a
 	// fact nothing reads.
 	bindScalarUsed
-	// bindNodeOfDelete — bopts.deleteNodeVars holds the name: the statement
-	// deletes, and the name only ever binds nodes ([nodeVarsOfDelete]).
+	// bindNodeOfDelete — the statement deletes, and the name holds a node by its
+	// id in this scope ([buildOpts.bindsNodeOfDelete]).
 	bindNodeOfDelete
 )
 
@@ -851,10 +851,8 @@ func resolveBoundVar(w schemaBinding, b *buildOpts, scalarUse map[string]*nodeSc
 				v.kind |= bindProjAliasScalarCol
 			}
 		}
-		if b.deleteNodeVars != nil {
-			if _, ok := b.deleteNodeVars[w.name]; ok {
-				v.kind |= bindNodeOfDelete
-			}
+		if b.bindsNodeOfDelete(w.name) {
+			v.kind |= bindNodeOfDelete
 		}
 	}
 	if scalarUse != nil {

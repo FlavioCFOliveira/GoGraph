@@ -206,7 +206,8 @@ type translator struct {
 	pending  map[LogicalPlan]*writeSet
 	unstable map[LogicalPlan]*readAcc
 	counted  LogicalPlan
-	// inForeach is set while the body of a FOREACH is translated.
+	// inForeach is set while the body of a FOREACH that streams its elements is
+	// translated: no Eager may stand in it ([translator.foreachClause]).
 	inForeach bool
 	// ctx stops the translation when it is done; checks counts the calls of
 	// [translator.stopped].
@@ -547,14 +548,31 @@ func (t *translator) foreachClause(f *ast.Foreach, child LogicalPlan) (LogicalPl
 	tag := nextArgTag()
 	var inner LogicalPlan = t.argument(t.facts(child), false, tag)
 	inner = NewUnwindExpr(f.Expr.String(), f.Expr, f.Var, inner)
+	// The body runs for one element after the other, all its clauses for the first before
+	// the second (rmp #3893, #3909). A clause that gives one row for each row does that as
+	// it streams, provided that no Eager holds the elements back. A MERGE may give
+	// several: with a clause after it, each element drives a run of the body of its own,
+	// in which the clauses are separated as in any statement.
+	streams := !slices.ContainsFunc(f.Body[:max(len(f.Body)-1, 0)], func(uc ast.UpdatingClause) bool {
+		_, isMerge := uc.(*ast.Merge)
+		return isMerge
+	})
 	defer func(saved bool) { t.inForeach = saved }(t.inForeach)
-	t.inForeach = true
+	t.inForeach = streams
+	elements, elementTag := inner, uint32(0)
+	if !streams {
+		elementTag = nextArgTag()
+		inner = t.argument(t.facts(elements), false, elementTag)
+	}
 	for _, uc := range f.Body {
 		var err error
 		inner, err = t.updatingClause(uc, inner)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if !streams {
+		inner = NewForeach(elements, inner, elementTag)
 	}
 	return NewForeach(child, inner, tag), nil
 }

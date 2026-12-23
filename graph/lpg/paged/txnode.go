@@ -142,7 +142,7 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 		return false, err
 	}
 	if (e.op == opEdit || e.op == opDelete) && deleted {
-		return false, fmt.Errorf("%w: node %d", ErrNodeNotFound, id)
+		return false, fmt.Errorf("%w: node %d", ErrNodeDeleted, id)
 	}
 	entryBytes := g.c.Nodes.EntryBytes()
 	sc := &t.scratch

@@ -683,6 +683,10 @@ After it, `id()` of a deleted node still answers; reading its properties or labe
 relationship.
 `properties()`, `keys()` and `labels()` of a deleted entity raise the same error.
 
+A property or label write to an entity that the statement deleted does nothing. A copy of all
+properties from one (`SET a = b`, `SET a += b`) raises `EntityNotFound: DeletedEntityAccess`, and a
+relationship cannot be created at a deleted node.
+
 `type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
 by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties
 raises the same error. A relationship deleted by a committed batch of `CALL { … } IN TRANSACTIONS`

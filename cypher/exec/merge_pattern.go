@@ -211,6 +211,7 @@ type MergePattern struct {
 	// which the per-property [parseMergeActions] path drops (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
+	checkTarget    MergeTargetCheck
 	// iteration state, reset per child row
 	matched    []Row
 	createdRow Row
@@ -516,6 +517,13 @@ func (op *MergePattern) resolveOuterEntity(varName string, row Row) (entityBindi
 	return resolveRowEntity(varName, op.rowScope, op.outerRelCols, row, op.mutator)
 }
 
+// WithTargetCheck attaches the check of the action targets a preceding clause
+// computed; see [MergeTargetCheck]. Returns op for chaining.
+func (op *MergePattern) WithTargetCheck(check MergeTargetCheck) *MergePattern {
+	op.checkTarget = check
+	return op
+}
+
 // WithSetAllActions attaches whole-entity ON CREATE / ON MATCH SET actions
 // (`SET n = <expr>` / `SET n += <expr>`) on a chain node variable, which the
 // per-property action path cannot represent. Each is evaluated per row and
@@ -534,9 +542,9 @@ func (op *MergePattern) WithSetAllActions(onCreate, onMatch []MergeSetAllAction)
 // The relationship arm used to be absent: a relationship target was skipped as
 // "left to the relationship machinery", meaning [MergeRelationship]'s KVAction
 // path. But that path only runs when BOTH endpoints are already bound and the
-// right-hand side is an all-literal map — every other shape routes here, so the
-// write had no owner and was lost silently, with no error and no +properties
-// (rmp #2510). The per-property form (`ON CREATE SET r.k = v`) was never lost
+// right-hand side is an all-literal map — every other shape routes here, a
+// variable included (rmp #3908), so the write had no owner and was lost silently,
+// with no error and no +properties (rmp #2510). The per-property form (`ON CREATE SET r.k = v`) was never lost
 // because applyAction has always had the relationship arm; that asymmetry is
 // what hid the defect.
 //
@@ -1445,6 +1453,9 @@ func (op *MergePattern) emitRow(childRow Row, b binding) (Row, error) {
 func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction) error {
 	return applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
+			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
+				return err
+			}
 			if err := op.applyAction(b, row, a, evals); err != nil {
 				return err
 			}
@@ -1452,6 +1463,9 @@ func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, ev
 			return nil
 		},
 		func(a MergeSetAllAction) error {
+			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
+				return err
+			}
 			if err := op.applySetAllAction(b, row, a); err != nil {
 				return err
 			}

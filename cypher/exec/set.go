@@ -388,7 +388,7 @@ func relStorageDirection(mut GraphMutator, srcKey, dstKey string, handle uint64)
 
 // resolveRelHandle reads the stable handle of the bound relationship instance
 // from rc.EdgeCol. It returns 0 (the no-handle sentinel) when the column is out of
-// range or does not hold an IntegerValue. A 0 result means "mutate the per-pair
+// range or holds neither the handle nor the relationship. A 0 result means "mutate the per-pair
 // store only" — never the wrong parallel instance.
 //
 // # It is now a read, not a resolution (rmp #2317)
@@ -407,11 +407,15 @@ func resolveRelHandle(rc *RelCols, row Row, _, _ string, _ GraphMutator) uint64 
 	if rc.EdgeCol < 0 || rc.EdgeCol >= len(row) {
 		return 0
 	}
-	h, ok := row[rc.EdgeCol].(expr.IntegerValue)
-	if !ok || h < 0 {
-		return 0
+	switch h := row[rc.EdgeCol].(type) {
+	case expr.IntegerValue:
+		if h >= 0 {
+			return uint64(h)
+		}
+	case expr.RelationshipValue:
+		return h.ID
 	}
-	return uint64(h)
+	return 0
 }
 
 // applyToNode applies the configured property mutation to a node identified by
