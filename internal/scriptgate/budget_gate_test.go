@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // hardBudgetRe matches the Makefile's global hard-ceiling assignment. It is
@@ -17,7 +19,7 @@ var hardBudgetRe = regexp.MustCompile(`(?m)^HARD_BUDGET\s*\??=\s*([0-9.]+)`)
 // overridesRe captures the value of PKG_HARD_BUDGET_OVERRIDES.
 var overridesRe = regexp.MustCompile(`(?m)^PKG_HARD_BUDGET_OVERRIDES\s*\??=\s*(.*)$`)
 
-// TestShortLayerBudgetIsEnforcedOnTheRoutineGate guards rmp #2577 and #2599:
+// TestShortLayerBudgetIsReadOnTheRoutineGate guards rmp #2577 and #2599:
 // the per-package short-layer cost budget must be read by the gate every change
 // actually takes, not by a target nobody runs.
 //
@@ -32,7 +34,7 @@ var overridesRe = regexp.MustCompile(`(?m)^PKG_HARD_BUDGET_OVERRIDES\s*\??=\s*(.
 //   - `HARD_BUDGET` defaulted to 0, which scripts/pkg_time_budget.sh documents
 //     as DISABLED. A ceiling of zero is not a strict ceiling, it is no ceiling,
 //     and it reported success in exactly the same way as a passing one.
-func TestShortLayerBudgetIsEnforcedOnTheRoutineGate(t *testing.T) {
+func TestShortLayerBudgetIsReadOnTheRoutineGate(t *testing.T) {
 	makefile := readRepoFile(t, "Makefile")
 
 	// 1. The budget script sits on the routine path, i.e. inside `test-short`'s
@@ -50,8 +52,8 @@ func TestShortLayerBudgetIsEnforcedOnTheRoutineGate(t *testing.T) {
 			"(rmp #2577, #2599). Recipe is:\n%s", recipe)
 	}
 
-	// 2. The ceiling is actually armed. `HARD_BUDGET=0` means disabled, so a
-	//    zero here would leave the pipe in place and gate nothing — the failure
+	// 2. The ceiling is actually set. `HARD_BUDGET=0` means disabled, so a
+	//    zero here would leave the pipe in place and report nothing — the failure
 	//    mode this test exists to make impossible.
 	m := hardBudgetRe.FindStringSubmatch(makefile)
 	if m == nil {
@@ -64,7 +66,7 @@ func TestShortLayerBudgetIsEnforcedOnTheRoutineGate(t *testing.T) {
 	}
 	if secs <= 0 {
 		t.Errorf("HARD_BUDGET = %v, which scripts/pkg_time_budget.sh documents as "+
-			"DISABLED: the budget check would run and gate nothing", secs)
+			"DISABLED: the budget check would run and report no breach", secs)
 	}
 }
 
@@ -160,4 +162,27 @@ func TestBudgetIsStatedInExactlyOnePlace(t *testing.T) {
 				"specifying the budget it is now the sole owner of", want)
 		}
 	}
+}
+
+// TestBudgetScriptReportsWithoutFailing guards rmp #3935: a package above its
+// ceiling is reported and does not fail the run, while a stream without timings
+// still does.
+func TestBudgetScriptReportsWithoutFailing(t *testing.T) {
+	testfw.Begin(t)
+	script := filepath.Join(repoRoot(t), "scripts", "pkg_time_budget.sh")
+	env := []string{"SOFT_BUDGET=60", "HARD_BUDGET=240", "PKG_HARD_BUDGET_OVERRIDES=/heavy=420"}
+	run := func(want int, stream string) string {
+		return runTool(t, env, want, "bash", "-c", `printf '%b' "$1" | bash "$2"`, "bash", stream, script)
+	}
+
+	out := run(0, `ok\tm/slow\t300.5s\nok\tm/heavy\t400.0s\nok\tm/quick\t1.0s\n`)
+	_, over, found := strings.Cut(out, "exceed their hard per-package ceiling")
+	if !found || !strings.Contains(over, "300.5s > 240s  m/slow") {
+		t.Errorf("the package above its ceiling is not reported:\n%s", out)
+	}
+	if strings.Contains(over, "m/heavy") || strings.Contains(over, "m/quick") {
+		t.Errorf("a package under its ceiling is reported as above it:\n%s", out)
+	}
+
+	run(2, `no timing here\n`)
 }

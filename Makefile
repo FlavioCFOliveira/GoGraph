@@ -151,19 +151,21 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 # passed; 95.7 s without -race. 30m left that 1.21x of headroom, and a
 # standalone figure is a lower bound on the in-suite one. 75m is 3.03x it, the
 # same ratio as before, and 2.4x cypher's 1860 s cost ceiling below, so the
-# cost gate, not the timeout, fires first on a package that merely grew.
+# cost report, not the timeout, is the first signal of a package that merely grew.
 #
 # Overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the same measurements.
 SHORT_TIMEOUT ?= 75m
 
-# Per-package short-layer COST budget, enforced on the routine gate by
+# Per-package short-layer COST budget, reported on the routine gate by
 # scripts/pkg_time_budget.sh, which `test-short` pipes its output through
-# (rmp #2577, #2599). Before this it was enforced by nothing: HARD_BUDGET
+# (rmp #2577, #2599). Before this it was read by nothing: HARD_BUDGET
 # defaulted to 0 (disabled), and the only target that ran the script at all was
 # absent from `ci`. A ceiling nothing reads is decoration.
 #
-# SOFT_BUDGET warns; HARD_BUDGET fails the gate. The global ceiling stays at the
+# Both budgets are REPORTED and fail nothing: time budgets never block a merge
+# (CLAUDE.md, Testing; rmp #3935). A package above HARD_BUDGET is listed with its
+# ceiling, and a regression becomes an rmp task. The global ceiling stays at the
 # documented 240 s: it is NOT relaxed to accommodate the two packages above it.
 # Those two get a NAMED, measured override instead, so the accommodation is
 # visible per package and cannot silently cover a fourth.
@@ -178,7 +180,7 @@ HARD_BUDGET ?= 240
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
 # Worst-observed, not last-measured: a ceiling fitted to the run that happened
-# to be measured would false-red on a busier day.
+# to be measured would report a false breach on a busier day.
 #
 # The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
 # #3597): no in-suite figure exists for the package on the paged engine, and

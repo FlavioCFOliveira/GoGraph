@@ -16,8 +16,9 @@
 #
 # Environment:
 #   SOFT_BUDGET   seconds; packages above this emit a ::warning:: (default 60)
-#   HARD_BUDGET   seconds; packages above this fail the gate (exit 1).
-#                 0 disables the hard ceiling (warn-only). Default 0.
+#   HARD_BUDGET   seconds; packages above this are listed apart, each with its
+#                 ceiling. Reported, never failed: time budgets block no merge
+#                 (CLAUDE.md, Testing; rmp #3935). 0 omits that list. Default 0.
 #   PKG_HARD_BUDGET_OVERRIDES
 #                 optional, documented per-package hard-ceiling overrides.
 #                 Whitespace- or comma-separated "path-suffix=seconds" entries;
@@ -32,17 +33,16 @@
 #                   PKG_HARD_BUDGET_OVERRIDES="/cypher=1860 /bench/audit352=420"
 #
 # Exit codes:
-#   0  no package exceeds HARD_BUDGET (or HARD_BUDGET disabled)
-#   1  one or more packages exceeded HARD_BUDGET
+#   0  timings were read and reported, whether or not a package exceeds a budget
 #   2  no timing data parsed (the stream was empty or malformed). This is a
-#      FAILURE, not a pass: a budget gate that silently checked nothing is
+#      FAILURE, not a pass: a budget check that silently read nothing is
 #      indistinguishable from one that found nothing, and the whole point of
 #      putting it on the routine path is that it cannot quietly stop asserting.
 #
 # The script never re-runs the tests; it only summarises timings already
 # produced by the upstream `go test` invocation whose output it is echoing, so it
 # adds no test execution cost of its own. That is what lets it sit on the routine
-# gate: enforcing the budget costs one pipe, not a second suite.
+# gate: reading the budget costs one pipe, not a second suite.
 set -euo pipefail
 
 export SOFT_BUDGET="${SOFT_BUDGET:-60}"
@@ -144,8 +144,7 @@ if over_soft:
         print("  %.1fs  %s" % (el, pkg))
 
 if over_hard:
-    print("::error::%d package(s) exceed their hard per-package ceiling — split the package or move slow tests to the soak layer:" % len(over_hard))
+    print("::warning::%d package(s) exceed their hard per-package ceiling (reported, not a failure) — split the package or move slow tests to the soak layer:" % len(over_hard))
     for pkg, el in over_hard:
         print("  %.1fs > %.0fs  %s" % (el, hard_for(pkg), pkg))
-    sys.exit(1)
 '

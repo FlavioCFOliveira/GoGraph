@@ -6,7 +6,7 @@ strict supersets of the shallower ones.
 
 | Layer | Budget | Selector | Default? |
 |---|---|---|---|
-| `short` | < 60 s per package soft, 240 s hard (**enforced on `make ci`** — see below) | none (default) | yes — the default local run |
+| `short` | < 60 s per package soft, 240 s hard (**reported on `make ci`**, never blocking — see below) | none (default) | yes — the default local run |
 | `soak` | minutes | `-tags=soak` or `SOAK_FULL=1` | no |
 | `nightly` | hours | `-tags=nightly` or `GOGRAPH_NIGHTLY=1` | no |
 
@@ -51,11 +51,15 @@ and `PropertyCursor.Text` are overwritten with 0xA5 when the cursor moves.
 Default builds are unaffected. `make test-fw-invariants`, the last stage of `make ci`,
 runs the packages of the Makefile's `TESTFW_INVARIANTS_PKGS` under the tag.
 
-### The short-layer budget, and what enforces it (rmp #2566, #2577, #2599)
+### The short-layer budget, and what reports it (rmp #2566, #2577, #2599, #3935)
 
-The per-package cost budget is **enforced on the routine gate**: `test-short`
-pipes its output through `scripts/pkg_time_budget.sh`, so every `make ci` reads
-it. `SOFT_BUDGET` (60 s) warns; `HARD_BUDGET` (240 s) fails the run.
+The per-package cost budget is **reported on the routine gate and fails nothing**:
+`test-short` pipes its output through `scripts/pkg_time_budget.sh`, so every
+`make ci` reads it. A package above `SOFT_BUDGET` (60 s) is listed; one above
+`HARD_BUDGET` (240 s) is listed again with its ceiling, and a regression becomes an
+`rmp` task. The script still fails (exit 2) when it reads no timing at all. Until
+2026-12-23 a package above `HARD_BUDGET` failed the run (rmp #3935); passages below
+that say the gate fired, or that a ceiling was breached, describe runs of that time.
 
 The script echoes the `go test` output through **verbatim** and reads the plain
 `ok<TAB>pkg<TAB>0.330s` summary lines, so **what you see on `make test-short` is
@@ -462,7 +466,7 @@ have raised the ceiling for 579 cheap tests in order to accommodate one
 expensive one.
 
 **Worst-observed, not last-measured.** A ceiling fitted to whichever run
-happened to be measured would false-red on a busier day; the rule reads the worst
+happened to be measured would report a false breach on a busier day; the rule reads the worst
 recorded figure, and the × 1.25 margin still trips on a genuine 25 % cost
 regression.
 

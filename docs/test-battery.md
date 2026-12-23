@@ -511,7 +511,7 @@ it needs `-tags=gograph_crashinject` (`make test-crashinject`) and is inert
 without it. See
 [`internal/crashpoint` and `internal/crashinject`](#internalcrashpoint-and-internalcrashinject).
 
-The short-layer budget is enforced by `scripts/pkg_time_budget.sh`,
+The short-layer budget is reported, without failing the run, by `scripts/pkg_time_budget.sh`,
 which `make test-short` pipes its output through, so every `make ci` reads it.
 **The figures are deliberately not repeated here** — they live in one place, with
 the measurements and the exceptions that justify them, because three documents

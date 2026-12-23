@@ -110,6 +110,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
   (rmp #3801).
 - Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
+- `make test-short`, and so `make ci`, reports a package above `HARD_BUDGET` and no longer fails on it
+  (rmp #3935).
 
 ### Removed
 
