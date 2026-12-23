@@ -103,6 +103,11 @@ const (
 	// stepPurge: a purge record, after purge chose what to free and before
 	// the first latch.
 	stepPurge
+	// stepRelRun: a read of a relationship's body run, before the copy.
+	stepRelRun
+	// stepChain: a read of an overflow chain, before its first page or head
+	// run; the id is the chain's owner.
+	stepChain
 )
 
 // at calls the test seam onStep, if set.

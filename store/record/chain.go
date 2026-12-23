@@ -617,6 +617,9 @@ func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, 
 func (s *ChainStore) walkParts(ctx context.Context, sc *chainScratch, ref ChainRef, owner uint64,
 	head func([]byte) bool, visit func(page uint64, used int) bool,
 ) error {
+	if s.dyn != nil {
+		s.dyn.at(stepChain, owner)
+	}
 	if !ref.Packed() {
 		return s.walk(ctx, sc, ref, owner, visit)
 	}

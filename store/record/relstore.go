@@ -274,6 +274,7 @@ func (s *RelStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, bu
 // its header first (the slot does not record it), then the run is copied and
 // validated as one image. Both copies fault through ring r when r is not nil.
 func (s *RelStore) readBody(ctx context.Context, r *pagecache.Ring, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, error) {
+	s.dyn.at(stepRelRun, id)
 	page, unit, ok := runLocation(ref)
 	if !ok {
 		return nil, 0, corrupt("run reference malformed")

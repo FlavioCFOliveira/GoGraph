@@ -184,9 +184,9 @@ func (p *Purger) purgeEntity(ctx context.Context, tx undo.PurgeTx, rec *undo.Rec
 	}
 }
 
-// errHeadMoved reports a version walk that read the run of a version while the
-// in-flight write that replaced it may have been rolled back
-// ([Purger.olderNode]); the entity is walked again.
+// errHeadMoved reports a version walk that read a version while a rollback may
+// have freed or changed its storage ([Purger.settle]); the entity is walked
+// again.
 var errHeadMoved = errors.New("index: the entity changed under purge")
 
 // purgeEntityOnce is one attempt of purgeEntity; errHeadMoved when the entity
@@ -310,16 +310,8 @@ func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64
 		target = undo.TargetRel
 	}
 	h := head.h
-	if h.InUse() && !h.Has(record.FlagDeleted) {
-		var err error
-		if e == EntityNode {
-			err = p.justifyNode(ctx, id, head.nr.Slot.Desc, head.nr.Body)
-		} else {
-			err = p.justifyRel(ctx, head.rr)
-		}
-		if err != nil {
-			return false, err
-		}
+	if err := p.justifyHead(ctx, e, id, head); err != nil {
+		return false, err
 	}
 	for steps := 0; ; steps++ {
 		if !h.InUse() {
@@ -361,12 +353,7 @@ func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64
 		if err := h.Validate(); err != nil {
 			return false, err
 		}
-		if e == EntityNode {
-			err = p.olderNode(ctx, id, head.h, succ, h, u.Image)
-		} else {
-			err = p.relVersion(ctx, id, h, u.Image, false)
-		}
-		if err != nil {
+		if err := p.justifyOlder(ctx, e, id, head.h, succ, h, u.Image); err != nil {
 			return false, err
 		}
 	}
@@ -403,26 +390,77 @@ func (p *Purger) nodeVersion(ctx context.Context, id uint64, prev record.Header,
 	return p.justifyNode(ctx, id, ni.Slot.Desc, body)
 }
 
-// olderNode justifies the candidates with an older version of node id during a
-// walk from the version head: the version prev, img that the write of succ
-// replaced. While succ is the head writer's and uncommitted, its rollback may
-// make the version the head again, and a later write may rewrite the version's
-// run in place before it is read ([record.NodeStore.VersionBody]); an entry the
-// version justifies would then be removed. olderNode therefore returns
-// errHeadMoved when the head is no longer a version of that writer (rmp #3940);
-// its new writes do not matter (rmp #3944). A relationship's run is never
-// rewritten in place, so relVersion needs no such check.
-func (p *Purger) olderNode(ctx context.Context, id uint64, head, succ, prev record.Header, img []byte) error {
-	err := p.nodeVersion(ctx, id, prev, img, false)
+// justifyHead justifies the candidates with the newest version hv of entity id,
+// unless it is a delete stamp or a free slot. A version of an uncommitted
+// transaction may lose its value chains to a rollback while they are read;
+// justifyHead then returns errHeadMoved instead of the read's error (rmp #3945).
+func (p *Purger) justifyHead(ctx context.Context, e Entity, id uint64, hv headVersion) error {
+	if !hv.h.InUse() || hv.h.Has(record.FlagDeleted) {
+		return nil
+	}
+	var err error
+	if e == EntityNode {
+		err = p.justifyNode(ctx, id, hv.nr.Slot.Desc, hv.nr.Body)
+	} else {
+		err = p.justifyRel(ctx, hv.rr)
+	}
+	if err == nil || !hv.h.Uncommitted() {
+		return err
+	}
+	return p.settle(ctx, e, id, hv.h, err)
+}
+
+// justifyOlder justifies the candidates with an older version of entity id
+// during a walk from the version head: the version prev, img that the write of
+// succ replaced. When succ is committed, only purge frees or changes what the
+// version references. Otherwise succ is the head writer's, and its rollback may
+// have freed or changed it before it was read ([Purger.settle]).
+func (p *Purger) justifyOlder(ctx context.Context, e Entity, id uint64, head, succ, prev record.Header, img []byte) error {
+	var err error
+	if e == EntityNode {
+		err = p.nodeVersion(ctx, id, prev, img, false)
+	} else {
+		err = p.relVersion(ctx, id, prev, img, false)
+	}
 	if !succ.Uncommitted() || succ.Stamp != head.Stamp {
 		return err
 	}
-	var w [record.NodeSlotWords]uint64
-	now, serr := p.x.nodes.ReadSlot(ctx, id, &w)
-	switch {
-	case serr != nil:
-		return serr
-	case !now.Header.Uncommitted() || !mvcc.SameTx(now.Header.Stamp, head.Stamp):
+	return p.settle(ctx, e, id, head, err)
+}
+
+// settle rules on the read of a version of entity id that the uncommitted
+// writer of head wrote or replaced; err is what the read returned. It returns
+// errHeadMoved when the read may have met storage that the writer's rollback
+// freed or that a later write rewrote, and err otherwise.
+//
+//   - The head is no longer a version of the writer: the version it replaced is,
+//     or was, the head again, and a node's run may have been rewritten in place
+//     ([record.NodeStore.VersionBody], rmp #3940). The read is not trusted even
+//     when it succeeded: an entry the version justifies would be removed.
+//   - The read failed and the head is another version of the writer: rollback
+//     frees the storage of each version of the writer as it undoes it, before
+//     the writer's stamp leaves the head (rmp #3945). A read that succeeded
+//     stands, so new writes of the writer cause no retry (rmp #3944).
+//
+// A failure under an unchanged head is corruption.
+func (p *Purger) settle(ctx context.Context, e Entity, id uint64, head record.Header, err error) error {
+	var now record.Header
+	if e == EntityNode {
+		var w [record.NodeSlotWords]uint64
+		sl, serr := p.x.nodes.ReadSlot(ctx, id, &w)
+		if serr != nil {
+			return serr
+		}
+		now = sl.Header
+	} else {
+		var w [record.RelSlotWords]uint64
+		sl, serr := p.x.rels.ReadSlot(ctx, id, &w)
+		if serr != nil {
+			return serr
+		}
+		now = sl.Header
+	}
+	if !now.Uncommitted() || !mvcc.SameTx(now.Stamp, head.Stamp) || err != nil && now != head {
 		return errHeadMoved
 	}
 	return err
@@ -718,38 +756,31 @@ func (p *Purger) recheck(ctx context.Context, tx undo.PurgeTx, rec *undo.Record)
 // snapshot may still read (see the file comment; floor is
 // undo.PurgeTx.Horizon) and reports whether one is still unjustified and the
 // walk may conclude so. The caller holds the entity's stripe. errHeadMoved
-// when the entity changed under the walk ([Purger.olderNode]).
+// when the entity changed under the walk ([Purger.settle]).
 func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool, error) {
 	// M: the frontier first, then the horizon capped by it
 	// (mvcc.Horizon.Oldest), never below purge's high-water.
 	oldest := max(p.x.horizon.Oldest(p.x.clock.ReadTS()), floor)
 	target := undo.TargetNode
-	var h, head record.Header
+	var head headVersion
 	if e == EntityNode {
 		nr, err := p.x.nodes.Read(ctx, id, &p.headNB)
 		if err != nil {
 			return false, err
 		}
-		h = nr.Slot.Header
-		if h.InUse() && !h.Has(record.FlagDeleted) {
-			if err := p.justifyNode(ctx, id, nr.Slot.Desc, nr.Body); err != nil {
-				return false, err
-			}
-		}
+		head.nr, head.h = nr, nr.Slot.Header
 	} else {
 		target = undo.TargetRel
 		rr, err := p.x.rels.Read(ctx, id, &p.headRB)
 		if err != nil {
 			return false, err
 		}
-		h = rr.Slot.Header
-		if h.InUse() && !h.Has(record.FlagDeleted) {
-			if err := p.justifyRel(ctx, rr); err != nil {
-				return false, err
-			}
-		}
+		head.rr, head.h = rr, rr.Slot.Header
 	}
-	head = h
+	if err := p.justifyHead(ctx, e, id, head); err != nil {
+		return false, err
+	}
+	h := head.h
 	for steps := 0; ; steps++ {
 		if !p.anyLive() {
 			return false, nil
@@ -785,12 +816,7 @@ func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool,
 		if err := h.Validate(); err != nil {
 			return false, err
 		}
-		if e == EntityNode {
-			err = p.olderNode(ctx, id, head, succ, h, u.Image)
-		} else {
-			err = p.relVersion(ctx, id, h, u.Image, false)
-		}
-		if err != nil {
+		if err := p.justifyOlder(ctx, e, id, head.h, succ, h, u.Image); err != nil {
 			return false, err
 		}
 	}

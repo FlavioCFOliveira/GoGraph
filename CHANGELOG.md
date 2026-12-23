@@ -127,6 +127,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - A purge that runs while a write over the purged version of a node or relationship rolls back no longer
   leaves that version linked to the purged undo record. After a crash, purge could then stop for good, or free
   the storage of a live record and lose its committed properties (rmp #3942).
+- Purge no longer stops with a corruption error when a transaction rolls back while purge reads a relationship
+  or a long property list that the transaction wrote; undo space and ids were then not reclaimed until the
+  store was opened again (rmp #3945).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).

@@ -162,9 +162,13 @@ type PurgeTarget interface {
 	// and the slot's word count; ok is false for an id out of range.
 	PurgeSlot(id uint64) (page uint64, word, words int, ok bool)
 	// PurgeHead copies the newest version of id into v, holding no latch:
-	// the slot words as one consistent image, and — for a body in a run —
-	// the references found in the run as it belonged to that slot version.
-	PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) error
+	// the slot words as one consistent image, and — when own reports true for
+	// its header — the references of the body as it belonged to that slot
+	// version. own reports whether purge may free what the version references,
+	// which it does only for a version of the purged, committed transaction. The
+	// chains of another transaction's version are not read: its rollback may
+	// free them meanwhile (rmp #3945). A nil own reports false.
+	PurgeHead(ctx context.Context, id uint64, own func(Header) (bool, error), v *PurgeVersion) error
 	// PurgeImage fills v with the version an UPDATE record of id describes:
 	// prev is its prevHeader, image its before-image. A run the image keeps
 	// (the write moved the body) is read to find its references.
@@ -376,15 +380,16 @@ type cutSpec struct {
 func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, rec *undo.Record) (undo.ReleasedID, error) {
 	_, idKind, _ := t.PurgeKinds()
 	id := rec.TargetID
+	own := func(h Header) (bool, error) { return headIsTx(h, tx, rec.Ptr) }
 	for attempt := 0; attempt < maxPurgeAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return undo.ReleasedID{}, err
 		}
 		p.head.reset()
-		if err := t.PurgeHead(ctx, id, &p.head); err != nil {
+		if err := t.PurgeHead(ctx, id, own, &p.head); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		ok, err := headIsTx(p.head.Header, tx, rec.Ptr)
+		ok, err := own(p.head.Header)
 		if err != nil {
 			return undo.ReleasedID{}, err
 		}
@@ -478,7 +483,7 @@ func (p *SlotPurger) purgeRolledBackInsert(ctx context.Context, t PurgeTarget, t
 			return undo.ReleasedID{}, err
 		}
 		p.head.reset()
-		if err := t.PurgeHead(ctx, id, &p.head); err != nil {
+		if err := t.PurgeHead(ctx, id, nil, &p.head); err != nil {
 			return undo.ReleasedID{}, err
 		}
 		if p.head.Header.InUse() {
@@ -1201,7 +1206,7 @@ func (*nodeTarget) PurgeSlot(id uint64) (uint64, int, int, bool) {
 }
 
 // PurgeHead implements [PurgeTarget].
-func (t *nodeTarget) PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) error {
+func (t *nodeTarget) PurgeHead(ctx context.Context, id uint64, own func(Header) (bool, error), v *PurgeVersion) error {
 	rec, err := t.s.Read(ctx, id, t.buf)
 	if err != nil {
 		return err
@@ -1212,6 +1217,9 @@ func (t *nodeTarget) PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) 
 	}
 	if rec.Slot.Header.Flags&FlagHasDyn != 0 {
 		v.Run = rec.Slot.DynRef
+	}
+	if ok, err := owned(own, v.Header); err != nil || !ok {
+		return err
 	}
 	return t.bodyChains(ctx, id, rec.Slot.Desc, rec.Body, v)
 }
@@ -1234,6 +1242,14 @@ func (t *nodeTarget) PurgeImage(ctx context.Context, id uint64, prev Header, ima
 		return err
 	}
 	return t.bodyChains(ctx, id, img.Slot.Desc, body, v)
+}
+
+// owned reports own(h), false for a nil own ([PurgeTarget.PurgeHead]).
+func owned(own func(Header) (bool, error), h Header) (bool, error) {
+	if own == nil {
+		return false, nil
+	}
+	return own(h)
 }
 
 // bodyChains appends the chains a node body references: a chained label

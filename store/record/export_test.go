@@ -34,6 +34,8 @@ type Step = step
 const (
 	StepRestore = stepRestore
 	StepPurge   = stepPurge
+	StepRelRun  = stepRelRun
+	StepChain   = stepChain
 )
 
 // SetOnStep installs f as s's step hook, called at each step with the id of the
