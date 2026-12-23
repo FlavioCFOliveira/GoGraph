@@ -27,6 +27,26 @@ func SetOnRunCopy(s *NodeStore, f func(id uint64, copied bool)) {
 	s.onRunCopy.Store(&f)
 }
 
+// Step is the type of the steps of [SetOnStep].
+type Step = step
+
+// The steps of [SetOnStep].
+const (
+	StepRestore = stepRestore
+	StepPurge   = stepPurge
+)
+
+// SetOnStep installs f as s's step hook, called at each step with the id of the
+// node or relationship concerned, holding no page latch. A nil f removes it.
+// Test-only seam (rmp #3942).
+func SetOnStep(s *DynStore, f func(at Step, id uint64)) {
+	if f == nil {
+		s.onStep.Store(nil)
+		return
+	}
+	s.onStep.Store(&f)
+}
+
 // SlotCheck copies the slot of node id from s in an optimistic section and
 // returns a check of that copy: same reports whether the slot still holds the
 // copied words ([NodeStore.slotUnchangedSince]), and byVersion whether the

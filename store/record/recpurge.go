@@ -68,7 +68,10 @@ import (
 // version V1 that R's write produced). It frees what R's before-image V0
 // references and V1 does not, and cuts R2's back-link (prevHeader.undoPtr :=
 // 0, [undo.Store.CutBackLink]) in the same PURGE REMOVE record, which holds the
-// dynamic pages, R2's undo page and the space-map pages (§15.1 order). The cut
+// dynamic pages, R2's undo page and the space-map pages (§15.1 order). While
+// R2's writer is uncommitted purge also holds the record page, latched first,
+// and starts again when the head changed: a rollback restores R2's back-link
+// into the slot, and would bring back the link the cut removes (rmp #3942). The cut
 // is the idempotency marker: a re-run finds no record naming R. Purge runs in
 // commit order, so every version above V1 belongs to a transaction not yet
 // purged and the walk reads only live undo records; it is bounded by
@@ -357,8 +360,13 @@ const (
 )
 
 // cutSpec names the back-link a superseded purge cuts: the UPDATE record at
-// ptr, of transaction txid, whose prevHeader.undoPtr is want.
+// ptr, of transaction txid, whose prevHeader.undoPtr is want. head is nil when
+// that transaction is committed. Otherwise it is the head slot purge read, a
+// version of the transaction: its rollback restores want into the slot, so the
+// cut is made under the record page's latch while the slot still holds head
+// ([undo.CLRLogger.CurrentBackLink]; rmp #3942).
 type cutSpec struct {
+	head      *[NodeSlotWords]uint64
 	ptr, want undo.Ptr
 	txid      uint64
 	kind      undo.TargetKind
@@ -722,7 +730,8 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	head, headHdr := p.head.Slot, p.head.Header
 	p.head.reset()
 	verr := t.PurgeImage(ctx, id, HeaderFromWords(r2.PrevHeader), r2.Image, &p.head)
-	if headHdr.Uncommitted() && mvcc.SameTx(headHdr.Stamp, r2.TxID) {
+	inFlight := headHdr.Uncommitted() && mvcc.SameTx(headHdr.Stamp, r2.TxID)
+	if inFlight {
 		// r2's writer may be in flight. Its rollback makes V1 the head again,
 		// and a later write may rewrite V1's run in place before the run is
 		// read above ([NodeStore.VersionBody]): the references then found are
@@ -739,6 +748,9 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 		return verr
 	}
 	cut := cutSpec{ptr: r2.Ptr, want: rec.Ptr, txid: r2.TxID, kind: r2.TargetKind}
+	if inFlight {
+		cut.head = &head
+	}
 	p.prev.reset()
 	if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 		return err
@@ -781,8 +793,8 @@ type purgeRunPage struct {
 	retire    bool
 }
 
-// apply latches the record page (not for applySuperseded) and re-checks that
-// the slot is the version collect read (errRetry when not), latches the
+// apply latches the record page (for applySuperseded only when cut.head is set)
+// and re-checks that the slot is the version purge read (errRetry when not), latches the
 // dynamic pages of the freed runs, then — for applySuperseded — the undo page
 // of the back-link cut (errPurgeSkip when the link is gone), then the
 // space-map pages, checks every field before changing anything, then applies
@@ -795,14 +807,18 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 	if !ok || words > NodeSlotWords || (mode != applySuperseded && words != p.head.Words) {
 		return fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
 	}
+	p.nodes.dyn.at(stepPurge, id)
 	io := &p.nodes.io
 	p.frames = p.frames[:0]
 	p.nretired = 0
 	defer p.releaseAll()
 
 	// 1. The record page; the slot must be the version collect read.
-	df := pagecache.UnmappedFrame
-	if mode != applySuperseded {
+	df, read := pagecache.UnmappedFrame, &p.head.Slot
+	if mode == applySuperseded {
+		read = cut.head
+	}
+	if read != nil {
 		var err error
 		df, err = io.latchX(ctx, fk, page)
 		if err != nil {
@@ -811,7 +827,7 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 		p.frames = append(p.frames, df)
 		var now [NodeSlotWords]uint64
 		io.arena.CopyWords(df, word, now[:words])
-		if now != p.head.Slot {
+		if now != *read {
 			return errRetry
 		}
 	}

@@ -124,6 +124,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   could report a valid page as corrupt ("run does not belong to the record that references it") or return
   the rolled-back values, and a write could then commit them. Purge could free a large property value, or
   fail, in the same way. Nodes whose record exceeds 96 bytes were affected (rmp #3940).
+- A purge that runs while a write over the purged version of a node or relationship rolls back no longer
+  leaves that version linked to the purged undo record. After a crash, purge could then stop for good, or free
+  the storage of a live record and lose its committed properties (rmp #3942).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).

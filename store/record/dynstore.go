@@ -86,7 +86,30 @@ type DynStore struct {
 	restores sync.Pool
 	scan     atomic.Uint64
 	claims   [claimShards]claimShard
-	homes    [pagefile.MaxUndoStreams]atomic.Uint64
+	// onStep is a test seam (rmp #3942, export_test.go): when set, it is
+	// called at each [step]. Nil in production: one atomic load.
+	onStep atomic.Pointer[func(at step, id uint64)]
+	homes  [pagefile.MaxUndoStreams]atomic.Uint64
+}
+
+// step names a point of [DynStore.onStep]; the id it is called with is the node
+// or relationship concerned.
+type step uint8
+
+const (
+	// stepRestore: a slot restore of a rollback, after the undo record was
+	// copied out and before the first latch.
+	stepRestore step = iota
+	// stepPurge: a purge record, after purge chose what to free and before
+	// the first latch.
+	stepPurge
+)
+
+// at calls the test seam onStep, if set.
+func (s *DynStore) at(p step, id uint64) {
+	if f := s.onStep.Load(); f != nil {
+		(*f)(p, id)
+	}
 }
 
 // NewDynStore returns the dynamic-run store over cfg. It fails with an error

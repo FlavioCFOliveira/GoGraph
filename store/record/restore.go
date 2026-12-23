@@ -164,6 +164,7 @@ func (s *DynStore) restoreScratch() *restoreScratch {
 // expected current words, the words to store, and the run work on the body's
 // dynamic page.
 type slotRestore struct {
+	rec         *undo.Record // the UPDATE record undone
 	rewriteBody []byte
 	kind        pagefile.FileKind
 	pageType    pagefile.PageType
@@ -186,9 +187,12 @@ func (e *errAfterChange) Unwrap() error { return e.err }
 // restoreSlot applies sp under its latches and logs it as one CLR through lg:
 // the record page (whose slot must still hold sc.cur), then the run's dynamic
 // page, then the space-map page when freeing the run changes the page's class.
+// The undo pointer it restores is the back-link the undo record holds under the
+// record page's latch, 0 when purge has cut it since the record was copied out.
 // It returns errRetry when the slot changed since sc.cur was copied, and an
 // *errAfterChange when logging failed after the frames changed.
 func (s *DynStore) restoreSlot(ctx context.Context, sp *slotRestore, sc *restoreScratch, lg *undo.CLRLogger) error {
+	s.at(stepRestore, sp.owner)
 	io := &s.io
 	run := sp.freeRun
 	if run.IsNull() {
@@ -249,6 +253,13 @@ func (s *DynStore) restoreSlot(ctx context.Context, sp *slotRestore, sc *restore
 	}
 	if !sp.rewriteRun.IsNull() && RunUnits(len(sp.rewriteBody)) > rh.units {
 		return dynCorrupt(run.Page(), "before-image body does not fit the run it was written in")
+	}
+	link, err := lg.CurrentBackLink(ctx, sp.rec)
+	if err != nil {
+		return err
+	}
+	if link.IsNull() {
+		sc.next[1] = 0 // the header's undo pointer (§7.1)
 	}
 	if !sp.freeRun.IsNull() {
 		want := SpaceClass(dh.bm.freeUnits() + rh.units)
@@ -380,7 +391,7 @@ func (s *NodeStore) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRL
 		curDyn := h.Flags&FlagHasDyn != 0
 		sp := slotRestore{
 			kind: pagefile.FileKindNodes, pageType: pagefile.PageTypeNodeRecords, page: page,
-			owner: id, ownerKind: OwnerNode, firstWord: slotWord(slot), words: NodeSlotWords,
+			rec: rec, owner: id, ownerKind: OwnerNode, firstWord: slotWord(slot), words: NodeSlotWords,
 		}
 		switch {
 		case rec.Flags&undo.FlagNewRun != 0:
@@ -480,7 +491,7 @@ func (s *RelStore) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRLo
 		}
 		sp := slotRestore{
 			kind: pagefile.FileKindRels, pageType: pagefile.PageTypeRelRecords, page: page,
-			owner: id, ownerKind: OwnerRel, firstWord: relSlotWord(slot), words: RelSlotWords,
+			rec: rec, owner: id, ownerKind: OwnerRel, firstWord: relSlotWord(slot), words: RelSlotWords,
 		}
 		if curDyn {
 			if !inserted && prev.Flags&FlagHasDyn != 0 && img.Slot.DynRef == sl.DynRef {
