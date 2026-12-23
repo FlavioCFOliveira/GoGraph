@@ -136,6 +136,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - Purge no longer stops with a corruption error when a transaction rolls back while purge reads a relationship
   or a long property list that the transaction wrote; undo space and ids were then not reclaimed until the
   store was opened again (rmp #3945).
+- A write of a UNIQUE value whose other writer rolls back at that moment succeeds or reports a conflict; for a
+  value longer than 1023 bytes it could report a valid page as corrupt (rmp #3946).
+- A read whose snapshot was revoked reports `ErrSnapshotTooOld` also when purge has already freed the version it
+  reads; it could report a valid page as corrupt (rmp #3943).
+- Two transactions that create the same key longer than about 4000 bytes, one of which rolls back, no longer get
+  a corruption error for a valid page (rmp #3947).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).

@@ -629,19 +629,33 @@ func (s *UserKeyStore) KeyOf(ctx context.Context, id uint64, dst []byte) ([]byte
 // keyIs reports whether the KEY_BY_ID entry of id holds enc; present is false
 // when id has no entry. A chained key is compared page by page, never copied
 // whole.
+//
+// The rollback of the transaction that created id removes its KEY_BY_ID entry
+// and then frees the key's chain, taking no key stripe for either, so a chain
+// read may meet a page that another record has taken since. A failed read is
+// corruption only when the entry still names the chain; otherwise the entry is
+// ruled on again (rmp #3947). An id is not used again before every reader of
+// its rolled-back creation has ended, so the entry changes at most until it is
+// absent.
 func (s *UserKeyStore) keyIs(ctx context.Context, id uint64, enc []byte, sc *ukScratch) (same, present bool, err error) {
 	e, err := s.readKeyByID(ctx, id, sc)
-	if err != nil {
-		return false, false, err
+	for err == nil && e.form == keyByIDChain {
+		same, cerr := s.chainEquals(ctx, e.ref, id, enc, sc)
+		if cerr == nil {
+			return same, true, nil
+		}
+		read := e.ref
+		if e, err = s.readKeyByID(ctx, id, sc); err == nil && e.form == keyByIDChain && e.ref == read {
+			return false, true, cerr
+		}
 	}
-	switch e.form {
-	case keyByIDAbsent:
+	switch {
+	case err != nil:
+		return false, false, err
+	case e.form == keyByIDAbsent:
 		return false, false, nil
-	case keyByIDInline:
+	case e.form == keyByIDInline:
 		return bytes.Equal(e.inline, enc), true, nil
-	case keyByIDChain:
-		same, err := s.chainEquals(ctx, e.ref, id, enc, sc)
-		return same, true, err
 	}
 	return false, false, corrupt("ID_BY_KEY entry whose KEY_BY_ID entry is a purge cursor")
 }
