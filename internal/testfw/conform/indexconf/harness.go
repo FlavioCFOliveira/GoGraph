@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -149,7 +150,13 @@ func testBuildLog[S index.Subscriber, C any](t *testing.T, env *testfw.Env, sub 
 	log := sub.begin(w.m, w, idx)
 	defer w.m.AbandonBuild(log)
 	snap := w.st.clone()
-	for range buildTxs {
+	// The commits must change what the index holds: an index that loses them would be
+	// right otherwise, which some seeds gave (rmp #3922).
+	atSnapshot := sub.expect(snap)
+	for i := 0; i < buildTxs || reflect.DeepEqual(sub.expect(w.st), atSnapshot); i++ {
+		if i == 100*buildTxs {
+			t.Fatalf("indexconf: %s: %d commits left the content as it was; the test is vacuous", sub.kind, i)
+		}
 		tx, _ := g.tx(r, maxTxOps)
 		h.add(w.commit(tx), tx)
 	}

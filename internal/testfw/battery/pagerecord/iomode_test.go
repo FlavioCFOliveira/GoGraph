@@ -34,8 +34,12 @@ func TestIOMode(t *testing.T) {
 			t.Fatalf("invalid IOMode %d renders as the valid name %q", m, m.String())
 		}
 	}
-	if pagefile.DefaultIOMode != pagefile.NoCache {
-		t.Fatalf("DefaultIOMode = %v, want %v (godoc)", pagefile.DefaultIOMode, pagefile.NoCache)
+	wantDefault := pagefile.Buffered
+	if runtime.GOOS == "darwin" {
+		wantDefault = pagefile.NoCache
+	}
+	if pagefile.DefaultIOMode != wantDefault {
+		t.Fatalf("DefaultIOMode = %v, want %v (godoc)", pagefile.DefaultIOMode, wantDefault)
 	}
 
 	var logBuf bytes.Buffer

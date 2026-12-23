@@ -5,6 +5,7 @@ package scriptgate
 import (
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -125,6 +126,9 @@ func TestCoverGateReclaimsItsTemporariesOnSignal(t *testing.T) {
 		{"SIGHUP", syscall.SIGHUP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if signal.Ignored(tc.sig) {
+				t.Skipf("%s is ignored in this process, as under nohup: the shell inherits that and cannot trap it", tc.name)
+			}
 			dir := t.TempDir()
 			cmd, _ := startCoverGate(t, dir)
 

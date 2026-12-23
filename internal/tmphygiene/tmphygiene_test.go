@@ -72,6 +72,8 @@ import (
 var ownedTempPrefixes = []string{
 	// internal/crashinject — the helper binary cache (the #2527 leak itself).
 	"gograph-crashinject-",
+	// cypher/tck — the store template that every scenario copies (rmp #3923).
+	"tck-template-",
 	// cmd/crashinject-helper — only reachable when the harness passes no
 	// directory, which crashinject.Run never does; listed because the binary is
 	// runnable by hand.
