@@ -137,6 +137,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - `DROP INDEX` while the same index is being built or checked no longer leaks a page of the index file, or stops
   the reuse of its pages until the store is opened again. Purge no longer stops in the same way when it meets
   an index that was just dropped (rmp #3956).
+- Purge drops the empty relationship tree of a node also when a busy page, the end of its context or a crash
+  stopped it after it had removed the last entry; the tree and its pages stayed in the store for good
+  (rmp #3961).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
   could report a valid page as corrupt ("run does not belong to the record that references it") or return
   the rolled-back values, and a write could then commit them. Purge could free a large property value, or

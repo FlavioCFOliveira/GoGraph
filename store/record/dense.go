@@ -420,8 +420,14 @@ func (c *DenseCursor) Close() {
 // entry is absent (or the node has no sub-tree). It takes no latch on the hot
 // path.
 func (s *DenseStore) Get(ctx context.Context, node uint64, k DenseKey) (DenseEntry, bool, error) {
+	e, found, _, err := s.lookup(ctx, node, k)
+	return e, found, err
+}
+
+// lookup is [DenseStore.Get] that also reports whether node has a sub-tree.
+func (s *DenseStore) lookup(ctx context.Context, node uint64, k DenseKey) (e DenseEntry, found, subtree bool, err error) {
 	if !k.Dir.Valid() {
-		return DenseEntry{}, false, fmt.Errorf("%w: direction code %d", ErrInvalidNode, k.Dir)
+		return DenseEntry{}, false, false, fmt.Errorf("%w: direction code %d", ErrInvalidNode, k.Dir)
 	}
 	var key [DenseKeyBytes]byte
 	k.put(&key)
@@ -429,16 +435,15 @@ func (s *DenseStore) Get(ctx context.Context, node uint64, k DenseKey) (DenseEnt
 	tree := s.forest.Subtree(node)
 	v, _, found, err := tree.Get(ctx, key[:], vb[:0])
 	if errors.Is(err, btree.ErrTreeNotFound) {
-		return DenseEntry{}, false, nil
+		return DenseEntry{}, false, false, nil
 	}
 	if err != nil || !found {
-		return DenseEntry{}, false, err
+		return DenseEntry{}, false, err == nil, err
 	}
-	e, err := DecodeDenseEntry(key[:], v, node, s.weightCopy)
-	if err != nil {
-		return DenseEntry{}, false, err
+	if e, err = DecodeDenseEntry(key[:], v, node, s.weightCopy); err != nil {
+		return DenseEntry{}, false, true, err
 	}
-	return e, true, nil
+	return e, true, true, nil
 }
 
 // checkDenseUndo validates that rec is an UPDATE undo record of a dense entry

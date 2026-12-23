@@ -102,6 +102,9 @@ func (p *DensePurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *und
 		return undo.ReleasedID{}, err
 	}
 	if !found {
+		// The ordinary case: purge visited the relationship's record first,
+		// which removes the entry and completes the drop, on a re-run too
+		// (removeRelEntries).
 		p.skipped.Add(1)
 		return undo.ReleasedID{}, nil
 	}
@@ -186,9 +189,10 @@ func (r *denseRemover) dropEmpty(ctx context.Context, node uint64) (bool, error)
 // entry's key. The id is not released yet, so every entry keyed by it
 // belongs to this relationship, which tx deleted: a present entry must be
 // tx's delete stamp, and anything else is corruption. An entry already absent
-// (inline adjacency, or removed by an earlier run before a crash) is skipped,
-// so a re-run is idempotent; the dense-entry undo records of tx that purge
-// visits afterwards find their entries gone and change nothing.
+// (inline adjacency, or removed by an earlier run that a crash, the end of its
+// context or a busy page latch stopped) is skipped, so a re-run is idempotent,
+// and completes the drop of the sub-tree; the dense-entry undo records of tx
+// that purge visits afterwards find their entries gone and change nothing.
 func (r *denseRemover) removeRelEntries(ctx context.Context, tx undo.PurgeTx, id, src, dst uint64, t uint32) (uint64, error) {
 	type end struct {
 		node uint64
@@ -207,11 +211,19 @@ func (r *denseRemover) removeRelEntries(ctx context.Context, tx undo.PurgeTx, id
 	var key [DenseKeyBytes]byte
 	for _, en := range ends {
 		node, k := en.node, en.k
-		e, found, err := r.s.Get(ctx, node, k)
+		e, found, subtree, err := r.s.lookup(ctx, node, k)
 		if err != nil {
 			return removed, err
 		}
 		if !found {
+			if subtree {
+				// Only a re-run finds the sub-tree without the entry: an
+				// earlier one removed the entry, and may have stopped before
+				// it dropped the sub-tree (rmp #3961).
+				if _, err := r.dropEmpty(ctx, node); err != nil {
+					return removed, err
+				}
+			}
 			continue
 		}
 		h := e.Header
