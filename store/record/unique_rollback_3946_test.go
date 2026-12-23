@@ -64,7 +64,7 @@ func TestUniqueCheckDuringRollback(t *testing.T) {
 				must3940(t, err)
 				reads, fired := 0, false
 				record.SetOnStep(c.Dyn, func(at record.Step, got uint64) {
-					if fired || at != record.StepChain || got != id {
+					if at != record.StepChain || got != id || fired { // in this order: purge calls the seam for other ids
 						return
 					}
 					reads++

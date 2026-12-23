@@ -167,7 +167,7 @@ func purgeRolledBack3945(ctx context.Context, t *testing.T, g *graph3940, tc *pu
 				}
 				return
 			}
-			if fired || at != tc.at || got != id {
+			if at != tc.at || got != id || fired { // in this order: purge calls the seam for other ids
 				return
 			}
 			reads++

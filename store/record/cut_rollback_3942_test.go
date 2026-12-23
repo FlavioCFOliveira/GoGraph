@@ -156,7 +156,7 @@ func cutDuringRollback3942(t *testing.T, target undo.TargetKind, during, reuse b
 		pause = record.StepRestore
 	}
 	record.SetOnStep(c.Dyn, func(at record.Step, got uint64) {
-		if fired || got != id || at != pause {
+		if got != id || at != pause || fired { // in this order: purge calls the seam for other ids
 			return
 		}
 		fired = true

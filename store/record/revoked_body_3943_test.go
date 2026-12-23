@@ -106,7 +106,7 @@ func TestRevokedReaderBodyRead(t *testing.T) {
 
 			fired, seen := false, 0
 			revoke := func(got uint64) {
-				if fired || got != id {
+				if got != id || fired { // in this order: purge calls the seam for other ids
 					return
 				}
 				seen++

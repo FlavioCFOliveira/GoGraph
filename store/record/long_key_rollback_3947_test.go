@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,12 +49,11 @@ func TestLongKeyLookupDuringRollback(t *testing.T) {
 
 	creator, id := create()
 	ended := make(chan error, 1)
-	fired := false
+	var fired atomic.Bool // purge calls the seam too, from its own goroutine
 	record.SetOnStep(c.Dyn, func(at record.Step, got uint64) {
-		if fired || at != record.StepChain || got&(1<<56-1) != id || got == id {
+		if at != record.StepChain || got&(1<<56-1) != id || got == id || !fired.CompareAndSwap(false, true) {
 			return // not the chain of the creator's key
 		}
-		fired = true
 		base := c.Rollback.Stats().Steps
 		go func() { ended <- creator.Rollback(ctx) }()
 		for end := time.Now().Add(20 * time.Second); c.Rollback.Stats().Steps < base+steps-1; time.Sleep(time.Millisecond) {
@@ -78,7 +78,7 @@ func TestLongKeyLookupDuringRollback(t *testing.T) {
 	must3940(t, err)
 	_, _, err = tx.CreateKeyedNode(ctx, key, nil, nil)
 	record.SetOnStep(c.Dyn, nil)
-	if !fired {
+	if !fired.Load() {
 		t.Fatal("the lookup did not read the key's chain")
 	}
 	must3940(t, <-ended)
