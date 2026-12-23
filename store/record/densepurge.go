@@ -27,6 +27,13 @@ import (
 // one SMO record); an inserter racing the drop re-creates the sub-tree (up to
 // denseCreateAttempts times, DenseStore.insertEntry). Dense reweights carry no
 // purge work (the before-image is a weight word).
+//
+// A rolled-back transaction may have created a sub-tree (btree.Forest.Create,
+// which logs a redo-only record), and rollback removed the entries it put there.
+// Purge visits the INSERTED records of such a transaction after its rollback has
+// ended, and [DensePurger] drops the sub-tree when it is empty (rmp #3965). An
+// entry of another transaction keeps it; the purge of that transaction drops it
+// if the entry goes.
 
 // densePurgeCredits is the WAL credit of one dense PURGE REMOVE record: one
 // leaf block (a full-page image or an op stream of at most a page), its
@@ -44,6 +51,12 @@ type DensePurger struct {
 	s    *DenseStore
 	next undo.RecordPurger
 	rm   denseRemover
+
+	// The nodes whose sub-trees dropRolledBack has dealt with for the
+	// rolled-back transaction rolledBackTx, by node id modulo the length: a
+	// node that shares its place is forgotten and tried again. Id 0 is no node.
+	rolledBackNodes [64]uint64
+	rolledBackTx    uint64
 
 	removed, dropped, skipped atomic.Uint64
 }
@@ -87,9 +100,11 @@ func (p *DensePurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *und
 		}
 		return p.next.PurgeRecord(ctx, tx, rec)
 	}
+	if tx.State == undo.TxRolledBack && rec.Flags&undo.FlagInserted != 0 {
+		return undo.ReleasedID{}, p.dropRolledBack(ctx, tx.TxID, rec.TargetID)
+	}
 	if tx.State != undo.TxCommitted || rec.Flags&undo.FlagDelete == 0 {
-		// Only a committed delete stamp leaves dense work: rollback removed
-		// a rolled-back insert's entry, and a reweight frees nothing.
+		// A committed insert or reweight leaves no dense work.
 		return undo.ReleasedID{}, nil
 	}
 	k, err := checkDenseUndo(rec)
@@ -136,6 +151,31 @@ func (p *DensePurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *und
 		p.dropped.Add(1)
 	}
 	return undo.ReleasedID{}, nil
+}
+
+// dropRolledBack drops node's sub-tree if it is empty, for the purge of the
+// rolled-back transaction txid, which inserted entries there. Every entry of the
+// transaction is gone when its first record is purged, so one attempt per node
+// is enough, however many records name it. An attempt that ended with an error
+// is not remembered: purge hands the same record over again.
+func (p *DensePurger) dropRolledBack(ctx context.Context, txid, node uint64) error {
+	if p.rolledBackTx != txid {
+		p.rolledBackTx = txid
+		clear(p.rolledBackNodes[:])
+	}
+	done := &p.rolledBackNodes[node%uint64(len(p.rolledBackNodes))]
+	if *done == node {
+		return nil
+	}
+	dropped, err := p.rm.dropEmpty(ctx, node)
+	if err != nil {
+		return err
+	}
+	*done = node
+	if dropped {
+		p.dropped.Add(1)
+	}
+	return nil
 }
 
 // remove deletes the entry key of node's sub-tree in one PURGE REMOVE record
@@ -217,9 +257,10 @@ func (r *denseRemover) removeRelEntries(ctx context.Context, tx undo.PurgeTx, id
 		}
 		if !found {
 			if subtree {
-				// Only a re-run finds the sub-tree without the entry: an
-				// earlier one removed the entry, and may have stopped before
-				// it dropped the sub-tree (rmp #3961).
+				// The sub-tree may be empty. Either an earlier run removed
+				// the entry and stopped before it dropped the sub-tree (rmp
+				// #3961), or the relationship was inline and a rolled-back
+				// transaction left the sub-tree (rmp #3965).
 				if _, err := r.dropEmpty(ctx, node); err != nil {
 					return removed, err
 				}

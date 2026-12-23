@@ -224,6 +224,12 @@ type ReleasedID struct {
 //   - every UPDATE record with [FlagInserted] on a [TargetNode] or
 //     [TargetRel] of a ROLLED_BACK transaction: the rollback cleared the
 //     slot, and the id returns to its free set;
+//   - every UPDATE record with [FlagInserted] on a [TargetDense] of a
+//     ROLLED_BACK transaction: rollback removed the entry, and the sub-tree it
+//     was in may be left empty;
+//   - every UPDATE record with [FlagInserted] and an image on a
+//     [TargetSchema] of a ROLLED_BACK transaction: the backing tree the image
+//     names is released;
 //   - every IDXINS and IDXBIT record of a ROLLED_BACK transaction: the index
 //     purger re-checks the entry of a no-flip record, which rollback left
 //     (store/index, rmp #3739), and ignores the others.
@@ -1670,6 +1676,25 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 	}
 }
 
+// rolledBackInsertWork reports whether r, an INSERTED UPDATE record of a
+// rolled-back transaction, left work that rollback did not do.
+func rolledBackInsertWork(r *Record) bool {
+	switch r.TargetKind {
+	case TargetNode, TargetRel:
+		return true // the id returns to its free set
+	case TargetDense:
+		// The insert may have created the node's sub-tree, in a redo-only
+		// record: rollback removed the entry only (rmp #3965).
+		return true
+	case TargetSchema:
+		// A schema CREATE whose record carries the created value named a
+		// backing tree, which only purge frees (§12.3, §15.6; DECISION 548,
+		// task 3436).
+		return len(r.Image) != 0
+	}
+	return false
+}
+
 // visit decodes the UPDATE record at off of p.img — or the IDXINS or IDXBIT
 // record of a rolled-back transaction — and hands it to the RecordPurger when
 // it needs data-side work.
@@ -1697,11 +1722,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	if r.TxID != tx.TxID {
 		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
 	}
-	if tx.State == TxRolledBack && r.Kind == KindUpdate && r.TargetKind != TargetNode && r.TargetKind != TargetRel &&
-		(r.TargetKind != TargetSchema || len(r.Image) == 0) {
-		// Rollback restored everything else; a rolled-back schema CREATE
-		// whose record carries the created value named a backing tree, which
-		// only purge frees (§12.3, §15.6; DECISION 548, task 3436).
+	if tx.State == TxRolledBack && r.Kind == KindUpdate && !rolledBackInsertWork(&r) {
 		return nil
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)
