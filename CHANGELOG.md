@@ -149,6 +149,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
   a corruption error for a valid page (rmp #3947).
 - The gauge `memtrack.budget.reserved_bytes{consumer="query"}` counts only what open statements hold; memory of
   another consumer that was being taken or returned could appear in it (rmp #3953).
+- A rollback that is interrupted, by the end of its context or by a read error, right after it logged a step is
+  finished in the background from the next step. The logged step ran again, reported corruption and stopped the
+  store until it was opened again (rmp #3957).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
