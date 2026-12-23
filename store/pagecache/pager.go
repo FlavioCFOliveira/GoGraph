@@ -92,7 +92,7 @@ type PagerConfig struct {
 	// selects DefaultMaxConcurrentIO.
 	MaxConcurrentIO int
 	// Acct, when non-nil, is charged for the I/O scratch buffers
-	// (MaxConcurrentIO pages) and the write-back ordering state (24 bytes
+	// (MaxConcurrentIO pages) and the write-back state (32 bytes
 	// per frame).
 	Acct *memtrack.Account
 }
@@ -113,8 +113,9 @@ type PagerConfig struct {
 //     xlogutils.c:388-400, REL_18_7): the page allocator and redo of full-page
 //     images and WILL_INIT blocks use it;
 //   - [Pager.WriteBack] copies a dirty frame under its shared latch, releases
-//     the latch, makes the WAL durable up to the copy's page LSN, sets the
-//     checksum on the copy and writes it unless a newer copy of the frame was
+//     the latch, makes the WAL durable up to the copy's page LSN and that of
+//     any content NewPage discarded from the frame, sets the checksum on the
+//     copy and writes it unless a newer copy of the frame was
 //     already written, then clears DIRTY only if the frame did not change
 //     meanwhile; the frame stays pinned until the write-back ends;
 //   - [Pager.SyncFile] fsyncs a data file; an fsync failure is fail-stop,
@@ -151,7 +152,7 @@ type Pager struct {
 
 	scratch *Arena      // one page per I/O slot
 	slots   chan uint32 // I/O admission limiter: free scratch slots
-	wb      []wbFrame   // per-frame write-back ordering, indexed by frame
+	wb      []wbFrame   // per-frame write-back state, indexed by frame
 
 	acct      *memtrack.Account
 	acctBytes int64
@@ -168,19 +169,27 @@ type Pager struct {
 // under mu only if no write of a later ticket has completed. Without it, an
 // older copy delayed in the WAL force could overwrite a newer image another
 // write-back had already written and marked clean (a lost write).
+//
+// It also holds the page LSN that [Pager.NewPage] discards when it zeroes a
+// resident page (rmp #3950).
 type wbFrame struct {
 	mu      sync.Mutex    // held across one data-file write of the frame's page
 	written uint64        // guarded by mu: the newest ticket written to the file
 	tickets atomic.Uint64 // the last ticket drawn; drawn under the shared latch
+	// discarded is the highest page LSN NewPage zeroed in the frame: written
+	// under the exclusive latch, read under the shared latch. It is never
+	// reset: a frame is rebound only when clean, and the WAL is then durable
+	// up to it, so for the next page it costs one comparison.
+	discarded uint64
 }
 
-// wbFrameBytes is the RAM of one frame's write-back ordering state, charged
+// wbFrameBytes is the RAM of one frame's write-back state, charged
 // with the I/O buffers.
 const wbFrameBytes = int64(unsafe.Sizeof(wbFrame{}))
 
 // NewPager returns the I/O layer over cfg. It validates the configuration
 // (wrapping [ErrInvalidConfig]) and allocates the scratch buffers and the
-// per-frame write-back ordering state, charged to cfg.Acct when set.
+// per-frame write-back state, charged to cfg.Acct when set.
 func NewPager(cfg *PagerConfig) (*Pager, error) {
 	switch {
 	case cfg == nil:
@@ -602,9 +611,13 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 // file and returns the frame with its exclusive latch held by the caller
 // (PostgreSQL RBM_ZERO_AND_LOCK). If the page is already resident, its frame
 // is latched and zeroed in place (its DIRTY bit and recLSN are kept, which is
-// conservative). The caller initialises the page, marks the frame dirty with
+// conservative), and its page LSN is remembered: whatever the caller does with
+// the frame, it is not written before the WAL is durable up to that LSN. The
+// caller initialises the page, marks the frame dirty with
 // [FrameTable.MarkDirty] before it reserves the WAL record (§15.1), sets the
-// page LSN, and releases with [FrameTable.ExclusiveRelease].
+// page LSN, and releases with [FrameTable.ExclusiveRelease]. A caller that
+// gives up before it changed the page releases the frame as it is: a page of
+// zeros is a valid empty page (§1.8).
 //
 // Per §15.1 the caller holds no other data latch that a NewPage wait could
 // deadlock against: NewPage may wait for a frame and for the page's latch,
@@ -631,6 +644,7 @@ func (p *Pager) newPage(ctx context.Context, k pagefile.FileKind, page uint64, r
 				return UnmappedFrame, err
 			}
 			if got {
+				p.wb[f].discarded = max(p.wb[f].discarded, atomic.LoadUint64(&p.arena.Words(f)[0]))
 				p.zero(f)
 				p.touch(f, r)
 				return f, nil
@@ -682,10 +696,19 @@ func (p *Pager) zero(f uint32) {
 // pins the frame, copies the page into the slot's buffer, releases the latch,
 // calls [WALGate.EnsureDurable] with the copy's page LSN, sets the checksum on
 // the copy (a stable image, PostgreSQL PageSetChecksumCopy, bufpage.c:1509)
-// and writes it; it then clears DIRTY only if no exclusive latch was taken
+// unless it is all zero, and writes it; it then clears DIRTY only if no exclusive latch was taken
 // since the copy ([FrameTable.CleanIfUnchanged]). No latch is held across the
 // WAL force or the write, and no I/O slot is held while it waits for the
 // latch.
+//
+// A page that [Pager.NewPage] zeroed and its caller released unlogged (a
+// cancelled allocation) has page LSN 0, but writing it destroys the page's
+// earlier content on disk. The WAL is therefore made durable up to the LSN of
+// that content as well: it then holds the page's image and changes since the
+// redo point, or the record that unlinked it, so recovery never finds a page
+// of zeros where its tree or chain still names it (rmp #3950; MariaDB 11.4.4
+// buf_page_t::flush forces the log up to the page LSN before it drops a freed
+// page, buf0flu.cc:745-760).
 //
 // Concurrent write-backs of one frame (an evictor worker, the checkpoint, a
 // bulk-write ring) are ordered (rmp #3729): each copy draws a ticket under
@@ -742,6 +765,7 @@ func (p *Pager) writeBack(ctx context.Context, f uint32, wait bool) error {
 	v := p.frames.VersionOf(f)
 	words := p.scratch.Words(slot)
 	p.arena.CopyWords(f, 0, words)
+	lsn := max(words[0], p.wb[f].discarded)
 	if pinned {
 		p.frames.SharedRelease(f)
 		defer p.frames.Unpin(f)
@@ -749,11 +773,13 @@ func (p *Pager) writeBack(ctx context.Context, f uint32, wait bool) error {
 		defer p.frames.SharedRelease(f)
 	}
 
-	if err := p.wal.EnsureDurable(words[0]); err != nil {
+	if err := p.wal.EnsureDurable(lsn); err != nil {
 		return p.fail(fmt.Errorf("WAL before %s page %d: %w", k, page, err))
 	}
 	img := (*[pagefile.PageSize]byte)(p.scratch.Frame(slot))
-	pagefile.SetCRC(img, page, k)
+	if !pagefile.IsZeroPage(img) { // an empty page carries no checksum (§1.8)
+		pagefile.SetCRC(img, page, k)
+	}
 	wrote, err := p.writeOrdered(f, ticket, file, img, k, page)
 	if err != nil || !wrote {
 		return err

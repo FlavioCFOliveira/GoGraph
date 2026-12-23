@@ -120,6 +120,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A scan of an index or of the relationships of a dense node could skip entries without an error. A page
+  that a merge removed from the tree was reused under a reader that had started just before the merge, when
+  no other reader was active (rmp #3949).
+- A crash could lose the entries of a B+tree page, and the store then stopped with "page corrupt". A page
+  that a cancelled page allocation had cleared was written to its file before the WAL held the last change
+  of its earlier content. Reading such a page again also stopped a running store (rmp #3950).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
   could report a valid page as corrupt ("run does not belong to the record that references it") or return
   the rolled-back values, and a write could then commit them. Purge could free a large property value, or

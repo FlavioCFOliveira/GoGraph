@@ -486,7 +486,8 @@ Hence: durable before acknowledged, and durable before visible.
 ### 11.4 WAL before data, and limits
 
 - `pagecache.Pager.WriteBack` calls `WALGate.EnsureDurable(page LSN)` before
-  `WriteAt`; a failure fail-stops the pager (`store/pagecache/pager.go`).
+  `WriteAt`, with the LSN of the replaced content for a page that a cancelled
+  allocation zeroed (rmp #3950); a failure fail-stops the pager (`store/pagecache/pager.go`).
   Uncommitted pages may be written back (steal, D1a); their undo is
   WAL-logged, so recovery can undo them.
 - A COMMIT record larger than half of the WAL buffer is refused before
