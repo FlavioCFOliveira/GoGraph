@@ -58,6 +58,11 @@ func TestScope_Evaluator(t *testing.T) {
 		{"WITH, WHERE after LIMIT", "MATCH (a) WITH a.i AS x ORDER BY x LIMIT 1 WHERE x = 2 RETURN x", "{}", three},
 		{"Return2 [14]", "MATCH ()-[r]->() DELETE r RETURN type(r) AS t", "{\"R\"; \"R\"}", three},
 		{"rmp #3913, writes to a deleted node", "MATCH (a:B) DETACH DELETE a SET a.k = 9 SET a:A REMOVE a.k SET a = {k: 1} WITH 1 AS o MATCH (n) RETURN n.i AS i", "{0; 2}", three},
+		{"rmp #3920, null and lists", "UNWIND [null, {foo: 7}] AS m RETURN m.foo - 2 AS a, m.foo + [1] AS b", "{null | null; 5 | [7, 1]}", three},
+		{"rmp #3920, durations", "UNWIND [duration('P2D')] AS d RETURN d * 3 AS a, d / 2 AS b, d + d AS c", "{Duration:P6D | Duration:P1D | Duration:P4D}", three},
+		{"rmp #3919", "UNWIND [duration('P1D'), null, duration('P3D')] AS d RETURN sum(d) AS a, avg(d) AS b", "{Duration:P4D | Duration:P2D}", three},
+		{"rmp #3919, one value", "UNWIND [3] AS d RETURN stDev(d) AS a", "{f:0}", three},
+		{"rmp #3921", "UNWIND ['2020-366'] AS d RETURN date(d) AS a", "{Date:2020-12-31}", three},
 		{"docs/cypher.md, DELETE", "MATCH (a:B) DETACH DELETE a RETURN id(a) AS x", "{2}", three},
 		{"Quantifier, null", "WITH [1, null] AS l RETURN any(x IN l WHERE x = 1) AS a, all(x IN l WHERE x = 1) AS b, none(x IN l WHERE x = 2) AS c, single(x IN l WHERE x = 1) AS d", "{true | null | null | null}", three},
 	} {
@@ -105,12 +110,56 @@ func TestScope_Evaluator(t *testing.T) {
 		}
 	}
 
+	for _, l := range typedValues {
+		if _, err := parseScopeExpr(l); err != nil {
+			t.Errorf("%s: %v", l, err)
+		}
+	}
+	for _, c := range []struct {
+		text string
+		want error
+	}{
+		{"UNWIND [1, 'a'] AS s RETURN 1 / s AS n", errScopeFails}, // rmp #3920
+		{"UNWIND [1, {foo: 2}] AS s RETURN s.foo AS n", errScopeFails},
+		{"UNWIND ['a', 'b'] AS s WITH s WHERE s =~ '(' RETURN 1 AS n", errScopeFails},
+		{"UNWIND ['a', 1] AS s RETURN sum(s) AS n", errScopeFails},            // rmp #3919
+		{"UNWIND ['99:99'] AS s RETURN localtime(s) AS n", errScopeFails},     // rmp #3921
+		{"UNWIND [2, 0] AS s RETURN s ORDER BY 1 / s LIMIT 1", errScopeFails}, // rmp #3916
+		{"UNWIND [2, 0] AS s RETURN s ORDER BY 1 / s LIMIT 0", errScopeFails}, // the key of every row is read
+		{"UNWIND [2, 0] AS s WITH 1 / s AS y RETURN 1 AS n", ErrUnsupported},  // nothing uses y
+		{"UNWIND [2, 0] AS s WITH 1 / s AS y WITH y AS z RETURN 1 AS n", ErrUnsupported},
+		{"UNWIND [2, 0] AS s WITH 1 / s AS y RETURN count(y) AS n", errScopeFails},
+		{"UNWIND [2, 0] AS s WITH s, 1 / s AS y WHERE s = 2 RETURN y", ErrUnsupported}, // the row may be dropped first
+		{"UNWIND [2, 0] AS s RETURN coalesce(1, 1 / s) AS n", ErrUnsupported},
+		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY 3 SKIP 1", ErrUnsupported}, // the row that fails is dropped
+		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY n IS NULL SKIP 1", errScopeFails},
+	} {
+		q, err := ParseScope(c.text)
+		if err != nil {
+			t.Errorf("%s: %v", c.text, err)
+			continue
+		}
+		if _, err := q.Eval(three); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", q, err, c.want)
+		}
+	}
 	open, err := ParseScope("MATCH (a:B) DETACH DELETE a WITH a WHERE a:A CREATE (a)-[:R]->() RETURN 1 AS n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := open.Eval(three); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("%s: %v, want %v", open, err, ErrUnsupported)
+	}
+	for n := 1; n < 30; n++ {
+		for order := range rowOrders + moreOrders {
+			seen := map[int]bool{}
+			for i := range n {
+				seen[rowAt(i, n, order)] = true
+			}
+			if len(seen) != n {
+				t.Fatalf("order %d visits %d of %d rows", order, len(seen), n)
+			}
+		}
 	}
 	// The two relationships that the one row matches give the node different values.
 	order, err := ParseScope("MATCH (a:B) MERGE ()-[r:R]->() ON MATCH SET a += r RETURN 1 AS n")

@@ -198,7 +198,7 @@ func TestProductFilters_SameRowsInOrder(t *testing.T) {
 }
 
 // TestProductFilters_Errors requires a statement to fail, or not, exactly as the
-// left-to-right evaluation above the product decides.
+// evaluation of the whole predicate above the product decides.
 func TestProductFilters_Errors(t *testing.T) {
 	env := testfw.Begin(t)
 	eng := productEngine(t, env.Rand(), 9, cypher.EngineOptions{})
@@ -207,7 +207,8 @@ func TestProductFilters_Errors(t *testing.T) {
 		fails bool
 	}{
 		{"id(a) = -1 AND 1 / 0 = 1", false}, // false stops the AND
-		{"1 / 0 = 1 AND id(a) = -1", true},
+		{"1 / 0 = 1 AND id(a) = -1", false}, // on either side (rmp #3920)
+		{"1 / 0 = 1 AND id(a) >= 0", true},
 		{"a.missing = 1 AND 1 / 0 = 1", true}, // null does not
 		{"id(b) = -1 AND a.k = 1 AND 1 / 0 = 1", false},
 	} {

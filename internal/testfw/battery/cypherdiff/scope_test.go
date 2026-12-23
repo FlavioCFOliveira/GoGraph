@@ -6,8 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
+	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,7 +46,7 @@ const (
 // scopeShapes are the shapes a run must draw, each in shapeMin statements
 // (rmp #3856). "@subquery" marks a shape inside EXISTS, COUNT or CALL.
 var scopeShapes = []string{
-	"reads-deleted", "call-unit", "call-writes", "call-writes-reused-name", "foreach-create", "foreach-merge", "merge-on-map", "merge-node-copies-relationship", "merge-relationship-map-null", "foreach-merge-and-write",
+	"typed-op", "typed-property", "typed-aggregate", "temporal", "regex", "reads-deleted", "call-unit", "call-writes", "call-writes-reused-name", "foreach-create", "foreach-merge", "merge-on-map", "merge-node-copies-relationship", "merge-relationship-map-null", "foreach-merge-and-write",
 	"create-paths", "merge-undirected", "remove-label", "set-add-map", "set-from-entity", "set-label", "set-map",
 	"three-updates", "union-order-by",
 	"create", "delete", "match-after-create", "match-after-delete", "match-after-merge", "match-after-remove",
@@ -69,6 +74,8 @@ type scopeTarget struct {
 	eng   *cypher.Engine
 	graph *cyphergen.ScopeGraph
 	limit time.Duration
+	// compared, skipped and failed count statements.
+	compared, skipped, failed int
 }
 
 func newScopeTarget(t *testing.T, g *cyphergen.ScopeGraph) *scopeTarget {
@@ -119,7 +126,7 @@ func (s *scopeTarget) RunScope(q *cyphergen.ScopeQuery) (cols []string, rows [][
 			err = fmt.Errorf(noAnswer+"%s: %w", s.limit, errors.Join(err, ctx.Err()))
 			// What the statement created and rolled back slows down every later scan.
 			fresh := newScopeTarget(s.t, s.graph)
-			fresh.limit = s.limit
+			fresh.limit, fresh.compared, fresh.skipped, fresh.failed = s.limit, s.compared, s.skipped, s.failed
 			*s = *fresh
 		}
 	}()
@@ -211,17 +218,23 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 	t.Helper()
 	shapes = map[string]int{}
 	reported := map[string]bool{}
-	compared, skipped := 0, 0
+	compared, skipped, drawnAll := 0, 0, 0
 	for range n {
 		q := gen()
+		if q == nil { // the time is over
+			break
+		}
+		drawnAll++
 		drawn := false
 		for _, s := range targets {
 			fail, skip := cyphergen.CompareScope(q, s.graph, s)
 			if skip {
 				skipped++
+				s.skipped++
 				continue
 			}
 			compared++
+			s.compared++
 			if !drawn {
 				drawn = true
 				for _, shape := range q.Shapes() {
@@ -231,6 +244,7 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 			if fail == nil {
 				continue
 			}
+			s.failed++
 			s.limit = shrinkTime
 			tries := shrinkLimit
 			if strings.HasPrefix(fail.Got, noAnswer) {
@@ -269,8 +283,8 @@ func runScope(t *testing.T, targets []*scopeTarget, n int, gen func() *cyphergen
 		}
 	}
 	t.Logf("%d comparisons, %d skipped, %d families of failures", compared, skipped, len(reported))
-	if compared < n/4 { // about half of the pairs of writes depend on the order of the rows
-		t.Errorf("%d comparisons for %d statements: the evaluator refuses too much", compared, n)
+	if compared < drawnAll/4 { // about half of the pairs of writes depend on the order of the rows
+		t.Errorf("%d comparisons for %d statements: the evaluator refuses too much", compared, drawnAll)
 	}
 	return shapes
 }
@@ -594,6 +608,243 @@ func TestScopeDuel_CrossedDeleted(t *testing.T) {
 		}
 		runCrossed(t, target, queries)
 	}
+}
+
+// errorCase is a statement whose expression refuses one of the values it is given.
+type errorCase struct{ form, at, text string }
+
+// crossedErrors puts each expression that can fail in each place that evaluates it
+// (rmp #3916, #3919, #3920, #3921). The value that fails comes first, last or among
+// others, and some lists hold no such value.
+func crossedErrors() []errorCase {
+	forms := []struct{ form, x, lists string }{ // the lists are parted by ;
+		{"mixed arithmetic", "a - 1", "[1, 'a'];['a', 1];[true, 2];[[1], 2];[{foo: 2}, 2];[duration('P1D')];[3, null]"},
+		{"mixed arithmetic", "2 * a", "[1, 'a'];[true, 2];[{foo: 2}];[date('2020-02-29'), 1];[duration('P1D'), 3]"},
+		{"mixed arithmetic", "a / 2", "[4, 'a'];[[1], 4];[duration('P2D'), 4];[{foo: 2}, 1.5]"},
+		{"mixed arithmetic", "a % 2", "[4, 'a'];[duration('P2D'), 4];[true]"},
+		{"mixed arithmetic", "a ^ 2", "[4, 'a'];[duration('P2D'), 4];[false, 1]"},
+		{"mixed arithmetic", "a + 1", "[true, 1];[{foo: 2}, 1];[duration('P1D'), 1];['a', 1.5, [2], 3]"},
+		{"string + value", "'a' + a", "[1, 1.5, 'b', null];[true];[{foo: 2}, 1];[duration('P1D'), date('2020-02-29')]"},
+		{"division by zero", "6 / a", "[1, 0];[0, 1];[2, 3]"},
+		{"division by zero", "6 % a", "[1, 0];[0];[4]"},
+		{"unary minus", "-a", "[1, 'a'];[true, 1];[1.5, null];[[1]];[{foo: 2}, 3]"},
+		{"property", "a.foo", "[{foo: 2}, 1];[1.5, {foo: 2}];[{foo: 2}, true];['a', {foo: 3}];[{foo: 2}, null, {foo: 4}];[[1], 2]"},
+		{"pattern", "a =~ '('", "['a', 'b'];['q', null]"},
+		{"pattern", "'a' =~ a", "['a', '('];[2, 'a'];['a.*', 'b'];[true];[null, 'a']"},
+		{"pattern", "a =~ 'a.*'", "['a', 1];['ab', 'q', null];[true, 'a']"},
+		{"date", "date(a)", "['2020-02-29', '2019-02-29'];['2020-13-01'];['q'];['2019-366', null];['2020-366', '2020-W53-1'];['2019-W53-1'];[1, '2020-02']"},
+		{"localtime", "localtime(a)", "['12:30', '99:99'];['24:00'];['23:59:60'];['12:60', '1230'];['q'];['12:30:15.123', null]"},
+		{"time", "time(a)", "['12:00Z', '25:00Z'];['12:00+19:00'];['12:00+01:60'];['q'];['12:00+01:00', '12:00+18:00']"},
+		{"localdatetime", "localdatetime(a)", "['2020-02-29T10:00', '2019-02-29T10:00'];['2020-01-01T24:00'];['q'];['2020-366T10:00', null]"},
+		{"datetime", "datetime(a)", "['2020-01-01T12:00Z', '2020-01-01T25:00Z'];['2020-01-01T12:00+19:00'];['q'];['2020-01-01T12:00+01:00']"},
+		{"duration", "duration(a)", "['P1D', 'P'];['PT', 'P2D'];['P1DT'];['q'];['1D'];['P1W', null]"},
+	}
+	places := []struct{ at, text string }{ // $X is the expression, $I the same over x, $C a condition that reads it
+		{"RETURN", "RETURN $X AS n"},
+		{"RETURN", "RETURN DISTINCT $X AS n"},
+		{"RETURN", "RETURN [$X] AS n"},
+		{"RETURN", "RETURN $X AS n, a AS b"},
+		{"RETURN", "RETURN $X AS n, count(*) AS c"},
+		{"RETURN", "RETURN $C AS n"},
+		{"WITH", "WITH $X AS y RETURN y"},
+		{"WITH", "WITH $X AS y WITH y AS z RETURN z"},
+		{"WITH", "WITH DISTINCT $X AS y RETURN 1 AS n"},
+		{"WITH", "WITH $X AS y RETURN count(y) AS n"},
+		{"WITH", "WITH $X AS y, count(*) AS c RETURN c"},
+		{"WITH", "WITH $X AS y MATCH (n) RETURN y, n"},
+		{"WHERE", "WITH a WHERE $C RETURN count(*) AS n"},
+		{"WHERE", "WITH a WHERE NOT $C RETURN 1 AS n"},
+		{"WHERE", "WITH a WHERE $C OR 1 = 2 RETURN 1 AS n"},
+		{"WHERE", "MATCH (n) WHERE $C RETURN count(*) AS n"},
+		{"WHERE", "OPTIONAL MATCH (n:A) WHERE $C RETURN count(n) AS c"},
+		{"sort key", "RETURN 1 AS n ORDER BY $C"},
+		{"sort key", "RETURN 1 AS n ORDER BY $C LIMIT 1"},
+		{"sort key", "RETURN 1 AS n ORDER BY $C LIMIT 0"},
+		{"sort key", "RETURN 1 AS n ORDER BY 1, $C DESC"},
+		{"sort key", "RETURN 1 AS n ORDER BY $C SKIP 5"},
+		{"sort key", "WITH a ORDER BY $C RETURN count(*) AS n"},
+		{"sort key", "WITH a ORDER BY $C WHERE 1 = 1 RETURN count(*) AS n"},
+		{"sort key", "WITH $X AS y RETURN 1 AS n ORDER BY y"},
+		{"sort key", "RETURN count(*) AS n, $C AS c ORDER BY c"},
+		{"aggregate", "RETURN count($X) AS n"},
+		{"aggregate", "RETURN collect($X) AS n"},
+		{"aggregate", "RETURN count(DISTINCT $X) AS n"},
+		{"aggregate", "WITH 1 AS one, a RETURN one, count($X) AS n"},
+		{"UNWIND", "UNWIND [$X] AS y RETURN y"},
+		{"UNWIND", "UNWIND [$X, $X] AS y RETURN count(y) AS n"},
+		{"list", "RETURN [x IN [a, a] | $I] AS n"},
+		{"list", "RETURN [x IN [1] WHERE $C | x] AS n"},
+		{"subquery", "RETURN COUNT { MATCH (n) WHERE $C } AS n"},
+		{"subquery", "CALL { WITH a RETURN $X AS y } RETURN y"},
+		{"subquery", "CALL { WITH a WITH $X AS y RETURN y AS z } RETURN z"},
+		{"subquery", "CALL { WITH a MATCH (m) WHERE $C RETURN count(*) AS y } RETURN y"},
+		{"subquery", "CALL { WITH a RETURN count($X) AS y } RETURN y"},
+		{"subquery", "CALL { WITH a RETURN 1 AS y ORDER BY $C } RETURN y"},
+		{"write", "FOREACH (e IN [$X] | CREATE (:B {k: 1})) RETURN 1 AS n"},
+		{"write", "FOREACH (e IN [y IN [1] WHERE $C | y] | CREATE (:B {k: e})) RETURN 1 AS n"},
+		{"write", "MATCH (n:B) SET n.w = size([$X]) RETURN 1 AS n"},
+		{"write", "WITH a WHERE $C CREATE (:B {k: 9}) RETURN 1 AS n"},
+		{"write", "CREATE (:B {k: 9}) RETURN $X AS n"},
+	}
+	var out []errorCase
+	add := func(form, list, at, text string) {
+		out = append(out, errorCase{form, at, "UNWIND " + list + " AS a " + text})
+	}
+	for _, f := range forms {
+		cond := "(" + f.x + ") IS NULL"
+		if f.form == "pattern" {
+			cond = "(" + f.x + ")"
+		}
+		inner := regexp.MustCompile(`\ba\b`).ReplaceAllString(f.x, "x")
+		inner = strings.ReplaceAll(strings.ReplaceAll(inner, "'x'", "'a'"), "'x.*'", "'a.*'")
+		for _, list := range strings.Split(f.lists, ";") {
+			for _, p := range places {
+				text := strings.NewReplacer("$X", f.x, "$I", inner, "$C", cond).Replace(p.text)
+				add(f.form, list, p.at, text)
+			}
+		}
+	}
+	lists := []string{
+		"[1, 'a']", "['a']", "[true, 2]", "[[1], 2]", "[{foo: 2}, null]", "[date('2020-02-29'), 1]", "[duration('P1D'), 1]", "[1.5, duration('P1D')]",
+		"[duration('P1D'), duration('P1D')]", "[duration('P1D'), null, duration('P3D')]", "[1, 2, 3]", "[1.5, 2, null]", "[4]", "[2, 2]", "[1, null]",
+	}
+	for _, agg := range []string{"sum(a)", "avg(a)", "sum(DISTINCT a)", "avg(DISTINCT a)", "stDev(a)", "stDevP(a)", "percentileCont(a, 0.5)", "percentileDisc(a, 0.5)"} {
+		for _, list := range lists {
+			for _, text := range []string{
+				"RETURN F AS n", "RETURN F AS n, count(*) AS c", "WITH F AS s RETURN s", "WITH 1 AS g, a RETURN g, F AS n", "MATCH (n) RETURN F AS s", "MATCH (n:A) RETURN n, F AS s",
+				"WITH F AS s WHERE s IS NOT NULL RETURN s", "RETURN F AS n ORDER BY 1 LIMIT 1", "RETURN count(*) AS c, F AS n ORDER BY c", "CALL { WITH a RETURN F AS s } RETURN s",
+				"WITH a ORDER BY a IS NULL RETURN F AS n", "WITH a, count(*) AS c RETURN c, F AS n", "WITH F AS s MATCH (n) RETURN s, n",
+			} {
+				add(strings.SplitN(strings.SplitN(agg, "(", 2)[0], " ", 2)[0]+"()", list, "aggregate", strings.ReplaceAll(text, "F", agg))
+			}
+		}
+	}
+	return out
+}
+
+// TestScopeDuel_CrossedErrors gives expressions, sort keys and aggregates values that
+// they refuse, in every place that evaluates them.
+func TestScopeDuel_CrossedErrors(t *testing.T) {
+	env := testfw.Begin(t)
+	target := newScopeTarget(t, cyphergen.ScopeGraphs(env.Rand())[0])
+	cases := crossedErrors()
+	soak := testfw.Layer() >= testfw.Soak
+	if !soak {
+		env.Rand().Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] })
+		cases = cases[:200]
+	}
+	judged := map[string]int{}
+	queries := make([]*cyphergen.ScopeQuery, 0, len(cases))
+	for _, c := range cases {
+		judged[c.form] += 0
+		judged["in "+c.at] += 0
+		q, err := cyphergen.ParseScope(c.text)
+		if err != nil {
+			continue
+		}
+		queries = append(queries, q)
+		if q.Judged(target.graph) {
+			judged[c.form]++
+			judged["in "+c.at]++
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(judged)) {
+		t.Logf("%6d %s", judged[k], k)
+		if soak && judged[k] == 0 {
+			t.Errorf("no statement is judged: %s", k)
+		}
+	}
+	runCrossed(t, target, queries)
+}
+
+// campaignPart is the number of random statements that a worker gives to an engine.
+const campaignPart = 4000
+
+// campaignEnv holds the time that TestScopeDuel_Campaign runs for.
+const campaignEnv = "GOGRAPH_SCOPE_CAMPAIGN"
+
+// TestScopeDuel_Campaign runs the crossed statements, for half of the time in
+// GOGRAPH_SCOPE_CAMPAIGN at most, and then random ones until it is over, on every core,
+// and prints one line of counts.
+// It needs the test binary alone: see scripts/testfw-scope-campaign.sh.
+func TestScopeDuel_Campaign(t *testing.T) {
+	text := os.Getenv(campaignEnv)
+	if text == "" {
+		t.Skipf("set %s to a time, such as 30m", campaignEnv)
+	}
+	limit, err := time.ParseDuration(text)
+	if err != nil || limit <= 0 {
+		t.Fatalf("%s=%q is not a time", campaignEnv, text)
+	}
+	env := testfw.Begin(t)
+	began := time.Now()
+	crossed := map[string][]string{"writes": crossedWrites(), "pairs": crossedPairsOfWrites(), "renames": crossedRenames(), "subqueries": crossedSubqueryWith(), "scopes": crossedStatements()}
+	for _, c := range crossedDeleted() {
+		crossed["deleted"] = append(crossed["deleted"], c.text)
+	}
+	for _, c := range crossedErrors() {
+		crossed["errors"] = append(crossed["errors"], c.text)
+	}
+	kinds := slices.Sorted(maps.Keys(crossed))
+	type tally struct{ compared, skipped, failed int }
+	var mu sync.Mutex
+	total := map[string]tally{}
+	count := func(kind string, targets []*scopeTarget) {
+		mu.Lock()
+		defer mu.Unlock()
+		sum := total[kind]
+		for _, s := range targets {
+			sum.compared, sum.skipped, sum.failed = sum.compared+s.compared, sum.skipped+s.skipped, sum.failed+s.failed
+			s.compared, s.skipped, s.failed = 0, 0, 0
+		}
+		total[kind] = sum
+	}
+	workers := runtime.GOMAXPROCS(0)
+	t.Run("workers", func(t *testing.T) {
+		for w := range workers {
+			r := rand.New(rand.NewPCG(env.Rand().Uint64(), env.Rand().Uint64())) //nolint:gosec // G404: a reproducible workload
+			t.Run(strconv.Itoa(w), func(t *testing.T) {
+				t.Parallel()
+				for _, kind := range kinds {
+					t.Run(kind, func(t *testing.T) {
+						i := w - workers
+						pair := []*scopeTarget{newScopeTarget(t, cyphergen.ScopeGraphs(r)[0]), newScopeTarget(t, cyphergen.ScopeMultigraph())}
+						runScope(t, pair, len(crossed[kind]), func() *cyphergen.ScopeQuery {
+							for i += workers; i < len(crossed[kind]) && time.Since(began) < limit/2; i += workers {
+								if q, err := cyphergen.ParseScope(crossed[kind][i]); err == nil {
+									return q
+								}
+							}
+							return nil
+						})
+						count(kind, pair)
+					})
+				}
+				for part := 0; time.Since(began) < limit; part++ {
+					// New engines from time to time: a store keeps the space of what was
+					// rolled back.
+					t.Run(fmt.Sprintf("random%d", part), func(t *testing.T) {
+						targets := append(newScopeTargets(t, r), newScopeTarget(t, cyphergen.ScopeMultigraph()))
+						runScope(t, targets, campaignPart, func() *cyphergen.ScopeQuery {
+							if time.Since(began) >= limit {
+								return nil
+							}
+							return cyphergen.GenScope(r, 1+r.IntN(5))
+						})
+						count("random", targets)
+					})
+				}
+			})
+		}
+	})
+	var all tally
+	line := ""
+	for _, kind := range slices.Sorted(maps.Keys(total)) {
+		n := total[kind]
+		all.compared, all.skipped, all.failed = all.compared+n.compared, all.skipped+n.skipped, all.failed+n.failed
+		line += fmt.Sprintf(" %s=%d", kind, n.compared)
+	}
+	fmt.Printf("SCOPE-CAMPAIGN compared=%d failed=%d skipped=%d%s workers=%d seconds=%d\n", all.compared, all.failed, all.skipped, line, workers, int(time.Since(began).Seconds()))
 }
 
 // crossedRenames gives entities the names that others had, of the same kind or not,

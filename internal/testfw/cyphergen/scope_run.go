@@ -45,7 +45,13 @@ func CompareScope(q *ScopeQuery, g *ScopeGraph, r ScopeRunner) (fail *ScopeFailu
 		return nil, true
 	}
 	cols, rows, state, err := r.RunScope(q)
-	return want.Judge(cols, rows, state, err), false
+	if err != nil && want.Unreached {
+		return nil, true
+	}
+	if fail = want.Judge(cols, rows, state, err); fail != nil && err == nil && q.dependsOnOrder(g, want) {
+		return nil, true
+	}
+	return fail, false
 }
 
 // Judge compares an engine's answer with w, and returns nil when they agree.

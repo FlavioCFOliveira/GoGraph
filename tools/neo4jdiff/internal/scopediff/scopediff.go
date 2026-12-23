@@ -156,8 +156,31 @@ func fromNeo(v any) any {
 			out[i] = fromNeo(e)
 		}
 		return out
+	case neo4j.Duration:
+		if x.Months == 0 && x.Seconds == 0 && x.Nanos == 0 { // the scope profile has whole days
+			return cyphergen.Other{Kind: "Duration", Text: fmt.Sprintf("P%dD", x.Days)}
+		}
+		return cyphergen.Other{Kind: "Duration", Text: x.String()}
+	case neo4j.Date:
+		return cyphergen.Other{Kind: "Date", Text: x.String()}
+	case neo4j.LocalTime:
+		return cyphergen.Other{Kind: "LocalTime", Text: clock(x.Time(), "")}
+	case neo4j.OffsetTime:
+		return cyphergen.Other{Kind: "Time", Text: clock(x.Time(), "Z07:00")}
+	case neo4j.LocalDateTime:
+		return cyphergen.Other{Kind: "LocalDateTime", Text: x.Time().Format("2006-01-02T") + clock(x.Time(), "")}
+	case time.Time:
+		return cyphergen.Other{Kind: "DateTime", Text: x.Format("2006-01-02T") + clock(x, "Z07:00")}
 	}
 	return v
+}
+
+// clock writes a time as GoGraph does: without seconds that are zero.
+func clock(t time.Time, zone string) string {
+	if t.Second() == 0 && t.Nanosecond() == 0 {
+		return t.Format("15:04" + zone)
+	}
+	return t.Format("15:04:05.999999999" + zone)
 }
 
 // tx runs f in a transaction, which it commits or rolls back.

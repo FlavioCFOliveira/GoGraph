@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -313,6 +314,18 @@ func (p *scopeParser) expr(x ast.Expression) scopeExpr {
 		return xInt(x.Value)
 	case *ast.NullLiteral:
 		return xNull{}
+	case *ast.StringLiteral:
+		return strLit(x.Value)
+	case *ast.FloatLiteral:
+		return xLit{text: strconv.FormatFloat(x.Value, 'f', -1, 64), v: x.Value}
+	case *ast.BoolLiteral:
+		return xLit{text: strconv.FormatBool(x.Value), v: x.Value}
+	case *ast.MapLiteral:
+		if len(x.Keys) == 1 {
+			if v, ok := x.Values[0].(*ast.IntLiteral); ok {
+				return xLit{text: "{" + x.Keys[0] + ": " + strconv.FormatInt(v.Value, 10) + "}", v: map[string]any{x.Keys[0]: v.Value}}
+			}
+		}
 	case *ast.Variable:
 		return xVar(x.Name)
 	case *ast.Property:
@@ -329,6 +342,8 @@ func (p *scopeParser) expr(x ast.Expression) scopeExpr {
 		switch x.Operator {
 		case "NOT":
 			return &xNot{x: p.expr(x.Operand)}
+		case "-":
+			return &xNeg{x: p.expr(x.Operand)}
 		case "IS NULL", "IS NOT NULL":
 			return &xIsNull{x: p.expr(x.Operand), not: x.Operator == "IS NOT NULL"}
 		}
@@ -380,7 +395,7 @@ func (p *scopeParser) function(x *ast.FunctionInvocation) scopeExpr {
 		if c, ok := x.Args[0].(*ast.ListComprehension); ok {
 			return &xQuant{kind: name, v: c.Variable, src: p.expr(c.Source), where: p.opt(c.Predicate)}
 		}
-	case "count", "sum", "min", "max", "collect":
+	case "count", "sum", "min", "max", "collect", "avg", "stdev", "stdevp", "percentilecont", "percentiledisc":
 		a := &xAgg{name: name, distinct: x.Distinct}
 		if !x.CountStar {
 			a.arg = p.expr(x.Args[0])
@@ -388,4 +403,26 @@ func (p *scopeParser) function(x *ast.FunctionInvocation) scopeExpr {
 		return a
 	}
 	return &xFn{name: name, args: p.exprs(x.Args)}
+}
+
+// parseScopeExpr reads one expression of the profile.
+func parseScopeExpr(text string) (scopeExpr, error) {
+	tree, err := parser.Parse("UNWIND " + text + " AS x RETURN x")
+	if err != nil {
+		return nil, err
+	}
+	p := &scopeParser{}
+	q, ok := tree.(*ast.SingleQuery)
+	if !ok {
+		return nil, errScopeIll
+	}
+	cs := p.query(q)
+	if p.err != nil {
+		return nil, p.err
+	}
+	u, ok := cs[0].(*cUnwind)
+	if !ok {
+		return nil, errScopeIll
+	}
+	return u.x, nil
 }

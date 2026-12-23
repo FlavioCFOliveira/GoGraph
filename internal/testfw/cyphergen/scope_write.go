@@ -343,6 +343,13 @@ const rowOrders = 4
 // rowAt returns the row that comes i-th of n: as given, reversed, rotated by half,
 // or the odd ones first.
 func rowAt(i, n, order int) int {
+	if order >= rowOrders { // one of many: a step that is prime to n visits every row
+		step := 2*order + 1
+		for gcd(step, n) != 1 {
+			step++
+		}
+		return (i*step + order) % n
+	}
 	switch order {
 	case 1:
 		return n - 1 - i
@@ -1149,4 +1156,30 @@ func (q *ScopeQuery) reductions() []*ScopeQuery {
 		}
 	}
 	return out
+}
+
+func gcd(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// moreOrders is the number of row orders tried once an engine has given another answer
+// to a statement that writes.
+const moreOrders = 16
+
+// dependsOnOrder reports whether another order of the rows than those of Eval gives
+// another answer than want.
+func (q *ScopeQuery) dependsOnOrder(g *ScopeGraph, want *ScopeResult) bool {
+	if !q.Writes() || len(q.union) > 0 {
+		return false
+	}
+	for order := rowOrders; order < rowOrders+moreOrders; order++ {
+		other, err := q.evalOrder(g, order)
+		if err != nil || want.Judge(other.Rows.Columns, other.Rows.Data, other.Final, nil) != nil {
+			return true
+		}
+	}
+	return false
 }

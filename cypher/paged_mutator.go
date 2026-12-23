@@ -1395,6 +1395,10 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	ps := a.storageProps(props)
 	id, err := a.tx.CreateRel(a.ctx, s, d, relType, w, ps)
 	clear(ps)
+	if errors.Is(err, paged.ErrNodeNotFound) {
+		// The row was bound to the node, so this statement deleted it (rmp #3926).
+		return 0, 0, 0, fmt.Errorf("%w: %w", &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot create a relationship at a deleted node"}, err)
+	}
 	if err != nil {
 		return 0, 0, 0, exec.FromPagedConstraintError(err, a.names())
 	}

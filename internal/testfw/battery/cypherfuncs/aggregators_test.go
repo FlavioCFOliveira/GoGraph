@@ -25,19 +25,23 @@ type aggOutcome struct {
 }
 
 // genGroup draws one group: empty, all-null, numbers with the integer
-// extremes and NaN, or mixed kinds.
-func genGroup(r *rand.Rand, numeric bool) []expr.Value {
+// extremes and NaN, durations (only when durations is set: the comparison model of
+// min and max has none), or mixed kinds.
+func genGroup(r *rand.Rand, durations bool) []expr.Value {
 	n := r.IntN(12)
 	if r.IntN(8) == 0 {
 		n = 0
 	}
+	kind := r.IntN(4)
 	out := make([]expr.Value, n)
 	for i := range out {
 		switch {
 		case r.IntN(6) == 0:
 			out[i] = expr.Null
-		case numeric || r.IntN(3) != 0:
+		case kind < 2 || kind == 3 && r.IntN(3) != 0:
 			out[i] = genNumber(r)
+		case durations && (kind == 2 || r.IntN(4) == 0):
+			out[i] = genDuration(r)
 		default:
 			out[i] = genScalar(r)
 		}
@@ -56,6 +60,51 @@ func nums(vals []expr.Value) []expr.Value {
 	return out
 }
 
+// typed gives a naive aggregate over numbers its type rule (rmp #3919): a value that
+// is neither null nor a number is an error, but for a group of durations alone when
+// durations is given.
+func typed(naive, durations func([]expr.Value) aggOutcome) func([]expr.Value) aggOutcome {
+	return func(vals []expr.Value) aggOutcome {
+		numbers, durs, others := len(nums(vals)), 0, 0
+		for _, v := range vals {
+			switch v.(type) {
+			case expr.IntegerValue, expr.FloatValue:
+			case expr.DurationValue:
+				durs++
+			default:
+				if !expr.IsNull(v) {
+					others++
+				}
+			}
+		}
+		switch {
+		case others > 0, durs > 0 && (numbers > 0 || durations == nil):
+			return aggOutcome{err: true}
+		case durs > 0:
+			return durations(vals)
+		}
+		return naive(vals)
+	}
+}
+
+// naiveDurationSum adds the durations of vals component by component. The components
+// genDuration draws are far from the int64 range.
+func naiveDurationSum(vals []expr.Value) (sum expr.DurationValue, n int) {
+	var nanos int64
+	for _, v := range vals {
+		d, ok := v.(expr.DurationValue)
+		if !ok {
+			continue
+		}
+		sum.Months += d.Months
+		sum.Days += d.Days
+		sum.Seconds += d.Seconds
+		nanos += int64(d.Nanos)
+		n++
+	}
+	return expr.NewDuration(sum.Months, sum.Days, sum.Seconds+nanos/1e9, int32(nanos%1e9)), n
+}
+
 func hasNaN(vals []expr.Value) bool {
 	return slices.ContainsFunc(vals, func(v expr.Value) bool {
 		f, ok := v.(expr.FloatValue)
@@ -65,7 +114,7 @@ func hasNaN(vals []expr.Value) bool {
 
 // naiveSum follows the SumAgg contract (cypher/funcs godoc): integers summed
 // exactly until the first float, which promotes the sum; an integer prefix
-// leaving the int64 range fails; nulls and non-numbers are skipped; no input
+// leaving the int64 range fails; nulls are skipped; no input
 // sums to integer 0.
 func naiveSum(vals []expr.Value) aggOutcome {
 	ns := nums(vals)
@@ -168,15 +217,14 @@ func naiveMinMax(vals []expr.Value, isMax bool) aggOutcome {
 }
 
 // naiveStdDev is the two-pass standard deviation of the numeric values:
-// sample (n-1) or population (n), null below 2 (sample) or 1 values.
+// sample (n-1) or population (n), null without a value and 0.0 for one.
 func naiveStdDev(vals []expr.Value, sample bool) aggOutcome {
 	ns := nums(vals)
-	minN := 1
-	if sample {
-		minN = 2
-	}
-	if len(ns) < minN {
+	switch len(ns) {
+	case 0:
 		return aggOutcome{v: expr.Null}
+	case 1:
+		return aggOutcome{v: expr.FloatValue(0)}
 	}
 	for _, v := range ns {
 		if f := toF(v); math.IsNaN(f) || math.Abs(f) > 1e150 {
@@ -262,10 +310,10 @@ func TestAggregators(t *testing.T) {
 	r := env.Rand()
 	p := float64(r.IntN(11)) / 10
 	aggs := []struct {
-		name    string
-		f       funcs.AggregatorFactory
-		naive   func([]expr.Value) aggOutcome
-		numeric bool
+		name      string
+		f         funcs.AggregatorFactory
+		naive     func([]expr.Value) aggOutcome
+		durations bool // draw durations too
 	}{
 		{"count", funcs.NewCountAgg(), func(v []expr.Value) aggOutcome {
 			n := 0
@@ -277,8 +325,14 @@ func TestAggregators(t *testing.T) {
 			return aggOutcome{v: expr.IntegerValue(n)}
 		}, false},
 		{"count(*)", funcs.NewCountStarAgg(), func(v []expr.Value) aggOutcome { return aggOutcome{v: expr.IntegerValue(len(v))} }, false},
-		{"sum", funcs.NewSumAgg(), naiveSum, false},
-		{"avg", funcs.NewAvgAgg(), naiveAvg, false},
+		{"sum", funcs.NewSumAgg(), typed(naiveSum, func(v []expr.Value) aggOutcome {
+			sum, _ := naiveDurationSum(v)
+			return aggOutcome{v: sum}
+		}), true},
+		{"avg", funcs.NewAvgAgg(), typed(naiveAvg, func(v []expr.Value) aggOutcome {
+			sum, n := naiveDurationSum(v)
+			return aggOutcome{v: expr.DivDurationFloat(sum, float64(n))}
+		}), true},
 		{"min", funcs.NewMinAgg(), func(v []expr.Value) aggOutcome { return naiveMinMax(v, false) }, false},
 		{"max", funcs.NewMaxAgg(), func(v []expr.Value) aggOutcome { return naiveMinMax(v, true) }, false},
 		{"collect", funcs.NewCollectAgg(), func(v []expr.Value) aggOutcome {
@@ -290,10 +344,10 @@ func TestAggregators(t *testing.T) {
 			}
 			return aggOutcome{v: out}
 		}, false},
-		{"stDev", funcs.NewStdDevAgg(), func(v []expr.Value) aggOutcome { return naiveStdDev(v, true) }, true},
-		{"stDevP", funcs.NewStdDevPAgg(), func(v []expr.Value) aggOutcome { return naiveStdDev(v, false) }, true},
-		{"percentileCont", funcs.NewPercentileContAgg(p), func(v []expr.Value) aggOutcome { return naivePercentile(v, p, true) }, true},
-		{"percentileDisc", funcs.NewPercentileDiscAgg(p), func(v []expr.Value) aggOutcome { return naivePercentile(v, p, false) }, true},
+		{"stDev", funcs.NewStdDevAgg(), typed(func(v []expr.Value) aggOutcome { return naiveStdDev(v, true) }, nil), true},
+		{"stDevP", funcs.NewStdDevPAgg(), typed(func(v []expr.Value) aggOutcome { return naiveStdDev(v, false) }, nil), true},
+		{"percentileCont", funcs.NewPercentileContAgg(p), typed(func(v []expr.Value) aggOutcome { return naivePercentile(v, p, true) }, nil), true},
+		{"percentileDisc", funcs.NewPercentileDiscAgg(p), typed(func(v []expr.Value) aggOutcome { return naivePercentile(v, p, false) }, nil), true},
 	}
 	groups := testfw.AtLeast(r, 200)
 	// Fixed edge groups, checked first by every aggregator: empty, all null,
@@ -318,15 +372,15 @@ func TestAggregators(t *testing.T) {
 				if i < len(edges) {
 					vals = edges[i]
 				} else {
-					vals = genGroup(r, a.numeric)
+					vals = genGroup(r, a.durations)
 				}
 				want := a.naive(vals)
 				got, err := runAgg(a.f, vals)
 				if want.err {
 					if err == nil {
-						t.Errorf("%s over %s = %s, want an overflow error", a.name, render(expr.ListValue(vals)), render(got))
+						t.Errorf("%s over %s = %s, want an error", a.name, render(expr.ListValue(vals)), render(got))
 					} else if ee := (*expr.EvalError)(nil); !errors.As(err, &ee) {
-						t.Errorf("%s overflow returned %T, want *expr.EvalError", a.name, err)
+						t.Errorf("%s returned %T, want *expr.EvalError", a.name, err)
 					}
 					continue
 				}

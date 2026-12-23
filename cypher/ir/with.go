@@ -56,7 +56,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	}
 	hasAgg := hasAggregate(w.Projection)
 	collapses := hasAgg || w.Projection.Distinct
-	whereAbove := w.Where != nil && filterAboveWith(w, hasAgg)
+	whereAbove := w.Where != nil && (filterAboveWith(w, hasAgg) || t.sortKeyMayFail(w.Projection, child))
 
 	if w.Where != nil && !whereAbove {
 		// When WITH is the first clause (no preceding reading clause) child is
@@ -117,7 +117,7 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 	}
 	if hasAggregate(proj) {
 		agg, items := t.aggregate(rewritten, below)
-		return t.checkSortKeys(NewProjection(items, agg), tail), items, tail, nil
+		return NewProjection(items, agg), items, tail, nil
 	}
 	if len(items) == 0 {
 		items = projectionItems(proj, t.starProjectionVars(below))
@@ -129,58 +129,7 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 		items = appendWherePassthrough(items, where, live)
 	}
 	items, tail = appendOrderByPassthrough(items, tail, live, hoistKeys)
-	return t.checkSortKeys(NewProjection(items, below), tail), items, tail, nil
-}
-
-// checkSortKeys returns plan under an [EntityCheck] of the columns that a pattern in a
-// sort key of proj names. The pattern would refuse a number itself, but a sort key whose
-// evaluation fails sorts as null, and a single row is not sorted at all (rmp #3896).
-func (t *translator) checkSortKeys(plan LogicalPlan, proj *ast.Projection) LogicalPlan {
-	var paths []*ast.PathPattern
-	for _, key := range proj.OrderBy {
-		if key != nil {
-			paths = append(paths, outerPatterns(key.Expr)...)
-		}
-	}
-	return t.checkEntities(plan, paths...)
-}
-
-// outerPatterns returns the path patterns of e whose variables, when bound outside e, are
-// those of the row. Left out are the patterns of a CALL { … }, whose scope is its own, and
-// those that name the variable of a comprehension or a reduce around them.
-func outerPatterns(e ast.Expression) []*ast.PathPattern {
-	locals := make(map[ast.Node][]string)
-	private := make(map[ast.Node]struct{})
-	bind := func(body ast.Expression, names ...string) {
-		for n := range ast.Walk(body) {
-			if pp, ok := n.(*ast.PathPattern); ok {
-				locals[pp] = append(locals[pp], names...)
-			}
-		}
-	}
-	var out []*ast.PathPattern
-	for n := range ast.Walk(e) {
-		switch v := n.(type) {
-		case *ast.CallSubquery:
-			for m := range ast.Walk(v) {
-				private[m] = struct{}{}
-			}
-		case *ast.ListComprehension:
-			bind(v.Predicate, v.Variable)
-			bind(v.Projection, v.Variable)
-		case *ast.ReduceExpr:
-			bind(v.Projection, v.AccVar, v.ElemVar)
-		case *ast.PathPattern:
-			_, skip := private[v]
-			for name := range mentionedNames(v) {
-				skip = skip || slices.Contains(locals[v], name)
-			}
-			if !skip {
-				out = append(out, v)
-			}
-		}
-	}
-	return out
+	return NewProjection(items, below), items, tail, nil
 }
 
 // hoistComprehensions is [translator.projectionsWithComprehensions] for the items of
@@ -250,6 +199,52 @@ func filterAboveWith(w *ast.With, hasAgg bool) bool {
 		if v, ok := n.(*ast.Variable); ok && aliases[v.Name] != nil {
 			return true
 		}
+	}
+	return false
+}
+
+// sortKeyMayFail reports whether evaluating a sort key of proj, over child, may end in an
+// error. The filter of the WITH then stays above the sort: the key is evaluated for every
+// row that reaches the clause, and a filter below would hide the error of a row it drops
+// (rmp #3916).
+func (t *translator) sortKeyMayFail(proj *ast.Projection, child LogicalPlan) bool {
+	if len(proj.OrderBy) == 0 {
+		return false
+	}
+	f := t.facts(child)
+	aliases := projectionAliases(proj)
+	for _, key := range proj.OrderBy {
+		if key == nil {
+			continue
+		}
+		e := key.Expr
+		if v, ok := e.(*ast.Variable); ok && aliases[v.Name] != nil {
+			e = aliases[v.Name]
+		} else if p, ok := e.(*ast.Property); ok {
+			// `WITH n AS m ORDER BY m.k` reads n.
+			if v, ok := p.Receiver.(*ast.Variable); ok && aliases[v.Name] != nil {
+				cp := *p
+				cp.Receiver = aliases[v.Name]
+				e = &cp
+			}
+		}
+		if !neverFails(e, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// neverFails reports whether e is of the forms whose evaluation over a row of f raises no
+// error: a variable, a literal, a parameter, or a property of a variable that holds a node
+// or null, which nothing has deleted.
+func neverFails(e ast.Expression, f *planFacts) bool {
+	switch e := e.(type) {
+	case *ast.Variable, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral, *ast.NullLiteral, *ast.Parameter:
+		return true
+	case *ast.Property:
+		v, ok := e.Receiver.(*ast.Variable)
+		return ok && f.nodes.has(v.Name) && !f.deletes
 	}
 	return false
 }
@@ -1331,15 +1326,10 @@ func appendWherePassthrough(items []ProjectionItem, pred ast.Expression, pre nam
 //
 // # Why ONLY `var.prop`
 //
-// The hoist moves an evaluation from the sort operator into the projection, and
-// the two do not treat failure alike: [exec.sortKeyValue] maps an evaluator
-// error to NULL, whereas a projection item's error fails the query. Restricting
-// the hoist to a property read off a bare variable keeps the change to the shape
-// the defect is about, and every remaining shape keeps the entity passthrough
-// and the behaviour it had. The residual error difference this shape can still
-// produce — a property read on a non-entity, e.g. `UNWIND ['a'] AS s RETURN 1 AS
-// x ORDER BY s.foo` — is neutralised in the physical builder, which gives every
-// Hidden item the same error-to-NULL contract sortKeyValue applies.
+// Restricting the hoist to a property read off a bare variable keeps the change to
+// the shape the defect is about, and every remaining shape keeps the entity
+// passthrough. Where the key is evaluated does not show: an error of it ends the
+// statement in the projection as it does in the sort (rmp #3916).
 //
 // # The conditions
 //

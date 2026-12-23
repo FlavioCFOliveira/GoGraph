@@ -633,7 +633,7 @@ func fnRange(args []expr.Value) (expr.Value, error) {
 		step = int64(args[2].(expr.IntegerValue)) //nolint:forcetypeassert // type-checked above
 	}
 	if step == 0 {
-		return nil, &ArityError{Function: "range", Got: 0, Want: "non-zero step"}
+		return nil, &expr.EvalError{Msg: "ArgumentError: NumberOutOfRange: range() needs a step other than zero"}
 	}
 
 	// Compute the element count overflow-safely and reject ranges that would

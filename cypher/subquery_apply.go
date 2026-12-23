@@ -406,7 +406,8 @@ func (op *subqueryApply) Close() error {
 // correlated node, and a correlated relationship itself ([seedValue]):
 //
 //   - IDENTITY — a pattern element or path variable, the receiver of a property
-//     access or label test, or a name the body binds (alias, UNWIND, FOREACH,
+//     access or label test, a relationship pattern with a property map, or a name
+//     the body binds (alias, UNWIND, FOREACH,
 //     comprehension or reduce variable). The name goes into identity, marked
 //     true when a body expression reads it (a receiver); the caller makes it
 //     nodeRefOnly when nothing else in the expression needs it, and loads it in
@@ -472,6 +473,11 @@ func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]bool, get fu
 			identPtr(x.Variable)
 		case *ast.RelationshipPattern:
 			identPtr(x.Variable)
+			if x.Variable != nil && x.Properties != nil {
+				// The map reads the properties of the relationship, which the seed
+				// row carries as a value (rmp #3930).
+				identity[*x.Variable] = true
+			}
 		case *ast.PathPattern:
 			identPtr(x.Variable)
 		case *ast.PatternComprehension:

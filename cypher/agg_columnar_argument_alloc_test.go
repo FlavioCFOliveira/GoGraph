@@ -95,7 +95,7 @@ func drainOnce(t *testing.T, eng *cypher.Engine, query string) {
 // TestColumnarAggArgument_UnboxedPathEngaged asserts that every aggregate whose
 // argument is a bare node property stays within the columnar allocation budget, and
 // — as the control that makes the number meaningful — that the same aggregate with a
-// coalesce-wrapped argument (which the builder declines) exceeds it.
+// abs()-wrapped argument (which the builder declines) exceeds it.
 func TestColumnarAggArgument_UnboxedPathEngaged(t *testing.T) {
 	skipAllocationGate(t)
 	g := seedAllocGateGraph(t)
@@ -111,22 +111,22 @@ func TestColumnarAggArgument_UnboxedPathEngaged(t *testing.T) {
 		{
 			"grouped min",
 			"MATCH (n) RETURN n.g AS g, min(n.v) AS a",
-			"MATCH (n) RETURN n.g AS g, min(coalesce(n.v, n.v)) AS a",
+			"MATCH (n) RETURN n.g AS g, min(abs(n.v)) AS a",
 		},
 		{
 			"grouped sum",
 			"MATCH (n) RETURN n.g AS g, sum(n.v) AS a",
-			"MATCH (n) RETURN n.g AS g, sum(coalesce(n.v, n.v)) AS a",
+			"MATCH (n) RETURN n.g AS g, sum(abs(n.v)) AS a",
 		},
 		{
 			"global max",
 			"MATCH (n) RETURN max(n.v) AS a",
-			"MATCH (n) RETURN max(coalesce(n.v, n.v)) AS a",
+			"MATCH (n) RETURN max(abs(n.v)) AS a",
 		},
 		{
 			"global avg",
 			"MATCH (n) RETURN avg(n.v) AS a",
-			"MATCH (n) RETURN avg(coalesce(n.v, n.v)) AS a",
+			"MATCH (n) RETURN avg(abs(n.v)) AS a",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

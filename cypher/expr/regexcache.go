@@ -11,10 +11,9 @@ package expr
 //
 // Semantics are identical to compiling fresh on every call: a valid pattern
 // matches exactly as regexp.MatchString would, and a pattern that fails to
-// compile is recorded with its error so the caller maps it to NULL — the same
-// behaviour as before. Compile failures are cached as well, so a repeatedly
-// evaluated invalid (possibly hostile) pattern is not recompiled either; this
-// does not change observable behaviour, it only avoids redundant work.
+// compile is recorded with its error, which the caller raises. Compile failures are
+// cached as well, so a repeatedly evaluated invalid (possibly hostile) pattern is not
+// recompiled either.
 //
 // # Boundedness
 //
@@ -65,11 +64,20 @@ const (
 //     as `role =~ 'admin'`).
 //
 // Inline flags at the head of the user pattern (for example (?i) for
-// case-insensitivity) remain in scope inside the group. The returned string is
-// what the bounded cache keys on, so identical user patterns share one cached
-// compiled form and the cache is never double-anchored on a hit.
+// case-insensitivity) remain in scope inside the group.
 func anchorRegexMatch(pattern string) string {
 	return `\A(?:` + pattern + `)\z`
+}
+
+// compileFullMatch compiles pattern for a match of the whole subject
+// ([anchorRegexMatch]). The pattern is compiled on its own first: one that closes the
+// group around it, as `a)|(b` does, is valid only once wrapped, and the error of an
+// invalid one names what the user wrote.
+func compileFullMatch(pattern string) (*regexp.Regexp, error) {
+	if _, err := regexp.Compile(pattern); err != nil {
+		return nil, err
+	}
+	return regexp.Compile(anchorRegexMatch(pattern))
 }
 
 // regexCacheCapacity is the maximum number of distinct compiled patterns the
@@ -92,8 +100,8 @@ type regexEntry struct {
 // newRegexCache.
 type regexCache struct {
 	entries map[string]regexEntry
-	// compileFn compiles a pattern. It is a field so tests can count
-	// compilations; production code always uses regexp.Compile.
+	// compileFn compiles a pattern. The shared cache uses compileFullMatch; it is
+	// a field so tests can count compilations.
 	compileFn func(string) (*regexp.Regexp, error)
 	// order records insertion order of the keys currently held in entries,
 	// used to pick the eviction victim (oldest first).
@@ -166,5 +174,10 @@ func (c *regexCache) len() int {
 }
 
 // regexCacheShared is the process-wide cache used by the expression evaluator.
-// It is safe for concurrent use; see the type documentation for the contract.
-var regexCacheShared = newRegexCache(regexCacheCapacity)
+// It is keyed by the pattern the user wrote and holds it anchored. It is safe for
+// concurrent use; see the type documentation for the contract.
+var regexCacheShared = func() *regexCache {
+	c := newRegexCache(regexCacheCapacity)
+	c.compileFn = compileFullMatch
+	return c
+}()

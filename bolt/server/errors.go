@@ -13,6 +13,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -159,41 +162,8 @@ func FailureCode(err error) string {
 		}
 	}
 
-	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
-	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
-	// user-condition families are classified; evaluator-internal failures
-	// (unsupported expression kinds, missing registries) keep the
-	// UnknownError fallback.
-	var ee *expr.EvalError
-	if errors.As(err, &ee) {
-		if code, ok := evalErrorCode(ee); ok {
-			return code
-		}
-	}
-
-	// An unsupported parameter type ([cypher.ErrUnsupportedParamType], wrapped
-	// by [cypher.BindParams] as "cypher: BindParams: key %q: …"). The request
-	// carried a value the engine cannot bind — a CLIENT fault — so it maps to
-	// the official Neo4j type-error code rather than falling through to the
-	// server-fault UnknownError. isClientFaultErr (derived from this function)
-	// then forwards the message, which names only the offending Go type and
-	// discloses nothing internal (task #1435).
-	if errors.Is(err, cypher.ErrUnsupportedParamType) {
-		return "Neo.ClientError.Statement.TypeError"
-	}
-
-	// A value the statement tried to store as a property that is not a property
-	// type — a map, a nested list, a list with a null element, a node, a
-	// relationship or a path (TCK Set1 [10]: "TypeError: InvalidPropertyType").
-	// The value came from the client's own statement or parameters and the
-	// refusal is deterministic, so it is a CLIENT fault: it used to match no rule
-	// and reached the driver as the server-fault General.UnknownError with the
-	// internal-error text (rmp #2957). Statement.TypeError is the code the TCK
-	// class names. isClientFaultErr (derived from this function) then forwards
-	// the message, which names the refused kind and the client's own SET target
-	// and key: no Go type, no path, no server state.
-	if isInvalidPropertyTypeErr(err) {
-		return "Neo.ClientError.Statement.TypeError"
+	if code, ok := statementErrorCode(err); ok {
+		return code
 	}
 
 	// A writing or DDL statement issued inside a read-only transaction (BEGIN
@@ -210,8 +180,9 @@ func FailureCode(err error) string {
 	// ([txn.ErrTransactionTooLarge], wrapped as "cypher: commit WAL: %w"). The
 	// cap is deterministic — retrying the same transaction fails again — so
 	// this is a ClientError (split the transaction), not a TransientError. The
-	// code is Neo4j's official per-transaction resource-budget code.
-	if errors.Is(err, txn.ErrTransactionTooLarge) {
+	// code is Neo4j's official per-transaction resource-budget code. A commit
+	// record too large for the log ([paged.ErrTxTooLarge]) is the same condition.
+	if errors.Is(err, txn.ErrTransactionTooLarge) || errors.Is(err, paged.ErrTxTooLarge) {
 		return "Neo.ClientError.General.TransactionOutOfMemoryError"
 	}
 
@@ -396,6 +367,16 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Schema.ConstraintValidationFailed"
 	}
 
+	// Two more refusals of what the statement would store (rmp #3926): DELETE of a
+	// node that keeps relationships, whose code Neo4j 5.26.35 confirms, and a value
+	// or a node that the schema the host declared on the graph excludes.
+	if errors.Is(err, exec.ErrDeleteNodeHasRelationships) ||
+		errors.Is(err, schema.ErrTypeMismatch) ||
+		errors.Is(err, schema.ErrMissingRequired) ||
+		errors.Is(err, schema.ErrUnknownProperty) {
+		return "Neo.ClientError.Schema.ConstraintValidationFailed"
+	}
+
 	// DROP CONSTRAINT naming a constraint that does not exist (without IF
 	// EXISTS) — a deterministic client fault, mapped to Neo4j's official
 	// constraint-drop-failed code rather than a generic database error.
@@ -427,6 +408,12 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Procedure.ProcedureNotFound"
 	}
 
+	return messageErrorCode(err.Error())
+}
+
+// messageErrorCode classifies an error by its message msg, for the errors that have
+// no type and no sentinel, and returns the code of an internal error for the rest.
+func messageErrorCode(msg string) string {
 	// Plain (untyped) engine errors that carry a TCK category in their message
 	// — e.g. "cypher: SyntaxError.NegativeIntegerArgument: …",
 	// "cypher: SemanticError.MergeReadOwnWrites: …",
@@ -434,7 +421,6 @@ func FailureCode(err error) string {
 	// with fmt.Errorf, so no type to match). strings.Contains, not HasPrefix,
 	// because some are re-wrapped (e.g. under "cypher: build plan: "). The
 	// shapes are TCK-pinned, so matching on them is stable (task #1353).
-	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "cypher: SyntaxError."):
 		return "Neo.ClientError.Statement.SyntaxError"
@@ -444,6 +430,20 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Statement.TypeError"
 	case strings.Contains(msg, "cypher: ArgumentError."):
 		return "Neo.ClientError.Statement.ArgumentError"
+	case strings.Contains(msg, "cypher: ParameterMissing: "):
+		return "Neo.ClientError.Statement.ParameterMissing"
+	}
+
+	// Two refusals of a statement that cannot run where or how it was sent (rmp
+	// #3926): schema DDL in an explicit transaction, and EXPLAIN or PROFILE of
+	// CALL { … } IN TRANSACTIONS. Neither has a type or a sentinel to match. Both
+	// reach this layer unwrapped, so the match is on the start of the message,
+	// which no text of the client precedes.
+	if strings.HasPrefix(msg, "cypher: DDL statement ") {
+		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+	}
+	if strings.HasPrefix(msg, "cypher: EXPLAIN and PROFILE are not supported ") {
+		return "Neo.ClientError.Statement.SyntaxError"
 	}
 
 	// Every refusal from the hand-written DDL parser (rmp #2819). CREATE/DROP INDEX
@@ -473,6 +473,81 @@ func FailureCode(err error) string {
 	return "Neo.DatabaseError.General.UnknownError"
 }
 
+// statementErrorCode classifies the errors of evaluating a statement: an expression, a
+// function, a parameter, or a value no property can hold. ok is false for every other
+// error.
+func statementErrorCode(err error) (code string, ok bool) {
+	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
+	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
+	// user-condition families are classified; evaluator-internal failures
+	// (unsupported expression kinds, missing registries) keep the
+	// UnknownError fallback.
+	var ee *expr.EvalError
+	if errors.As(err, &ee) {
+		if code, ok := evalErrorCode(ee); ok {
+			return code, true
+		}
+	}
+
+	// A built-in function called with a value of the wrong type
+	// ([*funcs.TypeError]) or with the wrong number of arguments
+	// ([*funcs.ArityError]): the statement is at fault (rmp #3926). The codes are
+	// those Neo4j 5.26.35 answers with; it counts the arguments when it compiles,
+	// hence the SyntaxError. The message names the function, the argument and the
+	// kinds.
+	var fte *funcs.TypeError
+	if errors.As(err, &fte) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+	var fae *funcs.ArityError
+	if errors.As(err, &fae) {
+		return "Neo.ClientError.Statement.SyntaxError", true
+	}
+
+	// A statement run without one of its parameters, or with a parameter of a kind
+	// its use excludes (rmp #3926).
+	var epm *sema.ErrParamMissing
+	if errors.As(err, &epm) {
+		return "Neo.ClientError.Statement.ParameterMissing", true
+	}
+	var pte *sema.ParamTypeError
+	if errors.As(err, &pte) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// An unsupported parameter type ([cypher.ErrUnsupportedParamType], wrapped
+	// by [cypher.BindParams] as "cypher: BindParams: key %q: …"). The request
+	// carried a value the engine cannot bind — a CLIENT fault — so it maps to
+	// the official Neo4j type-error code rather than falling through to the
+	// server-fault UnknownError. isClientFaultErr (derived from this function)
+	// then forwards the message, which names only the offending Go type and
+	// discloses nothing internal (task #1435).
+	if errors.Is(err, cypher.ErrUnsupportedParamType) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// A value the statement tried to store as a property that is not a property
+	// type — a map, a nested list, a list with a null element, a node, a
+	// relationship or a path (TCK Set1 [10]: "TypeError: InvalidPropertyType").
+	// The value came from the client's own statement or parameters and the
+	// refusal is deterministic, so it is a CLIENT fault: it used to match no rule
+	// and reached the driver as the server-fault General.UnknownError with the
+	// internal-error text (rmp #2957). Statement.TypeError is the code the TCK
+	// class names. isClientFaultErr (derived from this function) then forwards
+	// the message, which names the refused kind and the client's own SET target
+	// and key: no Go type, no path, no server state.
+	if isInvalidPropertyTypeErr(err) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// A date or time outside the years a property can hold (rmp #3926). A value that
+	// cannot be read back is a corruption, classified above.
+	if errors.Is(err, lpg.ErrInvalidTemporal) {
+		return "Neo.ClientError.Statement.ArgumentError", true
+	}
+	return "", false
+}
+
 // evalErrorCode classifies a runtime [*expr.EvalError] into a Neo4j status
 // code. The evaluator exposes no structured kind, only a message whose
 // leading token is the TCK-pinned error detail (e.g. "InvalidArgumentType:",
@@ -482,6 +557,7 @@ func FailureCode(err error) string {
 func evalErrorCode(ee *expr.EvalError) (code string, ok bool) {
 	switch {
 	case strings.HasPrefix(ee.Msg, "InvalidArgumentType:"),
+		strings.HasPrefix(ee.Msg, "TypeError:"),
 		strings.HasPrefix(ee.Msg, "MapElementAccessByNonString:"),
 		strings.HasPrefix(ee.Msg, "incompatible types for comparison"):
 		return "Neo.ClientError.Statement.TypeError", true
@@ -542,7 +618,8 @@ func isClientFaultErr(err error) bool {
 // the memory cap of a pipeline-breaking operator or a projected row
 // ([exec.ErrSortMemoryExceeded], [exec.ErrDistinctMemoryExceeded],
 // [exec.ErrEagerMemoryExceeded], [exec.ErrAggMemoryExceeded],
-// [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382).
+// [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382),
+// or the step cap of a variable-length pattern ([exec.ErrVarLenCapExceeded]).
 // All are tripped while the statement executes, before any surplus rows reach
 // the Bolt stream, so the server rejects the query cleanly rather than letting
 // it exhaust memory.
@@ -562,7 +639,8 @@ func isResourceLimitErr(err error) bool {
 		errors.Is(err, exec.ErrEagerMemoryExceeded) ||
 		errors.Is(err, exec.ErrAggMemoryExceeded) ||
 		errors.Is(err, exec.ErrHashJoinMemoryExceeded) ||
-		errors.Is(err, exec.ErrProjectionRowTooLarge)
+		errors.Is(err, exec.ErrProjectionRowTooLarge) ||
+		errors.Is(err, exec.ErrVarLenCapExceeded)
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the

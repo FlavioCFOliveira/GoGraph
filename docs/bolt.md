@@ -843,9 +843,14 @@ The rules are tested in the order below; the first match wins.
 | `*parser.SemaError` | `Neo.ClientError.Statement.SemanticError` |
 | `*sema.SemanticError` | `Neo.ClientError.Statement.SyntaxError`, `.TypeError` or `.SemanticError`, from its TCK-pinned `Category` |
 | `*expr.EvalError` | `Neo.ClientError.Statement.TypeError`, `.EntityNotFound`, `.ArgumentError` or `.ArithmeticError`, from its message's TCK-pinned prefix |
+| `*funcs.TypeError` (an argument of a built-in function has the wrong type) | `Neo.ClientError.Statement.TypeError` |
+| `*funcs.ArityError` (a built-in function called with the wrong number of arguments) | `Neo.ClientError.Statement.SyntaxError` |
+| `*sema.ErrParamMissing` (a statement run without one of its parameters) | `Neo.ClientError.Statement.ParameterMissing` |
+| `*sema.ParamTypeError` | `Neo.ClientError.Statement.TypeError` |
 | `cypher.ErrUnsupportedParamType` | `Neo.ClientError.Statement.TypeError` |
+| `lpg.ErrInvalidTemporal` (a stored date or time outside the supported years) | `Neo.ClientError.Statement.ArgumentError` |
 | `cypher.ErrWriteInReadOnlyTx` | `Neo.ClientError.Request.Invalid` |
-| `txn.ErrTransactionTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `txn.ErrTransactionTooLarge`, `paged.ErrTxTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `txn.ErrTokenTooLong` (a label, relationship type, property key or schema identifier over 65535 bytes) | `Neo.ClientError.Schema.TokenLengthError` |
 | `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
 | `wal.ErrDurabilityFailed` | `Neo.DatabaseError.General.UnknownError` |
@@ -853,16 +858,19 @@ The rules are tested in the order below; the first match wins.
 | `mvcc.ErrSnapshotTooOld` (a snapshot revoked by the MVCC retention budget) | `Neo.TransientError.Transaction.Outdated` |
 | `cypher.ErrMemoryPoolExhausted` (the statement memory pool, `EngineOptions.MemoryBudget`), `cypher.ErrGlobalMemoryExceeded` (the engine-wide result-byte ceiling, `EngineOptions.GlobalMaxResultBytes`) | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
 | `cypher.ErrStatementMemoryExceeded` (`EngineOptions.MaxStatementMemory`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
-| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge` | `Neo.ClientError.General.LimitExceeded` |
+| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge`, and the step cap of a variable-length pattern `exec.ErrVarLenCapExceeded` | `Neo.ClientError.General.LimitExceeded` |
 | `*exec.ConstraintViolationError` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintViolation` (the sentinel alone, with no typed error to recover) | `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `exec.ErrDeleteNodeHasRelationships`, and `schema.ErrTypeMismatch`, `schema.ErrMissingRequired`, `schema.ErrUnknownProperty` of a schema the host declared | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintNotFound` | `Neo.ClientError.Schema.ConstraintDropFailed` |
 | `exec.ErrConstraintAlreadyExists` | `Neo.ClientError.Schema.ConstraintAlreadyExists` |
 | `exec.ErrConstraintNameConflict` | `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists` |
 | `index.ErrIndexExists` | `Neo.ClientError.Schema.IndexAlreadyExists` |
 | `index.ErrIndexNotFound` | `Neo.ClientError.Schema.IndexNotFound` |
 | `procs.ErrProcNotFound` | `Neo.ClientError.Procedure.ProcedureNotFound` |
-| an untyped engine error whose message carries a TCK category (`cypher: SyntaxError.`, `SemanticError.`, `TypeError.`, `ArgumentError.`) | the matching `Neo.ClientError.Statement.*` code |
+| an untyped engine error whose message carries a TCK category (`cypher: SyntaxError.`, `SemanticError.`, `TypeError.`, `ArgumentError.`, `ParameterMissing: `) | the matching `Neo.ClientError.Statement.*` code |
+| schema DDL inside an explicit transaction | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
+| `EXPLAIN` or `PROFILE` of `CALL { … } IN TRANSACTIONS` | `Neo.ClientError.Statement.SyntaxError` |
 | any refusal from the hand-written DDL parser, wrapped as `cypher: DDL parse: …` | `Neo.ClientError.Statement.SyntaxError` |
 | (any other error) | `Neo.DatabaseError.General.UnknownError` |
 

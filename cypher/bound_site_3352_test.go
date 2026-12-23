@@ -103,7 +103,8 @@ func TestFilterNodePropBound_MatchesReference(t *testing.T) {
 		"(:Contract {id: e.key * 100 + 92, signingDate: localdatetime('2012-02-01T00:00')})-[:AWARDED_BY]->(e), "+
 		"(:Contract {id: e.key * 100 + 93, signingDate: 15500})-[:AWARDED_BY]->(e)")
 	const head = "MATCH (b:Entity)<-[:AWARDED_BY]-(c:Contract) WITH b, collect(c) AS cs " +
-		"UNWIND cs AS c1 UNWIND cs AS c2 WITH b, c1, c2 "
+		// A date of another kind takes no duration (rmp #3920), so only c2 has them all.
+		"UNWIND cs AS c1 WITH b, cs, c1 WHERE c1.id % 100 <= 90 UNWIND cs AS c2 WITH b, c1, c2 "
 	const tail = " RETURN c1.id AS a, c2.id AS z ORDER BY a, z"
 	for _, tc := range []struct{ fast, ref string }{
 		{

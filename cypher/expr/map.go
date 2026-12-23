@@ -18,9 +18,14 @@ package expr
 // in the returned OrderedMapValue (if needed externally) is recorded in the
 // mapProjectionResult helper below.
 //
-// NULL subject: returns NULL per openCypher semantics.
+// NULL subject: returns NULL per openCypher semantics. A subject that is no map, node or
+// relationship is an InvalidArgumentType error, whatever the items (rmp #3920).
 
-import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+import (
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // evalMapProjection evaluates a [ast.MapProjection] node.
 func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
@@ -56,8 +61,7 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 	case MapValue:
 		srcProps = s
 	default:
-		// Non-map subject → empty source; computed projections still work.
-		srcProps = nil
+		return nil, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: a map projection requires Map, Node, or Relationship, got %s", subject.Kind())}
 	}
 
 	result := make(MapValue, len(n.Items))

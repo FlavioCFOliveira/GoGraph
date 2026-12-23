@@ -232,6 +232,11 @@ func reduceExpr(x scopeExpr) []scopeExpr {
 	switch x := x.(type) {
 	case xInt:
 		return nil
+	case *xNeg:
+		out = append(out, x.x)
+		for _, y := range reduceExpr(x.x) {
+			out = append(out, &xNeg{x: y})
+		}
 	case *xBin:
 		out = append(out, x.l, x.r)
 		for _, l := range reduceExpr(x.l) {

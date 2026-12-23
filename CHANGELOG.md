@@ -24,6 +24,46 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
+  null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
+  projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
+  and one that is no string, is an error too. A null operand still gives null. An error does not hide a
+  result that another operand decides: `error OR true` is true (rmp #3920).
+- **Breaking:** `sum()`, `avg()`, `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()`
+  raise `InvalidArgumentType` for a value that is neither null nor of a type they accept; they skipped
+  it. `sum()` and `avg()` accept durations and return a duration, where they returned 0 and null;
+  numbers and durations in one group are an error (rmp #3919).
+- `stDev()` of one value is 0.0 instead of null, and `stDevP()` of one NaN or infinity is 0.0 instead of
+  NaN (rmp #3919).
+- **Breaking:** a component that a temporal value or a point does not have (`duration('P1D').foo`,
+  `localtime('10:00').year`) is an error; it gave null (rmp #3931).
+- **Breaking:** `CREATE` and `MERGE` of a relationship at a null node raise an `ArgumentError`. `CREATE`, and
+  `MERGE` of one relationship between bound nodes, left the relationship out without an error (rmp #3928).
+- **Breaking:** an `ORDER BY` key whose evaluation fails ends the statement with that error, as the same
+  expression in `RETURN` does; it was sorted as null, in an arbitrary order. The percentile argument of
+  `percentileCont()` and `percentileDisc()` must be a number; an error, a null or another value was taken
+  for 0.5 (rmp #3916).
+- **Breaking:** the temporal functions follow Neo4j 5 where the openCypher TCK is silent (rmp #3921):
+  - A string that is no temporal value raises an `ArgumentError`; it gave null. So does a value that does
+    not exist, in a string or a map: `localtime('99:99')` gave `100:39`, `date('2019-366')` a day of 2020
+    and `date({year: 2020, month: 13})` a day of 2021. `24:00`, second 60, more than nine decimals of a
+    second, an offset beyond ±18:00, `duration('P')`, units out of order (`P1M1Y`) and a duration longer
+    than an Int64 of seconds are refused.
+  - A map component must be an Integer. A smaller unit needs the larger one (`{year: 2020, day: 5}` needs
+    `month`), a date needs `year`, the components of two date forms do not mix, and `duration()` refuses a
+    key it does not know, which it ignored.
+  - An unknown time zone, `timezone: null` and an offset that the named zone does not have are errors;
+    they gave UTC or were ignored. `EST`, `HST`, `MST` and `ROC` are no zone names. A `timezone` that is
+    an offset is written `±HH:MM`.
+  - A time that a clock change skips moves forward by the gap, and one that it repeats is the first of the
+    two, in every zone. `time({…, timezone: 'Asia/Tokyo'})` applies the zone, which it ignored.
+  - `X.truncate()` refuses an unknown unit and a source without the date or the time it needs, and applies
+    `week`, `quarter`, `ordinalDay` and `dayOfQuarter`, which it ignored.
+- The temporal strings also accept the forms of Neo4j that gave null: one-digit fields (`2020-1-1`),
+  quarter dates (`2020-Q1-05`), a decimal comma, a leading `T`, `datetime('2020-01-01')` and durations with
+  a sign before the `P` (rmp #3921).
+- The time zone database of Go is part of every program that uses the engine (about 410 KB), for hosts
+  without one; the database of the host comes first (rmp #3921).
 - `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
   (rmp #3908).
 - `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
@@ -78,6 +118,32 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A subquery that matches a relationship of the outer row again with a property map
+  (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
+  reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
+- The components `milliseconds`, `microseconds` and `nanoseconds` of a duration and `epochMillis` raise an
+  `ArithmeticOverflow` where the number does not fit in an Integer; they wrapped (rmp #3932).
+- Arithmetic of durations without a valid result is an error: a division by zero (`duration('P1D') / 0` gave
+  `PT0S`), a NaN or infinite factor, and a sum, difference, product or `sum()` longer than `duration()`
+  accepts, which was clamped, wrapped or returned (rmp #3929).
+- A duration is divided and multiplied exactly: `duration('P49D') / 49` gave `PT24H` instead of `P1D`,
+  `duration('PT0.5S') * 10` lost the seconds of the fraction, and `duration({…})` rounded the nanoseconds
+  of a long duration (rmp #3924, #3921).
+- A date taken from a base with a shorter month keeps to that month: `date({date: date('2020-01-31'),
+  month: 2})` is 2020-02-29, not 2020-03-02 (rmp #3921).
+- A write that fails under `LIMIT 0`, alone or before another clause, ends the statement with its error and
+  leaves nothing. It reported success and kept the writes made before the failure, in autocommit, in an
+  explicit transaction, in each batch of `CALL { … } IN TRANSACTIONS` and over Bolt. The operators of a
+  write statement are closed before it commits, so an error while they close rolls it back (rmp #3927).
+- Bolt: an error the statement is at fault for reaches the client with a `Neo.ClientError` code and its own
+  message; these had `Neo.DatabaseError.General.UnknownError` and a hidden message. They are: a wrong type
+  or number of arguments of a function, a missing parameter, `SET n = x` and `CREATE (n $p)` with a value
+  that is no map, DELETE of a node that keeps relationships, a relationship at a deleted or null node, a
+  date outside the supported years, a value a declared schema excludes, the step cap of a variable-length
+  pattern, a transaction too large for the log, DDL in an explicit transaction, and EXPLAIN of
+  `CALL { … } IN TRANSACTIONS` (rmp #3926).
+- `range()` with a step of zero raises `ArgumentError: NumberOutOfRange`, as openCypher 9 requires; it
+  reported a wrong number of arguments (rmp #3926).
 - A node bound by MERGE and deleted on an earlier row stays a node; it was read as an integer (rmp #3914).
 - A property or label write to a node deleted in the same statement does nothing instead of failing, and a
   copy of all properties from one is an error; it emptied the target (rmp #3913).

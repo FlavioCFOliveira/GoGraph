@@ -31,9 +31,12 @@ package expr
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -97,31 +100,11 @@ type DateValue struct {
 
 // NewDate constructs a [DateValue] from y/m/d, normalising overflow via
 // [time.Date] semantics (e.g. month 13 wraps to next year). It is used
-// internally by date arithmetic, where normalisation is intended; callers
-// PARSING untrusted strings must use [newDateChecked] so out-of-range
-// components are rejected rather than silently wrapped.
+// internally by date arithmetic, where normalisation is intended; [ParseDate]
+// rejects out-of-range components instead of wrapping them.
 func NewDate(y, m, d int) DateValue {
 	t := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
 	return DateValue{Year: t.Year(), Month: int(t.Month()), Day: t.Day()}
-}
-
-// newDateChecked constructs a [DateValue] from explicit calendar components,
-// rejecting an out-of-range month or day with an error instead of wrapping it
-// into a valid date the way [NewDate]/[time.Date] would (#1767). It is the
-// constructor the string-parsing path uses so date('2020-13-01') and
-// date('2020-02-30') fail rather than silently becoming 2021-01-01 / 2020-03-01.
-// Day 0 / month 0 are also rejected. Year may be any value.
-func newDateChecked(y, m, d int) (DateValue, error) {
-	if m < 1 || m > 12 {
-		return DateValue{}, fmt.Errorf("invalid date: month %d out of range [1,12]", m)
-	}
-	// Days in month m of year y, via the time package's own normalisation: day 0
-	// of month m+1 is the last day of month m.
-	maxDay := time.Date(y, time.Month(m)+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	if d < 1 || d > maxDay {
-		return DateValue{}, fmt.Errorf("invalid date: day %d out of range [1,%d] for %04d-%02d", d, maxDay, y, m)
-	}
-	return DateValue{Year: y, Month: m, Day: d}, nil
 }
 
 // DateFromTime builds a DateValue from the calendar date of t (in t's own
@@ -221,12 +204,39 @@ type DateTimeValue struct {
 	T time.Time
 }
 
-// NewDateTime constructs a DateTimeValue from components and a [time.Location].
+// NewDateTime constructs a DateTimeValue from components and a [time.Location]. A time
+// that a clock change of loc skips moves forward by the length of the gap, and one that
+// it repeats is the first of the two.
 func NewDateTime(y, mo, d, h, mi, s, ns int, loc *time.Location) DateTimeValue {
 	if loc == nil {
 		loc = time.UTC
 	}
-	return DateTimeValue{T: time.Date(y, time.Month(mo), d, h, mi, s, ns, loc)}
+	return DateTimeValue{T: wallTime(time.Date(y, time.Month(mo), d, h, mi, s, ns, time.UTC), loc)}
+}
+
+// wallTime returns the instant at which a clock in loc shows what wall, in UTC, does,
+// with the rules of [NewDateTime] for the times that loc skips or repeats. time.Date
+// leaves both cases open.
+func wallTime(wall time.Time, loc *time.Location) time.Time {
+	if loc == time.UTC {
+		return wall
+	}
+	h, mi, s := wall.Clock()
+	t := time.Date(wall.Year(), wall.Month(), wall.Day(), h, mi, s, wall.Nanosecond(), loc)
+	_, off := t.Zone()
+	if skipped := t.Unix() + int64(off) - wall.Unix(); skipped != 0 {
+		if skipped < 0 { // before the gap: off is still the offset before it
+			t = t.Add(time.Duration(-skipped) * time.Second)
+		}
+		return t
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		_, before := start.Add(-time.Second).Zone()
+		if first := t.Add(time.Duration(off-before) * time.Second); first.Before(start) {
+			return first
+		}
+	}
+	return t
 }
 
 // Kind implements [Value].
@@ -608,823 +618,6 @@ func formatDuration(d DurationValue) string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Parsing helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ParseDate parses an ISO-8601 date string. Accepted forms (calendar, week,
-// ordinal):
-//
-//	YYYY-MM-DD, YYYYMMDD, YYYY-MM, YYYYMM, YYYY,
-//	YYYY-Www-D, YYYYWwwD, YYYY-Www, YYYYWww,
-//	YYYY-DDD, YYYYDDD.
-//
-// Returns NULL-able semantics: callers receiving an error should treat the
-// value as openCypher TYPE_ERROR (today: surfaced as expr.Null by the caller).
-//
-// ISO-8601 date is a multi-shape grammar; one switch over length+separator presence is the clearest realisation.
-func ParseDate(s string) (DateValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return DateValue{}, fmt.Errorf("empty date string")
-	}
-
-	// Extended ISO 8601 with explicit year sign: [+-]Y+(-MM(-DD)?)?.
-	// Supports years outside the four-digit range (e.g. ±999999999),
-	// which the openCypher TCK exercises in duration.between's
-	// large-range scenarios.
-	if s[0] == '+' || s[0] == '-' {
-		return parseExtendedDate(s)
-	}
-
-	// Ordinal: YYYY-DDD or YYYYDDD (length 8 with no dash).
-	if strings.Contains(s, "-") {
-		// Try YYYY-DDD (length 8 — must be exactly digits/dash).
-		if len(s) == 8 && s[4] == '-' {
-			if y, ok := parseUint(s[:4]); ok {
-				if doy, ok2 := parseUint(s[5:]); ok2 {
-					return dateFromOrdinal(int(y), int(doy))
-				}
-			}
-		}
-	} else {
-		// YYYYDDD (length 7) — ordinal compact.
-		if len(s) == 7 {
-			if y, ok := parseUint(s[:4]); ok {
-				if doy, ok2 := parseUint(s[4:]); ok2 {
-					return dateFromOrdinal(int(y), int(doy))
-				}
-			}
-		}
-	}
-
-	// Week: YYYY-Www-D, YYYYWwwD, YYYY-Www, YYYYWww.
-	if strings.Contains(s, "W") || strings.Contains(s, "w") {
-		return parseWeekDate(s)
-	}
-
-	// Calendar: YYYY-MM-DD or YYYYMMDD.
-	if strings.Contains(s, "-") {
-		// YYYY-MM-DD
-		if len(s) == 10 {
-			y, ok1 := parseUint(s[:4])
-			m, ok2 := parseUint(s[5:7])
-			d, ok3 := parseUint(s[8:])
-			if ok1 && ok2 && ok3 && s[4] == '-' && s[7] == '-' {
-				return newDateChecked(int(y), int(m), int(d))
-			}
-		}
-		// YYYY-MM
-		if len(s) == 7 && s[4] == '-' {
-			y, ok1 := parseUint(s[:4])
-			m, ok2 := parseUint(s[5:])
-			if ok1 && ok2 {
-				return newDateChecked(int(y), int(m), 1)
-			}
-		}
-	} else {
-		// YYYYMMDD
-		if len(s) == 8 {
-			y, ok1 := parseUint(s[:4])
-			m, ok2 := parseUint(s[4:6])
-			d, ok3 := parseUint(s[6:])
-			if ok1 && ok2 && ok3 {
-				return newDateChecked(int(y), int(m), int(d))
-			}
-		}
-		// YYYYMM
-		if len(s) == 6 {
-			y, ok1 := parseUint(s[:4])
-			m, ok2 := parseUint(s[4:])
-			if ok1 && ok2 {
-				return newDateChecked(int(y), int(m), 1)
-			}
-		}
-		// YYYY
-		if len(s) == 4 {
-			y, ok := parseUint(s)
-			if ok {
-				return NewDate(int(y), 1, 1), nil
-			}
-		}
-	}
-	return DateValue{}, fmt.Errorf("invalid date string: %q", s)
-}
-
-// dateFromOrdinal returns the date for the given ordinal day-of-year.
-func dateFromOrdinal(year, doy int) (DateValue, error) {
-	if doy < 1 || doy > 366 {
-		return DateValue{}, fmt.Errorf("ordinal day %d out of range", doy)
-	}
-	t := time.Date(year, 1, doy, 0, 0, 0, 0, time.UTC)
-	return DateFromTime(t), nil
-}
-
-// parseExtendedDate parses an extended ISO 8601 date with an explicit
-// year sign and arbitrary digit count: [+-]Y+(-MM(-DD)?)?. Missing
-// month and day default to January 1. Used for years outside the
-// 0000–9999 range (e.g. ±999999999) which the openCypher TCK exercises
-// for large-range duration scenarios.
-func parseExtendedDate(s string) (DateValue, error) {
-	sign := 1
-	if s[0] == '-' {
-		sign = -1
-	}
-	body := s[1:]
-	if body == "" {
-		return DateValue{}, fmt.Errorf("invalid extended date: %q", s)
-	}
-	yearStr := body
-	monthStr, dayStr := "", ""
-	if di := strings.IndexByte(body, '-'); di >= 0 {
-		yearStr = body[:di]
-		after := body[di+1:]
-		monthStr = after
-		if di2 := strings.IndexByte(after, '-'); di2 >= 0 {
-			monthStr = after[:di2]
-			dayStr = after[di2+1:]
-		}
-	}
-	yu, ok := parseUint(yearStr)
-	if !ok {
-		return DateValue{}, fmt.Errorf("invalid extended year: %q", s)
-	}
-	year := sign * int(yu)
-	month, day := 1, 1
-	if monthStr != "" {
-		mu, ok := parseUint(monthStr)
-		if !ok {
-			return DateValue{}, fmt.Errorf("invalid month: %q", s)
-		}
-		month = int(mu)
-	}
-	if dayStr != "" {
-		du, ok := parseUint(dayStr)
-		if !ok {
-			return DateValue{}, fmt.Errorf("invalid day: %q", s)
-		}
-		day = int(du)
-	}
-	return NewDate(year, month, day), nil
-}
-
-// parseWeekDate parses ISO-8601 week dates: YYYY-Www-D, YYYYWwwD,
-// YYYY-Www, YYYYWww.
-func parseWeekDate(s string) (DateValue, error) {
-	// Normalise: locate the 'W' (or 'w') position. Extended form has a dash
-	// between the year and the 'W' (`2015-W30`), compact form does not
-	// (`2015W30`). Accept either; the W must therefore appear at index 4 or
-	// 5 of the original string.
-	wi := strings.IndexAny(s, "Ww")
-	if wi != 4 && wi != 5 {
-		return DateValue{}, fmt.Errorf("invalid week date: %q", s)
-	}
-	if wi == 5 && s[4] != '-' {
-		return DateValue{}, fmt.Errorf("invalid week date: %q", s)
-	}
-	yStr := s[:4]
-	rest := s[wi+1:]
-
-	y, ok := parseUint(yStr)
-	if !ok {
-		return DateValue{}, fmt.Errorf("invalid week-date year: %q", s)
-	}
-	// Strip leading dash between W-block and day component (extended form).
-	rest = strings.TrimPrefix(rest, "-")
-	if len(rest) < 2 {
-		return DateValue{}, fmt.Errorf("invalid week-date: %q", s)
-	}
-	// Week (always two digits).
-	w, ok := parseUint(rest[:2])
-	if !ok {
-		return DateValue{}, fmt.Errorf("invalid week number: %q", s)
-	}
-	week := int(w)
-	rest = rest[2:]
-	// Optional day-of-week.
-	dow := 0
-	if rest != "" {
-		rest = strings.TrimPrefix(rest, "-")
-		if rest != "" {
-			d, ok := parseUint(rest)
-			if !ok {
-				return DateValue{}, fmt.Errorf("invalid weekday: %q", s)
-			}
-			dow = int(d)
-		}
-	}
-	if dow == 0 {
-		dow = 1 // Monday default per openCypher
-	}
-	return dateFromIsoWeek(int(y), week, dow)
-}
-
-// dateFromIsoWeek converts (ISO year, ISO week, day-of-week 1=Mon..7=Sun) to
-// a [DateValue].
-func dateFromIsoWeek(isoYear, isoWeek, dow int) (DateValue, error) {
-	if dow < 1 || dow > 7 || isoWeek < 1 || isoWeek > 53 {
-		return DateValue{}, fmt.Errorf("invalid ISO week: year=%d week=%d dow=%d", isoYear, isoWeek, dow)
-	}
-	// 4 January is always in ISO week 1.
-	jan4 := time.Date(isoYear, 1, 4, 0, 0, 0, 0, time.UTC)
-	// Monday of week 1.
-	w0 := int(jan4.Weekday())
-	if w0 == 0 { // Sunday → 7 in ISO numbering
-		w0 = 7
-	}
-	mondayWeek1 := jan4.AddDate(0, 0, -(w0 - 1))
-	t := mondayWeek1.AddDate(0, 0, (isoWeek-1)*7+(dow-1))
-	return DateFromTime(t), nil
-}
-
-// parseUint parses a non-negative integer.
-func parseUint(s string) (uint64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-// ParseLocalTime parses ISO-8601 time strings without zone: HH:MM:SS[.frac],
-// HHMMSS[.frac], HH:MM, HHMM, HH.
-func ParseLocalTime(s string) (LocalTimeValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return LocalTimeValue{}, fmt.Errorf("empty time string")
-	}
-	h, m, sec, ns, _, err := parseTimeComponents(s)
-	if err != nil {
-		return LocalTimeValue{}, err
-	}
-	return NewLocalTime(h, m, sec, ns), nil
-}
-
-// ParseTime parses ISO-8601 time strings WITH zone: HH:MM:SS[.frac]±HH:MM or
-// HH:MM:SS[.frac]Z. Bare time strings (no zone) are rejected.
-func ParseTime(s string) (TimeValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return TimeValue{}, fmt.Errorf("empty time string")
-	}
-	h, m, sec, ns, off, err := parseTimeComponents(s)
-	if err != nil {
-		return TimeValue{}, err
-	}
-	return NewTime(h, m, sec, ns, off), nil
-}
-
-// parseTimeComponents extracts (h, m, s, ns, offsetSec) from a time string.
-// offsetSec is set to 0 when no zone is present. Both compact (HHMMSS) and
-// extended (HH:MM:SS) forms are accepted.
-//
-//nolint:gocritic // Sequential extract of multiple optional fields; the named-result signature is the natural Go idiom for this multi-value parser.
-func parseTimeComponents(s string) (h, m, sec, ns, offsetSec int, err error) {
-	// Extract the zone suffix first.
-	rest := s
-	offsetSec = 0
-	if idx := indexZoneStart(s); idx >= 0 {
-		rest = s[:idx]
-		off, oerr := parseOffset(s[idx:])
-		if oerr != nil {
-			err = oerr
-			return
-		}
-		offsetSec = off
-	}
-	// Split on '.' for fractional seconds.
-	mainPart, fracStr, _ := strings.Cut(rest, ".")
-	// Parse the H/M/S triple.
-	hh, mm, ss, perr := parseHMS(mainPart)
-	if perr != nil {
-		err = perr
-		return
-	}
-	h, m, sec = hh, mm, ss
-	// Parse fractional seconds (max 9 digits).
-	if fracStr != "" {
-		if len(fracStr) > 9 {
-			fracStr = fracStr[:9]
-		}
-		// Right-pad with zeros to 9 digits to get nanoseconds.
-		padded := fracStr + strings.Repeat("0", 9-len(fracStr))
-		nv, perr := strconv.ParseUint(padded, 10, 64)
-		if perr != nil {
-			err = fmt.Errorf("invalid fractional seconds: %q", fracStr)
-			return
-		}
-		ns = int(nv)
-	}
-	return
-}
-
-// parseHMS extracts hours/minutes/seconds from a compact or extended time
-// string. Supported: HH, HHMM, HHMMSS, HH:MM, HH:MM:SS.
-func parseHMS(s string) (h, m, sec int, err error) {
-	if strings.Contains(s, ":") {
-		parts := strings.Split(s, ":")
-		switch len(parts) {
-		case 1:
-			h, err = parseInt(parts[0])
-		case 2:
-			h, err = parseInt(parts[0])
-			if err == nil {
-				m, err = parseInt(parts[1])
-			}
-		case 3:
-			h, err = parseInt(parts[0])
-			if err == nil {
-				m, err = parseInt(parts[1])
-				if err == nil {
-					sec, err = parseInt(parts[2])
-				}
-			}
-		default:
-			err = fmt.Errorf("invalid time triple: %q", s)
-		}
-		return
-	}
-	// Compact.
-	switch len(s) {
-	case 2:
-		h, err = parseInt(s)
-	case 4:
-		h, err = parseInt(s[:2])
-		if err == nil {
-			m, err = parseInt(s[2:])
-		}
-	case 6:
-		h, err = parseInt(s[:2])
-		if err == nil {
-			m, err = parseInt(s[2:4])
-			if err == nil {
-				sec, err = parseInt(s[4:])
-			}
-		}
-	default:
-		err = fmt.Errorf("invalid compact time: %q", s)
-	}
-	return
-}
-
-// parseInt parses a non-negative decimal integer into int.
-func parseInt(s string) (int, error) {
-	if s == "" {
-		return 0, fmt.Errorf("empty integer")
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
-// indexZoneStart returns the index of the zone-suffix start, or -1 if none.
-// The zone starts at 'Z', '+', or '-'. A leading '-' in the year portion is
-// out of scope (callers pass only the time tail).
-func indexZoneStart(s string) int {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == 'Z' || c == '+' {
-			return i
-		}
-		// '-' is a zone indicator only if preceded by digits (HMS body).
-		// We look at the position: after at least 2 chars of HMS.
-		if c == '-' && i >= 2 {
-			return i
-		}
-	}
-	return -1
-}
-
-// parseOffset parses a zone offset suffix: "Z", "+HH:MM", "+HHMM", "+HH",
-// "-HH:MM", "-HHMM", or "-HH". An optional trailing bracketed IANA zone name
-// (e.g. "+02:00[Europe/Stockholm]") is stripped — the numeric offset is the
-// canonical wall-clock anchor and is preserved verbatim in the result.
-func parseOffset(s string) (int, error) {
-	// Drop a trailing bracketed IANA zone name. The named location is not
-	// preserved in [TimeValue]; the numeric offset is what later arithmetic
-	// uses, so dropping the bracket here keeps the parser tolerant of the
-	// extended Neo4j-style zone suffix accepted by openCypher tests.
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		s = s[:i]
-	}
-	if s == "Z" {
-		return 0, nil
-	}
-	if len(s) < 3 {
-		return 0, fmt.Errorf("invalid offset: %q", s)
-	}
-	var sign int
-	switch s[0] {
-	case '+':
-		sign = 1
-	case '-':
-		sign = -1
-	default:
-		return 0, fmt.Errorf("invalid offset sign: %q", s)
-	}
-	rest := s[1:]
-	// Strip colon if present.
-	rest = strings.ReplaceAll(rest, ":", "")
-	switch len(rest) {
-	case 2: // HH
-		h, err := strconv.Atoi(rest)
-		if err != nil {
-			return 0, err
-		}
-		return sign * h * 3600, nil
-	case 4: // HHMM
-		h, err := strconv.Atoi(rest[:2])
-		if err != nil {
-			return 0, err
-		}
-		m, err := strconv.Atoi(rest[2:])
-		if err != nil {
-			return 0, err
-		}
-		return sign * (h*3600 + m*60), nil
-	case 6: // HHMMSS — historical sub-minute IANA zones (e.g. +00:53:28).
-		h, err := strconv.Atoi(rest[:2])
-		if err != nil {
-			return 0, err
-		}
-		m, err := strconv.Atoi(rest[2:4])
-		if err != nil {
-			return 0, err
-		}
-		s, err := strconv.Atoi(rest[4:])
-		if err != nil {
-			return 0, err
-		}
-		return sign * (h*3600 + m*60 + s), nil
-	default:
-		return 0, fmt.Errorf("invalid offset body: %q", rest)
-	}
-}
-
-// ParseLocalDateTime parses ISO-8601 local date-time: YYYY-MM-DDTHH:MM:SS[.frac]
-// with no zone suffix. Both extended (with separators) and compact forms are
-// accepted; the 'T' separator may be lowercase. A bare date with no time
-// component is accepted as midnight (00:00:00.000000000).
-func ParseLocalDateTime(s string) (LocalDateTimeValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return LocalDateTimeValue{}, fmt.Errorf("empty local date-time")
-	}
-	// Skip a leading sign before scanning for the date/time separator —
-	// extended ISO year syntax ([+-]Y+…) reuses the same character.
-	scan := s
-	if scan[0] == '+' || scan[0] == '-' {
-		scan = scan[1:]
-	}
-	rel := strings.IndexAny(scan, "Tt")
-	if rel < 0 {
-		// Bare date: time defaults to 00:00:00.
-		dv, err := ParseDate(s)
-		if err != nil {
-			return LocalDateTimeValue{}, err
-		}
-		return NewLocalDateTime(dv.Year, dv.Month, dv.Day, 0, 0, 0, 0), nil
-	}
-	idx := rel + (len(s) - len(scan))
-	dv, err := ParseDate(s[:idx])
-	if err != nil {
-		return LocalDateTimeValue{}, err
-	}
-	lt, err := ParseLocalTime(s[idx+1:])
-	if err != nil {
-		return LocalDateTimeValue{}, err
-	}
-	hh := int(lt.Nanos / int64(time.Hour))
-	rem := lt.Nanos % int64(time.Hour)
-	mm := int(rem / int64(time.Minute))
-	rem %= int64(time.Minute)
-	ss := int(rem / int64(time.Second))
-	nn := int(rem % int64(time.Second))
-	return NewLocalDateTime(dv.Year, dv.Month, dv.Day, hh, mm, ss, nn), nil
-}
-
-// ParseDateTime parses ISO-8601 zoned date-time: YYYY-MM-DDTHH:MM:SS[.frac][±HH:MM|Z].
-// A zone suffix is required. An optional trailing bracketed IANA zone name
-// (e.g. "[Europe/Stockholm]") is honoured when [time.LoadLocation] resolves
-// it; otherwise the numeric offset is used to build a fixed-zone location.
-func ParseDateTime(s string) (DateTimeValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return DateTimeValue{}, fmt.Errorf("empty date-time")
-	}
-	// Extract an optional [Zone/Name] suffix before slicing the body —
-	// ParseTime drops the bracket section silently via parseOffset, so we
-	// need to peel it here to honour the named zone for the DateTime.
-	var zoneName string
-	if i := strings.LastIndexByte(s, '['); i >= 0 && strings.HasSuffix(s, "]") {
-		zoneName = s[i+1 : len(s)-1]
-		s = s[:i]
-	}
-	idx := strings.IndexAny(s, "Tt")
-	if idx < 0 {
-		return DateTimeValue{}, fmt.Errorf("missing T separator: %q", s)
-	}
-	dv, err := ParseDate(s[:idx])
-	if err != nil {
-		return DateTimeValue{}, err
-	}
-	tv, err := ParseTime(s[idx+1:])
-	if err != nil {
-		return DateTimeValue{}, err
-	}
-	loc := offsetLocation(int(tv.OffsetSec))
-	if zoneName != "" {
-		if l, lerr := time.LoadLocation(zoneName); lerr == nil {
-			loc = l
-		}
-	}
-	hh := int(tv.Nanos / int64(time.Hour))
-	rem := tv.Nanos % int64(time.Hour)
-	mm := int(rem / int64(time.Minute))
-	rem %= int64(time.Minute)
-	ss := int(rem / int64(time.Second))
-	nn := int(rem % int64(time.Second))
-	return NewDateTime(dv.Year, dv.Month, dv.Day, hh, mm, ss, nn, loc), nil
-}
-
-// offsetLocation returns a [time.Location] for the given UTC-offset seconds.
-// UTC is returned for offset 0.
-func offsetLocation(offsetSec int) *time.Location {
-	if offsetSec == 0 {
-		return time.UTC
-	}
-	return time.FixedZone(formatOffsetSec(offsetSec), offsetSec)
-}
-
-// ParseDuration parses an ISO-8601 duration in either form:
-//
-//	Designator form     P[nY][nMo][nW][nD][T[nH][nMi][nS]]
-//	Date-and-time form  PYYYY-MM-DDTHH:MM:SS[.fraction]
-//
-// Fractional components are supported for the final emitted unit (per openCypher);
-// internally the parser absorbs fractional months/days as fractional seconds added
-// to the appropriate component.
-//
-// Sequential state-machine over ISO-8601 duration components.
-func ParseDuration(s string) (DurationValue, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || (s[0] != 'P' && s[0] != 'p') {
-		return DurationValue{}, fmt.Errorf("invalid duration prefix: %q", s)
-	}
-	rest := s[1:]
-	// Date-and-time alternative form: the body contains a "-" or ":"
-	// before any designator letter. ISO 8601 lets a duration be expressed
-	// as the literal "PYYYY-MM-DDTHH:MM:SS[.frac]" — components are
-	// positional rather than tagged, but the openCypher TCK accepts it
-	// (Temporal2 [7] row 'P2012-02-02T14:37:21.545' → P2012Y2M2DT14H37M21.545S).
-	if isISODateTimeDuration(rest) {
-		return parseISODateTimeDuration(rest, s)
-	}
-	var (
-		months  int64
-		days    int64
-		seconds int64
-		nanos   int32
-	)
-	inTime := false
-	for rest != "" {
-		if rest[0] == 'T' || rest[0] == 't' {
-			inTime = true
-			rest = rest[1:]
-			continue
-		}
-		// Parse numeric prefix (possibly negative, possibly fractional).
-		num, unit, tail, err := scanDurationToken(rest)
-		if err != nil {
-			return DurationValue{}, err
-		}
-		rest = tail
-		intPart, fracPart := splitFractional(num)
-		switch {
-		case !inTime && unit == 'Y':
-			months += intPart * 12
-			// Fractional years → fractional months → carry into days/seconds later.
-			fracMonths := fracPart * 12
-			fInt, fFrac := splitFloat(fracMonths)
-			months += fInt
-			days += daysPerMonthEstimate(fFrac)
-		case !inTime && unit == 'M':
-			months += intPart
-			// Fractional months → carry into seconds (avg month =
-			// 30.4368750 days = 365.2425/12, the Gregorian average
-			// per openCypher).
-			daysFloat := fracPart * 30.436875
-			d, sNano := splitDaysToSeconds(daysFloat)
-			days += d
-			seconds += sNano / 1_000_000_000
-			nanos += int32(sNano % 1_000_000_000)
-		case !inTime && unit == 'W':
-			days += intPart * 7
-			// Fractional weeks → seconds.
-			daysFloat := fracPart * 7
-			d, sNano := splitDaysToSeconds(daysFloat)
-			days += d
-			seconds += sNano / 1_000_000_000
-			nanos += int32(sNano % 1_000_000_000)
-		case !inTime && unit == 'D':
-			days += intPart
-			daysFloat := fracPart
-			_, sNano := splitDaysToSeconds(daysFloat)
-			seconds += sNano / 1_000_000_000
-			nanos += int32(sNano % 1_000_000_000)
-		case inTime && unit == 'H':
-			seconds += intPart * 3600
-			// Fractional hours → seconds + nanos. math.Round absorbs the
-			// IEEE-754 inexactness that strconv.ParseFloat introduces for
-			// decimal fractions like "0.001" — without it, the float
-			// round-trip can land 1 nanosecond short of the canonical form,
-			// which breaks the duration(toString(d)) = d equality the TCK
-			// asserts (Temporal6 [6] {seconds: -2, milliseconds: -1}).
-			extraNs := int64(math.Round(fracPart * 3600 * 1_000_000_000))
-			seconds += extraNs / 1_000_000_000
-			nanos += int32(extraNs % 1_000_000_000)
-		case inTime && unit == 'M':
-			seconds += intPart * 60
-			extraNs := int64(math.Round(fracPart * 60 * 1_000_000_000))
-			seconds += extraNs / 1_000_000_000
-			nanos += int32(extraNs % 1_000_000_000)
-		case inTime && unit == 'S':
-			seconds += intPart
-			extraNs := int64(math.Round(fracPart * 1_000_000_000))
-			seconds += extraNs / 1_000_000_000
-			nanos += int32(extraNs % 1_000_000_000)
-		default:
-			return DurationValue{}, fmt.Errorf("unexpected duration unit %q in %q", unit, s)
-		}
-	}
-	return NewDuration(months, days, seconds, nanos), nil
-}
-
-// isISODateTimeDuration reports whether the body (after the leading 'P')
-// is in the date-and-time alternative form rather than the designator
-// form. The two are unambiguous: the alternative form contains either
-// '-' (separating year/month/day) or ':' (separating hour/minute/second)
-// before any designator letter (Y, M, W, D, H, S after T). Designator
-// form may include '-' inside negative numeric components (e.g. "P-5D"),
-// so a leading sign is skipped before the scan.
-func isISODateTimeDuration(rest string) bool {
-	if rest == "" {
-		return false
-	}
-	i := 0
-	if rest[0] == '+' || rest[0] == '-' {
-		i = 1
-	}
-	for ; i < len(rest); i++ {
-		ch := rest[i]
-		if ch == '-' || ch == ':' {
-			return true
-		}
-		if ch >= 'A' && ch <= 'Z' {
-			return false
-		}
-		if ch >= 'a' && ch <= 'z' {
-			return false
-		}
-	}
-	return false
-}
-
-// parseISODateTimeDuration handles the "PYYYY-MM-DDTHH:MM:SS[.frac]"
-// alternative form. The original full string is passed in for error
-// messages so the caller's surrounding context is preserved.
-func parseISODateTimeDuration(body, full string) (DurationValue, error) {
-	// Split on T (case-insensitive). The date part may be missing
-	// (PT14:37:21) but the alternative form normally requires it.
-	tIdx := -1
-	for i := 0; i < len(body); i++ {
-		if body[i] == 'T' || body[i] == 't' {
-			tIdx = i
-			break
-		}
-	}
-	datePart := body
-	timePart := ""
-	if tIdx >= 0 {
-		datePart = body[:tIdx]
-		timePart = body[tIdx+1:]
-	}
-	var months, days, seconds int64
-	var nanos int32
-	if datePart != "" {
-		// YYYY-MM-DD (each field positional, no leading zero requirement
-		// beyond what ParseInt accepts).
-		parts := strings.Split(datePart, "-")
-		if len(parts) != 3 {
-			return DurationValue{}, fmt.Errorf("invalid duration date part %q in %q", datePart, full)
-		}
-		y, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid year %q in %q", parts[0], full)
-		}
-		mo, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid month %q in %q", parts[1], full)
-		}
-		d, err := strconv.ParseInt(parts[2], 10, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid day %q in %q", parts[2], full)
-		}
-		months = y*12 + mo
-		days = d
-	}
-	if timePart != "" {
-		// HH:MM:SS[.frac]
-		parts := strings.Split(timePart, ":")
-		if len(parts) != 3 {
-			return DurationValue{}, fmt.Errorf("invalid duration time part %q in %q", timePart, full)
-		}
-		h, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid hour %q in %q", parts[0], full)
-		}
-		mi, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid minute %q in %q", parts[1], full)
-		}
-		// Seconds may carry a fractional component (.545 etc.).
-		secStr := strings.Replace(parts[2], ",", ".", 1)
-		sf, err := strconv.ParseFloat(secStr, 64)
-		if err != nil {
-			return DurationValue{}, fmt.Errorf("invalid second %q in %q", parts[2], full)
-		}
-		secInt := int64(sf)
-		secFrac := sf - float64(secInt)
-		seconds = h*3600 + mi*60 + secInt
-		nanos = int32(math.Round(secFrac * 1_000_000_000))
-	}
-	return NewDuration(months, days, seconds, nanos), nil
-}
-
-// scanDurationToken returns (numeric, unit, tail) extracted from the head of s.
-// Negative numbers are supported via a leading '-'. Decimal fractions are
-// supported via '.' or ',' (ISO allows comma).
-func scanDurationToken(s string) (num float64, unit byte, tail string, err error) {
-	i := 0
-	if i < len(s) && (s[i] == '+' || s[i] == '-') {
-		i++
-	}
-	for i < len(s) && (isDigit(s[i]) || s[i] == '.' || s[i] == ',') {
-		i++
-	}
-	if i == 0 || i == len(s) {
-		err = fmt.Errorf("missing duration unit in %q", s)
-		return
-	}
-	body := s[:i]
-	body = strings.Replace(body, ",", ".", 1)
-	num, err = strconv.ParseFloat(body, 64)
-	if err != nil {
-		return
-	}
-	unit = s[i]
-	tail = s[i+1:]
-	return
-}
-
-// isDigit reports whether b is an ASCII digit.
-func isDigit(b byte) bool { return b >= '0' && b <= '9' }
-
-// splitFractional returns the integer floor and fractional remainder of f.
-func splitFractional(f float64) (intPart int64, fracPart float64) {
-	intPart = int64(f)
-	fracPart = f - float64(intPart)
-	return
-}
-
-// splitFloat returns the integer floor and the leftover fraction.
-func splitFloat(f float64) (intPart int64, fracPart float64) {
-	intPart = int64(f)
-	fracPart = f - float64(intPart)
-	return
-}
-
-// daysPerMonthEstimate returns the approximate number of whole days for the
-// fractional months input, using the Gregorian average month
-// (365.2425/12 = 30.4368750 days) — the constant openCypher uses for
-// fractional-month-to-day projection in its duration model.
-func daysPerMonthEstimate(fracMonths float64) int64 {
-	return int64(fracMonths * 30.436875)
-}
-
-// splitDaysToSeconds returns (whole days, total nanoseconds for the rest).
-func splitDaysToSeconds(d float64) (days, nanos int64) {
-	whole := int64(d)
-	frac := d - float64(whole)
-	ns := int64(math.Round(frac * 86400 * 1_000_000_000))
-	return whole, ns
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Arithmetic primitives (used by evalArith)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1497,8 +690,20 @@ func addMonthsDaysChecked(t time.Time, months, days int64) (time.Time, bool) {
 		return t, false
 	}
 	h, mn, s := t.Clock()
-	t = time.Date(year, month, day+int(days), h, mn, s, t.Nanosecond(), t.Location())
+	wall := time.Date(year, month, day+int(days), h, mn, s, t.Nanosecond(), time.UTC)
+	_, off := t.Zone()
+	if same := wall.Add(-time.Duration(off) * time.Second).In(t.Location()); sameOffset(same, off) {
+		t = same // also in the hour that the zone repeats
+	} else {
+		t = wallTime(wall, t.Location())
+	}
 	return t, temporalYearInRange(int64(t.Year()))
+}
+
+// sameOffset reports whether t is off seconds east of UTC.
+func sameOffset(t time.Time, off int) bool {
+	_, o := t.Zone()
+	return o == off
 }
 
 // addSecondsChecked adds seconds and nanos to t as an absolute shift, the
@@ -1711,6 +916,57 @@ func temporalPlusDuration(t Value, d DurationValue, sub bool) (v Value, ok bool,
 	return Null, false, nil
 }
 
+// Errors of the arithmetic of durations (rmp #3929).
+var (
+	errDurationOverflow = &EvalError{Msg: "ArithmeticOverflow: duration arithmetic result is out of range"}
+	errDurationByZero   = &EvalError{Msg: "ArithmeticError: / by zero"}
+)
+
+// checkedDuration returns the result of an operation of [evalTemporalArith]: d, or an
+// overflow when the operation did not fit or d is longer than duration() accepts.
+func checkedDuration(d DurationValue, ok bool) (Value, bool, error) {
+	if !ok || !calendar.DurationFits(d.Months, d.Days, d.Seconds) {
+		return Null, true, errDurationOverflow
+	}
+	return d, true, nil
+}
+
+// addDurationsChecked returns a + b, or a - b with sub, and whether every component fits.
+func addDurationsChecked(a, b DurationValue, sub bool) (DurationValue, bool) {
+	if sub {
+		n, ok := negateDurationChecked(b)
+		if !ok {
+			return DurationValue{}, false
+		}
+		b = n
+	}
+	nanos := int64(a.Nanos) + int64(b.Nanos)
+	months, ok1 := calendar.AddScaled(a.Months, b.Months, 1)
+	days, ok2 := calendar.AddScaled(a.Days, b.Days, 1)
+	seconds, ok3 := calendar.AddScaled(a.Seconds, b.Seconds, 1)
+	seconds, ok4 := calendar.AddScaled(seconds, nanos/nanosPerSecond, 1)
+	return NewDuration(months, days, seconds, int32(nanos%nanosPerSecond)), ok1 && ok2 && ok3 && ok4
+}
+
+// mulDurationChecked returns d times k and whether every component fits.
+func mulDurationChecked(d DurationValue, k int64) (DurationValue, bool) {
+	small := func(v int64) bool { return v == int64(int32(v)) }
+	if small(d.Months) && small(d.Days) && small(d.Seconds) && small(k) {
+		return MulDuration(d, k), true // no product reaches 1<<62
+	}
+	return scaleDuration(d, new(big.Rat).SetInt64(k))
+}
+
+// mulDurationFloatChecked returns d times k and whether that is a duration: it is none
+// when k is infinite or NaN.
+func mulDurationFloatChecked(d DurationValue, k float64) (DurationValue, bool) {
+	r, ok := decimalFactor(k)
+	if !ok || math.IsInf(k, 0) {
+		return DurationValue{}, false
+	}
+	return scaleDuration(d, r)
+}
+
 // AddDurations returns a new Duration that is the sum of a and b.
 func AddDurations(a, b DurationValue) DurationValue {
 	return NewDuration(a.Months+b.Months, a.Days+b.Days, a.Seconds+b.Seconds, a.Nanos+b.Nanos)
@@ -1726,44 +982,88 @@ func NegateDuration(d DurationValue) DurationValue {
 	return NewDuration(-d.Months, -d.Days, -d.Seconds, -d.Nanos)
 }
 
-// MulDuration scales d by an integer factor.
+// MulDuration scales d by an integer factor. The product is exact when its months,
+// days and seconds fit in an int64.
 func MulDuration(d DurationValue, k int64) DurationValue {
-	return NewDuration(d.Months*k, d.Days*k, d.Seconds*k, int32(int64(d.Nanos)*k))
+	// nanos * k can exceed an int64: split k, so that both products stay small.
+	const giga = int64(time.Second)
+	high, low := k/giga, k%giga
+	sub := int64(d.Nanos) * low // below 1e18
+	return NewDuration(d.Months*k, d.Days*k, d.Seconds*k+int64(d.Nanos)*high+sub/giga, int32(sub%giga))
 }
 
-// MulDurationFloat scales d by a floating-point factor. The result rounds
-// fractional months/days into the seconds component using the same
-// 30.4368750-day Gregorian-month approximation as [ParseDuration].
+// MulDurationFloat scales d by a floating-point factor. The fraction of a month
+// becomes days, and that of a day seconds, a month being the mean Gregorian month of
+// [ParseDuration]. The fraction of a nanosecond is dropped, as the openCypher TCK
+// expects: duration({nanoseconds: 1}) * 0.5 is zero.
 //
-// Fractional nanoseconds (the smallest representable unit) are truncated
-// toward zero — Java's `(long)` cast behaviour, matching the openCypher
-// TCK convention for `duration * scalar` and `duration / scalar`. A
-// half-nano result therefore disappears rather than rounding up: e.g.
-// `duration({nanoseconds: 1}) / 2` yields zero nanoseconds, not 1.
+// The factor counts as the decimal number that it prints as, and the result is exact
+// for it. It is the zero duration for NaN, and a component that does not fit in an
+// int64 becomes the nearest one that does.
 func MulDurationFloat(d DurationValue, k float64) DurationValue {
-	months := float64(d.Months) * k
-	days := float64(d.Days) * k
-	seconds := float64(d.Seconds) * k
-	nanos := float64(d.Nanos) * k
-
-	mInt, mFrac := splitFloat(months)
-	// Fractional months → seconds via Gregorian 30.4368750-day estimate.
-	extraDays := mFrac * 30.436875
-	dInt, dFrac := splitFloat(days + extraDays)
-	// Fractional days → seconds.
-	extraNs := int64(math.Round(dFrac * 86400 * 1_000_000_000))
-	sInt, sFrac := splitFloat(seconds)
-	extraNs += int64(math.Round(sFrac * 1_000_000_000))
-	totalNanos := int64(nanos) + extraNs
-	return NewDuration(mInt, dInt, sInt+totalNanos/1_000_000_000, int32(totalNanos%1_000_000_000))
-}
-
-// DivDurationFloat divides d by k. Returns the zero duration when k is zero.
-func DivDurationFloat(d DurationValue, k float64) DurationValue {
-	if k == 0 {
+	r, ok := decimalFactor(k)
+	if !ok {
 		return DurationValue{}
 	}
-	return MulDurationFloat(d, 1.0/k)
+	p, _ := scaleDuration(d, r)
+	return p
+}
+
+// DivDurationFloat divides d by k, with the fractions carried and the number read as
+// [MulDurationFloat] does, so [MulDuration] by a whole k and then a division by k gives
+// d. It returns the zero duration when k is zero.
+func DivDurationFloat(d DurationValue, k float64) DurationValue {
+	r, ok := decimalFactor(k)
+	if !ok || r.Sign() == 0 {
+		return DurationValue{}
+	}
+	q, _ := scaleDuration(d, r.Inv(r))
+	return q
+}
+
+// decimalFactor returns the shortest decimal number that reads as k, exactly. An
+// infinite k counts as the largest finite one; ok is false for NaN.
+func decimalFactor(k float64) (r *big.Rat, ok bool) {
+	if math.IsNaN(k) {
+		return nil, false
+	}
+	k = max(-math.MaxFloat64, min(math.MaxFloat64, k))
+	return new(big.Rat).SetString(strconv.FormatFloat(k, 'g', -1, 64))
+}
+
+// scaleDuration returns d times r in whole numbers, truncated to the nanosecond. ok is
+// false when a component does not fit in an int64; it is then the nearest that does.
+func scaleDuration(d DurationValue, r *big.Rat) (p DurationValue, ok bool) {
+	const nanosPerDay, nanosPerMonth = secondsPerDay * nanosPerSecond, secondsPerMonth * nanosPerSecond
+	num, den := r.Num(), r.Denom()
+	// split divides v by den*per and returns the quotient and the rest.
+	split := func(v *big.Int, per int64) (q, rest *big.Int) {
+		return new(big.Int).QuoRem(v, new(big.Int).Mul(den, big.NewInt(per)), new(big.Int))
+	}
+	scaled := func(v, per int64) *big.Int {
+		n := big.NewInt(v)
+		return n.Mul(n, big.NewInt(per)).Mul(n, num)
+	}
+	// Each value is in units of 1/den nanoseconds.
+	months, rest := split(scaled(d.Months, nanosPerMonth), nanosPerMonth)
+	days, rest := split(rest.Add(rest, scaled(d.Days, nanosPerDay)), nanosPerDay)
+	rest.Add(rest, scaled(d.Seconds, nanosPerSecond))
+	nanos, _ := split(rest.Add(rest, scaled(int64(d.Nanos), 1)), 1)
+	seconds, sub := new(big.Int).QuoRem(nanos, big.NewInt(nanosPerSecond), new(big.Int))
+	return NewDuration(nearestInt64(months), nearestInt64(days), nearestInt64(seconds), int32(sub.Int64())),
+		months.IsInt64() && days.IsInt64() && seconds.IsInt64() &&
+			(seconds.Int64() != math.MinInt64 || sub.Sign() >= 0) // NewDuration borrows a second
+}
+
+// nearestInt64 returns v, or the int64 nearest to it.
+func nearestInt64(v *big.Int) int64 {
+	switch {
+	case v.IsInt64():
+		return v.Int64()
+	case v.Sign() < 0:
+		return math.MinInt64
+	}
+	return math.MaxInt64
 }
 
 // SubDates returns the duration from b to a (a - b) using calendar-based
@@ -1878,6 +1178,9 @@ func SubTimes(a, b TimeValue) DurationValue {
 //	  years, months, days, hours, minutes, seconds, milliseconds, microseconds,
 //	  nanoseconds, monthsOfYear, ...
 //
+// ok is false when the kind of v has no such component; the component is nil when it does
+// not fit in an int64.
+//
 // Sequential field dispatch over six temporal kinds; splitting hides the mapping.
 func temporalAccessor(v Value, key string) (Value, bool) {
 	switch t := v.(type) {
@@ -1957,7 +1260,7 @@ func localDateTimeAccessor(v LocalDateTimeValue, key string) (Value, bool) {
 	case "epochSeconds":
 		return IntegerValue(t.Unix()), true
 	case "epochMillis":
-		return IntegerValue(t.UnixMilli()), true
+		return unitsOf(t.Unix(), int64(t.Nanosecond()/1_000_000), 1_000), true
 	}
 	return nil, false
 }
@@ -2030,6 +1333,20 @@ func timeAccessor(v TimeValue, key string) (Value, bool) {
 	return nil, false
 }
 
+// unitsOf returns seconds and part, a part of a second in units of 1/perSecond, in that
+// unit, or nil when the number does not fit in an int64.
+func unitsOf(seconds, part, perSecond int64) Value {
+	if seconds < 0 { // the lowest value that fits has a second below the range
+		seconds++
+		part -= perSecond
+	}
+	n, ok := calendar.AddScaled(part, seconds, perSecond)
+	if !ok {
+		return nil
+	}
+	return IntegerValue(n)
+}
+
 // durationAccessor returns components of a Duration.
 //
 // Direct accessor table; splitting would hide the field mapping.
@@ -2050,11 +1367,11 @@ func durationAccessor(d DurationValue, key string) (Value, bool) {
 	case "seconds":
 		return IntegerValue(d.Seconds), true
 	case "milliseconds":
-		return IntegerValue(d.Seconds*1000 + int64(d.Nanos)/1_000_000), true
+		return unitsOf(d.Seconds, int64(d.Nanos)/1_000_000, 1_000), true
 	case "microseconds":
-		return IntegerValue(d.Seconds*1_000_000 + int64(d.Nanos)/1_000), true
+		return unitsOf(d.Seconds, int64(d.Nanos)/1_000, 1_000_000), true
 	case "nanoseconds":
-		return IntegerValue(d.Seconds*1_000_000_000 + int64(d.Nanos)), true
+		return unitsOf(d.Seconds, int64(d.Nanos), 1_000_000_000), true
 	case "monthsOfYear":
 		return IntegerValue(d.Months % 12), true
 	case "monthsOfQuarter":

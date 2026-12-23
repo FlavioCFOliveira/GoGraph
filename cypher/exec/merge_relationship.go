@@ -334,11 +334,11 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	}
 	srcID, srcOk := nodeIDFromValue(row[op.srcCol])
 	dstID, dstOk := nodeIDFromValue(row[op.dstCol])
-	if !srcOk || !dstOk {
-		// Endpoint is null (e.g. from OPTIONAL MATCH) — pass through
-		// without mutating the graph; standard openCypher behaviour.
-		*out = row
-		return true, nil
+	if !srcOk {
+		return false, op.endpointError(op.srcCol, row)
+	}
+	if !dstOk {
+		return false, op.endpointError(op.dstCol, row)
 	}
 	srcKey, sk := op.mutator.ResolveNodeLabel(srcID)
 	dstKey, dk := op.mutator.ResolveNodeLabel(dstID)
@@ -737,6 +737,20 @@ func (op *MergeRelationship) clearRelPropsAbsent(srcKey, dstKey string, handle u
 
 // Close closes the child operator.
 func (op *MergeRelationship) Close() error { return op.child.Close() }
+
+// endpointError is the error of a row whose column col holds no node.
+func (op *MergeRelationship) endpointError(col int, row Row) error {
+	name := ""
+	for v, c := range op.schema {
+		if c == col && (name == "" || v < name) {
+			name = v
+		}
+	}
+	if row[col] == nil || expr.IsNull(row[col]) {
+		return errNullEndpoint("MERGE", name)
+	}
+	return fmt.Errorf("exec: MergeRelationship: variable %q is not a node (got %T)", name, row[col])
+}
 
 // nodeIDFromValue extracts the storage-layer NodeID from a row column
 // that may carry either an IntegerValue (canonical in-pipeline form)

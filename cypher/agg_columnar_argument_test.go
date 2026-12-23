@@ -42,13 +42,22 @@ import (
 // cols, sorted so row order is irrelevant.
 func runAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols ...string) []string {
 	t.Helper()
+	out, err := tryAggRows(t, g, query, cols...)
+	if err != nil {
+		t.Fatalf("Err(%q): %v", query, err)
+	}
+	return out
+}
+
+// tryAggRows is [runAggRows] that returns the error the rows end with.
+func tryAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols ...string) (out []string, _ error) {
+	t.Helper()
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), query, nil)
 	if err != nil {
 		t.Fatalf("Run(%q): %v", query, err)
 	}
 	defer res.Close()
-	var out []string
 	for res.Next() {
 		rec := res.Record()
 		line := ""
@@ -57,16 +66,13 @@ func runAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols 
 		}
 		out = append(out, line)
 	}
-	if err := res.Err(); err != nil {
-		t.Fatalf("Err(%q): %v", query, err)
-	}
 	sort.Strings(out)
-	return out
+	return out, res.Err()
 }
 
 // assertArgColumnarMatchesFallback asserts that an aggregation whose argument is the
-// bare property `n.<prop>` (the columnar-eligible shape) returns exactly what the
-// same aggregation returns with the argument wrapped in coalesce(x, x) — an exact
+// bare property `n.<prop>` (the columnar-eligible shape) returns exactly the rows or
+// the error that the same aggregation returns with the argument wrapped in coalesce(x, x) — an exact
 // identity that forces the whole aggregation onto the boxed row path.
 //
 // aggTemplate must contain exactly one %s placeholder for the argument expression,
@@ -80,13 +86,13 @@ func assertArgColumnarMatchesFallback(
 ) []string {
 	t.Helper()
 	arg := "n." + prop
-	columnar := runAggRows(t, g,
+	columnar, columnarErr := tryAggRows(t, g,
 		"MATCH (n) RETURN "+groupClause+fmt.Sprintf(aggTemplate, arg), cols...)
-	fallback := runAggRows(t, g,
+	fallback, fallbackErr := tryAggRows(t, g,
 		"MATCH (n) RETURN "+groupClause+fmt.Sprintf(aggTemplate, "coalesce("+arg+", "+arg+")"), cols...)
-	if fmt.Sprint(columnar) != fmt.Sprint(fallback) {
-		t.Fatalf("columnar != row fallback for %q\n  columnar: %v\n  fallback: %v",
-			fmt.Sprintf(aggTemplate, arg), columnar, fallback)
+	if fmt.Sprint(columnar, columnarErr) != fmt.Sprint(fallback, fallbackErr) {
+		t.Fatalf("columnar != row fallback for %q\n  columnar: %v, error %v\n  fallback: %v, error %v",
+			fmt.Sprintf(aggTemplate, arg), columnar, columnarErr, fallback, fallbackErr)
 	}
 	return columnar
 }

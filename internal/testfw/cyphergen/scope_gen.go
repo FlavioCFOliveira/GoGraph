@@ -104,6 +104,7 @@ func (g *scopeGen) named(t scopeType) []string {
 
 var scopeNames = map[scopeType][]string{
 	tyNode: {"a", "b", "c"}, tyRel: {"r", "s"}, tyRels: {"rs", "r"}, tyPath: {"p", "q"}, tyInt: {"x", "y", "a", "k"},
+	tyVal: {"v", "y", "a", "k"},
 }
 
 // fresh returns a name that is not in scope.
@@ -152,6 +153,11 @@ func (g *scopeGen) clause(first bool, before []scopeClause) []scopeClause {
 		if p, ok := before[len(before)-1].(*cProj); ok && p != nil {
 			return []scopeClause{g.match(true, true), g.match(false, true)}
 		}
+	}
+	if !updated && g.chance(9) {
+		c := &cUnwind{x: g.mixedList(), v: g.fresh(tyVal)}
+		g.vars[c.v] = tyVal
+		return []scopeClause{c}
 	}
 	switch n := g.r.IntN(100); {
 	case updated, !first && n < 36:
@@ -619,7 +625,7 @@ func (g *scopeGen) projection(ret bool) scopeClause {
 			add(c, alias, tyInts)
 		}
 	}
-	if aggregates {
+	if !g.typedItems(aggregates, add) && aggregates {
 		x := g.aggregate()
 		t := tyInt
 		if a, ok := x.(*xAgg); ok && a.name == "collect" {
@@ -652,6 +658,9 @@ func (g *scopeGen) projection(ret bool) scopeClause {
 	}
 	if g.chance(30) {
 		c.order = append(c.order, scopeSort{x: see.integer(1), desc: g.chance(40)})
+		if x := see.typedExpr(); x != nil && g.chance(60) {
+			c.order[0].x = x
+		}
 		if g.chance(50) {
 			c.order = append(c.order, scopeSort{x: see.integer(0)})
 		}
@@ -664,6 +673,12 @@ func (g *scopeGen) projection(ret bool) scopeClause {
 	}
 	if !ret && g.chance(45) {
 		c.where = see.boolean(1)
+		if x := see.typedBoolean(); x != nil && g.chance(50) {
+			c.where = x
+			if g.chance(25) {
+				c.where = &xBin{op: pickOf(g.r, "AND", "OR"), l: x, r: see.boolean(0)}
+			}
+		}
 		if g.chance(20) {
 			c.where = &xSub{kind: "EXISTS", body: see.body()}
 		}

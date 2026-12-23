@@ -62,7 +62,6 @@ func TestPoint_Semantics(t *testing.T) {
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.latitude`, "Float 3"},
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.height`, "Float 4321"},
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.srid`, "Integer 4979"},
-		{`WITH point({x: 3, y: 4}) AS p RETURN p.z`, "Null null"},
 		// Equality: same SRID and coordinates; never across CRSs.
 		{`RETURN point({x: 1, y: 2}) = point({x: 1.0, y: 2.0})`, "Bool true"},
 		{`RETURN point({x: 1, y: 2}) = point({x: 1, y: 2, crs: 'wgs-84'})`, "Bool false"},

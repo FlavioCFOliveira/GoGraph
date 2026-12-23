@@ -980,7 +980,7 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			// treats a MERGE pattern referencing a null-bound entity as a
 			// runtime error rather than a silent no-op, since it can
 			// neither be matched against nor safely created.
-			return nil, fmt.Errorf("exec: MergePattern: bound variable %q is null", first.varName)
+			return nil, errNullEndpoint("MERGE", first.varName)
 		}
 		frontier = []binding{{{node: id}}}
 	} else {
@@ -1128,7 +1128,7 @@ func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, p
 			return nil, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("exec: MergePattern: bound variable %q is null", target.varName)
+			return nil, errNullEndpoint("MERGE", target.varName)
 		}
 		return op.appendHopInstances(nil, fromKey, key, id, hop, hopProps), nil
 	}
@@ -1251,7 +1251,7 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 				return nil, err
 			}
 			if !ok {
-				return nil, fmt.Errorf("bound variable %q is null", n.varName)
+				return nil, errNullEndpoint("MERGE", n.varName)
 			}
 			b[i].node, keys[i] = id, key
 			continue

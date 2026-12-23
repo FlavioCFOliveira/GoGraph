@@ -104,7 +104,7 @@ func TestStreamedPull_WireBytesIdentical(t *testing.T) {
 		"MATCH (n:P) RETURN n ORDER BY n.i",
 		"MATCH (a:P)-[r:NEXT]->(b) RETURN a, r, b ORDER BY a.i",
 		"MATCH p = (a:P)-[:NEXT*2]->(b) RETURN p ORDER BY a.i",
-		"MATCH (q:Q) RETURN q.t AS t ORDER BY toString(q.t)",
+		"MATCH (q:Q) RETURN q.t AS t ORDER BY q.t",
 		"UNWIND range(1, 25) AS x RETURN x, [x, x * 2] AS l, {k: x} AS m, null AS z",
 		"MATCH (n:P) RETURN count(n) AS c, sum(n.i) AS s",
 		// Result root = RETURN projection: entities encoded straight from the

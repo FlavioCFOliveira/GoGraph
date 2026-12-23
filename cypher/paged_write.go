@@ -92,6 +92,9 @@ type pagedExplicit struct {
 // closing it neither commits nor rolls back. A build error is returned as
 // buildErr with no Result; a pipeline error stays on the Result (its Err) and
 // is classified by [pagedMutatorAdapter.statementErr].
+//
+// The operators are closed here, before the caller decides between commit and
+// rollback, so that an error of a Close is an error of the statement (rmp #3927).
 func (e *Engine) execPagedStatement(
 	ctx context.Context,
 	a *pagedMutatorAdapter,
@@ -150,6 +153,9 @@ func (e *Engine) execPagedStatement(
 	r.counters = a.counters
 	r.materializeFresh(newFreshReader(a))
 	attachWriteProfile(r, op, prof)
+	if cerr := rs.Close(); cerr != nil && r.Err() == nil {
+		r.matErr = cerr
+	}
 	return r, notes, nil
 }
 

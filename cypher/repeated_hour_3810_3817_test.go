@@ -72,6 +72,7 @@ func TestDateTimeKeepsTheInstant_3817(t *testing.T) {
 		// A key that sets the wall clock is read on it, as before.
 		{"datetime({datetime: " + epoch1 + ", hour: 5})", "2018-10-28T05:30+01:00[Europe/Stockholm]"},
 		{"datetime({datetime: " + epoch2 + ", day: 27})", "2018-10-27T02:30+02:00[Europe/Stockholm]"},
-		{"datetime({datetime: " + utc1 + ", minute: 10, timezone: '+02:00'})", "2018-10-28T00:10+02:00"},
+		// The keys are read in the zone of the base, before the conversion (rmp #3921).
+		{"datetime({datetime: " + utc1 + ", minute: 10, timezone: '+02:00'})", "2018-10-28T02:10+02:00"},
 	})
 }

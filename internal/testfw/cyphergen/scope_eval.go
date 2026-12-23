@@ -49,6 +49,9 @@ type scopeEval struct {
 	row         int // the row the current clause is at
 	order       int // the order in which an updating clause takes its rows; see rowAt
 	readDeleted bool
+	reached     map[string]bool // the texts of the expressions that can refuse a value and were given one
+	depth       int             // of the clauses being evaluated: 1 for those of the statement
+	tail        []scopeClause   // the RETURN of the statement, while the clauses before it run
 }
 
 // maxScopeSteps bounds the work of one evaluation.
@@ -66,6 +69,9 @@ func (e *scopeEval) step() error {
 type ScopeResult struct {
 	Rows Rows
 	Star bool // RETURN *: openCypher does not order the columns
+	// Unreached is set when an expression that can refuse a value was given none. An
+	// engine that knows the types may refuse it without a row.
+	Unreached bool
 	// Final is the graph after a statement that writes; Before is the graph it ran
 	// over.
 	Before, Final *ScopeGraph
@@ -101,7 +107,7 @@ func (q *ScopeQuery) Eval(g *ScopeGraph) (*ScopeResult, error) {
 }
 
 func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
-	e := &scopeEval{g: g, byID: map[uint64]int{}, relID: map[uint64]int{}, dead: map[any]bool{}, nextID: createdBase, order: order}
+	e := &scopeEval{g: g, byID: map[uint64]int{}, relID: map[uint64]int{}, dead: map[any]bool{}, nextID: createdBase, order: order, reached: map[string]bool{}}
 	if q.Writes() {
 		e.writable()
 	}
@@ -112,6 +118,7 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 		e.relID[g.Rels[i].ID] = i
 	}
 	last := len(q.clauses) - 1
+	e.tail = q.clauses[last:]
 	rows, err := e.clauses(q.clauses[:last], []row{{}})
 	if err != nil {
 		return nil, e.unlessOpen(err)
@@ -120,11 +127,13 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: no RETURN", ErrUnsupported)
 	}
+	e.tail = nil
 	out, err := e.project(ret, rows)
 	if err != nil {
 		return nil, e.unlessOpen(err)
 	}
 	res := &ScopeResult{Star: ret.star, Before: g}
+	res.Unreached = q.refusesUnreached(e.reached)
 	res.Rows.Columns = projectedNames(ret, q)
 	res.Rows.UnorderedList = make([]bool, len(res.Rows.Columns))
 	for _, r := range out.rows {
@@ -202,103 +211,120 @@ func projectedNames(p *cProj, q *ScopeQuery) []string {
 }
 
 func (e *scopeEval) clauses(cs []scopeClause, rows []row) ([]row, error) {
-	for _, cl := range cs {
-		if _, proj := cl.(*cProj); !proj { // project notes its own
-			e.noteReads(cl, rows)
-		}
-		var out []row
-		var err error
-		switch cl := cl.(type) {
-		case *cMatch:
-			for _, r := range rows {
-				n := len(out)
-				err = e.match(r, cl.paths, cl.where, func(m row) error {
-					out = append(out, maps.Clone(m))
-					return nil
-				})
-				if err != nil {
-					return nil, err
-				}
-				if cl.optional && len(out) == n {
-					m := maps.Clone(r)
-					for _, p := range cl.paths {
-						for _, v := range pathNames(p) {
-							if _, bound := m[v]; !bound {
-								m[v] = nil
-							}
-						}
-					}
-					out = append(out, m)
-				}
+	e.depth++
+	defer func() { e.depth-- }()
+	for i := range cs {
+		out, err := e.clause(cs[i], rows)
+		if err != nil {
+			rest := cs[i+1:]
+			if e.depth == 1 {
+				rest = slices.Concat(rest, e.tail)
 			}
-		case *cUnwind:
-			for _, r := range rows {
-				v, err := e.eval(cl.x, r)
-				if err != nil {
-					return nil, err
-				}
-				for _, el := range elements(v) {
-					m := maps.Clone(r)
-					m[cl.v] = el
-					out = append(out, m)
-				}
+			if p, ok := cs[i].(*cProj); ok && p.ret {
+				return nil, err // the body of a CALL: the clauses after it decide
 			}
-		case *cProj:
-			p, perr := e.project(cl, rows)
-			if perr != nil {
-				return nil, perr
-			}
-			out = p.rows
-			if e.keep != nil {
-				for _, r := range out {
-					for v, x := range e.keep {
-						r[v] = x
-					}
-				}
-			}
-		case *cCall:
-			writes := slices.ContainsFunc(cl.body, writesGraph)
-			if writes {
-				e.wrote, e.made, e.inCall = map[scopeCell]scopeWrite{}, false, true
-			}
-			parts := make([][]row, len(rows))
-			for i := range rows {
-				if writes {
-					i = rowAt(i, len(rows), e.order)
-					e.callRow = i
-				}
-				r := rows[i]
-				in := row{}
-				for _, v := range cl.imports {
-					in[v] = r[v]
-				}
-				keep := e.keep
-				e.keep = nil
-				sub, err := e.clauses(cl.body, []row{in})
-				e.keep = keep
-				if err != nil {
-					return nil, err
-				}
-				if isUpdate(cl.body[len(cl.body)-1]) {
-					parts[i] = []row{r}
-					continue
-				}
-				for _, s := range sub {
-					m := maps.Clone(r)
-					maps.Copy(m, s)
-					parts[i] = append(parts[i], m)
-				}
-			}
-			e.inCall, e.callRow = false, 0
-			out = slices.Concat(parts...)
-		default:
-			if out, err = e.update(cl, rows); err != nil {
-				return nil, err
-			}
+			return nil, e.reach(cs, i, rest, err)
 		}
 		rows = out
 	}
 	return rows, nil
+}
+
+func (e *scopeEval) clause(cl scopeClause, rows []row) ([]row, error) {
+	if _, proj := cl.(*cProj); !proj { // project notes its own
+		e.noteReads(cl, rows)
+	}
+	var out []row
+	var err error
+	switch cl := cl.(type) {
+	case *cMatch:
+		for _, r := range rows {
+			n := len(out)
+			err = e.match(r, cl.paths, cl.where, func(m row) error {
+				out = append(out, maps.Clone(m))
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if cl.optional && len(out) == n {
+				m := maps.Clone(r)
+				for _, p := range cl.paths {
+					for _, v := range pathNames(p) {
+						if _, bound := m[v]; !bound {
+							m[v] = nil
+						}
+					}
+				}
+				out = append(out, m)
+			}
+		}
+	case *cUnwind:
+		for _, r := range rows {
+			v, err := e.eval(cl.x, r)
+			if err != nil {
+				return nil, err
+			}
+			for _, el := range elements(v) {
+				m := maps.Clone(r)
+				m[cl.v] = el
+				out = append(out, m)
+			}
+		}
+	case *cProj:
+		p, perr := e.project(cl, rows)
+		if perr != nil {
+			return nil, perr
+		}
+		out = p.rows
+		if e.keep != nil {
+			for _, r := range out {
+				for v, x := range e.keep {
+					r[v] = x
+				}
+			}
+		}
+	case *cCall:
+		writes := slices.ContainsFunc(cl.body, writesGraph)
+		if writes {
+			e.wrote, e.made, e.inCall = map[scopeCell]scopeWrite{}, false, true
+		}
+		parts := make([][]row, len(rows))
+		for i := range rows {
+			if writes {
+				i = rowAt(i, len(rows), e.order)
+				e.callRow = i
+			}
+			r := rows[i]
+			in := row{}
+			for _, v := range cl.imports {
+				in[v] = r[v]
+			}
+			keep := e.keep
+			e.keep = nil
+			sub, err := e.clauses(cl.body, []row{in})
+			e.keep = keep
+			if err != nil {
+				return nil, err
+			}
+			if isUpdate(cl.body[len(cl.body)-1]) {
+				parts[i] = []row{r}
+				continue
+			}
+			for _, s := range sub {
+				m := maps.Clone(r)
+				maps.Copy(m, s)
+				parts[i] = append(parts[i], m)
+			}
+		}
+		e.inCall, e.callRow = false, 0
+		out = slices.Concat(parts...)
+	default:
+		if out, err = e.update(cl, rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // elements returns the elements of a list value; a null list has none.
@@ -630,6 +656,9 @@ func (m *scopeMatch) traverse(rp *scopeRel, at int, f func(k, to int) error) err
 func (e *scopeEval) prop(entity any, key string) any { return e.propsOf(entity)[key] }
 
 func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
+	if _, prop := x.(xProp); refuses(x) && !prop {
+		e.reached[exprText(x)] = true
+	}
 	switch x := x.(type) {
 	case xInt:
 		return int64(x), nil
@@ -641,10 +670,25 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 			return nil, fmt.Errorf("%w: undefined %s", ErrUnsupported, string(x))
 		}
 		return v, nil
+	case xLit:
+		return x.v, nil
+	case *xNeg:
+		v, err := e.eval(x.x, r)
+		if err != nil || v == nil {
+			return nil, err
+		}
+		if !isNumber(v) {
+			return nil, typed("-(%s)", Render(v))
+		}
+		return numeric("*", v, int64(-1))
 	case xProp:
 		v, err := e.eval(xVar(x.v), r)
 		if err != nil || v == nil {
 			return nil, err
+		}
+		if !isEntity(v) {
+			e.reached[exprText(x)] = true
+			return property(v, x.key)
 		}
 		return e.prop(v, x.key), nil
 	case xLabel:
@@ -697,7 +741,8 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 		}
 		return out, nil
 	case *xQuant:
-		return e.quantifier(x, r)
+		v, err := e.quantifier(x, r)
+		return v, openIfTyped(err)
 	case *xPatComp:
 		out := []any{}
 		err := e.match(r, []*scopePath{x.path}, nil, func(m row) error { return e.appendIf(&out, x.where, x.out, m) })
@@ -712,7 +757,7 @@ func (e *scopeEval) eval(x scopeExpr, r row) (any, error) {
 		rows, err := e.clauses(x.body, []row{maps.Clone(r)})
 		e.keep = keep
 		if x.kind == "EXISTS" {
-			return len(rows) > 0, err
+			return len(rows) > 0, openIfTyped(err) // the first row settles it
 		}
 		return int64(len(rows)), err
 	}
@@ -784,13 +829,10 @@ func (e *scopeEval) binary(x *xBin, r row) (any, error) {
 			return triAnd(l, r).value(), nil
 		}
 		return triOr(l, r).value(), nil
-	case "+":
-		i, ok := a.(int64)
-		j, ok2 := b.(int64)
-		if !ok || !ok2 {
-			return nil, nil // a null operand
-		}
-		return i + j, nil
+	case "+", "-", "*", "/", "%", "^":
+		return arithmetic(x.op, a, b)
+	case "=~":
+		return matches(a, b)
 	case "IN":
 		if b == nil {
 			return nil, nil
@@ -804,10 +846,16 @@ func (e *scopeEval) function(x *xFn, r row) (any, error) {
 	args := make([]any, len(x.args))
 	for i, a := range x.args {
 		v, err := e.eval(a, r)
+		if err != nil && x.name == "coalesce" {
+			return nil, openIfTyped(err)
+		}
 		if err != nil {
 			return nil, err
 		}
 		args[i] = v
+	}
+	if _, ok := temporals[x.name]; ok {
+		return temporal(x.name, args[0])
 	}
 	if x.name == "coalesce" {
 		if args[0] != nil {
@@ -885,6 +933,9 @@ func (e *scopeEval) project(p *cProj, in []row) (scopeProjected, error) {
 	sees := make([]row, 0, len(in))  // what ORDER BY and WHERE read
 	if slices.ContainsFunc(p.items, func(it scopeItem) bool { _, agg := it.x.(*xAgg); return agg }) {
 		groups, err := e.group(p, in)
+		if err != nil && p.limit == 0 {
+			return scopeProjected{}, openIfTyped(err) // no group is asked for
+		}
 		if err != nil {
 			return scopeProjected{}, err
 		}
@@ -899,7 +950,7 @@ func (e *scopeEval) project(p *cProj, in []row) (scopeProjected, error) {
 				open := e.readDeleted
 				v, err := e.eval(it.x, r)
 				if err != nil {
-					return scopeProjected{}, err
+					return scopeProjected{}, p.valueErr(err, it.alias, p.sorts())
 				}
 				// TCK Return2 [15], [17]. Inside an expression, or under a LIMIT, an
 				// engine need not reach the property.
@@ -959,7 +1010,10 @@ func (e *scopeEval) sort(p *cProj, cells, sees []row) (outCells, outSees []row, 
 		for _, o := range p.order {
 			v, err := e.eval(o.x, s)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, held(err, "", true)
+			}
+			if !sortable(v) {
+				return nil, nil, nil, errOpenValue
 			}
 			keys[i] = append(keys[i], v)
 		}
@@ -1031,7 +1085,7 @@ func (e *scopeEval) group(p *cProj, in []row) ([]row, error) {
 			}
 			v, err := e.eval(it.x, r)
 			if err != nil {
-				return nil, err
+				return nil, held(err, "", true) // it makes the groups
 			}
 			key[it.alias] = v
 		}
@@ -1060,16 +1114,25 @@ func (e *scopeEval) group(p *cProj, in []row) ([]row, error) {
 				}
 				v, err := e.eval(a.arg, r)
 				if err != nil {
-					return nil, err
+					return nil, p.valueErr(err, it.alias, true)
 				}
 				if b, ok := v.(scopeBag); ok && a.distinct && len(b) > 1 {
 					return nil, fmt.Errorf("%w: DISTINCT over an unordered list", ErrUnsupported)
 				}
 				vals = append(vals, v)
 			}
-			v, err := aggResult(item, vals, int64(len(members[k])))
+			var v any
+			var err error
+			if typedAggregates[a.name] && a.arg != nil {
+				if len(vals) > 0 {
+					e.reached[exprText(a)] = true
+				}
+				v, err = aggregateTyped(a.name, a.distinct, vals)
+			} else {
+				v, err = aggResult(item, vals, int64(len(members[k])))
+			}
 			if err != nil {
-				return nil, err
+				return nil, p.valueErr(err, it.alias, true)
 			}
 			if a.name == "collect" {
 				v = scopeBag(elements(v))

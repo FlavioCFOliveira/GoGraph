@@ -1454,18 +1454,16 @@ func minMax(vals []any, isMax bool) (any, error) {
 	return altOf(reps), nil
 }
 
-// numbers returns the numeric values of vals: sum and avg skip the others, as
-// GoGraph's aggregators document (cypher/funcs AvgAgg; SumAgg.Step: "NULLs
-// and non-numeric values are silently skipped"); openCypher leaves summing a
-// non-number implementation-defined ("may lead to runtime errors").
-func numbers(vals []any) []any {
-	out := make([]any, 0, len(vals))
+// onlyNumbers returns ErrUnsupported unless every one of vals is a number: sum and
+// avg refuse any other value but a duration (rmp #3919), and the evaluator has no
+// durations.
+func onlyNumbers(vals []any) error {
 	for _, v := range vals {
-		if isNumber(v) {
-			out = append(out, v)
+		if !isNumber(v) {
+			return fmt.Errorf("%w: sum or avg of a value that is not a number", ErrUnsupported)
 		}
 	}
-	return out
+	return nil
 }
 
 // floatSpecial returns the IEEE-754 result of summing nums when it is NaN or
@@ -1517,8 +1515,10 @@ func sumTolerance(n int, mag float64) float64 {
 	return float64(n+2) * u * mag
 }
 
-func sum(vals []any) (any, error) {
-	nums := numbers(vals)
+func sum(nums []any) (any, error) {
+	if err := onlyNumbers(nums); err != nil {
+		return nil, err
+	}
 	if len(nums) == 0 {
 		return int64(0), nil
 	}
@@ -1549,8 +1549,10 @@ func sum(vals []any) (any, error) {
 	return Approx{V: sf, Tol: sumTolerance(len(nums), mf)}, nil
 }
 
-func avg(vals []any) (any, error) {
-	nums := numbers(vals)
+func avg(nums []any) (any, error) {
+	if err := onlyNumbers(nums); err != nil {
+		return nil, err
+	}
 	if len(nums) == 0 {
 		return nil, nil
 	}

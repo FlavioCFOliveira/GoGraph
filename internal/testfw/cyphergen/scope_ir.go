@@ -227,7 +227,7 @@ func (x xLabel) write(b *scopeWriter) { b.put(x.v + ":" + x.label) }
 // operand writes x, in parentheses when it is an operator expression.
 func operand(b *scopeWriter, x scopeExpr) {
 	switch x.(type) {
-	case *xBin, *xNot, *xIsNull, xLabel:
+	case *xBin, *xNot, *xIsNull, xLabel, *xNeg:
 		b.put("(")
 		x.write(b)
 		b.put(")")
@@ -329,6 +329,9 @@ func (x *xAgg) write(b *scopeWriter) {
 		b.put("*")
 	} else {
 		x.arg.write(b)
+	}
+	if strings.HasPrefix(x.name, "percentile") {
+		b.put(", 0.5")
 	}
 	b.put(")")
 }

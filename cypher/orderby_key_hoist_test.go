@@ -37,6 +37,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -167,7 +168,6 @@ var hoistCorpus = []hoistCase{
 	{"key_is_projected", `MATCH (p:Person) RETURN p.salary, p.firstName ORDER BY p.salary`, false},
 	// The receiver is one of the projection's own output names, so the key reads
 	// the ALIAS, not the pre-projection entity.
-	{"receiver_shadowed_by_alias", `MATCH (p:Person) RETURN p.firstName AS p ORDER BY p.salary`, false},
 	// The whole entity is projected, so it costs nothing to keep reading it.
 	{"whole_entity_projected", `MATCH (p:Person) RETURN p ORDER BY p.salary`, false},
 	// Not a property access on a bare variable.
@@ -200,18 +200,56 @@ var hoistCorpus = []hoistCase{
 	{"aggregation", `MATCH (p:Person) RETURN p.department AS d, count(*) AS c ORDER BY d`, false},
 }
 
-// hoistErrorCorpus holds the shapes whose ORDER BY key EVALUATION FAILS. They are
-// hoisted like any other `var.prop` key, and they are listed apart only because
-// they are the reason buildIRProjection gives every Hidden item exec.sortKeyValue's
-// error-to-NULL contract: a property read on a non-entity is an InvalidArgumentType
-// TypeError, which the sort operator swallows to NULL and a projection column would
-// otherwise raise as a query failure. The lists hold a map too: the analysis refuses the
-// access when it knows that no element has properties
-// ([TestOrderByKeyOfNonEntityRefused_3850]).
+// hoistErrorCorpus holds the shapes whose ORDER BY key EVALUATION FAILS: a property read
+// on a non-entity is an InvalidArgumentType TypeError. The key is evaluated by the sort in
+// one arm and by the projection in the other, and both must end the statement with the
+// same error (rmp #3916). The lists hold a map too: the analysis refuses the access when it
+// knows that no element has properties ([TestOrderByKeyOfNonEntityRefused_3850]).
 var hoistErrorCorpus = []hoistCase{
 	{"non_entity_receiver_string", `UNWIND ['b', 'a', {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
 	{"non_entity_receiver_int", `UNWIND [3, 1, {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
 	{"non_entity_receiver_list", `UNWIND [[1], [2], {foo: 1}] AS s RETURN 1 AS x ORDER BY s.foo`, true},
+	// `p` in the key is the alias, a String, and not the node.
+	{"receiver_shadowed_by_alias", `MATCH (p:Person) RETURN p.firstName AS p ORDER BY p.salary`, false},
+	{"non_entity_receiver_last_row", `UNWIND [{foo: 1}, {}, 'a'] AS s RETURN 1 AS x ORDER BY s.foo LIMIT 1`, true},
+}
+
+// TestOrderByKeyHoistErrorsIdentical runs [hoistErrorCorpus] in both arms.
+//
+// It is NOT t.Parallel: hoistArmEngine writes a process-global control.
+func TestOrderByKeyHoistErrorsIdentical(t *testing.T) {
+	g := hoistGraph(t, 1)
+	warm := hoistWarmSet()
+	off := hoistArmEngine(t, g, true, warm)
+	on := hoistArmEngine(t, g, false, warm)
+	run := func(eng *Engine, query string) (msg string, evals uint64) {
+		evals = sortKeyEvalCount.Load()
+		res, err := eng.RunAny(context.Background(), query, nil)
+		if err == nil {
+			for res.Next() {
+				t.Errorf("%s returned a row", query)
+			}
+			err = res.Err()
+			_ = res.Close() // the error is read above
+		}
+		var ee *expr.EvalError
+		if !errors.As(err, &ee) {
+			t.Fatalf("%s: error %v, want an expr.EvalError", query, err)
+		}
+		return ee.Msg, sortKeyEvalCount.Load() - evals
+	}
+	for _, c := range hoistErrorCorpus {
+		t.Run(c.name, func(t *testing.T) {
+			msgOff, evalsOff := run(off, c.query)
+			msgOn, evalsOn := run(on, c.query)
+			if evalsOff == 0 || c.hoists != (evalsOn == 0) {
+				t.Errorf("the arms evaluated %d and %d sort keys, and the key is hoisted: %t", evalsOff, evalsOn, c.hoists)
+			}
+			if msgOff != msgOn || !strings.Contains(msgOn, "InvalidArgumentType") {
+				t.Errorf("hoisted: %s\npre-#2662: %s\nwant the same InvalidArgumentType", msgOn, msgOff)
+			}
+		})
+	}
 }
 
 // TestOrderByKeyOfNonEntityRefused_3850: a sort key that reads a property of a value
@@ -247,8 +285,7 @@ func TestOrderByKeyHoistResultsIdentical(t *testing.T) {
 	off := hoistArmEngine(t, g, true, warm) // pre-#2662: entity passthrough
 	on := hoistArmEngine(t, g, false, warm) // #2662: hoisted key column
 
-	for _, c := range append(append([]hoistCase{}, hoistCorpus...), hoistErrorCorpus...) {
-		c := c
+	for _, c := range hoistCorpus {
 		t.Run(c.name, func(t *testing.T) {
 			evalsOff := sortKeyEvalCount.Load()
 			colsOff, rowsOff := hoistCollect(t, off, c.query)

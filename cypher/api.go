@@ -2109,14 +2109,14 @@ func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 		fn := r.g
 		return func(args []expr.Value) (expr.Value, error) {
 			if len(args) != 1 {
-				return nil, fmt.Errorf("funcs: startNode() takes exactly 1 argument(s), got %d", len(args))
+				return nil, &funcs.ArityError{Function: "startNode", Want: "exactly 1", Got: len(args)}
 			}
 			if expr.IsNull(args[0]) {
 				return expr.Null, nil
 			}
 			rv, ok := args[0].(expr.RelationshipValue)
 			if !ok {
-				return nil, fmt.Errorf("funcs: startNode() argument 0: got %s, want Relationship", args[0].Kind())
+				return nil, &funcs.TypeError{Function: "startNode", Got: args[0].Kind(), Want: "Relationship"}
 			}
 			return buildNodeValueFromID(graph.NodeID(rv.StartID), fn), nil
 		}, true
@@ -2124,14 +2124,14 @@ func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 		fn := r.g
 		return func(args []expr.Value) (expr.Value, error) {
 			if len(args) != 1 {
-				return nil, fmt.Errorf("funcs: endNode() takes exactly 1 argument(s), got %d", len(args))
+				return nil, &funcs.ArityError{Function: "endNode", Want: "exactly 1", Got: len(args)}
 			}
 			if expr.IsNull(args[0]) {
 				return expr.Null, nil
 			}
 			rv, ok := args[0].(expr.RelationshipValue)
 			if !ok {
-				return nil, fmt.Errorf("funcs: endNode() argument 0: got %s, want Relationship", args[0].Kind())
+				return nil, &funcs.TypeError{Function: "endNode", Got: args[0].Kind(), Want: "Relationship"}
 			}
 			return buildNodeValueFromID(graph.NodeID(rv.EndID), fn), nil
 		}, true
@@ -13136,15 +13136,11 @@ func buildEagerAggregation(
 	for _, aggExpr := range p.Aggregates {
 		// Two-arg aggregates (percentileCont, percentileDisc) carry the
 		// percentile parameter in SecondArgExpr. Evaluate it once at
-		// build time so the factory bakes the value in. Single-arg
-		// aggregates pass expr.Null which is ignored downstream. The
-		// openCypher TCK (Aggregation6 [5]) treats a row-dependent
-		// percentile (e.g. a bare Variable that resolves only at row
-		// time) as ArgumentError: NumberOutOfRange — propagate that
-		// distinction by leaving secondArg as Null when the
-		// build-time eval cannot bind every leaf to a constant, then
-		// rely on aggregateFactory's strict numeric check below to
-		// surface the typed error.
+		// build time so the factory bakes the value in, and raise its
+		// error (rmp #3916). Single-arg aggregates pass expr.Null,
+		// which they ignore. The openCypher TCK (Aggregation6 [5])
+		// treats a row-dependent percentile (e.g. a bare Variable that
+		// resolves only at row time) as ArgumentError: NumberOutOfRange.
 		var secondArg = expr.Null
 		var secondArgIsRowDependent bool
 		if aggExpr.SecondArgExpr != nil {
@@ -13152,9 +13148,10 @@ func buildEagerAggregation(
 				secondArgIsRowDependent = true
 			} else {
 				v, evErr := expr.Eval(aggExpr.SecondArgExpr, expr.RowContext{}, params, reg)
-				if evErr == nil {
-					secondArg = v
+				if evErr != nil {
+					return nil, evErr
 				}
+				secondArg = v
 			}
 		}
 		_ = secondArgIsRowDependent
@@ -13967,9 +13964,8 @@ func validPercentileParam(v expr.Value) (float64, error) {
 		}
 		return f, nil
 	}
-	// Unset or non-numeric: default to median (0.5) for the non-failing
-	// happy paths.
-	return 0.5, nil
+	// A missing argument is a null here.
+	return 0, fmt.Errorf("ArgumentError.InvalidArgumentType: percentile must be a number in [0.0, 1.0], got %s", v.Kind())
 }
 
 // sortKeyEvalCount counts how many times a compiled ORDER BY key evaluator
@@ -17344,40 +17340,6 @@ func buildIRProjection(
 	} else {
 		for k := range fusable {
 			projItems[fusable[k].idx].Eval = unfusedProjEval(&fusable[k], params, reg)
-		}
-	}
-	// ERROR-TO-NULL FOR HIDDEN ITEMS (rmp #2662). A Hidden item exists only so a
-	// downstream Sort can read an ORDER BY key it does not output (#1805), and
-	// since #2662 it may carry the KEY EXPRESSION rather than the entity. Reading
-	// the key through a projection column instead of through the sort operator
-	// must not change what a failing key does: [exec.sortKeyValue] maps an
-	// evaluator error to NULL, so `UNWIND ['a'] AS s RETURN 1 AS x ORDER BY s.foo`
-	// orders on NULL and returns its rows. A projection error, by contrast, fails
-	// the query. Give the hidden column sortKeyValue's contract so the two are the
-	// same program.
-	//
-	// It is installed AFTER the fusion above (which replaces Eval) and BEFORE the
-	// columnar builders below (which capture Eval by value as their per-row
-	// fallback), so every route to the value carries it. It cannot affect a
-	// VISIBLE column: only Hidden items are wrapped, and a Hidden item never
-	// reaches a result set.
-	for i, item := range items {
-		if !item.Hidden || projItems[i].Eval == nil {
-			continue
-		}
-		inner := projItems[i].Eval
-		projItems[i].Eval = func(row exec.Row) (expr.Value, error) {
-			v, err := inner(row)
-			if err != nil {
-				//nolint:nilerr // deliberate: this IS the error-to-NULL contract of
-				// exec.sortKeyValue (cypher/exec/sort.go), reproduced here so that
-				// reading an ORDER BY key through a hidden projection column is the
-				// same program as reading it through the sort operator. Propagating
-				// the error would fail queries that #1805 requires to return rows
-				// ordered on NULL.
-				return expr.Null, nil
-			}
-			return v, nil
 		}
 	}
 	// Late-materialisation columnar projection (#1704 P2, #1823): when EVERY item

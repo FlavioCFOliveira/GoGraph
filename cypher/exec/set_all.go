@@ -305,7 +305,7 @@ func (op *SetAllProperties) parseParamMap() error {
 	}
 	mv, isMap := v.(expr.MapValue)
 	if !isMap {
-		return fmt.Errorf("TypeError: SET %s with $%s: expected a Map but was %s", op.entityVar, op.paramName, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s with $%s: expected a Map but was %s", op.entityVar, op.paramName, v.Kind())}
 	}
 	props, nullKeys, err := exprMapValueToEntries(op.entityVar, mv)
 	if err != nil {
@@ -533,7 +533,7 @@ func (op *SetAllProperties) applyExprValue(target entityBinding, v expr.Value) e
 		}
 		return op.copyProps(target, props)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", op.entityVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", op.entityVar, v.Kind())}
 	}
 }
 

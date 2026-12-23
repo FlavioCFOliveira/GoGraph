@@ -30,26 +30,29 @@ const (
 	tyRels
 	tyInts
 	tyLists
+	tyVal  // a value of any kind but a node, a relationship or a path; see scope_typed.go
+	tyVals // a list of them
 )
 
-var listOf = map[scopeType]scopeType{tyNode: tyNodes, tyRel: tyRels, tyInt: tyInts, tyInts: tyLists}
+var listOf = map[scopeType]scopeType{tyNode: tyNodes, tyRel: tyRels, tyInt: tyInts, tyInts: tyLists, tyVal: tyVals, tyString: tyVals}
 
-var elemOf = map[scopeType]scopeType{tyNodes: tyNode, tyRels: tyRel, tyInts: tyInt, tyLists: tyInts}
+var elemOf = map[scopeType]scopeType{tyNodes: tyNode, tyRels: tyRel, tyInts: tyInt, tyLists: tyInts, tyVals: tyVal}
 
 type scopeVars map[string]scopeType
 
 type scopeChecker struct {
-	undefined bool
-	ill       bool
-	shapes    map[string]bool
-	inner     int             // the depth of EXISTS, COUNT and CALL bodies
-	nullable  map[string]bool // bound by an OPTIONAL MATCH
-	ever      scopeVars       // every name the statement has bound, with its last type
-	unwound   map[string]bool // entities bound by UNWIND
-	compAlias map[string]bool // aliases of items that hold a pattern comprehension
-	gone      map[string]bool // variables that a DELETE names; they stay in scope
-	unit      bool            // the clauses to check next are the body of a CALL without RETURN
-	keep      scopeVars       // in a subquery, the outer variables, which a WITH leaves in scope
+	undefined  bool
+	ill        bool
+	shapes     map[string]bool
+	inner      int             // the depth of EXISTS, COUNT and CALL bodies
+	nullable   map[string]bool // bound by an OPTIONAL MATCH
+	ever       scopeVars       // every name the statement has bound, with its last type
+	unwound    map[string]bool // entities bound by UNWIND
+	compAlias  map[string]bool // aliases of items that hold a pattern comprehension
+	gone       map[string]bool // variables that a DELETE names; they stay in scope
+	typedNames []string        // the variables that expressions able to fail read, in the condition being checked
+	unit       bool            // the clauses to check next are the body of a CALL without RETURN
+	keep       scopeVars       // in a subquery, the outer variables, which a WITH leaves in scope
 }
 
 func newScopeChecker() *scopeChecker {
@@ -194,8 +197,15 @@ func (c *scopeChecker) clauses(cs []scopeClause, in scopeVars) scopeVars {
 		}
 		switch cl := cl.(type) {
 		case *cMatch:
+			before := vars
 			vars = c.matchClause(cl, vars, dropped, optional)
+			c.typedNames = nil
 			c.predicate(cl.where, vars, vars)
+			for _, v := range c.typedNames {
+				if _, had := before[v]; !had {
+					c.bad() // an engine may read it for a candidate that does not match
+				}
+			}
 			optional = optional || cl.optional
 		case *cUnwind:
 			t := c.expr(cl.x, vars)
@@ -594,6 +604,8 @@ func walkExpr(x scopeExpr, f func(scopeExpr)) {
 		walkExpr(x.r, f)
 	case *xNot:
 		walkExpr(x.x, f)
+	case *xNeg:
+		walkExpr(x.x, f)
 	case *xIsNull:
 		walkExpr(x.x, f)
 	case *xFn:
@@ -658,7 +670,7 @@ func (c *scopeChecker) projection(p *cProj, vars scopeVars) scopeVars {
 	}
 	was := c.undefined
 	for _, s := range p.order {
-		if t := c.expr(s.x, sees); t != tyInt && t != tyBool && !c.undefined {
+		if t := c.expr(s.x, sees); t != tyInt && t != tyBool && t != tyVal && !c.undefined {
 			c.bad()
 		}
 		walkExpr(s.x, func(x scopeExpr) {
@@ -771,6 +783,9 @@ func (c *scopeChecker) aggregate(a *xAgg, vars scopeVars) scopeType {
 		return tyInt
 	}
 	t := c.expr(a.arg, vars)
+	if typedAggregates[a.name] && (a.name != "sum" || t != tyInt || a.distinct) {
+		return c.typedAggregate(a, t)
+	}
 	switch a.name {
 	case "count":
 		return tyInt
@@ -812,10 +827,27 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 			c.undefined = true
 			return tyInt
 		}
+		if t == tyVal {
+			c.typedNames = append(c.typedNames, x.v)
+			c.tag("typed-property")
+			return tyVal
+		}
 		if t != tyNode && t != tyRel {
 			return c.bad()
 		}
 		return tyInt
+	case xLit:
+		if _, ok := x.v.(string); ok {
+			return tyString
+		}
+		return tyVal
+	case *xNeg:
+		if !typedOperand(c.expr(x.x, vars)) || constant(x.x) {
+			return c.bad()
+		}
+		c.typedNames = append(c.typedNames, names(x.x)...)
+		c.tag("typed-op")
+		return tyVal
 	case xLabel:
 		if c.gone[x.v] {
 			c.tag("reads-deleted")
@@ -916,6 +948,12 @@ func (c *scopeChecker) expr(x scopeExpr, vars scopeVars) scopeType {
 func (c *scopeChecker) binary(x *xBin, vars scopeVars) scopeType {
 	l, r := c.expr(x.l, vars), c.expr(x.r, vars)
 	switch x.op {
+	case "-", "*", "/", "%", "^", "=~":
+		return c.typedBinary(x, l, r)
+	case "=", "<>":
+		if (l == tyVal || r == tyVal) && typedOperand(l) && typedOperand(r) {
+			return tyBool
+		}
 	case "AND", "OR":
 		if l != tyBool || r != tyBool {
 			return c.bad()
@@ -923,7 +961,7 @@ func (c *scopeChecker) binary(x *xBin, vars scopeVars) scopeType {
 		return tyBool
 	case "+":
 		if l != tyInt || r != tyInt {
-			return c.bad()
+			return c.typedBinary(x, l, r)
 		}
 		return tyInt
 	case "IN":
@@ -954,7 +992,10 @@ func (c *scopeChecker) list(x xList, vars scopeVars) scopeType {
 		}
 		et := c.expr(e, vars)
 		if t != tyAny && et != t {
-			return c.bad()
+			if !typedOperand(et) || !typedOperand(t) {
+				return c.bad()
+			}
+			et = tyVal
 		}
 		t = et
 	}
@@ -988,9 +1029,12 @@ func (c *scopeChecker) function(x *xFn, vars scopeVars) scopeType {
 	for i, a := range x.args {
 		args[i] = c.expr(a, vars)
 	}
+	if _, ok := temporals[x.name]; ok {
+		return c.temporalFunction(x, args)
+	}
 	one := func(want ...scopeType) bool { return len(args) == 1 && slices.Contains(want, args[0]) }
 	switch {
-	case x.name == "id" && one(tyNode, tyRel), x.name == "length" && one(tyPath), x.name == "size" && one(tyNodes, tyRels, tyInts):
+	case x.name == "id" && one(tyNode, tyRel), x.name == "length" && one(tyPath), x.name == "size" && one(tyNodes, tyRels, tyInts, tyVals):
 		return tyInt
 	case x.name == "nodes" && one(tyPath):
 		return tyNodes
@@ -1000,6 +1044,8 @@ func (c *scopeChecker) function(x *xFn, vars scopeVars) scopeType {
 		return tyString
 	case x.name == "coalesce" && len(args) == 2 && args[0] == args[1] && args[0] == tyInt:
 		return tyInt
+	case x.name == "coalesce" && len(args) == 2 && typedOperand(args[0]) && typedOperand(args[1]):
+		return tyVal
 	}
 	return c.bad()
 }

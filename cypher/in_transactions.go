@@ -318,7 +318,9 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		}
 	}
 	outerClosed = true
-	_ = outer.Close()
+	if cerr := outer.Close(); cerr != nil {
+		return nil, fail(0, cerr)
+	}
 	outerLife.release()
 
 	if concludes {

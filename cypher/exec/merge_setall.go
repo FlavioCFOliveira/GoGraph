@@ -128,7 +128,7 @@ func applyWholeEntityValueToNode(
 		}
 		return copyPropsToNode(mut, props, nodeKey, isReplace)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())}
 	}
 }
 
@@ -188,7 +188,7 @@ func applyWholeEntityValueToEdge(
 		}
 		return copyPropsToEdge(mut, props, srcKey, dstKey, handle, isReplace)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())}
 	}
 }
 

@@ -9,10 +9,7 @@ package expr
 // unexported helpers — temporalKindLabel, dateAccessor, localTimeAccessor,
 // timeAccessor, dateTimeAccessor, localDateTimeAccessor, durationAccessor,
 // temporalAccessor, formatLocalDateTime, formatNanosToTime, formatOffsetSec,
-// parseHMS, parseInt, parseUint, parseOffset, indexZoneStart, scanDurationToken,
-// splitFractional, splitFloat, daysPerMonthEstimate, splitDaysToSeconds,
-// dateFromOrdinal, parseWeekDate, dateFromIsoWeek, offsetLocation,
-// durationFromGoDuration, isDigit.
+// offsetLocation, durationFromGoDuration, isDigit.
 
 import (
 	"strings"
@@ -414,8 +411,9 @@ func TestParseLocalTime_All(t *testing.T) {
 		{in: "1314", wantH: 13, wantM: 14},
 		{in: "13", wantH: 13},
 		{in: "13:14", wantH: 13, wantM: 14},
-		// Fractional seconds beyond 9 digits → truncated to 9.
-		{in: "13:14:15.123456789999", wantH: 13, wantM: 14, wantS: 15, wantNS: 123_456_789},
+		{in: "13:14:15.123456789", wantH: 13, wantM: 14, wantS: 15, wantNS: 123_456_789},
+		// Fractional seconds beyond 9 digits → error (rmp #3921).
+		{in: "13:14:15.123456789999", wantError: true},
 		// Empty string → error.
 		{in: "", wantError: true},
 		// Invalid HMS.
@@ -654,17 +652,10 @@ func TestParseDuration_FractionalAndErrors(t *testing.T) {
 	} else if d.Months != -12 {
 		t.Errorf("negative year months=%d; want -12", d.Months)
 	}
-	// "P" alone (just the prefix) is accepted: the loop body never executes,
-	// so the result is a zero-valued duration. This is intentional per the
-	// current implementation.
-	if d, err := ParseDuration("P"); err != nil {
-		t.Errorf("ParseDuration(P) should not error: %v", err)
-	} else if d != (DurationValue{}) {
-		t.Errorf("ParseDuration(P) = %+v; want zero", d)
-	}
 	// Errors.
 	errCases := []string{
 		"",         // empty
+		"P",        // no component (rmp #3921)
 		"X1Y",      // bad prefix
 		"P1X",      // unknown unit (non-time)
 		"PT1X",     // unknown unit (in time)
@@ -1177,84 +1168,6 @@ func TestEvalTemporalArith_AllPaths(t *testing.T) {
 // Internal small helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-func TestParseUint_EmptyAndError(t *testing.T) {
-	t.Parallel()
-	if _, ok := parseUint(""); ok {
-		t.Errorf("empty should not parse")
-	}
-	if _, ok := parseUint("abc"); ok {
-		t.Errorf("abc should not parse")
-	}
-	if v, ok := parseUint("42"); !ok || v != 42 {
-		t.Errorf("42: %d ok=%v", v, ok)
-	}
-}
-
-func TestParseInt_EmptyAndError(t *testing.T) {
-	t.Parallel()
-	if _, err := parseInt(""); err == nil {
-		t.Errorf("empty should error")
-	}
-	if _, err := parseInt("abc"); err == nil {
-		t.Errorf("abc should error")
-	}
-	if v, err := parseInt("42"); err != nil || v != 42 {
-		t.Errorf("42: %d err=%v", v, err)
-	}
-}
-
-func TestParseOffset_EdgeCases(t *testing.T) {
-	t.Parallel()
-	if v, err := parseOffset("Z"); err != nil || v != 0 {
-		t.Errorf("Z: %d err=%v", v, err)
-	}
-	if v, err := parseOffset("+05"); err != nil || v != 5*3600 {
-		t.Errorf("+05: %d err=%v", v, err)
-	}
-	if v, err := parseOffset("-0500"); err != nil || v != -5*3600 {
-		t.Errorf("-0500: %d err=%v", v, err)
-	}
-	// Errors.
-	if _, err := parseOffset("+"); err == nil {
-		t.Errorf("+ alone should error")
-	}
-	if _, err := parseOffset("?05"); err == nil {
-		t.Errorf("?05 should error")
-	}
-	if _, err := parseOffset("+abcd"); err == nil {
-		t.Errorf("+abcd should error")
-	}
-	if _, err := parseOffset("+ab"); err == nil {
-		t.Errorf("+ab should error")
-	}
-	if _, err := parseOffset("+05ab"); err == nil {
-		t.Errorf("+05ab should error")
-	}
-	if _, err := parseOffset("+05000"); err == nil {
-		t.Errorf("+05000 (length 5) should error")
-	}
-}
-
-func TestIndexZoneStart(t *testing.T) {
-	t.Parallel()
-	if i := indexZoneStart("13:14:15Z"); i != 8 {
-		t.Errorf("Z idx=%d", i)
-	}
-	if i := indexZoneStart("13:14:15+02:00"); i != 8 {
-		t.Errorf("+ idx=%d", i)
-	}
-	if i := indexZoneStart("13:14:15-02:00"); i != 8 {
-		t.Errorf("- idx=%d", i)
-	}
-	if i := indexZoneStart("13:14:15"); i != -1 {
-		t.Errorf("none idx=%d; want -1", i)
-	}
-	// Leading '-' in first 2 chars must not be treated as a zone marker.
-	if i := indexZoneStart("-1"); i != -1 {
-		t.Errorf("short - idx=%d; want -1", i)
-	}
-}
-
 func TestIsDigit(t *testing.T) {
 	t.Parallel()
 	if !isDigit('5') {
@@ -1268,78 +1181,6 @@ func TestIsDigit(t *testing.T) {
 	}
 }
 
-func TestScanDurationToken_AllPaths(t *testing.T) {
-	t.Parallel()
-	// Plain integer.
-	num, unit, tail, err := scanDurationToken("1Y")
-	if err != nil || num != 1 || unit != 'Y' || tail != "" {
-		t.Errorf("1Y: num=%v unit=%c tail=%q err=%v", num, unit, tail, err)
-	}
-	// Negative.
-	num, unit, _, err = scanDurationToken("-3M")
-	if err != nil || num != -3 || unit != 'M' {
-		t.Errorf("-3M: num=%v unit=%c err=%v", num, unit, err)
-	}
-	// Comma decimal.
-	num, _, _, err = scanDurationToken("1,5Y")
-	if err != nil || num != 1.5 {
-		t.Errorf("1,5Y: num=%v err=%v", num, err)
-	}
-	// No unit (i == len).
-	if _, _, _, err := scanDurationToken("1.5"); err == nil {
-		t.Errorf("no unit should error")
-	}
-	// No number (sign without digits).
-	if _, _, _, err := scanDurationToken("Y"); err == nil {
-		t.Errorf("Y alone should error")
-	}
-	// Sign-only.
-	if _, _, _, err := scanDurationToken("-"); err == nil {
-		t.Errorf("- alone should error")
-	}
-	// Bad numeric body.
-	if _, _, _, err := scanDurationToken("1.2.3Y"); err == nil {
-		t.Errorf("bad float should error")
-	}
-}
-
-func TestSplitFractional(t *testing.T) {
-	t.Parallel()
-	i, f := splitFractional(2.75)
-	if i != 2 || f < 0.74 || f > 0.76 {
-		t.Errorf("splitFractional(2.75) = %d, %f", i, f)
-	}
-}
-
-func TestSplitFloat(t *testing.T) {
-	t.Parallel()
-	i, f := splitFloat(3.25)
-	if i != 3 || f < 0.24 || f > 0.26 {
-		t.Errorf("splitFloat(3.25) = %d, %f", i, f)
-	}
-}
-
-func TestDaysPerMonthEstimate(t *testing.T) {
-	t.Parallel()
-	d := daysPerMonthEstimate(2)
-	// 2 * 30.4375 = 60.875 → 60
-	if d != 60 {
-		t.Errorf("daysPerMonthEstimate(2)=%d; want 60", d)
-	}
-}
-
-func TestSplitDaysToSeconds(t *testing.T) {
-	t.Parallel()
-	days, ns := splitDaysToSeconds(1.5)
-	if days != 1 {
-		t.Errorf("days=%d", days)
-	}
-	// Expected ns: half a day (43_200 seconds) expressed in nanoseconds.
-	if ns != int64(43200)*1_000_000_000 {
-		t.Errorf("ns=%d", ns)
-	}
-}
-
 func TestOffsetLocation(t *testing.T) {
 	t.Parallel()
 	if l := offsetLocation(0); l != time.UTC {
@@ -1350,44 +1191,5 @@ func TestOffsetLocation(t *testing.T) {
 	_, off := tt.Zone()
 	if off != 7200 {
 		t.Errorf("offset=%d", off)
-	}
-}
-
-func TestDateFromOrdinal_Errors(t *testing.T) {
-	t.Parallel()
-	if _, err := dateFromOrdinal(2020, 0); err == nil {
-		t.Errorf("0 should error")
-	}
-	if _, err := dateFromOrdinal(2020, 367); err == nil {
-		t.Errorf("367 should error")
-	}
-	if _, err := dateFromOrdinal(2020, 100); err != nil {
-		t.Errorf("100 should succeed: %v", err)
-	}
-}
-
-func TestDateFromIsoWeek_Errors(t *testing.T) {
-	t.Parallel()
-	// Bad week.
-	if _, err := dateFromIsoWeek(2020, 0, 1); err == nil {
-		t.Errorf("week 0 should error")
-	}
-	if _, err := dateFromIsoWeek(2020, 54, 1); err == nil {
-		t.Errorf("week 54 should error")
-	}
-	if _, err := dateFromIsoWeek(2020, 1, 0); err == nil {
-		t.Errorf("dow 0 should error")
-	}
-	if _, err := dateFromIsoWeek(2020, 1, 8); err == nil {
-		t.Errorf("dow 8 should error")
-	}
-	// Force the Sunday → 7 branch in the helper. ISO year 2017 starts with
-	// jan4 == 2017-01-04 (Wednesday), not Sunday — pick a year where 4 Jan
-	// is on Sunday: 1981 has Jan 4 == Sunday.
-	if d, err := dateFromIsoWeek(1981, 1, 1); err != nil {
-		t.Errorf("Sunday jan4 path: %v", err)
-	} else if d.Year != 1980 && d.Year != 1981 {
-		// The Monday of ISO week 1 of 1981 is 1980-12-29; both are acceptable.
-		t.Errorf("Sunday jan4 result: %+v", d)
 	}
 }

@@ -10,23 +10,22 @@ package funcs_test
 //   - Duration projections: duration.inMonths / inDays / inSeconds,
 //     including null propagation, arity, and type errors.
 //   - dateFromMap branches: ordinal, quarter+dayOfQuarter, base {date: D}
-//     overlay, fractional intFromValue coercion, NULL propagation on
+//     overlay, the refusal of a fractional component, NULL propagation on
 //     non-numeric components.
-//   - zoneFromMap: Z/UTC sentinel, +HH:MM offsets, -HHMM offsets, named
-//     zones (Europe/Lisbon), unknown zones falling back to UTC, malformed
-//     offsets falling back to UTC, non-string timezone falling back to UTC.
-//   - parseSignedOffset: 2-digit and 4-digit forms, sign handling,
-//     too-short and malformed inputs.
+//   - the zone of a map: Z/UTC sentinel, +HH:MM offsets, -HHMM offsets, named
+//     zones (Europe/Lisbon), and the errors for unknown zones, malformed
+//     offsets and a non-string timezone.
 //   - duration.between: all five same-kind pairs (Date, LocalDateTime,
 //     DateTime, LocalTime, Time) plus null propagation.
 //   - durationFromMap: every recognised key, fractional seconds, and
-//     non-numeric values coerced to zero.
+//     the errors for non-numeric values.
 //
 // All tests use the external funcs_test package and the call helper from
 // essentials_test.go so behaviour is exercised through the public registry.
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +36,16 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 // date()
 // ─────────────────────────────────────────────────────────────────────────────
+
+// wantArgumentError calls name on arg and fails unless it raises an ArgumentError.
+func wantArgumentError(t *testing.T, name string, arg expr.Value) {
+	t.Helper()
+	v, err := call(t, name, arg)
+	var ee *expr.EvalError
+	if !errors.As(err, &ee) || !strings.HasPrefix(ee.Msg, "ArgumentError: InvalidArgumentValue: "+name+"(): ") {
+		t.Errorf("%s(%v) = %v, error %v; want an ArgumentError", name, arg, v, err)
+	}
+}
 
 func TestFn_Date_ZeroArgs_ReturnsToday(t *testing.T) {
 	v := mustCall(t, "date")
@@ -82,11 +91,8 @@ func TestFn_Date_FromDateTime(t *testing.T) {
 	}
 }
 
-func TestFn_Date_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "date", expr.StringValue("not-a-date"))
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad) = %v, want Null", v)
-	}
+func TestFn_Date_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "date", expr.StringValue("not-a-date"))
 }
 
 func TestFn_Date_WrongTypeReturnsError(t *testing.T) {
@@ -140,21 +146,13 @@ func TestFn_Date_MapForm_QuarterDayOfQuarter(t *testing.T) {
 	}
 }
 
-func TestFn_Date_MapForm_QuarterOnly(t *testing.T) {
+func TestFn_Date_MapForm_QuarterWithDayReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":    expr.IntegerValue(2024),
 		"quarter": expr.IntegerValue(3),
 		"day":     expr.IntegerValue(5),
 	}
-	v := mustCall(t, "date", m)
-	dv, ok := v.(expr.DateValue)
-	if !ok {
-		t.Fatalf("date(quarter-only) = %T", v)
-	}
-	// quarter 3 → month 7, day=5
-	if dv.Year != 2024 || dv.Month != 7 || dv.Day != 5 {
-		t.Errorf("date(quarter-only) = %v, want 2024-07-05", dv)
-	}
+	wantArgumentError(t, "date", m)
 }
 
 func TestFn_Date_MapForm_FromBaseDate(t *testing.T) {
@@ -173,123 +171,89 @@ func TestFn_Date_MapForm_FromBaseDate(t *testing.T) {
 	}
 }
 
-func TestFn_Date_MapForm_FloatYearCoerced(t *testing.T) {
+func TestFn_Date_MapForm_FloatYearReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":  expr.FloatValue(2024.7),
 		"month": expr.IntegerValue(3),
 		"day":   expr.IntegerValue(1),
 	}
-	v := mustCall(t, "date", m)
-	dv, ok := v.(expr.DateValue)
-	if !ok {
-		t.Fatalf("date(float-year) = %T", v)
-	}
-	if dv.Year != 2024 {
-		t.Errorf("date(float-year) = %v, want year 2024", dv)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericYearReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericYearReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":  expr.StringValue("nope"),
 		"month": expr.IntegerValue(1),
 		"day":   expr.IntegerValue(1),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-year) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericMonthReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericMonthReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":  expr.IntegerValue(2024),
 		"month": expr.BoolValue(true),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-month) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericDayReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericDayReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year": expr.IntegerValue(2024),
 		"day":  expr.StringValue("x"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-day) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericWeekReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericWeekReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year": expr.IntegerValue(2024),
 		"week": expr.StringValue("bad"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-week) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericDayOfWeekReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericDayOfWeekReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":      expr.IntegerValue(2024),
 		"week":      expr.IntegerValue(10),
 		"dayOfWeek": expr.StringValue("nope"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-dow) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_InvalidWeekReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_InvalidWeekReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":      expr.IntegerValue(2024),
 		"week":      expr.IntegerValue(99), // out of range
 		"dayOfWeek": expr.IntegerValue(1),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(invalid-week) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericDayOfYearReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericDayOfYearReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":      expr.IntegerValue(2024),
 		"dayOfYear": expr.StringValue("x"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-doy) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericQuarterReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericQuarterReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":    expr.IntegerValue(2024),
 		"quarter": expr.StringValue("Q1"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-quarter) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
-func TestFn_Date_MapForm_NonNumericDayOfQuarterReturnsNull(t *testing.T) {
+func TestFn_Date_MapForm_NonNumericDayOfQuarterReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":         expr.IntegerValue(2024),
 		"quarter":      expr.IntegerValue(2),
 		"dayOfQuarter": expr.StringValue("x"),
 	}
-	v := mustCall(t, "date", m)
-	if !expr.IsNull(v) {
-		t.Errorf("date(bad-doq) = %v, want Null", v)
-	}
+	wantArgumentError(t, "date", m)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -321,11 +285,8 @@ func TestFn_LocalDateTime_String(t *testing.T) {
 	}
 }
 
-func TestFn_LocalDateTime_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "localdatetime", expr.StringValue("bad-input"))
-	if !expr.IsNull(v) {
-		t.Errorf("localdatetime(bad) = %v, want Null", v)
-	}
+func TestFn_LocalDateTime_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "localdatetime", expr.StringValue("bad-input"))
 }
 
 func TestFn_LocalDateTime_Map(t *testing.T) {
@@ -347,14 +308,11 @@ func TestFn_LocalDateTime_Map(t *testing.T) {
 	}
 }
 
-func TestFn_LocalDateTime_Map_InvalidDateReturnsNull(t *testing.T) {
+func TestFn_LocalDateTime_Map_InvalidDateReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year": expr.StringValue("nope"),
 	}
-	v := mustCall(t, "localdatetime", m)
-	if !expr.IsNull(v) {
-		t.Errorf("localdatetime(bad-map) = %v, want Null", v)
-	}
+	wantArgumentError(t, "localdatetime", m)
 }
 
 func TestFn_LocalDateTime_FromLocalDateTime_RoundTrips(t *testing.T) {
@@ -419,11 +377,8 @@ func TestFn_DateTime_Null(t *testing.T) {
 	}
 }
 
-func TestFn_DateTime_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "datetime", expr.StringValue("not-a-datetime"))
-	if !expr.IsNull(v) {
-		t.Errorf("datetime(bad) = %v, want Null", v)
-	}
+func TestFn_DateTime_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "datetime", expr.StringValue("not-a-datetime"))
 }
 
 func TestFn_DateTime_FromDateTime_RoundTrips(t *testing.T) {
@@ -541,74 +496,43 @@ func TestFn_DateTime_Map_TimezoneUTC(t *testing.T) {
 	}
 }
 
-func TestFn_DateTime_Map_TimezoneEmpty(t *testing.T) {
+func TestFn_DateTime_Map_TimezoneEmptyReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":     expr.IntegerValue(2024),
 		"timezone": expr.StringValue(""),
 	}
-	v := mustCall(t, "datetime", m)
-	dt, ok := v.(expr.DateTimeValue)
-	if !ok {
-		t.Fatalf("datetime(empty-tz) = %T", v)
-	}
-	if dt.T.Location() != time.UTC {
-		t.Errorf("datetime(empty-tz) location = %s, want UTC", dt.T.Location())
-	}
+	wantArgumentError(t, "datetime", m)
 }
 
-func TestFn_DateTime_Map_TimezoneUnknownFallsBackToUTC(t *testing.T) {
+func TestFn_DateTime_Map_TimezoneUnknownReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":     expr.IntegerValue(2024),
 		"timezone": expr.StringValue("Not/A_Real_Zone"),
 	}
-	v := mustCall(t, "datetime", m)
-	dt, ok := v.(expr.DateTimeValue)
-	if !ok {
-		t.Fatalf("datetime(bad-tz) = %T", v)
-	}
-	if dt.T.Location() != time.UTC {
-		t.Errorf("datetime(bad-tz) location = %s, want UTC fallback", dt.T.Location())
-	}
+	wantArgumentError(t, "datetime", m)
 }
 
-func TestFn_DateTime_Map_TimezoneMalformedOffsetFallsBackToUTC(t *testing.T) {
+func TestFn_DateTime_Map_TimezoneMalformedOffsetReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":     expr.IntegerValue(2024),
 		"timezone": expr.StringValue("+xx:yy"),
 	}
-	v := mustCall(t, "datetime", m)
-	dt, ok := v.(expr.DateTimeValue)
-	if !ok {
-		t.Fatalf("datetime(bad-off) = %T", v)
-	}
-	if dt.T.Location() != time.UTC {
-		t.Errorf("datetime(bad-off) location = %s, want UTC", dt.T.Location())
-	}
+	wantArgumentError(t, "datetime", m)
 }
 
-func TestFn_DateTime_Map_TimezoneNonStringFallsBackToUTC(t *testing.T) {
+func TestFn_DateTime_Map_TimezoneNonStringReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year":     expr.IntegerValue(2024),
 		"timezone": expr.IntegerValue(42),
 	}
-	v := mustCall(t, "datetime", m)
-	dt, ok := v.(expr.DateTimeValue)
-	if !ok {
-		t.Fatalf("datetime(int-tz) = %T", v)
-	}
-	if dt.T.Location() != time.UTC {
-		t.Errorf("datetime(int-tz) location = %s, want UTC", dt.T.Location())
-	}
+	wantArgumentError(t, "datetime", m)
 }
 
-func TestFn_DateTime_Map_InvalidDateReturnsNull(t *testing.T) {
+func TestFn_DateTime_Map_InvalidDateReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"year": expr.StringValue("nope"),
 	}
-	v := mustCall(t, "datetime", m)
-	if !expr.IsNull(v) {
-		t.Errorf("datetime(bad-map) = %v, want Null", v)
-	}
+	wantArgumentError(t, "datetime", m)
 }
 
 func TestFn_DateTime_WrongTypeReturnsError(t *testing.T) {
@@ -657,11 +581,8 @@ func TestFn_LocalTime_String(t *testing.T) {
 	}
 }
 
-func TestFn_LocalTime_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "localtime", expr.StringValue("not-a-time"))
-	if !expr.IsNull(v) {
-		t.Errorf("localtime(bad) = %v, want Null", v)
-	}
+func TestFn_LocalTime_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "localtime", expr.StringValue("not-a-time"))
 }
 
 func TestFn_LocalTime_FromLocalTime_RoundTrips(t *testing.T) {
@@ -745,11 +666,8 @@ func TestFn_Time_String(t *testing.T) {
 	}
 }
 
-func TestFn_Time_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "time", expr.StringValue("nope"))
-	if !expr.IsNull(v) {
-		t.Errorf("time(bad) = %v, want Null", v)
-	}
+func TestFn_Time_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "time", expr.StringValue("nope"))
 }
 
 func TestFn_Time_Map(t *testing.T) {
@@ -799,34 +717,20 @@ func TestFn_Time_Map_TimezoneZIgnored(t *testing.T) {
 	}
 }
 
-func TestFn_Time_Map_NonStringTimezoneIgnored(t *testing.T) {
+func TestFn_Time_Map_NonStringTimezoneReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"hour":     expr.IntegerValue(13),
 		"timezone": expr.IntegerValue(123),
 	}
-	v := mustCall(t, "time", m)
-	tv, ok := v.(expr.TimeValue)
-	if !ok {
-		t.Fatalf("time(map+inttz) = %T", v)
-	}
-	if tv.OffsetSec != 0 {
-		t.Errorf("time(map+inttz) offset = %d, want 0", tv.OffsetSec)
-	}
+	wantArgumentError(t, "time", m)
 }
 
-func TestFn_Time_Map_MalformedOffsetIgnored(t *testing.T) {
+func TestFn_Time_Map_MalformedOffsetReturnsError(t *testing.T) {
 	m := expr.MapValue{
 		"hour":     expr.IntegerValue(13),
 		"timezone": expr.StringValue("+xy"),
 	}
-	v := mustCall(t, "time", m)
-	tv, ok := v.(expr.TimeValue)
-	if !ok {
-		t.Fatalf("time(map+badoff) = %T", v)
-	}
-	if tv.OffsetSec != 0 {
-		t.Errorf("time(map+badoff) offset = %d, want 0 fallback", tv.OffsetSec)
-	}
+	wantArgumentError(t, "time", m)
 }
 
 func TestFn_Time_FromTime_RoundTrips(t *testing.T) {
@@ -891,12 +795,14 @@ func TestFn_Time_ArityError(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// timeComponentsFromMap — exercised via time() / localtime()
+// The time components of a map — exercised via time() / localtime()
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestFn_TimeComponents_MillisecondConverted(t *testing.T) {
 	m := expr.MapValue{
 		"hour":        expr.IntegerValue(13),
+		"minute":      expr.IntegerValue(0),
+		"second":      expr.IntegerValue(0),
 		"millisecond": expr.IntegerValue(500),
 	}
 	v := mustCall(t, "localtime", m)
@@ -913,6 +819,8 @@ func TestFn_TimeComponents_MillisecondConverted(t *testing.T) {
 func TestFn_TimeComponents_MicrosecondConverted(t *testing.T) {
 	m := expr.MapValue{
 		"hour":        expr.IntegerValue(13),
+		"minute":      expr.IntegerValue(0),
+		"second":      expr.IntegerValue(0),
 		"microsecond": expr.IntegerValue(500),
 	}
 	v := mustCall(t, "localtime", m)
@@ -932,6 +840,8 @@ func TestFn_TimeComponents_SubSecondFieldsAreAdditive(t *testing.T) {
 	// contributions, not the highest-precision override.
 	m := expr.MapValue{
 		"hour":        expr.IntegerValue(13),
+		"minute":      expr.IntegerValue(0),
+		"second":      expr.IntegerValue(0),
 		"nanosecond":  expr.IntegerValue(42),
 		"millisecond": expr.IntegerValue(999),
 	}
@@ -957,11 +867,8 @@ func TestFn_Duration_Null(t *testing.T) {
 	}
 }
 
-func TestFn_Duration_InvalidStringReturnsNull(t *testing.T) {
-	v := mustCall(t, "duration", expr.StringValue("not-a-duration"))
-	if !expr.IsNull(v) {
-		t.Errorf("duration(bad) = %v, want Null", v)
-	}
+func TestFn_Duration_InvalidStringReturnsError(t *testing.T) {
+	wantArgumentError(t, "duration", expr.StringValue("not-a-duration"))
 }
 
 func TestFn_Duration_FromDurationValue_RoundTrips(t *testing.T) {

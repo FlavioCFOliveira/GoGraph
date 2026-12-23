@@ -95,13 +95,9 @@ func TestR2_InvalidDateComponents_Rejected(t *testing.T) { // #1767
 	t.Parallel()
 	eng := r2Engine(t)
 	// Out-of-range components must NOT silently normalize into a valid (wrong)
-	// date. The engine surfaces any invalid date string as null (the same
-	// contract as date('garbage')), so the fix makes these null instead of
-	// 2021-01-01 / 2020-03-01 — the silent wrong-result is gone.
+	// date: they are errors, as every string that is no date is (rmp #3921).
 	for _, bad := range []string{"date('2020-13-01')", "date('2020-02-30')"} {
-		if v := r2Scalar(t, eng, bad); !expr.IsNull(v) {
-			t.Errorf("%s = %v, want null (must not normalize to a valid wrong date)", bad, v)
-		}
+		r2ExpectErr(t, eng, bad, "ArgumentError")
 	}
 	// Legitimate trailing-component truncation still works.
 	if d, ok := r2Scalar(t, eng, "date('2013-06')").(expr.DateValue); !ok || d.Year != 2013 || d.Month != 6 || d.Day != 1 {

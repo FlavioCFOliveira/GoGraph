@@ -39,14 +39,6 @@ var timezoneNowCases = []struct {
 		"localdatetime": "2024-07-01T23:30:15.123456789",
 		"datetime":      "2024-07-01T23:30:15.123456789Z",
 	}},
-	// An unknown zone name resolves to UTC, as in every other component map.
-	{"Not/AZone", map[string]string{
-		"date":          "2024-07-01",
-		"localtime":     "23:30:15.123456789",
-		"time":          "23:30:15.123456789Z",
-		"localdatetime": "2024-07-01T23:30:15.123456789",
-		"datetime":      "2024-07-01T23:30:15.123456789Z",
-	}},
 }
 
 // TestTemporalConstructors_TimezoneOnlyMap pins that a component map whose
@@ -107,6 +99,8 @@ func TestCurrentInZone(t *testing.T) {
 		{"string", "date", expr.StringValue("2020-01-01")},
 		{"null", "date", expr.Null},
 		{"other function", "duration", tz},
+		{"unknown zone", "date", expr.MapValue{"timezone": expr.StringValue("Not/AZone")}},
+		{"null zone", "date", expr.MapValue{"timezone": expr.Null}},
 	} {
 		if v, ok := CurrentInZone(tc.fn, timezoneNowInstant, tc.arg); ok {
 			t.Errorf("%s: CurrentInZone(%s, %v) = %v, true; want false", tc.name, tc.fn, tc.arg, v)

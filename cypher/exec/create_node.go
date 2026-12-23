@@ -697,7 +697,7 @@ func parseWholeMapParam(s string, params map[string]expr.Value) ([]propLiteral, 
 	}
 	mv, isMap := v.(expr.MapValue)
 	if !isMap {
-		return nil, fmt.Errorf("TypeError: property map parameter $%s: expected a Map but was %s", name, v.Kind())
+		return nil, &expr.EvalError{Msg: fmt.Sprintf("TypeError: property map parameter $%s: expected a Map but was %s", name, v.Kind())}
 	}
 	// null-valued entries are reported separately by exprMapValueToEntries; on
 	// CREATE they are simply omitted (a null property assignment is a no-op).

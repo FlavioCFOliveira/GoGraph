@@ -58,13 +58,12 @@ func TestDurationQuarters_3349(t *testing.T) {
 	}
 }
 
-// TestDurationUnparsableStringIsNull_3349 pins the retained behaviour: an
-// unparsable duration string yields NULL, not an error.
-func TestDurationUnparsableStringIsNull_3349(t *testing.T) {
+// TestDurationUnparsableStringIsAnError_3921: it gave null before.
+func TestDurationUnparsableStringIsAnError_3921(t *testing.T) {
 	t.Parallel()
 	eng := newEngine3040(t)
-	if got := singleValue3040(t, eng, "RETURN duration('not a duration') AS v", "v"); !expr.IsNull(got) {
-		t.Errorf("duration('not a duration') = %v, want null", got)
+	if _, _, err := run3040(t, eng, "RETURN duration('not a duration') AS v"); err == nil {
+		t.Error("duration('not a duration') gives no error")
 	}
 }
 
