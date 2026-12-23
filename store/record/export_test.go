@@ -67,3 +67,21 @@ func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVe
 		return same, byVersion, err
 	}, nil
 }
+
+// SetBeforeReclaimScan installs f as r's scan hook: every pass calls it after
+// it sampled the reader horizon and before it locks the queue. A nil f removes
+// it. Test-only seam (rmp #3949).
+func SetBeforeReclaimScan(r *PageReclaimer, f func()) {
+	if f == nil {
+		r.beforeScan.Store(nil)
+		return
+	}
+	r.beforeScan.Store(&f)
+}
+
+// ReclaimPass runs one pass of r on the calling goroutine and returns the
+// number of pages it freed. r's worker must not be running. Test-only seam
+// (rmp #3949).
+func ReclaimPass(ctx context.Context, r *PageReclaimer) (int, error) {
+	return r.pass(ctx, reclaimPassPages)
+}
