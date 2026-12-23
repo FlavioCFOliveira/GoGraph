@@ -82,7 +82,8 @@ func (v *ReadView[N, W]) NodeIDOf(ctx context.Context, n N) (graph.NodeID, bool,
 	if err := v.check(ctx); err != nil {
 		return 0, false, err
 	}
-	return v.g.nodeIDAt(ctx, v.Snapshot(), n)
+	r, ok, err := v.g.nodeIDAt(ctx, v.Snapshot(), n)
+	return r, ok, v.readErr(err)
 }
 
 // NodeLabelsOf implements BackendReader: the label names of node id at
@@ -91,7 +92,8 @@ func (v *ReadView[N, W]) NodeLabelsOf(ctx context.Context, id graph.NodeID) ([]s
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.nodeLabelsAt(ctx, v.Snapshot(), id)
+	r, err := v.g.nodeLabelsAt(ctx, v.Snapshot(), id)
+	return r, v.readErr(err)
 }
 
 // NodePropertiesOf implements BackendReader: the properties of node id at
@@ -100,7 +102,8 @@ func (v *ReadView[N, W]) NodePropertiesOf(ctx context.Context, id graph.NodeID) 
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.nodePropsAt(ctx, v.Snapshot(), id)
+	r, err := v.g.nodePropsAt(ctx, v.Snapshot(), id)
+	return r, v.readErr(err)
 }
 
 // NodePropertyOf implements BackendReader: property key of node id at the
@@ -109,7 +112,8 @@ func (v *ReadView[N, W]) NodePropertyOf(ctx context.Context, id graph.NodeID, ke
 	if err := v.check(ctx); err != nil {
 		return value.PropertyValue{}, false, err
 	}
-	return v.g.nodePropAt(ctx, v.Snapshot(), id, key)
+	r, ok, err := v.g.nodePropAt(ctx, v.Snapshot(), id, key)
+	return r, ok, v.readErr(err)
 }
 
 // RelsBetween implements BackendReader: the relationships from src to dst
@@ -118,7 +122,8 @@ func (v *ReadView[N, W]) RelsBetween(ctx context.Context, src, dst graph.NodeID)
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.relsAt(ctx, v.Snapshot(), src, dst, true)
+	r, err := v.g.relsAt(ctx, v.Snapshot(), src, dst, true)
+	return r, v.readErr(err)
 }
 
 // RelsFrom implements BackendReader: the outgoing relationships of src at
@@ -127,7 +132,8 @@ func (v *ReadView[N, W]) RelsFrom(ctx context.Context, src graph.NodeID) ([]Back
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.relsAt(ctx, v.Snapshot(), src, 0, false)
+	r, err := v.g.relsAt(ctx, v.Snapshot(), src, 0, false)
+	return r, v.readErr(err)
 }
 
 // RelsTo implements BackendReader: the incoming relationships of dst at
@@ -136,7 +142,8 @@ func (v *ReadView[N, W]) RelsTo(ctx context.Context, dst graph.NodeID) ([]Backen
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.relsInto(ctx, v.Snapshot(), dst)
+	r, err := v.g.relsInto(ctx, v.Snapshot(), dst)
+	return r, v.readErr(err)
 }
 
 // NodeKeyOf implements BackendReader: the user key of node id.
@@ -145,7 +152,8 @@ func (v *ReadView[N, W]) NodeKeyOf(ctx context.Context, id graph.NodeID) (N, boo
 		var zero N
 		return zero, false, err
 	}
-	return v.g.keys.KeyOf(ctx, uint64(id))
+	r, ok, err := v.g.keys.KeyOf(ctx, uint64(id))
+	return r, ok, v.readErr(err)
 }
 
 // NodeExists implements BackendReader: whether node id exists at the
@@ -154,7 +162,8 @@ func (v *ReadView[N, W]) NodeExists(ctx context.Context, id graph.NodeID) (bool,
 	if err := v.check(ctx); err != nil {
 		return false, err
 	}
-	return v.g.nodeExistsAt(ctx, v.Snapshot(), id)
+	r, err := v.g.nodeExistsAt(ctx, v.Snapshot(), id)
+	return r, v.readErr(err)
 }
 
 // RelPropertiesOf implements BackendReader: the properties of
@@ -164,7 +173,8 @@ func (v *ReadView[N, W]) RelPropertiesOf(ctx context.Context, rel uint64) (map[s
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.relPropsAt(ctx, v.Snapshot(), rel)
+	r, err := v.g.relPropsAt(ctx, v.Snapshot(), rel)
+	return r, v.readErr(err)
 }
 
 // LabelsInUse implements BackendReader: the sorted names of the labels
@@ -173,7 +183,8 @@ func (v *ReadView[N, W]) LabelsInUse(ctx context.Context) ([]string, error) {
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.labelsInUseAt(ctx, v.Snapshot())
+	r, err := v.g.labelsInUseAt(ctx, v.Snapshot())
+	return r, v.readErr(err)
 }
 
 // PropertyKeysInUse implements BackendReader: the sorted names of the
@@ -183,7 +194,8 @@ func (v *ReadView[N, W]) PropertyKeysInUse(ctx context.Context) ([]string, error
 	if err := v.check(ctx); err != nil {
 		return nil, err
 	}
-	return v.g.propKeysInUseAt(ctx, v.Snapshot())
+	r, err := v.g.propKeysInUseAt(ctx, v.Snapshot())
+	return r, v.readErr(err)
 }
 
 // nodeIDAt resolves user key n at s.

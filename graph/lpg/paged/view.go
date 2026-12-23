@@ -3,6 +3,7 @@ package paged
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"iter"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
 // scanCheckEvery is how many records a counting scan reads between two checks
@@ -82,11 +84,13 @@ func (v *ReadView[N, W]) PagedCountDeltas() *count.TxDeltas {
 
 // PagedReadFailed records err, the first read failure of the view; a
 // transaction's view also records it on the transaction, which then refuses
-// to commit ([ErrReadFailed]). [ReadView.Err] returns it.
+// to commit ([ErrReadFailed]). [ReadView.Err] returns it. A failure of a
+// revoked reader is recorded as mvcc.ErrSnapshotTooOld ([ReadView.readErr]).
 func (v *ReadView[N, W]) PagedReadFailed(err error) {
 	if err == nil {
 		return
 	}
+	err = v.readErr(err)
 	v.err.CompareAndSwap(nil, &err)
 	if v.tx != nil {
 		v.tx.recordReadFailure(err)
@@ -137,6 +141,24 @@ func (v *ReadView[N, W]) checkRevoked() error {
 	return nil
 }
 
+// readErr returns the error a read through the view reports for err, the error
+// the stores returned: mvcc.ErrSnapshotTooOld when the view's reader has been
+// revoked, else err. A revoked reader no longer holds the purge horizon, so
+// purge may free and reuse the run, chain or key its version names between the
+// resolution of the version and the read of its body, and the read then finds
+// a valid page of another record (rmp #3943). It is the rule
+// record.Visibility.Resolve applies to the version walk, applied where every
+// read of the view ends. The end of a context, a failed undo store and a closed
+// view, whose slot may have another reader, are reported as they are.
+func (v *ReadView[N, W]) readErr(err error) error {
+	if err == nil || v.tx != nil || v.closed.Load() ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, undo.ErrFailed) ||
+		!v.g.c.Horizon.SnapshotRevoked(v.snap) {
+		return err
+	}
+	return mvcc.ErrSnapshotTooOld
+}
+
 // check returns the error a read through the view starts with: ctx's, the
 // view closed, or a revoked snapshot.
 func (v *ReadView[N, W]) check(ctx context.Context) error {
@@ -170,7 +192,7 @@ func (v *ReadView[N, W]) Order(ctx context.Context) (uint64, error) {
 	s := v.Snapshot()
 	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Nodes(ctx, count.AnyLabel)
 	if err != nil {
-		return 0, err
+		return 0, v.readErr(err)
 	}
 	if exact {
 		return nonNegative(n), nil
@@ -187,7 +209,7 @@ func (v *ReadView[N, W]) Order(ctx context.Context) (uint64, error) {
 			}
 		}
 	}
-	return c, cur.Err()
+	return c, v.readErr(cur.Err())
 }
 
 // Size implements graph.View: the number of relationships at the view's
@@ -199,7 +221,7 @@ func (v *ReadView[N, W]) Size(ctx context.Context) (uint64, error) {
 	s := v.Snapshot()
 	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, count.AnyType, count.AnyLabel)
 	if err != nil {
-		return 0, err
+		return 0, v.readErr(err)
 	}
 	if exact {
 		return nonNegative(n), nil
@@ -216,7 +238,7 @@ func (v *ReadView[N, W]) Size(ctx context.Context) (uint64, error) {
 			}
 		}
 	}
-	return c, cur.Err()
+	return c, v.readErr(cur.Err())
 }
 
 // nonNegative converts an exact count, never negative in a consistent store,
@@ -242,17 +264,17 @@ func (v *ReadView[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) 
 	}
 	s, ok, err := v.resolve(ctx, src)
 	if err != nil || !ok {
-		return false, err
+		return false, v.readErr(err)
 	}
 	d, ok, err := v.resolve(ctx, dst)
 	if err != nil || !ok {
-		return false, err
+		return false, v.readErr(err)
 	}
 	cur := v.g.c.Kernel.RelTraversalCursor()
 	defer cur.Close()
 	cur.InitInto(ctx, v.Snapshot(), s, record.Outgoing, nil, d)
 	has := cur.Next()
-	return has, cur.Err()
+	return has, v.readErr(cur.Err())
 }
 
 // Neighbours implements graph.View: the out-neighbours of n at the view's
