@@ -123,6 +123,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
 - The components `milliseconds`, `microseconds` and `nanoseconds` of a duration and `epochMillis` raise an
   `ArithmeticOverflow` where the number does not fit in an Integer; they wrapped (rmp #3932).
+- A CALL subquery that writes through a variable with the name of an outer one no longer changes what the
+  outer clause still has to read: `MATCH (c {i: 1}) CALL { MATCH (c) SET c.i = 2 }` lost rows, and with a
+  DELETE it failed (rmp #3936).
+- `MERGE … ON MATCH SET x = q`, `ON CREATE SET x = q` and `SET x = coalesce(q, …)` followed by a write to `q`
+  copy `q` as it was before that write on every row (rmp #3937).
 - Arithmetic of durations without a valid result is an error: a division by zero (`duration('P1D') / 0` gave
   `PT0S`), a NaN or infinite factor, and a sum, difference, product or `sum()` longer than `duration()`
   accepts, which was clamped, wrapped or returned (rmp #3929).

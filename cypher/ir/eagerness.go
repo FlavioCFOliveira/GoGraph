@@ -223,6 +223,16 @@ func (w *writeSet) unname(name string) {
 			names[""] = struct{}{}
 		}
 	}
+	w.loseTarget(name)
+}
+
+// loseTarget turns the target name into an unknown one: the scope around holds another
+// variable under the name, or none (rmp #3936).
+func (w *writeSet) loseTarget(name string) {
+	if _, ok := w.targets[name]; ok {
+		delete(w.targets, name)
+		w.unknownTarget = true
+	}
 }
 
 // targetName returns the variable e is, or "".
@@ -1282,7 +1292,7 @@ func planExprs(p LogicalPlan) (exprs []ast.Expression, rowLocal, known bool) {
 	case *SetProperty:
 		return []ast.Expression{n.ValueExpr}, true, true
 	case *SetAllProperties:
-		exprs = []ast.Expression{n.MapAST, n.ExprAST}
+		exprs = append([]ast.Expression{n.MapAST, n.ExprAST}, wholeReads(n.ExprAST)...)
 		if n.MapLiteral != nil {
 			exprs = append(exprs, n.MapLiteral)
 		}
@@ -1298,6 +1308,29 @@ func planExprs(p LogicalPlan) (exprs []ast.Expression, rowLocal, known bool) {
 		return deleteTargetExprs(n.TargetExpr), true, true
 	}
 	return nil, false, false
+}
+
+// wholeReads returns properties(v) for each variable v whose entity e may give as a whole,
+// as `SET x = coalesce(q, r)` copies q or r (rmp #3937).
+func wholeReads(e ast.Expression) []ast.Expression {
+	if e == nil {
+		return nil
+	}
+	receivers := map[ast.Expression]struct{}{}
+	var out []ast.Expression
+	for n := range ast.Walk(e) {
+		if p, ok := n.(*ast.Property); ok {
+			receivers[p.Receiver] = struct{}{}
+		}
+		v, ok := n.(*ast.Variable)
+		if !ok {
+			continue
+		}
+		if _, isReceiver := receivers[v]; !isReceiver {
+			out = append(out, &ast.FunctionInvocation{Name: "properties", Args: []ast.Expression{v}})
+		}
+	}
+	return out
 }
 
 // deleteTargetExprs returns the expression a DELETE evaluates per row, or nil
@@ -1440,6 +1473,14 @@ func clauseReads(c ast.Node, bound nameView) readSet {
 	switch x := c.(type) {
 	case *ast.Match, *ast.OptionalMatch, *ast.Merge, *ast.Call, *ast.CallSubquery:
 		collectReads(c, bound.has, &r)
+		if m, ok := c.(*ast.Merge); ok {
+			// `ON MATCH SET x = q` reads every property of q (rmp #3937).
+			for _, items := range [][]*ast.SetItem{m.OnCreate, m.OnMatch} {
+				for _, it := range items {
+					expressionReads(it.Value, func(string) bool { return true }, func(string) bool { return false }, &r)
+				}
+			}
+		}
 	case *ast.Unwind:
 		patternReads(x.Expr, bound.has, &r)
 	case *ast.With:
@@ -1603,7 +1644,8 @@ func addClauseWrites(c ast.Node, bound func(string) bool, w *writeSet) {
 
 // subqueryWrites returns the writes of a CALL subquery body. A variable bound
 // inside the body is conservatively treated as fresh, so a CREATE that
-// re-references it counts as creating a node.
+// re-references it counts as creating a node. The targets are variables of the scope
+// around the CALL.
 func subqueryWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
 	var w writeSet
 	bound = boundIn(cs, bound)
@@ -1616,6 +1658,11 @@ func subqueryWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
 		}
 		for _, uc := range b.UpdatingClauses {
 			addClauseWrites(uc, bound, &w)
+		}
+	}
+	for name := range w.targets {
+		if !bound(name) {
+			w.loseTarget(name)
 		}
 	}
 	return w
