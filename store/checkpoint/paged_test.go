@@ -589,7 +589,11 @@ func TestPagedRateLimit(t *testing.T) {
 				},
 			})
 			cfg := tc.cfg
-			cfg.RateBytesPerSec = pagedRate
+			limit := int64(pagedRate)
+			if !tc.paced {
+				limit /= 20 // seconds if paced: a busy host does not look like pacing (rmp #3939)
+			}
+			cfg.RateBytesPerSec = limit
 			cp := ownCheckpointer(t, s, &cfg)
 			tc.run(t, cp)
 			s.fs.set(nil)
@@ -601,7 +605,7 @@ func TestPagedRateLimit(t *testing.T) {
 				t.Fatalf("only %d pages written back; the measurement needs at least 32", n)
 			}
 			window := stamps[n-1].Sub(stamps[0])
-			paced := time.Duration(float64(n-1) * pagefile.PageSize / pagedRate * float64(time.Second))
+			paced := time.Duration(float64(n-1) * pagefile.PageSize / float64(limit) * float64(time.Second))
 			if !tc.paced {
 				if window > paced/4 {
 					t.Fatalf("%d write-backs took %v; an unthrottled checkpoint was paced (schedule %v)", n, window, paced)
