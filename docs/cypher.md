@@ -681,7 +681,9 @@ and `[x IN l | x.age]` return the new value.
 ### DELETE / DETACH DELETE
 
 `DELETE` removes a node or relationship. A node with existing relationships
-cannot be deleted unless `DETACH DELETE` is used.
+cannot be deleted unless `DETACH DELETE` is used. The relationships are looked for when the `DELETE`
+clause has processed all its rows, or, in the body of a `FOREACH` or a `CALL`, those of one run of the
+body; Neo4j looks when the transaction ends. Delete the relationships in an earlier clause.
 
 ```cypher
 // delete a relationship

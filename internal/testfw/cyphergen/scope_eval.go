@@ -49,9 +49,12 @@ type scopeEval struct {
 	row         int // the row the current clause is at
 	order       int // the order in which an updating clause takes its rows; see rowAt
 	readDeleted bool
-	reached     map[string]bool // the texts of the expressions that can refuse a value and were given one
-	depth       int             // of the clauses being evaluated: 1 for those of the statement
-	tail        []scopeClause   // the RETURN of the statement, while the clauses before it run
+	// heldDelete says that a clause ended with a deleted node that a relationship still
+	// held. GoGraph refuses it there, and Neo4j only if it is so in the end (rmp #3934).
+	heldDelete bool
+	reached    map[string]bool // the texts of the expressions that can refuse a value and were given one
+	depth      int             // of the clauses being evaluated: 1 for those of the statement
+	tail       []scopeClause   // the RETURN of the statement, while the clauses before it run
 }
 
 // maxScopeSteps bounds the work of one evaluation.
@@ -162,6 +165,9 @@ func (q *ScopeQuery) evalOrder(g *ScopeGraph, order int) (*ScopeResult, error) {
 	}
 	if e.readDeleted {
 		return nil, fmt.Errorf("%w: reads a deleted entity", ErrUnsupported)
+	}
+	if e.heldDelete {
+		return nil, fmt.Errorf("%w: deletes a node before its last relationship", ErrUnsupported)
 	}
 	return res, nil
 }
@@ -838,6 +844,12 @@ func (e *scopeEval) binary(x *xBin, r row) (any, error) {
 			return nil, nil
 		}
 		return in(a, elements(b))
+	}
+	if a, err = settled(a); err != nil {
+		return nil, err
+	}
+	if b, err = settled(b); err != nil {
+		return nil, err
 	}
 	return compareOp(x.op, a, b)
 }

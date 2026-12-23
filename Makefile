@@ -371,7 +371,8 @@ test-short-timings: ## [layer: short] Alias for test-short, kept as the named en
 # their package, so they checked nothing from 13a95857 on.
 UNINSTR_PKGS = ./bench/cyclicjoin ./bolt/packstream ./bolt/proto ./cypher ./cypher/explain ./graph/lpg ./store/snapshot ./store/wal
 
-UNINSTR_TIMEOUT ?= 5m
+# ./cypher takes 3 minutes on a quiet Apple M4 and has taken 7 on a busy one.
+UNINSTR_TIMEOUT ?= 15m
 
 .PHONY: test-uninstrumented
 test-uninstrumented: ## [layer: short] Run the allocation-measuring packages with NEITHER the race detector NOR coverage instrumentation — the only phase in which they assert (rmp #2709)

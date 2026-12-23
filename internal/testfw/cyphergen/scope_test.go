@@ -63,6 +63,7 @@ func TestScope_Evaluator(t *testing.T) {
 		{"rmp #3919", "UNWIND [duration('P1D'), null, duration('P3D')] AS d RETURN sum(d) AS a, avg(d) AS b", "{Duration:P4D | Duration:P2D}", three},
 		{"rmp #3919, one value", "UNWIND [3] AS d RETURN stDev(d) AS a", "{f:0}", three},
 		{"rmp #3921", "UNWIND ['2020-366'] AS d RETURN date(d) AS a", "{Date:2020-12-31}", three},
+		{"rmp #3935, the list of collect()", "CALL { RETURN collect(1) AS x } WITH x AS a WHERE coalesce(x, 0) = a RETURN 1 AS n", "{1}", three},
 		{"docs/cypher.md, DELETE", "MATCH (a:B) DETACH DELETE a RETURN id(a) AS x", "{2}", three},
 		{"Quantifier, null", "WITH [1, null] AS l RETURN any(x IN l WHERE x = 1) AS a, all(x IN l WHERE x = 1) AS b, none(x IN l WHERE x = 2) AS c, single(x IN l WHERE x = 1) AS d", "{true | null | null | null}", three},
 	} {
@@ -133,6 +134,9 @@ func TestScope_Evaluator(t *testing.T) {
 		{"UNWIND [2, 0] AS s RETURN coalesce(1, 1 / s) AS n", ErrUnsupported},
 		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY 3 SKIP 1", ErrUnsupported}, // the row that fails is dropped
 		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY n IS NULL SKIP 1", errScopeFails},
+		{"MATCH (a:B)-[r]-(c) DELETE a DELETE r RETURN 1 AS n", ErrUnsupported}, // held until the next clause (rmp #3934)
+		{"MATCH (a:B)-[r]-(c) FOREACH (s IN [1] | DELETE a DELETE r) RETURN 1 AS n", ErrUnsupported},
+		{"MATCH (a:B) DELETE a RETURN 1 AS n", errScopeFails},
 	} {
 		q, err := ParseScope(c.text)
 		if err != nil {

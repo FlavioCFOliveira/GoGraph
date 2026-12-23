@@ -378,7 +378,21 @@ func (e *scopeEval) update(cl scopeClause, rows []row) ([]row, error) {
 			return nil, err
 		}
 	}
+	e.noteHeld(cl)
 	return slices.Concat(out...), nil
+}
+
+// noteHeld looks for a deleted node that keeps a relationship at the end of the clause cl.
+func (e *scopeEval) noteHeld(cl scopeClause) {
+	if _, ok := cl.(*cDelete); !ok || e.heldDelete {
+		return
+	}
+	for _, r := range e.g.Rels {
+		if !e.dead[RelRef{ID: r.ID}] && (e.dead[NodeRef{ID: e.g.Nodes[r.Src].ID}] || e.dead[NodeRef{ID: e.g.Nodes[r.Dst].ID}]) {
+			e.heldDelete = true
+			return
+		}
+	}
 }
 
 func (e *scopeEval) updateRow(cl scopeClause, r row) ([]row, error) {
@@ -456,6 +470,7 @@ func (e *scopeEval) updateRow(cl scopeClause, r row) ([]row, error) {
 					}
 					next = append(next, out...)
 				}
+				e.noteHeld(u)
 				rows = next
 			}
 		}
