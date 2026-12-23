@@ -165,6 +165,13 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 	return false
 }
 
+// buildEntry is [Tx.insertEntry] as a write of its own: an index build inserts
+// the entry of a record written long before.
+func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (err error) {
+	defer t.endWrite(&err)
+	return t.insertEntry(ctx, p, v, id)
+}
+
 // insertEntry inserts (v, id) into p as a write of t: through the UNIQUE
 // insert when p backs a UNIQUE constraint, through p.Insert otherwise. The
 // caller has written the record version that holds v and holds no latch.

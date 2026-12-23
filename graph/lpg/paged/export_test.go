@@ -49,3 +49,20 @@ func AdmissionLimitForTest(streams int, shared int64) int { return admissionLimi
 
 // WriterMemoryEstimate is writerMemoryEstimate.
 const WriterMemoryEstimate = writerMemoryEstimate
+
+// DeleteRelUnendedForTest deletes relationship id as [Tx.DeleteRel] does, but
+// without ending the write: what a new kind of write that forgets
+// [Tx.endWrite] would do (rmp #3968).
+func DeleteRelUnendedForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) error {
+	return t.deleteRel(ctx, id)
+}
+
+// DeleteRelPanickingForTest deletes relationship id as [Tx.DeleteRel] does and
+// panics with p before the write ends (rmp #3968).
+func DeleteRelPanickingForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64, p any) (err error) {
+	defer t.endWrite(&err)
+	if err := t.deleteRel(ctx, id); err != nil {
+		return err
+	}
+	panic(p)
+}

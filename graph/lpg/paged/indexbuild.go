@@ -287,7 +287,7 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 		return err
 	}
 	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-		return tx.insertEntry(ctx, p, v, ent)
+		return tx.buildEntry(ctx, p, v, ent)
 	}); err != nil {
 		return err
 	}
@@ -643,7 +643,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	if k.Kind == index.ConstraintUnique {
 		pd.TreeID = k.Index.Def().TreeID
 		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-			return tx.insertEntry(ctx, k.Index, v, ent)
+			return tx.buildEntry(ctx, k.Index, v, ent)
 		}); err != nil {
 			return err
 		}

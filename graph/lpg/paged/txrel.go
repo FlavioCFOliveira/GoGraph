@@ -34,7 +34,7 @@ func (t *Tx[N, W]) encodeWeight(w W) ([]byte, error) {
 // endpoint records, D19), then the relationship-type token index; the count
 // deltas E, D and T follow the endpoints' labels (§12.7).
 func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType string, w W, props []Property) (_ uint64, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
 		return 0, err
 	}
@@ -153,7 +153,12 @@ func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Proper
 // both endpoints' adjacency entries; the count deltas follow the endpoints'
 // labels.
 func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
+	return t.deleteRel(ctx, id)
+}
+
+// deleteRel is the body of [Tx.DeleteRel], also run by [Tx.DetachDeleteNode].
+func (t *Tx[N, W]) deleteRel(ctx context.Context, id uint64) error {
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -196,7 +201,7 @@ func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) (err error) {
 // SetRelWeight replaces the weight of relationship id (and its D18 copies in
 // both endpoints' adjacency entries).
 func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -212,7 +217,7 @@ func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) (err error)
 // SetRelProperty sets property key of relationship id to v. The installed
 // schema validator (validate.go) runs before anything is written.
 func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
@@ -233,7 +238,7 @@ func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v 
 // RemoveRelProperty removes property key of relationship id; it reports false
 // when the relationship has none.
 func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return false, err
 	}

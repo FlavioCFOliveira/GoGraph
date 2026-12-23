@@ -48,6 +48,12 @@ var (
 	// ErrReadFailed reports a commit refused because a read of the
 	// transaction failed (PagedReadFailed): the transaction fails closed.
 	ErrReadFailed = errors.New("paged: a read of the transaction failed; it cannot commit")
+	// ErrWriteFailed reports a write or a commit refused because an earlier
+	// write of the transaction failed after it had logged a part of its
+	// change. The transaction can only roll back; [Tx.CommitTS] does so. It
+	// wraps the error of the failed write. A write refused before it logged
+	// anything does not cause it.
+	ErrWriteFailed = errors.New("paged: a write of the transaction failed half-way; it cannot commit")
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
 	// ErrTxTooLarge reports a commit refused because the transaction's

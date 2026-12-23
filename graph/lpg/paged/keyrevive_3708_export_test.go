@@ -17,7 +17,9 @@ func InternKeyForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], key
 }
 
 // ReviveNodeForTest runs the second half of [Tx.CreateKeyedNode] after an
-// [record.InternRevived] outcome: the node record revival of id.
-func ReviveNodeForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) error {
+// [record.InternRevived] outcome: the node record revival of id, which ends the
+// write that [InternKeyForTest] began.
+func ReviveNodeForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) (err error) {
+	defer t.endWrite(&err)
 	return t.createNode(ctx, id, opRevive, nil, nil)
 }

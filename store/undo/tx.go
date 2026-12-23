@@ -34,10 +34,11 @@ type Tx struct {
 	st *stream
 
 	txid     uint64
-	txHdr    Ptr   // the transaction's TXHDR
-	last     Ptr   // newest record (ATT lastUndoPtr)
-	bytes    int64 // undo bytes appended
-	reserved int   // bytes reserved by the last Reserve, consumed by Prepare
+	txHdr    Ptr    // the transaction's TXHDR
+	last     Ptr    // newest record (ATT lastUndoPtr)
+	bytes    int64  // undo bytes appended
+	writes   uint64 // changes logged (Writes)
+	reserved int    // bytes reserved by the last Reserve, consumed by Prepare
 	pinPage  uint64
 	pinFrame uint32
 	stream   uint16
@@ -169,7 +170,7 @@ func (tx *Tx) begin(ctx context.Context) error {
 	st.lower += TxHdrBytes
 	st.hasTxHdr = true
 	st.lastTxHdr = ptr
-	tx.txHdr, tx.last, tx.bytes = ptr, ptr, TxHdrBytes
+	tx.txHdr, tx.last, tx.bytes, tx.writes = ptr, ptr, TxHdrBytes, 0
 	s.records.Add(1)
 	s.bytes.Add(TxHdrBytes)
 	s.transactions.Add(1)
@@ -189,6 +190,12 @@ func (tx *Tx) TxHdr() Ptr { return tx.txHdr }
 // TXHDR before the first write): the lastUndoPtr of its active-transaction
 // table entry and the start of its rollback (format §14.6, §15.5).
 func (tx *Tx) Last() Ptr { return tx.last }
+
+// Writes returns the number of changes the transaction has logged: one for each
+// undo record, its TXHDR excepted, and one for each [Tx.LogOverwrite]. A caller
+// that finds it unchanged after a failed operation knows that the operation
+// logged nothing.
+func (tx *Tx) Writes() uint64 { return tx.writes }
 
 // Bytes returns the undo bytes the transaction has appended, TXHDR included.
 func (tx *Tx) Bytes() int64 { return tx.bytes }
@@ -519,6 +526,7 @@ func (tx *Tx) LogOverwrite(c *wal.Credits, data []pagecache.PageChange, cid uint
 	if err != nil {
 		return 0, tx.s.fail(fmt.Errorf("log undo-less WRITE of %#x: %w", tx.txid, err))
 	}
+	tx.writes++
 	tx.s.overwrites.Add(1)
 	return lsn, nil
 }
@@ -639,6 +647,7 @@ func (tx *Tx) finish(logErr error) error {
 	}
 	tx.st.lower += uint16(p.n) //nolint:gosec // G115: p.n <= free space of the page.
 	tx.last = p.ptr
+	tx.writes++
 	tx.bytes += int64(p.n)
 	if p.purge {
 		tx.purgeWork = true

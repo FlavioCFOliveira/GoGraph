@@ -75,7 +75,7 @@ func treeDefOf(def *record.SchemaDef) (index.PropDef, bool) {
 // that open returns ([Graph.DropUnacknowledgedSchema], rmp #3752): the store
 // treats it as the definition of a CREATE never acknowledged.
 func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ uint32, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if def.TreeID != 0 {
 		return 0, fmt.Errorf("%w: tree id %d: backing trees are allocated by the store", record.ErrInvalidSchema, def.TreeID)
 	}
@@ -128,7 +128,7 @@ func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, err
 // open, before that open returns ([Graph.DropUnacknowledgedSchema], rmp
 // #3752).
 func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.SchemaState) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -155,7 +155,7 @@ func (t *Tx[N, W]) SetSchemaState(ctx context.Context, id uint32, st record.Sche
 // unregistered. Purge of the committed drop
 // (record.SchemaPurger) releases the backing tree and frees the text chain.
 func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}

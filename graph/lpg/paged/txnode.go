@@ -490,7 +490,7 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 // tokens when new) and the given properties, as one record version, and
 // returns its id. A repeated property key keeps its last value.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (_ uint64, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
 		return 0, err
 	}
@@ -521,7 +521,7 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 // key keeps its last value. The installed schema validator runs on every
 // property before anything is written.
 func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, props []Property) (id uint64, created bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
 		return 0, false, err
 	}
@@ -586,7 +586,7 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 // same node over its delete stamp (InternRevived, task 3424). created reports
 // either.
 func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, false, err
 	}
@@ -622,7 +622,7 @@ func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
 // AddLabel adds label to node id; it reports false when the node already
 // carries it.
 func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return false, err
 	}
@@ -647,7 +647,7 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 // RemoveLabel removes label from node id; it reports false when the node does
 // not carry it.
 func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return false, err
 	}
@@ -666,7 +666,7 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 // SetNodeProperty sets property key of node id to v. The installed schema
 // validator (validate.go) runs before anything is written.
 func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
@@ -700,7 +700,7 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 // RemoveNodeProperty removes property key of node id; it reports false when
 // the node has none.
 func (t *Tx[N, W]) RemoveNodeProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return false, err
 	}
@@ -717,7 +717,13 @@ func (t *Tx[N, W]) RemoveNodeProperty(ctx context.Context, id uint64, key string
 // task 3424), then the node's delete stamp is written, then its dense entries
 // are ruled on (record.Claims.CheckDenseDelete, task 3436).
 func (t *Tx[N, W]) DeleteNode(ctx context.Context, id uint64) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
+	return t.deleteNode(ctx, id)
+}
+
+// deleteNode is the body of [Tx.DeleteNode], also run by
+// [Tx.DetachDeleteNode].
+func (t *Tx[N, W]) deleteNode(ctx context.Context, id uint64) error {
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -747,7 +753,7 @@ func (t *Tx[N, W]) DeleteNode(ctx context.Context, id uint64) (err error) {
 // DetachDeleteNode deletes every relationship of node id visible to the
 // transaction, then the node.
 func (t *Tx[N, W]) DetachDeleteNode(ctx context.Context, id uint64) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -764,11 +770,11 @@ func (t *Tx[N, W]) DetachDeleteNode(ctx context.Context, id uint64) (err error) 
 		return err
 	}
 	for _, r := range rels {
-		if err := t.DeleteRel(ctx, r); err != nil {
+		if err := t.deleteRel(ctx, r); err != nil {
 			return err
 		}
 	}
-	return t.DeleteNode(ctx, id)
+	return t.deleteNode(ctx, id)
 }
 
 // hasRelationships reports whether node id has a relationship the

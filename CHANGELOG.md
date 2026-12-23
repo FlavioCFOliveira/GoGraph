@@ -10,6 +10,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
   `ErrNodeNotFound` (rmp #3913).
+- `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
+  failed half-way; it wraps the error of that write (rmp #3968).
+- `store/undo.Tx.Writes`: the number of changes the transaction has logged (rmp #3968).
 - `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
   statement deleted (rmp #3793).
 - `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
@@ -143,6 +146,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   leaves an empty page in the file of the relationship trees for good (rmp #3965).
 - The same page no longer stays when the transaction, or the process, ends right after it created the
   relationship tree and before it wrote the first entry (rmp #3967).
+- A transaction no longer commits a write that failed half-way. When a write of a transaction of `graph/lpg` or
+  `graph/lpg/paged` failed after its first change (its context ended, or a UNIQUE value was refused) and the
+  caller committed all the same, the commit kept the part already written: a relationship missing from its
+  nodes, a node or value missing from an index, a duplicate of a UNIQUE value, wrong counts. The commit is now
+  refused with `paged.ErrWriteFailed` and everything is rolled back; later writes of the transaction are
+  refused too. A write refused before it changed anything still leaves the transaction usable (rmp #3968).
 - A write or a query that runs at the moment of a `DROP INDEX` or of the `DROP CONSTRAINT` of a UNIQUE
   constraint no longer fails with "btree: tree not found" (rmp #3962).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It

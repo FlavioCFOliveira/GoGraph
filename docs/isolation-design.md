@@ -326,6 +326,26 @@ stamp, and no other transaction's undo record carries it in a
 (§7.1). A rollback interrupted by its context finishes on the bounded pool;
 a rollback interrupted by `Close` resumes as a recovery loser (§11.5).
 
+### 8.1 A write that fails half-way
+
+A write of a transaction logs several changes: a relationship logs its record,
+the adjacency entries of both endpoints and its index entries. When it fails, or
+panics, after the first of them, the transaction holds a part of a write, and
+that part must not commit (rmp #3968).
+
+- Every exported write of `paged.Tx` ends in `Tx.endWrite`, which compares the
+  number of changes the transaction logged (`undo.Tx.Writes`) with the number at
+  the end of the last complete write. An error after a new change is kept.
+- Later writes are refused with `paged.ErrWriteFailed`, which wraps the first
+  error. `Tx.CommitTS` rolls the transaction back and returns it, whether or not
+  the caller handled the error of the write. It refuses in the same way when a
+  change was logged by a write that never ended.
+- A write refused before it logged anything (a missing node, a node that keeps
+  relationships, an ended context) leaves the transaction usable.
+- A refused UNIQUE value ends the transaction: the record that holds the value
+  is written before its index entry.
+- A transaction doomed by a conflict (§7.3) returns the conflict instead.
+
 ## 9. Purge safety
 
 `undo.Purger.pass` (`store/undo/purge.go`, format §15.6) samples
@@ -529,6 +549,7 @@ healthy (§5, §9). Regression tests: `store/record`
 | Concurrent MERGE | `cypher/merge_race_test.go`: `TestMerge_ConcurrentSameKey_Unique`, `TestMerge_ConcurrentSameKey_NoConstraint`, `TestMerge_SerialSameKey` |
 | Writer place and wait budget (3550/3553) | `graph/lpg/paged/handoff_place_test.go`: `TestWokenWriterKeepsItsPlace`, `TestRefusedWriterKeepsItsPlace`, `TestImplicitWriteWaitBudgetExceeded` |
 | Visible on return (D577) | `graph/lpg/paged/visible_d577_test.go` `TestD577SequentialUpdatesSeeEachOther` |
+| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable` |
 | Panic settlement (D653) | `graph/lpg/paged/commit_panic_d653_test.go`: `TestCommitPanicAfterDurablePublishesTheCommit`, `TestCommitPanicBeforeTimestampRollsBack` |
 | Revocation | `store/undo/retention_engine_test.go` `TestRetention_ErrSnapshotTooOldAboveBudget` |
 | Group commit fail-all | `store/wal/syncgroup_test.go` `TestSyncGroup_FailAll` |
