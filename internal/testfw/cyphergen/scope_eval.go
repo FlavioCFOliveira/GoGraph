@@ -455,7 +455,7 @@ func (e *scopeEval) match(r row, paths []*scopePath, where scopeExpr, emit func(
 			e.noteDeleted(r[v])
 			e.readDeleted = e.readDeleted || r[v] != nil && isEntity(r[v]) && e.dead[r[v]]
 			if _, number := r[v].(int64); number {
-				return fmt.Errorf("%w: %s is a number", errScopeFails, v)
+				return fmt.Errorf("%w: %s", errNumberEntity, v)
 			}
 		}
 	}

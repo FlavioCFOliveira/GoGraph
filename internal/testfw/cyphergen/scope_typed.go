@@ -55,8 +55,15 @@ func openIfTyped(err error) error {
 	if errors.As(err, &te) {
 		return fmt.Errorf("%w: an error that need not be reached: %s", ErrUnsupported, te.text)
 	}
+	if errors.Is(err, errNumberEntity) {
+		return fmt.Errorf("%w: an error that need not be reached: %s", ErrUnsupported, err.Error())
+	}
 	return err
 }
+
+// errNumberEntity is the error of a pattern whose variable holds a number. Unlike a
+// typedErr it counts also where an engine could prune the value.
+var errNumberEntity = fmt.Errorf("%w: a pattern names a number", errScopeFails)
 
 // held returns err as that of the value of alias.
 func held(err error, alias string, forced bool) error {

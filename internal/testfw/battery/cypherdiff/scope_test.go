@@ -311,9 +311,21 @@ func TestScopeDuel(t *testing.T) {
 		}
 		return cyphergen.GenScope(r, 1+4*(i-len(steered))/(n+1)) // the smallest statements first
 	})
+	// The evaluator may refuse a statement drawn for a shape: draw others.
+	for range 10 {
+		missing := slices.DeleteFunc(slices.Clone(scopeShapes), func(s string) bool { return shapes[s] >= shapeMin })
+		if len(missing) == 0 {
+			break
+		}
+		more := cyphergen.GenScopeShapes(r, targets[0].graph, 5, missing, shapeMin)
+		next := 0
+		for s, n := range runScope(t, targets, len(more), func() *cyphergen.ScopeQuery { next++; return more[next-1] }) {
+			shapes[s] += n
+		}
+	}
 	for _, s := range scopeShapes {
 		t.Logf("%6d %s", shapes[s], s)
-		if shapes[s] < shapeMin { // the evaluator may refuse some
+		if shapes[s] < shapeMin {
 			t.Errorf("%d statements hold the shape %s, want %d", shapes[s], s, shapeMin)
 		}
 	}

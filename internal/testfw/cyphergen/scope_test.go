@@ -137,6 +137,8 @@ func TestScope_Evaluator(t *testing.T) {
 		{"MATCH (a:B)-[r]-(c) DELETE a DELETE r RETURN 1 AS n", ErrUnsupported}, // held until the next clause (rmp #3934)
 		{"MATCH (a:B)-[r]-(c) FOREACH (s IN [1] | DELETE a DELETE r) RETURN 1 AS n", ErrUnsupported},
 		{"MATCH (a:B) DELETE a RETURN 1 AS n", errScopeFails},
+		{"UNWIND [1] AS s RETURN COUNT { MATCH (s) } AS n", errScopeFails},                                         // a number as a node
+		{"UNWIND [1] AS s WITH COUNT { MATCH (s) } AS y WHERE EXISTS { MATCH ({i: 9}) } RETURN y", ErrUnsupported}, // the row may be dropped first
 	} {
 		q, err := ParseScope(c.text)
 		if err != nil {
