@@ -419,6 +419,20 @@ func awaitRollbacks(ctx context.Context, tb testing.TB, g *paged.Graph[string, i
 	}
 }
 
+// settleRollback waits until no write transaction holds a stream of g, on which
+// none is open: a rollback that met a fault has then ended on the background pool,
+// or has stopped the store. RollbackStats do not tell: Completed also counts the
+// rollbacks that ended in their caller.
+func settleRollback(ctx context.Context, tb testing.TB, g *paged.Graph[string, int64]) {
+	tb.Helper()
+	c := g.Components()
+	for deadline := time.Now().Add(time.Minute); c.Status.Stats().StreamsHeld > 0 && c.Rollback.Err() == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			tb.Fatalf("a rollback did not end: %+v", c.Rollback.Stats())
+		}
+	}
+}
+
 // workload returns a random workload of at least txs transactions with
 // deletes, label changes, rollbacks and schema changes (randgen.Workload).
 func workload(r *rand.Rand, txs, maxValueBytes int) []randgen.Tx {

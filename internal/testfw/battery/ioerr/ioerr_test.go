@@ -251,6 +251,9 @@ func handleFault(ctx context.Context, tb testing.TB, s *storetest.Store[string, 
 			mi.pend = nil
 			p.drop()
 		}
+		// A Rollback that met a fault returns it and leaves the rest to the
+		// background pool: until that ends, a write of the same record is refused.
+		settleRollback(ctx, tb, mi.g)
 		if *i < len(w) {
 			out2, err2 := mi.step(ctx, *i, &w[*i])
 			if isMismatch(err2) {
@@ -303,8 +306,14 @@ func recoverFailStop(ctx context.Context, tb testing.TB, s *storetest.Store[stri
 // compared with the model and closed cleanly.
 func finish(ctx context.Context, tb testing.TB, s *storetest.Store[string, int64], mi *mirror) {
 	tb.Helper()
+	// A page write that met its fault before the faults were disarmed may still be
+	// about to stop the store: a checkpoint waits for every write in flight.
+	cerr := mi.g.Components().Checkpoint.RunOnce(ctx)
 	perr := probeWrite(ctx, mi.g)
 	stopped := errors.Is(perr, store.ErrStoreUnavailable)
+	if cerr != nil && !stopped {
+		tb.Fatalf("checkpoint with faults disarmed: %v", cerr)
+	}
 	if perr != nil && !stopped {
 		tb.Fatalf("probe write with faults disarmed: %v", perr)
 	}
