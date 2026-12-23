@@ -37,6 +37,9 @@ import (
 // SMO changed the parent, so they never follow a retired page's number into
 // a reused page undetected. A reader that still lands
 // on a reused page detects the new page type or owner and restarts (§11.1).
+// The release or drop of a whole tree changes no parent page: it excludes
+// the deletes of background rollbacks, which do not register either, for its
+// duration (btree.Tree.Delete, rmp #3952).
 //
 // The free is one redo-only SYS PAGE_FREE record per space-map page (MAP_SET
 // RETIRED → FREE for each page, §6, §14.5).

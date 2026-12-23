@@ -90,6 +90,15 @@ type env struct {
 	// lostMu; they are neither free nor in use.
 	lostMu sync.Mutex
 	lost   []lostAnchor
+
+	// gates exclude the steps of a [Tree.Delete] from the release or drop of
+	// its tree (Tree.excludeRelease), by the tree's owner.
+	gates [releaseGates]releaseGate
+
+	// smoDescended, when set, runs in every structure modification that starts
+	// with a descent, after it and before the first latch. Test-only seam (rmp
+	// #3952).
+	smoDescended atomic.Pointer[func()]
 }
 
 // newEnv validates cfg for data file kind k.
@@ -109,6 +118,9 @@ func newEnv(cfg Config, k pagefile.FileKind) (*env, error) {
 		alloc: cfg.Alloc, reclaim: cfg.Reclaim, kind: k,
 	}
 	e.nest = make(chan struct{}, 1)
+	for i := range e.gates {
+		e.gates[i] = newReleaseGate()
+	}
 	if k == pagefile.FileKindIndex {
 		e.anchors = make(chan int, pagefile.MetaBulkAnchorSlots)
 		for i := range pagefile.MetaBulkAnchorSlots {

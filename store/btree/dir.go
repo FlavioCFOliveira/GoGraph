@@ -190,7 +190,10 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 // Release frees a dropped tree: it clears the root-directory entry (the id
 // becomes reusable) and hands every page of the tree to the Reclaimer. The
 // caller runs it once no operation that opened the tree before Drop returned
-// can still be running (purge past the horizon, §12.1, §15.6).
+// can still be running (purge past the horizon, §12.1, §15.6), except a
+// [Tree.Delete], such as one of a background rollback: Release waits for the
+// step in progress, honouring ctx, and later ones find the tree dropped
+// (retire.go).
 //
 // The release is durable in three steps (retire.go): an SMO record marks the
 // entry RELEASING (it keeps its root page); SYS PAGE_RETIRE records mark every
@@ -203,7 +206,15 @@ func (dir *Directory) Release(ctx context.Context, id uint32) error {
 	if id == 0 || id >= MaxTrees {
 		return fmt.Errorf("%w: tree id %d", ErrTreeNotFound, id)
 	}
+	// The gate is open again before the walks, which take as long as the tree
+	// is large: other trees share it. A change that enters from here on reads
+	// the directory entry inside the gate and finds the tree dropped.
+	gate := dir.env.releaseGate(uint64(id))
+	if err := gate.lock(ctx); err != nil {
+		return err
+	}
 	root, d, err := dir.markReleasing(ctx, id)
+	gate.unlock()
 	if err != nil {
 		return err
 	}

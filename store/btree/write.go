@@ -488,23 +488,51 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 // merged with its right sibling when both fit one page (own SMO record); an
 // error of that merge is returned with found = true, the delete itself being
 // logged.
+//
+// The leaf change and the merge each exclude the release of the tree
+// ([Directory.Release], [Forest.Drop], [Forest.DropEmpty]), so a caller needs
+// no registration in the reader horizon: a rollback on the background pool has
+// none. A release may run between the two; the merge then finds no tree.
 func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) {
 	if err := t.checkKey(key); err != nil {
 		return false, err
 	}
+	found, under, err := t.deleteEntry(ctx, key, lg)
+	if err != nil || !under {
+		return found, err
+	}
+	c, cn := t.yieldCredits(lg)
+	if err := t.mergeExcluded(ctx, key); err != nil && !errors.Is(err, pagecache.ErrWouldBlock) {
+		return true, err
+	}
+	// A try-only caller (purge, format §15.1) that found a latch busy
+	// leaves the merge, an optimisation, to a later delete.
+	return true, t.retakeCredits(ctx, c, cn)
+}
+
+// deleteEntry is the leaf change of [Tree.Delete]. under reports a leaf left
+// underfull.
+func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, under bool, err error) {
+	gate, err := t.excludeRelease(ctx, lg)
+	if err != nil {
+		return false, false, err
+	}
+	if gate != nil {
+		defer gate.leave()
+	}
 	pe, err := t.lockLeaf(ctx, key)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	n := pe.node()
 	idx, found, ok := t.imgSearch(&pe.img, &n, key, false)
 	if !ok {
 		t.abandon(pe)
-		return false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+		return false, false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 	}
 	if !found {
 		t.abandon(pe)
-		return false, nil
+		return false, false, nil
 	}
 	if n.layout == LayoutFixed {
 		err = pe.fixedDelete(idx)
@@ -513,24 +541,28 @@ func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) 
 	}
 	if err != nil {
 		t.abandon(pe)
-		return false, err
+		return false, false, err
 	}
 	after := pe.node()
 	u, uerr := used(pe, &after)
 	root := after.isRoot()
 	if err := t.commitLeaf(pe, lg); err != nil {
-		return false, err
+		return false, false, err
 	}
-	if uerr == nil && !root && underfull(u) {
-		c, cn := t.yieldCredits(lg)
-		if err := t.merge(ctx, key, 0); err != nil && !errors.Is(err, pagecache.ErrWouldBlock) {
-			return true, err
-		}
-		// A try-only caller (purge, format §15.1) that found a latch busy
-		// leaves the merge, an optimisation, to a later delete.
-		return true, t.retakeCredits(ctx, c, cn)
+	return true, uerr == nil && !root && underfull(u), nil
+}
+
+// mergeExcluded is [Tree.merge] from the leaf level, excluding the release of
+// the tree.
+func (t *Tree) mergeExcluded(ctx context.Context, key []byte) error {
+	gate, err := t.excludeRelease(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	if gate != nil {
+		defer gate.leave()
+	}
+	return t.merge(ctx, key, 0)
 }
 
 // InsertUnique adds e unless an existing entry whose key shares e's first

@@ -131,6 +131,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - A crash could lose the entries of a B+tree page, and the store then stopped with "page corrupt". A page
   that a cancelled page allocation had cleared was written to its file before the WAL held the last change
   of its earlier content. Reading such a page again also stopped a running store (rmp #3950).
+- The rollback of a transaction in the background, after a crash or a cancelled rollback, could report a valid
+  store as corrupt and stop it, when a dropped index or the emptied relationship tree of a node was freed at
+  the same time (rmp #3952).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
   could report a valid page as corrupt ("run does not belong to the record that references it") or return
   the rolled-back values, and a write could then commit them. Purge could free a large property value, or

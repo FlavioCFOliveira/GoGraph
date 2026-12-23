@@ -473,6 +473,9 @@ func (t *Tree) descendSMO(ctx context.Context, key []byte, lvl int, p *path) (in
 		err = errRestart
 	}
 	e.releasePath(p)
+	if f := e.smoDescended.Load(); f != nil {
+		(*f)() // test seam (rmp #3952); nil in production
+	}
 	return depth, err
 }
 

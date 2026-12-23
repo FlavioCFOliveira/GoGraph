@@ -517,6 +517,12 @@ func checkBitKey(w0, w1 uint64, bit uint8) (noFlip bool, err error) {
 	return false, corrupt("IDXBIT undo record key out of the token-index layout")
 }
 
+// treeGone reports whether err says that the tree of an index was dropped, and
+// possibly released since: its entries are gone with it.
+func treeGone(err error) bool {
+	return errors.Is(err, btree.ErrTreeDropped) || errors.Is(err, btree.ErrTreeNotFound)
+}
+
 // UndoInsert applies the rollback of an IDXINS undo record (format §13.3,
 // §15.5): it deletes the entry the record names from its property-index tree,
 // logging the leaf change through lg — the CLR logger of the rollback, whose
@@ -552,7 +558,7 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 	} else {
 		// Unregistered: no writer or purger of this package reaches the tree.
 		t, err := x.dir.Open(ctx, rec.TreeID)
-		if errors.Is(err, btree.ErrTreeNotFound) || errors.Is(err, btree.ErrTreeDropped) {
+		if treeGone(err) {
 			return false, nil
 		}
 		if err != nil {
@@ -568,7 +574,7 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 		}
 	}
 	found, err := tree.Delete(ctx, rec.Key, lg)
-	if errors.Is(err, btree.ErrTreeDropped) {
+	if treeGone(err) {
 		return false, nil
 	}
 	return found, err
