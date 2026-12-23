@@ -632,6 +632,9 @@ func TestPagedRecovery_OpenReadsFewPages(t *testing.T) {
 	closePaged(t, o)
 
 	total := dataPages(t, img)
+	if total < 3000 {
+		t.Fatalf("the store has %d pages, want at least 3 000: the limit would leave no room for the background workers", total)
+	}
 	r := mustOpenPaged(t, img, pagedOpts(0))
 	read := r.Paged().Components().Pager.Stats().PagesRead
 	t.Logf("open read %d of %d pages (%.3f %%); recovery %+v", read, total, 100*float64(read)/float64(total), r.PagedRecovery().Stats)
@@ -642,11 +645,13 @@ func TestPagedRecovery_OpenReadsFewPages(t *testing.T) {
 }
 
 // buildLargeStore builds, with the bulk builder, a paged store of about
-// 3 000 pages (one per node: each carries a 2 KiB string property), so
-// that the handful of pages the open reads stays far under 1 %.
+// 3 000 pages (each node carries a 2 KiB string property; the files grow by
+// whole extents, so some of the pages are not used yet). The open reads 15 pages
+// and purge, which starts before it returns, may already have read one more
+// (rmp #3960): both stay far under 1 %.
 func buildLargeStore(t *testing.T, dir string) {
 	t.Helper()
-	const nodes = 3000
+	const nodes = 12000
 	codec := txn.NewStringCodec()
 	long := bytes.Repeat([]byte("p"), 2048)
 	in := &bulk.Input{Nodes: func(yield func(*bulk.Node, error) bool) {
