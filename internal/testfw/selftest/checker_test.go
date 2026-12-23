@@ -172,7 +172,7 @@ func isolationRow(t *testing.T, env *testfw.Env, isFaulty bool) outcome {
 		if err != nil {
 			tb.Fatalf("check the history: %v", err)
 		}
-		if len(rep.Violations) > 0 || rep.Truncated {
+		if !rep.Clean() {
 			tb.Errorf("snapshot isolation violated:\n%s", rep)
 		}
 		if err := s.Close(ctx); err != nil {

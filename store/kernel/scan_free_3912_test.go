@@ -180,7 +180,11 @@ func TestScanMissesNoRecord(t *testing.T) {
 	}()
 	passed := 0
 	for round := range 14 {
-		switch n := 1 + rnd.IntN(5*record.NodeSlotsPerPage); rnd.IntN(4) {
+		op := rnd.IntN(4)
+		if round == 0 {
+			op = 1 // nodes to find: without a committed create the rounds compare nothing
+		}
+		switch n := 1 + rnd.IntN(5*record.NodeSlotsPerPage); op {
 		case 0:
 			createMany(t, g, n, true)
 		case 1:
@@ -214,9 +218,9 @@ func TestScanMissesNoRecord(t *testing.T) {
 		hw := g.Components().RelIDs.HighWater()
 		for _, s := range open {
 			snap := snapOf(t, g, s)
-			for range 3 {
+			for i := range 3 {
 				from, to := rnd.Uint64N(hw+1), rnd.Uint64N(hw+1)
-				if rnd.IntN(3) == 0 {
+				if i == 0 || rnd.IntN(3) == 0 {
 					from, to = 0, 0
 				}
 				gotN, gotR := scanIDs(t, g, snap, from, to)

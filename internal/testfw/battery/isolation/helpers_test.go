@@ -96,8 +96,8 @@ type verdict struct {
 	// permitted are anomalies present but legal under snapshot isolation
 	// (write skew).
 	permitted []anomaly.Anomaly
-	// truncated reports an inconclusive cycle search.
-	truncated bool
+	// undecided reports an inconclusive cycle search.
+	undecided bool
 	// report is the check's rendered report.
 	report string
 }
@@ -111,14 +111,14 @@ func classify(h *anomaly.History) (verdict, error) {
 	if err != nil {
 		return verdict{}, err
 	}
-	return verdict{violations: rep.Violations, permitted: rep.Permitted, truncated: rep.Truncated, report: rep.String()}, nil
+	return verdict{violations: rep.Violations, permitted: rep.Permitted, undecided: rep.Undecided, report: rep.String()}, nil
 }
 
 // failVerdict fails t when v holds a violation or is inconclusive, writing h
 // as JSON under env.TempDir (kept because the test fails).
 func failVerdict(t *testing.T, env *testfw.Env, label string, h *anomaly.History, v verdict) {
 	t.Helper()
-	if len(v.violations) == 0 && !v.truncated {
+	if len(v.violations) == 0 && !v.undecided {
 		return
 	}
 	path := filepath.Join(env.TempDir(), "history-"+label+".json")
@@ -129,8 +129,8 @@ func failVerdict(t *testing.T, env *testfw.Env, label string, h *anomaly.History
 	if err != nil {
 		t.Errorf("dump history %s: %v", label, err)
 	}
-	if v.truncated && len(v.violations) == 0 {
-		t.Errorf("%s: the cycle search was truncated, so the verdict is inconclusive (history %s):\n%s", label, path, v.report)
+	if v.undecided && len(v.violations) == 0 {
+		t.Errorf("%s: the cycle search is undecided, so the verdict is inconclusive (history %s):\n%s", label, path, v.report)
 		return
 	}
 	t.Errorf("%s: snapshot isolation violated (history %s):", label, path)

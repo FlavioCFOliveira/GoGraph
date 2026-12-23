@@ -202,6 +202,8 @@ func TestT3489PageCacheMetricsMove(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitFor(t, "dirty eviction", func() bool { return e.c.ev.Stats().DirtyEvictions > 0 })
+				// One write-back goroutine is enough for that; the other may not have run yet.
+				waitFor(t, "goroutines", func() bool { return e.c.ev.Stats().Goroutines == 3 })
 				return nil
 			},
 			counters: []string{t3489Labelled(metricEvictions, labelsDirty)},
@@ -329,6 +331,8 @@ func TestT3489PageCacheMetricsMove(t *testing.T) {
 				waitFor(t, "prefetch", func() bool { return e.pf.Stats().Pages == 4 })
 				e.r.Prefetch(kNodes, 2, 2)
 				waitFor(t, "resident count", func() bool { return e.pf.Stats().Resident == 2 })
+				// One worker is enough for that; the other may not have run yet.
+				waitFor(t, "goroutines", func() bool { return e.pf.Stats().Goroutines == 2 })
 				return nil
 			},
 			counters: []string{metricPrefetchRequests, metricPrefetchPages, metricPrefetchResident, metricBytesRead},
@@ -520,11 +524,11 @@ func TestT3489GoroutineLabels(t *testing.T) {
 	}
 	pf.Close()
 	c.ev.Close()
-	for label, n := range t3489LabelCounts(t, want) {
-		if n != 0 {
-			t.Errorf("%d goroutines labelled %s after Close", n, label)
-		}
-	}
+	// Close waits for the last statement of each goroutine, not for the runtime to
+	// remove it: the profile may still hold one that is returning.
+	waitFor(t, "the labelled goroutines to leave the profile", func() bool {
+		return len(t3489LabelCounts(t, want)) == 0
+	})
 }
 
 // t3489And joins label pairs in a key of t3489LabelCounts: a goroutine

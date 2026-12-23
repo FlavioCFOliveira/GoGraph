@@ -75,7 +75,8 @@ func TestKeyedReviveRolledBackAfterPurgeKeepsID(t *testing.T) {
 
 // reviveAcrossPurge opens an in-memory graph closed at the test's end,
 // creates and commits the node keyed reviveKey, deletes it in a committed
-// transaction, interns the key in a new transaction (InternRevived), waits
+// transaction that purge cannot reach yet, interns the key in a new
+// transaction (InternRevived), lets purge go on, waits
 // until purge has purged the delete, and checks that the node id is still
 // allocated. It returns the graph, the node id and the in-flight reviver,
 // rolled back at the test's end unless it ended.
@@ -108,6 +109,14 @@ func reviveAcrossPurge(t *testing.T) (*paged.Graph[int, int64], uint64, *paged.T
 		t.Fatal(err)
 	}
 
+	// A reader older than the delete keeps purge from it until the key is revived.
+	old := pg.BeginRead()
+	held := true
+	defer func() {
+		if held {
+			pg.EndRead(old)
+		}
+	}()
 	del, err := pg.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +145,8 @@ func reviveAcrossPurge(t *testing.T) (*paged.Graph[int, int64], uint64, *paged.T
 
 	// Purge of the delete runs now, between the key revival and the node
 	// revival.
+	pg.EndRead(old)
+	held = false
 	waitPurgedThrough(t, c, delTS)
 	free, err := c.FreeIDs.IsFree(ctx, pagefile.IDNode, id)
 	if err != nil {

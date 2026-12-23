@@ -168,22 +168,24 @@ type Report struct {
 	// impossible to tell a checker that found nothing from one that found
 	// something and swallowed it.
 	Permitted []Anomaly
-	// Truncated records that the cycle search hit its bound.
+	// Truncated records that the enumeration of cycles hit its bound
+	// ([maxCyclesExamined]): Violations and Permitted do not name every cycle.
 	//
-	// IT INVALIDATES A CLEAN VERDICT, NOT A VIOLATION. "No violation found"
-	// under truncation means "none found within the bound" and is worth nothing;
-	// the violations that WERE found are real, because each one is a cycle that
-	// exists in the graph. A caller expecting a violation may therefore trust
-	// what is reported and ignore this flag; a caller concluding cleanliness
-	// must not. [Report.Clean] encodes that asymmetry.
+	// IT DOES NOT CHANGE THE VERDICT. Every forbidden phenomenon is also searched
+	// for without a bound ([witnessCycles]), so one that is present is in
+	// Violations whatever the enumeration reached. A history rich in write skew,
+	// which snapshot isolation permits, has more cycles than any bound (rmp #3955).
+	Truncated bool
+	// Undecided records that the exhaustive witness search found a closed walk of
+	// the G-nonadjacent shape but could not reduce it to a simple cycle: the
+	// history may violate snapshot isolation, and the checker cannot say so with a
+	// cycle it can show.
 	//
-	// It is also set when the exhaustive witness search behind the length bound
-	// (see [witnessCycles]) found a closed walk of the G-nonadjacent shape but
-	// could not reduce it to a simple cycle: the history may violate snapshot
-	// isolation, and the checker cannot say so with a cycle it can show.
+	// IT INVALIDATES A CLEAN VERDICT, NOT A VIOLATION: each violation reported is a
+	// cycle that exists in the graph. [Report.Clean] encodes that asymmetry.
 	//
 	// Never silently true: the rendered report leads with INCONCLUSIVE.
-	Truncated bool
+	Undecided bool
 	// Txns is how many transactions were examined.
 	Txns int
 	// Edges is how many dependency edges the DSG carried.
@@ -192,10 +194,11 @@ type Report struct {
 
 // Clean reports whether the history is known to satisfy the level.
 //
-// A truncated search is never clean, however few violations it found: absence of
-// evidence under a bound is not evidence of absence. See [Report.Truncated] for
-// why the converse does not hold.
-func (r *Report) Clean() bool { return len(r.Violations) == 0 && !r.Truncated }
+// An undecided search is never clean, however few violations it found: absence of
+// evidence is not evidence of absence. See [Report.Undecided] for why the converse
+// does not hold, and [Report.Truncated] for why a truncated enumeration is no
+// obstacle.
+func (r *Report) Clean() bool { return len(r.Violations) == 0 && !r.Undecided }
 
 // String renders the report for a test failure or a log line.
 func (r *Report) String() string {
@@ -203,13 +206,16 @@ func (r *Report) String() string {
 	fmt.Fprintf(&b, "history: %d transactions, %d dependency edges, checked against %s\n",
 		r.Txns, r.Edges, r.Level)
 	switch {
-	case r.Truncated:
-		b.WriteString("VERDICT: INCONCLUSIVE — the cycle search hit its bound; " +
+	case r.Undecided && len(r.Violations) == 0:
+		b.WriteString("VERDICT: INCONCLUSIVE — a closed walk of a forbidden shape is no simple cycle; " +
 			"absence of a violation below is not evidence of absence\n")
 	case len(r.Violations) == 0:
 		b.WriteString("VERDICT: CLEAN\n")
 	default:
 		fmt.Fprintf(&b, "VERDICT: %d VIOLATION(S)\n", len(r.Violations))
+	}
+	if r.Truncated {
+		b.WriteString("  the cycles below are not all: the enumeration hit its bound, which does not change the verdict\n")
 	}
 	for _, a := range r.Violations {
 		fmt.Fprintf(&b, "  VIOLATION %s\n", a.String())
@@ -223,7 +229,8 @@ func (r *Report) String() string {
 // maxCyclesExamined bounds the cycle enumeration. A history whose dependency
 // graph is one large strongly connected component has combinatorially many
 // simple cycles, and enumerating them all would turn a checker into a hang.
-// Hitting the bound sets [Report.Truncated] — the bound is never silent.
+// Hitting the bound sets [Report.Truncated] — the bound is never silent. It limits
+// the list of cycles, never the verdict ([witnessCycles]).
 const maxCyclesExamined = 20000
 
 // maxCycleLength bounds how long an ENUMERATED cycle may be. A ten-transaction
@@ -255,7 +262,7 @@ func Check(h *History, level Level) (*Report, error) {
 	cycles, truncated := findCycles(g)
 	witnesses, undecided := witnessCycles(g, cycles)
 	cycles = append(cycles, witnesses...)
-	rep.Truncated = truncated || undecided
+	rep.Truncated, rep.Undecided = truncated, undecided
 
 	all := make([]Anomaly, 0, len(direct)+len(cycles))
 	all = append(all, direct...)
