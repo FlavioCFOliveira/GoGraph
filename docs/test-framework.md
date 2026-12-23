@@ -91,8 +91,8 @@ REPRODUCE: GOGRAPH_TEST_SEED=<MASTER>:<TESTSEED> go test -count=1 -race -run '^T
 NOTE: env <go version> <platform> cpus=<n> gomaxprocs=<n> tmp=<dir> | <drawn choices>
 ```
 
-Knobs that differ from their defaults, `SOAK_FULL` or `GOGRAPH_NIGHTLY`, and `-tags` appear on the first
-line when they were in force. The NOTE line names the choices the test drew: the engine options, the
+Knobs that differ from their defaults, `SOAK_FULL` or `GOGRAPH_NIGHTLY`, `-race` and `-tags` appear on the
+first line when they were in force. The NOTE line names the choices the test drew: the engine options, the
 backend, the crash kind. To reproduce, run the first line. For a log with many failures use
 `make testfw-reproduce`.
 

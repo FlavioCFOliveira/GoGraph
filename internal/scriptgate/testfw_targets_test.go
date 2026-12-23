@@ -217,6 +217,11 @@ func TestTestfwReproduce(t *testing.T) {
 			want:  "PASS: not reproduced\ntestfw-reproduce: 1 lines, 0 failed, 0 not run",
 			calls: "seed=AB:CD pin=a=b c\narg=test\narg=-count=1\narg=-race\narg=-tags=soak\narg=-run\narg=^TestX$/^a\\.b it's$\narg=" + reproducePkg + "\n",
 		},
+		{
+			name: "without the race detector", log: "REPRODUCE: GOGRAPH_TEST_SEED=1 go test -count=1 -run '^T$' " + reproducePkg, stub: "echo ok", exit: 0,
+			want:  "PASS: not reproduced",
+			calls: "seed=1 pin=\narg=test\narg=-count=1\narg=-run\narg=^T$\narg=" + reproducePkg + "\n",
+		},
 		{name: "fails", log: good, stub: "echo --- FAIL; exit 1", exit: 1, want: "FAIL (exit 1): reproduced", calls: "seed="},
 		{name: "selects no test", log: good, stub: "echo 'ok [no tests to run]'", exit: 2, want: "NOT RUN", calls: "seed="},
 		{name: "no line", log: "all good\n", exit: 2, want: "0 lines"},

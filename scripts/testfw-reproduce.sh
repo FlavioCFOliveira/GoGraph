@@ -43,15 +43,19 @@ run_line() {
 		vars+=("$1")
 		shift
 	done
-	((${#vars[@]} > 0)) && [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "go test -count=1 -race" ]] || return 2
-	shift 4
+	((${#vars[@]} > 0)) && [[ "${1:-} ${2:-} ${3:-}" == "go test -count=1" ]] || return 2
+	shift 3
+	if [[ "${1:-}" == "-race" ]]; then
+		flags+=("$1")
+		shift
+	fi
 	if [[ "${1:-}" =~ ^-tags=[a-z0-9_,]+$ ]]; then
 		flags+=("$1")
 		shift
 	fi
 	[[ $# -eq 3 && "$1" == "-run" && "$2" == ^* ]] || return 2
 	[[ "$3" =~ ^$module(/[A-Za-z0-9_-]+)*$ ]] || return 2
-	(cd "$root" && env "${vars[@]}" "${GO:-go}" test -count=1 -race ${flags[@]+"${flags[@]}"} \
+	(cd "$root" && env "${vars[@]}" "${GO:-go}" test -count=1 ${flags[@]+"${flags[@]}"} \
 		${exec_flag[@]+"${exec_flag[@]}"} -run "$2" "$3") >"$out" 2>&1
 }
 

@@ -44,7 +44,10 @@ func (e *Env) reproduceLines() string {
 	if e.cfg.Pin != "" {
 		b.WriteString(" " + envPin + "=" + shellQuote(e.cfg.Pin))
 	}
-	b.WriteString(" go test -count=1 -race")
+	b.WriteString(" go test -count=1")
+	if tagRace { // some hosts cannot start the race detector (rmp #3917)
+		b.WriteString(" -race")
+	}
 	if tags := buildTags(); len(tags) > 0 {
 		b.WriteString(" -tags=" + strings.Join(tags, ","))
 	}

@@ -404,7 +404,7 @@ func TestReproduceLine(t *testing.T) {
 	if res.code == 0 {
 		t.Fatalf("failing inner test exited 0:\n%s", res.out)
 	}
-	re := regexp.MustCompile(`^REPRODUCE: GOGRAPH_TEST_SEED=[0-9A-F]+:[0-9A-F]+ .*go test -count=1 -race (-tags=\S+ )?-run '\^TestInner\$' github\.com/FlavioCFOliveira/GoGraph/internal/testfw$`)
+	re := regexp.MustCompile(`^REPRODUCE: GOGRAPH_TEST_SEED=[0-9A-F]+:[0-9A-F]+ .*go test -count=1 ` + raceFlag() + `(-tags=\S+ )?-run '\^TestInner\$' github\.com/FlavioCFOliveira/GoGraph/internal/testfw$`)
 	all := strings.Split(res.out, "\n")
 	var repro string
 	count := 0
@@ -498,7 +498,7 @@ func TestReproduceLineFromSuite(t *testing.T) {
 	}
 
 	const run = `'\^TestInnerSuite\$/\^` + subsuite.SubtestName + `\$'`
-	re := regexp.MustCompile(`^REPRODUCE: GOGRAPH_TEST_SEED=0*ABC:([0-9A-F]{16}) .*go test -count=1 -race (-tags=\S+ )?-run ` + run + ` (\S+)$`)
+	re := regexp.MustCompile(`^REPRODUCE: GOGRAPH_TEST_SEED=0*ABC:([0-9A-F]{16}) .*go test -count=1 ` + raceFlag() + `(-tags=\S+ )?-run ` + run + ` (\S+)$`)
 	var repro string
 	for _, l := range lines(res.out, "REPRODUCE: ") {
 		if strings.Contains(l, "/^"+subsuite.SubtestName+"$") {
@@ -859,4 +859,17 @@ func TestFailureBudget(t *testing.T) {
 	if res.code == 0 || fails != 1 || skips != 2 || reached != 2 {
 		t.Errorf("exit %d, %d FAIL, %d SKIP, %d budget messages; want non-zero, 1, 2, 2:\n%s", res.code, fails, skips, reached, res.out)
 	}
+}
+
+// raceFlag is what a reproduce line of this binary's build says of the race detector.
+// The build information, not tagRace, tells it.
+func raceFlag() string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "-race" && s.Value == "true" {
+				return "-race "
+			}
+		}
+	}
+	return ""
 }
