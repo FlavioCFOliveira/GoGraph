@@ -480,8 +480,7 @@ counters as deltas since the previous publication. See
 Source: `internal/memtrack/budget.go` (`Budget.Publish`, sprint 382 D17a). The
 store's metrics publisher emits them on its interval; the counter is the delta
 since the previous publication. `consumer` = `page_cache` (the fixed page-cache
-reservation), `query` (open statements: shared-pool usage minus the metadata
-accounts) or a metadata account name.
+reservation), `query` (what open statements hold) or a metadata account name.
 
 | Metric | Type | Description |
 | --- | --- | --- |

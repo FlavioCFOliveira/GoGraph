@@ -142,6 +142,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   reads; it could report a valid page as corrupt (rmp #3943).
 - Two transactions that create the same key longer than about 4000 bytes, one of which rolls back, no longer get
   a corruption error for a valid page (rmp #3947).
+- The gauge `memtrack.budget.reserved_bytes{consumer="query"}` counts only what open statements hold; memory of
+  another consumer that was being taken or returned could appear in it (rmp #3953).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
