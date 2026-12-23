@@ -97,12 +97,10 @@ func (c *checker) compareAdjacency(id uint64, n *nodeView, want map[adjKey]uint6
 			}
 		}
 	}
+	// HAS_DENSE without a sub-tree is no defect in itself: purge drops an empty
+	// sub-tree and the flag stays. A sub-tree that live relationships need is
+	// missed below, by each of them.
 	ents := c.s3.denseLive[id]
-	if n.rec.slot.Header.Has(record.FlagHasDense) {
-		if _, ok := c.s2.dense[id]; !ok {
-			report("HAS_DENSE set but no dense sub-tree")
-		}
-	}
 	for i := range ents {
 		k := ents[i].Key
 		if !n.body.IsDenseType(k.Type) {

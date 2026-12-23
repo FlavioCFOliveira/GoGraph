@@ -85,3 +85,15 @@ func SetBeforeReclaimScan(r *PageReclaimer, f func()) {
 func ReclaimPass(ctx context.Context, r *PageReclaimer) (int, error) {
 	return r.pass(ctx, reclaimPassPages)
 }
+
+// SetOnCreateSubtree installs f as s's hook after the creation of a dense
+// sub-tree, whose first entry is not inserted yet: f runs on the goroutine that
+// creates it, with the node's id. A nil f removes it. Test-only seam (rmp
+// #3967).
+func SetOnCreateSubtree(s *DenseStore, f func(node uint64)) {
+	if f == nil {
+		s.onCreateSubtree.Store(nil)
+		return
+	}
+	s.onCreateSubtree.Store(&f)
+}

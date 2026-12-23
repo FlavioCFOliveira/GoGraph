@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -287,6 +288,16 @@ type DenseStore struct {
 	status     *mvcc.CommitStatus
 	wal        *wal.Writer
 	weightCopy bool
+
+	// rolledBack holds, by undo stream, the transaction whose last relationship
+	// its rollback has dealt with ([RollbackRouter.dropUnusedSubtrees]). A stream
+	// has one transaction at a time; one that shares its place with another only
+	// causes a repeated check.
+	rolledBack [64]atomic.Uint64
+
+	// onCreateSubtree, when set, runs after a sub-tree was created and before
+	// its first entry is inserted. Test-only seam (rmp #3967).
+	onCreateSubtree atomic.Pointer[func(node uint64)]
 }
 
 // NewDenseStore returns the dense store over cfg. It fails with an error

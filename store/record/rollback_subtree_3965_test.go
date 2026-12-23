@@ -88,7 +88,9 @@ func beginMove3965(ctx context.Context, t *testing.T, g *graph3940, hub uint64) 
 				return err
 			}
 		}
-		return addRels3965(ctx, tx, hub, threshold(g)+1)
+		// One relationship more than the move needs: rollback itself drops a
+		// sub-tree that the last relationship leaves empty (rmp #3967).
+		return addRels3965(ctx, tx, hub, threshold(g)+2)
 	})
 	endAtCleanup3965(t, tx)
 	if !hasSubtree(ctx, t, g, hub) {

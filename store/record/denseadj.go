@@ -404,13 +404,30 @@ func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, 
 			// The sub-tree create is an SMO that takes its own credits:
 			// hold none meanwhile (FINDING 4652); the next attempt tops up.
 			s.wal.ReleaseCredits(&w.credits)
-			if cerr := s.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, btree.ErrTreeExists) {
+			if cerr := s.createSubtree(ctx, node); cerr != nil {
 				return cerr
 			}
 			continue
 		}
 		return err
 	}
+}
+
+// createSubtree creates node's sub-tree unless it exists. The record is
+// redo-only, so rollback does not undo it: purge drops a sub-tree that rollback
+// left empty ([DensePurger]), and rollback itself one without a logged entry
+// ([RollbackRouter]).
+func (s *DenseStore) createSubtree(ctx context.Context, node uint64) error {
+	switch err := s.forest.Create(ctx, node); {
+	case errors.Is(err, btree.ErrTreeExists):
+		return nil
+	case err != nil:
+		return err
+	}
+	if f := s.onCreateSubtree.Load(); f != nil {
+		(*f)(node) // test seam (rmp #3967); nil in production
+	}
+	return nil
 }
 
 // denseUpdate is the change [DenseStore.updateEntry] makes.
@@ -729,7 +746,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 // records the degree deltas.
 func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, weight uint64) error {
 	s.wal.ReleaseCredits(&w.credits) // the create SMO takes its own (FINDING 4652)
-	if err := s.forest.Create(ctx, node); err != nil && !errors.Is(err, btree.ErrTreeExists) {
+	if err := s.createSubtree(ctx, node); err != nil {
 		return err
 	}
 	for i := range w.moved {

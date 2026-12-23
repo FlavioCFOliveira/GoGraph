@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -102,6 +103,9 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 		if r.Rels == nil {
 			break
 		}
+		if err := r.dropUnusedSubtrees(ctx, rec); err != nil {
+			return err
+		}
 		if err := lg.TakeCredits(ctx); err != nil {
 			return err
 		}
@@ -128,6 +132,45 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 		return corrupt("rollback met an UPDATE target kind it cannot undo")
 	}
 	return fmt.Errorf("%w: rollback of target kind %d without its store", ErrInvalidConfig, rec.TargetKind)
+}
+
+// dropUnusedSubtrees drops the empty dense sub-trees of the end nodes of the
+// relationship that rec, an INSERTED record, created, when it is the first such
+// record this rollback undoes: the last relationship of the transaction. The
+// transaction may have created a sub-tree for it and ended before it logged an
+// entry there, and no other undo record names the node then (rmp #3967). For
+// every earlier relationship the entries are logged, because a transaction whose
+// relationship change fails half-way must roll back ([ErrRelIncomplete]), and
+// purge drops the sub-trees those entries name ([DensePurger]).
+//
+// Rollback undoes the record of a relationship after everything the transaction
+// wrote for its adjacency, so its slot still names both nodes. The drop comes
+// before the CLR of the slot, and the transaction is remembered after the drop:
+// a rollback that stops in between, by a crash too, repeats it. The drop takes
+// WAL credits itself, so none are held here.
+func (r *RollbackRouter) dropUnusedSubtrees(ctx context.Context, rec *undo.Record) error {
+	if r.Dense == nil || rec.Flags&undo.FlagInserted == 0 || rec.TargetID > MaxRelID {
+		return nil
+	}
+	checked := &r.Dense.rolledBack[mvcc.TxIDStream(rec.TxID)%len(r.Dense.rolledBack)]
+	if checked.Load() == rec.TxID {
+		return nil
+	}
+	var w [RelSlotWords]uint64
+	rel, err := r.Rels.ReadSlot(ctx, rec.TargetID, &w)
+	if err != nil {
+		return err
+	}
+	if rel.Header.Stamp != rec.TxID {
+		return nil // not the version the record created: the restore reports it
+	}
+	for _, node := range [...]uint64{rel.Src, rel.Dst} {
+		if _, err := r.Dense.forest.DropEmpty(ctx, node); err != nil {
+			return fmt.Errorf("record: drop unused dense sub-tree of node %d: %w", node, err)
+		}
+	}
+	checked.Store(rec.TxID)
+	return nil
 }
 
 // takeCLRCredits takes the WAL credits of lg's record when lg is a rollback

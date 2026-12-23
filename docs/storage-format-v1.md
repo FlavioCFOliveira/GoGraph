@@ -720,7 +720,7 @@ A refresh retires every non-current generation and the pending chain before it w
 Bit `id & 63` of entry `id >> 6` = 1 means the id is free. Purge sets it in the same `PURGE` record that clears the slot; allocation clears it in a redo-only `SYS` record. Allocation scans with a rotating cursor in ascending id order.
 
 ### 12.10 Dense adjacency (dense.bin) (3391 changes 1–2) [c4324]
-* **Root layer**: FIXED WORDS tree, key `nodeID` (8 B), value sub-tree root page u64 (W 16); root in dense.bin meta slot 0; pages' `owner` = `2^64 − 1`. A node with `HAS_DENSE` has exactly one entry.
+* **Root layer**: FIXED WORDS tree, key `nodeID` (8 B), value sub-tree root page u64 (W 16); root in dense.bin meta slot 0; pages' `owner` = `2^64 − 1`. A node with `HAS_DENSE` has at most one entry: purge drops an empty sub-tree with its entry and leaves the flag set, and the next relationship of a dense type creates both again. Without an entry the node has no dense relationship.
 * **Sub-tree** per dense node: FIXED WORDS, keyWidth 24, W 48 (56 with weight copy); pages' `owner` = node id.
 
 | Off | Width | Type | Field |
@@ -731,7 +731,7 @@ Bit `id & 63` of entry `id >> 6` = 1 means the id is free. Purge sets it in the 
 | 24 | 24 | — | record header §7.1 (entries are records with their own stamps, D8b) |
 | 48 | 8 | — | weight (only with `weightCopy`) |
 
-Ranges: typed OUT `[t<<2|0, t<<2|1]`, typed IN `[t<<2|1, t<<2|2]`, typed BOTH `[t<<2|0, t<<2|2]`; point lookup `(t, dir, dst, *)`. Inline → dense moves happen inside the writing transaction (node body before-image + INSERTED dense entries). An empty sub-tree is dropped by purge: purge of a committed dense delete stamp removes the entry in a `PURGE REMOVE` record (txid of the deleting transaction, guarded by "the head is that transaction's delete stamp"), then, when the sub-tree is one empty root leaf (checked under that leaf's X latch), drops it in one sub-tree-drop `SMO` (root-layer entry deleted, root page RETIRED, §11.5); an inserter racing the drop re-creates the sub-tree (task 3436, 3425 FINDING 4606). Purge of a rolled-back transaction drops the empty sub-tree of each node it inserted dense entries for, in the same way: rollback removes the entries, and the redo-only `SMO` that created the sub-tree is not undone (rmp #3965).
+Ranges: typed OUT `[t<<2|0, t<<2|1]`, typed IN `[t<<2|1, t<<2|2]`, typed BOTH `[t<<2|0, t<<2|2]`; point lookup `(t, dir, dst, *)`. Inline → dense moves happen inside the writing transaction (node body before-image + INSERTED dense entries). An empty sub-tree is dropped by purge: purge of a committed dense delete stamp removes the entry in a `PURGE REMOVE` record (txid of the deleting transaction, guarded by "the head is that transaction's delete stamp"), then, when the sub-tree is one empty root leaf (checked under that leaf's X latch), drops it in one sub-tree-drop `SMO` (root-layer entry deleted, root page RETIRED, §11.5); an inserter racing the drop re-creates the sub-tree (task 3436, 3425 FINDING 4606). Purge of a rolled-back transaction drops the empty sub-tree of each node it inserted dense entries for, in the same way: rollback removes the entries, and the redo-only `SMO` that created the sub-tree is not undone (rmp #3965). A transaction may end after that `SMO` and before its first dense entry; no dense undo record names the node then. Rollback therefore drops the empty sub-trees of both end nodes of the transaction's last relationship before it undoes that relationship's record (rmp #3967).
 
 ---
 

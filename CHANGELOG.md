@@ -141,6 +141,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (rmp #3961).
 - The rollback of a transaction that added more than about 170 relationships of one type to a node no longer
   leaves an empty page in the file of the relationship trees for good (rmp #3965).
+- The same page no longer stays when the transaction, or the process, ends right after it created the
+  relationship tree and before it wrote the first entry (rmp #3967).
 - A write or a query that runs at the moment of a `DROP INDEX` or of the `DROP CONSTRAINT` of a UNIQUE
   constraint no longer fails with "btree: tree not found" (rmp #3962).
 - A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
