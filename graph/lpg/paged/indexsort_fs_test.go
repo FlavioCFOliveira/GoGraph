@@ -325,37 +325,50 @@ func TestIndexSpillTightBudget(t *testing.T) {
 	c.CheckClosed(t)
 }
 
-// TestIndexSpillDiskFull: a disk quota reached while the sort writes its
-// first run fails the build with an ENOSPC error; the index is absent from the
-// schema, the data unchanged, the store usable, and a later build succeeds.
+// TestIndexSpillDiskFull: a disk that is full for the sort's run files fails
+// the build with an ENOSPC error; the index is absent from the schema, the data
+// unchanged, the store usable, and a later build succeeds.
+//
+// Only the run files meet the full disk. The WAL stops the store when it cannot
+// grow (store.ErrDiskFull), by contract, and the background write-back forces
+// it at any time: a quota over the whole store failed the test about once in
+// 800 runs (rmp #3958). The WAL grows here in every run while the disk is full.
 func TestIndexSpillDiskFull(t *testing.T) {
 	env := testfw.Begin(t)
 	env.Parallel()
 	d, dir := spillStore(t, env)
 	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
+	var pg *paged.Graph[int, float64]
 	var armed, cleared atomic.Bool
+	var refused atomic.Int64
 	c.FailOn(func(op faultfs.Op) error {
 		if !strings.Contains(op.Path, spillMarker) {
 			return nil
 		}
 		switch {
 		case op.Kind == faultfs.KindOpen && armed.CompareAndSwap(false, true):
-			// The run file's first growing write crosses the quota.
-			c.SetDiskQuota(c.UsedBytes())
-		case op.Kind == faultfs.KindRemove && armed.Load() && cleared.CompareAndSwap(false, true):
+			// The first run file is being opened: from here on it cannot grow.
+			growWAL(t, pg)
+		case op.Kind == faultfs.KindWrite && armed.Load() && !cleared.Load():
+			refused.Add(1)
+			return syscall.ENOSPC
+		case op.Kind == faultfs.KindRemove && armed.Load():
 			// The failed run is being removed: the fault has fired.
-			c.SetDiskQuota(0)
+			cleared.Store(true)
 		}
 		return nil
 	})
 	o := openSpill(t, dir, c.PageFS(d.PageFS()), c.WALFS(d.WALFS()))
-	pg := o.Paged()
+	pg = o.Paged()
 	_, err := pg.CreateIndex(t.Context(), indexSpec("p_k", "k"))
 	if !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("CreateIndex under a full disk = %v, want an error wrapping syscall.ENOSPC", err)
 	}
+	if refused.Load() == 0 {
+		t.Fatal("no write of a run file met the full disk")
+	}
 	if !cleared.Load() {
-		t.Fatal("the quota was never cleared: the failed run was not removed")
+		t.Fatal("the disk stayed full: the failed run was not removed")
 	}
 	if def, ok := schemaDef(t, pg, "p_k"); ok {
 		t.Fatalf("failed index left in the schema: %+v", def)
@@ -378,6 +391,31 @@ func TestIndexSpillDiskFull(t *testing.T) {
 	requireOnline(t, pg, "p_k", spillNodes+1)
 	closeSpill(t, o)
 	c.CheckClosed(t)
+}
+
+// growWAL makes the WAL file of pg grow: it logs the write of a node and its
+// rollback, and forces the WAL.
+func growWAL(t *testing.T, pg *paged.Graph[int, float64]) {
+	t.Helper()
+	w := pg.Components().WAL
+	before := w.DurablePos()
+	tx, err := pg.Begin(t.Context())
+	if err != nil {
+		t.Errorf("begin while the sort's disk is full: %v", err)
+		return
+	}
+	if _, err := tx.CreateNode(t.Context(), nil, nil); err != nil {
+		t.Errorf("write while the sort's disk is full: %v", err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Errorf("rollback while the sort's disk is full: %v", err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Errorf("force the WAL while the sort's disk is full: %v", err)
+	}
+	if after := w.DurablePos(); after <= before {
+		t.Errorf("the WAL did not grow: durable to %d, before %d", after, before)
+	}
 }
 
 // TestIndexSpillCrash: a crash while the sort creates its second run, of the
