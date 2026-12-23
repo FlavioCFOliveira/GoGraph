@@ -120,6 +120,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
+  could report a valid page as corrupt ("run does not belong to the record that references it") or return
+  the rolled-back values, and a write could then commit them. Purge could free a large property value, or
+  fail, in the same way. Nodes whose record exceeds 96 bytes were affected (rmp #3940).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).

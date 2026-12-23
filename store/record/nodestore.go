@@ -50,11 +50,15 @@ type NodeStoreConfig struct {
 // no lock; per-call memory is the caller's [NodeBuffer] or [NodeWrite]. A WAL
 // failure after a frame changed fail-stops it ([NodeStore.Err]).
 type NodeStore struct {
-	io         frameIO
-	logger     *pagecache.PageLogger
-	wal        *wal.Writer
-	dyn        *DynStore
-	failed     atomic.Pointer[nodeFailure]
+	io     frameIO
+	logger *pagecache.PageLogger
+	wal    *wal.Writer
+	dyn    *DynStore
+	failed atomic.Pointer[nodeFailure]
+	// onRunCopy is a test seam (rmp #3940, export_test.go): when set, every
+	// read of a body's dynamic run calls it before and after it copies the
+	// run. Nil in production: one atomic load.
+	onRunCopy  atomic.Pointer[func(id uint64, copied bool)]
 	entryBytes int
 }
 
@@ -149,14 +153,15 @@ func slotWord(slot int) int { return NodeSlotOffset(slot) / 8 }
 // Read copies the newest version of node id into buf and returns it. The slot
 // is copied in an optimistic section (shared latch after bounded retries,
 // §1.3, 3390 C4); a body in a dynamic run is copied the same way from its
-// page, and the slot is copied again afterwards: the body belongs to the slot
-// version only when the slot is unchanged, else Read starts again. A free slot
-// is returned with InUse false. Read waits only on latches and page I/O,
-// honouring ctx.
+// page, and accepted only when it is proven to be the body of that slot
+// version ([NodeStore.runTied]), else Read starts again; after
+// optimisticAttempts attempts it copies both under the node page's shared
+// latch. A free slot is returned with InUse false. Read waits only on latches
+// and page I/O, honouring ctx.
 //
 // It fails with [ErrInvalidNode] for an id above [MaxNodeID], an error
-// wrapping [ErrCorrupt] for a slot or run that fails a decoder check while
-// the slot is unchanged, ctx's error, and the page cache's errors.
+// wrapping [ErrCorrupt] for a slot that fails a decoder check or a run of that
+// slot version that does, ctx's error, and the page cache's errors.
 func (s *NodeStore) Read(ctx context.Context, id uint64, buf *NodeBuffer) (*NodeRecord, error) {
 	return s.ReadVia(ctx, nil, id, buf)
 }
@@ -179,44 +184,113 @@ func (s *NodeStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, b
 	if !ok {
 		return nil, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	rec := &buf.rec
-	for {
+	for range optimisticAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), rec.words[:]); err != nil {
-			return nil, err
-		}
-		sl, err := DecodeNodeSlot(&rec.words)
+		sc, rc, rerr, err := s.copyVersion(ctx, r, id, page, slot, buf)
 		if err != nil {
 			return nil, err
 		}
-		*rec = NodeRecord{ID: id, Slot: sl, words: rec.words}
-		if !sl.Header.InUse() {
-			return rec, nil
+		if buf.rec.Slot.Header.Flags&FlagHasDyn == 0 {
+			return &buf.rec, nil
 		}
-		n := int(sl.Desc.BodyBytes)
-		if sl.Header.Flags&FlagHasDyn == 0 {
-			rec.Body = wordsToBytes(buf.body[:0], rec.words[nodeBodyWord:], n)
-			return rec, nil
-		}
-		units, rerr := s.dyn.readRun(ctx, r, sl.DynRef, id, OwnerNode, n, &buf.head, buf.run[:])
-		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
-			return nil, rerr
-		}
-		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), buf.check[:]); err != nil {
+		tied, err := s.runTied(ctx, r, id, sc, rc, &buf.rec.words, &buf.check)
+		if err != nil {
 			return nil, err
 		}
-		if buf.check != rec.words {
-			continue // the node changed while its run was read
+		if !tied {
+			continue // the node, or the page of its run, changed meanwhile
 		}
 		if rerr != nil {
 			return nil, rerr
 		}
-		rec.RunUnits = units
-		rec.Body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
-		return rec, nil
+		return &buf.rec, nil
 	}
+	// The node or its run's page keeps changing. Every change of the run of a
+	// newest version is made under its node page's exclusive latch, so the
+	// shared latch holds the slot and the run still. The run's page is latched
+	// after it, the order of every writer (§15.1).
+	f, err := s.io.latchS(ctx, r, pagefile.FileKindNodes, page)
+	if err != nil {
+		return nil, err
+	}
+	defer s.io.frames.SharedRelease(f)
+	if _, _, rerr, err := s.copyVersion(ctx, r, id, page, slot, buf); err != nil || rerr != nil {
+		return nil, errors.Join(err, rerr)
+	}
+	return &buf.rec, nil
+}
+
+// copyVersion copies the slot of node id, then the body its version names,
+// into buf.rec, and returns the sections of the two copies (rc is zero for a
+// body held in the slot). Nothing ties a body in a run to the slot yet: a run
+// that fails a check is returned as rerr, which means corruption only when the
+// caller establishes that the run belongs to the slot ([NodeStore.runTied]).
+func (s *NodeStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page uint64, slot int, buf *NodeBuffer) (sc, rc copySection, rerr, err error) {
+	rec := &buf.rec
+	sc, err = s.io.copyWordsSection(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), rec.words[:])
+	if err != nil {
+		return sc, rc, nil, err
+	}
+	sl, err := DecodeNodeSlot(&rec.words)
+	if err != nil {
+		return sc, rc, nil, err
+	}
+	*rec = NodeRecord{ID: id, Slot: sl, words: rec.words}
+	if !sl.Header.InUse() {
+		return sc, rc, nil, nil
+	}
+	n := int(sl.Desc.BodyBytes)
+	if sl.Header.Flags&FlagHasDyn == 0 {
+		rec.Body = wordsToBytes(buf.body[:0], rec.words[nodeBodyWord:], n)
+		return sc, rc, nil, nil
+	}
+	units, rc, err := s.readRun(ctx, r, id, sl.DynRef, n, n, buf)
+	if err != nil {
+		if errors.Is(err, ErrCorrupt) || errors.Is(err, pagefile.ErrCorrupt) {
+			return sc, rc, err, nil
+		}
+		return sc, rc, nil, err
+	}
+	rec.RunUnits = units
+	rec.Body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
+	return sc, rc, nil, nil
+}
+
+// readRun copies the first prefix bytes of the body run ref of node id, whose
+// payload is n bytes, into buf ([DynStore.readRunPrefix]).
+func (s *NodeStore) readRun(ctx context.Context, r *pagecache.Ring, id uint64, ref PagePtr, n, prefix int, buf *NodeBuffer) (int, copySection, error) {
+	hook := s.onRunCopy.Load()
+	if hook != nil {
+		(*hook)(id, false)
+	}
+	units, rc, err := s.dyn.readRunPrefix(ctx, r, ref, id, OwnerNode, n, prefix, &buf.head, buf.run[:])
+	if hook != nil {
+		(*hook)(id, true)
+	}
+	return units, rc, err
+}
+
+// runTied reports whether the run of node id copied in section rc, after its
+// slot words w were copied in section sc, is the body of the version w.
+//
+// Equal slot words before and after the run copy do not establish it: a write
+// may rewrite the run in place, and its rollback restores the slot bit for bit
+// ([NodeStore.Restore]), so a run copied between the two holds the body of a
+// rolled-back write under an unchanged slot (rmp #3940). Every change of the
+// run holds the node page's exclusive latch from before the run's page is
+// latched until after it is released. The run therefore belongs to w when
+//
+//   - the node page has not changed since sc; or
+//   - the slot, copied again, still holds w, and the run's page has not changed
+//     since rc: the run is then as copied at an instant the slot held w.
+func (s *NodeStore) runTied(ctx context.Context, r *pagecache.Ring, id uint64, sc, rc copySection, w, check *[NodeSlotWords]uint64) (bool, error) {
+	if s.io.unchangedSince(sc) {
+		return true, nil
+	}
+	same, err := s.slotUnchanged(ctx, r, id, w, check)
+	return same && s.io.unchangedSince(rc), err
 }
 
 // ReadSlot copies the newest slot of node id into w and returns it decoded,
@@ -268,18 +342,19 @@ func (s *NodeStore) slotUnchangedSince(ctx context.Context, id uint64, sc copySe
 	if s.io.unchangedSince(sc) {
 		return true, nil
 	}
-	return s.slotUnchanged(ctx, id, w, check)
+	return s.slotUnchanged(ctx, nil, id, w, check)
 }
 
 // slotUnchanged reports whether the slot of node id still holds the words w:
-// one optimistic copy into check compared with w, the re-copy [NodeStore.Read]
-// makes to tie a run to its slot version.
-func (s *NodeStore) slotUnchanged(ctx context.Context, id uint64, w, check *[NodeSlotWords]uint64) (bool, error) {
+// one optimistic copy into check, through ring r when r is not nil, compared
+// with w. The slot may have changed and been restored since w was copied: a
+// write and its rollback leave the slot equal.
+func (s *NodeStore) slotUnchanged(ctx context.Context, r *pagecache.Ring, id uint64, w, check *[NodeSlotWords]uint64) (bool, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
 		return false, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	if err := s.io.copyWordsVia(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), check[:]); err != nil {
+	if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), check[:]); err != nil {
 		return false, err
 	}
 	return *check == *w, nil
@@ -297,25 +372,28 @@ func noLabels(d NodeDescriptor) bool {
 // names, and only its label prefix — the body header and the label section,
 // never the dense types, properties or adjacency — is copied into buf, with
 // the run validated as [NodeStore.Read] validates it. The labels alias body or
-// buf. A version without labels reads nothing beyond its slot or image.
-func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, error) {
+// buf. A version without labels reads nothing beyond its slot or image. It also
+// returns the section the run was copied in, which the caller needs to
+// establish that the run belongs to the version ([NodeStore.runTied]).
+func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, copySection, error) {
+	var rc copySection
 	n, err := labelPrefixBytes(sl.Desc)
 	if err != nil {
-		return NodeLabels{}, err
+		return NodeLabels{}, rc, err
 	}
 	if noLabels(sl.Desc) {
-		return NodeLabels{}, nil // an empty inline list: nothing to read
+		return NodeLabels{}, rc, nil // an empty inline list: nothing to read
 	}
 	if inRun {
-		if _, err := s.dyn.readRunPrefix(ctx, nil, sl.DynRef, id, OwnerNode, int(sl.Desc.BodyBytes), n, &buf.head, buf.run[:]); err != nil {
-			return NodeLabels{}, err
+		if _, rc, err = s.readRun(ctx, nil, id, sl.DynRef, int(sl.Desc.BodyBytes), n, buf); err != nil {
+			return NodeLabels{}, rc, err
 		}
 		body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
 	} else if len(body) != int(sl.Desc.BodyBytes) {
-		return NodeLabels{}, corrupt("node body length does not match its descriptor")
+		return NodeLabels{}, rc, corrupt("node body length does not match its descriptor")
 	}
 	l, _, err := labelSection(sl.Desc, body[:n])
-	return l, err
+	return l, rc, err
 }
 
 // VersionBody returns the body of the older node version described by the
@@ -324,12 +402,19 @@ func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, b
 // dynRef names, which a write that moved the body leaves untouched until purge
 // (§10.1). The run is copied into buf as [NodeStore.Read] copies it; the
 // returned bytes alias img or buf.
+//
+// The run holds the version's body only while the write that replaced the
+// version stands: once that write is rolled back the version is the newest
+// again, and a later write may rewrite the run in place. A caller that has not
+// established that the replacing write is committed must check afterwards that
+// the node's slot is still the one its walk started from, and walk again when
+// it is not, whatever VersionBody returned (rmp #3940).
 func (s *NodeStore) VersionBody(ctx context.Context, id uint64, img *NodeImage, buf *NodeBuffer) ([]byte, error) {
 	if img.HasBody || !img.Slot.Header.InUse() {
 		return img.Body, nil
 	}
 	n := int(img.Slot.Desc.BodyBytes)
-	if _, err := s.dyn.readRun(ctx, nil, img.Slot.DynRef, id, OwnerNode, n, &buf.head, buf.run[:]); err != nil {
+	if _, _, err := s.readRun(ctx, nil, id, img.Slot.DynRef, n, n, buf); err != nil {
 		return nil, err
 	}
 	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n), nil

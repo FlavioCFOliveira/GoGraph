@@ -95,6 +95,10 @@ type Version struct {
 	// Exists reports that the record exists at the snapshot: a visible
 	// version that is in use and not a delete stamp.
 	Exists bool
+	// revertible reports that the write that replaced this older version was
+	// not seen committed: its rollback would make this version the newest
+	// again ([NodeStore.VersionBody]).
+	revertible bool
 }
 
 // VisibilityConfig configures [NewVisibility].
@@ -293,6 +297,7 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 			ver := Version{Header: h, Older: older, Exists: !h.Has(FlagDeleted)}
 			if older {
 				ver.Image = b.rec.Image
+				ver.revertible = prevTS >= mvcc.TxIDBase
 			}
 			return ver, nil
 		}
@@ -397,30 +402,47 @@ func (v *Visibility) Node(ctx context.Context, id uint64, s mvcc.Snapshot, b *Vi
 // version rec holds ([NodeStore.Read]) and true, or false when the node does
 // not exist at s. When rec itself is visible the view aliases rec's buffer;
 // an older version's body is the image's copy or the run its dynRef names
-// ([NodeStore.VersionBody]), read into b.
+// ([NodeStore.VersionBody]), read into b. When the write that replaced that
+// version may have been rolled back while its run was read, NodeVersion reads
+// the node's newest version into b and walks again.
 func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
 	if v.nodes == nil {
 		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
-	ver, err := v.Resolve(ctx, rec.Slot.Header, Target{Kind: undo.TargetNode, ID: rec.ID}, s, b)
-	if err != nil || !ver.Exists {
-		return nil, false, err
-	}
 	view := &b.view
-	if !ver.Older {
-		*view = NodeView{Body: rec.Body, ID: rec.ID, Slot: rec.Slot}
+	for {
+		ver, err := v.Resolve(ctx, rec.Slot.Header, Target{Kind: undo.TargetNode, ID: rec.ID}, s, b)
+		if err != nil || !ver.Exists {
+			return nil, false, err
+		}
+		if !ver.Older {
+			*view = NodeView{Body: rec.Body, ID: rec.ID, Slot: rec.Slot}
+			return view, true, nil
+		}
+		img, err := DecodeNodeImage(ver.Header, ver.Image)
+		if err != nil {
+			return nil, false, err
+		}
+		buf := b.nodeBuf()
+		body, berr := v.nodes.VersionBody(ctx, rec.ID, &img, buf)
+		if ver.revertible && !img.HasBody {
+			same, err := v.nodes.slotUnchanged(ctx, nil, rec.ID, &rec.words, &buf.check)
+			if err != nil {
+				return nil, false, err
+			}
+			if !same {
+				if rec, err = v.nodes.Read(ctx, rec.ID, buf); err != nil {
+					return nil, false, err
+				}
+				continue
+			}
+		}
+		if berr != nil {
+			return nil, false, berr
+		}
+		*view = NodeView{Body: body, ID: rec.ID, Slot: img.Slot}
 		return view, true, nil
 	}
-	img, err := DecodeNodeImage(ver.Header, ver.Image)
-	if err != nil {
-		return nil, false, err
-	}
-	body, err := v.nodes.VersionBody(ctx, rec.ID, &img, b.nodeBuf())
-	if err != nil {
-		return nil, false, err
-	}
-	*view = NodeView{Body: body, ID: rec.ID, Slot: img.Slot}
-	return view, true, nil
 }
 
 // NodeExists reports whether node id exists at s: whether [Visibility.Node]
@@ -533,7 +555,7 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 	}
 	buf := b.nodeBuf()
 	var sl NodeSlot
-	for {
+	for range optimisticAttempts {
 		sc, err := v.nodes.readSlotSection(ctx, id, &b.slot, &sl)
 		if err != nil {
 			return NodeLabels{}, false, err
@@ -549,9 +571,18 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 				if err != nil {
 					return NodeLabels{}, false, err
 				}
-				l, err := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
-				if err != nil {
-					return NodeLabels{}, false, err
+				l, _, lerr := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
+				if ver.revertible && !img.HasBody {
+					same, err := v.nodes.slotUnchangedSince(ctx, id, sc, &b.slot, &buf.check)
+					if err != nil {
+						return NodeLabels{}, false, err
+					}
+					if !same {
+						continue // the replacing write may have been rolled back
+					}
+				}
+				if lerr != nil {
+					return NodeLabels{}, false, lerr
 				}
 				return l, true, nil
 			}
@@ -563,28 +594,36 @@ func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot,
 		}
 		if sl.Header.Flags&FlagHasDyn == 0 {
 			body := wordsToBytes(buf.body[:0], b.slot[nodeBodyWord:], int(sl.Desc.BodyBytes))
-			l, err := v.nodes.versionLabels(ctx, id, sl, body, false, buf)
+			l, _, err := v.nodes.versionLabels(ctx, id, sl, body, false, buf)
 			if err != nil {
 				return NodeLabels{}, false, err
 			}
 			return l, true, nil
 		}
-		l, rerr := v.nodes.versionLabels(ctx, id, sl, nil, true, buf)
+		l, rc, rerr := v.nodes.versionLabels(ctx, id, sl, nil, true, buf)
 		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
 			return NodeLabels{}, false, rerr
 		}
-		same, err := v.nodes.slotUnchangedSince(ctx, id, sc, &b.slot, &buf.check)
+		tied, err := v.nodes.runTied(ctx, nil, id, sc, rc, &b.slot, &buf.check)
 		if err != nil {
 			return NodeLabels{}, false, err
 		}
-		if !same {
-			continue // the node changed while its run was read
+		if !tied {
+			continue // the node, or the page of its run, changed meanwhile
 		}
 		if rerr != nil {
 			return NodeLabels{}, false, rerr
 		}
 		return l, true, nil
 	}
+	// The node keeps changing: read its whole body, a read whose attempts are
+	// bounded by the node page's shared latch.
+	view, ok, err := v.Node(ctx, id, s, b)
+	if err != nil || !ok {
+		return NodeLabels{}, false, err
+	}
+	l, _, err := labelSection(view.Slot.Desc, view.Body)
+	return l, err == nil, err
 }
 
 // RelType returns the type of the version of relationship id visible to s and

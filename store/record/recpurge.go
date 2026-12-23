@@ -719,9 +719,24 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	}
 	// V1: the version r2 replaced (its prevHeader and before-image, which
 	// alias p.rb); then V0, rec's before-image (purge's own buffer).
+	head, headHdr := p.head.Slot, p.head.Header
 	p.head.reset()
-	if err := t.PurgeImage(ctx, id, HeaderFromWords(r2.PrevHeader), r2.Image, &p.head); err != nil {
-		return err
+	verr := t.PurgeImage(ctx, id, HeaderFromWords(r2.PrevHeader), r2.Image, &p.head)
+	if headHdr.Uncommitted() && mvcc.SameTx(headHdr.Stamp, r2.TxID) {
+		// r2's writer may be in flight. Its rollback makes V1 the head again,
+		// and a later write may rewrite V1's run in place before the run is
+		// read above ([NodeStore.VersionBody]): the references then found are
+		// not V1's, and a chain V1 still uses would be freed (rmp #3940).
+		same, err := p.headUnchanged(ctx, t, id, &head)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return errRetry
+		}
+	}
+	if verr != nil {
+		return verr
 	}
 	cut := cutSpec{ptr: r2.Ptr, want: rec.Ptr, txid: r2.TxID, kind: r2.TargetKind}
 	p.prev.reset()
@@ -739,6 +754,21 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	}
 	defer p.wal().ReleaseCredits(&p.credits)
 	return p.apply(ctx, t, tx, id, applySuperseded, nil, &cut)
+}
+
+// headUnchanged reports whether the slot of id still holds the words head that
+// [PurgeTarget.PurgeHead] read.
+func (p *SlotPurger) headUnchanged(ctx context.Context, t PurgeTarget, id uint64, head *[NodeSlotWords]uint64) (bool, error) {
+	fk, _, _ := t.PurgeKinds()
+	page, word, words, ok := t.PurgeSlot(id)
+	if !ok || words > NodeSlotWords {
+		return false, fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
+	}
+	var now [NodeSlotWords]uint64
+	if err := p.nodes.io.copyWords(ctx, fk, page, nil, word, now[:words]); err != nil {
+		return false, err
+	}
+	return now == *head, nil
 }
 
 // purgeRunPage is one dynamic page of a PURGE REMOVE record: its latched

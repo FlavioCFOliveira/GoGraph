@@ -14,6 +14,19 @@ func SetBeforeUndoRead(v *Visibility, f func(Target)) {
 	v.beforeUndoRead.Store(&f)
 }
 
+// SetOnRunCopy installs f as s's run-copy hook: every read of a node body, or
+// of its label prefix, from a dynamic run calls f(id, false) before it copies
+// the run and f(id, true) after. The calls hold no latch, except in the last
+// attempt of [NodeStore.Read], which holds the node page's shared latch. A nil
+// f removes it. Test-only seam (rmp #3940).
+func SetOnRunCopy(s *NodeStore, f func(id uint64, copied bool)) {
+	if f == nil {
+		s.onRunCopy.Store(nil)
+		return
+	}
+	s.onRunCopy.Store(&f)
+}
+
 // SlotCheck copies the slot of node id from s in an optimistic section and
 // returns a check of that copy: same reports whether the slot still holds the
 // copied words ([NodeStore.slotUnchangedSince]), and byVersion whether the

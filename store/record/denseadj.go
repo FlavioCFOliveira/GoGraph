@@ -228,7 +228,9 @@ func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
 // transaction's own, or t is dense in the committed version an in-flight
 // writer replaced (dense never reverts to sparse, so committed-dense is
 // permanent). The node's newest record must be read into w.node.cur. A type
-// dense only in another transaction's in-flight version is a conflict.
+// dense only in another transaction's in-flight version is a conflict. It
+// returns errRetry when the in-flight write may have been rolled back while the
+// run of the version it replaced was read ([NodeStore.VersionBody]).
 func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord, body *NodeBody, t uint32) (bool, error) {
 	if !body.IsDenseType(t) {
 		return false, nil
@@ -266,9 +268,18 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 		if !img.Slot.Header.InUse() {
 			return false, blockedBy(w, node, stamp)
 		}
-		b, err := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
-		if err != nil {
-			return false, err
+		b, berr := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
+		if !img.HasBody {
+			same, err := s.nodes.slotUnchanged(ctx, nil, node, &rec.words, &w.node.cur.check)
+			if err != nil {
+				return false, err
+			}
+			if !same {
+				return false, errRetry
+			}
+		}
+		if berr != nil {
+			return false, berr
 		}
 		pb, err := ParseNodeBody(img.Slot.Desc, b, s.nodes.EntryBytes(), node)
 		if err != nil {
@@ -287,6 +298,17 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 // refuses a node that is free or delete-stamped (a delete stamp of another
 // in-flight writer is a conflict).
 func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
+	for {
+		dense, err := s.placementOnce(ctx, w, node, t, forAdd)
+		if !errors.Is(err, errRetry) {
+			return dense, err
+		}
+	}
+}
+
+// placementOnce is one attempt of [DenseStore.placement]; errRetry when the
+// node changed under it.
+func (s *DenseStore) placementOnce(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
 	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
 	if err != nil {
 		return false, err

@@ -121,6 +121,26 @@ func (io *frameIO) latchX(ctx context.Context, k pagefile.FileKind, page uint64)
 	return io.pager.LatchExclusive(ctx, k, page)
 }
 
+// latchS makes page of file k resident, through ring r when r is not nil, and
+// returns its frame with the shared latch held and the binding checked. Like
+// latchX it never waits on a frame that eviction gave to another page.
+func (io *frameIO) latchS(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64) (uint32, error) {
+	b := pagecache.MakeBinding(uint8(k), page)
+	for {
+		f, err := io.fault(ctx, r, k, page)
+		if err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		ok, err := io.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		if ok {
+			return f, nil
+		}
+	}
+}
+
 // pin faults page of file k and pins its frame, so it stays resident until
 // unpin (3390 C1). The pin is best effort: a saturated pin count, or a frame
 // rebound before the pin, leaves the page unpinned and the later latch faults
