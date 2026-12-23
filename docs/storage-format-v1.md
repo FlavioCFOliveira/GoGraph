@@ -946,7 +946,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 ### 15.7 Recovery and Open (open item 1) [c4303]
 1. Read `wal.control` (v3); P0 = `checkpointRedoPos` — the only recovery start point.
 2. Open the six files; validate every page 0 (§5.1).
-3. One forward pass from P0: locate the CHECKPOINT with `redoLSN = P0` (none and P0 = 0 → empty initial state; none otherwise → corruption); load ATT, high-waters, max commit ts; apply ATT-relevant records with position ≥ their shard's `capturePos`; collect COMMIT deltas, max commit ts and per-stream sequences.
+3. One forward pass from P0: locate the CHECKPOINT with `redoLSN = P0` (none and P0 = 0 → empty initial state; none otherwise → corruption); load ATT, high-waters, max commit ts; apply ATT-relevant records with position ≥ their shard's `capturePos`; collect COMMIT deltas, max commit ts and per-stream sequences. A `SYS OVF_WRITE` record with a txid moves `lastUndoPtr` to the `CHAINALLOC` it appends; when its undo page block is an image, which holds no `APPEND`, that is the last record of the image [3970].
 4. Redo every block: `IMAGE` → restore; `WILL_INIT` → init; else read the page and apply iff page LSN < record LSN. The first record of any page after P0 is an image or an init (§15.2), so a page that fails its CRC before such a record is corruption.
 4a. [3740] Read the stream directory (§13.2) and size the commit-status table, the undo store, the rollback pool and purge to cover every stream that holds a loser or work for purge, at least the configured stream count; only the configured streams are handed to new transactions.
 5. Restore the clock (`maxCommitTS`) and `next(s)` per stream (I5).

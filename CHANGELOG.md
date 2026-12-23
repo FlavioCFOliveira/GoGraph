@@ -123,6 +123,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A crash or a stop after an I/O error no longer leaves space of a long property value unused for good. It
+  did when the transaction was interrupted right after it took a page or a run for the value, and that was
+  the first change of its undo page after a checkpoint: recovery missed the allocation and did not undo it.
+  Space already lost in an existing store is not recovered (rmp #3970).
 - Two writers could wait for each other until their contexts ended: a write that held an index page waited for
   the memory of a second page after the page cache had given that memory to another page (rmp #3951).
 - `store/undo`: `PurgeStats.History` and the metric `undo.purge.history` counted a transaction that was
