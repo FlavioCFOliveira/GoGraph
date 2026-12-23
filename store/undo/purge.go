@@ -496,7 +496,8 @@ type PurgeStats struct {
 	// PurgedThrough is the purged-through commit timestamp.
 	PurgedThrough uint64
 	// History is the number of streams whose head transaction has ended and
-	// is not yet purged; LagTS is the visible frontier minus the oldest such
+	// is not yet purged — not a purged one whose head advance waits for the
+	// stream's next page (Deferred); LagTS is the visible frontier minus the oldest such
 	// commit timestamp at the end of the last pass (purge lag, undo design
 	// §7).
 	History int
@@ -998,7 +999,11 @@ func (p *Purger) publish(horizon, frontier uint64) {
 		if ps.class == classIdle {
 			continue
 		}
-		history++
+		// A purged head stays filed while its advance is deferred, until the
+		// stream's next transaction: it is no history left to purge (rmp #3954).
+		if !ps.done {
+			history++
+		}
 		switch {
 		case ps.done && ps.state == TxCommitted:
 			through = min(through, ps.commitTS)

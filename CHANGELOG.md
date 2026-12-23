@@ -122,6 +122,9 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 - Two writers could wait for each other until their contexts ended: a write that held an index page waited for
   the memory of a second page after the page cache had given that memory to another page (rmp #3951).
+- `store/undo`: `PurgeStats.History` and the metric `undo.purge.history` counted a transaction that was
+  already purged when its undo ended exactly at the end of a page, until a later write used the same
+  undo stream (rmp #3954).
 - A scan of an index or of the relationships of a dense node could skip entries without an error. A page
   that a merge removed from the tree was reused under a reader that had started just before the merge, when
   no other reader was active (rmp #3949).
