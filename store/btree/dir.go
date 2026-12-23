@@ -191,9 +191,9 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 // becomes reusable) and hands every page of the tree to the Reclaimer. The
 // caller runs it once no operation that opened the tree before Drop returned
 // can still be running (purge past the horizon, §12.1, §15.6), except a
-// [Tree.Delete], such as one of a background rollback: Release waits for the
-// step in progress, honouring ctx, and later ones find the tree dropped
-// (retire.go).
+// [Tree.Delete], such as one of a background rollback, or an insert of a
+// transaction younger than the drop: Release waits for the delete step or split
+// in progress, honouring ctx, and later ones find the tree dropped (retire.go).
 //
 // The release is durable in three steps (retire.go): an SMO record marks the
 // entry RELEASING (it keeps its root page); SYS PAGE_RETIRE records mark every

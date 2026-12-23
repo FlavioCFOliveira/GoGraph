@@ -633,7 +633,9 @@ func (p *Purger) justifyProp(ctx context.Context, c *cand, block []byte, id uint
 
 // remove deletes every candidate still live, each in its own PURGE REMOVE
 // record of tx, taking its WAL credits before the tree latches the leaf
-// (§15.1, 3390 C8). The caller holds the entity's stripe.
+// (§15.1, 3390 C8). An entry of an index whose tree was dropped or released is
+// gone with it: the DROP is published before the index leaves the registry
+// (rmp #3956). The caller holds the entity's stripe.
 func (p *Purger) remove(ctx context.Context, tx undo.PurgeTx, e Entity, id uint64) error {
 	tok := &p.x.labels
 	if e == EntityRel {
@@ -657,7 +659,9 @@ func (p *Purger) remove(ctx context.Context, tx undo.PurgeTx, e Entity, id uint6
 			}
 		} else {
 			p.key = binary.BigEndian.AppendUint64(append(p.key[:0], p.arena[c.off:c.off+c.n]...), id)
-			removed, err = c.p.tree.Delete(ctx, p.key, &p.lg)
+			if removed, err = c.p.tree.Delete(ctx, p.key, &p.lg); treeGone(err) {
+				err = nil
+			}
 			if removed {
 				p.entries.Add(1)
 			}
@@ -712,7 +716,7 @@ func (p *Purger) recheck(ctx context.Context, tx undo.PurgeTx, rec *undo.Record)
 		e, id = ix.def.Entity, binary.BigEndian.Uint64(key[len(key)-idBytes:])
 		_, f, found, err := ix.tree.Get(ctx, key, p.val[:0])
 		if err != nil || !found {
-			if errors.Is(err, btree.ErrTreeDropped) {
+			if treeGone(err) {
 				err = nil
 			}
 			return err

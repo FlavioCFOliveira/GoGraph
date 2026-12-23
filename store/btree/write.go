@@ -112,13 +112,26 @@ func (t *Tree) retakeCredits(ctx context.Context, c *wal.Credits, n int64) error
 }
 
 // splitYielding runs t.split with lg's caller credits yielded (see
-// [CreditHolder]).
+// [CreditHolder]), excluding the release of the tree (retire.go).
 func (t *Tree) splitYielding(ctx context.Context, lg Logger, key []byte, need int) error {
 	c, n := t.yieldCredits(lg)
-	if err := t.split(ctx, key, 0, need); err != nil {
+	if err := t.splitExcluded(ctx, key, need); err != nil {
 		return err
 	}
 	return t.retakeCredits(ctx, c, n)
+}
+
+// splitExcluded is [Tree.split] from the leaf level, excluding the release of
+// the tree.
+func (t *Tree) splitExcluded(ctx context.Context, key []byte, need int) error {
+	gate, err := t.excludeRelease(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if gate != nil {
+		defer gate.leave()
+	}
+	return t.split(ctx, key, 0, need)
 }
 
 // fillValue calls lg's FillValue on the value of the encoded leaf entry ent

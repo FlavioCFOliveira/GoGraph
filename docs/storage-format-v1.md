@@ -577,7 +577,7 @@ Entry for tree id `i` (1–4 095) at page `3 + (16·i)/(PageSize − 32)`, offse
 
 Root changes are part of the SMO record. A user tree id is reused only after purge has freed the dropped tree. Versioned records never store root pages (FINDING 4272).
 
-Release of a DROPPED tree [D542, 3436]: (1) an `SMO` record sets RELEASING (the entry keeps `rootPage`); (2) `SYS PAGE_RETIRE` records mark every page of the tree RETIRED (§6; idempotent); (3) an `SMO` record clears the entry; (4) the pages go to the reclaimer. After a crash, Open completes every RELEASING entry by repeating (2)–(4) before the reclaimer scans the space maps (§15.7), so no page still named by an entry is freed. A release, and the drop of a dense sub-tree (§12.10), wait for the deletes in progress in the same tree; later ones find it dropped: a background rollback holds no horizon slot (rmp #3952).
+Release of a DROPPED tree [D542, 3436]: (1) an `SMO` record sets RELEASING (the entry keeps `rootPage`); (2) `SYS PAGE_RETIRE` records mark every page of the tree RETIRED (§6; idempotent); (3) an `SMO` record clears the entry; (4) the pages go to the reclaimer. After a crash, Open completes every RELEASING entry by repeating (2)–(4) before the reclaimer scans the space maps (§15.7), so no page still named by an entry is freed. A release, and the drop of a dense sub-tree (§12.10), wait for the deletes in progress in the same tree; later ones find it dropped: a background rollback holds no horizon slot (rmp #3952). The same holds for its page splits: a transaction younger than the DROP does not hold purge back (rmp #3956).
 
 System trees (index.bin):
 

@@ -91,8 +91,8 @@ type env struct {
 	lostMu sync.Mutex
 	lost   []lostAnchor
 
-	// gates exclude the steps of a [Tree.Delete] from the release or drop of
-	// its tree (Tree.excludeRelease), by the tree's owner.
+	// gates exclude the steps of a [Tree.Delete] and the splits of a tree from
+	// its release or drop (Tree.excludeRelease), by the tree's owner.
 	gates [releaseGates]releaseGate
 
 	// smoDescended, when set, runs in every structure modification that starts

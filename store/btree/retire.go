@@ -209,6 +209,13 @@ func (e *env) markGroup(ctx context.Context, mp uint64, pages []uint64) error {
 // until the sub-tree is gone, because nothing marks it before; it has at most
 // MaxDropPages pages.
 //
+// The split of an insert passes the gate too (rmp #3956). An index build and the
+// check of a constraint keep a tree's handle across transactions, and one that
+// starts after the DROP committed does not hold purge back: its split would add
+// a page to the tree that the release has walked past. Its other steps need no
+// gate. The transaction is registered in the horizon, so the reclaimer keeps
+// the pages it may still read, and a change of a leaf goes with the tree.
+//
 // Lock order: nothing waits for a gate while it holds a page latch or WAL
 // credits, or while it is inside a gate. A change that finds the gate open may
 // enter with its caller's credits.
