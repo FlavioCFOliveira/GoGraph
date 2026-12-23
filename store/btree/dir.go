@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -124,7 +123,7 @@ func (dir *Directory) Open(ctx context.Context, id uint32) (*Tree, error) {
 	}
 	e := dir.env
 	page, w := dirLocation(id)
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		r, err := e.open(ctx, page, modeFor(attempt), &failed)
 		if err == nil {
@@ -148,7 +147,7 @@ func (dir *Directory) Open(ctx context.Context, id uint32) (*Tree, error) {
 				}
 				return dir.treeFor(id, d), nil
 			}
-			failed, err = r.f, errRestart
+			failed, err = r.waitFrame(), errRestart
 		}
 		if !errors.Is(err, errRestart) {
 			return nil, err

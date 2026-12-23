@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -48,7 +47,7 @@ type bulk struct {
 func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	var key [maxKeyBuf]byte
 	k := key[:0]
 	if t.desc.Layout == LayoutFixed {
@@ -63,7 +62,7 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 				e.releasePath(&p)
 				return 0, nil
 			}
-			failed, err = p.holder.f, errRestart
+			failed, err = p.holder.waitFrame(), errRestart
 		case err == nil:
 			leaf := p.last()
 			empty := p.depth == 1 && leaf.n.count == 0
@@ -75,7 +74,7 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 				}
 				return root, nil
 			}
-			failed, err = leaf.r.f, errRestart
+			failed, err = leaf.r.waitFrame(), errRestart
 		}
 		e.releasePath(&p)
 		if !errors.Is(err, errRestart) {

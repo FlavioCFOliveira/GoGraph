@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -184,7 +183,7 @@ func (t *Tree) split(ctx context.Context, key []byte, lvl, need int) error {
 		case err == nil || errors.Is(err, errDone):
 			return nil
 		case errors.Is(err, errRestart):
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		case errors.As(err, &pf):
@@ -467,7 +466,7 @@ func (t *Tree) appendEntries(dst *pageEdit, src *[PageSize]byte, sn *node, from,
 // entered), so lockAt compares page LSNs that were read consistently.
 func (t *Tree) descendSMO(ctx context.Context, key []byte, lvl int, p *path) (int, error) {
 	e := t.env
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	err := t.descend(ctx, key, lvl, modeOptimistic, p, &failed)
 	depth := p.depth
 	if err == nil && !e.valid(&p.steps[depth-1].r) {
@@ -634,7 +633,7 @@ func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
 			if attempt+1 >= optimisticAttempts {
 				return nil
 			}
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		}

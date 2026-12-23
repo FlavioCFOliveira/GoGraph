@@ -240,7 +240,7 @@ func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
 func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit, error) {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		err := t.descend(ctx, key, 0, modeFor(attempt), &p, &failed)
 		switch {
@@ -248,7 +248,7 @@ func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit
 			ok := e.valid(&p.holder)
 			e.releasePath(&p)
 			if !ok {
-				failed, err = p.holder.f, errRestart
+				failed, err = p.holder.waitFrame(), errRestart
 				break
 			}
 			if !grow {
@@ -273,7 +273,7 @@ func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit
 				}
 				return pe, nil
 			}
-			failed = r.f
+			failed = r.waitFrame()
 		default:
 			e.releasePath(&p)
 		}
@@ -565,7 +565,7 @@ func (t *Tree) InsertUnique(ctx context.Context, e Entry, prefixLen int, check U
 		case err == nil:
 			return nil
 		case errors.Is(err, errRestart):
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		case need > 0:
@@ -608,7 +608,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 	// its right (left-to-right latch order), reached optimistically.
 	target := first
 	p := path{own: &first.r}
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	if err := t.descend(ctx, e.Key, 0, modeOptimistic, &p, &failed); err != nil {
 		env.releasePath(&p)
 		if errors.Is(err, errEmpty) {
@@ -737,7 +737,7 @@ func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) e
 		return err
 	}
 	e := t.env
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		r, err := e.open(ctx, page, modeFor(attempt), &failed)
 		if err == nil {
@@ -747,7 +747,7 @@ func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) e
 			if ok {
 				return nil
 			}
-			failed, err = r.f, errRestart
+			failed, err = r.waitFrame(), errRestart
 		}
 		if !errors.Is(err, errRestart) {
 			return err

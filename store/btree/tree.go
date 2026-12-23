@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/bits"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -189,7 +188,7 @@ var errEmpty = errors.New("btree: empty tree")
 
 // openRoot opens the page holding t's root page number and returns it with
 // the root page number (0: empty tree).
-func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *uint32) error {
+func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *waitFrame) error {
 	e := t.env
 	switch t.where {
 	case rootInDirectory:
@@ -203,7 +202,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *uin
 		flags := w1 >> 48
 		if flags&treeInUse == 0 || flags&treeDropped != 0 || w1&(1<<48-1) != dirShapeWord(t.desc) {
 			if !e.valid(&p.holder) {
-				*failed = h.f
+				*failed = h.waitFrame()
 				return errRestart
 			}
 			if flags&treeDropped != 0 {
@@ -253,7 +252,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *uin
 		}
 		if !found {
 			if !e.valid(&p.holder) {
-				*failed = leaf.f
+				*failed = leaf.waitFrame()
 				return errRestart
 			}
 			return fmt.Errorf("%w: dense node %d", ErrTreeNotFound, t.node)
@@ -285,7 +284,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *uin
 // holder may then be stale; a latched root that no longer conforms or lost its
 // ROOT flag restarts the descent when the holder names another root now, and
 // is corruption only when the holder still names it ([Tree.staleRoot]).
-func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *uint32) error {
+func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
 	e := t.env
 	p.depth = 0
 	if err := t.openRoot(ctx, mode, p, failed); err != nil {
@@ -316,7 +315,7 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 		cur := &p.steps[d]
 		if parent != nil {
 			if !e.valid(parent) {
-				*failed = parent.f
+				*failed = parent.waitFrame()
 				return errRestart
 			}
 			e.close(parent)
@@ -359,13 +358,13 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 // page — a split, shrink or drop changed the root meanwhile — or cannot be
 // read consistently now; it reports corruption only when the holder still
 // names the page that failed the check (§1.4 rule 7).
-func (t *Tree) staleRoot(ctx context.Context, p *path, failed *uint32, reason string) error {
+func (t *Tree) staleRoot(ctx context.Context, p *path, failed *waitFrame, reason string) error {
 	e := t.env
 	page := p.steps[0].r.page
-	*failed = p.steps[0].r.f
+	*failed = p.steps[0].r.waitFrame()
 	e.releasePath(p)
 	var q path
-	var qf uint32
+	var qf waitFrame
 	err := t.openRoot(ctx, modeOptimistic, &q, &qf)
 	same := err == nil && q.root == page && e.valid(&q.holder)
 	e.releasePath(&q)
@@ -538,7 +537,7 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 		return dst, 0, false, err
 	}
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		out, flags, found, err := t.getOnce(ctx, key, dst, modeFor(attempt), &p, &failed)
 		t.env.releasePath(&p)
@@ -551,12 +550,12 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 	}
 }
 
-func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *uint32) ([]byte, EntryFlags, bool, error) {
+func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *waitFrame) ([]byte, EntryFlags, bool, error) {
 	e := t.env
 	err := t.descend(ctx, key, 0, mode, p, failed)
 	if errors.Is(err, errEmpty) {
 		if !e.valid(&p.holder) {
-			*failed = p.holder.f
+			*failed = p.holder.waitFrame()
 			return dst, 0, false, errRestart
 		}
 		return dst, 0, false, nil
@@ -571,7 +570,7 @@ func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *p
 	}
 	if !found {
 		if !e.valid(&leaf.r) {
-			*failed = leaf.r.f
+			*failed = leaf.r.waitFrame()
 			return dst, 0, false, errRestart
 		}
 		return dst, 0, false, nil
@@ -590,7 +589,7 @@ func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *p
 	}
 	out := copyOut(&leaf.r, off, n, dst)
 	if !e.valid(&leaf.r) {
-		*failed = leaf.r.f
+		*failed = leaf.r.waitFrame()
 		return dst, 0, false, errRestart
 	}
 	return out, flags, true, nil

@@ -120,6 +120,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Two writers could wait for each other until their contexts ended: a write that held an index page waited for
+  the memory of a second page after the page cache had given that memory to another page (rmp #3951).
 - A scan of an index or of the relationships of a dense node could skip entries without an error. A page
   that a merge removed from the tree was reused under a reader that had started just before the merge, when
   no other reader was active (rmp #3949).
