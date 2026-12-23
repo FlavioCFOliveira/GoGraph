@@ -22,6 +22,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
+  (rmp #3908).
 - `ceil()`, `floor()` and `round()` of an Integer return a Float, as openCypher 9 specifies.
   `LIMIT ceil(2)` is therefore refused; write `LIMIT toInteger(ceil(2))` (rmp #3785).
 - `sign()` of a Float returns the Integer -1, 0 or 1 instead of a Float; `sign(0.0)` is 0, not 1.0,
@@ -72,6 +74,19 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A scan of all nodes or relationships passes over pages whose ids are all free. After a large delete, or
+  the rollback of a large create, every later scan read all those pages again, also after the store was
+  opened again (rmp #3912).
+- A write to a relationship deleted earlier in the statement no longer reaches a parallel relationship, and
+  copying from it is an error. A MERGE action that copies a relationship onto a node takes the properties of
+  that relationship (rmp #3907).
+- `ON CREATE SET` and `ON MATCH SET` write what `SET` writes for the same items: a null removes the
+  property, and a relationship or a map in a variable is copied. An integer is never taken for a node; SET
+  did so too (rmp #3908).
+- The body of a FOREACH runs for one element after the other, also when it has a MERGE, so the MERGE sees
+  what the body wrote for the element before (rmp #3909).
+- A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
+  (rmp #3910).
 - Undo history stays near the retention budget (`UndoRetentionBytes`) when purge gets too little processor
   time: a new writer waits a bounded time for purge and then proceeds. A reader is cancelled with
   `ErrSnapshotTooOld` only for history that it holds, no longer because purge is behind (rmp #3906).

@@ -680,7 +680,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	}
 	if c.Kernel, err = kernel.New(&kernel.Config{
 		Vis: c.Vis, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains,
-		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, Indexes: c.Indexes, Counts: c.Counts,
+		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, FreeIDs: c.FreeIDs, Indexes: c.Indexes, Counts: c.Counts,
 		Pager: c.Pager, Evictor: c.Evictor,
 	}); err != nil {
 		return fmt.Errorf("paged: kernel: %w", err)
