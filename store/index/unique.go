@@ -385,72 +385,93 @@ func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScra
 //     in-flight version holds the value or the newest committed version
 //     (the one me sees) holds it (uqBlocked, with the mapped stamp);
 //   - anything else is dead (uqFree).
+//
+// The in-flight version's label list, property block and value may lie in
+// overflow chains, which the rollback of its transaction frees. A failed read
+// is therefore the candidate's corruption only while its newest version is the
+// one that was read; otherwise classify starts again (rmp #3946). Each new
+// start follows a step of a rollback or another write of the candidate.
 func (c *Constraints) classify(ctx context.Context, k *Constraint, sc *uniqueScratch, id uint64, me mvcc.Snapshot) (uqState, uint64, error) {
+	for {
+		st, ts, h, err := c.classifyOnce(ctx, k, sc, id, me)
+		if err == nil || !h.Uncommitted() {
+			return st, ts, err
+		}
+		now, herr := c.x.header(ctx, k.Entity, id)
+		if herr != nil {
+			return uqFree, 0, herr
+		}
+		if now == h {
+			return uqFree, 0, err
+		}
+	}
+}
+
+// classifyOnce is one attempt of [Constraints.classify]. It also returns the
+// header of the newest version it read, zero when that read failed.
+func (c *Constraints) classifyOnce(ctx context.Context, k *Constraint, sc *uniqueScratch, id uint64, me mvcc.Snapshot) (_ uqState, _ uint64, h record.Header, _ error) {
 	x, l := c.x, &sc.lk
-	var (
-		h                 record.Header
-		headHold, visHold bool
-	)
+	var headHold, visHold bool
 	if k.Entity == EntityRel {
 		rec, err := x.rels.Read(ctx, id, sc.relBuf())
 		if err != nil || !rec.InUse() {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 		h = rec.Slot.Header
 		ts, other, err := c.stamp(h, me)
 		if err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 		if other && ts != mvcc.AbortedTS && !rec.Deleted() {
 			if headHold, err = c.relHolds(ctx, k, sc, rec); err != nil {
-				return uqFree, 0, err
+				return uqFree, 0, h, err
 			}
 		}
 		ver, ok, err := x.vis.RelVersion(ctx, rec, me, &l.vb)
 		if err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 		if ok {
 			if visHold, err = c.relHolds(ctx, k, sc, ver); err != nil {
-				return uqFree, 0, err
+				return uqFree, 0, h, err
 			}
 		}
-		return uqVerdict(other, headHold, visHold), ts, nil
+		return uqVerdict(other, headHold, visHold), ts, h, nil
 	}
 	rec, err := x.nodes.Read(ctx, id, sc.nodeBuf())
 	if err != nil || !rec.InUse() {
-		return uqFree, 0, err
+		return uqFree, 0, h, err
 	}
 	h = rec.Slot.Header
 	ts, other, err := c.stamp(h, me)
 	if err != nil {
-		return uqFree, 0, err
+		return uqFree, 0, h, err
 	}
 	if other && ts != mvcc.AbortedTS && !h.Has(record.FlagDeleted) {
 		body, err := rec.Parse(x.nodes.EntryBytes())
 		if err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 		if headHold, err = c.nodeHolds(ctx, k, sc, &body, id); err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 	}
 	// NodeVersion reads an older body into the visibility buffer's own node
 	// buffer, never into rec's, which the head check above has finished with.
 	view, ok, err := x.vis.NodeVersion(ctx, rec, me, &l.vb)
 	if err != nil {
-		return uqFree, 0, err
+		return uqFree, 0, h, err
 	}
 	if ok {
 		body, err := view.Parse(x.nodes.EntryBytes())
 		if err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 		if visHold, err = c.nodeHolds(ctx, k, sc, &body, id); err != nil {
-			return uqFree, 0, err
+			return uqFree, 0, h, err
 		}
 	}
-	return uqVerdict(other, headHold, visHold), ts, nil
+	return uqVerdict(other, headHold, visHold), ts, h, nil
 }
 
 // uqVerdict combines a candidate's evidence (see classify).

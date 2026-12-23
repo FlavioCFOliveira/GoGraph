@@ -385,6 +385,19 @@ func (x *Indexes) lockEntity(e Entity, id uint64) *sync.Mutex {
 	return mu
 }
 
+// header returns the header of the newest version of entity id of kind e, read
+// from its slot alone.
+func (x *Indexes) header(ctx context.Context, e Entity, id uint64) (record.Header, error) {
+	if e == EntityRel {
+		var w [record.RelSlotWords]uint64
+		sl, err := x.rels.ReadSlot(ctx, id, &w)
+		return sl.Header, err
+	}
+	var w [record.NodeSlotWords]uint64
+	sl, err := x.nodes.ReadSlot(ctx, id, &w)
+	return sl.Header, err
+}
+
 // Writer is a writing transaction's working memory for index writes: its
 // undo handle, the write sequence of its current statement, the WAL credits
 // and the key scratch. A transaction keeps one Writer and reuses it; nothing

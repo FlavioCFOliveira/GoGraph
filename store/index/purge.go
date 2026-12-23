@@ -444,21 +444,9 @@ func (p *Purger) justifyOlder(ctx context.Context, e Entity, id uint64, head, su
 //
 // A failure under an unchanged head is corruption.
 func (p *Purger) settle(ctx context.Context, e Entity, id uint64, head record.Header, err error) error {
-	var now record.Header
-	if e == EntityNode {
-		var w [record.NodeSlotWords]uint64
-		sl, serr := p.x.nodes.ReadSlot(ctx, id, &w)
-		if serr != nil {
-			return serr
-		}
-		now = sl.Header
-	} else {
-		var w [record.RelSlotWords]uint64
-		sl, serr := p.x.rels.ReadSlot(ctx, id, &w)
-		if serr != nil {
-			return serr
-		}
-		now = sl.Header
+	now, herr := p.x.header(ctx, e, id)
+	if herr != nil {
+		return herr
 	}
 	if !now.Uncommitted() || !mvcc.SameTx(now.Stamp, head.Stamp) || err != nil && now != head {
 		return errHeadMoved
