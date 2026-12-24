@@ -12,12 +12,12 @@ import (
 )
 
 func init() {
-	widthseam.Register(func(op any, width int, node string) any {
+	widthseam.Register(func(op any, width int, node string, profiled bool) any {
 		o, ok := op.(Operator)
 		if !ok {
 			return op
 		}
-		return checkWidth(o, declaredWidth{width: width, node: node})
+		return checkWidth(o, declaredWidth{width: width, node: node, checkOnly: !profiled})
 	})
 }
 
@@ -25,6 +25,22 @@ func init() {
 type declaredWidth struct {
 	width int
 	node  string
+	// checkOnly says that nobody asked for the measurements of the wrapper.
+	checkOnly bool
+}
+
+// checksOnly reports whether op is wrapped for the check alone, so that a plan renders it
+// as it renders an operator without a wrapper.
+func checksOnly(op Operator) bool {
+	switch w := op.(type) {
+	case *profiledWidthOp:
+		return w.declared.checkOnly
+	case *profiledWidthChunkOp:
+		return w.declared.checkOnly
+	case *profiledWidthNodeIDOp:
+		return w.declared.checkOnly
+	}
+	return false
 }
 
 func (d declaredWidth) check(op Operator, got int) error {

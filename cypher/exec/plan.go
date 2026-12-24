@@ -239,9 +239,11 @@ func PlanTreeWithEstimates(op Operator, est PlanEstimates) PlanNode {
 		// Attribute the measurements to the operator that did the work, and name
 		// the node after it rather than after the wrapper.
 		inner = p.planUnwrap()
-		n.Rows, n.Time, n.DbHits, n.DbHitsKnown = p.planStats()
-		n.RowsRemovedByFilter, n.RowsRemovedByFilterKnown = p.planRowsRemoved()
-		n.Profiled = true
+		if !checksOnly(op) {
+			n.Rows, n.Time, n.DbHits, n.DbHitsKnown = p.planStats()
+			n.RowsRemovedByFilter, n.RowsRemovedByFilterKnown = p.planRowsRemoved()
+			n.Profiled = true
+		}
 	}
 
 	n.Name = planName(inner)

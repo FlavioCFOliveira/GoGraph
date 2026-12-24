@@ -22,7 +22,7 @@ func TestWidthInvariant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		op, ok := widthseam.Check(unwind, width, "node").(Operator)
+		op, ok := widthseam.Check(unwind, width, "node", false).(Operator)
 		if !ok {
 			t.Fatal("the check returned no operator")
 		}

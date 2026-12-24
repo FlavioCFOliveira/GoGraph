@@ -7523,7 +7523,7 @@ func buildOperatorWrite(
 	// node is measured twice. With no profiler — every unprofiled run — the
 	// operator is returned exactly as built.
 	if widthseam.Enabled && err == nil {
-		op = checkedWidth(op, schema, plan)
+		op = checkedWidth(op, schema, plan, bopts != nil && bopts.profiler != nil)
 	}
 	if err != nil || bopts == nil || bopts.profiler == nil {
 		return op, err
@@ -10109,9 +10109,6 @@ func buildOperator(
 	if err == nil && bopts != nil {
 		endScopeAt(plan, bopts)
 	}
-	if widthseam.Enabled && err == nil { // a constant false without the tag gograph_invariants
-		op = checkedWidth(op, schema, plan)
-	}
 	// ONE early-out for the ordinary query, which has neither an estimate collector
 	// nor a profiler. Keeping the common case on a single short-circuit chain is not
 	// cosmetic: this function runs once per operator of every query, and splitting
@@ -10119,6 +10116,9 @@ func buildOperator(
 	// of cypher-read-label-small (rmp #2765). Anything added here must stay behind
 	// this line.
 	if err != nil || bopts == nil || (bopts.estimates == nil && bopts.profiler == nil) {
+		if widthseam.Enabled && err == nil { // a constant false without the tag gograph_invariants
+			op = checkedWidth(op, schema, plan, false)
+		}
 		return op, err
 	}
 	// Claim the operator for this logical node and record the planner's estimate for
@@ -10131,6 +10131,9 @@ func buildOperator(
 	if bopts.estimates != nil {
 		recordPlanEstimate(bopts.estimates, plan, op, walker, params)
 	}
+	if widthseam.Enabled {
+		op = checkedWidth(op, schema, plan, bopts.profiler != nil) // after the claim, which is on the operator itself
+	}
 	if bopts.profiler == nil {
 		return op, err
 	}
@@ -10138,9 +10141,10 @@ func buildOperator(
 }
 
 // checkedWidth returns op, built for plan, with a check that its rows have the columns
-// schema counts. It is reached only in a build with the tag gograph_invariants.
-func checkedWidth(op exec.Operator, schema map[string]int, plan ir.LogicalPlan) exec.Operator {
-	checked, ok := widthseam.Check(op, schemaWidth(schema), fmt.Sprintf("%T", plan)).(exec.Operator)
+// schema counts; profiled says that the build is a PROFILE's. It is reached only in a
+// build with the tag gograph_invariants.
+func checkedWidth(op exec.Operator, schema map[string]int, plan ir.LogicalPlan, profiled bool) exec.Operator {
+	checked, ok := widthseam.Check(op, schemaWidth(schema), fmt.Sprintf("%T", plan), profiled).(exec.Operator)
 	if !ok {
 		return op
 	}

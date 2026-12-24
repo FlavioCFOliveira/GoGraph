@@ -63,7 +63,7 @@ func firstSelection(plan ir.LogicalPlan) *ir.Selection {
 
 // treeContains reports whether want is an operator of the tree rooted at op.
 func treeContains(op, want exec.Operator) bool {
-	if op == want {
+	if exec.UnwrapProfiled(op) == want {
 		return true
 	}
 	if pc, ok := op.(exec.PlanChildren); ok {

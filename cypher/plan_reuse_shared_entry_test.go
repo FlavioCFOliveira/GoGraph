@@ -723,6 +723,9 @@ var (
 // PURPOSE, so the gate now measures the loaded condition on a quiet host instead
 // of waiting for the full parallel run to produce it by accident.
 func TestReadPathAllocationCeiling(t *testing.T) {
+	if invariantsOn {
+		t.Skip("allocation gate: the invariant build wraps every operator and recycles no cursor")
+	}
 	if os.Getenv(readPathAllocChildEnv) == "1" {
 		runReadPathAllocChild(t)
 		return

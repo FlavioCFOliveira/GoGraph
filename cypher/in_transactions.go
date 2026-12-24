@@ -187,7 +187,23 @@ func inTxBatchSize(ctx context.Context, cs *ir.CallSubquery, params map[string]e
 // runInTransactions runs a `CALL { … } IN TRANSACTIONS` statement; see the file
 // comment. It is called by [Engine.runInTxAttempt] once the statement's
 // parameters are checked. sess is the caller's session, or nil.
-func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, stmtNow time.Time) (*Result, error) {
+func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, stmtNow time.Time) (res *Result, err error) {
+	// committed counts the batches that stay whatever becomes of the statement, and at
+	// is the batch it works on, 0 after the last one. A panic outside a batch, in a
+	// function of the host for example, must tell the caller both, as every error does: a
+	// caller that repeats the statement applies the batches again (rmp #4034). One inside
+	// a batch is an error of the batch already ([Engine.runInTxBatchPaged]).
+	var (
+		committed int64
+		at        int64 = 1
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			var cause error
+			convertQueryPanic(r, &cause, "cypher.RunInTx", "cypher.RunInTx.panics")
+			res, err = nil, &InTransactionsError{Batch: at, CommittedBatches: committed, Err: cause}
+		}
+	}()
 	cs := entry.inTx
 	n, err := inTxBatchSize(ctx, cs, params, e.reg)
 	if err != nil {
@@ -231,7 +247,6 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	var (
 		out        []exec.Row
 		outBytes   int64
-		committed  int64
 		counters   exec.QueryCounters
 		pull       exec.Row
 		outerDone  bool
@@ -242,6 +257,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	}
 	for !outerDone {
 		k := committed + 1
+		at = k
 		batch := make([]exec.Row, 0, min(n, 1024))
 		var inBytes int64
 		for int64(len(batch)) < n {
@@ -311,6 +327,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			h(committed)
 		}
 	}
+	at = 0
 	outerClosed = true
 	if cerr := outer.Close(); cerr != nil {
 		return nil, fail(0, cerr)

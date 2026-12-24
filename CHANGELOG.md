@@ -434,6 +434,14 @@ deprecated before.
 
 ### Fixed
 
+- A panic in the clauses before or after a `CALL { … } IN TRANSACTIONS`, in a procedure or function of the host for
+  example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
+  as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the
+  statement and apply those batches twice (rmp #4034).
+- A clause after a leading `CALL { … } IN TRANSACTIONS` whose body returns nothing read a column that is not its own:
+  `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
+  after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,
+  a clause before the `CALL`, and a `WITH` or `RETURN` directly after it. Earlier versions are affected (rmp #4032).
 - Several `cypher.Engine` over one store: a `CREATE` or `DROP` of an index or a constraint decided from the catalogue its
   engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
   existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of

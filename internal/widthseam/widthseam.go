@@ -22,11 +22,11 @@ package widthseam
 
 // check is the registered check. Written once by [Register] during package
 // initialisation; read-only afterwards.
-var check func(op any, width int, node string) any
+var check func(op any, width int, node string, profiled bool) any
 
 // Register installs fn as the check. cypher/exec calls it once, from an init function of
 // the tagged build. A second registration is a programming error and panics.
-func Register(fn func(op any, width int, node string) any) {
+func Register(fn func(op any, width int, node string, profiled bool) any) {
 	if check != nil {
 		panic("widthseam: Register called twice")
 	}
@@ -34,5 +34,8 @@ func Register(fn func(op any, width int, node string) any) {
 }
 
 // Check returns op, an exec.Operator built for the plan node named node, with a check
-// that each of its rows has width columns. It must be called only when [Enabled].
-func Check(op any, width int, node string) any { return check(op, width, node) }
+// that each of its rows has width columns. The plan of a build that is not profiled shows
+// no measurements of the check. It must be called only when [Enabled].
+func Check(op any, width int, node string, profiled bool) any {
+	return check(op, width, node, profiled)
+}
