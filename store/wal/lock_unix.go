@@ -37,7 +37,20 @@ func acquireLock(path string) (*os.File, error) {
 		}
 		return nil, fmt.Errorf("wal: flock %q: %w", path, err)
 	}
-	return f, nil
+	// The creator of a store removes the lock file with its directory when it fails.
+	// A lock on the removed file would exclude nobody (rmp #3993).
+	held, err := f.Stat()
+	if err == nil {
+		var named os.FileInfo
+		if named, err = os.Lstat(path); err == nil && os.SameFile(held, named) {
+			return f, nil
+		}
+	}
+	releaseLock(f)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("wal: check lock file %q: %w", path, err)
+	}
+	return nil, ErrWALLocked
 }
 
 // releaseLock releases the exclusive flock held by f and closes the

@@ -161,7 +161,7 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Code"
 Files are opened with `O_NOFOLLOW` (`store/pagefile/nofollow_unix.go`), mode 0600, directory 0700. `NoCache` (`F_NOCACHE`) is set on every data-file descriptor on Darwin; `DirectIO` is off by default on Linux (3384 DECISION 4206). The WAL files follow `store/wal`'s own I/O policy.
 
 ### 3.2 Creation commit point [c4279]
-A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input.
+A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input. The builder takes the lock of the store, `<store>/wal.lock`, before it checks that the directory is empty, and holds it until the creation has ended; when the creation fails it removes only the files it made [rmp #3993].
 1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 3, `wal.d/`, `wal.lock`); the control file mints the store id.
 2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
 3. Build and checkpoint the store through the staging WAL.
@@ -175,10 +175,13 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 | State found | Meaning | Action |
 |---|---|---|
 | control v3 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` is removed (`pagefile.OpenAll`) |
-| control absent + `pages/`, `pages.tmp/` or `.bulk-build/` | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
+| control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
+| control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last | refused with an error wrapping `store.ErrCorruption` that says what is missing |
 | control v3 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
-| control v1/v2, or a WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
+| control v1/v2, or the single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
 | none of the above | no store | an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |
+
+When the directory holds an incomplete store and a lock file, the gate classifies it again under the lock; a creation that is still running gives `wal.ErrWALLocked` [rmp #3993].
 
 In a v3 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
 

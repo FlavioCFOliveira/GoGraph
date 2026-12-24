@@ -8,6 +8,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
+  (rmp #3993).
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
   `ErrNodeNotFound` (rmp #3913).
 - `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
@@ -136,6 +138,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
   took the end of the log, and the names of the log segments, as durable although the killed process had not
   synced them. The next open was then refused, or the store lost commits that this open had acknowledged, or
   showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
+- The creation of a store takes the lock of the store first. Two processes that opened the same new directory
+  could both create it, and the one that failed removed the files of the other, which went on acknowledging
+  commits. The second one now gets `wal.ErrWALLocked`. A creation that fails removes only its own files
+  (rmp #3993).
+- A log segment that could not be prepared, for example on a full disk, no longer stops the store at a later
+  commit with `file exists`. On Linux an `fdatasync` that a signal interrupts is repeated (rmp #3994).
+- An open of a store that lost only `wal.control` reports damage (`store.ErrCorruption`) and says what is
+  missing. It used to advise to remove the directory, which held all the data (rmp #3995).
 - A page that is newer than the end of the write-ahead log stops the store with an error that says so
   (rmp #3992).
 - **Security:** one statement below 1 MiB no longer ends the host process with a stack overflow. Chains of

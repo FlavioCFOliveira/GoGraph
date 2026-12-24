@@ -65,9 +65,10 @@ The format gate runs first and writes nothing (format §3.3):
 |---|---|
 | absent or empty | a new, empty store is created by `bulk.Build` with no input, then opened |
 | `wal.control` v3 and `pages/` | the store is opened and recovered (§7) |
-| `wal.control` v1/v2, or a WAL without control file | `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`); its message names `cmd/gograph-migrate` |
-| data files or `.bulk-build/` without `wal.control` | `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired: remove the directory and create the store again |
-| `wal.control` v3 without `pages/` | error wrapping `store.ErrCorruption` |
+| `wal.control` v1/v2, or a single-file WAL without control file | `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`); its message names `cmd/gograph-migrate` |
+| a creation that never committed: `.bulk-build/` or `pages.tmp/` without `wal.control` | `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired: remove the directory and create the store again |
+| `wal.control` v3 without `pages/`, or `pages/` or `wal.d/` of a committed store without `wal.control` | error wrapping `store.ErrCorruption` that names what is missing; keep the directory and restore the missing part or the whole directory from a backup |
+| a store that another process has open or is creating | error wrapping `wal.ErrWALLocked` |
 | anything else | `bulk.ErrTargetNotEmpty` |
 
 A WAL whose scan stops at a frame that fails its checksum, cannot be decoded, or at a damaged segment set is refused with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and the scan error) before anything is written; a torn final frame is clean. The paged engine has no read-only open.

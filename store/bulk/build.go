@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log/slog"
 	"path/filepath"
@@ -372,7 +373,11 @@ type BuildStats struct {
 // nothing Build created remains. See the file comment for the steps,
 // atomicity and resource rules.
 //
-// Errors: ErrTargetNotEmpty, ErrInvalidInput (and ErrDuplicateKey), a
+// Build holds the lock of the store directory while it runs: a build into a
+// directory where another build runs, or whose store is open, fails with
+// wal.ErrWALLocked and changes nothing.
+//
+// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrInvalidInput (and ErrDuplicateKey), a
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.
@@ -385,14 +390,15 @@ func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*Buil
 	if err != nil {
 		return nil, err
 	}
-	created, err := cfg.fs.prepareTarget(dir)
+	tgt, err := cfg.fs.prepareTarget(dir)
 	if err != nil {
 		return nil, err
 	}
+	defer tgt.lock.Unlock()
 	b := &builder{dir: dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
 	stats, err := b.run(ctx)
 	if err != nil {
-		if cerr := b.discard(created); cerr != nil {
+		if cerr := b.discard(&tgt); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 		return nil, err
@@ -575,11 +581,9 @@ func (b *builder) publish() error {
 }
 
 // discard removes everything the failed build created in b.dir, and b.dir
-// itself when the build created it.
-func (b *builder) discard(created bool) error {
-	if created {
-		return b.fs.dirs.RemoveAll(b.dir)
-	}
+// itself when the build created it and nobody else has put anything there. The build
+// still holds the lock, and the directory was empty when it took it.
+func (b *builder) discard(tgt *target) error {
 	walPath := filepath.Join(b.dir, walBaseName)
 	var errs []error
 	for _, path := range []string{filepath.Join(b.dir, stagingDirName), filepath.Join(b.dir, pagefile.PagesDir),
@@ -587,6 +591,17 @@ func (b *builder) discard(created bool) error {
 		if err := b.fs.dirs.RemoveAll(path); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if tgt.madeLock {
+		if err := b.fs.data.Remove(wal.LockPath(walPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if tgt.created && len(errs) == 0 {
+		if names, err := b.fs.dirs.ReadDir(b.dir); err != nil || len(names) != 0 {
+			return err
+		}
+		return b.fs.data.Remove(b.dir)
 	}
 	return errors.Join(errs...)
 }

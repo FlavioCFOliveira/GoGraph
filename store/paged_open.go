@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
@@ -130,6 +131,9 @@ const (
 	formatUncommitted
 	// formatLostData: control file version 3 without pages/.
 	formatLostData
+	// formatLostControl: a store whose creation was committed, without its
+	// control file.
+	formatLostControl
 )
 
 // inspectFormatWith classifies dir, reading through p, without writing anything.
@@ -154,29 +158,78 @@ func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, 
 			return formatPaged, ctl.Version, nil
 		}
 	}
-	for _, name := range [2]string{pagefile.PagesTmpDir, bulk.StagingDirName} {
-		// pages.tmp/: data files of a creation never committed; .bulk-build/:
-		// a creation killed while its builder created the WAL, before any
-		// data file (D572).
-		staged, err := p.dataExists(filepath.Join(dir, name))
-		if err != nil {
+	// A creation keeps its control file in the staging directory until its last step,
+	// the rename that commits it, and the segments are published just before.
+	segments, err := p.walExists(wal.SegmentDir(walPath))
+	if err != nil {
+		return 0, 0, err
+	}
+	staging, err := p.dataExists(filepath.Join(dir, bulk.StagingDirName))
+	if err != nil {
+		return 0, 0, err
+	}
+	stagedControl := false
+	if staging {
+		if stagedControl, err = p.walExists(wal.ControlPath(filepath.Join(dir, bulk.StagingDirName, walFileName))); err != nil {
 			return 0, 0, err
 		}
-		pages = pages || staged
 	}
-	if pages {
+	if segments && !stagedControl || pages && !staging {
+		return formatLostControl, 0, nil
+	}
+	// pages.tmp/: data files of a creation never committed; .bulk-build/: a
+	// creation killed while its builder created the WAL, before any data file (D572).
+	tmp, err := p.dataExists(filepath.Join(dir, pagefile.PagesTmpDir))
+	if err != nil {
+		return 0, 0, err
+	}
+	if pages || staging || tmp {
 		return formatUncommitted, 0, nil
 	}
-	for _, path := range [2]string{walPath, wal.SegmentDir(walPath)} {
-		legacy, err := p.walExists(path)
-		if err != nil {
-			return 0, 0, err
-		}
-		if legacy {
-			return formatLegacy, 0, nil
-		}
+	legacy, err := p.walExists(walPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	if legacy {
+		return formatLegacy, 0, nil
 	}
 	return formatEmpty, 0, nil
+}
+
+// inspectSettled is [inspectFormatWith], repeated under the lock of the directory when
+// the directory shows a store that is not complete: another process may be creating it.
+// That process holds the lock, and the caller gets wal.ErrWALLocked (rmp #3993). It
+// writes nothing: without a lock file nobody holds the lock.
+func inspectSettled(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
+	f, version, err = inspectFormatWith(dir, p)
+	if err != nil || f == formatEmpty || f == formatPaged || p.wal != nil {
+		return f, version, err
+	}
+	walPath := filepath.Join(dir, walFileName)
+	if held, err := pathExists(wal.LockPath(walPath)); err != nil || !held {
+		return f, version, err
+	}
+	l, err := wal.LockDir(walPath)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: open %q: %w", dir, err)
+	}
+	defer l.Unlock()
+	return inspectFormatWith(dir, p)
+}
+
+// errLostControl describes a committed store without its WAL control file. It must
+// never advise to delete anything: only this file is missing (rmp #3995).
+func errLostControl(dir string, p formatProbe) error {
+	segments := wal.SegmentDir(filepath.Join(dir, walFileName))
+	var found []string
+	if ok, err := p.dataExists(filepath.Join(dir, pagefile.PagesDir)); err == nil && ok {
+		found = append(found, pagefile.PagesDir)
+	}
+	if ok, err := p.walExists(segments); err == nil && ok {
+		found = append(found, filepath.Base(segments))
+	}
+	return fmt.Errorf("store: open %q: %w: the WAL control file %s is missing, but the directory holds data of a store (%s); keep the directory, and restore the missing part or the whole directory from a backup",
+		dir, ErrCorruption, filepath.Base(wal.ControlPath(walFileName)), strings.Join(found, ", "))
 }
 
 // pathExists reports whether path exists (a symbolic link counts as present
@@ -221,8 +274,8 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //   - data files, or the bulk builder's staging directory, without a
 //     control file: refused with an [*UncommittedStoreError] (a creation that
 //     never committed; never repaired);
-//   - control version 3 without pages/: refused as corruption
-//     ([ErrCorruption]);
+//   - control version 3 without pages/, or pages/ or wal.d/ of a committed
+//     store without the control file: refused as corruption ([ErrCorruption]);
 //   - nothing: a new, empty store is created by the bulk builder
 //     (store/bulk.Build with no input), which writes and checkpoints every
 //     system tree before its commit point, then opened. A directory holding
@@ -256,9 +309,10 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //
 // # Concurrency
 //
-// OpenPagedCtx is a one-shot bootstrap step: it must not run concurrently
-// with another open of, or a build into, the same directory (the WAL lock
-// refuses a second process with wal.ErrWALLocked). Opens of distinct
+// OpenPagedCtx is a one-shot bootstrap step: it is not meant to run concurrently
+// with another open of, or a build into, the same directory: the lock of the
+// store refuses the second one with wal.ErrWALLocked, the creation of a new
+// store included. Opens of distinct
 // directories are independent. ctx bounds creation, recovery, the
 // end-of-recovery checkpoint, the schema load and the drop of unacknowledged
 // schema definitions (rmp #3751, #3752); the engine's goroutines live until
@@ -285,7 +339,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", dir, err)
 	}
-	f, version, err := inspectFormatWith(dir, probeOf(&po))
+	f, version, err := inspectSettled(dir, probeOf(&po))
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +357,8 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		return nil, &LegacyFormatError{Dir: dir, ControlVersion: version}
 	case formatUncommitted:
 		return nil, &UncommittedStoreError{Dir: dir}
+	case formatLostControl:
+		return nil, errLostControl(dir, probeOf(&po))
 	case formatLostData:
 		return nil, fmt.Errorf("store: open %q: %w: WAL control file version 3 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
 	default: // formatEmpty
@@ -310,7 +366,13 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
 		if err := createPaged(ctx, dir, weight, &po); err != nil {
-			return nil, err
+			if !errors.Is(err, bulk.ErrTargetNotEmpty) {
+				return nil, err
+			}
+			// Another process may have created the store since the gate looked.
+			if f, _, ierr := inspectSettled(dir, probeOf(&po)); ierr != nil || f != formatPaged {
+				return nil, errors.Join(err, ierr)
+			}
 		}
 	}
 	if sized {

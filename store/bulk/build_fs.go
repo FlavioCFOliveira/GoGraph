@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -80,33 +81,67 @@ func (f *buildFS) syncWALDir(dir string) error {
 	return f.data.SyncDir(dir)
 }
 
-// prepareTarget checks that dir is absent or an empty directory, creating it
-// (its parent must exist) when absent; created reports whether it did. A
-// target that is a file or a symbolic link is refused with ErrTargetNotEmpty.
-func (f *buildFS) prepareTarget(dir string) (created bool, err error) {
+// target is the locked directory of a build.
+type target struct {
+	lock *wal.DirLock // nil through a WAL filesystem, which has no lock
+	// created and madeLock report whether the build made the directory and the lock
+	// file in it.
+	created, madeLock bool
+}
+
+// prepareTarget checks that dir is absent or an empty directory, creating it (its
+// parent must exist) when absent, and takes the lock of the store it will hold, which
+// the build keeps until it ends. A creation that is running, or a store that is open,
+// in dir fails with wal.ErrWALLocked. The directory is empty while the lock is held:
+// whatever the build removes when it fails is its own (rmp #3993). A target that is a
+// file or a symbolic link is refused with ErrTargetNotEmpty.
+func (f *buildFS) prepareTarget(dir string) (t target, err error) {
+	lockPath := wal.LockPath(filepath.Join(dir, walBaseName))
 	names, err := f.dirs.ReadDir(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		parent := filepath.Dir(filepath.Clean(dir))
 		if _, err := f.dirs.ReadDir(parent); err != nil {
-			return false, fmt.Errorf("bulk: create build target: parent: %w", err)
+			return t, fmt.Errorf("bulk: create build target: parent: %w", err)
 		}
 		if err := f.data.MkdirAll(dir); err != nil {
-			return false, fmt.Errorf("bulk: create build target: %w", err)
+			return t, fmt.Errorf("bulk: create build target: %w", err)
 		}
 		if err := f.data.SyncDir(parent); err != nil {
 			_ = f.data.Remove(dir) // the sync error is the one reported
-			return false, fmt.Errorf("bulk: sync parent of build target: %w", err)
+			return t, fmt.Errorf("bulk: sync parent of build target: %w", err)
 		}
-		return true, nil
+		t.created = true
 	case errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP):
-		return false, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+		return t, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
 	case err != nil:
-		return false, fmt.Errorf("bulk: build target: %w", err)
-	case len(names) != 0:
-		return false, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+		return t, fmt.Errorf("bulk: build target: %w", err)
 	}
-	return false, nil
+	if f.wal != nil {
+		if len(names) != 0 {
+			return t, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+		}
+		return t, nil
+	}
+	t.madeLock = !slices.Contains(names, filepath.Base(lockPath))
+	if t.madeLock && len(names) != 0 {
+		return t, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir) // not a store: leave no lock file in it
+	}
+	if t.lock, err = wal.LockDir(filepath.Join(dir, walBaseName)); err != nil {
+		return t, fmt.Errorf("bulk: build target %s: %w", dir, err)
+	}
+	// Only now does nobody else change the directory.
+	names, err = f.dirs.ReadDir(dir)
+	if err != nil {
+		err = fmt.Errorf("bulk: build target: %w", err)
+	} else if len(names) > 1 || len(names) == 1 && names[0] != filepath.Base(lockPath) {
+		err = fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+	}
+	if err != nil {
+		t.lock.Unlock()
+		return t, err
+	}
+	return t, nil
 }
 
 // scratchSpace is the build's private scratch directory on its filesystem.

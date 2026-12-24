@@ -466,7 +466,7 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
-	lockFile, err := acquireLock(walPath + ".lock")
+	lockFile, err := acquireLock(LockPath(walPath))
 	if err != nil {
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err // ErrWALLocked or a wrapped OS error
@@ -900,28 +900,64 @@ func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
 
 // createSegment creates segment no durably: exclusive create, header, fsync,
 // directory fsync. A crash part-way leaves a short or invalid trailing
-// segment, which readers ignore and the next open deletes.
+// segment, which readers ignore and the next open deletes. A failure removes the
+// file; when that fails too, the next call for no replaces it.
 func (w *Writer) createSegment(no uint64) (WALFile, error) {
 	p := SegmentPath(w.path, no)
-	f, err := w.fsys.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL|os.O_APPEND)
+	const flags = os.O_RDWR | os.O_CREATE | os.O_EXCL | os.O_APPEND
+	f, err := w.fsys.OpenFile(p, flags)
+	if errors.Is(err, os.ErrExist) {
+		// Left by a creation that failed before (rmp #3994).
+		if err = w.removeEmptySegment(p); err == nil {
+			f, err = w.fsys.OpenFile(p, flags)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("wal: create segment %d: %w", no, err)
 	}
+	if err := w.initSegment(f, p, no); err != nil {
+		_ = f.Close()
+		_ = w.fsys.Remove(p) // best-effort: the next creation replaces it
+		return nil, err
+	}
+	return f, nil
+}
+
+// initSegment writes the header of the new segment no, open as f at p, and makes the
+// segment and its name durable.
+func (w *Writer) initSegment(f WALFile, p string, no uint64) error {
 	hdr := encodeSegmentHeader(w.storeID, no)
 	if _, err := f.Write(hdr[:]); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("wal: write segment %d header: %w", no, err)
+		return fmt.Errorf("wal: write segment %d header: %w", no, err)
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("wal: fsync segment %d: %w", no, err)
+		return fmt.Errorf("wal: fsync segment %d: %w", no, err)
 	}
 	crashpoint.Breakpoint("wal.segment.spare-created-pre-dirfsync")
 	if err := w.dirFsync(p); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("wal: fsync segment directory: %w", err)
+		return fmt.Errorf("wal: fsync segment directory: %w", err)
 	}
-	return f, nil
+	return nil
+}
+
+// removeEmptySegment removes the segment file at p, which this writer has not used. It
+// refuses a file that holds more than a segment header: no writer leaves one there.
+func (w *Writer) removeEmptySegment(p string) error {
+	f, err := w.fsys.OpenFile(p, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	size, err := f.Seek(0, io.SeekEnd)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if size > segHeaderSize {
+		return fmt.Errorf("%w: %d bytes in a segment never used", os.ErrExist, size)
+	}
+	return w.fsys.Remove(p)
 }
 
 // startPreparer starts the background preparer for segment no when the writer
