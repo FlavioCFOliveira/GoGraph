@@ -430,6 +430,9 @@ deprecated before.
 
 ### Fixed
 
+- `<`, `<=`, `>` and `>=` between an integer above 2^53 and a float compare the two as numbers. The integer was
+  rounded first, so `9007199254740993 > 9007199254740992.0` was false, a filter could return or delete a row too
+  many or too few, and the answer changed with a range index. Earlier versions are affected (rmp #4020).
 - A traversal of a node with many relationships could return none of them, without an error, when the page cache
   reused one page at the moment it was read. `RemoveEdge` could then do nothing in silence, and a delete could be
   refused with "node still has relationships" or a false corruption error. Stored data were not affected

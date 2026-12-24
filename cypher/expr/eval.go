@@ -1355,16 +1355,22 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 // compareValues compares two non-null values of compatible types.
 // Returns an error when the types are incompatible for ordering.
 func compareValues(w *Work, a, b Value) (int, error) {
-	// Promote Int to Float when comparing with Float.
-	a, b = promoteNumeric(a, b)
 	switch av := a.(type) {
 	case IntegerValue:
-		if bv, ok := b.(IntegerValue); ok {
+		switch bv := b.(type) {
+		case IntegerValue:
 			return cmpInt64(int64(av), int64(bv)), nil
+		case FloatValue:
+			// As the numbers they are, like `=`, ORDER BY and the range index. The
+			// integer rounded to a float gave other rows above 2^53 (rmp #4020).
+			return cmpInt64Float64(int64(av), float64(bv)), nil
 		}
 	case FloatValue:
-		if bv, ok := b.(FloatValue); ok {
+		switch bv := b.(type) {
+		case FloatValue:
 			return cmpFloat64(float64(av), float64(bv)), nil
+		case IntegerValue:
+			return -cmpInt64Float64(int64(bv), float64(av)), nil
 		}
 	case StringValue:
 		if bv, ok := b.(StringValue); ok {
@@ -1445,7 +1451,8 @@ func compareListWith3VL(w *Work, al, bl ListValue) (int, error) {
 	return 0, nil
 }
 
-// promoteNumeric promotes Int/Float pairs so that arithmetic is consistent.
+// promoteNumeric promotes Int/Float pairs so that arithmetic is consistent. It rounds an
+// integer above 2^53, so it is not for comparisons.
 func promoteNumeric(a, b Value) (Value, Value) { // Named returns would add noise; caller always destructures both values.
 	_, aIsInt := a.(IntegerValue)
 	_, bIsFloat := b.(FloatValue)
