@@ -517,6 +517,7 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
 | `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
 | `paged.schema.leftover.drop_failures` | counter | Source: `graph/lpg/paged/indexbuild.go`. Attempts of a schema statement to drop the definitions that earlier, failed CREATEs could not drop, which failed too. The definitions stay listed for the next schema statement or open. |
+| `pagefile.leftover.remove_failures` | counter | Source: `store/pagefile/datafiles.go`. Opens that could not remove the mark `.bulk-build` of a creation or `.unfinished-copy` of a backup from a committed store. The store opens and the next open tries again; remove the directory by hand when the counter keeps rising. |
 | `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
 
 ### `internal/metrics`

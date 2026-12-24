@@ -201,3 +201,73 @@ func TestFailedCreationCutInItsCleanUp(t *testing.T) {
 	}
 	t.Logf("%d cases", cases)
 }
+
+// TestRenameThatFailsAfterItWasMade: a file system can make a rename and report an error,
+// as a network file system does when the answer is lost. The failed creation then takes back
+// the control file it published, and the next open creates the store.
+func TestRenameThatFailsAfterItWasMade(t *testing.T) {
+	env := testfw.Begin(t)
+	ctx := t.Context()
+	d, dir := disk4044(t, env)
+	l := failing4044(env, 0, 0, nil)
+	published := filepath.Join(dir, "wal.control")
+	made := false
+	l.c.FailOn(func(op faultfs.Op) error {
+		if made || op.Kind != faultfs.KindRename || op.Path != filepath.Join(dir, pagefile.StagingDir, "wal.control") {
+			return nil
+		}
+		made = true
+		if err := d.Rename(op.Path, published); err != nil {
+			t.Error(err)
+		}
+		return errFault4044
+	})
+	if _, err := l.open(ctx, d, dir); !errors.Is(err, errFault4044) {
+		t.Fatalf("open = %v, want the error of the rename", err)
+	}
+	if !made {
+		t.Fatal("the creation did not publish its control file by a rename")
+	}
+	attempt4044(ctx, t, newLife3992(env.Fork(), 0, nil), d, dir, "after the failed creation")
+}
+
+// TestMarkThatStaysKeepsNoStoreShut: the staging directory of a committed store holds
+// nothing the store needs, so an open that cannot remove it opens the store, and the next
+// open removes it.
+func TestMarkThatStaysKeepsNoStoreShut(t *testing.T) {
+	env := testfw.Begin(t)
+	ctx := t.Context()
+	d, dir := disk4044(t, env)
+	staging := filepath.Join(dir, pagefile.StagingDir)
+	open := func(removable bool) {
+		t.Helper()
+		l := newLife3992(env.Fork(), 0, nil)
+		l.c.FailOn(func(op faultfs.Op) error {
+			if !removable && op.Kind == faultfs.KindRemove && op.Path == staging {
+				return fs.ErrPermission
+			}
+			return nil
+		})
+		o, err := l.open(ctx, d, dir)
+		if err != nil {
+			t.Fatalf("open with a staging directory that is removable=%v: %v", removable, err)
+		}
+		if err := set3992(ctx, o.Paged(), 1); err != nil {
+			t.Error(err)
+		}
+		if err := o.CloseCtx(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	open(false) // the creation leaves it
+	for range 2 {
+		if !marks4044(t, d, dir) {
+			t.Fatal("the staging directory is gone: the test proves nothing")
+		}
+		open(false)
+	}
+	open(true)
+	if marks4044(t, d, dir) {
+		t.Error("the staging directory stays after an open that could remove it")
+	}
+}

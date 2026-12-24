@@ -600,10 +600,10 @@ func (b *builder) publish() error {
 	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
+	b.published = true // also when the rename fails: it may have been made all the same
 	if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(finalWAL)); err != nil {
 		return fmt.Errorf("bulk: publish WAL control file: %w", err)
 	}
-	b.published = true
 	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}

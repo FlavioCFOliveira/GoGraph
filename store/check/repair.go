@@ -140,6 +140,7 @@ func Repair(ctx context.Context, src, dst string, o RepairOptions) (*RepairRepor
 	if err != nil {
 		return nil, fmt.Errorf("check: repair %q into %q: %w", src, dst, errors.Join(err, target.Discard()))
 	}
+	target.Finish()
 	return rep, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -27,6 +28,22 @@ type build4035 struct {
 	built chan error
 	// release ends the snapshot that holds the build.
 	release func()
+	ws      waitstate.Session // of the build
+}
+
+// awaitParked returns when the build waits for a transaction or a snapshot to end. It has
+// committed what it had to commit before that, and commits nothing while it waits.
+func (b *build4035) awaitParked() {
+	b.t.Helper()
+	for !b.ws.Blocked() {
+		if len(b.built) > 0 {
+			b.t.Fatalf("the build ended before it waited: %v", <-b.built)
+		}
+		if err := b.ctx.Err(); err != nil {
+			b.t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func one4035() []paged.Property {
@@ -59,7 +76,7 @@ func start4035(t *testing.T, g *paged.Graph[int, int64], ent record.SchemaEntity
 	}); err != nil {
 		t.Fatal(err)
 	}
-	c := g.Components()
+	bctx := waitstate.NewContext(b.ctx, &b.ws)
 	old := b.begin()
 	b.release = func() {
 		if err := old.Rollback(b.ctx); err != nil {
@@ -68,27 +85,16 @@ func start4035(t *testing.T, g *paged.Graph[int, int64], ent record.SchemaEntity
 	}
 	if kind == 0 {
 		go func() {
-			_, err := g.CreateConstraint(b.ctx, paged.ConstraintSpec{Name: "x", Token: "X", PropKey: "p", Entity: ent, Kind: index.ConstraintUnique})
+			_, err := g.CreateConstraint(bctx, paged.ConstraintSpec{Name: "x", Token: "X", PropKey: "p", Entity: ent, Kind: index.ConstraintUnique})
 			b.built <- err
 		}()
 	} else {
 		// Registered before the build, as after an open: all entries come from the last scan.
 		// Else only a value committed while the bulk phase runs does.
 		id := b.populating(kind)
-		go func() { b.built <- g.PopulateIndex(b.ctx, id) }()
+		go func() { b.built <- g.PopulateIndex(bctx, id) }()
 	}
-	// The commit of the fence, before the wait, is the last one of the build for now.
-	for last := uint64(0); ; {
-		if len(b.built) > 0 {
-			t.Fatalf("the build ended before its last scan: %v", <-b.built)
-		}
-		now := c.Clock.ReadTS()
-		if now == last {
-			break
-		}
-		last = now
-		time.Sleep(50 * time.Millisecond)
-	}
+	b.awaitParked() // for old, behind the commit of its fence
 	return b
 }
 
@@ -252,7 +258,7 @@ func TestIndexBuildWaitsForAnOpenWriter_4035(t *testing.T) {
 	b.set(tx, 2)
 	b.set(tx, 1)
 	b.release()
-	time.Sleep(100 * time.Millisecond)
+	b.awaitParked() // for tx
 	before := g.Components().Clock.ReadTS()
 	time.Sleep(200 * time.Millisecond)
 	if after := g.Components().Clock.ReadTS(); after != before {

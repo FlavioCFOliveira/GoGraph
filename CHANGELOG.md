@@ -577,6 +577,10 @@ deprecated before.
   context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** the processor time of parsing one statement is bounded. Nested comprehensions and patterns took time with
+  the cube of their depth: 6.5 s for 1,717 bytes. A statement whose brackets make the parser read more than 1,200 tokens
+  ahead (and one more for each 8 of its own), such as 29 comprehensions around one another, is now refused with
+  `cypher.ErrStatementTooComplex`; the TCK needs at most 36 (rmp #4043).
 - **Security:** a statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
   took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
   it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took
@@ -661,6 +665,12 @@ deprecated before.
 - A creation of a store that a power failure cuts at the first sync of its directory is recognised as one that was never
   committed (`store.ErrUncommittedStore`). It could be reported as a damaged store without `wal.control`, with the advice
   to restore a backup. No commit was concerned (rmp #4044).
+- On a disk without space, a statement that finds no free page frame reports the full disk (`store.ErrDiskFull` with the
+  error of the operating system, next to `store.ErrCacheExhausted`) instead of the lack of frames alone. The write-back
+  of pages pauses between its attempts instead of keeping a processor busy, and goes on by itself once there is space
+  (rmp #4045).
+- A backup or a repaired copy that a crash cuts is reported as an unfinished copy (`store.ErrUncommittedStore`,
+  `UncommittedStoreError.Copy`). It was reported as a store that had lost its control file (rmp #4045).
 - A page that is newer than the end of the write-ahead log stops the store with an error that says so
   (rmp #3992).
 - **Security:** one statement below 1 MiB no longer ends the host process with a stack overflow. Chains of

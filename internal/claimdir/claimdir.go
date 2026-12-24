@@ -32,8 +32,35 @@ type Dir struct {
 	made bool // this call created the directory
 }
 
+// taken returns the first of the names in a target directory that keeps it from being used,
+// or "". An earlier copy that was cut before it wrote anything, or that has been cleaned up by
+// hand, leaves its mark, and with it perhaps the lock file: neither stands in the way. Nor does
+// the lock file once the caller holds the lock.
+func taken(names []string, lockName string, locked bool) string {
+	locked = locked || slices.Contains(names, pagefile.CopyDir)
+	for _, n := range names {
+		if n != pagefile.CopyDir && (n != lockName || !locked) {
+			return n
+		}
+	}
+	return ""
+}
+
+// begin marks the directory as an unfinished copy, durably, before any file of the store is
+// written: an open that finds the mark and no control file says so (rmp #4045).
+func (d *Dir) begin() error {
+	if err := d.fsys.MkdirAll(filepath.Join(d.path, pagefile.CopyDir)); err != nil {
+		return err
+	}
+	return d.fsys.SyncDir(d.path)
+}
+
+// Finish removes the mark of an unfinished copy. The caller has made the control file of the
+// store durable, and with it the copy complete: the next open removes a mark that stays.
+func (d *Dir) Finish() { _ = d.fsys.Remove(filepath.Join(d.path, pagefile.CopyDir)) }
+
 // Claim takes dir, whose log will have the base name walBase, and creates it when it is
-// absent; its parent must exist. source is the directory of the store to copy. On the
+// absent; it may hold nothing but the mark of an unfinished copy; its parent must exist. source is the directory of the store to copy. On the
 // files of the operating system (osFiles) it takes the lock of the store to be, which
 // decides between two callers; another file system has no locks.
 //
@@ -48,6 +75,7 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 		return nil, fmt.Errorf("%w: %s is inside %s", ErrTarget, dir, source)
 	}
 	d := &Dir{fsys: fsys, dirs: dirs, path: dir, wal: filepath.Join(dir, walBase)}
+	lockName := filepath.Base(wal.LockPath(d.wal))
 	names, err := dirs.ReadDir(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -64,10 +92,13 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 		d.made = true
 	case err != nil:
 		return nil, err
-	case len(names) > 0:
-		return nil, fmt.Errorf("%w: %s holds %s", ErrTarget, dir, names[0])
+	case taken(names, lockName, false) != "":
+		return nil, fmt.Errorf("%w: %s holds %s", ErrTarget, dir, taken(names, lockName, false))
 	}
 	if !osFiles {
+		if err := d.begin(); err != nil {
+			return nil, errors.Join(err, d.Discard())
+		}
 		return d, nil
 	}
 	if d.lock, err = wal.LockDir(d.wal); err != nil {
@@ -76,10 +107,15 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 	// Somebody else may have used the directory between the look and the lock. From here on
 	// everything in it is ours.
 	names, err = dirs.ReadDir(dir)
-	if i := slices.IndexFunc(names, func(n string) bool { return n != filepath.Base(wal.LockPath(d.wal)) }); err == nil && i >= 0 {
-		err = fmt.Errorf("%w: %s holds %s", ErrTarget, dir, names[i])
+	if n := taken(names, lockName, true); err == nil && n != "" {
+		err = fmt.Errorf("%w: %s holds %s", ErrTarget, dir, n)
 	}
 	if err != nil {
+		d.lock.Unlock()
+		return nil, err
+	}
+	if err := d.begin(); err != nil {
+		err = errors.Join(err, d.Discard())
 		d.lock.Unlock()
 		return nil, err
 	}
@@ -91,7 +127,9 @@ func (d *Dir) Release() { d.lock.Unlock() }
 
 // Discard removes the files of the store that the caller began, then the directory when
 // [Claim] created it. It runs before [Dir.Release]. A file of anybody else stays, and so
-// does every directory that holds one; the error says so.
+// does every directory that holds one; the error says so. The mark of an unfinished copy goes
+// last, when the rest is durably gone, so that a crash leaves nothing that looks like a
+// damaged store.
 func (d *Dir) Discard() error {
 	var errs []error
 	remove := func(p string) {
@@ -118,6 +156,12 @@ func (d *Dir) Discard() error {
 		remove(filepath.Join(pages, k.String()))
 	}
 	remove(pages)
+	if err := d.fsys.SyncDir(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		remove(filepath.Join(d.path, pagefile.CopyDir))
+	}
 	remove(wal.LockPath(d.wal))
 	if d.made {
 		remove(d.path)

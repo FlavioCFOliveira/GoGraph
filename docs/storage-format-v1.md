@@ -180,7 +180,7 @@ A durable store is created by the bulk builder (`store/bulk.Build`); `store.Open
 3. Build and checkpoint the store through the staging WAL.
 4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`; when a crash prevents that, the next open does it.
 
-A creation that fails cleans up in an order that keeps the mark until the end: it moves a control file already published back into `.bulk-build/` and syncs, removes `wal.d/`, `pages/` and `pages.tmp/`, syncs `<store>`, and removes `.bulk-build/` last. When a step fails, `.bulk-build/` stays [rmp #4044].
+A creation that fails cleans up in an order that keeps the mark until the end: it moves a control file already published back into `.bulk-build/` and syncs, removes `wal.d/`, `pages/` and `pages.tmp/`, syncs `<store>`, and removes `.bulk-build/` last. When a step fails, `.bulk-build/` stays [rmp #4044]. One case is left: when the last sync of a creation, the move of the control file back and then the power fail one after the other, the open can report a store that lost its control file; no commit is concerned.
 
 An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary directory: the WAL is created first, then the data files (`pagefile.Create`); nothing is fsynced, and the directory is deleted at Close.
 
@@ -189,9 +189,10 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 | State found | Meaning | Action |
 |---|---|---|
-| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` or `.bulk-build/` is removed once every check has passed |
+| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/`, `.bulk-build/` or `.unfinished-copy/` is removed once every check has passed |
 | control v3, or `formatMajor` 1 in page 0 | store of a development build before format 2.0; no released version wrote one [rmp #3996] | refused with `*store.LegacyFormatError`, which says that no conversion exists |
 | control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
+| control absent + `.unfinished-copy/` | a backup or a repaired copy that was cut (§15.10) [rmp #4045] | refused with `*store.UncommittedStoreError`, whose `Copy` is set |
 | control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last, and `.bulk-build/` is durable before `pages/` exists | refused with an error wrapping `store.ErrCorruption` that says what is missing |
 | control v4 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
 | control v1/v2, or the single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
@@ -1151,6 +1152,8 @@ A backup is a store: a copy of the data files made while the store is in use, an
 4. Read the insert position and make the WAL durable to it: **E**.
 5. Copy the segments from the one that holds P0(c), cut at E.
 6. Write the control file last: sequence c, P0(c), `durableFloor` = E, the new lineage, its own identity.
+
+Before step 3 the directory of the backup gets the empty directory `.unfinished-copy/` (`pagefile.CopyDir`), durably; it goes after step 6. Without a control file beside it the copy was never finished (§3.3). The copy that `check.Repair` writes has the same mark [rmp #4045].
 
 **Why it is right.** Every change below P0(c) is in the files before step 3. A page read later has an LSN ≤ E: from a file, because a page is written only when the log is durable to its LSN; from the page cache, because its record was reserved before the read. The first change of a page after P0(c) is an image, so redo rebuilds an old or mixed page. A bound in B was published after its record was appended and is read before P0(c), so checkpoint c has written every page below B. `durableFloor` = E makes a shortened log a refusal. The backup holds exactly the commits whose COMMIT record ends at or below E; transactions in flight at E are rolled back when it is opened.
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
@@ -84,6 +85,46 @@ func TestDiscardKeepsTheFilesOfOthers(t *testing.T) {
 	}
 	if got := names(t, dir); len(got) != 1 || got[0] != "theirs" {
 		t.Errorf("the directory holds %v, want the file of the other one alone", got)
+	}
+}
+
+// TestMarkOfAnUnfinishedCopy: the directory is marked from the claim to the end of the copy, a
+// mark alone does not keep the next one out, and it stays while a file of somebody else does.
+func TestMarkOfAnUnfinishedCopy(t *testing.T) {
+	testfw.Begin(t)
+	root := t.TempDir()
+	source, dir := filepath.Join(root, "source"), filepath.Join(root, "d")
+	pages := filepath.Join(dir, pagefile.PagesDir)
+	d, err := claim(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, dir); !slices.Contains(got, pagefile.CopyDir) {
+		t.Errorf("the claimed directory holds %v, want the mark", got)
+	}
+	if err := errors.Join(os.Mkdir(pages, 0o700), os.WriteFile(filepath.Join(pages, "theirs"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Discard(); err == nil {
+		t.Error("Discard does not say that a file stays")
+	}
+	d.Release()
+	if got := names(t, dir); !slices.Contains(got, pagefile.CopyDir) {
+		t.Errorf("the directory holds %v: without the mark it looks like a damaged store", got)
+	}
+	if _, err := claim(dir, source); !errors.Is(err, claimdir.ErrTarget) {
+		t.Errorf("Claim of a directory with a file of somebody else = %v, want ErrTarget", err)
+	}
+	if err := os.RemoveAll(pages); err != nil {
+		t.Fatal(err)
+	}
+	if d, err = claim(dir, source); err != nil {
+		t.Fatalf("Claim of a directory that holds the mark alone: %v", err)
+	}
+	d.Finish()
+	d.Release()
+	if got := names(t, dir); slices.Contains(got, pagefile.CopyDir) {
+		t.Errorf("after the copy the directory holds %v", got)
 	}
 }
 

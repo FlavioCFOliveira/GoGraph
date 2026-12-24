@@ -288,8 +288,8 @@ On Windows, and in a build with `-race`, the memory goes with the address space.
 |---|---|
 | `store.ErrCorruption` | a page or record failed its checksum, a structural check or a decoder bound; fail-stop |
 | `store.ErrIOFailure` | a data-file read, write, fsync or extension failed (not a full device) |
-| `store.ErrDiskFull` | a data file could not grow; transient, nothing acknowledged was lost |
-| `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient |
+| `store.ErrDiskFull` | a data file could not grow, or no page could leave the page cache; transient, nothing acknowledged was lost. The store goes on by itself once there is space |
+| `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient. With `store.ErrDiskFull` when a full disk is the reason |
 | `store.ErrStoreUnavailable` | the store fail-stopped; every write returns it until the store is closed and opened again (§12) |
 | `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. The errors of the cursors of `Kernel()` match it too |
 | `store.ErrLegacyFormat`, `store.ErrUncommittedStore`, `store.ErrUncleanRecovery` | refused opens (§3) |
@@ -333,7 +333,7 @@ func backup(ctx context.Context, o *store.Opened[string, float64], dir string) (
 }
 ```
 
-The directory must be absent or empty, with a parent that exists, and outside the store. The backup is a store: every commit acknowledged before the call is in it, and those up to `info.End` in the log. Readers and writers do not wait. The backup reads every data file once and keeps the WAL written meanwhile from being removed: at 500 MB/s, 100 GB take 200 s, and 50 MB/s of WAL then hold 10 GB. `BackupOptions.MaxHeldBytes` limits that (default: the size of the data files, at least 1 GiB); above it the backup fails with `store.ErrBackupWALLimit`, so a slow destination cannot fill the disk of the store. `BackupOptions.BytesPerSec` limits the reading. A failed or cancelled backup removes what it created and nothing else. `Close` cancels a running backup and waits for it within its own limit.
+The directory must be absent or empty, with a parent that exists, and outside the store. The backup is a store: every commit acknowledged before the call is in it, and those up to `info.End` in the log. Readers and writers do not wait. The backup reads every data file once and keeps the WAL written meanwhile from being removed: at 500 MB/s, 100 GB take 200 s, and 50 MB/s of WAL then hold 10 GB. `BackupOptions.MaxHeldBytes` limits that (default: the size of the data files, at least 1 GiB); above it the backup fails with `store.ErrBackupWALLimit`, so a slow destination cannot fill the disk of the store. `BackupOptions.BytesPerSec` limits the reading. A failed or cancelled backup removes what it created and nothing else. One that a crash cuts leaves an unfinished copy: an open refuses it with `store.ErrUncommittedStore` and says so. Remove the directory and make the backup again; a directory that holds only the mark `.unfinished-copy` can be used as it is. `Close` cancels a running backup and waits for it within its own limit.
 
 A backup opened where it was written changes. Copy it into an empty directory and open the copy; its first open reads every page, which also checks the medium.
 

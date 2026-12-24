@@ -85,10 +85,16 @@ var ErrUncommittedStore = errors.New("store: the directory holds paged data file
 type UncommittedStoreError struct {
 	// Dir is the directory that was refused.
 	Dir string
+	// Copy reports that the directory holds a backup, or the copy a repair makes, that was
+	// not finished. The store it was made from is not concerned.
+	Copy bool
 }
 
 // Error implements error.
 func (e *UncommittedStoreError) Error() string {
+	if e.Copy {
+		return fmt.Sprintf("store: open %q: the directory holds a backup or a repaired copy that was not finished; remove the directory and make the copy again", e.Dir)
+	}
 	return fmt.Sprintf("store: open %q: %v; remove the directory and create the store again", e.Dir, ErrUncommittedStore)
 }
 
@@ -140,6 +146,8 @@ const (
 	// formatLostControl: a store whose creation was committed, without its
 	// control file.
 	formatLostControl
+	// formatUnfinishedCopy: a backup or a repair that was cut before its commit.
+	formatUnfinishedCopy
 )
 
 // inspectFormatWith classifies dir, reading through p, without writing anything.
@@ -163,6 +171,14 @@ func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, 
 		default:
 			return formatPaged, ctl.Version, nil
 		}
+	}
+	// A backup or a repair writes its control file last, too, and marks the directory first.
+	copying, err := p.dataExists(filepath.Join(dir, pagefile.CopyDir))
+	if err != nil {
+		return 0, 0, err
+	}
+	if copying {
+		return formatUnfinishedCopy, 0, nil
 	}
 	// A creation keeps its control file in the staging directory until its last step,
 	// the rename that commits it, and the segments are published just before.
@@ -280,6 +296,8 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //   - data files, or the bulk builder's staging directory, without a
 //     control file: refused with an [*UncommittedStoreError] (a creation that
 //     never committed; never repaired);
+//   - an unfinished backup or repaired copy: refused with an
+//     [*UncommittedStoreError] whose Copy is set;
 //   - control version 4 without pages/, or pages/ or wal.d/ of a committed
 //     store without the control file: refused as corruption ([ErrCorruption]);
 //   - nothing: a new, empty store is created by the bulk builder
@@ -364,6 +382,8 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		return nil, &LegacyFormatError{Dir: dir, ControlVersion: version}
 	case formatUncommitted:
 		return nil, &UncommittedStoreError{Dir: dir}
+	case formatUnfinishedCopy:
+		return nil, &UncommittedStoreError{Dir: dir, Copy: true}
 	case formatLostControl:
 		return nil, errLostControl(dir, probeOf(&po))
 	case formatLostData:

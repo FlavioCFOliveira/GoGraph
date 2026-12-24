@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // Store-directory names of docs/storage-format-v1.md §3.1–§3.2.
@@ -23,6 +25,9 @@ const (
 	// the creation commits. Without a WAL control file beside it, it marks a creation that
 	// never did (§3.2, §3.3).
 	StagingDir = ".bulk-build"
+	// CopyDir is an empty directory that marks a store that a backup or a repair is still
+	// writing. Without a WAL control file beside it the copy was never finished.
+	CopyDir = ".unfinished-copy"
 )
 
 // FileKinds lists the six data-file kinds in §3.1 order. It is a fresh array
@@ -327,16 +332,24 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 	return d, nil
 }
 
-// RemoveLeftover removes the PagesTmpDir and the StagingDir that a creation may have left
-// when it was cut behind its commit. The caller has made the WAL control file durable: a
+// metricLeftoverFailures counts the marks of a creation or of a copy that an open could not
+// remove from a committed store.
+const metricLeftoverFailures = "pagefile.leftover.remove_failures"
+
+// RemoveLeftover removes the PagesTmpDir and the StagingDir that a creation, and the CopyDir
+// that a backup, may have left when it was cut behind its commit. The caller has made the WAL control file durable: a
 // store that loses that file later must not look like a creation that never committed.
 func (d *DataFiles) RemoveLeftover() error {
 	if err := removeDataDir(d.fsys, filepath.Join(d.store, PagesTmpDir)); err != nil {
 		return fmt.Errorf("pagefile: open: remove leftover %s: %w", PagesTmpDir, err)
 	}
 	if dirs, ok := d.fsys.(DirFS); ok {
-		if err := dirs.RemoveAll(filepath.Join(d.store, StagingDir)); err != nil {
-			return fmt.Errorf("pagefile: open: remove leftover %s: %w", StagingDir, err)
+		for _, name := range [2]string{StagingDir, CopyDir} {
+			// It holds nothing the store needs, so one that stays does not keep the store shut:
+			// the next open tries again.
+			if err := dirs.RemoveAll(filepath.Join(d.store, name)); err != nil {
+				metrics.IncCounter(metricLeftoverFailures, 1)
+			}
 		}
 	}
 	return nil

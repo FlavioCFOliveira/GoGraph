@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -37,7 +38,8 @@ import (
 // background evictor and write-back made no progress (storage format
 // §17; Bolt Neo.TransientError.Request.ResourceExhaustion, task 3393). It is
 // transient: the caller may retry once pins are released or dirty pages are
-// written back.
+// written back. When pages cannot be written because the device is full, the error
+// also wraps that of the last write (pagefile.ErrDiskFull, rmp #4045).
 var ErrCacheExhausted = errors.New("pagecache: no frame available; every frame is pinned, latched or dirty")
 
 const (
@@ -298,6 +300,7 @@ type Evictor struct {
 	queued   []atomic.Uint64
 	queue    chan uint32 // bounded write-back queue
 	progress progress
+	pause    writePause // of the write-back on a full device
 
 	stats evictorCounters
 
@@ -465,9 +468,12 @@ func (e *Evictor) Close() {
 // progress. It gives up when a pass begun after it started to wait found no
 // frame to evict or write back, or after maxIdleRounds wake-ups in a row
 // without progress; while frames are written back it keeps waiting, since each
-// frame it loses serves another fault. It fails with ctx's error, [ErrClosed]
+// frame it loses serves another fault. While the device has no space for the dirty
+// pages it gives up after two of their writes in a row have failed since it came,
+// at most about two times writePauseMax. It fails with ctx's error, [ErrClosed]
 // after Close, the Pager's fail-stop error when the Pager has failed, or an
-// error wrapping [ErrCacheExhausted].
+// error wrapping [ErrCacheExhausted], and with it the error of the device when
+// that is why no frame is free.
 func (e *Evictor) AcquireFree(ctx context.Context) (uint32, error) {
 	if e.closed.Load() {
 		return UnmappedFrame, ErrClosed
@@ -482,6 +488,7 @@ func (e *Evictor) AcquireFree(ctx context.Context) (uint32, error) {
 	}
 	if e.started.Load() {
 		done := e.completed()
+		seen := e.pause.attempts.Load()
 		for round, idle := 0, 0; idle < maxIdleRounds; round++ {
 			f, ok, err := e.awaitProgress(ctx, round)
 			if ok || err != nil {
@@ -489,6 +496,9 @@ func (e *Evictor) AcquireFree(ctx context.Context) (uint32, error) {
 			}
 			if f, ok, err := e.sweep(ctx, e.n); ok || err != nil {
 				return f, err
+			}
+			if e.pause.failedSince(seen) != nil {
+				break
 			}
 			idle++
 			if now := e.completed(); now != done {
@@ -500,7 +510,16 @@ func (e *Evictor) AcquireFree(ctx context.Context) (uint32, error) {
 		}
 	}
 	e.stats.exhausted.Add(1)
-	return UnmappedFrame, fmt.Errorf("%w (%d frames)", ErrCacheExhausted, e.n)
+	return UnmappedFrame, e.exhaustedErr()
+}
+
+// exhaustedErr returns the error of a fault that finds no frame, with the cause when the
+// dirty pages cannot be written for lack of space.
+func (e *Evictor) exhaustedErr() error {
+	if cause := e.pause.cause(); cause != nil {
+		return fmt.Errorf("%w (%d frames): no space to write the dirty ones: %w", ErrCacheExhausted, e.n, cause)
+	}
+	return fmt.Errorf("%w (%d frames)", ErrCacheExhausted, e.n)
 }
 
 // completed counts the frames written back or evicted in the background: the
@@ -528,14 +547,18 @@ func (e *Evictor) awaitProgress(ctx context.Context, round int) (uint32, bool, e
 		if err := e.pager.Err(); err != nil {
 			return UnmappedFrame, false, err
 		}
-		return UnmappedFrame, false, fmt.Errorf("%w (%d frames)", ErrCacheExhausted, e.n)
+		return UnmappedFrame, false, e.exhaustedErr()
 	}
 	e.wakeEvictor()
 	select {
 	case <-ch:
 		return UnmappedFrame, false, nil
 	case <-ctx.Done():
-		return UnmappedFrame, false, ctx.Err()
+		err := ctx.Err()
+		if cause := e.pause.cause(); cause != nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w while no page frame is free: no space to write the dirty ones: %w", err, cause)
+		}
+		return UnmappedFrame, false, err
 	case <-e.done:
 		return UnmappedFrame, false, ErrClosed
 	}
@@ -777,19 +800,25 @@ func (e *Evictor) sweep(ctx context.Context, limit uint64) (uint32, bool, error)
 }
 
 // run is the background evictor goroutine: it parks until woken (level
-// signal) and then runs one pass.
+// signal) and then runs one pass. A pass that leaves dirty frames alone because
+// the write-back pauses is repeated when the pause ends.
 func (e *Evictor) run(ctx context.Context) {
 	defer e.wg.Done()
 	e.stats.goroutines.Add(1)
 	defer e.stats.goroutines.Add(-1)
+	var paused <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-e.wake:
+		case <-paused:
 		}
 		e.wanted.Store(false)
-		e.pass(ctx)
+		paused = nil
+		if e.pass(ctx) {
+			paused = time.After(e.pause.remaining())
+		}
 	}
 }
 
@@ -797,14 +826,17 @@ func (e *Evictor) run(ctx context.Context) {
 // plus refillGap, task 3581), evictorLaps laps were examined, or the
 // write-back queue is full. Clean victims go to the
 // free list; dirty victims to the write-back queue. It ends by publishing
-// whether it stalled and signalling waiting faulters.
-func (e *Evictor) pass(ctx context.Context) {
+// whether it stalled and signalling waiting faulters. While the write-back
+// pauses it queues nothing; held reports that it left dirty frames for that
+// reason and that frames are still wanted.
+func (e *Evictor) pass(ctx context.Context) (held bool) {
 	e.stats.passes.Add(1)
 	freed := false
+	paused := e.pause.remaining() > 0
 	limit := evictorLaps * e.n
 	for examined := uint64(0); examined < limit && e.free.len() < e.highWater; examined += e.batch {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		start := e.tick()
 		full := false
@@ -820,7 +852,9 @@ func (e *Evictor) pass(ctx context.Context) {
 				e.free.push(f, f)
 				batchFreed++
 			case sweepDirty:
-				if !full && !e.schedule(f) {
+				if paused {
+					held = true
+				} else if !full && !e.schedule(f) {
 					full = true
 				}
 			}
@@ -836,7 +870,12 @@ func (e *Evictor) pass(ctx context.Context) {
 		}
 	}
 	inflight := e.inflight.Load()
-	e.stalled.Store(!freed && inflight <= 0 && e.free.len() == 0)
+	held = held && e.free.len() < e.highWater
+	e.stalled.Store(!freed && !held && inflight <= 0 && e.free.len() == 0)
+	if !freed && held {
+		// The write after the pause signals its outcome: that is what a waiter waits for.
+		return true
+	}
 	if !freed && inflight > 0 {
 		// Nothing to report yet: the write-backs in flight signal as they
 		// complete. A signal now would only spend one of a waiter's idle
@@ -844,9 +883,10 @@ func (e *Evictor) pass(ctx context.Context) {
 		// a fault with ErrCacheExhausted while its frames are being written
 		// back. A waiter registered before this pass also receives every
 		// completion signal, so it cannot miss the progress.
-		return
+		return held
 	}
 	e.signalProgress()
+	return held
 }
 
 // schedule queues dirty frame f for write-back unless it is already queued. It
@@ -913,8 +953,9 @@ func (e *Evictor) writeBackContained(ctx context.Context, f uint32) (ok bool) {
 // writeBack writes dirty frame f as [Pager.WriteBack] does (WAL before data, no
 // latch across I/O), then detaches it if it is still clean, unpinned and
 // unused, and wakes the evictor while the free list is below the reserve. A
-// failed write leaves the frame dirty: ENOSPC is counted and retried on a later
-// lap; any other failure has fail-stopped the Pager, which AcquireFree then
+// failed write leaves the frame dirty: ENOSPC is counted and retried after a pause
+// ([writePause]), which also leaves the frames already queued to a later lap; any
+// other failure has fail-stopped the Pager, which AcquireFree then
 // reports.
 //
 // A frame latched since it was queued is left dirty for a later lap. A worker
@@ -922,7 +963,15 @@ func (e *Evictor) writeBackContained(ctx context.Context, f uint32) (ok bool) {
 // with every worker behind such a holder no write-back would complete and no
 // fault would ever be woken (rmp #3905).
 func (e *Evictor) writeBack(ctx context.Context, f uint32) {
+	n, ok := e.pause.begin()
+	if !ok {
+		// Neither progress nor a failure: whoever writes, or the pass after the pause, tells.
+		e.queued[f>>6].And(^(uint64(1) << (f & 63)))
+		e.inflight.Add(-1)
+		return
+	}
 	err := e.pager.writeBack(ctx, f, false)
+	e.pause.end(n, err)
 	e.queued[f>>6].And(^(uint64(1) << (f & 63)))
 	switch {
 	case errors.Is(err, errLatchBusy):

@@ -207,6 +207,7 @@ func (b *backupRun) run(ctx context.Context) (info BackupInfo, err error) {
 	if err := c.WAL.CopyTo(ctx, b.wal, ctl, lineage, end, opts.Wait, nil); err != nil {
 		return info, err
 	}
+	target.Finish()
 	return BackupInfo{
 		StoreID: ctl.StoreID, Lineage: lineage, CheckpointSeq: ctl.CheckpointSeq,
 		RedoPos: ctl.CheckpointRedoPos, End: uint64(end), MaxCommitTS: maxTS, Bytes: b.bytes,
