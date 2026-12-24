@@ -172,7 +172,8 @@ of some 60 to 100 µs. A statement of 1,717 bytes took 6.5 s of processor time.
 * **A statement is refused when it reads more than 1,200 tokens ahead, and one more for each 8
   tokens it has, more than 4 brackets below the start of their prediction**
   (`maxDeepAhead`, `cypher/parser/prediction.go`). The share lets many nested expressions
-  stand side by side: those tried need at most 7 %. The count depends on
+  stand side by side. Spaces, comments, `EXPLAIN` or `PROFILE` and the `$` of a parameter are
+  not counted, so every entry of the engine accepts the same statements. The count depends on
   the text alone: a prediction reads the same tokens whether or not the tables know their
   states. Tokens are counted, not states, for that reason.
 
@@ -183,6 +184,9 @@ of some 60 to 100 µs. A statement of 1,717 bytes took 6.5 s of processor time.
 | Benchmarks, examples and commands | 580 | 580 | 0 | 0 |
 | Generated, valid (`cyphergen`, Full) | 20,000 | 19,945 | 24 | 56 |
 | Generated, extreme (Adversarial) | 1,000 | 909 | 146 | 146 |
+
+The most a generated statement needed in later runs is 773 of 1,267, for 1,879 bytes of nested
+expressions.
 
 Among 1,141 accepted statements of up to 1 KB with random nestings, the slowest took 0.24 s of
 processor time with new tables, and 0.26 s among those refused. A longer text can take more,

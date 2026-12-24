@@ -181,14 +181,32 @@ func (c *predictions) warm(t *predictionTables) {
 // does not count, however long it is.
 const (
 	freeAheadLevels = 4
-	// maxDeepAhead is more than 20 times what the statements of the TCK, of the documentation,
-	// of the benchmarks and of the generator of the tests need at most
+	// maxDeepAhead is more than 30 times what the statements of the TCK, of the documentation
+	// and of the benchmarks need at most. A generated one of 1.9 KB needed 773
 	// (docs/design-statement-limits.md).
 	maxDeepAhead = 1200
 	// deepAheadShare gives a long statement one token more for each of these it has, so
 	// that many expressions side by side are not refused for their number.
 	deepAheadShare = 8
 )
+
+// countedTokens returns the number of tokens of stream that raise the limit: those the
+// grammar reads, but for an EXPLAIN or PROFILE before the statement and the `$` of a
+// parameter. So a statement is accepted or refused alike in every entry of the engine:
+// with a plan prefix or without, with its literals or with the parameters
+// [StripLiterals] puts in their place, whatever its spaces and comments.
+func countedTokens(stream *antlr.CommonTokenStream) int {
+	n := 0
+	for _, tok := range stream.GetAllTokens() {
+		kind := tok.GetTokenType()
+		if tok.GetChannel() != antlr.TokenDefaultChannel || kind == gen.CypherLexerDOLLAR ||
+			n == 0 && (kind == gen.CypherLexerEXPLAIN || kind == gen.CypherLexerPROFILE) {
+			continue
+		}
+		n++
+	}
+	return n
+}
 
 // bracketLevels returns the number of brackets, and of CASE, open at each token of stream,
 // or nil when there are never more than freeAheadLevels.
@@ -248,7 +266,7 @@ func (c *predictions) newParser(ctx context.Context, stream *antlr.CommonTokenSt
 	s := &predictStream{
 		CommonTokenStream: stream, ctx: ctx, shared: c, mode: mode,
 		levels: bracketLevels(stream), from: stream.Index(),
-		most: maxDeepAhead + len(stream.GetAllTokens())/deepAheadShare,
+		most: maxDeepAhead + countedTokens(stream)/deepAheadShare,
 	}
 	s.parser = gen.NewCypherParser(s)
 	s.adopt(c.current.Load())
@@ -290,7 +308,8 @@ func (s *predictStream) done() {
 // the current token.
 func (s *predictStream) Consume() {
 	s.check()
-	if len(s.levels) > 0 && int(s.levels[s.Index()]) > int(s.levels[s.from])+freeAheadLevels {
+	if len(s.levels) > 0 && int(s.levels[s.Index()]) > int(s.levels[s.from])+freeAheadLevels &&
+		s.LA(1) != gen.CypherLexerDOLLAR { // see countedTokens
 		s.ahead++
 		if s.ahead > s.most {
 			panic(parseAbort{err: tooComplex("nested brackets too complex: more than " + itoa(s.most) +

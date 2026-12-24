@@ -1681,7 +1681,8 @@ A `[`, a `(` or a `{` whose meaning only its end decides makes the parser read a
 brackets inside one another are read again at each level, so the tokens it reads ahead bound
 the time of a parse. A list comprehension inside another, `[x IN [x IN [x IN …]]]`, is
 refused from about 28 levels on. Plain lists, maps and parentheses nest to 256, and the length
-of a list or a pattern does not count.
+of a list or a pattern does not count. Spaces, comments, `EXPLAIN`, `PROFILE` and the `$` of
+a parameter are not tokens here.
 The measurements behind the numbers are in [design-statement-limits.md](design-statement-limits.md).
 
 ### Regular expressions

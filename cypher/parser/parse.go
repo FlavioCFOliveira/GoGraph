@@ -574,7 +574,16 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	tree, err := acceptTokens(ctx, stream)
+	if errors.Is(err, errParserBailed) {
+		return nil, stream, err
+	}
+	return tree, nil, err
+}
 
+// acceptTokens is the first stage over a filled stream without lexical errors: it returns
+// the tree, [errParserBailed], an error that wraps [ErrTooComplex], or ctx.Err().
+func acceptTokens(ctx context.Context, stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
 	// Prediction without the rules around a decision (SLL) is what the tables remember. It
 	// gives the tree full prediction (LL) gives, or an error, which sends the statement to
 	// the second stage and its full prediction.
@@ -597,15 +606,15 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 	tree, panicErr := recoverParseScript(p)
 	reads.done()
 	if ctxErr := ctx.Err(); ctxErr != nil && (panicErr == nil || errors.Is(panicErr, ctxErr)) {
-		return nil, nil, ctxErr
+		return nil, ctxErr
 	}
 	if errors.Is(panicErr, ErrTooComplex) {
-		return nil, nil, panicErr
+		return nil, panicErr
 	}
 	if panicErr != nil || handler.bailed {
-		return nil, stream, errParserBailed
+		return nil, errParserBailed
 	}
-	return tree, nil, nil
+	return tree, nil
 }
 
 // parseDiagnostic is the SECOND stage: the parse exactly as it stood before
@@ -883,14 +892,6 @@ func ParseStrict(query string) (ast.Query, []error) {
 	parseErrListener := &errorListener{}
 	stream := antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
 
-	// ParseStrict keeps the DefaultErrorStrategy unconditionally, and does NOT
-	// use the two-stage path [ParseStatement] takes. Its contract is the FULL
-	// error set: a bailing first stage stops at the first diagnostic, so every
-	// input with more than one error would have to be parsed twice to satisfy
-	// it, and every input with none is already served by [ParseStatement]. The
-	// bail would therefore cost on the multi-error path and save on no path
-	// this function is called for — it is tooling, not the execution path.
-	//
 	// See [Parse] for why the stream is filled before parsing. ParseStrict
 	// reports the full error set, so parsing continues after an ERRCHAR has
 	// been recorded rather than short-circuiting on the first one.
@@ -900,16 +901,25 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
-	p, reads := newParser(context.Background(), stream, antlr.PredictionModeLL)
-	limitPrediction(p, stream)
-	p.RemoveErrorListeners()
-	p.AddErrorListener(parseErrListener)
-	p.BuildParseTrees = true
-
-	tree, panicErr := recoverParseScript(p)
-	reads.done()
-	if panicErr != nil {
-		return nil, []error{panicErr}
+	// The first stage is that of [ParseStatement], so that both accept the same
+	// statements: full prediction reads more tokens ahead, and would refuse some of them
+	// as too complex. What it does not accept is read again for the full set of errors.
+	tree, err := gen.IScriptContext(nil), errParserBailed
+	if len(lexErrListener.errs) == 0 {
+		tree, err = acceptTokens(context.Background(), stream)
+	}
+	if errors.Is(err, errParserBailed) {
+		stream.Seek(0)
+		p, reads := newParser(context.Background(), stream, antlr.PredictionModeLL)
+		limitPrediction(p, stream)
+		p.RemoveErrorListeners()
+		p.AddErrorListener(parseErrListener)
+		p.BuildParseTrees = true
+		tree, err = recoverParseScript(p)
+		reads.done()
+	}
+	if err != nil {
+		return nil, []error{err}
 	}
 
 	// Collect all errors: lex errors first, then parse errors. Each listener
@@ -953,8 +963,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return q, nil
 	}
 
-	err := &ParseError{Message: "visitor produced no AST node"}
-	return nil, []error{err}
+	return nil, []error{&ParseError{Message: "visitor produced no AST node"}}
 }
 
 // AsParseErrors returns all [*ParseError] values from an error slice produced

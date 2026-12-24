@@ -303,7 +303,8 @@ deprecated before.
 - The processor time of parsing one statement is bounded. Nested comprehensions and patterns took time with
   the cube of their depth: 6.5 s for 1,717 bytes. A statement whose brackets make the parser read more than 1,200 tokens
   ahead (and one more for each 8 of its own), such as 29 comprehensions around one another, is now refused with
-  `cypher.ErrStatementTooComplex`; the TCK needs at most 36 (rmp #4043).
+  `cypher.ErrStatementTooComplex`; the TCK needs at most 36. Spaces, comments, `EXPLAIN`, `PROFILE` and the `$` of a
+  parameter do not count, and `parser.ParseStrict` accepts what `parser.Parse` accepts (rmp #4043).
 - A statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
   took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
   it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took
