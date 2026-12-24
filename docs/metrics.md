@@ -439,6 +439,14 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | `undo.rollback.failures` | counter | Rollback jobs that failed; each fail-stops the undo store, and the transaction stays ABORTING for the next open to roll back. |
 | `undo.rollback.panics` | counter | A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
 
+### `store/index`
+
+Source: `store/index/undone.go`.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full (rmp #3972). Such an entry may stay in the index; every reader rejects it. |
+
 ### `store/pagecache`
 
 Source: `store/pagecache/stats.go`, `store/pagecache/fpi.go` (tasks 3407,

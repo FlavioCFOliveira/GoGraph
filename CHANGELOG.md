@@ -123,6 +123,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An index entry no longer stays for good after a write that failed or was cut off by a crash. It did when
+  the write gave a node or relationship a label, value or deleted key back whose old index entry was still
+  there, stopped before its own index records, and purge ran meanwhile. Queries were not affected: they
+  check every entry. The rollback of a large transaction that changed existing nodes takes about a fifth
+  longer, and about 70 % longer when single statements also gave them values stored in a chain. Entries
+  already left in an existing store stay (rmp #3972).
 - A crash or a stop after an I/O error no longer leaves space of a long property value unused for good. It
   did when the transaction was interrupted right after it took a page or a run for the value, and that was
   the first change of its undo page after a checkpoint: recovery missed the allocation and did not undo it.

@@ -261,9 +261,10 @@ func TestRecheckBoundIgnoresUnpublishedReaderSlot(t *testing.T) {
 	})
 	awaitPurged(t, g, c.Clock.ReadTS())
 	rechecks, reads := index.RecheckStatsForTest(c.Indexes)
-	// A busy page latch ends the pass, and the next one repeats the re-check.
-	if n, busy := rechecks-rechecks0, c.Purger.Stats().Busy-busy0; n < 1 || n > 1+busy {
-		t.Fatalf("re-checks run = %d with %d busy passes, want 1 and at most one more for each", n, busy)
+	// One re-check for the record of the re-add and one for that of its rollback
+	// (rmp #3972). A busy page latch ends the pass, and the next one repeats it.
+	if n, busy := rechecks-rechecks0, c.Purger.Stats().Busy-busy0; n < 1 || n > 2+busy {
+		t.Fatalf("re-checks run = %d with %d busy passes, want 1 or 2 and at most one more for each", n, busy)
 	}
 	if reads-reads0 != 0 {
 		t.Fatalf("re-check read %d undo records below a version every reader sees", reads-reads0)

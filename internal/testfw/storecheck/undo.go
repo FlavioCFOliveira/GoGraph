@@ -36,6 +36,9 @@ type streamInfo struct {
 	off   int
 	// recs are the stream's live records in append order.
 	recs []undoRec
+	// purged reports that purge freed pages past the head (D646): it has finished
+	// the transaction whose records precede the first TXHDR in recs.
+	purged bool
 }
 
 // checkUndo checks the stream directory (§13.2) and walks every non-empty
@@ -136,7 +139,7 @@ func (c *checker) walkStream(st int, info *streamInfo) {
 		case step > 0 && (pi.Seq != prevSeq+1 || pi.Prev != prev):
 			c.addPage(KindUndo, k, pg, 32, "%s: sequence %d prev %d, want %d and %d", name, pi.Seq, pi.Prev, prevSeq+1, prev)
 		case step == 0 && pi.Seq > e.HeadPageSeq:
-			deferred = true // D646: the head's page is free; every walked page is live
+			deferred, info.purged = true, true // D646: the head's page is free; every walked page is live
 		}
 		liveFrom, headOff := pageSize, -1 // no live record; no head
 		switch {

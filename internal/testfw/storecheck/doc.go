@@ -69,7 +69,8 @@
 //
 // Purge need not have run: a level-3 candidate entry (token-index bit,
 // property-index entry) is legal while a version reachable through the live
-// undo history justifies it, and a record whose head stamp belongs to a loser
+// undo history justifies it or a no-flip record there still orders purge to check
+// it again (§13.3, recheck.go states the limit), and a record whose head stamp belongs to a loser
 // of the end of the log is read at its committed predecessor. An undo
 // pointer is followed only to an UPDATE of the same target written by the
 // transaction that wrote the version, as purge frees undo pages and the

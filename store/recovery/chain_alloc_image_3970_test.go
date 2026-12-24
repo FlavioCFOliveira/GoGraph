@@ -110,7 +110,7 @@ func TestCrashAfterChainAllocationFreesIt(t *testing.T) {
 }
 
 // checkRecovered3970 opens the crash image img, lets the rollback of the open
-// transaction end, and checks every page and run of the closed store.
+// transaction and its purge end, and checks the closed store.
 func checkRecovered3970(t *testing.T, img string, n int) {
 	t.Helper()
 	ctx := t.Context()
@@ -119,6 +119,13 @@ func checkRecovered3970(t *testing.T, img string, n int) {
 	for deadline := time.Now().Add(30 * time.Second); c.Status.Stats().StreamsHeld > 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("stop %d: the rollback after the crash did not end: %+v", n, c.Rollback.Stats())
+		}
+	}
+	first := c.Purger.Stats().Passes
+	for deadline := time.Now().Add(30 * time.Second); c.Purger.Stats().History > 0 || c.Purger.Stats().Passes < first+3; time.Sleep(time.Millisecond) {
+		c.Purger.Notify()
+		if time.Now().After(deadline) {
+			t.Fatalf("stop %d: purge after the crash did not end: %+v", n, c.Purger.Stats())
 		}
 	}
 	closePaged(t, r)

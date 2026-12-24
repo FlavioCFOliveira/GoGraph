@@ -67,6 +67,8 @@ type crossref struct {
 	refPages map[uint64]struct{}
 	liveRec  map[undo.Ptr]undoRec
 	txCommit map[uint64]uint64
+	// rechecks are the index entries purge has still to check again (recheck.go).
+	rechecks map[recheck]struct{}
 	// denseLive holds each node's live dense entries.
 	denseLive map[uint64][]record.DenseEntry
 }
@@ -102,7 +104,7 @@ func (c *checker) level3() error {
 		}
 	}
 	steps := []func() error{
-		c.loadTokens, c.loadSchema, c.loadNodes, c.loadRels, c.loadDense,
+		c.loadRechecks, c.loadTokens, c.loadSchema, c.loadNodes, c.loadRels, c.loadDense,
 		c.checkAdjacency, c.checkUserKeys, c.checkTokenIndexes, c.checkPropertyIndexes,
 		c.checkConstraints, c.checkCounts, c.checkStats, c.checkFreeIDs, c.checkMVCC,
 		c.checkOutOfLine,

@@ -42,6 +42,22 @@ type IndexRestorer interface {
 	UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger) (bool, error)
 }
 
+// UndoneIndexer is told of the rollback of a node or relationship version before
+// the version is replaced (store/index *Indexes implements it): it logs what purge
+// needs to remove the index entries that only the undone version justified
+// (rmp #3972). It is called holding no latch and before the step takes its WAL
+// credits; it must be repeatable, since a step that fails runs again.
+//
+// Implementations are safe for concurrent use by any number of goroutines.
+type UndoneIndexer interface {
+	LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error
+	// LogUndoneChain is told the same before the rollback of the CHAINALLOC record
+	// rec. A write that changes a version of its own statement in place (sprint
+	// decision D570) allocates its chain after the UPDATE record of the version, so
+	// rollback frees the chain first, while the version still names it.
+	LogUndoneChain(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error
+}
+
 // RollbackRouter implements [undo.Restorer]: it routes each undo record of a
 // rollback to the store that owns its target — node and relationship records,
 // dense entries, schema records, user keys, overflow chains, and the indexes.
@@ -58,6 +74,7 @@ type RollbackRouter struct {
 	UserKeys *UserKeyStore
 	Chains   *ChainStore
 	Index    IndexRestorer
+	Undone   UndoneIndexer // optional
 }
 
 var _ undo.Restorer = (*RollbackRouter)(nil)
@@ -82,6 +99,11 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 		if r.Chains == nil {
 			return fmt.Errorf("%w: rollback of CHAINALLOC without a chain store", ErrInvalidConfig)
 		}
+		if r.Undone != nil {
+			if err := r.Undone.LogUndoneChain(ctx, rec, lg); err != nil {
+				return err
+			}
+		}
 		if err := lg.TakeCredits(ctx); err != nil {
 			return err
 		}
@@ -89,6 +111,11 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 	case undo.KindUpdate:
 	default:
 		return corrupt("rollback met an undo record kind it cannot undo")
+	}
+	if r.Undone != nil && (rec.TargetKind == undo.TargetNode || rec.TargetKind == undo.TargetRel) {
+		if err := r.Undone.LogUndone(ctx, rec, lg); err != nil {
+			return err
+		}
 	}
 	switch rec.TargetKind {
 	case undo.TargetNode:

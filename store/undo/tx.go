@@ -38,6 +38,7 @@ type Tx struct {
 	last     Ptr    // newest record (ATT lastUndoPtr)
 	bytes    int64  // undo bytes appended
 	writes   uint64 // changes logged (Writes)
+	undoNxt  Ptr    // the record its rollback undoes next; 0 before the rollback (CLRLogger.Tx)
 	reserved int    // bytes reserved by the last Reserve, consumed by Prepare
 	pinPage  uint64
 	pinFrame uint32
@@ -245,7 +246,7 @@ func (tx *Tx) ReserveHolding(ctx context.Context, n int, held *wal.Credits) erro
 	if n < FrameBytes || n > MaxRecordBytes {
 		return fmt.Errorf("%w: reservation of %d bytes", ErrInvalidRecord, n)
 	}
-	if tx.bytes+int64(n) > tx.s.maxTxBytes {
+	if tx.bytes+int64(n) > tx.s.maxTxBytes && tx.undoNxt.IsNull() {
 		return ErrTxUndoLimit
 	}
 	var yielded int64
@@ -280,9 +281,10 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 	if !tx.needsLink(n) {
 		return nil
 	}
-	if tx.s.overSpace() {
+	if tx.s.overSpace() && tx.undoNxt.IsNull() {
 		// An in-flight writer that needs a new undo page past the limit is
-		// refused; it rolls back, which needs no undo space (undo design §7).
+		// refused; it rolls back, which is not refused the little it needs
+		// ([CLRLogger.Tx]).
 		return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, tx.s.LiveUndoBytes(), tx.s.spaceLimit)
 	}
 	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
@@ -450,7 +452,7 @@ func (tx *Tx) prepare(ctx context.Context, n int, purge bool) (Ptr, error) {
 	if n > tx.reserved || st.tailPage == 0 || pagefile.PageSize-int(st.lower) < n {
 		return 0, fmt.Errorf("%w: record of %d bytes, %d reserved", ErrNotReserved, n, tx.reserved)
 	}
-	if tx.bytes+int64(n) > tx.s.maxTxBytes {
+	if tx.bytes+int64(n) > tx.s.maxTxBytes && tx.undoNxt.IsNull() {
 		return 0, ErrTxUndoLimit
 	}
 	f, err := tx.latchTail(ctx)
@@ -567,7 +569,11 @@ func (tx *Tx) LogApplied(c *wal.Credits, typ wal.RecordType, main []byte, data [
 	s.att.LockTx(tx.txid)
 	lsn, err := tx.logRecord(c, typ)
 	if err == nil {
-		err = s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(p.ptr), State: wal.ATTActive})
+		e := wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(p.ptr), State: wal.ATTActive}
+		if !tx.undoNxt.IsNull() {
+			e.UndoNxtPtr, e.State = uint64(tx.undoNxt), wal.ATTAborting
+		}
+		err = s.att.SetLocked(e)
 	}
 	s.att.UnlockTx(tx.txid)
 	if err != nil {
@@ -834,7 +840,7 @@ func (tx *Tx) Release() {
 	tx.changes = tx.changes[:0]
 	tx.prec = pagecache.PageRecord{}
 	tx.s, tx.st = nil, nil
-	tx.txid, tx.txHdr, tx.last, tx.bytes, tx.reserved = 0, 0, 0, 0, 0
+	tx.txid, tx.txHdr, tx.last, tx.undoNxt, tx.bytes, tx.reserved = 0, 0, 0, 0, 0, 0
 	tx.stream, tx.purgeWork, tx.committed = 0, false, false
 	s.txPool.Put(tx)
 }

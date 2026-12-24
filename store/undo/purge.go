@@ -592,8 +592,10 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 // [Purger.Close] or ctx's cancellation.
 //
 // Start must run at open, after recovery and before the first transaction
-// writes (format §15.7): the live page count it adds would otherwise double
-// count a page linked concurrently. It reads one directory entry per stream
+// writes and the rollback pool starts (format §15.7), since both link undo
+// pages: the live page count it adds would otherwise double count a page
+// linked concurrently, and a stream that grows while it is read looks corrupt.
+// Both are done when Start returns. It reads one directory entry per stream
 // and, for every non-empty stream, its head and tail page (not the head's
 // page when frees under a deferred advance passed it, D646) and, while purge
 // has pages left to free, its free-from page and that page's space-map page:

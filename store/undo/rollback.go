@@ -33,8 +33,11 @@ import (
 // Each step copies its undo record out ([Store.Read]) and holds no undo latch
 // while the restore latches data pages (3390 C5). The step's WAL credits are
 // taken holding no latch and no lock ([CreditTaker]) and returned after the
-// step, so nothing is held between steps. Rollback never allocates a page and
-// never writes undo, so it needs no undo space.
+// step, so nothing is held between steps. Rollback allocates no data
+// page. It writes undo only for index entries that purge must check again and
+// that the transaction left no record of (rmp #3972): those appends may link an
+// undo page, no undo limit refuses them, and on a full disk rollback goes on
+// without them.
 //
 // Cancellation (3390 C14): a runtime rollback runs synchronously on the
 // caller's context; when that context ends, or a step fails with an error that
@@ -204,7 +207,7 @@ func NewRollbackPool(cfg *RollbackConfig) (*RollbackPool, error) {
 // Start launches the background goroutines (labelled gograph=undo-rollback
 // and store=<Label>), which run queued rollbacks until [RollbackPool.Close] or
 // ctx's cancellation. Open calls it after recovery has queued its losers
-// ([RollbackPool.RecoverLoser]). It returns [ErrRollbackClosed] after Close and
+// ([RollbackPool.RecoverLoser]) and [Purger.Start] has returned. It returns [ErrRollbackClosed] after Close and
 // does nothing when already started.
 func (p *RollbackPool) Start(ctx context.Context) error {
 	p.lifeMu.Lock()
@@ -638,7 +641,7 @@ func (p *RollbackPool) walk(ctx context.Context, j *rollbackJob, b *rollbackBuff
 // target is no longer the version rec produced, which a restore reports as
 // corruption (rmp #3957).
 func (p *RollbackPool) step(ctx context.Context, j *rollbackJob, lg *CLRLogger, rec *Record, prev Ptr) error {
-	lg.begin(prev)
+	lg.begin(rec.Ptr, prev)
 	restored := false
 	defer func() {
 		logged := lg.end()

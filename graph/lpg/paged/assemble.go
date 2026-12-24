@@ -150,6 +150,9 @@ type Components struct {
 	admit *admission
 	// quiesceWait overrides DefaultCloseQuiesceWait; set only by tests.
 	quiesceWait time.Duration
+	// onStart, set by tests only, runs in Start after each background service
+	// has started, with the name of the service.
+	onStart func(service string)
 	// purgeActions is the record purger chain (index → user keys → dense →
 	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
@@ -693,7 +696,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	// no rollback before Start, which follows this assignment.
 	*c.router = record.RollbackRouter{
 		Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Schema: c.Schema,
-		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes,
+		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes, Undone: c.Indexes,
 	}
 	c.purgeActions = purge
 	return nil
@@ -969,9 +972,10 @@ func (c *Cache) Close(ctx context.Context) error {
 
 // Start loads the schema registries — every committed constraint
 // (index.Constraints.Load) and every committed property index
-// (index.Indexes.Register) — and starts the background services: rollback
-// pool (which then rolls back the losers recovery queued), page reclaimer,
-// purge, prefetcher (after the evictor, which runs since Assemble),
+// (index.Indexes.Register) — and starts the background services: page
+// reclaimer, purge, rollback pool (which then rolls back the losers recovery
+// queued; it may link undo pages, which purge must have counted before),
+// prefetcher (after the evictor, which runs since Assemble),
 // checkpointer and metrics publisher. It runs once, after the recovery
 // [Assemble] ran (format §15.7) and before the first transaction; ctx bounds
 // the schema reads only, the goroutines live until [Components.Close]. When
@@ -997,15 +1001,21 @@ func (c *Components) Start(ctx context.Context) error {
 		name  string
 		start func(context.Context) error
 	}{
-		{"rollback pool", c.Rollback.Start},
 		{"page reclaimer", c.Reclaimer.Start},
+		// Purge reads the undo streams and counts their pages before its Start
+		// returns. The rollback of a loser may link an undo page (rmp #3972), so
+		// the pool starts after that.
 		{"purge", c.Purger.Start},
+		{"rollback pool", c.Rollback.Start},
 		{"prefetcher", c.Prefetch.Start},
 		{"checkpointer", c.Checkpoint.Start},
 	}
 	for _, s := range steps {
 		if err := s.start(c.life); err != nil {
 			return fmt.Errorf("paged: start %s: %w", s.name, err)
+		}
+		if c.onStart != nil {
+			c.onStart(s.name)
 		}
 	}
 	if err := c.Publisher.Start(); err != nil {

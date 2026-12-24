@@ -49,6 +49,7 @@ type CreditTaker interface {
 // is not safe for concurrent use.
 type CLRLogger struct {
 	s       *Store
+	tx      *Tx
 	credits wal.Credits
 	main    []byte
 	one     [1]pagecache.PageChange
@@ -56,7 +57,6 @@ type CLRLogger struct {
 	log     pagecache.LogBuffer
 	txid    uint64
 	txHdr   Ptr
-	last    Ptr
 	undoNxt Ptr
 	taken   bool // credits taken for the current step
 	logged  bool // the current step's CLR is logged
@@ -65,11 +65,31 @@ type CLRLogger struct {
 
 // bind attaches l to the rollback of tx.
 func (l *CLRLogger) bind(tx *Tx) {
-	l.s, l.txid, l.txHdr, l.last = tx.s, tx.txid, tx.txHdr, tx.last
+	l.s, l.tx, l.txid, l.txHdr = tx.s, tx, tx.txid, tx.txHdr
 }
 
-// begin opens the step whose CLR names undoNxt.
-func (l *CLRLogger) begin(undoNxt Ptr) {
+// Tx returns the transaction being rolled back, for a restore that appends an
+// undo record before it changes anything: one that rollback ignores and that purge
+// of the transaction reads (store/index, rmp #3972). The caller holds no latch and
+// has not taken the credits of the step. The undo limits of a transaction and of
+// the store do not apply to such a record; a full disk still refuses the undo page
+// it may need. After a crash the record is either lost with the rest of the step or
+// passed over, and the step runs again.
+func (l *CLRLogger) Tx(ctx context.Context) (*Tx, error) {
+	if !l.active || l.taken {
+		return nil, fmt.Errorf("%w: undo append outside the start of a rollback step", ErrTxState)
+	}
+	if tx := l.tx; !tx.st.loaded { // a recovery loser: nothing has appended to its stream
+		if err := l.s.loadStream(ctx, tx.st, int(tx.stream)); err != nil {
+			return nil, err
+		}
+	}
+	return l.tx, nil
+}
+
+// begin opens the step that undoes the record at ptr and whose CLR names undoNxt.
+func (l *CLRLogger) begin(ptr, undoNxt Ptr) {
+	l.tx.undoNxt = ptr
 	l.undoNxt, l.taken, l.logged, l.active = undoNxt, false, false, true
 }
 
@@ -146,7 +166,7 @@ func (l *CLRLogger) LogChanges(changes []pagecache.PageChange) error {
 	_, err := s.logger.LogWith(&l.credits, &l.log, &l.prec)
 	if err == nil {
 		err = s.att.SetLocked(wal.ATTEntry{
-			TxID: l.txid, TxHdrPtr: uint64(l.txHdr), LastUndoPtr: uint64(l.last),
+			TxID: l.txid, TxHdrPtr: uint64(l.txHdr), LastUndoPtr: uint64(l.tx.last),
 			UndoNxtPtr: uint64(l.undoNxt), State: wal.ATTAborting,
 		})
 	}

@@ -214,6 +214,7 @@ type Indexes struct {
 	tokCursors  sync.Pool // *TokenCursor
 	propCursors sync.Pool // *PropCursor
 	lookups     sync.Pool // *lookup
+	undone      sync.Pool // *undoneLog
 }
 
 // New returns the indexes of the store cfg describes, opening LABEL_INDEX and

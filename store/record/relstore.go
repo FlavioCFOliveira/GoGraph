@@ -415,14 +415,15 @@ type relLayout struct {
 // coalescible reports whether the write w encoded over cur may rewrite cur in
 // place with no new undo record (sprint decision D570; the node store's
 // coalescible states the rule): cur is a live version w.Tx wrote with w.CID,
-// both versions are held in the slot (no run), cur names no overflow chain,
+// both versions are held in the slot (no run) and name no overflow chain (the
+// rollback of a new chain would free it before it undoes the version, rmp #3972),
 // and the plan reports no purge work and no delete.
 func relCoalescible(w *RelWrite, cur *RelRecord) (bool, error) {
 	h := cur.Slot.Header
 	switch {
 	case !cur.InUse(), h.Has(FlagDeleted), w.next.Flags&FlagDeleted != 0, w.next.UndoFlags != 0,
 		h.Stamp != w.Tx.TxID(), h.CID != w.CID, h.UndoPtr.IsNull(),
-		h.Flags&FlagHasDyn != 0, w.enc.inRun, !cur.PropsChain.Ptr.IsNull():
+		h.Flags&FlagHasDyn != 0, w.enc.inRun, !cur.PropsChain.Ptr.IsNull(), !w.next.PropsChain.Ptr.IsNull():
 		return false, nil
 	}
 	it := NewPropIter(cur.Props)

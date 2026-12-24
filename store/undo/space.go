@@ -45,8 +45,8 @@ import (
 //  3. a new first write ([Store.Begin]) waits a bounded time — the backoff of
 //     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs — and
 //     then fails with [ErrUndoSpace]; an in-flight writer that needs a new
-//     undo page fails with ErrUndoSpace at once and rolls back, which needs no
-//     undo space.
+//     undo page fails with ErrUndoSpace at once and rolls back, which no
+//     undo limit stops ([RollbackPool]).
 //
 // # Below the limit: writers wait for purge above the retention budget
 //

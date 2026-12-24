@@ -387,7 +387,7 @@ func (c *checker) checkTokenIndexes() error {
 				}
 				id := be.w1<<6 | uint64(b)
 				set[[2]uint64{tok, id}] = true
-				if !c.tokenBitJustified(tree, uint32(tok), id) {
+				if !c.tokenBitJustified(tree, uint32(tok), id) && !c.recheckPending(tree, tokenRecheck(uint32(tok), id)) {
 					c.addEntry(KindTokenIndex, be.e, "tree %d bit of token %d id %d set, but no version of the entity carries the token", tree, tok, id)
 				}
 			}
@@ -536,7 +536,7 @@ func (c *checker) checkPropertyIndexes() error {
 				continue
 			}
 			id := binary.BigEndian.Uint64(e.key[len(e.key)-8:])
-			if !c.indexEntryJustified(d, id, e.key) {
+			if !c.indexEntryJustified(d, id, e.key) && !c.recheckPending(d.TreeID, string(e.key)) {
 				c.addEntry(KindPropertyIndex, e, "index %q entry of entity %d is stale: no version of the entity holds its value", d.Name, id)
 			}
 		}
