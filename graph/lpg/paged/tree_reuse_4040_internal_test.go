@@ -596,6 +596,12 @@ func TestTreesWaitForARollback_4040(t *testing.T) {
 				g.c.Purger.Notify()
 				time.Sleep(100 * time.Microsecond)
 			}
+			// The pass that reached the drops counts the trees at its end: two passes later
+			// the number is there.
+			for pass := g.c.Purger.Stats().Passes; g.c.Purger.Stats().Passes < pass+2 && aborting(); {
+				g.c.Purger.Notify()
+				time.Sleep(100 * time.Microsecond)
+			}
 			waiting := g.c.schemaPurger.Stats().Waiting
 			switch {
 			case !aborting(): // a slow host: the release is still checked below

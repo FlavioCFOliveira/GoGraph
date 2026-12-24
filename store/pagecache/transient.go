@@ -20,6 +20,15 @@ func Transient(err error) bool {
 		errors.Is(err, ErrCacheExhausted) || errors.Is(err, memtrack.ErrPoolExhausted)
 }
 
+// Saturated reports whether err is a [Transient] error that says only that something is
+// used up: the space of the device, page frames or memory. It passes once there is room,
+// however long that takes, so a service that must finish its work does not count it as a
+// failed attempt.
+func Saturated(err error) bool {
+	return Transient(err) && (errors.Is(err, pagefile.ErrDiskFull) ||
+		errors.Is(err, ErrCacheExhausted) || errors.Is(err, memtrack.ErrPoolExhausted))
+}
+
 // The bounds of the wait of a background service between two attempts of a step that
 // fails with a [Transient] error.
 const (

@@ -51,7 +51,8 @@ type undoneLog struct {
 // When the disk is full and the record needs a new undo page, the rollback goes on
 // without it: the entry may then stay, as a candidate every reader rejects, and the
 // counter index.undone.unrecorded counts it. A lack of page frames is another matter, also
-// when a full disk causes it: it passes, and the caller repeats the rollback.
+// when a full disk causes it: it passes, and the caller repeats the rollback. So does the
+// end of ctx during a wait for a frame, whose error names the disk alone.
 func (x *Indexes) LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error {
 	if rec.Flags&(undo.FlagInserted|undo.FlagDelete) != 0 {
 		// Nothing but this transaction has written entries of a new id, and a
@@ -140,7 +141,7 @@ func (x *Indexes) logUndone(ctx context.Context, u *undoneLog, rec *undo.Record,
 		if !c.live {
 			continue
 		}
-		if err := x.logUndoneEntry(ctx, u, e, rec.TargetID, c, lg); errors.Is(err, pagefile.ErrDiskFull) && !errors.Is(err, pagecache.ErrCacheExhausted) {
+		if err := x.logUndoneEntry(ctx, u, e, rec.TargetID, c, lg); ctx.Err() == nil && errors.Is(err, pagefile.ErrDiskFull) && !errors.Is(err, pagecache.ErrCacheExhausted) {
 			metrics.IncCounter("index.undone.unrecorded", 1)
 		} else if err != nil {
 			return err

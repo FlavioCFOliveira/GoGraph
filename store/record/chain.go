@@ -337,11 +337,11 @@ func (s *ChainStore) writeHead(ctx, nc context.Context, sc *chainScratch, w *Cha
 		if sp.fresh {
 			var page uint64
 			page, err = s.alloc.Alloc(ctx, stream, func(a pagefile.Allocation) error {
-				// Make the space-map page resident while holding nothing
-				// (§15.1).
-				if _, err := s.pager.Fault(ctx, pagefile.FileKindProps, a.MapPage); err != nil {
+				pin, err := s.pinMap(ctx, a.MapPage)
+				if err != nil {
 					return err
 				}
+				defer s.unpinMap(pin)
 				sp.page, sp.mapPage, sp.first = a.Page, a.MapPage, 0
 				var lerr error
 				ref, lerr = s.writeHeadLatched(ctx, nc, sc, w, true)
@@ -446,10 +446,11 @@ func (s *ChainStore) writeHeadLatched(ctx, nc context.Context, sc *chainScratch,
 // it, mark it ALLOCATED in the space map, and log all three in one record.
 // nc is ctx without cancellation, used once the undo tail has changed.
 func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *ChainWrite, a pagefile.Allocation, next, total uint64, payload []byte) error {
-	// Make the space-map page resident while holding nothing (§15.1).
-	if _, err := s.pager.Fault(ctx, pagefile.FileKindProps, a.MapPage); err != nil {
+	pin, err := s.pinMap(ctx, a.MapPage)
+	if err != nil {
 		return err
 	}
+	defer s.unpinMap(pin)
 	f, err := s.pager.NewPage(ctx, pagefile.FileKindProps, a.Page)
 	if err != nil {
 		return err
@@ -514,6 +515,33 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	// credits taken before Alloc, the append never waits for WAL I/O while
 	// the chain page, the undo tail and the map page are latched.
 	return w.Undo.LogChainAlloc(&sc.credits, wal.RecSys, sc.main, sc.changes[:2])
+}
+
+// pinMap makes a space-map page resident, while the caller holds nothing (§15.1), and keeps
+// it so until [ChainStore.unpinMap]. The page is latched after the undo tail has
+// changed, when a failure stops the store: were it only read in, eviction could take it
+// before that, and a full disk would then leave no frame to read it again (rmp #4045).
+func (s *ChainStore) pinMap(ctx context.Context, page uint64) (heldPin, error) {
+	b := pagecache.MakeBinding(uint8(pagefile.FileKindProps), page)
+	for {
+		f, err := s.pager.Fault(ctx, pagefile.FileKindProps, page)
+		if err != nil {
+			return heldPin{}, err
+		}
+		if !s.frames.Pin(f) {
+			return heldPin{}, nil // MaxPins others hold it
+		}
+		if s.frames.Binding(f) == b {
+			return heldPin{frame: f, held: true}, nil
+		}
+		s.frames.Unpin(f) // eviction gave the frame to another page
+	}
+}
+
+func (s *ChainStore) unpinMap(p heldPin) {
+	if p.held {
+		s.frames.Unpin(p.frame)
+	}
 }
 
 // chainRecordCredits is the WAL space of one chain page's SYS OVF_WRITE

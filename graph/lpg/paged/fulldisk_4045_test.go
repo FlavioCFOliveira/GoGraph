@@ -117,7 +117,7 @@ func TestFullDisk(t *testing.T) {
 	if limit := int64(20*took.Seconds()) + 20; refused > limit {
 		t.Errorf("%d page writes tried in %v, want at most %d", refused, took, limit)
 	}
-	// Reads need no page to be written.
+	// A read of a page outside the cache needs a frame, so all is read once there is space.
 	read := func(g *paged.Graph[int, float64]) {
 		t.Helper()
 		tx, err := g.Begin(ctx)

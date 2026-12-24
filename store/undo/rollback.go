@@ -11,6 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -518,7 +519,9 @@ func containPanic(fn func()) {
 
 // drive runs j to completion, retrying a failed step with a bounded back-off;
 // it abandons j when ctx ends (Close) and fail-stops after maxStepAttempts
-// consecutive failures without progress.
+// consecutive failures without progress. A step that finds no room ([pagecache.Saturated]:
+// a full disk, above all) is repeated for as long as it takes: to stop the store would end
+// its reads too, and an open would meet the same rollback (rmp #4045).
 func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuffers) {
 	wait := minRetryWait
 	attempts := 0
@@ -535,7 +538,9 @@ func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuf
 		if j.next != at {
 			attempts, wait = 0, minRetryWait
 		}
-		attempts++
+		if !pagecache.Saturated(err) {
+			attempts++
+		}
 		if j.ended || p.fatal(err) || attempts >= maxStepAttempts {
 			p.failJob(j, err)
 			return

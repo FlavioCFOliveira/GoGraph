@@ -827,10 +827,16 @@ func (e *Evictor) run(ctx context.Context) {
 // write-back queue is full. Clean victims go to the
 // free list; dirty victims to the write-back queue. It ends by publishing
 // whether it stalled and signalling waiting faulters. While the write-back
-// pauses it queues nothing; held reports that it left dirty frames for that
+// pauses, or once the Pager has failed, it queues nothing; held reports that it left dirty frames for that
 // reason and that frames are still wanted.
 func (e *Evictor) pass(ctx context.Context) (held bool) {
 	e.stats.passes.Add(1)
+	if e.pager.Err() != nil {
+		// No page is written any more: a write-back of each dirty frame would fail and ask
+		// for the next pass, without end. Who waits for a frame gets the error.
+		e.signalProgress()
+		return false
+	}
 	freed := false
 	paused := e.pause.remaining() > 0
 	limit := evictorLaps * e.n

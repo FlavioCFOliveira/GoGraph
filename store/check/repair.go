@@ -233,7 +233,12 @@ func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) error {
 	if err := errors.Join(osfs.SyncDir(filepath.Join(dst, pagefile.PagesDir)), osfs.SyncDir(wal.SegmentDir(to))); err != nil {
 		return err
 	}
-	if err := copyFile(ctx, wal.ControlPath(from), wal.ControlPath(to), -1); err != nil {
+	// Under its name only once it is whole: a copy cut here has no control file and its mark.
+	tmp := wal.ControlPath(to) + ".tmp"
+	if err := copyFile(ctx, wal.ControlPath(from), tmp, -1); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, wal.ControlPath(to)); err != nil {
 		return err
 	}
 	return errors.Join(osfs.SyncDir(dst), osfs.SyncDir(filepath.Dir(filepath.Clean(dst))))

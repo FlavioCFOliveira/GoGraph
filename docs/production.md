@@ -244,7 +244,7 @@ thresholds are proposals to start with; adjust them to your load. [metrics.md](m
 | `store.recovery.paged.tail_discarded` | increases at a start that no power failure or crash of the host preceded | check the store (§6) before it takes writes |
 
 Watch the free space of the disk too. **When the disk of the data files is full**, writes fail with `store.ErrDiskFull`
-and go on by themselves once there is space. When the log cannot grow, the store stops: free space, then restart.
+and go on by themselves once there is space; a read can fail with it too, when its page is not in the page cache. When the log cannot grow, the store stops: free space, then restart.
 
 ## 6. Backup, check and restore
 

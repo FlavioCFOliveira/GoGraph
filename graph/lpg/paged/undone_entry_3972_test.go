@@ -239,7 +239,7 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 		{"store", 2 * pagefile.PageSize, 2 * pagefile.PageSize, undo.ErrUndoSpace, 220, 460},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testfw.Begin(t)
+			env := testfw.Begin(t)
 			ctx := t.Context()
 			opts := smallPaged()
 			opts.Streams, opts.MaxTxUndoBytes, opts.UndoSpaceLimit = 1, tc.txBytes, tc.space
@@ -259,11 +259,25 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 			refused := 0
 			// The re-add is refused between its two records only when the undo page has
 			// room for the first alone. Where a round starts on the page depends on when
-			// purge freed the page before, so one sweep can miss the case.
+			// purge freed the page before, so one sweep can miss the case. On a loaded host
+			// purge can keep a rhythm that makes every sweep miss it: from the second on,
+			// some undo of a random size comes first.
 			const sweeps = 20
 			span := tc.fillEnd - tc.fillFrom
 			for n := 0; n < sweeps*span && refused == 0; n++ {
 				fill := tc.fillFrom + n%span
+				if pad := env.Rand().IntN(100); n >= span {
+					if err := g.Update(ctx, func(tx *tx3972) error {
+						for range pad {
+							if _, err := tx.CreateNode(ctx, nil, nil); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if refusedReAdd3972(ctx, t, g, defs, fill, tc.want) {
 					t.Logf("refused after %d creates, in sweep %d", fill, n/span+1)
 					refused++

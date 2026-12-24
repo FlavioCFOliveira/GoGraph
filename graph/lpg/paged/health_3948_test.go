@@ -167,7 +167,14 @@ func TestPurgeSurvivesFailedReads(t *testing.T) {
 				t.Errorf("Health after the failure has passed: %v", err)
 			}
 			for v := range 30 { // more than the undo space holds
-				if err := write3948(t, g, ids, v); err != nil {
+				// On a loaded host the writer can be faster than purge, which it waits for
+				// a bounded time only.
+				var err error
+				await3948(t, "a write after the failure has passed", func() bool {
+					err = write3948(t, g, ids, v)
+					return !errors.Is(err, undo.ErrUndoSpace) || p.Retrying() != nil
+				})
+				if err != nil {
 					t.Fatalf("write %d after the failure has passed: %v", v, err)
 				}
 			}

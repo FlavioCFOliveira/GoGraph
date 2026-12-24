@@ -291,7 +291,7 @@ On Windows, and in a build with `-race`, the memory goes with the address space.
 |---|---|
 | `store.ErrCorruption` | a page or record failed its checksum, a structural check or a decoder bound; fail-stop |
 | `store.ErrIOFailure` | a data-file read, write, fsync or extension failed (not a full device) |
-| `store.ErrDiskFull` | a data file could not grow, or no page could leave the page cache; transient, nothing acknowledged was lost. The store goes on by itself once there is space |
+| `store.ErrDiskFull` | a data file could not grow, or no page could leave the page cache; transient, nothing acknowledged was lost. The store goes on by itself once there is space, and so does a rollback. Meanwhile a read of a page outside the page cache can fail with it too, when no frame is free. When the log itself cannot grow, the store stops (`store.ErrStoreUnavailable`) |
 | `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient. With `store.ErrDiskFull` when a full disk is the reason |
 | `store.ErrStoreUnavailable` | the store fail-stopped; every write returns it until the store is closed and opened again (§12) |
 | `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. The errors of the cursors of `Kernel()` match it too |
