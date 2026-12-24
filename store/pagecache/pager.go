@@ -335,7 +335,35 @@ func (p *Pager) file(k pagefile.FileKind, page uint64) (pagefile.File, Binding, 
 	if page > MaxPageNo {
 		return nil, Unbound, fmt.Errorf("%w: %s page %d", ErrPageOutOfRange, k, page)
 	}
+	if page >= nearPages && !p.pages.covers(uint8(k), page) {
+		if err := p.checkFar(k, page); err != nil {
+			return nil, Unbound, err
+		}
+	}
 	return p.files[k], MakeBinding(uint8(k), page), nil
+}
+
+// nearPages is the number of pages of a data file that may be asked for whatever the size of
+// the file: 256 GiB, whose page-table directory takes 32 KiB.
+const nearPages = 1 << 24
+
+// checkFar refuses a page far past the end of data file k. A page number comes from another
+// page, whose checksum does not prove that this store wrote it, and the directory of the
+// page table grows with the highest page asked for: one crafted number would take up to
+// 1 TiB (rmp #4052). The file may be behind the pages of a running store, which grow it as
+// they are written, but not by several times its size.
+func (p *Pager) checkFar(k pagefile.FileKind, page uint64) error {
+	fi, err := p.files[k].Stat()
+	if err != nil {
+		if cerr := p.closedErr(err); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("pagecache: size of %s: %w: %w", k, pagefile.ErrIOFailure, err)
+	}
+	if page/4 < nearPages/4+uint64(max(fi.Size(), 0))/pagefile.PageSize {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrPageOutOfRange, &pagefile.CorruptError{File: k, Page: page, Reason: "page number far past the end of the file"})
 }
 
 // acquireSlot takes an I/O slot, waiting while every slot is in use.

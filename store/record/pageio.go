@@ -2,6 +2,7 @@ package record
 
 import (
 	"context"
+	"errors"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -66,6 +67,11 @@ func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pa
 	for attempt := 0; ; attempt++ {
 		f, err := io.fault(ctx, r, k, page)
 		if err != nil {
+			if noRecordThere(k, err) {
+				clear(head)
+				clear(dst)
+				return copySection{}, nil
+			}
 			return copySection{}, err
 		}
 		if attempt < optimisticAttempts {
@@ -93,6 +99,13 @@ func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pa
 		}
 		attempt = -1 // rebound: fault again, optimistically first
 	}
+}
+
+// noRecordThere reports whether err says that a page of node or relationship records lies far
+// past the end of its file. Its place follows from an id, and an id that a caller made up is
+// no damage: the page reads as empty, like one just past the end, and holds no record.
+func noRecordThere(k pagefile.FileKind, err error) bool {
+	return (k == pagefile.FileKindNodes || k == pagefile.FileKindRels) && errors.Is(err, pagecache.ErrPageOutOfRange)
 }
 
 // unchangedSince reports whether the page copied in section sc is still bound
@@ -159,22 +172,25 @@ func (io *frameIO) latchS(ctx context.Context, r *pagecache.Ring, k pagefile.Fil
 }
 
 // pin faults page of file k and pins its frame, so it stays resident until
-// unpin (3390 C1). The pin is best effort: a saturated pin count, or a frame
-// rebound before the pin, leaves the page unpinned and the later latch faults
-// it again. It returns the pinned frame and whether a pin is held.
+// unpin (3390 C1). A saturated pin count leaves the page unpinned: MaxPins others
+// hold it then, and the later latch faults it again if they let go. It returns the pinned frame and whether a pin is held.
 func (io *frameIO) pin(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, bool, error) {
-	f, err := io.pager.Fault(ctx, k, page)
-	if err != nil {
-		return pagecache.UnmappedFrame, false, err
+	for {
+		f, err := io.pager.Fault(ctx, k, page)
+		if noRecordThere(k, err) {
+			return pagecache.UnmappedFrame, false, nil // the caller finds no record there
+		}
+		if err != nil {
+			return pagecache.UnmappedFrame, false, err
+		}
+		if !io.frames.Pin(f) {
+			return f, false, nil
+		}
+		if io.frames.Binding(f) == pagecache.MakeBinding(uint8(k), page) {
+			return f, true, nil
+		}
+		io.frames.Unpin(f) // eviction gave the frame to another page
 	}
-	if !io.frames.Pin(f) {
-		return f, false, nil
-	}
-	if io.frames.Binding(f) != pagecache.MakeBinding(uint8(k), page) {
-		io.frames.Unpin(f)
-		return f, false, nil
-	}
-	return f, true, nil
 }
 
 // heldPin is a best-effort pin taken by [frameIO.pin].
