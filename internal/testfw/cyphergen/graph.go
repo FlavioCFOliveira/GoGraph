@@ -16,7 +16,9 @@ import (
 // bytes), integers (biased to small magnitudes, never beyond 2^40, so no sum
 // of a few thousand of them overflows), floats (integral ones that equal an
 // integer, NaN and the infinities included), booleans, and lists of up to
-// three scalars without NaN (homogeneous nine times in ten).
+// three scalars without NaN (homogeneous nine times in ten). One number in four
+// is an [edgeInt] or an [edgeFloat], where the two kinds of number meet: an integer
+// sum of those may overflow, and the evaluator then skips the statement.
 //
 // Temporal, spatial, time and byte values are left out: the Fragment profile
 // has no literal of those kinds and the evaluator does not implement their
@@ -68,6 +70,9 @@ func domainValue(r *rand.Rand, list bool) value.PropertyValue {
 		}
 		return value.StringValue(randgen.String(r, sk, 8))
 	case 1:
+		if r.IntN(edgeOneIn) == 0 {
+			return value.Int64Value(edgeInt(r))
+		}
 		switch r.IntN(10) {
 		case 0, 1:
 			return value.Int64Value(randgen.Int64(r, -(1 << 40), 1<<40))
@@ -76,6 +81,9 @@ func domainValue(r *rand.Rand, list bool) value.PropertyValue {
 		}
 		return value.Int64Value(randgen.Int64(r, -5, 5))
 	case 2:
+		if r.IntN(edgeOneIn) == 0 {
+			return value.Float64Value(edgeFloat(r))
+		}
 		switch r.IntN(20) {
 		case 0:
 			return value.Float64Value(math.NaN())
@@ -105,6 +113,39 @@ func domainValue(r *rand.Rand, list bool) value.PropertyValue {
 		elems[i] = e
 	}
 	return value.ListValue(elems)
+}
+
+// edgeOneIn is how often a number is one of the edges: once in so many.
+const edgeOneIn = 4
+
+// edgeInt returns an integer next to a power of two at which an INTEGER and a FLOAT
+// stop being the same number: 2^53, from where not every integer has a float, 2^62,
+// and 2^63, the end of the integers. The powers are few, so that two draws meet.
+func edgeInt(r *rand.Rand) int64 {
+	d := int64(r.IntN(5) - 2)
+	switch r.IntN(6) {
+	case 0:
+		return -(1 << 53) + d
+	case 1:
+		return 1<<62 + d
+	case 2:
+		return math.MaxInt64 - int64(r.IntN(3))
+	case 3:
+		return math.MinInt64 + int64(r.IntN(3))
+	}
+	return 1<<53 + d
+}
+
+// edgeFloat returns a float next to the integers of [edgeInt], or -0.0.
+func edgeFloat(r *rand.Rand) float64 {
+	f := []float64{1 << 53, 1 << 53, -(1 << 53), 1 << 62, 1 << 63, -(1 << 63), math.Copysign(0, -1)}[r.IntN(7)]
+	switch r.IntN(4) {
+	case 0:
+		return math.Nextafter(f, math.Inf(1))
+	case 1:
+		return math.Nextafter(f, math.Inf(-1))
+	}
+	return f
 }
 
 func isNaNValue(v value.PropertyValue) bool {

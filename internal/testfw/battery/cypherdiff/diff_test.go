@@ -12,10 +12,12 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/cyphergen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/model"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -138,14 +140,20 @@ func runSeedDuel(t *testing.T, env *testfw.Env, mutate mutation) (*duel, stats, 
 	if err := load(ctx, r, g, m); err != nil {
 		return nil, stats{}, err
 	}
+	newEngine := func(o cypher.EngineOptions) *cypher.Engine {
+		eng := cypher.NewEngineWithOptions(s.Opened().Graph(), o)
+		t.Cleanup(func() {
+			if err := eng.Close(); err != nil {
+				t.Errorf("engine close: %v", err)
+			}
+		})
+		return eng
+	}
 	opts, _ := engcfg.New(t, env).Engine()
-	eng := cypher.NewEngineWithOptions(s.Opened().Graph(), opts)
-	t.Cleanup(func() {
-		if err := eng.Close(); err != nil {
-			t.Errorf("engine close: %v", err)
-		}
-	})
-	d := &duel{ctx: ctx, t: t, eng: eng, g: g, m: m, mutate: mutate}
+	// The same reads without an index: a predicate that is decided in two places
+	// shows as two answers.
+	scan := newEngine(cypher.EngineOptions{DisableIndexSeek: true, DisableRangeIndexSeek: true, DisablePrefixIndexSeek: true, DisableRelationshipIndexSeek: true, DisableBitmapIntersection: true})
+	d := &duel{ctx: ctx, t: t, eng: newEngine(opts), scan: scan, g: g, m: m, mutate: mutate}
 	want := testfw.AtLeast(r, perSeed)
 	var st stats
 	schema := schemaOf(m)
@@ -185,9 +193,15 @@ func schemaOf(m *model.Graph[string, float64]) cyphergen.Schema {
 }
 
 // load writes a DomainGraph to g and to m with the identities g assigns, and
-// declares up to two random node property indexes on both.
+// declares up to three random property indexes on both, of every kind. In one seed of
+// three a label has enough nodes for the planner to take a range seek or a nested loop
+// over an index, which it does from 64 nodes on.
 func load(ctx context.Context, r *rand.Rand, g *paged.Graph[string, float64], m *model.Graph[string, float64]) error {
 	data := cyphergen.DomainGraph(r, maxGraphNodes)
+	many := r.IntN(3) == 0
+	if many {
+		crowd(r, data)
+	}
 	ids := make([]uint64, len(data.Nodes))
 	tx := m.Begin()
 	err := g.Update(ctx, func(ptx *paged.Tx[string, float64]) error {
@@ -228,7 +242,7 @@ func load(ctx context.Context, r *rand.Rand, g *paged.Graph[string, float64], m 
 	}
 	tx.Commit()
 	s := schemaOf(m)
-	for i := range r.IntN(3) {
+	for i := range r.IntN(4) {
 		if len(s.Labels) == 0 || len(s.PropKeys) == 0 {
 			break
 		}
@@ -237,7 +251,12 @@ func load(ctx context.Context, r *rand.Rand, g *paged.Graph[string, float64], m 
 			Token:   testfw.Pick(r, s.Labels),
 			PropKey: testfw.Pick(r, s.PropKeys).Name,
 			Entity:  record.SchemaNodes,
-			Kind:    uint8(1 + r.IntN(2)),
+			Kind:    testfw.Pick(r, []uint8{1, 2, 6}), // hash, btree, bit-sliced
+		}
+		if many && i == 0 {
+			spec.Token, spec.PropKey, spec.Kind = crowdLabel, crowdKey, 2
+		} else if len(s.RelTypes) > 0 && r.IntN(3) == 0 {
+			spec.Entity, spec.Token, spec.Kind = record.SchemaRelationships, testfw.Pick(r, s.RelTypes), uint8(3+r.IntN(2))
 		}
 		if _, err := g.CreateIndex(ctx, spec); err != nil {
 			return fmt.Errorf("create index %+v: %w", spec, err)
@@ -247,6 +266,30 @@ func load(ctx context.Context, r *rand.Rand, g *paged.Graph[string, float64], m 
 		}
 	}
 	return nil
+}
+
+// The label and the property of the nodes [crowd] adds.
+const (
+	crowdLabel = "Crowd"
+	crowdKey   = "c"
+)
+
+// crowd adds nodes of one label to data, with values that repeat.
+func crowd(r *rand.Rand, data *randgen.GraphData) {
+	var vals []value.PropertyValue
+	for len(vals) < 12 {
+		for _, n := range cyphergen.DomainGraph(r, maxGraphNodes).Nodes {
+			for _, p := range n.Props {
+				vals = append(vals, p.Value)
+			}
+		}
+	}
+	for i := range 64 + r.IntN(10) {
+		data.Nodes = append(data.Nodes, randgen.Node{
+			Key: fmt.Sprintf("crowd%d", i), Labels: []string{crowdLabel},
+			Props: []paged.Property{{Key: crowdKey, Value: testfw.Pick(r, vals)}},
+		})
+	}
 }
 
 type outcome uint8
@@ -262,6 +305,7 @@ type duel struct {
 	ctx    context.Context //nolint:containedctx // the seed's context, shared by every statement of one test goroutine
 	t      *testing.T
 	eng    *cypher.Engine
+	scan   *cypher.Engine // answers the reads without an index as well
 	g      *paged.Graph[string, float64]
 	m      *model.Graph[string, float64]
 	mutate mutation
@@ -316,8 +360,14 @@ func (d *duel) read(q string, tree ast.Query, params map[string]any) (outcome, e
 	if werr != nil && !errors.As(werr, &evalErr) {
 		return 0, fmt.Errorf("evaluator: %w\n%s", werr, q)
 	}
-	cols, rows, gerr := drain(d.eng.RunAny(d.ctx, q, params))
-	return d.judge(q, params, &want, werr, cols, rows, gerr)
+	for _, eng := range []*cypher.Engine{d.scan, d.eng} {
+		cols, rows, gerr := drain(eng.RunAny(d.ctx, q, params))
+		oc, err := d.judge(q, params, &want, werr, cols, rows, gerr)
+		if err != nil || eng == d.eng {
+			return oc, err
+		}
+	}
+	return outcomeCompared, nil
 }
 
 // judge compares one statement's outcomes on both sides.
