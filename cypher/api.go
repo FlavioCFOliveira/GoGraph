@@ -43,7 +43,7 @@
 // so texts executed once do not displace the plans a workload repeats. The
 // entry dropped at capacity is chosen by the queues of the shard the new key
 // hashes to alone, never by another shard's. The declared capacity remains an
-// exact bound on the TOTAL number of entries. The plans of texts longer than 2 KiB also
+// exact bound on the TOTAL number of entries. The plans also
 // share 256 MiB, and one estimated above a sixteenth of that is not cached.
 // Eviction emits the cypher.plan_cache.evictions counter on the global metrics
 // surface; hits and misses are reported under cypher.plan_cache.hits and
@@ -293,6 +293,9 @@ type vleRelInfo struct {
 }
 
 type buildOpts struct {
+	// writesOf is the plan [buildOpts.writesBelow] answered for last, and writes the answer.
+	writesOf ir.LogicalPlan
+	writes   bool
 	// streamed marks the build of a streamed read ([Engine.RunStreamed]).
 	streamed bool
 	// memStmt is the statement's memory account (rmp #3378), nil when the
@@ -1019,7 +1022,9 @@ type EngineOptions struct {
 	// retain, measured as [MemoryBudget] measures it. A statement that needs more
 	// fails with [ErrStatementMemoryExceeded], and a failed write is rolled back
 	// completely. The parse of a text longer than 2 KiB is measured on its own. Zero
-	// or a negative value sets no per-statement bound. It is
+	// or a negative value sets no per-statement bound, but for two: a plan may need at most
+	// 1 GiB, and the columns the `*` of a statement stand for at most 128 MiB, 174,762 of
+	// them. A positive value replaces both, also when it is higher. It is
 	// enforced whenever tracking is on, including when MemoryBudget is zero.
 	//
 	// When the graph's store has a finite memory budget,
@@ -4764,8 +4769,8 @@ type planCacheEntry struct {
 	// compilation of its own key text, which is what a caller whose query IS that
 	// text gets. Written before publication and never again.
 	literalSensitive bool
-	// cacheBytes is an upper bound on the memory the entry of a long text keeps, its key
-	// apart, and 0 for a short one (parse_memory.go).
+	// cacheBytes is an upper bound on the memory the entry keeps, its key apart
+	// (parse_memory.go).
 	cacheBytes int64
 	// compileErr is the error compiling the key text produced, on a
 	// literalSensitive entry stored because the rewrite did not compile. plan is
@@ -5161,7 +5166,7 @@ func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEn
 	}
 	defer mem.release()
 	e.markHostCalls(tree)
-	plan, err := ir.FromASTContext(ctx, tree)
+	plan, err := ir.FromASTReserved(ctx, tree, mem.columns(ctx))
 	if err != nil {
 		return nil, nil, fmt.Errorf("cypher: translate: %w", err)
 	}
@@ -5322,7 +5327,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
 		return actual, nil // the entry carries the refusal to every execution of the text
 	}
-	plan, err := ir.FromASTContext(ctx, astNode)
+	plan, err := ir.FromASTReserved(ctx, astNode, mem.columns(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("cypher: translate: %w", err)
 	}
@@ -10241,14 +10246,7 @@ func endScopeAt(plan ir.LogicalPlan, bopts *buildOpts) {
 				scalarOut = append(scalarOut, p.Items[i].Name)
 			}
 		}
-		bopts.endScope(func(name string) bool {
-			for i := range p.Items {
-				if p.Items[i].Name == name {
-					return true
-				}
-			}
-			return false
-		}, scalarOut)
+		bopts.endScope(nameTest(len(p.Items), func(i int) string { return p.Items[i].Name }), scalarOut)
 	case *ir.EagerAggregation:
 		var buf [8]string
 		scalarOut := buf[:0]
@@ -10260,17 +10258,67 @@ func endScopeAt(plan ir.LogicalPlan, bopts *buildOpts) {
 				scalarOut = append(scalarOut, name)
 			}
 		}
-		bopts.endScope(func(name string) bool {
-			if slices.Contains(p.GroupBy, name) {
-				return true
+		bopts.endScope(nameTest(len(p.GroupBy)+len(p.Aggregates), func(i int) string {
+			if i < len(p.GroupBy) {
+				return p.GroupBy[i]
 			}
-			for i := range p.Aggregates {
-				if p.Aggregates[i].OutputName == name {
+			return p.Aggregates[i-len(p.GroupBy)].OutputName
+		}), scalarOut)
+	}
+}
+
+// writesBelow is [ir.ContainsWrite] for the operators of one plan, which are built from
+// the leaves up: a walk ends at the plan of the last one, so a chain of LIMIT clauses is
+// walked once and not once for each of them. A nil receiver remembers nothing.
+func (b *buildOpts) writesBelow(p ir.LogicalPlan) bool {
+	if b == nil {
+		return ir.ContainsWrite(p)
+	}
+	b.writes = b.containsWrite(p)
+	b.writesOf = p
+	return b.writes
+}
+
+func (b *buildOpts) containsWrite(p ir.LogicalPlan) bool {
+	if p == nil {
+		return false
+	}
+	if p == b.writesOf {
+		return b.writes
+	}
+	if ir.IsWrite(p) {
+		return true
+	}
+	return slices.ContainsFunc(p.Children(), b.containsWrite)
+}
+
+// nameTestScan is the number of names up to which a test of one scans them.
+const nameTestScan = 16
+
+// nameTest returns a function that reports whether a name is one of the n names at
+// returns. Over many of them it builds a set, on the first call: each fact of the scope
+// that ends asks, and there can be as many facts as names (rmp #4048).
+func nameTest(n int, at func(int) string) func(string) bool {
+	if n <= nameTestScan {
+		return func(name string) bool {
+			for i := range n {
+				if at(i) == name {
 					return true
 				}
 			}
 			return false
-		}, scalarOut)
+		}
+	}
+	var set map[string]struct{}
+	return func(name string) bool {
+		if set == nil {
+			set = make(map[string]struct{}, n)
+			for i := range n {
+				set[at(i)] = struct{}{}
+			}
+		}
+		_, ok := set[name]
+		return ok
 	}
 }
 
@@ -11321,7 +11369,7 @@ func buildOperatorRec(
 			// Limit(k) yields — so the bound survives with the same semantics.
 			// A write subtree needs the Eager barrier for the same reason
 			// [ir.Limit] does: every write below must run before the truncation.
-			if ir.ContainsWrite(p.Child) {
+			if bopts.writesBelow(p.Child) {
 				degMB, degEst := resultByteBudget(bopts)
 				return exec.NewLimit(exec.NewEager(child, 0).WithByteBudget(degMB, degEst), int64(n))
 			}
@@ -11369,7 +11417,7 @@ func buildOperatorRec(
 		// materialises every input row (firing every write) before
 		// LIMIT begins consuming. Closes Create6 [10] and similar
 		// SKIP/LIMIT-truncated CREATE scenarios.
-		if ir.ContainsWrite(p.Child) {
+		if bopts.writesBelow(p.Child) {
 			limitEagerMB, limitEagerEst := resultByteBudget(bopts)
 			return exec.NewLimit(exec.NewEager(child, 0).WithByteBudget(limitEagerMB, limitEagerEst), limitN)
 		}
@@ -13582,7 +13630,7 @@ func aggArgItem(
 	if aggExpr.Function == "count" {
 		if use := countCaseRefUseFor(bopts, aggExpr.ArgumentExpr); use != nil {
 			arg := aggExpr.ArgumentExpr
-			bp := newRowBindPlan(newRowSchema(schemaSnap), bopts, g, use)
+			bp := newRowBindPlan(newRowSchema(columnsRead(schemaSnap, arg)), bopts, g, use)
 			return exec.ProjectionItem{
 				Alias: aggExpr.OutputName,
 				Eval: func(row exec.Row) (expr.Value, error) {
@@ -13624,7 +13672,7 @@ func newAggregationNodeRefEval(
 		needsWholeNode: true,
 		nodeRefOnly:    true,
 	}}
-	bp := newRowBindPlan(newRowSchema(schemaSnap), bopts, g, use)
+	bp := newRowBindPlan(newRowSchema(columnsRead(schemaSnap, v)), bopts, g, use)
 	return func(row exec.Row) (expr.Value, error) {
 		return evalRowPooledOwned(v, row, bp, params, reg)
 	}, bp
@@ -13939,7 +13987,11 @@ func newAggregationEval(
 	// Freeze the row layout ONCE, here at plan-build time (#2645). Both arms
 	// below read it — the AST arm walks it per row, the legacy arm resolves
 	// varName against the same snapshot — so the two can never end up consulting
-	// different maps.
+	// different maps. Of a wide row the AST arm keeps the columns it reads: every
+	// aggregate has a layout of its own.
+	if astExpr != nil {
+		schemaSnap = columnsRead(schemaSnap, astExpr)
+	}
 	rs := newRowSchema(schemaSnap)
 	// AST path — always preferred when present.
 	if astExpr != nil {
@@ -14209,8 +14261,9 @@ func irSortKeys(
 		// Case 2: compile an expression evaluator from the stored AST node.
 		if si.Expr != nil {
 			// Snapshot the schema and capture all dependencies so the closure
-			// evaluates correctly against the row layout produced by the child.
-			schemaCopy := copySchema(schema)
+			// evaluates correctly against the row layout produced by the child: of a
+			// wide row, the columns this key reads.
+			schemaCopy := columnsFor(schema, si.Expr)
 			// HOIST THE SCHEMA WALK (#2652, the sort-shape share of #2645). The
 			// row layout is a pure function of the snapshotted schema, and the
 			// schema is frozen for the whole execution, so deriving it here rather

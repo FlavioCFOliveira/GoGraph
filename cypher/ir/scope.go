@@ -224,6 +224,8 @@ type planFacts struct {
 	leaf     string
 	// deletes reports a DELETE anywhere in the plan.
 	deletes bool
+	// whole reports that a `*` over the plan stands for exactly its columns ([starIsWhole]).
+	whole bool
 	// nodes are variables in scope known to hold a node, relations those known to hold a
 	// relationship or a list of them, and plain those known to hold no entity, not even
 	// inside a list or a map. A variable in none of them may hold anything. They belong
@@ -274,8 +276,15 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		first = *kids[0]
 	}
 	f := &planFacts{}
-	for _, k := range kids {
+	for i, k := range kids {
 		f.rels = f.rels.union(k.rels, f.rels)
+		if i > 0 && innerIsPrivate(p) {
+			// The other sets are those of the first child ([planFacts.outerOnly]). To unite
+			// them all the same extended the list the outer scope shares, and the next
+			// operator had to copy the whole list.
+			f.deletes = f.deletes || k.deletes
+			continue
+		}
 		f.loose = f.loose.union(k.loose, f.loose)
 		f.checked = f.checked.union(k.checked, f.checked)
 		f.deletes = f.deletes || k.deletes
@@ -381,7 +390,18 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	}
 	deriveRowDistinct(f, p, &first, len(kids))
 	f.oneRow = oneRow(p, kids)
+	f.whole = starIsWhole(p, &first)
 	return f
+}
+
+// innerIsPrivate reports whether p passes on the scope of its first child only, but for the
+// relationships ([planFacts.outerOnly]).
+func innerIsPrivate(p LogicalPlan) bool {
+	switch p.(type) {
+	case *SemiApply, *AntiSemiApply, *Foreach, *RollUpApply, *CallSubquery:
+		return true
+	}
+	return false
 }
 
 // oneRow reports whether p emits at most one row, given the facts of its children.
@@ -640,11 +660,14 @@ func (t *translator) argument(outer *planFacts, joined bool, tag uint32) *Argume
 
 // expandStar returns proj with a `*` that items follow (`RETURN *, 1 AS y`) written
 // out as the variables it stands for over child. A lone `*` stays as it is.
-func (t *translator) expandStar(proj *ast.Projection, child LogicalPlan) *ast.Projection {
+func (t *translator) expandStar(proj *ast.Projection, child LogicalPlan) (*ast.Projection, error) {
 	if proj == nil || !proj.All || len(proj.Items) == 0 {
-		return proj
+		return proj, nil
 	}
 	vars := t.starProjectionVars(child)
+	if err := t.writeOut(len(vars)); err != nil {
+		return nil, err
+	}
 	out := *proj
 	out.All = false
 	out.Items = make([]*ast.ProjectionItem, 0, len(vars)+len(proj.Items))
@@ -652,7 +675,37 @@ func (t *translator) expandStar(proj *ast.Projection, child LogicalPlan) *ast.Pr
 		out.Items = append(out.Items, &ast.ProjectionItem{Pos: proj.Pos, Expr: &ast.Variable{Name: v, Pos: proj.Pos}})
 	}
 	out.Items = append(out.Items, proj.Items...)
-	return &out
+	return &out, nil
+}
+
+// starColumnBytes is the memory of one column a `*` stands for: its item, its name in the
+// tables of the translation, and what the operator built for it keeps
+// (TestStarColumnBytes).
+const starColumnBytes = 768
+
+// writeOut accounts for columns a `*` stands for, before they are written out. A text of n
+// bytes can repeat a `*` n/7 times over n/11 columns, so their number is a product, which
+// nothing in the length of the text bounds (rmp #4048).
+func (t *translator) writeOut(columns int) error {
+	if t.reserve == nil {
+		return nil
+	}
+	return t.reserve(int64(columns) * starColumnBytes)
+}
+
+// starIsWhole reports whether p emits exactly the columns a `*` over it stands for, given
+// the facts of its first child: it ends in a projection none of whose columns is one of the
+// translator, under operators that pass its rows on. A `WITH *` over it changes nothing.
+func starIsWhole(p LogicalPlan, child *planFacts) bool {
+	switch n := p.(type) {
+	case *Projection:
+		return !slices.ContainsFunc(n.Items, func(it ProjectionItem) bool {
+			return it.Hidden || isTranslatorInternalVar(it.Name)
+		})
+	case *Selection, *Sort, *Top, *Limit, *Skip, *Distinct, *EntityCheck:
+		return child.whole
+	}
+	return false
 }
 
 // starProjectionVars returns the variables a `*` projection (`RETURN *`,

@@ -199,6 +199,19 @@ Options rejected:
 * **Deciding `atom` from the tokens, without prediction.** It removes the cause, but it is a
   second reading of the grammar inside the generated parser.
 
+## Memory of the columns of `*`
+
+A `*` stands for every variable in scope, and the translation writes them out: n clauses
+over m variables make n × m columns, a product that no limit on the text bounds. Two
+things keep it small. A `WITH *` over a projection, or over its `WHERE`, `ORDER BY`, `SKIP`,
+`LIMIT` or `DISTINCT`, is left out of the plan (`starIsWhole`, `cypher/ir/scope.go`). Every
+other `*` reports its columns before it writes them (`translator.writeOut`), at 768 bytes
+each; the translation allocates 580 to 1,050 bytes for each. `parseMemory.columns`
+(`cypher/parse_memory.go`) refuses them above the limit.
+
+`TestNoListMakesAProduct` runs every construct that carries a list, and pairs of them, at
+one length and at twice of it, and fails when the memory grows with the square.
+
 ## Memory of a plan
 
 An operator keeps the row it emits until the next one, and a row has a column for every

@@ -40,6 +40,16 @@ func FromAST(q ast.Query) (LogicalPlan, error) {
 // cancelled translation can leave q with part of its anonymous entities named, so q
 // must not be used again.
 func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
+	return FromASTReserved(ctx, q, nil)
+}
+
+// FromASTReserved is [FromASTContext] that calls reserve, when it is not nil, with the
+// bytes of the columns each `*` of q stands for, before it writes them out. An error of
+// reserve ends the translation, which returns it.
+//
+// It is for the engine of package cypher, which accounts for the memory of a statement;
+// other callers use [FromASTContext].
+func FromASTReserved(ctx context.Context, q ast.Query, reserve func(bytes int64) error) (LogicalPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -50,7 +60,7 @@ func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
 	// the fix for the rmp #2508 data race; see NameSubqueryAnonymousEntities for
 	// why it belongs here and not at the point of use.
 	NameSubqueryAnonymousEntities(q)
-	t := &translator{ctx: ctx}
+	t := &translator{ctx: ctx, reserve: reserve}
 	t.moveLateCompProps(q)
 	return t.query(q)
 }
@@ -163,6 +173,9 @@ func stripProduceResults(plan LogicalPlan) LogicalPlan {
 // construction. It carries an anonCounter for generating unique internal variable
 // names for anonymous nodes in CREATE patterns (e.g. CREATE ()-[:R]->()).
 type translator struct {
+	// reserve accounts for memory that is no share of the text ([translator.writeOut]);
+	// nil accounts for nothing.
+	reserve func(bytes int64) error
 	// outerBoundRels carries the relationship-variable names already in
 	// scope at the entry of the current matchPattern call that the current
 	// MATCH pattern names again (a reused relationship variable); a variable
@@ -680,8 +693,10 @@ func (t *translator) withClause(w *ast.With, child LogicalPlan) (LogicalPlan, er
 
 func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan, error) {
 	child = t.isolateReads(r, child)
-	proj := t.expandStar(r.Projection, child)
-
+	proj, err := t.expandStar(r.Projection, child)
+	if err != nil {
+		return nil, err
+	}
 	plan, items, tail, err := t.project(proj, child, nil, true)
 	if err != nil {
 		return nil, err

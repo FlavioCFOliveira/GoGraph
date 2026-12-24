@@ -11,6 +11,20 @@ func ContainsWrite(p LogicalPlan) bool {
 	if p == nil {
 		return false
 	}
+	if IsWrite(p) {
+		return true
+	}
+	for _, ch := range p.Children() {
+		if ContainsWrite(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsWrite reports whether p itself is one of the write operators of [ContainsWrite]. It is
+// for the engine of package cypher, which walks a plan while it builds it.
+func IsWrite(p LogicalPlan) bool {
 	switch p.(type) {
 	case *CreateNode,
 		*CreateRelationship,
@@ -27,11 +41,6 @@ func ContainsWrite(p LogicalPlan) bool {
 		*MergePattern,
 		*Foreach:
 		return true
-	}
-	for _, ch := range p.Children() {
-		if ContainsWrite(ch) {
-			return true
-		}
 	}
 	return false
 }

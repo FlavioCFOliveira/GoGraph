@@ -81,8 +81,7 @@ func matchRelIndexSite(sel *ir.Selection, bopts *buildOpts) (relIndexSite, bool)
 	if sel.PredicateExpr == nil {
 		return relIndexSite{}, false
 	}
-	var inner []*ir.Selection
-	preds := []ast.Expression{sel.PredicateExpr}
+	n := 0
 	cur := sel.Child
 	for {
 		s, ok := cur.(*ir.Selection)
@@ -92,8 +91,7 @@ func matchRelIndexSite(sel *ir.Selection, bopts *buildOpts) (relIndexSite, bool)
 		if s.PredicateExpr == nil || (bopts != nil && bopts.seekHint[s]) {
 			return relIndexSite{}, false
 		}
-		inner = append(inner, s)
-		preds = append(preds, s.PredicateExpr)
+		n++
 		cur = s.Child
 	}
 	ex, ok := cur.(*ir.Expand)
@@ -115,8 +113,17 @@ func matchRelIndexSite(sel *ir.Selection, bopts *buildOpts) (relIndexSite, bool)
 	default:
 		return relIndexSite{}, false
 	}
+	// The lists are built only here: most chains of Selections end elsewhere, and every
+	// Selection of a chain asks for its site.
 	pred := sel
-	if len(inner) > 0 {
+	var inner []*ir.Selection
+	if n > 0 {
+		inner = make([]*ir.Selection, 0, n)
+		preds := append(make([]ast.Expression, 0, n+1), sel.PredicateExpr)
+		for s, ok := sel.Child.(*ir.Selection); ok; s, ok = s.Child.(*ir.Selection) {
+			inner = append(inner, s)
+			preds = append(preds, s.PredicateExpr)
+		}
 		pred = newSel(preds, ex)
 	}
 	return relIndexSite{ex: ex, pred: pred, inner: inner, leafLabel: leafLabel}, true

@@ -35,9 +35,13 @@ import (
 // it can become an index seek: every alias it reads is replaced by its source
 // expression. [filterAboveWith] says when it is not the same.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
-	if p := t.expandStar(w.Projection, child); p != w.Projection {
+	proj, err := t.expandStar(w.Projection, child)
+	if err != nil {
+		return nil, err
+	}
+	if proj != w.Projection {
 		expanded := *w
-		expanded.Projection = p
+		expanded.Projection = proj
 		w = &expanded
 	}
 	if w.Where != nil {
@@ -68,7 +72,6 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 			child = NewArgument(nil)
 		}
 		pred := rewriteWithProjectionAliases(w.Where.Predicate, w.Projection)
-		var err error
 		child, err = t.translateExistsPredicate(pred, child)
 		if err != nil {
 			return nil, err
@@ -79,8 +82,14 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	if whereAbove && !collapses {
 		above = w.Where.Predicate
 	}
-	plan, items, tail, err := t.project(w.Projection, child, above, false)
-	if err != nil {
+	var (
+		plan  LogicalPlan
+		items []ProjectionItem
+		tail  *ast.Projection
+	)
+	if w.Projection.All && len(w.Projection.Items) == 0 && t.facts(child).whole {
+		plan, tail = child, orderByOverProjection(w.Projection)
+	} else if plan, items, tail, err = t.project(w.Projection, child, above, false); err != nil {
 		return nil, err
 	}
 	plan = applyProjectionTail(plan, tail)
@@ -120,7 +129,11 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 		return NewProjection(items, agg), items, tail, nil
 	}
 	if len(items) == 0 {
-		items = projectionItems(proj, t.starProjectionVars(below))
+		vars := t.starProjectionVars(below)
+		if err := t.writeOut(len(vars)); err != nil {
+			return nil, nil, nil, err
+		}
+		items = projectionItems(proj, vars)
 	}
 	live := t.facts(below).live
 	if where != nil {

@@ -25,29 +25,74 @@ import (
 // at most some 3 MiB, and it does not touch the pool.
 const parseMemoryText = 2 << 10
 
-// parseMemory is the reservation of one parse. A nil one, that of a short text, reserves
-// nothing, and neither does one of an engine with tracking off.
+// parseMemory is the memory of compiling one text: the reservation of its parse, and the
+// columns its `*` stand for. It belongs to one compilation.
 type parseMemory struct {
-	e  *Engine
-	st *memtrack.Stmt // nil until reserve
-	// bytes is what the parse was estimated to hold.
-	bytes int64
+	e    *Engine
+	text int            // its length
+	st   *memtrack.Stmt // nil until reserve or columns needs it
+	// account charges st with the columns.
+	account memtrack.Local
+	// bytes is what the parse was estimated to hold, 0 for a short text, and starred what
+	// the columns written out for a `*` hold.
+	bytes, starred int64
 }
 
-// parseMemoryOf returns the reservation the parse of query needs.
+// parseMemoryOf returns the memory of compiling query.
 func (e *Engine) parseMemoryOf(query string) *parseMemory {
-	if len(query) <= parseMemoryText {
-		return nil
-	}
-	return &parseMemory{e: e}
+	return &parseMemory{e: e, text: len(query)}
 }
 
 // hook returns the function the parser calls with its estimate, or nil.
 func (m *parseMemory) hook() func(context.Context, int64) error {
-	if m == nil {
+	if m.text <= parseMemoryText {
 		return nil
 	}
 	return m.reserve
+}
+
+const (
+	// starredFree is the memory of written out columns up to which they are not charged.
+	starredFree = 1 << 20
+	// defaultStarred bounds them when there is no limit for a statement.
+	defaultStarred = 128 << 20
+)
+
+// columns returns the function the translation calls with the bytes of the columns a `*`
+// stands for ([ir.FromASTReserved]). They are refused above the limit of a statement, or
+// [defaultStarred] without one, and charged to the pool. Like all growth, the charge never
+// waits.
+func (m *parseMemory) columns(ctx context.Context) func(int64) error {
+	return func(bytes int64) error {
+		before := m.starred
+		m.starred += bytes
+		limit := m.e.maxStmtMemory
+		if limit <= 0 {
+			limit = defaultStarred
+		}
+		if m.starred > limit {
+			cmetrics.IncCounter("cypher.memory.rejected.statement", 1)
+			return fmt.Errorf("the columns its * stand for need more than %d MiB: %w", limit>>20, ErrStatementMemoryExceeded)
+		}
+		if m.e.memPool == nil || m.starred <= starredFree {
+			return nil
+		}
+		if m.st == nil {
+			var err error
+			if _, m.st, err = m.e.memPool.Begin(ctx, 0, -1, 0); err != nil {
+				return fmt.Errorf("memory admission: %w", err)
+			}
+		}
+		if !m.account.Active() {
+			m.account.Bind(m.st)
+			bytes += before // what was free so far
+		}
+		if err := m.account.Grow(bytes); err != nil {
+			cmetrics.IncCounter("cypher.memory.rejected.pool", 1)
+			return fmt.Errorf("the columns its * stand for, %d MiB: %w", mebibytes(m.starred), err)
+		}
+		return nil
+	}
 }
 
 // reserve takes bytes from the pool, and waits for them as an admission does. A parse
@@ -89,37 +134,46 @@ func mebibytes(bytes int64) int64 { return (bytes + 1<<20 - 1) >> 20 }
 // release gives the memory back. It may be called more than once.
 func (m *parseMemory) release() {
 	if m != nil && m.st != nil {
-		m.st.Close()
+		m.st.Close() // with what account holds
 	}
 }
 
-// The bytes a cached plan of a long text keeps: the plan, the AST it refers to, and what
-// its executions remember of it. They are upper bounds, measured by
-// TestPlanCacheEntryBytes.
+// The bytes a cached plan keeps: the plan, the AST it refers to, and what its executions
+// remember of it. They are upper bounds, measured by TestPlanCacheEntryBytes.
 const (
 	// planShareOfParse is the part of the memory of its parse the AST of a plan is.
 	planShareOfParse = 6
-	// planOperatorKeeps is what a plan keeps for each of its operators.
+	// planBytesPerText is the AST for each byte of a text whose parse was not estimated.
+	planBytesPerText = 100
+	// planOperatorKeeps is what a plan keeps for each of its operators, and
+	// planColumnKeeps for each column of a projection, with the layouts of its rows.
 	planOperatorKeeps = 2 << 10
+	planColumnKeeps   = 384
 )
 
-// cachedPlanBytes returns the most bytes the cache keeps for p, whose text m was parsed
-// from. It is 0 for a short text: the number of entries is the bound of those.
+// cachedPlanBytes returns the most bytes the cache keeps for p, compiled with m.
 func (m *parseMemory) cachedPlanBytes(p ir.LogicalPlan) int64 {
-	if m == nil {
-		return 0
+	text := m.bytes / planShareOfParse
+	if m.bytes == 0 {
+		text = planBytesPerText * int64(m.text)
 	}
-	return m.bytes/planShareOfParse + planOperatorKeeps*operators(p)
+	return text + planKeeps(p)
 }
 
-// operators returns the number of operators of p.
-func operators(p ir.LogicalPlan) int64 {
+// planKeeps returns what the operators of p and their columns keep.
+func planKeeps(p ir.LogicalPlan) int64 {
 	if p == nil {
 		return 0
 	}
-	n := int64(1)
+	n := int64(planOperatorKeeps)
+	switch o := p.(type) {
+	case *ir.Projection:
+		n += planColumnKeeps * int64(len(o.Items))
+	case *ir.EagerAggregation:
+		n += planColumnKeeps * int64(len(o.GroupBy)+len(o.Aggregates))
+	}
 	for _, child := range p.Children() {
-		n += operators(child)
+		n += planKeeps(child)
 	}
 	return n
 }

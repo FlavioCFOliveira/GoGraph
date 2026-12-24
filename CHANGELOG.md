@@ -311,6 +311,13 @@ deprecated before.
   visits the `WITH` clauses of a parsed query once, not twice, and `ast.SingleQuery.OtherWith` is new. A statement with
   a literal in the `WHERE` of a `WITH` can now share its plan. The error of a very deep statement no longer repeats
   every rule around it once its text has 4 KB (rmp #4046).
+- `WITH *` over many columns, repeated, no longer exhausts the memory of the process. A statement of
+  100 KB took more than 4 GB, whatever `MemoryBudget` and `MaxStatementMemory` were. The columns a `*` stands for now
+  count for both (the new limit is under *Changed*). The bound of 256 MiB of the plan cache holds for wide rows and
+  for short texts too: 60 plans of 10 KB kept 2.3 GB. Long lists of `EXISTS`, of properties of a pattern, of sort
+  keys, of relationship types and of projected items over many variables no longer take memory with the square of
+  their length, and a `RETURN` of 300,000 items no longer runs 30 s past its deadline. `cypher/ir.FromASTReserved`
+  and `cypher/ir.IsWrite` are new, for the engine (rmp #4048).
 - The text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
   statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
   `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
@@ -438,6 +445,10 @@ deprecated before.
 
 ### Changed
 
+- **A statement whose `*` stand for more than 174,762 columns together is refused** with
+  `cypher.ErrStatementMemoryExceeded` when `EngineOptions.MaxStatementMemory` is not set: they need more than 128 MiB.
+  About 590 clauses `WITH *, 1 AS a1`, `WITH *, 1 AS a2`, … reach it. Set `MaxStatementMemory` above 128 MiB to raise
+  the limit; a lower value lowers it (rmp #4048).
 - `MATCH (v:V {k: 1}) MATCH (c:C)-[:R]->(v)` walks the relationships of `v` when the counts of the store say that
   this reads less, instead of every `C` and its relationships. A named path that ends at a node of the row, in an
   `OPTIONAL MATCH` or a subquery, is walked from that node. Rows are the same; without `ORDER BY` their order can

@@ -159,7 +159,9 @@ that sets them all.
 `cypher.EngineOptions.MemoryBudget` and `MaxStatementMemory` are 0 by default: the engine then
 counts the memory of statements and never stops one for it. The caps that are on by default limit
 the size of one string, list or result, not what a sort, a grouping or a join holds. One statement
-of an authenticated client can then end the process.
+of an authenticated client can then end the process. Two limits hold without any setting: a plan
+may need at most 1 GiB, and the columns the `*` of a statement stand for at most 128 MiB, which is
+174,762 columns. `MaxStatementMemory`, when it is set, replaces both, also with a higher value.
 
 | Set | To | Default |
 |---|---|---|

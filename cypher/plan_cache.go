@@ -49,8 +49,8 @@ const DefaultPlanCacheCapacity = 1024
 // the decision.
 const planCacheShards = 16
 
-// planCacheMaxBytes bounds the memory the entries of long texts keep, by the upper bound
-// each one states ([planCacheEntry]); those of short ones count their text only. Every
+// planCacheMaxBytes bounds the memory the entries keep, by the upper bound each one states
+// ([planCacheEntry]). Every
 // shard has an equal part, and an entry over it is not cached: it is compiled again for
 // each execution.
 const planCacheMaxBytes = 256 << 20
@@ -248,7 +248,7 @@ type planCacheShard struct {
 // would silently make every key hashing to it permanently uncacheable.
 //
 // The memory of the entries has a bound of its own, [planCacheMaxBytes], in equal parts
-// for the shards. Only plans of long statements reach it.
+// for the shards. Only plans of long statements, or of very wide rows, reach it.
 //
 // # Metrics
 //

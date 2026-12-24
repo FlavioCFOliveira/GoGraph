@@ -144,12 +144,17 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 		return false, nil
 	}
 
-	// Stable snapshot of the outer row.
-	cp := make(Row, len(outerRow))
-	copy(cp, outerRow)
+	// The output row, outerRow... || list, is also the stable snapshot the inner plan
+	// reads: a statement can hold as many of these operators as it has columns.
+	n := len(outerRow)
+	if cap(op.outBuf) < n+1 {
+		op.outBuf = make([]expr.Value, n+1)
+	}
+	op.outBuf = op.outBuf[:n+1]
+	copy(op.outBuf, outerRow)
 
 	// Seed and re-init the inner plan.
-	op.arg.SetOuterRow(cp)
+	op.arg.SetOuterRow(op.outBuf[:n:n])
 	if err := op.inner.Init(op.ctx); err != nil {
 		return false, err
 	}
@@ -160,14 +165,7 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 		return false, err
 	}
 
-	// Build output: outerRow... || list.
-	need := len(cp) + 1
-	if cap(op.outBuf) < need {
-		op.outBuf = make([]expr.Value, need)
-	}
-	op.outBuf = op.outBuf[:need]
-	copy(op.outBuf, cp)
-	op.outBuf[len(cp)] = list
+	op.outBuf[n] = list
 	*out = op.outBuf
 	return true, nil
 }

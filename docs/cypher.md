@@ -1753,6 +1753,16 @@ exact heap accounting.
   parameter has no such cost. A parse of a shorter text holds at most about 3 MiB and
   is not counted. This applies to every way to run or explain a statement, and to
   those of the schema.
+- **Columns of `*`.** `WITH *` and `RETURN *` are written out as the columns they stand
+  for, so a statement that repeats `*` over many variables can need far more memory than
+  its text suggests. Each column counts 768 bytes while the statement is compiled. A
+  statement whose columns need more than `MaxStatementMemory` is refused with
+  `ErrStatementMemoryExceeded`, also with tracking off. When no statement limit is set,
+  the limit is 128 MiB, which is 174,762 columns: about 590 clauses `WITH *, 1 AS a1`,
+  `WITH *, 1 AS a2`, … in one statement. To raise it, set `MaxStatementMemory` above
+  128 MiB, or name the variables a clause needs in place of the `*`. From 1 MiB the
+  columns are charged to the pool. A `WITH *` directly over another projection changes
+  nothing and costs nothing.
 - **Growth never waits.** A statement that grows past what the pool or its
   per-statement bound can supply during execution fails at once.
 - **Atomicity.** A write that fails with either error is rolled back completely.
@@ -1785,7 +1795,8 @@ exact heap accounting.
   (`internal/memtrack`).
 
 The plan cache is not part of the budget. It keeps at most `PlanCacheCapacity` plans, and
-at most 256 MiB of those of texts longer than 2 KiB, in 16 equal parts. A plan estimated
+at most 256 MiB of them, in 16 equal parts, by an estimate that counts the text, the
+operators and the columns of each projection. A plan estimated
 above a part, 16 MiB, is not cached: its statement is compiled at every run.
 
 The parser remembers how it read each shape of statement, for all engines of the process

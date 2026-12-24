@@ -92,6 +92,9 @@ func liftProjectionSubqueries(
 		ops   []*subqueryApply
 		probe expr.RowContext
 		ready bool
+		// All the applies of a projection read one layout, and run one after the other.
+		bp    *rowBindPlan
+		slots *[]expr.Value
 	)
 	for i := range items {
 		sub := items[i].Expr
@@ -128,12 +131,15 @@ func liftProjectionSubqueries(
 		// between here and the projection build, and the plan-cache entry memoises
 		// it across executions (rmp #3097), keyed on the first item as
 		// buildIRProjection keys it.
-		rs := bopts.projGeneralRowSchema(&items[0], schema)
-		// One use serves every name: it is never written after this point.
-		use := &nodeScalarUse{needsWholeNode: true, nodeRefOnly: true}
-		uses := make(map[string]*nodeScalarUse, len(rs.walk))
-		for i := range rs.walk {
-			uses[rs.walk[i].name] = use
+		if bp == nil {
+			rs := bopts.projGeneralRowSchema(&items[0], schema)
+			// One use serves every name: it is never written after this point.
+			use := &nodeScalarUse{needsWholeNode: true, nodeRefOnly: true}
+			uses := make(map[string]*nodeScalarUse, len(rs.walk))
+			for i := range rs.walk {
+				uses[rs.walk[i].name] = use
+			}
+			bp, slots = newRowBindPlan(rs, bopts, g, uses), new([]expr.Value)
 		}
 		op := &subqueryApply{
 			outer:   child,
@@ -141,7 +147,8 @@ func liftProjectionSubqueries(
 			sub:     sub,
 			body:    body,
 			exists:  exists,
-			bp:      newRowBindPlan(rs, bopts, g, uses),
+			bp:      bp,
+			slots:   slots,
 		}
 		child = op
 		ops = append(ops, op)
@@ -153,6 +160,7 @@ func liftProjectionSubqueries(
 	lifted := make(map[ast.Expression]int, len(ops))
 	for i, op := range ops {
 		lifted[op.sub] = len(ops) - i
+		op.above, op.appends = len(ops)-1-i, i > 0
 	}
 	return child, lifted
 }
@@ -243,10 +251,16 @@ type subqueryApply struct {
 	cs *compiledSubquery
 	// slotOf[i] is the binding slot that seeds cs.outerVars[i].
 	slotOf []int
-	slots  []expr.Value
+	// slots is the buffer of the bound row, shared by the applies of one projection: each
+	// has read its input before it fills it.
+	slots *[]expr.Value
 
 	pull exec.Row
-	out  exec.Row
+	// out is the row this apply made room for. The applies above it, of which there are
+	// above, append their values to that row: appends reports that outer is such an apply.
+	out     exec.Row
+	above   int
+	appends bool
 }
 
 // Init implements [exec.Operator].
@@ -268,10 +282,10 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	row := op.pull
 
 	width := op.bp.rs.width
-	if cap(op.slots) < width {
-		op.slots = make([]expr.Value, width)
+	if cap(*op.slots) < width {
+		*op.slots = make([]expr.Value, width)
 	}
-	slots := op.slots[:width]
+	slots := (*op.slots)[:width]
 	clear(slots)
 	populateRowCtx(slots, row, op.bp, nil)
 
@@ -299,8 +313,13 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 
 	need := len(row) + 1
-	if cap(op.out) < need {
-		op.out = make(exec.Row, need)
+	if op.appends && cap(row) >= need {
+		row = append(row, v) // the room the lowest apply made
+		*out = row
+		return true, nil
+	}
+	if cap(op.out) < need+op.above {
+		op.out = make(exec.Row, need+op.above)
 	}
 	op.out = op.out[:need]
 	copy(op.out, row)
@@ -313,9 +332,20 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 // in the sorted order [outerVarsFromRow] gives the evaluator.
 func (op *subqueryApply) compile(slots []expr.Value) error {
 	walk := op.bp.rs.walk
-	names := make([]string, 0, len(walk))
+	// Only what the body names is passed into it, unless it can read a variable without
+	// naming it: n items over m variables otherwise make n pipelines m columns wide.
+	named := map[string]struct{}{}
+	all := !analyseSubqueryBodyUse(op.sub, map[string]bool{}, func(name string) *nodeScalarUse {
+		named[name] = struct{}{}
+		return &nodeScalarUse{}
+	})
+	var names []string
+	columns := make(map[string]int, len(named))
 	for i := range walk {
-		if i < len(slots) && slots[i] != nil {
+		if _, ok := named[walk[i].name]; (ok || all) && i < len(slots) && slots[i] != nil {
+			if _, twice := columns[walk[i].name]; !twice {
+				columns[walk[i].name] = i
+			}
 			names = append(names, walk[i].name)
 		}
 	}
@@ -332,13 +362,9 @@ func (op *subqueryApply) compile(slots []expr.Value) error {
 	slotOf := make([]int, len(names))
 	scalar := make([]bool, len(names))
 	for i, name := range names {
-		for j := range walk {
-			if walk[j].name == name {
-				slotOf[i] = j
-				scalar[i] = j < len(vars) && vars[j].kind&bindScalarPassThrough != 0
-				break
-			}
-		}
+		j := columns[name]
+		slotOf[i] = j
+		scalar[i] = j < len(vars) && vars[j].kind&bindScalarPassThrough != 0
 	}
 	cs, err := resolveSubqueryEvaluator(op.subEval).compileSubASTVars(op.body, names, scalar, !op.exists)
 	if err != nil {
@@ -389,7 +415,7 @@ func (op *subqueryApply) Close() error {
 			err = cerr
 		}
 	}
-	op.out, op.slots = nil, nil
+	op.out, *op.slots = nil, nil
 	return err
 }
 
