@@ -178,13 +178,15 @@ release does **not** establish.
   from a container's cap where one exists.
 
 Subsystem references: [docs/persistence.md](docs/persistence.md)
-(WAL, checkpoints, recovery) · [docs/tier2.md](docs/tier2.md) (csrfile)
+(opening a store, durability, recovery, backup and restore, stopped stores, upgrade) · [docs/tier2.md](docs/tier2.md) (csrfile)
 · [docs/io.md](docs/io.md) (interchange formats)
 · [docs/algorithms.md](docs/algorithms.md) (algorithms catalogue)
 · [docs/cypher.md](docs/cypher.md) (Cypher engine)
 · [docs/bolt.md](docs/bolt.md) (Bolt server)
 · [docs/migration-v1.md](docs/migration-v1.md) (migrating a previous-engine store)
-· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM).
+· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM)
+· [docs/semver.md](docs/semver.md) (versioning, format versions,
+[supported platforms](docs/semver.md#supported-platforms)).
 
 ## Examples
 
@@ -194,6 +196,10 @@ example programs. The runnable `Example` functions in the packages' test files
 remain, for example in [`cypher/example_test.go`](cypher/example_test.go).
 
 ## Getting Started
+
+The programs below hold their data in memory. For a store on disk, see
+[docs/persistence.md](docs/persistence.md#3-opening-a-store); for Cypher,
+[docs/cypher.md](docs/cypher.md#quick-start).
 
 ```go
 package main

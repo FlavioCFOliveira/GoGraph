@@ -27,7 +27,7 @@ Publication is atomic: the file is written to `<path>.tmp` (mode 0600), fsynced,
 
 ## Reading
 
-```go
+```go gate:given=
 r, err := csrfile.Open("/data/graph.csr")
 if err != nil {
 	return err

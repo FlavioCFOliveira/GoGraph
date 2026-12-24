@@ -6,6 +6,217 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking changes since v0.19.0
+
+The snapshot and WAL engine is replaced by a paged storage engine. A program that uses v0.19.0 needs changes to its
+source, and its stores need a conversion. Changes in the results of Cypher statements are marked **Breaking** under
+*Changed*.
+
+**Storage format.** A store is a set of page files, a WAL of frame version 5 and a `wal.control` of version 3
+([docs/semver.md](docs/semver.md#on-disk-formats)).
+
+- `store.Open` and `store.OpenCtx` refuse a store of v0.19.0 or earlier with `*store.LegacyFormatError`
+  (`store.ErrLegacyFormat`) and write nothing to it. `cmd/gograph-migrate` converts it offline and keeps the original as
+  `<store>.v2-backup`.
+- v0.19.0 cannot open a paged store. The way back is the backup, without the later commits.
+- The conversion assigns new ids: `id(n)` and `id(r)` change. A relationship has exactly one type; one that v0.19.0
+  reported with several types becomes one relationship per type.
+
+**Construction and lifetime of a graph.**
+
+- `lpg.New` takes a `lpg.Config`, a key codec and a weight codec, and returns an error:
+
+  ```go
+  package main
+
+  import (
+  	"log"
+
+  	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+  	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+  )
+
+  func main() {
+  	// v0.19.0: g := lpg.New[string, float64](adjlist.Config{})
+  	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+  	if err != nil {
+  		log.Fatal(err)
+  	}
+  	// New in this version: a graph owns goroutines and a temporary directory.
+  	if err := g.Close(); err != nil {
+  		log.Fatal(err)
+  	}
+  }
+  ```
+
+- `lpg.Config` replaces `adjlist.Config` there, and in `jsonl.ReadWithProps`, `ReadWithPropsCtx` and
+  `ReadWithPropsCappedCtx`.
+- A graph must be closed. Its files are in a private directory under `$TMPDIR`; `Close` deletes them.
+- The readers of `lpg.Graph` without an error result answer "empty" when the storage fails. `NodeLabelsCtx`,
+  `NodePropertiesCtx`, `NodePropertyCtx`, `EdgePropertiesCtx` and `EdgePropertyCtx` return the error.
+
+**Other changed declarations.** `cypher.Entity.Properties` returns an error. `lpg.PropertyValue` and the other value types
+are aliases of types in `graph/lpg/value`, and `txn.Codec` and `txn.WeightCodec` of types in `graph/codec`; code that names
+them through the old packages compiles unchanged. `cypher/sema.Symbol` is no longer comparable. `mvcc.ConflictStoreCount`
+is 12, and with it the length of `mvcc.WriteCounts.ByStore`.
+
+**Methods that compile and no longer work.** The engine has no `CREATE` ordinals, no caller-chosen relationship ids and
+no second type on a relationship. Address a relationship by its handle.
+
+- An error that wraps `lpg.ErrBackendUnsupported` or `lpg.ErrRelTypeImmutable`: `Graph.SetEdgeLabelAt`,
+  `SetEdgePropertyAt`, `RemoveEdgeInstance`, `SetEdgeRelTypeAtSlotByID`, `AddEdgeRelTypeOverflowByID`, and
+  `AddEdgeHIfAbsent` with a handle other than 0 that the pair does not have.
+- Always an empty result: `Graph.EdgeLabelsAt`, `EdgeLabelsAtAsOf`, `EdgePropertiesAt`, `EdgePropertiesAtAsOf`;
+  `ReadView.EdgeLabelsAt`, `EdgePropertiesAt`, `EdgeWeight`, `OutDegreeByTypeBoundedByID`.
+
+**Removed packages.** `store/bulkimport`; use `store/bulk.Build` or `cmd/gograph-import`. Outside the API that
+[docs/semver.md](docs/semver.md) defines: `cmd/sim`, `cmd/sim-xrelease-helper`, `bench/csrorder` and `examples/`.
+
+**Removed identifiers.** 350, in 11 packages, listed with `apidiff` against the tag `v0.19.0`. None was marked as
+deprecated before.
+
+- `bolt/server` (1):
+  - `NextBookmark`. **Replacement:** none; each `Server` numbers its own bookmarks.
+- `cypher` (16):
+  - methods and fields of `Engine`: `ConstraintSpecsForSnapshot`, `IndexSpecsForSnapshot`, `RecoveredIndexPopulation`;
+    `ConstraintDefsFromRecovery`, `IndexDef`, `IndexDefsFromRecovery`, `IndexPayloadSource`,
+    `NewEngineWithStoreAndConstraints`, `NewEngineWithStoreAndRecovery`, `NewEngineWithStoreAndSchema`,
+    `RecoveredIndexPopulation`; methods and fields of `EngineOptions`: `RecoveredConstraints`,
+    `RecoveredIndexPayloads`, `RecoveredIndexes`. **Replacement:** `NewEngineWithOpened`, or `NewEngineWithStore`: the
+    engine reads the schema from the store.
+  - `EngineOptions.DisableCSRPairCache`; `ErrUndoFailed`. **Replacement:** none.
+- `cypher/exec` (2):
+  - methods and fields of `ConstraintRegistry`: `SetStraddleAnyMarkForTest`, `ValidateStraddler`. **Replacement:**
+    none.
+- `graph/adjlist` (66):
+  - methods and fields of `AdjList`: `AddEdgeLabeled`, `AddEdgeLabeledH`, `AddEdgeLabeledWithProp`, `BeginCommit`,
+    `BeginExclusiveBuild`, `CheckInvariants`, `ClearEdgeLabelSlotValue`, `ClearEdgeLabelSlots`,
+    `ClearEdgeLabelSlotsValue`, `Compact`, `DisableVersioning`, `EnableVersioning`, `EndCommit`, `EndExclusiveBuild`,
+    `EntryNeighboursAsOf`, `EntrySlotLabelsAsOf`, `EntryViewAsOfVisible`, `HasEdgeAsOf`, `HasEdgeByID`,
+    `HasInNeighbourVisible`, `InExclusiveBuild`, `InNeighbourIDs`, `InNeighbourIDsStored`, `InNeighbourIDsVisible`,
+    `InNeighbours`, `LoadEntryAux`, `LoadEntryHAt`, `LoadEntryLabels`, `LoadEntrySlotLabels`, `LoadEntryView`,
+    `NeighboursAsOf`, `NestedServingWindows`, `OutDegree`, `OutDegreeAsOf`, `OutDegreeByID`, `OutDegreeByType`,
+    `OutDegreeFunc`, `OutDegreeFuncBounded`, `OutDegreeFuncBoundedByID`, `PinSnapshot`, `Reclaim`,
+    `RecordedInEdgeGhosts`, `RecordedInEdges`, `RemoveAllEdgesFrom`, `SeedHandleSeq`, `SetAuxFactory`,
+    `SetEdgeLabelSlot`, `SetEdgeLabelSlots`, `SetEdgeLabelSlotsAt`, `SetWriteStamp`, `SlotLabelOfHandle`,
+    `SlotLabelOfHandleVisible`, `UpdateEntryAux`, `VersionCount`, `WithdrawTx`, `Writer`; methods and fields of
+    `EntryView`: `SlotOfHandle`, `Aux`, `Labels`; `AuxColumn`, `LabelColumnBit`, `LabelColumnValue`,
+    `LabelInstanceBit`, `LabelValueMask`, `Snapshot`, `Writer`. **Replacement:** none. `AdjList` is now the builder of
+    the interchange readers and generators: nodes, edges and weights. For labels, properties, versions and concurrent
+    transactions use `graph/lpg`; for degrees and in-neighbours a `graph/csr` projection.
+- `graph/lpg` (169):
+  - methods and fields of `Graph`: `AmbientWriteTx`, `ApplyAtomically`, `ApplyInsideLocked`, `ApplyInsideLockedTx`,
+    `BeginCaptureRead`, `LatestViewOf`, `LockBarrier`, `LockBarrierCtx`, `MarkTxRevocable`, `UnlockBarrier`,
+    `WriterView`; `CommitApplier`, `CommitApplyShard`, `CommitNodes`, `ErrDirectWriteConflict`, `ErrIndexedRawWrite`;
+    methods and fields of `WriteTx`: `EnterUndo`, `ExitUndo`, `SetCommitApplier`, `Versions`. **Replacement:**
+    `Graph.ApplyVersionedCtx`, `Graph.ApplyAtomicallyTx`, or `paged.Graph.Update`; a conflict is
+    `mvcc.ErrSerializationConflict`.
+  - methods and fields of `Graph`: `MVCCRetentionBudget`, `SetMVCCRetentionBudget`; `DefaultMVCCRetentionBudget`,
+    `ErrSnapshotTooOld`. **Replacement:** `store.Options.UndoRetentionBytes`, `mvcc.ErrSnapshotTooOld`.
+  - methods and fields of `Graph`: `AllocateCommitTS`, `AmbientVersionResolutions`, `AwaitAllocatedCommits`,
+    `AwaitCommitQuiescence`, `BumpTopoGeneration`, `ChainDepths`, `ChainDepthsOf`, `EdgeSideVersionCount`,
+    `EnableLabelDeltas`, `EnablePropDeltas`, `Horizon`, `IndexRemovalBacklog`, `LabelDeltaCount`,
+    `LabelHistoryBacklog`, `MVCCStats`, `NodeLifeVersionCount`, `NodesLifeWrittenBy`, `PropDeltaCount`, `ReclaimNow`,
+    `ReclaimVersions`, `RestoreMVCCClock`, `RetainedVersionBytes`, `TopoCommitTS`, `TopoGeneration`, `VacuumStats`,
+    `VersionCount`; methods and fields of `ReadView`: `TopoCommitTS`, `TopoGeneration`; `ChainDepthStores`,
+    `MVCCStats`, `VacuumStats`. **Replacement:** none; purge runs in the engine and reports through the metrics
+    `undo.*` and `lpg.mvcc.*`.
+  - methods and fields of `Graph`: `AddStoreConstraint`, `AddStoreConstraintTyped`, `AddStoreIndex`,
+    `ClearStoreConstraints`, `ClearStoreIndexes`, `EdgeIndex`, `HasConstraints`, `HasIndexes`, `IndexManager`,
+    `NodeIndex`, `RemoveStoreConstraint`, `RemoveStoreIndex`, `SetConstraintCountSource`, `SetIndexCountSource`,
+    `SetIndexManager`, `StoreConstraints`; methods and fields of `ReadView`: `HasConstraints`, `IndexManager`,
+    `NodeIndex`, `StoreConstraints`; `StoreConstraint`. **Replacement:** the statements `CREATE INDEX`, `CREATE
+    CONSTRAINT` and their `DROP` forms; `Engine.ListIndexes`, `Engine.Constraints`.
+  - methods and fields of `Graph`: `DecEdgeCreateCount`, `DecrEdgesAdded`, `DecrEdgesRemoved`, `DecrNodesAdded`,
+    `DecrNodesRemoved`, `EdgeCreateCount`, `IncEdgeCreateCount`, `IncrEdgesAdded`, `IncrEdgesRemoved`,
+    `IncrNodesAdded`, `IncrNodesRemoved`, `SideEffectCounters`; `ReadView.EdgeCreateCount`. **Replacement:**
+    `cypher.Result.Counters`.
+  - methods and fields of `Graph`: `NextEdgeHandle`, `PlaceNodeID`, `ReserveNodeID`, `RestoreTombstones`,
+    `SeedEdgeHandle`, `SettleNeverBorn`, `UnplaceNodeID`. **Replacement:** none; the store assigns node and
+    relationship ids and restores them itself.
+  - methods and fields of `Graph`: `IsTombstoned`, `IsTombstonedStored`, `LabelBitmapAsOf`, `LabelBitmapAsOfContext`,
+    `LabelCountAsOf`, `LabelCountAsOfContext`, `LabelCountBound`, `LabelCountExact`, `LabelsBitmapAsOf`,
+    `LabelsBitmapAsOfContext`, `LabelsCountBound`, `LabelsCountExact`, `LiveCountExactAsOf`, `LiveNodeFilter`,
+    `LiveNodeFilterStored`, `LiveOrder`, `LiveOrderStored`, `TombstoneCount`, `TombstoneCountStored`, `TombstonedIDs`,
+    `TombstonedIDsAsOf`, `TombstonedIDsStored`; `ReadView.LiveOrder`. **Replacement:** `Graph.Order`;
+    `ReadView.LiveNodeCountExact`, `IsTombstoned` and `LiveNodeFilter`; for a label, `MATCH (n:L) RETURN count(n)`.
+  - methods and fields of `Graph`: `PropertyKeys`, `Registry`, `RelationshipTypesInUse`; methods and fields of
+    `ReadView`: `PropertyKeys`, `Registry`. **Replacement:** `Graph.NodeLabelsInUse`, `Graph.PropertyKeysInUse`, `CALL
+    db.relationshipTypes()`.
+  - methods and fields of `Graph`: `ForEachPairOverflowRelTypeByID`, `ForEachPairOverflowRelTypeByIDAsOf`,
+    `ForEachPairSlotRelTypeByID`, `ForEachPairSlotRelTypeByIDAsOf`, `ForEachSlotRelTypeByID`,
+    `ForEachSlotRelTypeByIDAsOf`; `ReadView.ForEachSlotRelTypeByID`; `EncodeSlotLabel`. **Replacement:**
+    `Graph.EdgeLabelsByHandle`, `Graph.ForEachEdgeLabelByID`; a relationship has one type.
+  - methods and fields of `Graph`: `AdjList`, `AppendEdgeHandles`, `AppendEdgeHandlesAsOf`, `EdgeWeight`,
+    `EdgeWeightAsOf`, `EntryViewAsOf`, `FirstEdgeHandle`, `FirstEdgeHandleAsOf`, `HasEdgeAsOf`, `HasEdgeByIDAsOf`,
+    `HasEdgeHandle`, `HasEdgeHandleAsOf`, `HasInNeighbourAsOf`, `HasNodeLabelIDAsOf`, `InNeighbourIDsAsOf`,
+    `NodeBornAsOf`, `NodeExistsAsOf`, `NodeInternedAsOf`, `NodePropertyIDAsOf`, `NodePropertyStringIDAsOf`,
+    `OutDegree`, `OutDegreeBoundedByID`, `OutDegreeBoundedByIDAsOf`, `OutDegreeByID`, `OutDegreeByType`,
+    `OutDegreeByTypeBounded`, `OutDegreeByTypeBoundedByID`, `OutDegreeByTypeBoundedByIDAsOf`,
+    `OutDegreeMatchingBoundedByID`, `OutDegreeMatchingBoundedByIDAsOf`, `WalkEdgeHandles`, `WalkEdgeHandlesAsOf`;
+    methods and fields of `ReadView`: `AdjList`, `EntryView`, `NodePropertyStringIDByID`; `EdgeHandleTriple`.
+    **Replacement:** `Graph.View` (nodes, neighbours, weights), `Graph.ReadAt(snapshot)` for the reads at one instant,
+    `storecsr.Build` for the whole graph.
+  - `Graph.Config`. **Replacement:** none.
+- `graph/query` (3):
+  - `Engine`, `New`, `Pattern`. **Replacement:** `NewStore`, which takes a `*paged.Graph`, `StoreEngine` and
+    `StorePattern`.
+- `store` (10):
+  - `Opened.Recovery`. **Replacement:** `Opened.PagedRecovery`.
+  - `UncleanRecoveryError`. **Replacement:** `UncleanPagedError`.
+  - `Checkpointer`, `WithCheckpointer`, `WithFinalCheckpoint`; `Options.CloseOptions`. **Replacement:** none; the
+    engine runs its own checkpoints, and `Close` runs a last one. Tuning: `Options.CheckpointWALBytes`,
+    `CheckpointInterval`, `CheckpointRateBytesPerSec`.
+  - `Opened.ReadOnly`; `Options.AllowUnclean`. **Replacement:** none; the paged engine has no read-only open.
+  - methods and fields of `Options`: `ReplayMaxTxnOps`, `ResumeTxnSeq`. **Replacement:** none.
+- `store/checkpoint` (12):
+  - `Checkpointer`, `Config`, `New`, `Option`, `Stats`, `WithClock`, `WithCommitSerialiser`, `WithConstraintSpecs`,
+    `WithIndexSpecs`, `WithMapperCodec`, `WithSnapshotFS`, `WithWeightCodec`. **Replacement:** none to construct:
+    `store.OpenCtx` starts the checkpointer. A checkpoint on demand:
+    `Opened.Paged().Components().Checkpoint.TriggerCtx`.
+- `store/recovery` (33):
+  - `ConstraintRecord`, `Decode`, `ErrCommitAnnexCorrupt`, `ErrCommittedTxnCorruptOp`, `ErrForeignSnapshot`,
+    `ErrIDBeyondReservation`, `ErrIDRecordCorrupt`, `ErrIndexPayloadNotFound`, `ErrIndexPayloadStale`,
+    `ErrIndexPayloadUnreadable`, `ErrLegacyMigrationNeedsCodec`, `ErrLegacyMigrationUnsupportedFS`,
+    `ErrLegacyMirrorConflict`, `ErrMissingSnapshot`, `ErrRedoPointMidTransaction`, `ErrRedoPointNotFrameBoundary`,
+    `ErrSnapshotAheadOfWAL`, `ErrSnapshotTooOld`, `ErrTransactionTooLarge`, `ErrUnboundNodeKey`,
+    `ErrUnsupportedRecordVersion`, `IndexPayload`, `IndexRecord`, `Op`, `Open`, `OpenCtx`, `OpenCtxFS`, `OpenFS`,
+    `Options`, `OptionsFromTxn`, `ReplayResult`, `ReplayWAL`, `Result`. **Replacement:** `store.OpenCtx`, which
+    recovers the store and returns `store.ErrUncleanRecovery` or `store.ErrLegacyFormat` when it cannot.
+- `store/snapshot` (26):
+  - `ApplyCSRToGraph`, `ApplyCSRToGraphWithWeightCodec`, `ApplyEdgeHandlesToGraph`, `ApplyLabelsToGraph`,
+    `ApplyMapperToGraph`, `ApplyMapperToGraphWithCodec`, `ApplyPropertiesToGraph`, `ApplyTombstonesToGraph`,
+    `CaptureGraph`, `CaptureGraphWithWeightCodec`, `WriteEdgeHandles`, `WriteLabels`, `WriteProperties`,
+    `WriteSnapshotFull`, `WriteSnapshotFullCtx`, `WriteSnapshotFullWithConstraints`,
+    `WriteSnapshotFullWithConstraintsAndIndexDefs`, `WriteSnapshotFullWithMapperCodec`,
+    `WriteSnapshotFullWithMapperCodecAndConstraints`, `WriteSnapshotFullWithMapperCodecAndConstraintsFS`,
+    `WriteSnapshotFullWithMapperCodecConstraintsAndIndexDefs`,
+    `WriteSnapshotFullWithMapperCodecConstraintsAndIndexDefsFS`, `WriteSnapshotFullWithMapperCodecCtx`,
+    `WriteSnapshotFullWithWeightCodecCtx`, `WriteSnapshotFullWithWeightCodecCtxFS`, `WriteTombstones`.
+    **Replacement:** none; the package only reads and writes the components of the former format for the migration.
+    For a backup, docs/persistence.md §11.
+- `store/txn` (12):
+  - `Store.ReadOnly`; `NewReadOnlyStore`, `NewStoreWithCodec`, `NewStoreWithCodecCapped`, `NewStoreWithOptions`,
+    `NewStoreWithOptionsCapped`; `Options.ResumeTxnSeq`. **Replacement:** `store.OpenCtx` and `Opened.Store`.
+  - methods and fields of `Tx`: `AttachWriteTx`, `CommitWALOnly`. **Replacement:** `Tx.Commit`.
+  - `DefaultIDBatch`, `ErrAnnexUnresolvable`, `MaxIDBatch`. **Replacement:** none.
+
+### Upgrading from v0.19.0
+
+1. Stop the program and copy the store directory (`cp -Rp STORE BACKUP`).
+2. Build the converter: `go build -o gograph-migrate ./cmd/gograph-migrate` in a checkout of this version. It converts
+   stores with `string` keys and `float64` weights.
+3. Run `gograph-migrate -store STORE`. It prints the number of nodes and relationships it wrote and the path of the kept
+   original.
+4. When it refuses with `the old WAL tail needs the previous engine's recovery`, nothing has changed. That is the normal
+   answer for a store whose constraints were created after its last checkpoint. Take one checkpoint with v0.19.0, using
+   the program in [docs/migration-v1.md](docs/migration-v1.md#tails-that-need-the-previous-engine), and repeat step 3.
+5. Change the program: `lpg.New` as above; `cypher.NewEngineWithOpened(opened)` in place of the constructors with
+   constraints, schema or recovery; no `store/checkpoint` wiring; `Opened.PagedRecovery` in place of `Opened.Recovery`.
+6. Open the store, and compare the counts of nodes and relationships, the constraints and the indexes with those from
+   before.
+7. To go back: `mv STORE STORE.migrated`, `mv STORE.v2-backup STORE`, and start the program built with v0.19.0.
+
 ### Added
 
 - `store.Opened.Health` and `store.ErrDegraded` (`graph/lpg/paged.Graph.Health`, `ErrDegraded`): the state of
@@ -104,8 +315,6 @@ and the project follows [Semantic Versioning](https://semver.org/).
   a sign before the `P` (rmp #3921).
 - The time zone database of Go is part of every program that uses the engine (about 410 KB), for hosts
   without one; the database of the host comes first (rmp #3921).
-- `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
-  (rmp #3908).
 - `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
   (rmp #3908).
 - `ceil()`, `floor()` and `round()` of an Integer return a Float, as openCypher 9 specifies.

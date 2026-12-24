@@ -64,9 +64,10 @@ for doc in "${DOCS[@]}"; do
     fail=1
     continue
   fi
-  # Extract the SHA from a line like:
+  # Extract the SHA from a line like (|| true: without it a missing footer ends
+  # the script here, under set -e, before it can be reported):
   #   *Last reviewed: 2026-05-22 against commit `abcd123`. ...*
-  sha="$(grep -oE 'against commit `[0-9a-f]+`' "$doc" | head -n1 | sed -E 's/.*`([0-9a-f]+)`.*/\1/')"
+  sha="$(grep -oE 'against commit `[0-9a-f]+`' "$doc" | head -n1 | sed -E 's/.*`([0-9a-f]+)`.*/\1/' || true)"
   if [[ -z "$sha" ]]; then
     echo "::error file=$doc::doc-freshness: missing 'Last reviewed: ... against commit <sha>' footer"
     fail=1

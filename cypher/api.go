@@ -9762,13 +9762,11 @@ func mergeItems(items []ir.MergeSetItem) []exec.MergeItem {
 // walker provides node enumeration; labelSrc provides label-filtered scans;
 // reg provides the built-in function registry; params are the query parameters.
 //
-// Sprint 25 support matrix:
-//   - [ir.AllNodesScan]
-//   - [ir.NodeByLabelScan]
-//   - [ir.Selection] (predicate is an always-true stub)
-//   - [ir.Projection]
-//   - [ir.ProduceResults] (required as root)
-//   - [ir.Expand] (stub; child rows pass through, rel/dst vars bound to NULL)
+// The root of plan must be an [ir.ProduceResults]. BuildPlan builds the reading
+// operators, [ir.Selection] and [ir.Expand] with their full semantics included.
+// It has no mutator and no index manager: an updating operator and an index
+// operator are refused with an error. [BuildPlanWithMutator] builds the updating
+// operators.
 func BuildPlan(
 	plan ir.LogicalPlan,
 	walker nodeWalkerIface,

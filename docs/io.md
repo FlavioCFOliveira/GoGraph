@@ -40,10 +40,10 @@ Default options match the most common conventions:
 - `#` comment lines skipped,
 - no header (override with `Options.HasHeader = true`).
 
-```go
-g, n, err := csv.ReadInto(file, csv.DefaultOptions())
-// ... use g ...
-csv.Write(out, g, csv.DefaultOptions())
+```go gate:given=file,out
+adj, n, err := csv.ReadInto(file, csv.DefaultOptions())
+// ... check err, use adj ...
+n, err = csv.Write(out, adj, csv.DefaultOptions())
 ```
 
 A third optional column is parsed as an `int64` edge weight.
@@ -99,8 +99,8 @@ label omitted when zero. Identifiers containing non-alphanumeric
 characters are double-quoted with proper escaping. A key that is not valid
 UTF-8 is refused with `dot.ErrInvalidUTF8` (rmp #4000).
 
-```go
-dot.Write(os.Stdout, g)
+```go gate:given=adj
+err := dot.Write(os.Stdout, adj)
 ```
 
 ## JSON Lines (NDJSON)

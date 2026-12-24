@@ -3,11 +3,12 @@
 # check_doc_freshness.sh.
 #
 # Builds a throwaway git repository containing the four gated reference
-# doc paths and verifies three properties of the freshness gate:
+# doc paths and verifies four properties of the freshness gate:
 #   1. Freshly-stamped docs PASS (exit 0).
 #   2. A content-only edit that does NOT re-stamp the footer FAILS
 #      (exit non-zero) with the re-stamp error message.
 #   3. Re-stamping the footer in a follow-up commit PASSES again.
+#   4. A doc without a footer is reported, and the other docs are checked.
 #
 # This is the regression gate for the strict re-stamp rule: property 2
 # fails on the un-extended script and passes once the strict check is
@@ -51,9 +52,9 @@ run_gate() { ( cd "$tmp" && bash "$SCRIPT" ); }
 
 # 1) Fresh docs must pass.
 if run_gate >"$tmp/out1" 2>&1; then
-  echo "PASS [1/3]: fresh footers accepted"
+  echo "PASS [1/4]: fresh footers accepted"
 else
-  echo "FAIL [1/3]: fresh footers were rejected"; cat "$tmp/out1"; exit 1
+  echo "FAIL [1/4]: fresh footers were rejected"; cat "$tmp/out1"; exit 1
 fi
 
 # 2) Content-only edit without a re-stamp must fail.
@@ -63,12 +64,12 @@ fi
   git commit -qam "edit bolt body, leave footer stale"
 )
 if run_gate >"$tmp/out2" 2>&1; then
-  echo "FAIL [2/3]: stale-after-edit doc was accepted"; cat "$tmp/out2"; exit 1
+  echo "FAIL [2/4]: stale-after-edit doc was accepted"; cat "$tmp/out2"; exit 1
 else
   if grep -q "did not update the 'Last reviewed:" "$tmp/out2"; then
-    echo "PASS [2/3]: edit-without-restamp rejected with the expected message"
+    echo "PASS [2/4]: edit-without-restamp rejected with the expected message"
   else
-    echo "FAIL [2/3]: rejected, but not with the strict re-stamp message"; cat "$tmp/out2"; exit 1
+    echo "FAIL [2/4]: rejected, but not with the strict re-stamp message"; cat "$tmp/out2"; exit 1
   fi
 fi
 
@@ -85,9 +86,24 @@ fi
   git commit -qam "re-stamp bolt footer"
 )
 if run_gate >"$tmp/out3" 2>&1; then
-  echo "PASS [3/3]: re-stamped footer accepted"
+  echo "PASS [3/4]: re-stamped footer accepted"
 else
-  echo "FAIL [3/3]: re-stamped footer was rejected"; cat "$tmp/out3"; exit 1
+  echo "FAIL [3/4]: re-stamped footer was rejected"; cat "$tmp/out3"; exit 1
+fi
+
+# 4) A doc without a footer must be reported, not end the script in silence.
+(
+  cd "$tmp"
+  printf '# persistence\n\nno footer\n' > docs/persistence.md
+  git commit -qam "drop the persistence footer"
+)
+if run_gate >"$tmp/out4" 2>&1; then
+  echo "FAIL [4/4]: a doc without a footer was accepted"; cat "$tmp/out4"; exit 1
+elif grep -q "docs/persistence.md::doc-freshness: missing 'Last reviewed:" "$tmp/out4" \
+  && grep -q "doc-freshness OK: docs/bolt.md" "$tmp/out4"; then
+  echo "PASS [4/4]: missing footer reported, the other docs still checked"
+else
+  echo "FAIL [4/4]: rejected without naming the missing footer"; cat "$tmp/out4"; exit 1
 fi
 
 echo "ALL CASES PASSED"

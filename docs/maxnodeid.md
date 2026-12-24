@@ -29,7 +29,7 @@ Algorithms that allocate per-NodeID buffers use `MaxNodeID()` as the buffer leng
 
 `csr.CSR.LiveMask`, `LiveNodes` and `LiveCount` enumerate only the NodeIDs that participate in at least one edge:
 
-```go
+```go gate:given=c,ranks
 for _, id := range c.LiveNodes() { // sorted []graph.NodeID
 	fmt.Println(id, ranks[id])
 }

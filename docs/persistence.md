@@ -9,6 +9,10 @@ How GoGraph stores a graph durably, commits transactions, and recovers after a c
 | Isolation level and its proof | [`isolation-design.md`](isolation-design.md) |
 | Metric names | [`metrics.md`](metrics.md) |
 | Read-only analytic export (Tier 2) | [`tier2.md`](tier2.md) |
+| Conversion of a store written by v0.19.0 or earlier | [`migration-v1.md`](migration-v1.md) |
+| Format versions, supported platforms | [`semver.md`](semver.md) |
+
+To operate a store: [open](#3-opening-a-store), [close](#8-close), [back up and restore](#11-backup-and-restore), [detect a stopped store](#12-detecting-a-stopped-store), [upgrade and roll back](#13-upgrade-and-rollback).
 
 A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph-migrate` (`internal/migrate`); `store.OpenCtx` refuses it (§3).
 
@@ -40,6 +44,7 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 | Path | Content |
 |---|---|
 | `wal.control` | WAL control file, version 3; its durable rename commits the creation of the store |
+| `wal` | A fixed marker, 54 bytes, with which a release that predates `wal.control` refuses the store instead of reading it |
 | `wal.d/` | WAL segments (`wal.DefaultSegmentSize` = 16 MiB) |
 | `wal.lock` | WAL lock; a second process opening the store gets `wal.ErrWALLocked` |
 | `pages/nodes.bin`, `rels.bin`, `props.bin`, `dense.bin`, `index.bin`, `undo.bin` | Data files, 16 KiB pages (format §3.1) |
@@ -47,6 +52,62 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 `pages.tmp/` and `.bulk-build/` exist only while a store is created (format §3.2).
 
 ## 3. Opening a store
+
+This program opens the store in the directory given as its argument, creates it when it is absent, writes a node and counts the nodes:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("usage: people DIR")
+	}
+	if err := run(context.Background(), os.Args[1]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, dir string) (err error) {
+	opened, err := store.OpenCtx(ctx, dir, store.Options[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	if err != nil {
+		return err
+	}
+	// The error of Close matters: it tells a clean stop from a failed one.
+	defer func() { err = errors.Join(err, opened.Close()) }()
+
+	eng := cypher.NewEngineWithOpened(opened)
+	res, err := eng.RunInTx(ctx, "CREATE (:Person {name: 'Alice'})", nil)
+	if err != nil {
+		return err // nothing was written
+	}
+	if err := errors.Join(res.Err(), res.Close()); err != nil {
+		return err
+	}
+	people, err := opened.Graph().Order(ctx) // the number of nodes
+	if err != nil {
+		return err
+	}
+	fmt.Println("nodes:", people)
+	return nil
+}
+```
+
+Schema definitions are part of the store: every engine constructor reads them from it, and none takes the constraints or indexes of a recovery. The parent directory of a new store must exist.
 
 `store.OpenCtx(ctx, dir, opts)` (`store.Open` without ctx) is `store.OpenPagedCtx` with no extra paged options. It returns a `*store.Opened`:
 
@@ -151,7 +212,7 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 |---|---|
 | COMMIT record larger than half the WAL buffer (more than about 260 598 distinct count deltas at 16 MiB) | refused before anything is logged with `paged.ErrTxTooLarge` (wraps `wal.ErrCreditsTooLarge`); rolled back; the store stays usable; a larger `WALBufferBytes` raises the limit (D654) |
 | `txn.Store` transaction with more ops than `MaxTxnOps` | `txn.ErrTransactionTooLarge`; nothing written |
-| WAL fsync fails | the store fail-stops: every later operation returns an error wrapping `store.ErrStoreUnavailable` |
+| WAL fsync fails | the store fail-stops: the commit and every later write return an error wrapping `store.ErrStoreUnavailable`; for reads see §12 |
 | page write-back fails (eviction or checkpoint) | the page cache fail-stops; every later operation, the commit of an open transaction included, returns an error wrapping `store.ErrStoreUnavailable` |
 | panic inside the commit path | before the timestamp: rolled back; after the COMMIT record is durable: published as on success; while durability is unknown: fail-stop. The panic is then re-raised (D653) |
 
@@ -175,10 +236,6 @@ When the log holds any record after the CHECKPOINT record of the checkpoint that
 
 An index or constraint definition left POPULATING by a CREATE that never returned success is dropped by Open, in one transaction, before Open returns; that transaction waits for a recovery loser that still holds the definition to finish its rollback. If that drop does not commit, the open fails and the definition is dropped by the next open; if it commits but reports an error, the open fails with the definition already dropped. It is never rebuilt. A schema definition committed POPULATING through `Tx.CreateSchema` or `Tx.SetSchemaState` and not made ONLINE in the same open of the store is dropped by the next open, before that open returns.
 
-### Health check
-
-`Opened.Health()` returns nil while the store and its background services work. An error that wraps `store.ErrStoreUnavailable` means that the store has stopped and must be closed and reopened. One that wraps `store.ErrDegraded` means that the store serves, but purge, the page reclaimer or the last checkpoint failed; the error names the service and the cause. The call reads memory only.
-
 ## 8. Close
 
 `DB.CloseCtx` runs format §15.8: refuse new work; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher and the prefetcher; let purge finish, for at most 1 s and within `ctx` (what it leaves is purged after the next open); stop purge and the rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
@@ -191,7 +248,7 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 | `store.ErrIOFailure` | a data-file read, write, fsync or extension failed (not a full device) |
 | `store.ErrDiskFull` | a data file could not grow; transient, nothing acknowledged was lost |
 | `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient |
-| `store.ErrStoreUnavailable` | the store fail-stopped; every operation returns it until reopened |
+| `store.ErrStoreUnavailable` | the store fail-stopped; every write returns it until the store is closed and opened again (§12) |
 | `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. A caller that uses the cursors of `Kernel()` itself gets the storage error, such as `pagecache.ErrClosed` |
 | `store.ErrLegacyFormat`, `store.ErrUncommittedStore`, `store.ErrUncleanRecovery` | refused opens (§3) |
 | `paged.ErrTxTooLarge`, `txn.ErrTransactionTooLarge`, `undo.ErrTxUndoLimit` | transaction above a size bound (§5.4, §5.5) |
@@ -204,3 +261,171 @@ Bolt status codes: `bolt/server/errors.go` and format §17.
 ## 10. Bulk creation
 
 `bulk.Build(ctx, dir, …)` creates a paged store in an absent or empty directory from streams of nodes (keys, labels, properties) and relationships (types, weights, properties), with indexes and constraints, outside the transactional write path; `cmd/gograph-import` runs it. On error nothing it created remains; on success the store is committed with an empty redo tail.
+
+## 11. Backup and restore
+
+A backup is a copy of the whole store directory, taken while no process has the store open. The module has no online backup.
+
+**Never copy the directory of an open store**, also when nothing seems to write to it. A copy reads the files one after another, while commits append to the WAL and checkpoints rewrite pages, move the redo position in `wal.control` and delete WAL segments. The copy then mixes several instants of the store. An open does not detect every such copy: some open without an error and later fail with `store.ErrCorruption`, and some answer with wrong values and no error at all.
+
+### Back up
+
+1. Close the store. In the process that has it open, call `Close` and check that it returns nil (§8); a program that serves Bolt closes it with `Server.Shutdown` ([`bolt.md`](bolt.md#graceful-shutdown)). A process that died without closing leaves a store that can be copied too: the open of the copy recovers it (§7).
+2. Copy the directory, with its permissions, to a directory that does not exist yet:
+
+   ```bash
+   cp -Rp /var/lib/gograph/store /backup/gograph-2026-12-24
+   sync
+   ```
+
+3. Open the store again.
+
+`pages/`, `wal`, `wal.control` and `wal.d/` belong together. A copy that lacks one of them, or that combines files of two backups, is no backup.
+
+### Verify
+
+Verify a copy of the backup, not the backup itself: an open writes to the directory. `cp -Rp /backup/gograph-2026-12-24 /tmp/verify`, then run this program with `/tmp/verify`. It reads every node, relationship and property:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("usage: verify DIR")
+	}
+	if err := verify(context.Background(), os.Args[1]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func verify(ctx context.Context, dir string) (err error) {
+	if _, err := os.Stat(dir); err != nil {
+		return err // OpenCtx would create an empty store
+	}
+	opened, err := store.OpenCtx(ctx, dir, store.Options[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, opened.Close()) }()
+
+	eng := cypher.NewEngineWithOpened(opened)
+	for _, query := range []string{
+		"MATCH (n) RETURN count(n), sum(size(keys(properties(n))))",
+		"MATCH ()-[r]->() RETURN count(r), sum(size(keys(properties(r))))",
+	} {
+		res, err := eng.Run(ctx, query, nil)
+		if err != nil {
+			return err
+		}
+		for res.Next() {
+			fmt.Println(query, "=>", res.ValueAt(0), res.ValueAt(1))
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+```
+
+Compare the figures with those of the store at the time of the backup.
+
+### Restore
+
+1. Stop every process that has the store open.
+2. Move the damaged directory away, and copy the backup into its place:
+
+   ```bash
+   mv /var/lib/gograph/store /var/lib/gograph/store.damaged
+   cp -Rp /backup/gograph-2026-12-24 /var/lib/gograph/store
+   ```
+
+3. Open the store with the codecs it was created with. Commits made after the backup are not in it.
+
+## 12. Detecting a stopped store
+
+A store stops when it can no longer keep its guarantees: a page cannot be written back, the WAL cannot be written or synced (a full device included), a page is corrupt, purge meets an error that cannot pass. It never resumes by itself. Every write then returns an error for which `errors.Is(err, store.ErrStoreUnavailable)` is true, with the cause in its text.
+
+**A host asks the store with `Opened.Health()`**, which reads memory only, so a health endpoint can call it at any rate:
+
+```go
+import (
+	"errors"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+)
+
+// state describes the store for a health endpoint. Only "ok" and "degraded"
+// serve writes.
+func state(opened *store.Opened[string, float64]) string {
+	err := opened.Health()
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, lpg.ErrClosed):
+		return "closed"
+	case errors.Is(err, store.ErrStoreUnavailable):
+		return fmt.Sprintf("stopped, close and reopen the store: %v", err)
+	case errors.Is(err, store.ErrDegraded):
+		return fmt.Sprintf("degraded: %v", err)
+	default:
+		return err.Error()
+	}
+}
+```
+
+| `Health()` returns | State |
+|---|---|
+| nil | the store and its background services work |
+| an error that wraps `store.ErrDegraded` | the store serves, but purge, the page reclaimer or the last checkpoint failed and is tried again; the error names the service and the cause |
+| an error that wraps `store.ErrStoreUnavailable` | the store has stopped |
+| an error that wraps `lpg.ErrClosed` | the store was closed; after a stop it wraps both errors, so test this one first |
+
+**Do not take a statement that succeeds as proof that the store runs.** After a failed WAL fsync, reading Cypher statements still answer from the committed data; after a failed data-page write they fail when they reach the store. `RETURN 1` reads nothing and succeeds on a stopped store. On a closed store every statement fails with `lpg.ErrClosed`.
+
+`Health` returns nil while an open transaction holds back purge and the undo space is used up: reads work and every write fails with `undo.ErrUndoSpace` (§5.5). One client that opens a transaction and goes silent is enough ([`bolt.md`](bolt.md#abandoned-transactions)). Watch the errors of the application's writes, and the gauge `undo.space.live_bytes` against `UndoSpaceLimit` ([`metrics.md`](metrics.md)). A check over Bolt: [`bolt.md`](bolt.md#health-check).
+
+**Use the readers of `lpg.Graph` that return an error.** The others (`NodeLabels`, `HasNodeLabel`, `GetNodeProperty`, `NodeProperties`, `EdgeProperties`, `GetEdgeProperty` and their `ByID`, `AsOf` and `ReadView` forms) have no error result: on a stopped or closed store they answer as if the node had no label and no property.
+
+| Instead of | Use |
+|---|---|
+| `NodeLabels`, `HasNodeLabel` | `NodeLabelsCtx` |
+| `NodeProperties` | `NodePropertiesCtx` |
+| `GetNodeProperty` | `NodePropertyCtx` |
+| `EdgeProperties` | `EdgePropertiesCtx` |
+| `GetEdgeProperty` | `EdgePropertyCtx` |
+
+`HasEdge`, `Order`, `Size` and `View` return an error too; after an iteration of a `View`, check `View.Err`.
+
+To recover, close the store and open it again. `Close` returns the cause; that is expected here. The open recovers every acknowledged commit from the WAL (§7). If the cause is a failing device or a full disk, remove it first. If the open is refused, keep the directory as it is, and restore a backup beside it (§11).
+
+## 13. Upgrade and rollback
+
+**From v0.19.0 or an earlier release**, the store has to be converted: follow [`migration-v1.md`](migration-v1.md). The changes of the API are in [`CHANGELOG.md`](../CHANGELOG.md).
+
+**Between builds that use the paged format**, the store is opened as it is. The format versions are in [`semver.md`](semver.md#on-disk-formats); a store of a version the build does not know is refused.
+
+1. Close the store and take a backup (§11). It is the only way back that does not depend on the new build.
+2. Start the new build, and check the store (§12) and its counts.
+3. To roll back, stop the new build, restore the backup, and start the old build. Commits made under the new build are lost.
+
+---
+
+*Last reviewed: 2026-12-24 against commit `76cdae1a`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

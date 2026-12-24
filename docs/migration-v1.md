@@ -59,10 +59,16 @@ the migrated store. The check runs only on Linux, Darwin, FreeBSD and OpenBSD
 
 ## Running the migration
 
-Build the command from this module:
+Build the command in a checkout of this module:
 
 ```bash
 go build -o gograph-migrate ./cmd/gograph-migrate
+```
+
+or in a module that requires this one:
+
+```bash
+go build -o gograph-migrate github.com/FlavioCFOliveira/GoGraph/cmd/gograph-migrate
 ```
 
 Run it on the stopped store:
@@ -169,6 +175,44 @@ fold the tail into the snapshot with the previous engine, then migrate:
    `store.DB` owns a checkpointer and was given `store.WithFinalCheckpoint`.
 3. Rerun `gograph-migrate`.
 
+This program does steps 1 and 2. Build it in a module that requires
+`github.com/FlavioCFOliveira/GoGraph v0.19.0`, and pass it the store directory:
+
+```go gate:skip=it uses the API of v0.19.0, which this release does not have
+package main
+
+import (
+	"errors"
+	"log"
+	"os"
+	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("usage: fold DIR")
+	}
+	dir := os.Args[1]
+	opened, err := store.Open(dir, store.Options[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	var mu sync.Mutex
+	cp := checkpoint.New(checkpoint.Config{Dir: dir}, opened.Graph(), opened.WAL(), &mu,
+		checkpoint.WithCommitSerialiser[string, float64](opened.Store().RunUnderCommitLock))
+	if err := errors.Join(cp.RunCheckpoint(), opened.Close()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
 ## Verification
 
 1. Open the migrated store with `store.OpenCtx(ctx, dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})`.
@@ -188,12 +232,22 @@ fold the tail into the snapshot with the previous engine, then migrate:
 | Error | Meaning |
 |---|---|
 | `*store.LegacyFormatError` (`store.ErrLegacyFormat`) | The directory is still in the previous format. |
-| `*store.UncommittedStoreError` (`store.ErrUncommittedStore`) | Data files without a committed control file: a creation that never committed. |
+| `*store.UncommittedStoreError` (`store.ErrUncommittedStore`) | A creation that never committed. |
+| `store.ErrCorruption` | A part of a committed store is missing; the message names it. Keep the directory. |
+| `wal.ErrWALLocked` | Another process has the store open or is creating it. |
 | `*store.UncleanPagedError` (`store.ErrUncleanRecovery`) | The paged WAL does not end cleanly. |
 
 ## Rollback
 
-Before the backup is deleted: remove `<store>` and rename `<store>.v2-backup`
-to `<store>`. The restored directory opens only with v0.19.0; this release
+Before the backup is deleted, with no process using the store:
+
+```bash
+mv STORE STORE.migrated
+mv STORE.v2-backup STORE
+```
+
+Do not open a migrated store with v0.19.0. It refuses it with `recovery did not
+complete cleanly` and `wal: control file is corrupt`; the store is not damaged.
+The restored directory opens only with v0.19.0; this release
 refuses it with `store.ErrLegacyFormat`. Writes made to the migrated store are
 not carried back.

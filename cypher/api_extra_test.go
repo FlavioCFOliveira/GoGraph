@@ -178,7 +178,7 @@ func TestEngine_Selection_PropertyFilter(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Expand — MATCH (n)-[r]->(m) RETURN n  (stub: row count == node count)
+// Expand — MATCH (n)-[r]->(m) RETURN n  (one row per relationship)
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Expand_NoEdges(t *testing.T) {

@@ -84,8 +84,11 @@ and are freed by purge once no reader needs them.
 | `PurgeMaxTxs` | 256 (`undo.DefaultPurgeMaxTxs`) | Transactions purged per pass. |
 | `PurgeMaxRecords` | 16 384 (`undo.DefaultPurgeMaxRecords`) | Undo records visited per pass. |
 
-Long-running readers hold undo. If `undo.space.live_bytes` approaches
-`UndoRetentionBytes`, shorten read transactions or raise the limits.
+Open transactions hold undo. An explicit one, read-only or not, holds it until it
+ends, also when its client is silent; at `UndoSpaceLimit` every write fails while it
+stays open. A reading autocommit statement is revoked instead. If
+`undo.space.live_bytes` approaches `UndoRetentionBytes`, end or shorten the open
+transactions, or raise the limits.
 
 ## Concurrent writers
 
@@ -160,6 +163,10 @@ the installed metrics backend ([backend integration](metrics.md#backend-integrat
 | `lpg.mvcc.conflict_rate` | gauge | Write-write conflicts. |
 
 Every series above is listed in [metrics.md](metrics.md) with its source file.
+
+A store that has stopped, and a reader that hides it, are covered in
+[persistence §12](persistence.md#12-detecting-a-stopped-store): check the store with
+`store.Opened.Health`, and read through `NodePropertyCtx` and the other `Ctx` readers.
 
 ## Sizing procedure
 

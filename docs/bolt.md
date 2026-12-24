@@ -4,42 +4,45 @@ GoGraph includes a Bolt v5 server compatible with `neo4j-go-driver` v5 and `cyph
 
 ## Quick start
 
-```go
-import (
-    "context"
-    "log"
+A program that serves an in-memory graph. For a store on disk, see
+[Deployment](#deployment).
 
-    "github.com/FlavioCFOliveira/GoGraph/bolt/server"
-    "github.com/FlavioCFOliveira/GoGraph/cypher"
-    "github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-    "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+```go
+package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// Every graph is a directed multigraph, as openCypher semantics require:
-// relationships are directed, and a CREATE always adds a relationship
-// (including a parallel edge between an existing node pair). Weightless is the
-// right choice here because Cypher has no edge-weight concept, so the per-node
-// weight column carries no information; see docs/cypher.md "Graph
-// configuration" for the full rationale and the one case that excludes it.
-g := lpg.New[string, float64](adjlist.Config{Weightless: true})
-eng := cypher.NewEngine(g)
+func main() {
+	// Cypher has no edge weights, so the graph is weightless; see
+	// docs/cypher.md, "Graph configuration".
+	g, err := lpg.New[string, float64](lpg.Config{Weightless: true}, codec.String(), nil)
+	if err != nil {
+		log.Fatalf("graph: %v", err)
+	}
+	eng := cypher.NewEngine(g)
 
-// NewServer returns an error and is secure-by-default: it refuses a nil Auth
-// with ErrNoAuthHandler rather than silently accepting every client. Use the
-// explicit NoAuthHandler{} value to opt out, for development only — it logs a
-// warning. See Authentication below for a real handler.
-srv, err := server.NewServer(eng, server.Options{
-    MaxConnections: 1024,
-    Auth:           server.NoAuthHandler{},
-})
-if err != nil {
-    log.Fatalf("bolt: %v", err)
+	// NewServer refuses a nil Auth with ErrNoAuthHandler. NoAuthHandler accepts
+	// every client and is for development only; see Authentication below.
+	// Closer closes the graph after the last connection has ended.
+	srv, err := server.NewServer(eng, server.Options{
+		Auth:   server.NoAuthHandler{},
+		Closer: g,
+	})
+	if err != nil {
+		log.Fatalf("bolt: %v", err)
+	}
+	if err := srv.ListenAndServe(context.Background(), "127.0.0.1:7687"); err != nil {
+		log.Fatalf("bolt: %v", err)
+	}
 }
-go func() {
-    if err := srv.ListenAndServe(context.Background(), ":7687"); err != nil {
-        log.Printf("bolt: %v", err)
-    }
-}()
 ```
 
 ## Supported Bolt versions
@@ -52,18 +55,17 @@ supported minor within that slot's range (rmp #3711).
 
 ## Authentication
 
-```go
+```go gate:given=
 opts := server.Options{
     Auth: server.BasicAuthHandler{
-        Validate: func(user, pass string) error {
-            if user != "neo4j" || pass != "password" {
-                return server.ErrAuthFailed
-            }
-            return nil
-        },
+        Validate: server.ConstantTimeValidate("neo4j", "password"),
     },
 }
 ```
+
+`ConstantTimeValidate` accepts one principal and compares in constant time. A
+`Validate` function of your own must return `server.ErrAuthFailed` (or another
+error) to refuse, and must not compare secrets with `==`.
 
 ## TLS
 
@@ -74,7 +76,7 @@ nil `TLSConfig` means plain TCP (`NewServer` logs a warning in that case).
 AEAD-only ECDHE cipher list for the 1.2 handshake, with TLS 1.3 negotiated
 automatically. It carries no certificate, so the caller must supply one:
 
-```go
+```go gate:given=cert
 cfg := server.DefaultTLSConfig()
 cfg.Certificates = []tls.Certificate{cert}
 opts := server.Options{TLSConfig: cfg}
@@ -86,7 +88,7 @@ certificate only once the new pair reads, parses, pairs, and its leaf is valid
 at the current instant; a reload that fails any of those leaves the working
 certificate in service and reports the error through `onError`:
 
-```go
+```go gate:given=stop
 reloader, err := server.NewCertReloader("/etc/gograph/tls.crt", "/etc/gograph/tls.key", nil)
 if err != nil {
     log.Fatalf("bolt: tls: %v", err)
@@ -214,22 +216,35 @@ from a listener built with keep-alive **off**, so it can actually fail.
 
 ### Abandoned transactions
 
-**An abandoned transaction no longer blocks anybody.** Until rmp #2305/#2306 an
-open explicit **write** transaction held the engine's writer serialisation and its
-global visibility barrier for its whole lifetime, so a client that sent `BEGIN` and
-then stopped talking stalled every other reader and writer on the server; that is
-the outage the bounds below were built for, and it is gone. Two gates in
-`bolt/server/e2e_concurrent_write_tx_test.go` assert its absence against the
-official driver: `TestE2E_TwoExplicitWriteTransactionsOverlap` and
-`TestE2E_AnIdleExplicitTransactionDoesNotStallAnotherWriter`.
+**One client that opens a transaction and goes silent can stop every write of the
+server.** With the default options nothing ends the transaction while its
+connection lives. Reads go on. There are two ways:
 
-What an abandoned transaction still costs is **memory**, not other clients'
-progress: it pins an MVCC read snapshot, so no version it could still reach is
-reclaimable while it lives, and it occupies one of the reclamation horizon's fixed
-number of slots. An availability failure became a memory-and-slot failure, so
-raising — or removing — `MaxTxIdleTime` is now a memory-growth risk rather than an
-availability one. That is the trade rmp #2807 took, and the next paragraphs state
-its price.
+* **Undo space.** An open explicit transaction, read or write, holds a snapshot from
+  its `BEGIN`. No version that the snapshot can still reach is purged, so the undo
+  space grows with the writes of all clients. At `UndoSpaceLimit` (8 GiB by default,
+  [persistence.md §5.5](persistence.md#55-undo-space-and-retention)) every write fails with
+  `Neo.TransientError.Request.ResourceExhaustion`, until the transaction ends. An
+  explicit transaction is never revoked to make room; the stream of an autocommit
+  statement is.
+* **Write admission.** A write transaction holds one of the slots of the store from its
+  first write to its end: 256 by default, fewer with a memory budget
+  ([persistence.md §5.2](persistence.md#52-admission)). A client that opens that many
+  connections, writes once on each and goes silent holds them all. The writes of the
+  other clients then wait without an error, for as long as their own timeout allows.
+
+It also keeps what it wrote: a write to the same node or relationship is refused with
+`Neo.TransientError.Transaction.Outdated`. `store.Opened.Health` reports none of
+these, because the store itself works. An open transaction does not otherwise block
+other readers and writers (`TestE2E_TwoExplicitWriteTransactionsOverlap`,
+`TestE2E_AnIdleExplicitTransactionDoesNotStallAnotherWriter`).
+
+**Set `MaxTxIdleTime` on every server whose clients you do not control**, to more than
+the longest pause a client makes inside a transaction. It ends a silent transaction
+and frees all it holds. Set `DefaultTxTimeout` too, against a client that keeps
+sending messages and never commits, and `cypher.EngineOptions` and `MaxStatementTimeout`
+against long statements. To end one transaction by hand, see
+[Inspecting and terminating transactions](#inspecting-and-terminating-transactions).
 
 **rmp #2806 raised those bounds; rmp #2807 removed them.** `MaxTxIdleTime` went
 from 5 s to 30 minutes and then to **0**; `DefaultTxTimeout` and
@@ -250,10 +265,10 @@ total bound and the connection read deadline are all disabled, and the read
 deadline is what used to tear the connection down and roll the transaction back as
 a side effect.
 
-**The count bounds are untouched**, and they are what bounds the resource:
-`MaxConnections` (1024), `MaxOpenTxPerPrincipal` (2048) and the reclamation
-horizon's fixed 1024 slots. PostgreSQL bounds by count too; only the time bound
-went.
+**The count bounds are untouched**: `MaxConnections` (1024),
+`MaxOpenTxPerPrincipal` (2048) and the reclamation horizon's fixed 1024 slots. They
+limit how many transactions are open, not what one of them costs: a single one is
+enough to use up the undo space.
 
 **The remedy is the operator's**, and it is PostgreSQL's: set `MaxTxIdleTime` to
 reclaim an abandoned transaction, `ConnTimeout` to reclaim the connection holding
@@ -323,17 +338,16 @@ their total lifetime, and `bolt.server.tx.quotarejected` the refused `BEGIN`s.
 
 ### Inspecting and terminating transactions
 
-The automatic bounds above reclaim an abandoned transaction eventually. When an
-operator needs to act sooner — or simply to find out *which* client is holding
-the barrier — the server exposes the two primitives directly:
+The bounds above, once set, end an abandoned transaction. When an operator needs to
+act sooner, or to find out *which* client holds a transaction open, the server exposes the two primitives directly:
 
-```go
+```go gate:given=srv,txID
 for _, tx := range srv.Transactions() { // oldest first
     log.Printf("%s principal=%s mode=%s state=%s elapsed=%v query=%q",
         tx.ID, tx.Principal, tx.Mode, tx.State, tx.Elapsed, tx.Query)
 }
 
-if err := srv.TerminateTransaction(id); err != nil {
+if err := srv.TerminateTransaction(txID); err != nil {
     // errors.Is(err, server.ErrNoSuchTransaction) when it already ended
 }
 ```
@@ -343,8 +357,9 @@ transaction, oldest first, so the one most likely to be blocking others comes
 first. `TerminateTransaction` rolls one back atomically — every statement of it,
 exactly as a client `ROLLBACK` would. It does **not** release a writer lock: the
 engine's writer serialisation and visibility barrier were retired, so what an
-abandoned transaction actually pins is version memory (no version it can still
-reach is reclaimable while it lives), not other clients' progress.
+abandoned transaction holds is undo space, and a write admission slot once it has
+written (see [Abandoned transactions](#abandoned-transactions)); both are free once
+it has ended.
 
 **What the client is told.** On its next request-phase message the terminated
 connection receives `Neo.ClientError.Transaction.Terminated` — "the transaction has
@@ -652,7 +667,7 @@ concurrent use; the per-connection message loop is single-threaded.
 
 ## Graceful shutdown
 
-```go
+```go gate:given=srv
 ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 defer cancel()
 if err := srv.Shutdown(ctx); err != nil {
@@ -684,68 +699,75 @@ can still be writing. A failed close is returned, not swallowed.
 ### Standalone binary
 
 There is no standalone binary in this repository. Embed the server in your own
-`cmd/` entry-point:
+`cmd/` entry-point. This one serves the store in the directory `GOGRAPH_STORE`,
+which it creates when it is absent:
 
 ```go
 package main
 
 import (
-    "context"
-    "log"
-    "os"
-    "os/signal"
-    "syscall"
-    "time"
+	"context"
+	"errors"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-    "github.com/FlavioCFOliveira/GoGraph/bolt/server"
-    "github.com/FlavioCFOliveira/GoGraph/cypher"
-    "github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-    "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func main() {
-    // Every graph is a directed multigraph (a CREATE always adds a
-    // relationship, including a parallel edge between a pair). Weightless
-    // drops the per-node edge-weight column, which carries no information for
-    // the Cypher engine.
-    g   := lpg.New[string, float64](adjlist.Config{Weightless: true})
-    eng := cypher.NewEngine(g)
-    srv, err := server.NewServer(eng, server.Options{
-        MaxConnections: 1024,
-        Auth: server.BasicAuthHandler{Validate: func(user, pass string) error {
-            if user != os.Getenv("GOGRAPH_USER") || pass != os.Getenv("GOGRAPH_PASSWORD") {
-                return server.ErrAuthFailed
-            }
-            return nil
-        }},
-    })
-    if err != nil {
-        log.Fatalf("bolt: %v", err)
-    }
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
 
-    ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-    defer stop()
+func run() error {
+	dir, user, password := os.Getenv("GOGRAPH_STORE"), os.Getenv("GOGRAPH_USER"), os.Getenv("GOGRAPH_PASSWORD")
+	if dir == "" || user == "" || password == "" {
+		return errors.New("set GOGRAPH_STORE, GOGRAPH_USER and GOGRAPH_PASSWORD")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
 
-    go func() {
-        if err := srv.ListenAndServe(ctx, ":7687"); err != nil {
-            log.Printf("bolt: %v", err)
-        }
-    }()
+	opened, err := store.OpenCtx(ctx, dir, store.Options[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	if err != nil {
+		return err
+	}
+	srv, err := server.NewServer(cypher.NewEngineWithOpened(opened), server.Options{
+		Auth:   server.BasicAuthHandler{Validate: server.ConstantTimeValidate(user, password)},
+		Closer: opened, // closed after the last connection has ended
+	})
+	if err != nil {
+		return errors.Join(err, opened.Close())
+	}
 
-    <-ctx.Done()
-    shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-    defer cancel()
-    if err := srv.Shutdown(shutCtx); err != nil {
-        log.Printf("shutdown: %v", err)
-    }
+	served := make(chan error, 1)
+	go func() {
+		served <- srv.ListenAndServe(ctx, ":7687")
+		stop() // when the server cannot listen, end the program
+	}()
+
+	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		return err // connections are still open, or the store did not close cleanly
+	}
+	return <-served
 }
 ```
 
-The entry-point above embeds the in-memory engine, which owns no files. When the
-engine is backed by the durable stack instead, hand the `*store.DB` to the server
-as `Options.Closer` rather than closing it from the entry-point: the server then
-closes it only after every connection has drained, which is the one teardown order
-in which no in-flight transaction can still be writing. See
+`Options.Closer` is what closes the store. Do not close it from the entry-point
+while the server runs: the server closes it only after every connection has
+drained, when no transaction can still be writing. See
 [Graceful shutdown](#graceful-shutdown).
 
 ### Docker
@@ -775,12 +797,14 @@ Description=GoGraph Bolt server
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/gograph --addr :7687
+ExecStart=/usr/local/bin/gograph
+Environment=GOGRAPH_STORE=/var/lib/gograph/store
+# GOGRAPH_USER and GOGRAPH_PASSWORD, readable by root only
+EnvironmentFile=/etc/gograph/credentials
+StateDirectory=gograph
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65536
-# Environment=GOGRAPH_TLS_CERT=/etc/gograph/tls.crt
-# Environment=GOGRAPH_TLS_KEY=/etc/gograph/tls.key
 
 [Install]
 WantedBy=multi-user.target
@@ -799,9 +823,9 @@ systemctl enable --now gograph
 
 ### Metrics
 
-GoGraph emits latency histograms and counters via the `internal/metrics`
+GoGraph emits latency histograms and counters through the public `metrics`
 package. The default backend is a no-op; install a `metrics.Backend`
-implementation to activate collection. See [docs/metrics.md](metrics.md) for
+with `metrics.SetBackend` to activate collection. See [docs/metrics.md](metrics.md) for
 the full metric inventory.
 
 The Bolt server emits the following server-level counters, which give an
@@ -866,28 +890,80 @@ signal — a phantom live connection or an unreleased open transaction.
 
 ### Health check
 
-The Bolt server does not expose an HTTP health endpoint. To verify liveness,
-open a Bolt connection and send a `HELLO` / `RESET` sequence; a `SUCCESS`
-response confirms the server is ready.
+The Bolt server exposes no HTTP health endpoint. A check has to reach the store,
+because a server goes on answering after its store has stopped
+([persistence.md §12](persistence.md#12-detecting-a-stopped-store)):
 
-With `cypher-shell`:
+| Check | Store stopped by a data-file error | Store stopped by a WAL error |
+|---|---|---|
+| `VerifyConnectivity`, `RETURN 1` | succeeds | succeeds |
+| `MATCH (n) RETURN count(n)` | `Neo.TransientError.General.DatabaseUnavailable` | succeeds |
+| `BEGIN` of a write transaction | `Neo.TransientError.General.DatabaseUnavailable` | `Neo.TransientError.General.DatabaseUnavailable` |
+
+So open a write transaction, read in it, and roll it back. It writes nothing:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := check(ctx, "bolt://localhost:7687", os.Getenv("GOGRAPH_USER"), os.Getenv("GOGRAPH_PASSWORD")); err != nil {
+		log.Fatalf("unhealthy: %v", err)
+	}
+	fmt.Println("healthy")
+}
+
+func check(ctx context.Context, uri, user, password string) error {
+	driver, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(user, password, ""))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = driver.Close(ctx) }()
+	session := driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer func() { _ = session.Close(ctx) }()
+
+	// BeginTransaction, not ExecuteWrite: a managed transaction retries a
+	// TransientError and would hide the answer until the deadline.
+	tx, err := session.BeginTransaction(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Close(ctx) }() // rolls back
+	res, err := tx.Run(ctx, "MATCH (n) RETURN count(n)", nil)
+	if err != nil {
+		return err
+	}
+	_, err = res.Single(ctx)
+	return err
+}
+```
+
+For a client that sends one autocommit statement, such as `cypher-shell`, use a
+write that matches nothing. Both kinds of stopped store refuse it with
+`DatabaseUnavailable`:
 
 ```bash
 cypher-shell -a bolt://localhost:7687 -u neo4j -p password \
-    "RETURN 1 AS ok"
+    "MATCH (h:HealthCheck) REMOVE h.unused"
 ```
 
-With `neo4j-go-driver`:
-
-```go
-driver, _ := neo4j.NewDriverWithContext(
-    "bolt://localhost:7687",
-    neo4j.BasicAuth("neo4j", "password", ""),
-)
-if err := driver.VerifyConnectivity(ctx); err != nil {
-    log.Fatalf("not reachable: %v", err)
-}
-```
+Neither check finds a store that has no space left for undo records or data
+files: it accepts the transaction and refuses the first change with
+`Neo.TransientError.Request.ResourceExhaustion`. Watch the errors of the
+application's own writes for that code. A host that embeds the server asks the store
+with `Opened.Health`, which also reports a background service that keeps failing
+([persistence.md §12](persistence.md#12-detecting-a-stopped-store)).
 
 ---
 
@@ -906,6 +982,10 @@ The rules are tested in the order below; the first match wins.
 | `cypher.ErrInTransactionsNotAutocommit` (`CALL { … } IN TRANSACTIONS` outside an autocommit statement) | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
 | `context.DeadlineExceeded` | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `context.Canceled` | `Neo.ClientError.Transaction.Terminated` |
+| `store.ErrStoreUnavailable` (the store has stopped and must be closed and opened again) | `Neo.TransientError.General.DatabaseUnavailable` |
+| `store.ErrCorruption`, `store.ErrIOFailure` | `Neo.DatabaseError.General.UnknownError` |
+| `store.ErrCacheExhausted`, `store.ErrDiskFull`, `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` (a resource of the store is used up) | `Neo.TransientError.Request.ResourceExhaustion` |
+| `undo.ErrTxUndoLimit` (one transaction over `MaxTxUndoBytes`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `server.ErrAuthFailed` | `Neo.ClientError.Security.Unauthorized` |
 | `server.ErrInvalidTransition` | `Neo.ClientError.Request.InvalidFormat` |
 | `*parser.ParseError` | `Neo.ClientError.Statement.SyntaxError` |
@@ -950,8 +1030,12 @@ would include the change it collided with, and `neo4j-go-driver` v5.28.4 retries
 on exactly that classification; `Neo.TransientError.Transaction.Terminated` was
 rejected as the code for it, because the same driver rewrites that spelling to a
 `ClientError` *before* reading the classification, so it would never be retried.
-`wal.ErrDurabilityFailed` is deliberately **not** transient: the writer is
-poisoned and the next attempt fails the same way.
+`wal.ErrDurabilityFailed` alone is deliberately **not** transient: the writer is
+poisoned and the next attempt fails the same way. A commit whose WAL fsync fails
+stops the store, and its error also wraps `store.ErrStoreUnavailable`, whose rule
+comes first: the client receives `Neo.TransientError.General.DatabaseUnavailable`.
+The drivers retry that code in a managed transaction. The retries succeed only
+once the host has closed the store and opened it again.
 
 Error matching uses `errors.Is` and `errors.As`, so wrapped errors are matched
 correctly.
@@ -1027,8 +1111,8 @@ A few codes are produced directly by the session handlers rather than by the
   certificate chain is complete (leaf + intermediates).
 - Drivers that perform hostname verification require the certificate `CN` or a
   `SAN` entry to match the address used by the driver.
-- For development, pass `neo4j.TrustAll()` (Go driver) or
-  `--encryption=false` (cypher-shell) to skip certificate verification.
+- For development, connect with the scheme `bolt+ssc://` (or `neo4j+ssc://`),
+  which encrypts and does not verify the certificate. `bolt+s://` verifies it.
 
 ### Driver compatibility
 
@@ -1076,4 +1160,4 @@ cause:
 
 ---
 
-*Last reviewed: 2026-10-13 against commit `e91d42b2`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `76cdae1a`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

@@ -880,6 +880,7 @@ implement the `Backend` interface directly and install it via
 ```go
 import (
     "time"
+
     "github.com/FlavioCFOliveira/GoGraph/metrics"
 )
 
@@ -889,7 +890,7 @@ func (b *myBackend) IncCounter(name string, delta uint64)        { /* ... */ }
 func (b *myBackend) ObserveLatency(name string, d time.Duration) { /* ... */ }
 func (b *myBackend) SetGauge(name string, v float64)             { /* ... */ }
 
-metrics.SetBackend(&myBackend{})
+func install() { metrics.SetBackend(&myBackend{}) }
 ```
 
 `metrics.SetBackend(nil)` restores the no-op default. Backend swaps are

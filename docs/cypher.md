@@ -9,32 +9,53 @@ require.
 ## Quick start
 
 ```go
+package main
+
 import (
-    "context"
-    "github.com/FlavioCFOliveira/GoGraph/cypher"
-    "github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-    "github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-    "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// Weightless: true drops the per-node edge-weight column, which carries no
-// information for the engine (see "Graph configuration" below).
-g   := lpg.New[string, float64](adjlist.Config{Weightless: true})
-eng := cypher.NewEngine(g)
-
-res, err := eng.RunInTx(context.Background(),
-    "CREATE (n:Person {name: $name}) RETURN n",
-    map[string]expr.Value{"name": expr.StringValue("Alice")},
-)
-if err != nil {
-    // handle
+func main() {
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
-defer res.Close()
-for res.Next() {
-    rec := res.Record() // map[string]expr.Value
-    _ = rec
+
+func run(ctx context.Context) error {
+	// Cypher has no edge weights; see "Graph configuration" below.
+	g, err := lpg.New[string, float64](lpg.Config{Weightless: true}, codec.String(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = g.Close() }() // stops the engine and deletes its files
+	eng := cypher.NewEngine(g)
+
+	res, err := eng.RunInTx(ctx,
+		"CREATE (n:Person {name: $name}) RETURN n.name AS name",
+		map[string]expr.Value{"name": expr.StringValue("Alice")},
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Close() }()
+	for res.Next() {
+		fmt.Println(res.Record()["name"]) // Record returns a map[string]expr.Value
+	}
+	return res.Err() // an error that ended the rows early
 }
 ```
+
+It prints `"Alice"`. The graph of `lpg.New` is gone when it is closed. For a
+graph on disk, open a store and build the engine with
+`cypher.NewEngineWithOpened`
+([persistence.md §3](persistence.md#3-opening-a-store)).
 
 Write queries must use `RunInTx`; read queries may use `Run` directly.
 
@@ -57,7 +78,7 @@ same textual heuristic `RunAny`/`RunInTxAny` use to dispatch.
 ### Graph configuration
 
 Every graph is a directed multigraph, which is openCypher's data model, so no
-`adjlist.Config` field is needed for openCypher semantics: every relationship has
+`lpg.Config` field is needed for openCypher semantics: every relationship has
 one stored direction, and two `CREATE` statements between the same ordered pair
 yield two relationships. Undirected patterns are resolved by the engine:
 
@@ -66,19 +87,16 @@ yield two relationships. Undirected patterns are resolved by the engine:
 - `MERGE (a)-[r:T]-(b)` matches a relationship in either direction and, when none
   exists, creates one from `a` to `b`.
 
-`Weightless: true` is an optimisation. Cypher has no edge-weight concept: the
-engine records the zero weight for every relationship, and the one path that
-reads a weight back (transaction undo, restoring an edge a rolled-back write had
-removed) therefore only ever reads that same zero. The per-node `[]float64`
-weight column carries no information, and dropping it removes one heap object
-per node that has outgoing relationships — measured at 32 B/node for a degree-4
-graph and 64 B/node for degrees 5–8, the geometric capacity buckets the column
-is allocated in.
+`Weightless: true`, with a nil weight codec, is an optimisation. Cypher has no
+edge-weight concept: the engine records the zero weight for every relationship,
+so a stored weight carries no information. `lpg.New` refuses `Weightless` with a
+weight codec, and a nil codec without it (`lpg.ErrInvalidConfig`). For a store on
+disk, a nil `store.Options.WeightCodec` at creation has the same effect; it is
+fixed for the life of the store.
 
-`Weightless` carries one exclusion: do not set it on a graph you also
-intend to query with a weight-consuming `search/` algorithm (Dijkstra, A\*,
-Bellman-Ford, and the rest), which would then see every edge as weight 0. See
-`adjlist.Config.Weightless` for that contract in full.
+Do not set it on a graph you also intend to query with a weight-consuming
+`search/` algorithm (Dijkstra, A\*, Bellman-Ford, and the rest), which would then
+see every edge as weight 0.
 
 ---
 
@@ -598,6 +616,16 @@ CREATE (a)-[:KNOWS]->(b)
 ```
 
 `CREATE` always produces a new element; it never reuses an existing one.
+
+A parameter may hold the whole property map: `CREATE (n:Person $props)`, and the
+same in a relationship pattern. **A `null` parameter there is an empty map**: the
+element is created with its labels or its type and no property, as if each of its
+properties were `null`. This is a deliberate divergence from Neo4j (rmp #2036). A
+caller that must not create an empty element checks the parameter first. A
+parameter that is not passed raises `ParameterMissing`, and a value that is
+neither a map nor `null` a `TypeError`.
+`MATCH` and `MERGE` accept no parameter as a whole property map; write
+`MERGE (n:Person {id: $props.id})`.
 
 A relationship at a node that is null, as one an `OPTIONAL MATCH` did not find is, ends the
 statement with an `ArgumentError`, in `CREATE` and in `MERGE`.
@@ -1344,7 +1372,7 @@ Yields: `nodes LIST`, `relationships LIST`
 Use `$paramName` in a query and pass a `map[string]expr.Value` (or
 `map[string]any` via `RunAny`/`RunInTxAny`) at call time.
 
-```go
+```go gate:given=ctx,eng
 res, err := eng.Run(ctx,
     "MATCH (n:Person {name: $name}) RETURN n",
     map[string]expr.Value{"name": expr.StringValue("Alice")},
@@ -1353,7 +1381,7 @@ res, err := eng.Run(ctx,
 
 Alternatively, use the convenience wrapper:
 
-```go
+```go gate:given=ctx,eng
 res, err := eng.RunAny(ctx,
     "CREATE (n:Person {name: $name, age: $age})",
     map[string]any{"name": "Alice", "age": 30},
@@ -1413,7 +1441,7 @@ clears the plan cache, so the next run checks against the current schema.
 statements** in one all-or-nothing transaction, open an explicit transaction
 with `Engine.BeginTx`:
 
-```go
+```go gate:skip=the signature of a method
 func (e *Engine) BeginTx(ctx context.Context) (*cypher.ExplicitTx, error)
 ```
 
@@ -1432,18 +1460,13 @@ deferred to `COMMIT`: detection is first-updater-wins on the version chain, so t
 loser is known the moment it tries to install its version. Over Bolt the error maps
 to a `TransientError`, so the official driver's managed transactions retry it.
 
-An abandoned transaction no longer causes an outage, but it still pins the
-reclamation horizon — no version it could read is freed while it lives, and it
-holds one of the horizon's fixed slots. **`server.Options.MaxTxIdleTime` no longer
-bounds that by default.** Its default was 5 s, then 30 minutes under rmp #2806, and
-is **`0` — disabled — since rmp #2807**, matching PostgreSQL's
-`idle_in_transaction_session_timeout`. `Options.ConnTimeout` no longer reclaims a
-silent client either, for the same reason. So under the default configuration an
-abandoned transaction pins the horizon for as long as its connection lives, and an
-operator who needs the bound must set `Options.MaxTxIdleTime` explicitly. The full
-cost, and what TCP keep-alive does and does not reclaim, is on
-`DefaultMaxTxIdleTime` in `bolt/server/serve.go` and in
-[bolt.md](bolt.md).
+An open transaction holds back purge: no version its snapshot can still reach is
+freed while it lives, and after its first write it also holds one of the store's
+write admission slots. **A transaction that is never finished can therefore end in
+every write being refused**, when the undo space reaches its limit
+([persistence.md §5.5](persistence.md#55-undo-space-and-retention)). Always finish the
+handle. Over Bolt no timeout does it by default; the server's `Options.MaxTxIdleTime`
+does when it is set ([bolt.md](bolt.md#abandoned-transactions)).
 
 If `ctx` is already cancelled or its deadline has elapsed, `BeginTx` returns
 promptly, wrapping the context error.
@@ -1473,7 +1496,7 @@ transaction-wide undo log; `Commit` fsyncs the WAL
 log, while `Rollback` replays the undo log in reverse to restore the
 pre-transaction state.
 
-```go
+```go gate:given=ctx,eng
 tx, err := eng.BeginTx(ctx)
 if err != nil {
     // handle
@@ -1534,7 +1557,7 @@ visibility barrier, **nor** a WAL transaction, so it never serialises behind, or
 blocks, a concurrent writer — roughly doubling concurrent read throughput. What
 it does acquire is one MVCC read snapshot, held for the transaction's lifetime.
 
-```go
+```go gate:skip=the signature of a method
 func (e *Engine) BeginReadTx(ctx context.Context) (*cypher.ExplicitTx, error)
 ```
 
@@ -1556,7 +1579,7 @@ It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
   still reach is not purged until it finishes, so a long-lived read transaction
   holds undo space; the gauge `undo.space.live_bytes` reports the live undo
   space. Finish the handle promptly; over Bolt, the idle and total transaction timeouts
-  bound an abandoned one.
+  bound an abandoned one when they are set.
 - **Read-your-own-writes across transactions needs a `Session`.** The commit
   frontier is contiguous, so a commit is acknowledged at an instant that may not
   have published yet, and the same caller's next transaction can begin *below its
@@ -1577,7 +1600,7 @@ It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
   because the wait returns after one atomic load whenever the frontier has already
   passed the session's floor.
 
-  ```go
+  ```go gate:given=ctx,eng
   s := eng.NewSession()
   if _, err := s.RunInTx(ctx, "CREATE (:Person {name: 'ada'})", nil); err != nil {
       // handle
@@ -1590,7 +1613,7 @@ It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
   durable — but both release the transaction's read snapshot, so skipping them
   leaks a horizon slot for the life of the process.
 
-```go
+```go gate:given=ctx,eng
 tx, err := eng.BeginReadTx(ctx)
 if err != nil {
     // handle
@@ -1646,7 +1669,7 @@ the cap entirely.
   `percentileDisc()` — retains in one group. When exceeded the aggregator
   returns `funcs.ErrCollectItemsExceeded`, surfaced through `Result.Err`.
 
-```go
+```go gate:given=g
 eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
     MaxResultRows:   1_000_000,                  // override the default cap
     MaxResultBytes:  cypher.MaxResultBytesUnlimited, // opt out of the byte budget
@@ -2231,7 +2254,7 @@ Render a captured tree with `exec.RenderPlanNode`, which prints exactly what
 `Engine.Explain` prints for the same statement — the prefix and the Go APIs share
 one captured tree and one set of renderers.
 
-```go
+```go gate:given=ctx,eng
 r, err := eng.Run(ctx, "EXPLAIN MATCH (n:Person) RETURN n", nil)
 // ...
 fmt.Println(exec.RenderPlanNode(r.Plan()))
@@ -2638,6 +2661,19 @@ Pay particular attention to changes that alter *observed behaviour* — new APIs
 new default limits, and new typed errors — since a user who hits such a change
 consults the reference first.
 
+### Every Go example here is compiled
+
+`TestGuideGoBlocksCompile` (`internal/docscheck`) type-checks the ` ```go ` blocks of
+this document and of the other guides against the module. A block must compile as a
+reader copies it: a whole program, or statements that follow their own imports.
+Mark a fragment that takes names from the text around it:
+
+- ` ```go gate:given=ctx,eng ` declares the names; `givenTypes` in
+  `internal/docscheck/go_blocks_test.go` holds their types, and packages need no
+  import.
+- ` ```go gate:skip=<reason> ` leaves the block unchecked, for a bare signature or
+  code against another release.
+
 ### Every Cypher example here is executed
 
 The ` ```cypher ` blocks in this document are **executable documentation**.
@@ -2664,4 +2700,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-09-08 against commit `efd32fb9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `76cdae1a`: the quick start, graph configuration, parameters, CREATE and every Go example. The other sections were last reviewed on 2026-09-08 against `efd32fb9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

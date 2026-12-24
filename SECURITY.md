@@ -121,7 +121,9 @@ connections without credentials:
 | Connections that do not end during `Shutdown` | closed when its context ends, after 30 s at most |
 
 An authenticated client may stay idle, and keep a transaction open, without a time
-limit, because the connection pools of the official drivers do. Where
+limit, because the connection pools of the official drivers do. **One transaction
+left open can end in every write being refused**
+([docs/bolt.md](docs/bolt.md#abandoned-transactions)). Where
 authenticated clients are not trusted, set `Options.ConnTimeout`,
 `Options.MaxTxIdleTime` and `Options.DefaultStatementTimeout`.
 
