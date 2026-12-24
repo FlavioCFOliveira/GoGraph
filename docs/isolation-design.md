@@ -414,7 +414,8 @@ reached through `paged.Tx.InsertUnique` after the entity's record write):
 
 1. Take the undo reservation and WAL credits, holding no latch.
 2. Take the value stripe of the value's folded encoding (equal values,
-   including Int64/Float64 twins, share a stripe).
+   including Int64/Float64 twins and one instant with several offsets, share
+   a stripe).
 3. Resolve every candidate entry at the present state, as the snapshot
    `{StartTS: TxIDBase−1, TxID, AllOwnWrites}` (`Constraints.resolve`,
    `classify`): an own or committed holder is a violation

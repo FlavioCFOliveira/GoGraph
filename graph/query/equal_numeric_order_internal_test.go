@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // ----- the relation itself --------------------------------------------------
@@ -83,20 +84,22 @@ func TestEqualValue_UnifiedNumericEqualityIsExact(t *testing.T) {
 		{"bytes unequal length", lpg.BytesValue([]byte{1, 2}), lpg.BytesValue([]byte{1}), false},
 		{"bytes unequal content", lpg.BytesValue([]byte{1, 2}), lpg.BytesValue([]byte{1, 3}), false},
 
-		// A kind equalValue has never handled stays unhandled.
-		{"list is not equatable here", lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)}),
-			lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)}), false},
+		// Lists compare element by element (rmp #4026).
+		{"equal lists", lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)}),
+			lpg.ListValue([]lpg.PropertyValue{lpg.Float64Value(1)}), true},
+		{"lists that hold NaN", lpg.ListValue([]lpg.PropertyValue{lpg.Float64Value(math.NaN())}),
+			lpg.ListValue([]lpg.PropertyValue{lpg.Float64Value(math.NaN())}), false},
 		{"zero-kind values", lpg.PropertyValue{}, lpg.PropertyValue{}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := equalValue(tc.a, tc.b); got != tc.want {
-				t.Fatalf("equalValue(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+			if got := propeq.Equal(tc.a, tc.b); got != tc.want {
+				t.Fatalf("propeq.Equal(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
 			}
 			// Equality is SYMMETRIC. Asserting it here is what keeps the
 			// cross-kind numeric arm from being written in one direction only.
-			if got := equalValue(tc.b, tc.a); got != tc.want {
+			if got := propeq.Equal(tc.b, tc.a); got != tc.want {
 				t.Fatalf("equalValue is not symmetric: (%v, %v) = %v but the reverse = %v",
 					tc.a, tc.b, tc.want, got)
 			}
@@ -130,17 +133,17 @@ func TestEqualValue_NaNIsNeverEqual(t *testing.T) {
 		lpg.Int64Value(math.MinInt64),
 	}
 	for _, o := range others {
-		if equalValue(nan, o) {
-			t.Errorf("equalValue(NaN, %v) reported EQUAL; under openCypher equality every "+
+		if propeq.Equal(nan, o) {
+			t.Errorf("propeq.Equal(NaN, %v) reported EQUAL; under openCypher equality every "+
 				"comparison against NaN is false", o)
 		}
-		if equalValue(o, nan) {
-			t.Errorf("equalValue(%v, NaN) reported EQUAL", o)
+		if propeq.Equal(o, nan) {
+			t.Errorf("propeq.Equal(%v, NaN) reported EQUAL", o)
 		}
 	}
 	// The one that matters most, stated separately so a failure names it.
-	if equalValue(nan, nan) {
-		t.Fatal("equalValue(NaN, NaN) reported EQUAL: that is the EQUIVALENCE relation " +
+	if propeq.Equal(nan, nan) {
+		t.Fatal("propeq.Equal(NaN, NaN) reported EQUAL: that is the EQUIVALENCE relation " +
 			"(a value set folds NaN onto itself), not the EQUALITY relation this predicate " +
 			"implements")
 	}
@@ -172,10 +175,10 @@ func TestEqualValue_AgreesWithDegenerateRangeOnOrderableKinds(t *testing.T) {
 	agreedTrue := 0
 	for _, v := range orderable {
 		for _, e := range orderable {
-			eq := equalValue(v, e)
+			eq := propeq.Equal(v, e)
 			rg := valueInRange(v, e, e)
 			if eq != rg {
-				t.Fatalf("equalValue(%v, %v) = %v but valueInRange(%v, %v, %v) = %v: an equality "+
+				t.Fatalf("propeq.Equal(%v, %v) = %v but valueInRange(%v, %v, %v) = %v: an equality "+
 					"and the degenerate range over the same ORDERABLE value must agree (#2601)",
 					v, e, eq, v, e, e, rg)
 			}
@@ -198,8 +201,8 @@ func TestEqualValue_AgreesWithDegenerateRangeOnOrderableKinds(t *testing.T) {
 		lpg.TimeValue(time.Date(2026, time.August, 21, 12, 0, 0, 0, time.UTC)),
 	}
 	for _, v := range notOrderable {
-		if !equalValue(v, v) {
-			t.Errorf("equalValue(%v, %v) = false: openCypher makes this kind EQUATABLE", v, v)
+		if !propeq.Equal(v, v) {
+			t.Errorf("propeq.Equal(%v, %v) = false: openCypher makes this kind EQUATABLE", v, v)
 		}
 		if valueInRange(v, v, v) {
 			t.Errorf("valueInRange(%v, %v, %v) = true: openCypher does not ORDER this kind, so "+

@@ -372,9 +372,19 @@ func sameKindTemporal(r *rand.Rand, k lpg.TemporalKind, a lpg.Temporal) lpg.Temp
 	}
 }
 
+// instantOf returns t with its offset and zone taken out: a Time as nanoseconds from
+// midnight UTC. A DateTime holds its instant already.
+func instantOf(t lpg.Temporal) lpg.Temporal {
+	if t.Kind == lpg.TemporalTime {
+		t.Nanos -= int64(t.Offset) * 1e9
+	}
+	t.Offset, t.Zone = 0, ""
+	return t
+}
+
 // TestCompareTemporalOrder: on random triples of one ordered kind
 // CompareTemporal reports ok, is antisymmetric (c(a,b) = -c(b,a)), returns 0
-// exactly when a == b, and is transitive; across kinds and for Duration it
+// exactly when both are equal, and is transitive; across kinds and for Duration it
 // reports not ok.
 func TestCompareTemporalOrder(t *testing.T) {
 	env := testfw.Begin(t)
@@ -399,8 +409,11 @@ func TestCompareTemporalOrder(t *testing.T) {
 		if ab != -ba {
 			t.Fatalf("triple %d: not antisymmetric: c(a,b)=%d c(b,a)=%d for %+v, %+v", i, ab, ba, a, b)
 		}
-		if (ab == 0) != (a == b) {
-			t.Fatalf("triple %d: c(a,b)=%d but a==b is %v for %+v, %+v", i, ab, a == b, a, b)
+		// A DateTime and a Time are equal by instant: without its offset and zone, a value
+		// is its fields.
+		ia, ib := instantOf(a), instantOf(b)
+		if (ab == 0) != (ia == ib) {
+			t.Fatalf("triple %d: c(a,b)=%d but equal is %v for %+v, %+v", i, ab, ia == ib, a, b)
 		}
 		if ab <= 0 && bc <= 0 && ac > 0 || ab >= 0 && bc >= 0 && ac < 0 {
 			t.Fatalf("triple %d: not transitive: c(a,b)=%d c(b,c)=%d c(a,c)=%d for %+v, %+v, %+v", i, ab, bc, ac, a, b, c)

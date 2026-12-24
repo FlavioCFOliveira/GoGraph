@@ -246,10 +246,10 @@ func TestTimeValue_All(t *testing.T) {
 	if r := v.Equal(IntegerValue(0)); r != BoolValue(false) {
 		t.Errorf("Equal(Int) = %v; want false", r)
 	}
-	// Same instant, different offset → false (per docstring).
+	// The same instant with another offset is the same value (rmp #4025).
 	other := NewTime(12, 14, 15, 0, 3600)
-	if r := v.Equal(other); r != BoolValue(false) {
-		t.Errorf("Equal(other-offset) = %v; want false", r)
+	if r := v.Equal(other); r != BoolValue(true) || v.Hash() != other.Hash() || Compare(v, other) != 0 {
+		t.Errorf("one instant with two offsets: Equal %v, hashes %x and %x, Compare %d; want one value", r, v.Hash(), other.Hash(), Compare(v, other))
 	}
 	// UTC: "Z" suffix. The canonical form elides :00 seconds when
 	// seconds and nanos are both zero, matching the openCypher TCK.

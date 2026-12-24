@@ -239,7 +239,11 @@ func (p *PagedPropIndex) LookupAppendContext(ctx context.Context, value expr.Val
 	if !ok {
 		return dst, nil
 	}
-	return p.appendSeek(ctx, true, pv, nil, nil, dst)
+	out, err := p.appendSeek(ctx, true, pv, nil, nil, dst)
+	if errors.Is(err, index.ErrUnsupportedSeek) {
+		return p.scanSeek(ctx, newSeekMatch(true, pv, nil, nil), dst, nil)
+	}
+	return out, err
 }
 
 // rangeBound converts an inclusive expression bound to an index bound; nil is
@@ -312,7 +316,7 @@ func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, bu
 // equals v at the transaction's current snapshot, which sees its own earlier
 // writes (index entries are written with the records, D9a) — a complete
 // candidate set, so ok is true. A value the index cannot seek
-// ([index.ErrUnsupportedSeek]: a list holding numbers) declines (ok false), which
+// ([index.ErrUnsupportedSeek]: a list holding numbers, DateTime or Time) declines (ok false), which
 // leaves MERGE on its label walk (rmp #3779). A read failure is recorded on the
 // source and declines too.
 func (p *PagedPropIndex) Candidates(v lpg.PropertyValue, dst []uint64) ([]uint64, bool) {
@@ -386,6 +390,11 @@ func (p *PagedPropIndex) relHits(ctx context.Context, eq bool, v lpg.PropertyVal
 		err = rc.SeekEqual(ctx, idx, v, snap)
 	} else {
 		err = rc.SeekRange(ctx, idx, lo, hi, snap)
+	}
+	if eq && errors.Is(err, index.ErrUnsupportedSeek) {
+		var hits []RelIndexHit
+		_, err = p.scanSeek(ctx, newSeekMatch(true, v, nil, nil), nil, &hits)
+		return hits, err
 	}
 	if err != nil {
 		return nil, fmt.Errorf("exec: paged relationship seek of %s(%s): %w", p.token, p.prop, err)

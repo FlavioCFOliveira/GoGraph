@@ -167,18 +167,22 @@ func TestUpgradeLegacyTagged(t *testing.T) {
 }
 
 // TestCompareTemporal pins the order: same kind only, Duration unordered, and 0
-// exactly for identical values.
+// exactly for equal values: a zoned one is its instant (rmp #4025).
 func TestCompareTemporal(t *testing.T) {
 	t.Parallel()
 	d1, d2 := Temporal{Kind: TemporalDate, Days: 1}, Temporal{Kind: TemporalDate, Days: 2}
 	if c, ok := CompareTemporal(d1, d2); !ok || c != -1 {
 		t.Fatalf("date order = %d, %v", c, ok)
 	}
-	// 12:00+01:00 and 11:00Z are the same instant but not the same value.
+	// 12:00+01:00 and 11:00Z are the same instant.
 	a := Temporal{Kind: TemporalTime, Nanos: 12 * 3600 * nanosPerSecond, Offset: 3600}
 	b := Temporal{Kind: TemporalTime, Nanos: 11 * 3600 * nanosPerSecond}
-	if c, ok := CompareTemporal(a, b); !ok || c == 0 {
-		t.Fatalf("distinct times compare %d, %v", c, ok)
+	if c, ok := CompareTemporal(a, b); !ok || c != 0 {
+		t.Fatalf("one instant with two offsets compares %d, %v", c, ok)
+	}
+	b.Nanos++
+	if c, ok := CompareTemporal(a, b); !ok || c != -1 {
+		t.Fatalf("a time before another = %d, %v", c, ok)
 	}
 	if c, ok := CompareTemporal(a, a); !ok || c != 0 {
 		t.Fatalf("a time against itself = %d, %v", c, ok)

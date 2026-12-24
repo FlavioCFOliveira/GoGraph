@@ -55,9 +55,9 @@ const (
 //	Duration       Months, Days, Seconds, Nanos (of the second, in [0, 1e9))
 //
 // Every other field is zero. A Temporal is a plain value: it is comparable with
-// ==, and == is the equality the property layer uses (two values are equal when
-// they are the same value in the same representation, exactly as the tagged
-// strings they replace compared).
+// ==, which holds for the same value in the same representation. That is not the
+// equality of openCypher: two DateTime, or two Time, of one instant with other offsets
+// are equal there ([CompareTemporal]; rmp #4025).
 type Temporal struct {
 	// Zone is the IANA zone name of a DateTime in a named zone.
 	Zone string
@@ -272,10 +272,11 @@ func (t *Temporal) UnmarshalBinary(data []byte) error {
 
 // CompareTemporal orders two temporals of the same kind, returning -1, 0 or +1.
 // ok is false when the kinds differ or the kind is Duration, which openCypher
-// does not order. It returns 0 exactly when a == b, so a range [v, v] and an
-// equality on v agree: Date by day; LocalTime by time of day; Time by instant,
-// then offset; LocalDateTime by wall clock; DateTime by instant, then offset,
-// then zone name.
+// does not order. It returns 0 exactly when openCypher holds a and b to be equal, so a
+// range [v, v] and an equality on v agree: Date by day; LocalTime by time of day;
+// LocalDateTime by wall clock; Time and DateTime by instant, whatever the offset and the
+// zone (CIP2016-06-14: zoned instants compare as if normalised to UTC; rmp #4025). The
+// instant of a Time is its time of day less its offset, not wrapped at midnight.
 func CompareTemporal(a, b Temporal) (c int, ok bool) {
 	if a.Kind != b.Kind || a.Kind == TemporalDuration {
 		return 0, false
@@ -288,21 +289,12 @@ func CompareTemporal(a, b Temporal) (c int, ok bool) {
 	case TemporalTime:
 		ia := a.Nanos - int64(a.Offset)*nanosPerSecond
 		ib := b.Nanos - int64(b.Offset)*nanosPerSecond
-		if c := cmpInt64(ia, ib); c != 0 {
-			return c, true
-		}
-		return cmpInt64(int64(a.Offset), int64(b.Offset)), true
+		return cmpInt64(ia, ib), true
 	case TemporalLocalDateTime, TemporalDateTime:
 		if c := cmpInt64(a.Seconds, b.Seconds); c != 0 {
 			return c, true
 		}
-		if c := cmpInt64(a.Nanos, b.Nanos); c != 0 {
-			return c, true
-		}
-		if c := cmpInt64(int64(a.Offset), int64(b.Offset)); c != 0 {
-			return c, true
-		}
-		return strings.Compare(a.Zone, b.Zone), true
+		return cmpInt64(a.Nanos, b.Nanos), true
 	}
 	return 0, false
 }

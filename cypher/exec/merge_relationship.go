@@ -41,6 +41,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // MergeRelationship matches-or-creates a single-hop directed relationship
@@ -495,8 +496,8 @@ func (op *MergeRelationship) matchesRelProps(srcKey, dstKey string, handle uint6
 		// Route through the shared MERGE equality helper so relationship
 		// MERGE matches with the same openCypher `=` semantics as node MERGE,
 		// including cross-type numeric equality (1 == 1.0). See
-		// [mergePropValueEquals] in merge_search.go (rmp #1240).
-		if !mergePropValueEquals(got, p.value) {
+		// [propeq.Equal] (rmp #1240).
+		if !propeq.Equal(got, p.value) {
 			return false
 		}
 	}

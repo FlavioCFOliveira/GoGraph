@@ -3,8 +3,8 @@ package exec
 // minmax_canonical.go — the canonical min/max tie representative (rmp #2124).
 //
 // [expr.Compare] orders some distinct representations as equal: int 1 and
-// float 1.0, +0.0 and -0.0, two NaN payloads, two DateTimes at the same instant
-// in different zones, and lists or maps built from such values. min and max
+// float 1.0, +0.0 and -0.0, two NaN payloads, two DateTimes or two
+// Times of one instant with different offsets, and lists or maps built from such values. min and max
 // used to keep the FIRST-SEEN member of such a tie, so the representation they
 // returned depended on scan order, which is not stable across independently
 // built graphs. They now keep the canonical-least member, defined below.
@@ -34,8 +34,8 @@ func canonicalBefore(a, b expr.Value) bool { return canonicalOrder(a, b) < 0 }
 // nested list (rmp #3987).
 //
 // The order: an integer precedes a float; two floats order by IEEE-754 bit
-// pattern; two DateTimes by UTC offset, then location name; two lists element by
-// element; two maps by sorted key list, then value by value. Every other kind
+// pattern; two DateTimes by UTC offset, then location name; two Times by UTC offset;
+// two lists element by element; two maps by sorted key list, then value by value. Every other kind
 // ties under Compare only when the representations are identical, so it is 0.
 func canonicalOrder(a, b expr.Value) int {
 	switch av := a.(type) {
@@ -61,6 +61,10 @@ func canonicalOrder(a, b expr.Value) int {
 			return cmp.Compare(ao, bo)
 		}
 		return cmp.Compare(av.T.Location().String(), bv.T.Location().String())
+	case expr.TimeValue:
+		if bv, ok := b.(expr.TimeValue); ok {
+			return cmp.Compare(av.OffsetSec, bv.OffsetSec)
+		}
 	case expr.ListValue:
 		bv, ok := b.(expr.ListValue)
 		if !ok {

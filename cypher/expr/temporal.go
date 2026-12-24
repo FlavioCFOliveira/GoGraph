@@ -320,9 +320,16 @@ func NewTime(h, m, s, ns, offsetSec int) TimeValue {
 // Kind implements [Value].
 func (v TimeValue) Kind() Kind { return KindTime }
 
-// Hash implements [Value].
+// instant returns the nanoseconds from midnight UTC to v: negative, or past the end of the
+// day, when the offset carries it over midnight. It alone decides the equality, the hash
+// and the order of a Time.
+func (v TimeValue) instant() int64 {
+	return v.Nanos - int64(v.OffsetSec)*int64(time.Second)
+}
+
+// Hash implements [Value]. Equal values have one hash: it is that of the instant.
 func (v TimeValue) Hash() uint64 {
-	h := uint64(v.Nanos)*257 + uint64(int64(v.OffsetSec))
+	h := uint64(v.instant()) * 257
 	return h ^ (h >> 32)
 }
 
@@ -331,15 +338,16 @@ func (v TimeValue) String() string {
 	return formatNanosToTime(v.Nanos) + formatOffsetSec(int(v.OffsetSec))
 }
 
-// Equal implements [Value] with 3VL semantics. Two TimeValues are equal iff
-// both Nanos and OffsetSec are identical (note: 12:00+00 ≠ 13:00+01:00 even
-// though they refer to the same instant; this matches openCypher).
+// Equal implements [Value] with 3VL semantics. Two TimeValues are equal iff they are
+// the same instant, as two DateTimeValues are: 12:00Z = 13:00+01:00 (CIP2016-06-14: zoned
+// instants compare as if normalised to UTC; rmp #4025). 00:30+01:00 is not 23:30Z, which
+// is a day later.
 func (v TimeValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
 	}
 	o, ok := other.(TimeValue)
-	return BoolValue(ok && v.Nanos == o.Nanos && v.OffsetSec == o.OffsetSec)
+	return BoolValue(ok && v.instant() == o.instant())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -47,6 +47,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // ConstraintKind distinguishes UNIQUE from NOT_NULL constraints.
@@ -1626,7 +1627,8 @@ func humanConstraintValue(v lpg.PropertyValue) string {
 // IEEE-754 bits. Value-equivalence is exact-value-based and therefore transitive
 // — the property a value-set map key requires — so two integers beyond 2^53 that
 // share a float64 rounding are NOT folded together (they are distinct values).
-// Times use an injective RFC3339Nano form, bytes base64. Both the live check and
+// Times use an injective RFC3339Nano form, bytes base64, and temporals the folded key of
+// store/index, one for each instant. Both the live check and
 // the recovery re-seed apply this same function to the lpg.PropertyValue, so
 // they agree on what counts as a duplicate.
 func propertyValueToString(value lpg.PropertyValue) (string, bool) {
@@ -1656,16 +1658,13 @@ func propertyValueToString(value lpg.PropertyValue) (string, bool) {
 		raw, _ := value.Bytes()
 		return "\x00x\x00" + base64.StdEncoding.EncodeToString(raw), true
 	case lpg.PropTemporal:
-		// The typed canonical text: kind-prefixed and canonical, so injective,
-		// and two values share a key exactly when they are the same value in the
-		// same representation — the identity the tagged string carried before
-		// rmp #3186.
-		t, _ := value.Temporal()
-		text, err := t.MarshalText()
+		// The key the paged UNIQUE constraint decides on: two DateTime, or two Time, of
+		// one instant share it, whatever their offsets and zones (rmp #4025).
+		key, err := sindex.AppendFoldedKey([]byte("\x00d\x00"), value)
 		if err != nil {
 			return "", false
 		}
-		return "\x00d\x00" + string(text), true
+		return string(key), true
 	case lpg.PropPoint:
 		// Equal points (same SRID, coordinates equal under ==) share a key: -0.0
 		// is folded onto +0.0, which == treats as equal.
@@ -1711,9 +1710,9 @@ func floatCanonicalKey(f float64) string {
 	return "\x00#f\x00" + strconv.FormatUint(math.Float64bits(f), 16)
 }
 
-// encodeListKey builds an injective canonical key for a PropList by joining
-// its elements' own canonical keys with a separator the element encoding
-// cannot itself produce, so two distinct lists never share a key. A null
+// encodeListKey builds an injective canonical key for a PropList: its elements' own
+// canonical keys, each after its length, so two distinct lists never share a key
+// whatever bytes the elements hold. A null
 // element (the zero PropertyValue) is encoded with a dedicated marker so a
 // list containing a null is distinguished from a shorter list.
 func encodeListKey(elems []lpg.PropertyValue) string {
@@ -1721,12 +1720,14 @@ func encodeListKey(elems []lpg.PropertyValue) string {
 	b = append(b, "\x00l\x00"...)
 	b = strconv.AppendInt(b, int64(len(elems)), 10)
 	for _, e := range elems {
-		b = append(b, 0x1f) // unit separator: not produced by the element keys
-		if k, ok := propertyValueToString(e); ok {
-			b = append(b, k...)
-		} else {
-			b = append(b, "\x00n\x00"...) // explicit null-element marker
+		k, ok := propertyValueToString(e)
+		if !ok {
+			k = "\x00n\x00" // explicit null-element marker
 		}
+		b = append(b, ' ')
+		b = strconv.AppendInt(b, int64(len(k)), 10)
+		b = append(b, ':')
+		b = append(b, k...)
 	}
 	return string(b)
 }

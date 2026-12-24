@@ -152,10 +152,13 @@ func seekGroup(v value.PropertyValue) (group, value.TemporalKind, bool) {
 
 // SeekEqual returns a cursor over the entities whose value of the indexed
 // property equals v at snapshot s, under openCypher equality: an integer and
-// a float are equal when they are the same number, −0.0 equals 0.0, and NaN
-// equals nothing. Each candidate is rechecked against the version s sees
-// (D9a). Ids come in ascending order within each numeric kind. It fails with
-// ErrUnsupportedSeek for a list holding numbers and with an error wrapping
+// a float are equal when they are the same number, −0.0 equals 0.0, NaN
+// equals nothing, and two DateTime, or two Time, of one instant are equal
+// whatever their offsets and zones (rmp #4025): the seek covers the keys of all
+// of them. Each candidate is rechecked against the version s sees
+// (D9a). Ids come in ascending order within one encoded value. It fails with
+// ErrUnsupportedSeek for a list holding numbers, DateTime or Time, whose equal
+// lists have many encodings, and with an error wrapping
 // record.ErrInvalidValue for a value the property store refuses.
 func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*PropCursor, error) {
 	c := p.cursor(ctx, s)
@@ -179,10 +182,16 @@ func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc
 	case value.PropList:
 		elems, _ := v.List()
 		for _, e := range elems {
-			if k := e.Kind(); k == value.PropInt64 || k == value.PropFloat64 {
+			if k := e.Kind(); k == value.PropInt64 || k == value.PropFloat64 || zoned(e) {
 				c.Close()
 				return nil, ErrUnsupportedSeek
 			}
+		}
+		err = c.addPoint(v)
+	case value.PropTemporal:
+		if zoned(v) {
+			err = c.addClassRange(&Bound{Value: v}, &Bound{Value: v})
+			break
 		}
 		err = c.addPoint(v)
 	default:
@@ -394,6 +403,16 @@ func (c *PropCursor) addClassRange(lo, hi *Bound) error {
 	}
 	var lob, hib [1]byte
 	loExcl, hiExcl := lo != nil && lo.Exclusive, hi != nil && hi.Exclusive
+	if n := instantEnc(class); n != 0 {
+		// The offset and the zone after the instant do not count: the range begins and
+		// ends between two instants.
+		if lo != nil {
+			loEnc, loExcl = instantEnd(loEnc[:n], lo.Exclusive), false
+		}
+		if hi != nil {
+			hiEnc, hiExcl = instantEnd(hiEnc[:n], !hi.Exclusive), true
+		}
+	}
 	if loEnc == nil {
 		lob[0] = class
 		loEnc = lob[:]
@@ -411,6 +430,35 @@ func (c *PropCursor) addClassRange(lo, hi *Bound) error {
 	}
 	c.addEncRange(loEnc, hiEnc, loExcl, hiExcl)
 	return nil
+}
+
+// zoned reports whether v is a DateTime or a Time: a value whose encoding goes on after
+// its instant.
+func zoned(v value.PropertyValue) bool {
+	t, ok := v.Temporal()
+	return ok && (t.Kind == value.TemporalDateTime || t.Kind == value.TemporalTime)
+}
+
+// instantEnc returns the length of the encoding of a class up to its instant, 0 for a class
+// that is not zoned.
+func instantEnc(class byte) int {
+	switch class {
+	case classZonedTime:
+		return temporalTimeEnc
+	case classZonedDateTime:
+		return temporalDateTimeEnc
+	}
+	return 0
+}
+
+// instantEnd returns the lower end of the encodings that begin with the instant enc, or,
+// when after is set, the lowest encoding past all of them.
+func instantEnd(enc []byte, after bool) []byte {
+	if !after {
+		return enc
+	}
+	end, _ := prefixSuccessor(nil, enc) // the class byte is below 0xFF
+	return end
 }
 
 // addNumericRange adds one Int64 and one Float64 range admitting exactly the

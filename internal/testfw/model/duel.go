@@ -714,7 +714,7 @@ func (d *duel[N, W]) indexTargets(spec *paged.IndexSpec) []seekTarget {
 }
 
 // seekUnsupported reports a value an equality seek refuses: a list holding a
-// number (index.PropIndex.SeekEqual).
+// number, a DateTime or a Time (index.PropIndex.SeekEqual).
 func seekUnsupported(v value.PropertyValue) bool {
 	l, ok := v.List()
 	if !ok {
@@ -722,6 +722,9 @@ func seekUnsupported(v value.PropertyValue) bool {
 	}
 	for _, e := range l {
 		if k := e.Kind(); k == value.PropInt64 || k == value.PropFloat64 {
+			return true
+		}
+		if t, _ := e.Temporal(); t.Kind == value.TemporalDateTime || t.Kind == value.TemporalTime {
 			return true
 		}
 	}

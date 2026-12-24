@@ -8,6 +8,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // TestQuery_NilPattern_NodeIDs verifies the public surface tolerates
@@ -188,7 +189,7 @@ func TestQuery_EqualValue_AllKinds(t *testing.T) {
 // reach the fallthrough we set BOTH sides to kind 0.
 func TestQuery_EqualValue_UnknownKind(t *testing.T) {
 	t.Parallel()
-	if equalValue(lpg.PropertyValue{}, lpg.PropertyValue{}) {
+	if propeq.Equal(lpg.PropertyValue{}, lpg.PropertyValue{}) {
 		t.Fatal("equalValue with two zero-kind values must return false (kind 0 is unhandled)")
 	}
 }

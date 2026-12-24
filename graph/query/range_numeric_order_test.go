@@ -27,17 +27,20 @@ package query_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -168,10 +171,6 @@ func TestWithRange_UnifiedNumericOrder(t *testing.T) {
 		// Cross-family bounds can never both hold, whatever the value.
 		{"int lo / string hi", lpg.Int64Value(1), lpg.StringValue("9"), nil},
 		{"string lo / float hi", lpg.StringValue("1"), lpg.Float64Value(9), nil},
-
-		// Kinds openCypher does not order at all.
-		{"bool bounds", lpg.BoolValue(false), lpg.BoolValue(true), nil},
-		{"bytes bounds", lpg.BytesValue([]byte{0}), lpg.BytesValue([]byte{9}), nil},
 	}
 
 	nonEmpty := 0
@@ -211,6 +210,45 @@ func TestWithRange_UnifiedNumericOrder(t *testing.T) {
 	if nonEmpty == 0 {
 		t.Fatal("no case expects a non-empty answer; the whole table would be vacuous")
 	}
+}
+
+// TestWithRange_RefusesBoundsWithoutAnOrder: a bound that no value compares with is an
+// error, not an empty answer (rmp #4026).
+func TestWithRange_RefusesBoundsWithoutAnOrder(t *testing.T) {
+	testfw.Begin(t)
+	g, _ := buildMixedValueGraph(t)
+	one := lpg.Int64Value(1)
+	for name, v := range map[string]lpg.PropertyValue{
+		"bool":     lpg.BoolValue(true),
+		"bytes":    lpg.BytesValue([]byte{9}),
+		"list":     lpg.ListValue([]lpg.PropertyValue{one}),
+		"time":     lpg.TimeValue(time.Unix(0, 0)),
+		"duration": lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDuration, Days: 1}),
+		"null":     {},
+	} {
+		for _, bounds := range [][2]lpg.PropertyValue{{v, v}, {one, v}, {v, one}} {
+			if err := rangeErr(t, g, bounds[0], bounds[1]); !errors.Is(err, query.ErrUnorderedBound) {
+				t.Errorf("%s: %v, want ErrUnorderedBound", name, err)
+			}
+		}
+	}
+}
+
+// rangeErr returns the error of a pattern over g with the range [lo, hi].
+func rangeErr(t *testing.T, g *lpg.Graph[string, int64], lo, hi lpg.PropertyValue) error {
+	t.Helper()
+	pg, ok := g.Backend().(*paged.Graph[string, int64])
+	if !ok {
+		t.Fatalf("backend %T is not the paged engine", g.Backend())
+	}
+	m, err := query.NewStore(pg).Match(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Vertex(t.Context(), query.WithRange[string, int64](rnProp, lo, hi))
+	err = m.Err()
+	m.Close()
+	return err
 }
 
 // TestWithRange_AbsentPropertyNeverMatches pins that the labelled node with no

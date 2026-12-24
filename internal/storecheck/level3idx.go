@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
@@ -611,7 +612,7 @@ func (c *checker) checkConstraints() error {
 			}
 			typ = t
 		}
-		seen := map[string]uint64{}
+		seen := map[string][]holder{}
 		c.entityValues(d.Entity, d.TokenID, d.PropKeyID, func(id uint64, v lpg.PropertyValue, has bool, pg uint64, off int, k pagefile.FileKind) {
 			switch kind {
 			case index.ConstraintNotNull:
@@ -630,14 +631,47 @@ func (c *checker) checkConstraints() error {
 				if err != nil {
 					return
 				}
-				if other, dup := seen[string(fk)]; dup {
-					c.addPage(KindConstraint, k, pg, int64(off), "constraint %q: entities %d and %d hold equal values", d.Name, min(id, other), max(id, other))
+				h := holder{id: id, zoned: zonedText(v)}
+				same := seen[string(fk)]
+				for _, o := range same {
+					if o.zoned == h.zoned {
+						c.addPage(KindConstraint, k, pg, int64(off), "constraint %q: entities %d and %d hold equal values", d.Name, min(id, o.id), max(id, o.id))
+						return
+					}
 				}
-				seen[string(fk)] = id
+				if len(same) > 0 {
+					c.addPage(KindInstantPair, k, pg, int64(off), "constraint %q: entities %d and %d hold one instant with different offsets or zones", d.Name, min(id, same[0].id), max(id, same[0].id))
+				}
+				seen[string(fk)] = append(same, h)
 			}
 		})
 	}
 	return nil
+}
+
+// holder is an entity that holds a value of a UNIQUE constraint.
+type holder struct {
+	zoned string // zonedText of the value
+	id    uint64
+}
+
+// zonedText returns the offsets and zones of the DateTime and Time values in v, "" when it
+// has none: where two equal values that a UNIQUE constraint once took for different differ.
+func zonedText(v lpg.PropertyValue) string {
+	var b strings.Builder
+	add := func(v lpg.PropertyValue) {
+		if t, ok := v.Temporal(); ok && (t.Kind == lpg.TemporalDateTime || t.Kind == lpg.TemporalTime) {
+			fmt.Fprintf(&b, "%d%q ", t.Offset, t.Zone)
+		}
+	}
+	if elems, ok := v.List(); ok {
+		for _, e := range elems {
+			add(e)
+		}
+	} else {
+		add(v)
+	}
+	return b.String()
 }
 
 // statsConv is the identity converter of statistics values.

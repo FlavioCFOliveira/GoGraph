@@ -2489,6 +2489,41 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
 case-sensitive in the constructors. A `datetime` base keeps its instant in the hour that a zone repeats. After a
 truncation to a part of a second, every given part of a second counts.
 
+## Declared divergence: DateTime and Time are equal by instant
+
+Two `DateTime` values, or two `Time` values, are **equal when they are the same instant**, whatever their offsets
+and zone names. The adopted CIP2016-06-14 says so: zoned instants compare as if normalised to UTC, and are equal
+when neither is before the other. **Neo4j 5 differs:** there another offset or zone is another value.
+
+```cypher
+RETURN datetime('2020-01-01T13:00:00+01:00') = datetime('2020-01-01T12:00:00Z') AS a,  // true; Neo4j: false
+       time('13:00:00+01:00') = time('12:00:00Z') AS b,                                // true; Neo4j: false
+       time('00:30:00+01:00') = time('23:30:00Z') AS c                                 // false
+```
+
+The offset of a `Time` is subtracted without wrapping at midnight, so the last two are a day apart.
+
+* **One rule everywhere:** `=`, `IN`, a property map, a join, a seek in an index, `DISTINCT`, grouping, `MERGE` and
+  UNIQUE constraints take the two for one value, inside lists too. `<=` and `>=` are true for them, and they tie in
+  `ORDER BY`. A stored value keeps the offset and the zone it was written with.
+* **`min` and `max`** of such values return the one with the smallest offset.
+* **A UNIQUE constraint of an earlier version** accepted such values side by side (rmp #4025). They stay in the
+  store, and nothing changes them. A new write that equals one of them is refused, a write that changes the
+  constrained property of one of them to an equal value included. The creation of a UNIQUE constraint over them
+  fails and names two of them, and so does a bulk load or a migration of such data. `gograph-check` lists each pair
+  as a harmless finding, `constraint-instant-pair`. To find them:
+
+```cypher
+MATCH (n:Person) WITH n.born AS v, collect(id(n)) AS ids WHERE size(ids) > 1 RETURN v, ids
+```
+
+## Lists that hold NaN
+
+`x < y` over lists is `x[0] < y[0] OR (x[0] = y[0] AND` the same over the rest`)`. A number and NaN are neither
+less nor equal, so the first element where one list has a number or NaN and the other NaN makes `<`, `<=`, `>` and
+`>=` all false: `[1] < [0.0/0.0]` and `[0.0/0.0] <= [0.0/0.0]` are false, `[1, 0.0/0.0] < [2, 0.0/0.0]` is true.
+`ORDER BY`, `DISTINCT`, `min` and `max` hold NaN to be the largest number and equal to itself, in lists too.
+
 ## Declared divergence: string ordering is by code point
 
 `ORDER BY` on a string, and every string comparison with `<`, `<=`, `>`, `>=`,

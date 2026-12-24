@@ -43,7 +43,7 @@ func (l Level) String() string {
 // Kind classifies a [Finding]. It is a plain value.
 type Kind string
 
-// Finding kinds. Every kind but [KindTornTail] is corruption.
+// Finding kinds. Every kind but [KindTornTail] and [KindInstantPair] is corruption.
 const (
 	// KindFile: a data file is missing, or its size is not a whole number of
 	// pages.
@@ -139,6 +139,10 @@ const (
 	// KindConstraint: live data violates a UNIQUE, NOT NULL or PROPERTY TYPE
 	// constraint.
 	KindConstraint Kind = "constraint"
+	// KindInstantPair: two entities under a UNIQUE constraint hold one instant with
+	// different offsets or zones. Benign: versions before rmp #4025 took the two for
+	// different values and accepted them, and the pair stays.
+	KindInstantPair Kind = "constraint-instant-pair"
 	// KindCount: a count-store entry differs from a recount (§12.7).
 	KindCount Kind = "count"
 	// KindStats: a statistics bundle does not decode (§12.8).
@@ -156,7 +160,7 @@ const (
 
 // Benign reports whether a finding of kind k is informational rather than
 // corruption.
-func (k Kind) Benign() bool { return k == KindTornTail }
+func (k Kind) Benign() bool { return k == KindTornTail || k == KindInstantPair }
 
 // NoPage is the [Finding.Page] of a finding that is not bound to a page.
 const NoPage = ^uint64(0)

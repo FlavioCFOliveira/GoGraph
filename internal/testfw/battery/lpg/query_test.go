@@ -73,7 +73,8 @@ func numCmp(a, b lpg.PropertyValue) (int, bool) {
 
 // modelEqual is WithProperty's documented equality: INTEGER and FLOAT one
 // numeric kind compared exactly, NaN equal to nothing, STRING, BOOLEAN,
-// BYTES and TIME equal within their own kind, every other pair unequal.
+// BYTES, TIME and points equal within their own kind, temporals by instant, lists by
+// element, every other pair unequal.
 func modelEqual(stored, want lpg.PropertyValue) bool {
 	if isNum(stored) && isNum(want) {
 		c, ok := numCmp(stored, want)
@@ -99,6 +100,18 @@ func modelEqual(stored, want lpg.PropertyValue) bool {
 		a, _ := stored.Time()
 		b, _ := want.Time()
 		return a.Equal(b)
+	case lpg.PropPoint:
+		a, _ := stored.Point()
+		b, _ := want.Point()
+		return a == b
+	case lpg.PropTemporal:
+		a, _ := stored.Temporal()
+		b, _ := want.Temporal()
+		return instantOf(a) == instantOf(b)
+	case lpg.PropList:
+		a, _ := stored.List()
+		b, _ := want.List()
+		return slices.EqualFunc(a, b, modelEqual)
 	}
 	return false
 }
@@ -137,23 +150,25 @@ type qpred struct {
 
 // drawPred draws a WithLabel, WithProperty or WithRange predicate.
 func drawPred(r *rand.Rand, pool []lpg.PropertyValue) qpred {
-	eqPool := slices.DeleteFunc(slices.Clone(pool), func(v lpg.PropertyValue) bool {
-		k := v.Kind()
-		return k == lpg.PropTemporal || k == lpg.PropPoint || k == lpg.PropList
-	})
 	key := testfw.Pick(r, []string{"p", "q"})
 	switch r.IntN(3) {
 	case 0:
 		l := testfw.Pick(r, []string{"A", "B", "C", "Z"})
 		return qpred{"label " + l, query.WithLabel[string, float64](l), func(n *qnode) bool { return n.labels[l] }}
 	case 1:
-		v := testfw.Pick(r, eqPool)
+		v := testfw.Pick(r, pool)
 		return qpred{fmt.Sprintf("%s = %s", key, render(v)), query.WithProperty[string, float64](key, v), func(n *qnode) bool {
 			sv, ok := n.props[key]
 			return ok && modelEqual(sv, v)
 		}}
 	default:
-		lo, hi := testfw.Pick(r, pool), testfw.Pick(r, pool)
+		// WithRange refuses a bound without an order.
+		bounds := slices.DeleteFunc(slices.Clone(pool), func(v lpg.PropertyValue) bool {
+			_, self := modelCmp(v, v)
+			f, isFloat := v.Float64()
+			return !self && !(isFloat && math.IsNaN(f))
+		})
+		lo, hi := testfw.Pick(r, bounds), testfw.Pick(r, bounds)
 		return qpred{fmt.Sprintf("%s in [%s, %s]", key, render(lo), render(hi)), query.WithRange[string, float64](key, lo, hi), func(n *qnode) bool {
 			sv, ok := n.props[key]
 			if !ok {

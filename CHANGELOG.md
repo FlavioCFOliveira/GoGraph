@@ -455,6 +455,18 @@ deprecated before.
   - Many labels on one key no longer take a time that grows with their square: 60,000 took 5.5 s. A key with more
     than 65,535 labels, which was refused at the end, is refused there.
   - The error for a missing column names at most ten columns of the header, not all.
+- Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
+  (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
+  node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`
+  was compared by its offset everywhere. Neo4j compares both by offset; `docs/cypher.md` states the difference and
+  what happens to a store that holds such pairs. `lpg.CompareTemporal` returns 0 for them. Earlier versions are
+  affected.
+- `query.WithProperty` finds a node whose list equals the given one, and a `DateTime` or `Time` with another
+  offset; it found neither, without an error. `query.WithRange` with a bound that has no order, such as a list, a
+  boolean or a duration, fails with `query.ErrUnorderedBound`; it matched nothing in silence. Earlier versions are
+  affected (rmp #4026).
+- `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
+  `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).

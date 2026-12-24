@@ -56,6 +56,7 @@ package query_test
 // that under- or over-returns fails here rather than only in production.
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -261,8 +262,8 @@ const (
 //
 // openCypher's equatability is wider than its comparability. BOOLEAN, BYTES and
 // TIME are equal to themselves but are not ordered scalars, so
-// query.compareValues reports every pair over them as unordered and no
-// [query.WithRange] over them can hold — while [query.WithProperty] matches. The
+// query.compareValues reports every pair over them as unordered and a
+// [query.WithRange] over them is refused — while [query.WithProperty] matches. The
 // divergence is a property of the two RELATIONS, not of the kinds' unification,
 // and #2601 changed neither.
 func TestWithProperty_EquatableButNotOrderableKindsDivergeFromRange(t *testing.T) {
@@ -293,16 +294,14 @@ func TestWithProperty_EquatableButNotOrderableKindsDivergeFromRange(t *testing.T
 
 			eq := collectSorted(eng.Match().Vertex(label,
 				query.WithProperty[string, int64](eqKindProp, tc.v)))
-			rg := collectSorted(eng.Match().Vertex(label,
-				query.WithRange[string, int64](eqKindProp, tc.v, tc.v)))
 
 			if len(eq) != 1 || eq[0] != "w" {
 				t.Fatalf("the equality returned %v, want [w]: openCypher makes %s EQUATABLE",
 					eq, tc.name)
 			}
-			if len(rg) != 0 {
-				t.Fatalf("the degenerate range returned %v, want none: openCypher does not ORDER %s, "+
-					"so both bound tests are unordered and the predicate cannot hold", rg, tc.name)
+			// The degenerate range is refused: openCypher does not ORDER the kind.
+			if err := rangeErr(t, g, tc.v, tc.v); !errors.Is(err, query.ErrUnorderedBound) {
+				t.Fatalf("the degenerate range returned %v, want ErrUnorderedBound", err)
 			}
 		})
 	}

@@ -35,6 +35,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
@@ -50,6 +51,9 @@ var (
 	// evaluate: one not built by [WithLabel], [WithProperty] or [WithRange],
 	// whose semantics the pattern cannot evaluate against its snapshot.
 	ErrUnsupportedPredicate = errors.New("query: predicate cannot be evaluated against a paged store")
+	// ErrUnorderedBound reports a [WithRange] with a bound of a kind that has no order, so
+	// that no value could match.
+	ErrUnorderedBound = errors.New("query: range bound of a kind without an order")
 	// ErrPatternClosed reports a step of a [StorePattern] after Close.
 	ErrPatternClosed = errors.New("query: pattern closed")
 )
@@ -174,6 +178,11 @@ func (p *StorePattern[N, W]) resolve(ctx context.Context, preds []Predicate[N, W
 		case withProperty[N, W]:
 			sp.kind, kind, name, sp.lo = predEqual, record.TokenPropKey, pred.key, pred.expected
 		case withRange[N, W]:
+			for _, b := range []lpg.PropertyValue{pred.lo, pred.hi} {
+				if !ordered(b) {
+					return nil, fmt.Errorf("%w: property %q", ErrUnorderedBound, pred.key)
+				}
+			}
 			sp.kind, kind, name, sp.lo, sp.hi = predRange, record.TokenPropKey, pred.key, pred.lo, pred.hi
 		default:
 			return nil, fmt.Errorf("%w: %T", ErrUnsupportedPredicate, pr)
@@ -432,7 +441,7 @@ func matchAll(nc *kernel.NodeCursor, pc *kernel.PropertyCursor, sps []storePred)
 			return false, err
 		}
 		if sp.kind == predEqual {
-			if !equalValue(v, sp.lo) {
+			if !propeq.Equal(v, sp.lo) {
 				return false, nil
 			}
 		} else if !valueInRange(v, sp.lo, sp.hi) {

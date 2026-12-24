@@ -1336,6 +1336,9 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 	if werr := w.Err(); werr != nil {
 		return nil, werr
 	}
+	if errors.Is(err, errUnordered) {
+		return BoolValue(false), nil // <= is "< or =", and = is false too
+	}
 	if err != nil {
 		return Null, nil //nolint:nilerr // type mismatch → NULL per openCypher
 	}
@@ -1352,8 +1355,13 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 	return Null, nil
 }
 
+// errUnordered reports two values of which neither is less and that are not equal: a
+// number and NaN, or lists that such a pair decides.
+var errUnordered = errors.New("expr: values without an order")
+
 // compareValues compares two non-null values of compatible types.
-// Returns an error when the types are incompatible for ordering.
+// Returns an error when the types are incompatible for ordering, and [errUnordered]
+// when each of <, <=, > and >= over the two is false.
 func compareValues(w *Work, a, b Value) (int, error) {
 	switch av := a.(type) {
 	case IntegerValue:
@@ -1361,6 +1369,9 @@ func compareValues(w *Work, a, b Value) (int, error) {
 		case IntegerValue:
 			return cmpInt64(int64(av), int64(bv)), nil
 		case FloatValue:
+			if isFloatNaN(bv) {
+				return 0, errUnordered
+			}
 			// As the numbers they are, like `=`, ORDER BY and the range index. The
 			// integer rounded to a float gave other rows above 2^53 (rmp #4020).
 			return cmpInt64Float64(int64(av), float64(bv)), nil
@@ -1368,8 +1379,14 @@ func compareValues(w *Work, a, b Value) (int, error) {
 	case FloatValue:
 		switch bv := b.(type) {
 		case FloatValue:
+			if isFloatNaN(av) || isFloatNaN(bv) {
+				return 0, errUnordered
+			}
 			return cmpFloat64(float64(av), float64(bv)), nil
 		case IntegerValue:
+			if isFloatNaN(av) {
+				return 0, errUnordered
+			}
 			return -cmpInt64Float64(int64(bv), float64(av)), nil
 		}
 	case StringValue:
@@ -1415,6 +1432,11 @@ func compareValues(w *Work, a, b Value) (int, error) {
 // three-valued semantics: a definitive non-equal element wins; otherwise
 // any NULL element collapses the result to NULL by returning an error so
 // the surrounding ordering helper propagates NULL.
+//
+// x < y on lists is x1 < y1 OR (x1 = y1 AND rest < rest) (CIP2016-06-14). A number and NaN
+// are neither less nor equal, so the first such pair makes every operator false:
+// [errUnordered] (rmp #4028). ORDER BY has another order, [Compare], where NaN is the
+// largest number.
 func compareListWith3VL(w *Work, al, bl ListValue) (int, error) {
 	n := len(al)
 	if len(bl) < n {
@@ -1430,6 +1452,9 @@ func compareListWith3VL(w *Work, al, bl ListValue) (int, error) {
 			continue
 		}
 		c, err := compareValues(w, al[i], bl[i])
+		if errors.Is(err, errUnordered) && !sawNull {
+			return 0, err
+		}
 		if err != nil {
 			// Element-wise type mismatch: collapse to NULL.
 			sawNull = true
