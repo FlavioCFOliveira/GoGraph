@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -91,4 +92,26 @@ func TestControlV4Refusals(t *testing.T) {
 	format("identity without its flag", func(b []byte) { b[128] = 0 })
 	format("store id zero", func(b []byte) { clear(b[8:16]) })
 	format("sequence zero", func(b []byte) { clear(b[24:32]) })
+}
+
+// TestFlippedVersionIsCorruption: damage of the version is not a newer version; a file
+// that a newer build wrote is.
+func TestFlippedVersionIsCorruption(t *testing.T) {
+	testfw.Begin(t)
+	good := encodeControl(fullControl())
+	for bit := range 16 {
+		b := bytes.Clone(good)
+		b[4+bit/8] ^= 1 << (bit % 8)
+		if _, err := decodeControl(b); !errors.Is(err, ErrControlCorrupt) || errors.Is(err, pagefile.ErrFormat) {
+			t.Errorf("bit %d of the version flipped: %v, want ErrControlCorrupt", bit, err)
+		}
+	}
+	newer := make([]byte, 512)
+	copy(newer, good[:8])
+	binary.LittleEndian.PutUint16(newer[4:], ControlVersionPaged+1)
+	binary.LittleEndian.PutUint16(newer[6:], 512)
+	binary.LittleEndian.PutUint32(newer[508:], crc32.Checksum(newer[:508], castagnoli))
+	if _, err := decodeControl(newer); !errors.Is(err, pagefile.ErrFormat) {
+		t.Errorf("a later version: %v, want ErrFormat", err)
+	}
 }

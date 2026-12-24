@@ -539,7 +539,7 @@ func (p *SlotPurger) wal() *wal.Writer { return p.nodes.wal }
 // while purge holds its latches; such records are rare by the bounds above).
 func (p *SlotPurger) takeCredits(ctx context.Context, blocks int) error {
 	n := int64(blocks)*purgeBlockCredits + int64(len(p.chainPages))*mapSetOpBytes +
-		wal.RecordHeaderBytes + 16 + wal.HeaderSizeV2
+		wal.RecordHeaderBytes + 16 + wal.PagedHeaderSize
 	err := p.wal().AcquireCredits(ctx, &p.credits, n)
 	if errors.Is(err, wal.ErrCreditsTooLarge) {
 		return nil

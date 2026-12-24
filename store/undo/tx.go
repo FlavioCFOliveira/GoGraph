@@ -872,7 +872,7 @@ func (tx *Tx) logRecord(c *wal.Credits, typ wal.RecordType) (int64, error) {
 // its own records (TX_BEGIN, UNDO_PAGE_INIT, COMMIT): a frame of at most
 // wal.MaxWriteRecordBytes — UNDO_PAGE_INIT carries at most three page images
 // plus an INIT — and its frame header.
-const ownRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const ownRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // takeCredits fills tx.credits for one own record, holding no latch
 // (format §15.1, 3390 C8). extra is added for a record larger than
@@ -1004,31 +1004,20 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 
 	// Validate the shared pages under their latches.
 	dirHdr := s.loadWords(df, 0)
-	dirZero := dirHdr == [4]uint64{}
-	if !dirZero {
-		h := pagefile.HeaderFromWords(dirHdr)
-		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
-			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
-		}
+	if h := pagefile.HeaderFromWords(dirHdr); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	entryWords := s.loadWords(df, dirOff/8)
 	e, err := DecodeDirEntry(entryWords, dirPage)
 	if err == nil && e.TailPage != st.tailPage {
 		err = corruptPage(dirPage, "directory tail disagrees with the stream state")
 	}
-	if err == nil && dirZero && entryWords != ([4]uint64{}) {
-		err = corruptPage(dirPage, "directory entry set on a page without a header")
-	}
 	if err != nil {
 		return s.fail(err)
 	}
 	mapHdr := s.loadWords(mf, 0)
-	mapZero := mapHdr == [4]uint64{}
-	if !mapZero {
-		h := pagefile.HeaderFromWords(mapHdr)
-		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
-			return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
-		}
+	if h := pagefile.HeaderFromWords(mapHdr); h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
+		return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
 	}
 	mword, shift, ok := pagefile.SpaceMapField(al.PageInGroup)
 	if !ok {
@@ -1108,23 +1097,11 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		atomic.StoreUint64(&s.arena.Words(tf)[offNextPage/8], al.Page)
 	}
 	dirWords := s.arena.Words(df)
-	if dirZero {
-		h := dirHeaderWords(dirPage)
-		for i := 1; i < len(h); i++ {
-			atomic.StoreUint64(&dirWords[i], h[i])
-		}
-	}
 	atomic.StoreUint64(&dirWords[dirOff/8], uint64(head))
 	atomic.StoreUint64(&dirWords[dirOff/8+1], al.Page)
 	atomic.StoreUint64(&dirWords[dirOff/8+2], headSeq)
 	if !hasTail {
 		atomic.StoreUint64(&dirWords[dirOff/8+3], al.Page)
-	}
-	if mapZero {
-		h := pagefile.SpaceMapHeader(al.Group).Words()
-		for i := 1; i < len(h); i++ {
-			atomic.StoreUint64(&mapWords[i], h[i])
-		}
 	}
 	atomic.StoreUint64(&mapWords[mword], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceAllocated))
 	_, err = tx.logRecord(&tx.credits, wal.RecUndoPageInit)
@@ -1156,11 +1133,7 @@ func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
 	}
 	hw := [4]uint64{img[0], img[1], img[2], img[3]}
 	ew := [4]uint64{img[dirOff/8], img[dirOff/8+1], img[dirOff/8+2], img[dirOff/8+3]}
-	if hw == ([4]uint64{}) {
-		if ew != ([4]uint64{}) {
-			return s.fail(corruptPage(dirPage, "directory entry set on a page without a header"))
-		}
-	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+	if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
 		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	e, err := DecodeDirEntry(ew, dirPage)

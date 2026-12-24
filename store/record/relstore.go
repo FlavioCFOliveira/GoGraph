@@ -589,7 +589,7 @@ func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, l *
 	} else {
 		s.dyn.unreserve(&w.space)
 	}
-	need := blocks*creditBlockBytes + 64 + wal.HeaderSizeV2 - w.credits.Bytes()
+	need := blocks*creditBlockBytes + 64 + wal.PagedHeaderSize - w.credits.Bytes()
 	if need > 0 {
 		return s.wal.AcquireCredits(ctx, &w.credits, need)
 	}
@@ -655,8 +655,7 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	}
 	var hw [4]uint64
 	s.io.arena.CopyWords(rf, 0, hw[:])
-	pageType := pagefile.HeaderFromWords(hw).Type
-	if pageType != pagefile.PageTypeNone && pageType != pagefile.PageTypeRelRecords {
+	if pagefile.HeaderFromWords(hw).Type != pagefile.PageTypeRelRecords {
 		return 0, &pagefile.CorruptError{File: pagefile.FileKindRels, Page: page, Reason: "relationship page has another page type"}
 	}
 
@@ -755,12 +754,6 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	w.slot[relInfoWord] = w.enc.info
 	w.slot[relTailWord], w.slot[relTailWord+1] = tail[0], tail[1]
 	s.logger.BeginChange(rf)
-	if pageType == pagefile.PageTypeNone {
-		// First write of the page: its header words, logged as a full
-		// image because the page LSN is 0 (§14.3).
-		ph := pagefile.PageHeader{Type: pagefile.PageTypeRelRecords, FormatVersion: pagefile.PageFormatVersion}.Words()
-		s.io.arena.StoreWords(rf, 1, ph[1:])
-	}
 	s.io.arena.StoreWords(rf, relSlotWord(slot), w.slot[:])
 	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], RelSlotBytes)
 	w.ops[0].Put(uint16(RelSlotOffset(slot)), sb) //nolint:gosec // G115: slot offset < PageSize

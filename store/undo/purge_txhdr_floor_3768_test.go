@@ -95,7 +95,7 @@ func setTxHdrCommitTS(t *testing.T, d *simdisk.Disk, txid, ts uint64) {
 			var p [pagefile.PageSize]byte
 			copy(p[:], data[base:base+pagefile.PageSize])
 			le.PutUint64(p[off+16:], ts)
-			pagefile.SetCRC(&p, pg, pagefile.FileKindUndo)
+			pagefile.SetCRC(&p, pg, pagefile.FileKindUndo, pagefile.SeedOf(le.Uint64(data[48:])))
 			h, err := d.OpenFile(path, os.O_RDWR)
 			if err != nil {
 				t.Fatalf("open %s: %v", path, err)

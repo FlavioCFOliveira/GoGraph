@@ -44,10 +44,10 @@ var (
 	// transactions left open fail on their next use.
 	ErrTransactionsRemain = errors.New("paged: close while transactions remain")
 	// ErrNotCommitted reports a directory without the WAL control file of a
-	// paged store (version 3): a creation that never reached its commit
+	// paged store (version 4): a creation that never reached its commit
 	// point (storage format §3.2, §3.3), or no paged store at all. Assemble
 	// refuses it without writing anything.
-	ErrNotCommitted = errors.New("paged: no committed paged store (WAL control file version 3 missing)")
+	ErrNotCommitted = errors.New("paged: no committed paged store (WAL control file version 4 missing)")
 )
 
 // closeWaitPoll is the interval at which Close re-checks that every reader
@@ -208,7 +208,7 @@ type Components struct {
 //
 // The open protocol is that of storage format §15.7:
 //
-//  1. The WAL control file must exist at version 3 ([ErrNotCommitted]
+//  1. The WAL control file must exist at version 4 ([ErrNotCommitted]
 //     otherwise; nothing is written). The WAL writer is opened refusing a log
 //     that does not end cleanly (wal.Options.RefuseUncleanTail): such a store
 //     is refused with an error wrapping wal.ErrUncleanTail before any segment
@@ -315,7 +315,12 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 		return fmt.Errorf("paged: open data files: %w", err)
 	}
 	c.add(c.Files.Close)
-	if err := c.openWAL(o, &ctl, lock); err != nil {
+	copied := ""
+	if !o.NoSync && !o.AssertNotCopied {
+		copied = c.copyReason(&ctl)
+	}
+	bad, err := c.openWAL(ctx, o, &ctl, lock, copied)
+	if err != nil {
 		return err
 	}
 	if err := c.Files.RemoveLeftover(); err != nil {
@@ -356,20 +361,36 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	} else if err := c.recover(ctx, o); err != nil {
 		return err
 	}
+	// Redo had to rebuild every page that the copy had torn: the pager refuses the others.
+	for _, b := range bad {
+		var page [pagefile.PageSize / 8]uint64
+		if err := c.Pager.ReadPage(ctx, b.Kind, b.Page, &page); err != nil {
+			return fmt.Errorf("paged: %s was copied while the store was open, and the log does not repair it: %w", c.Dir, err)
+		}
+	}
+	if copied != "" {
+		if c.Recovery != nil {
+			c.Recovery.CopyCheck = copied
+		}
+		if err := c.WAL.RenewLineage(); err != nil {
+			return fmt.Errorf("paged: %w", err)
+		}
+	}
 	if err := c.assembleRecords(ctx, o); err != nil {
 		return err
 	}
 	if err := c.assembleServices(ctx, o); err != nil {
 		return err
 	}
-	return c.endOfRecoveryCheckpoint(ctx)
+	return c.endOfRecoveryCheckpoint(ctx, copied != "")
 }
 
 // endOfRecoveryCheckpoint runs step 6 of the open protocol ([Assemble]): one
 // checkpoint after a recovery whose log did not end with the CHECKPOINT
-// record it started from.
-func (c *Components) endOfRecoveryCheckpoint(ctx context.Context) error {
-	if c.Recovery == nil || c.Recovery.EndsAtCheckpoint {
+// record it started from. The first open of a copy always runs it: it records the identity
+// of the copy, so that the next open does not read every page again.
+func (c *Components) endOfRecoveryCheckpoint(ctx context.Context, copied bool) error {
+	if !copied && (c.Recovery == nil || c.Recovery.EndsAtCheckpoint) {
 		return nil
 	}
 	if err := c.Checkpoint.RunOnce(ctx); err != nil {
@@ -382,6 +403,10 @@ func (c *Components) endOfRecoveryCheckpoint(ctx context.Context) error {
 // and reads and checks the control file.
 func (c *Components) readControl(o *Options) (ctl wal.Control, lock *wal.DirLock, err error) {
 	if o.WALFS == nil && !o.NoSync {
+		// Looked at first, so that nothing is created where there is no store.
+		if _, ok, err := wal.ReadControl(c.WALPath); err == nil && !ok {
+			return ctl, nil, fmt.Errorf("%w: %s", ErrNotCommitted, c.Dir)
+		}
 		if lock, err = wal.LockDir(c.WALPath); err != nil {
 			return ctl, nil, fmt.Errorf("paged: open %s: %w", c.Dir, err)
 		}
@@ -410,20 +435,36 @@ func (c *Components) readControl(o *Options) (ctl wal.Control, lock *wal.DirLock
 }
 
 // openWAL charges the WAL buffer to the budget and opens the paged WAL writer of the
-// store ctl describes, which takes lock over.
-func (c *Components) openWAL(o *Options, ctl *wal.Control, lock *wal.DirLock) error {
+// store ctl describes, which takes lock over. It writes nothing before the data files, the
+// log and, when copied says why the directory is a copy, every page have been checked. bad
+// are the pages with a wrong checksum that redo must rebuild.
+func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, lock *wal.DirLock, copied string) (bad []pagefile.PageRef, err error) {
+	proved, by, err := c.Files.CheckStamps(ctl.Lineage, ctl.CheckpointSeq, ctl.CheckpointRedoPos)
+	if err != nil {
+		return nil, fmt.Errorf("paged: open %s: %w", c.Dir, err)
+	}
 	wacct, err := c.account("wal.buffer")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bufBytes := o.WALBufferBytes
 	if err := wacct.Reserve(bufBytes); err != nil {
-		return fmt.Errorf("paged: WAL buffer: %w", err)
+		return nil, fmt.Errorf("paged: WAL buffer: %w", err)
 	}
 	c.add(func() error { wacct.Release(bufBytes); return nil })
 	walOpts := wal.Options{
 		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
 		BufferBytes: bufBytes, SyncLatency: o.SyncLatency, Lock: lock,
+		DurableHint: int64(proved), DurableHintBy: "the checkpoint stamp of " + by.String(),
+		BeforeWrite: func(end int64) error {
+			if copied == "" {
+				return nil
+			}
+			metrics.IncCounter("store.open.copy_check", 1)
+			var err error
+			bad, err = c.Files.ScanCopy(ctx, uint64(end), func(n uint64) { metrics.IncCounter("store.open.copy_check.pages", n) })
+			return err
+		},
 	}
 	switch {
 	case o.WALFS != nil:
@@ -434,7 +475,7 @@ func (c *Components) openWAL(o *Options, ctl *wal.Control, lock *wal.DirLock) er
 		c.WAL, err = wal.OpenWithOptions(c.WALPath, walOpts)
 	}
 	if err != nil {
-		return fmt.Errorf("paged: open WAL: %w", err)
+		return nil, fmt.Errorf("paged: open WAL: %w", err)
 	}
 	c.add(func() error {
 		if err := c.WAL.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
@@ -442,7 +483,16 @@ func (c *Components) openWAL(o *Options, ctl *wal.Control, lock *wal.DirLock) er
 		}
 		return nil
 	})
-	return nil
+	return bad, nil
+}
+
+// copyReason says why the directory is a copy of the store that wrote it, or "".
+func (c *Components) copyReason(ctl *wal.Control) string {
+	fsys := c.walLog
+	if fsys == nil {
+		fsys = osControlFS{}
+	}
+	return wal.CopyReason(fsys, c.WALPath, ctl)
 }
 
 // assembleTx builds the transaction tables over streams undo streams (at
@@ -545,6 +595,9 @@ func (c *Components) recover(ctx context.Context, o *Options) error {
 		// frame, so the scan found a clean end: the outcome reports the
 		// discarded tail, as PagedOutcome.TailErr documents.
 		out.TailErr = c.WAL.DiscardedTail()
+	}
+	if out.DiscardedTail = c.WAL.Discarded(); out.DiscardedTail != nil {
+		metrics.IncCounter("store.recovery.paged.tail_discarded", 1)
 	}
 	c.Recovery = out
 	return nil
@@ -751,7 +804,7 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	if c.Checkpoint, err = checkpoint.NewPaged(&checkpoint.PagedConfig{
 		WAL: c.WAL, Pager: c.Pager, Frames: c.Frames, Status: c.Status, Clock: c.Clock,
 		ATT: c.ATT, Counts: countFolder{c.Counts}, MaxAge: o.CheckpointInterval, WALBytes: o.CheckpointWALBytes,
-		RateBytesPerSec: o.CheckpointRateBytesPerSec, Label: o.Label,
+		RateBytesPerSec: o.CheckpointRateBytesPerSec, Label: o.Label, Stamp: c.Files.WriteStamp,
 	}); err != nil {
 		return fmt.Errorf("paged: checkpointer: %w", err)
 	}
@@ -919,7 +972,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	}
 	if c.Pager, err = pagecache.NewPager(&pagecache.PagerConfig{
 		Arena: c.Arena, Frames: c.Frames, Pages: c.Pages, Files: files,
-		Source: c.Evictor, WAL: cfg.WAL, Acct: acct,
+		Source: c.Evictor, WAL: cfg.WAL, Acct: acct, StoreID: cfg.WAL.StoreID(),
 	}); err != nil {
 		return fmt.Errorf("paged: pager: %w", err)
 	}
@@ -930,11 +983,18 @@ func (c *Cache) build(cfg *CacheConfig) error {
 		return fmt.Errorf("paged: page logger: %w", err)
 	}
 	c.Logger.StopPagerOnPanic(c.Pager) // D658: no unlogged change is ever written back
+	inits, err := record.NewPageInit(record.PageInitConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: cfg.WAL})
+	if err != nil {
+		return fmt.Errorf("paged: page initialiser: %w", err)
+	}
 	for _, k := range kinds {
 		if !k.HasSpaceMap() {
 			continue
 		}
-		a, aerr := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: cfg.Files.File(k), Pages: c.Pager})
+		a, aerr := pagefile.NewAllocator(pagefile.AllocatorConfig{
+			Kind: k, File: cfg.Files.File(k), Pages: c.Pager,
+			InitGroup: func(ctx context.Context, g uint64) error { return inits.InitGroup(ctx, k, g) },
+		})
 		if aerr != nil {
 			return fmt.Errorf("paged: %s allocator: %w", k, aerr)
 		}
@@ -962,8 +1022,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Chains, err = record.NewChainStore(record.ChainStoreConfig{
 		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger,
 		Alloc: c.Allocs[pagefile.FileKindProps], WAL: cfg.WAL,
-		// Format 1.1 stores pack chain remainders into dynamic runs (task
-		// 3524, D629); format 1.0 stores keep whole-page chains.
+		// Stores pack chain remainders into dynamic runs (task 3524, D629).
 		Dyn: c.Dyn, Pack: true,
 	}); err != nil {
 		return fmt.Errorf("paged: chain store: %w", err)

@@ -144,6 +144,11 @@ var (
 	// node, a duplicate property key, an invalid token, value or weight, or
 	// an invalid index or constraint definition.
 	ErrInvalidInput = errors.New("bulk: invalid build input")
+	// ErrUnnamedCodec reports a build without the name of a codec: a store that the
+	// codec, which has a name, could not open afterwards. Pass the names in
+	// BuildOptions.Codecs, or set BuildOptions.UnnamedCodecs. It is reported before
+	// anything is read or written.
+	ErrUnnamedCodec = errors.New("bulk: codec without a name")
 	// ErrDuplicateKey reports two nodes with the same user key. It wraps
 	// ErrInvalidInput.
 	ErrDuplicateKey = fmt.Errorf("%w: duplicate user key", ErrInvalidInput)
@@ -325,8 +330,13 @@ type BuildOptions struct {
 	Weight pagefile.WeightEncoding
 	// Codecs are the names of the codecs that encoded the node keys and the weights of
 	// the input (codec.Name), fixed at creation: the store opens only with codecs of
-	// these names. Leave a name empty only for a codec without one.
+	// these names, and the built-in codecs have one. Build fails with ErrUnnamedCodec
+	// when Key is empty, or Weight in a store with weights, unless UnnamedCodecs is set.
 	Codecs pagefile.CodecNames
+	// UnnamedCodecs states that a codec whose name is empty in Codecs has none. The
+	// store then opens only with a codec without a name, which nothing can tell from
+	// another one: the wrong codec reads the keys as other values, without an error.
+	UnnamedCodecs bool
 	// MemoryBytes bounds the build's memory: page cache, sort buffers and
 	// dictionaries; 0 selects DefaultBuildMemoryBytes.
 	MemoryBytes int64
@@ -341,7 +351,8 @@ type BuildOptions struct {
 	// DefaultStatsSampleNodes.
 	StatsSampleNodes int
 	// PreserveIDs keeps Node.ID and Rel.ID (migration, D5b, D6b) instead of
-	// assigning ids in stream order.
+	// assigning ids in stream order. A gap in the ids costs disk space: one page of 16 KiB
+	// for every 127 node ids or 255 relationship ids, used or not.
 	PreserveIDs bool
 	// FS is the filesystem of the target directory, the data files and the
 	// build's staging and scratch files; nil selects the operating system
@@ -384,7 +395,7 @@ type BuildStats struct {
 // directory where another build runs, or whose store is open, fails with
 // wal.ErrWALLocked and changes nothing.
 //
-// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrInvalidInput (and ErrDuplicateKey), a
+// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrUnnamedCodec, ErrInvalidInput (and ErrDuplicateKey), a
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.
@@ -451,6 +462,14 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	}
 	if err := c.codecs.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	if !opts.UnnamedCodecs {
+		switch {
+		case c.codecs.Key == "":
+			return nil, fmt.Errorf("%w: BuildOptions.Codecs.Key is empty (codec.Name gives it)", ErrUnnamedCodec)
+		case c.codecs.Weight == "" && c.weight.Kind != pagefile.WeightNone:
+			return nil, fmt.Errorf("%w: BuildOptions.Codecs.Weight is empty, and the store has weights (codec.Name gives it)", ErrUnnamedCodec)
+		}
 	}
 	if c.memory == 0 {
 		c.memory = DefaultBuildMemoryBytes

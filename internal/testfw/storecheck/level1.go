@@ -1,6 +1,7 @@
 package storecheck
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -95,7 +96,7 @@ func (c *checker) checkFileHeaders() {
 		if err != nil {
 			kind := KindFileHeader
 			if errors.Is(err, pagefile.ErrCorrupt) {
-				if _, cerr := pagefile.VerifyCRC(&c.scratch, 0, k); cerr != nil {
+				if _, cerr := pagefile.VerifyCRC(&c.scratch, 0, k, 0); cerr != nil {
 					kind = KindChecksum
 				}
 			}
@@ -124,6 +125,11 @@ func (c *checker) checkFileHeaders() {
 // tail changed is taken from the redo overlay; its on-disk copy is verified
 // unless the tail rebuilds it from an image or an init (§15.7).
 func (c *checker) checkPages(k pagefile.FileKind) error {
+	seed := c.seed()
+	bound, err := c.writtenBound(k)
+	if err != nil {
+		return err
+	}
 	for pg := range c.pages[k] {
 		if err := c.tick(); err != nil {
 			return err
@@ -135,7 +141,7 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 				return err
 			}
 			c.rep.Stats.Pages++
-			if _, err := pagefile.VerifyCRC(&c.scratch, pg, k); err != nil {
+			if _, err := pagefile.VerifyCRC(&c.scratch, pg, k, seed); err != nil {
 				c.bad[k][pg] = true
 				if pg != 0 { // page 0 was reported by checkFileHeaders
 					c.addPage(KindChecksum, k, pg, 8, "%v", err)
@@ -154,9 +160,9 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 			return err
 		}
 		if pagefile.IsZeroPage(&c.scratch) {
-			if pg <= pagefile.MetaPageNo {
+			if pagefile.MustBeWritten(k, pg, bound) {
 				c.bad[k][pg] = true
-				c.addPage(KindPageHeader, k, pg, 0, "fixed page is all-zero")
+				c.addPage(KindPageHeader, k, pg, 0, "page is all-zero, but it was written (bound %d)", bound)
 			}
 			continue
 		}
@@ -175,6 +181,31 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 		c.lsn[k][pg] = h.LSN
 	}
 	return nil
+}
+
+// seed returns the state in which the page checksums of the store start.
+func (c *checker) seed() pagefile.Seed {
+	if c.ctlOK {
+		return pagefile.SeedOf(c.ctl.StoreID)
+	}
+	return pagefile.SeedOf(c.hdr.StoreID)
+}
+
+// writtenBound returns the meta slot of file k that says which of its pages must have been
+// written (§1.8), as redo leaves it.
+func (c *checker) writtenBound(k pagefile.FileKind) (uint64, error) {
+	if c.pages[k] <= pagefile.MetaPageNo {
+		return 0, nil // reported as a short file
+	}
+	if err := c.readPage(k, pagefile.MetaPageNo, &c.scratch); err != nil {
+		return 0, err
+	}
+	w, _ := pagefile.MetaSlotWord(pagefile.BoundSlot(k))
+	bound := binary.LittleEndian.Uint64(c.scratch[8*w:])
+	if end := pagefile.RecordPagesEnd(k, bound); !k.HasSpaceMap() && end > c.pages[k] {
+		c.addPage(KindFile, k, NoPage, -1, "file holds %d pages, its ids up to %d need %d", c.pages[k], bound, end)
+	}
+	return bound, nil
 }
 
 // checkLog reads every retained frame of the log through the WAL read path
@@ -208,7 +239,7 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 		}
 		c.noteRecord(&info, rv, p0, pos)
 		if f.Pos >= p0 {
-			tail = append(tail, tailRecord{payload: f.Payload, pos: pos, lsn: f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload))})
+			tail = append(tail, tailRecord{payload: f.Payload, pos: pos, lsn: f.Pos + wal.PagedHeaderSize + uint64(len(f.Payload))})
 		}
 	}
 	info.end = lg.TailOffset()
@@ -267,15 +298,26 @@ func (c *checker) checkStamps(k pagefile.FileKind) {
 	zero := func(b []byte) bool {
 		return !slices.ContainsFunc(b, func(x byte) bool { return x != 0 })
 	}
-	_, ok, err := pagefile.DecodeStamps(&c.scratch, k, c.ctl.StoreID)
+	stamps, ok, err := pagefile.DecodeStamps(&c.scratch, k, c.ctl.StoreID)
 	if err != nil {
-		c.addPage(KindFileHeader, k, 0, pagefile.HeaderBlockBytes, "%v", err)
+		c.addPage(KindChecksum, k, 0, pagefile.HeaderBlockBytes, "%v", err) // no checksum covers the reserved bytes
 	}
 	for slot := range ok {
 		off := pagefile.HeaderBlockBytes + slot*pagefile.StampBlockBytes
 		if err == nil && !ok[slot] && !zero(c.scratch[off:off+pagefile.StampBlockBytes]) {
 			c.addPage(KindChecksum, k, 0, int64(off), "checkpoint stamp %d: checksum mismatch", slot)
 		}
+	}
+	if current := func() bool {
+		for slot, s := range stamps {
+			if ok[slot] && s.Lineage == c.ctl.Lineage && s.Seq >= c.ctl.CheckpointSeq &&
+				s.RedoPos >= c.ctl.CheckpointRedoPos && s.FilePages <= c.pages[k] {
+				return true
+			}
+		}
+		return false
+	}(); err == nil && c.ctlOK && !current {
+		c.addPage(KindFileHeader, k, 0, pagefile.HeaderBlockBytes, "no stamp of checkpoint %d of the control file: %+v %v", c.ctl.CheckpointSeq, stamps, ok)
 	}
 	const end = pagefile.HeaderBlockBytes + 2*pagefile.StampBlockBytes
 	if !zero(c.scratch[end:]) {

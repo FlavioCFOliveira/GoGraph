@@ -195,7 +195,7 @@ func TestBuildInvalidInput(t *testing.T) {
 			Rels: relsOf(bulk.Rel{ID: 1, Type: "T", Src: 1, Dst: 2})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
 		{"rel-endpoint-above-max", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: record.MaxNodeID + 1, Dst: 1})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"fixed-weight-wrong-width", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 2, Weight: []byte{1, 2}})},
-			bulk.BuildOptions{Codecs: stringKeys, Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8}}, bulk.ErrInvalidInput},
+			bulk.BuildOptions{Codecs: namesFor(pagefile.WeightEncoding{Kind: pagefile.WeightFixed}), Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8}}, bulk.ErrInvalidInput},
 		{"index-name-reused", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", PropKey: "x", Kind: bulk.IndexRange}},
 			Constraints: []bulk.ConstraintDef{{Name: "i", Token: "A", PropKey: "x", Entity: index.EntityNode, Kind: index.ConstraintUnique}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"index-unnamed", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Token: "A", PropKey: "x", Kind: bulk.IndexRange}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},

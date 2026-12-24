@@ -83,6 +83,8 @@ var ErrFailed = fmt.Errorf("pagecache: page I/O failed; store stopped: %w", page
 //
 // A PagerConfig is a plain value; NewPager does not retain it.
 type PagerConfig struct {
+	// StoreID is the id of the store; page checksums start from it.
+	StoreID uint64
 	// Arena is the frame memory; its page size must equal pagefile.PageSize.
 	Arena *Arena
 	// Frames is the frame metadata of Arena (same frame count).
@@ -158,6 +160,10 @@ type Pager struct {
 	pages  *PageTable
 	files  [pagefile.FileKindUndo + 1]pagefile.File
 	source FrameSource
+	seed   pagefile.Seed
+	// bounds holds, per file kind, the meta slot that says which pages must have been
+	// written (pagefile.MustBeWritten). It is 0 until redo has run, and only grows.
+	bounds [pagefile.FileKindUndo + 1]atomic.Uint64
 	wal    WALGate
 	log    durableLog // wal, when it implements it; nil otherwise
 
@@ -230,6 +236,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		pages:  cfg.Pages,
 		source: cfg.Source,
 		wal:    cfg.WAL,
+		seed:   pagefile.SeedOf(cfg.StoreID),
 		acct:   cfg.Acct,
 	}
 	p.log, _ = cfg.WAL.(durableLog) // nil without the position
@@ -641,10 +648,16 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	// a torn extension is then caught by its checksum.
 	clear(dst[n:])
 	img := (*[pagefile.PageSize]byte)(dst)
-	empty, err := pagefile.VerifyCRC(img, page, k)
+	empty, err := pagefile.VerifyCRC(img, page, k, p.seed)
 	if err != nil {
 		p.stats.checksumFailures.Add(1)
 		return p.fail(err)
+	}
+	if bound := p.bounds[k].Load(); empty && bound != 0 && pagefile.MustBeWritten(k, page, bound) {
+		// The page was initialised in the record that raised the bound, and no write-back
+		// of it can hold zeros (§1.8).
+		p.stats.checksumFailures.Add(1)
+		return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is all-zero, but it was written: the file has lost it"})
 	}
 	if !empty {
 		h, err := pagefile.DecodeHeader(img[:])
@@ -666,6 +679,20 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
 	}
 	return nil
+}
+
+// RaiseBound tells the Pager that the meta slot pagefile.BoundSlot(k) of data file k holds
+// v. From then on a page that the slot covers and that reads as zeros is corruption. The
+// caller has logged the record that raised the slot and initialised the pages, or redo has
+// run. The bound never goes down.
+func (p *Pager) RaiseBound(k pagefile.FileKind, v uint64) {
+	b := &p.bounds[k]
+	for {
+		cur := b.Load()
+		if v <= cur || b.CompareAndSwap(cur, v) {
+			return
+		}
+	}
 }
 
 // NewPage binds page of data file k to a zeroed frame without reading the
@@ -839,7 +866,7 @@ func (p *Pager) writeBack(ctx context.Context, f uint32, wait bool) error {
 	}
 	img := (*[pagefile.PageSize]byte)(p.scratch.Frame(slot))
 	if !pagefile.IsZeroPage(img) { // an empty page carries no checksum (§1.8)
-		pagefile.SetCRC(img, page, k)
+		pagefile.SetCRC(img, page, k, p.seed)
 	}
 	wrote, err := p.writeOrdered(f, ticket, file, img, k, page)
 	if err != nil || !wrote {

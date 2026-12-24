@@ -104,8 +104,7 @@ func (m *spaceModel) alloc(refuse bool, got *uint64) func(pagefile.Allocation) e
 		}
 		img := m.maps[mp]
 		if img == nil {
-			img = new([pagefile.PageSize / 8]uint64)
-			m.maps[mp] = img
+			return fmt.Errorf("page %d of %s allocated in group %d, which has no space map", a.Page, m.k, g)
 		}
 		word, shift, ok := pagefile.SpaceMapField(pig)
 		if !ok {
@@ -117,14 +116,22 @@ func (m *spaceModel) alloc(refuse bool, got *uint64) func(pagefile.Allocation) e
 		if refuse {
 			return errApplyRefused
 		}
-		if img[0] == 0 && img[1] == 0 && img[2] == 0 && img[3] == 0 {
-			hw := pagefile.SpaceMapHeader(g).Words()
-			copy(img[:4], hw[:])
-		}
 		img[word] = pagefile.WithSpaceCode(img[word], shift, pagefile.SpaceAllocated)
 		m.live[a.Page] = true
 		*got = a.Page
 		return nil
+	}
+}
+
+// initGroup writes the map page of group g, unless it is there.
+func (m *spaceModel) initGroup(g uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mp := pagefile.SpaceMapPageOf(g)
+	if m.maps[mp] == nil {
+		m.maps[mp] = new([pagefile.PageSize / 8]uint64)
+		hw := pagefile.SpaceMapHeader(g).Words()
+		copy(m.maps[mp][:4], hw[:])
 	}
 }
 
@@ -151,7 +158,9 @@ func TestAllocatorModel(t *testing.T) {
 			env := testfw.Begin(t)
 			r := env.Rand()
 			m := &spaceModel{k: k, maps: map[uint64]*[pagefile.PageSize / 8]uint64{}, live: map[uint64]bool{}}
-			a, err := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: &sizeFile{}, Pages: m, MaxPending: testfw.IntBetween(r, 1, 16)})
+			m.initGroup(0) // as creation does
+			a, err := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: &sizeFile{}, Pages: m, MaxPending: testfw.IntBetween(r, 1, 16),
+				InitGroup: func(_ context.Context, g uint64) error { m.initGroup(g); return nil }})
 			if err != nil {
 				t.Fatalf("NewAllocator(%s): %v", k, err)
 			}

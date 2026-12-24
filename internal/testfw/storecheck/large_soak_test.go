@@ -58,7 +58,7 @@ func TestLargeStoreRuntime(t *testing.T) {
 		},
 	}
 	start := time.Now()
-	if _, err := bulk.Build(t.Context(), b.dir, in, bulk.BuildOptions{Weight: pagefile.WeightEncoding{Kind: pagefile.WeightNone}, FS: b.fs, WALFS: b.wal}); err != nil {
+	if _, err := bulk.Build(t.Context(), b.dir, in, bulk.BuildOptions{UnnamedCodecs: true, Weight: pagefile.WeightEncoding{Kind: pagefile.WeightNone}, FS: b.fs, WALFS: b.wal}); err != nil {
 		t.Fatalf("bulk build: %v", err)
 	}
 	t.Logf("bulk build of %d nodes and %d relationships: %v", largeNodes, largeRels, time.Since(start))

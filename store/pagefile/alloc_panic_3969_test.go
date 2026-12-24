@@ -9,11 +9,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// emptyMaps reads every SPACE_MAP page as never written: every page is free.
+// emptyMaps reads every SPACE_MAP page as one that marks every page free.
 type emptyMaps struct{}
 
 func (emptyMaps) ReadPage(_ context.Context, _ FileKind, _ uint64, dst *[PageSize / 8]uint64) error {
 	clear(dst[:])
+	h := SpaceMapHeader(0).Words()
+	copy(dst[:4], h[:])
 	return nil
 }
 

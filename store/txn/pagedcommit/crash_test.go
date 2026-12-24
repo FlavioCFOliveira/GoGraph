@@ -373,7 +373,7 @@ func scanWAL(t *testing.T, dir string) []walRec {
 		if err != nil {
 			t.Fatalf("decode record at %d: %v", f.Pos, err)
 		}
-		r := walRec{pos: f.Pos, end: f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload)), typ: rv.Type(), txid: rv.TxID()}
+		r := walRec{pos: f.Pos, end: f.Pos + wal.PagedHeaderSize + uint64(len(f.Payload)), typ: rv.Type(), txid: rv.TxID()}
 		bc := rv.Blocks()
 		for b, ok := bc.Next(); ok; b, ok = bc.Next() {
 			r.undo = r.undo || pagefile.FileKind(b.FileKind) == pagefile.FileKindUndo

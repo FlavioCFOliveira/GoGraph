@@ -271,7 +271,7 @@ func (s *UserKeyStore) purgeStep(ctx context.Context, tx undo.PurgeTx, rec *undo
 	if delEntry {
 		blocks++
 	}
-	n := int64(blocks)*ukPurgeBlockCredits + int64(len(sc.pages))*8 + wal.RecordHeaderBytes + 16 + wal.HeaderSizeV2
+	n := int64(blocks)*ukPurgeBlockCredits + int64(len(sc.pages))*8 + wal.RecordHeaderBytes + 16 + wal.PagedHeaderSize
 	credited := true
 	if err := s.env.wal.AcquireCredits(ctx, &sc.credits, n); err != nil {
 		if !errors.Is(err, wal.ErrCreditsTooLarge) {

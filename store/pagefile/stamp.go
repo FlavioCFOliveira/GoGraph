@@ -9,6 +9,8 @@ import (
 // written to the file when the stamp was. Page 0 of each data file holds two, in blocks
 // of their own: checkpoint n writes slot n mod 2, so the stamp of the checkpoint before
 // it stays intact. It is a plain value.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
 type Stamp struct {
 	Kind      FileKind
 	StoreID   uint64

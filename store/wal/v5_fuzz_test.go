@@ -234,14 +234,14 @@ func FuzzV5ValidateOps(f *testing.F) {
 }
 
 // FuzzV5DecodePaged: the paged frame decoder never panics, accepts only
-// version-5 frames, and a frame it accepts round-trips through the v2 header
+// version-6 frames, and a frame it accepts round-trips through the header
 // encoder.
 func FuzzV5DecodePaged(f *testing.F) {
-	var hdr [HeaderSizeV2]byte
+	hdr := make([]byte, PagedHeaderSize)
 	payload := v5SampleRecords(f)["END"]
-	putHeaderV2(&hdr, PagedVersion, uint32(len(payload)), 4096, 40, 0xABCD, crc32Castagnoli(payload))
-	f.Add(append(hdr[:], payload...))
-	f.Add(hdr[:HeaderSizeV2-1])
+	putPagedHeader(hdr, &frameHeader{length: uint32(len(payload)), pos: 4096, prevLen: 40, storeID: 0xABCD, durablePos: 4000, payloadCRC: crc32Castagnoli(payload)})
+	f.Add(append(bytes.Clone(hdr), payload...))
+	f.Add(hdr[:PagedHeaderSize-1])
 	f.Fuzz(func(t *testing.T, in []byte) {
 		fr, err := DecodePaged(bytes.NewReader(in))
 		if err != nil {
@@ -250,13 +250,13 @@ func FuzzV5DecodePaged(f *testing.F) {
 		if fr.Version != PagedVersion {
 			t.Fatalf("DecodePaged accepted version %d", fr.Version)
 		}
-		var h [HeaderSizeV2]byte
-		putHeaderV2(&h, PagedVersion, uint32(len(fr.Payload)), fr.Pos, fr.PrevLen, fr.StoreID, crc32Castagnoli(fr.Payload))
-		if !bytes.Equal(append(h[:], fr.Payload...), in[:HeaderSizeV2+len(fr.Payload)]) {
+		h := make([]byte, PagedHeaderSize, PagedHeaderSize+len(fr.Payload))
+		putPagedHeader(h, &frameHeader{length: uint32(len(fr.Payload)), pos: fr.Pos, prevLen: fr.PrevLen, storeID: fr.StoreID, durablePos: fr.DurablePos, payloadCRC: crc32Castagnoli(fr.Payload)})
+		if !bytes.Equal(append(h, fr.Payload...), in[:PagedHeaderSize+len(fr.Payload)]) {
 			t.Fatal("an accepted frame does not re-encode to its input")
 		}
 		if _, err := Decode(bytes.NewReader(in)); !errors.Is(err, ErrUnsupportedVersion) {
-			t.Fatalf("the current-engine decoder accepted a v5 frame: %v", err)
+			t.Fatalf("the current-engine decoder accepted a paged frame: %v", err)
 		}
 	})
 }

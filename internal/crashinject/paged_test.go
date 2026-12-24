@@ -34,6 +34,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -590,7 +591,11 @@ func verifyTorn(t *testing.T, o *pagedOracle) {
 	if _, err := f.ReadAt(pg[:], tw.off); err != nil {
 		t.Fatalf("read torn page: %v", err)
 	}
-	if _, err := pagefile.VerifyCRC(&pg, uint64(tw.off)/pagefile.PageSize, kind); err == nil {
+	var id [8]byte // the store id of page 0
+	if _, err := f.ReadAt(id[:], 48); err != nil {
+		t.Fatalf("read the store id: %v", err)
+	}
+	if _, err := pagefile.VerifyCRC(&pg, uint64(tw.off)/pagefile.PageSize, kind, pagefile.SeedOf(binary.LittleEndian.Uint64(id[:]))); err == nil {
 		t.Fatalf("torn page %s@%d passes its checksum: the scenario tears nothing", tw.path, tw.off)
 	}
 }

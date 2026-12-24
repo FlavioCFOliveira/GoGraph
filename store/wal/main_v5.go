@@ -271,6 +271,9 @@ const (
 	// release (DECISION 542, task 3436). Its blocks are SPACE_MAP pages with
 	// MAP_SET ops; its body is empty.
 	SysPageRetire
+	// SysMapInit creates the SPACE_MAP page of a group: its blocks are the meta page
+	// (META_SET of the group count) and the new page (INIT); its body is empty (rmp #3996).
+	SysMapInit
 )
 
 // PurgeKind is the kind of a PURGE record (storage format §14.5). It is a plain
@@ -297,7 +300,7 @@ func AppendSysMain(dst []byte, kind SysKind, body []byte) []byte {
 // DecodeSysMain decodes a SYS record's main data into its kind and body (which
 // aliases main).
 func DecodeSysMain(main []byte) (SysKind, []byte, error) {
-	if len(main) < 1 || SysKind(main[0]) < SysTokenCreate || SysKind(main[0]) > SysPageRetire {
+	if len(main) < 1 || SysKind(main[0]) < SysTokenCreate || SysKind(main[0]) > SysMapInit {
 		return 0, nil, recordCorrupt("SYS main data without a valid kind")
 	}
 	return SysKind(main[0]), main[1:], nil

@@ -143,7 +143,7 @@ func nodePage(no, lsn, tag uint64) *[pagefile.PageSize]byte {
 		panic(err)
 	}
 	binary.LittleEndian.PutUint64(img[32:], tag)
-	pagefile.SetCRC(&img, no, pagefile.FileKindNodes)
+	pagefile.SetCRC(&img, no, pagefile.FileKindNodes, pagefile.SeedOf(0))
 	return &img
 }
 

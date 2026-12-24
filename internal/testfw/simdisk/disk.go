@@ -46,6 +46,7 @@ var ErrFault = errors.New("simdisk: injected disk fault")
 // interleaving, because they draw nothing from the seed.
 type Disk struct {
 	files map[string]*simFile
+	ticks uint64 // drives the times and numbers of files (identity.go)
 	seed  *source
 	// dirs tracks the dirent durability of DIRECTORIES that were published by
 	// a directory rename (the snapshot publish renames a whole staging
@@ -514,6 +515,11 @@ type simFile struct {
 	tornTailKeep  int64
 	tornTailEnd   int64
 	direntDurable bool
+
+	// The identity of the file (wal.IdentityFS). mod advances with every change of the
+	// content; durableMod is what a host crash leaves of it.
+	ino, birth      uint64
+	mod, durableMod time.Time
 }
 
 // durableSize returns the length of this file's durable image — the number of
@@ -641,6 +647,7 @@ func (f *simFile) applyDurableTruncate(size int64) {
 // out of order, and an earlier, smaller round completing last must not un-harden
 // what a later one already made durable.
 func (f *simFile) markSyncedTo(n int64) {
+	f.durableMod = f.mod
 	// A successful fsync flushes metadata, so it is what makes a pending
 	// truncation durable. Applied FIRST, so the watermark logic below sees the
 	// shortened image (#2542).
@@ -680,6 +687,7 @@ func (f *simFile) markSyncedTo(n int64) {
 // [FileHandle.Truncate] does clear marks for vanished sectors is a separate,
 // pre-existing modelling choice — audit finding F13.)
 func (f *simFile) revertToDurable() int64 {
+	f.mod = f.durableMod
 	img := f.durableImage()
 	buf := make([]byte, len(img))
 	copy(buf, img)
@@ -1205,7 +1213,7 @@ func (d *Disk) OpenFile(path string, flag int) (*FileHandle, error) {
 		// the long-standing data-durability model (per-Sync fault), not the
 		// dirent model the snapshot/csrfile publish protocol exercises, so they
 		// are treated as durably linked on creation (see [isRootLevel]).
-		f = &simFile{faulted: make(map[int]bool), direntDurable: isRootLevel(path)}
+		f = d.newFileLocked(path)
 		d.pinRemovedAncestorsLocked(path)
 		d.files[path] = f
 	}
@@ -1214,6 +1222,7 @@ func (d *Disk) OpenFile(path string, flag int) (*FileHandle, error) {
 		// rule the other two truncation sites take (#2542).
 		f.truncatePendingTo(0)
 		f.data = f.data[:0]
+		f.mod = d.tickLocked()
 		f.faulted = make(map[int]bool)
 	}
 	h := &FileHandle{
@@ -2398,6 +2407,7 @@ func (d *Disk) TruncatePath(path string, size int64) error {
 		return errors.New("simdisk: negative truncate size")
 	}
 	if size <= int64(len(f.data)) {
+		f.mod = d.tickLocked()
 		f.truncatePendingTo(size)
 		f.data = f.data[:size]
 		// F13, settled: drop the fault marks for sectors that no longer exist,
@@ -3184,6 +3194,7 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		}
 		h.file.growTo(end)
 	}
+	h.file.mod = h.disk.tickLocked()
 	// A write back into already-durable bytes makes the page cache and the
 	// platter disagree, so the durable image must be pinned before the bytes
 	// change. A pure append — the WAL's whole access pattern — takes the early
@@ -3308,6 +3319,7 @@ func (h *FileHandle) Truncate(size int64) error {
 		return err
 	}
 	if size <= int64(len(h.file.data)) {
+		h.file.mod = h.disk.tickLocked()
 		h.file.truncatePendingTo(size)
 		h.file.data = h.file.data[:size]
 	} else {

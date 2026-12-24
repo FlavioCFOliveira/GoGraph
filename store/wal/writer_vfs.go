@@ -63,7 +63,7 @@ type walFS interface {
 }
 
 // osWALFS is the production WAL filesystem backend over the os package.
-type osWALFS struct{}
+type osWALFS struct{ OSIdentity }
 
 var _ walFS = osWALFS{}
 
@@ -103,7 +103,7 @@ func OpenFS(fsys walFS, walPath string) (*Writer, error) {
 // than in a background goroutine, so the backend sees a deterministic sequence
 // of operations. Directory fsyncs go through fsys.ParentDirSync, delayed by
 // opts.SyncLatency when set.
-func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error) {
+func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: published signature, once per open
 	if fsys == nil {
 		return nil, fmt.Errorf("wal: OpenFS: nil filesystem")
 	}
@@ -133,7 +133,7 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 	if err != nil {
 		return nil, err
 	}
-	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, opts.RefuseUncleanTail)
+	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, &opts)
 	if err != nil {
 		return nil, fmt.Errorf("wal: OpenFS %q: %w", walPath, err)
 	}

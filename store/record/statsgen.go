@@ -599,19 +599,10 @@ func (s *StatsStore) writeChainPageLocked(ctx context.Context, sc *chainScratch,
 	}
 
 	// Apply: the chain page with atomic word stores (§1.3), then the
-	// space-map field (its header words first when the page is still zero).
+	// space-map field.
 	env.logger.BeginChange(f)
 	env.arena.StoreWords(f, 0, sc.words[:])
 	env.logger.BeginChange(mf)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&mwords[i])
-	}
-	fresh := pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone
-	if fresh {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		env.arena.StoreWords(mf, 1, h[1:])
-	}
 	atomic.StoreUint64(&mwords[word], pagefile.WithSpaceCode(mw, shift, pagefile.SpaceAllocated))
 
 	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysOvfWrite, nil)
@@ -624,9 +615,6 @@ func (s *StatsStore) writeChainPageLocked(ctx context.Context, sc *chainScratch,
 		// Restore the map frame to its logged state (the chain page is
 		// unreachable: the allocator drops its reservation).
 		atomic.StoreUint64(&mwords[word], mw)
-		if fresh {
-			env.arena.StoreWords(mf, 1, hw[1:])
-		}
 		return err
 	}
 	return nil

@@ -58,7 +58,7 @@ func newBuildFS(opts *BuildOptions) (*buildFS, error) {
 }
 
 // openWAL opens or creates the build's WAL at walPath.
-func (f *buildFS) openWAL(walPath string, opts wal.Options) (*wal.Writer, error) {
+func (f *buildFS) openWAL(walPath string, opts wal.Options) (*wal.Writer, error) { //nolint:gocritic // hugeParam: once per open
 	if f.wal != nil {
 		return wal.OpenFSWithOptions(f.wal, walPath, opts)
 	}

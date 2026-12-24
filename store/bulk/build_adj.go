@@ -185,7 +185,7 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 	defer b.env.acctDict.Release(held)
 	na := &nodeAdj{max: b.cfg.adjEntries}
 	defer func() { _ = na.close() }() // scratch file, removed with the staging directory anyway
-	page := &recordPage{kind: pagefile.FileKindNodes}
+	page := &recordPage{kind: pagefile.FileKindNodes, header: nodePageHeader()}
 	weighted := b.cfg.weight.Copy
 	var e adjEntry
 	var types []typeCount
@@ -249,6 +249,9 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		return cur.err
 	}
 	if err := page.flush(ctx, b.env); err != nil {
+		return err
+	}
+	if err := page.fill(ctx, b.env, pagefile.RecordPagesEnd(page.kind, b.stats.NodeHighWater)); err != nil {
 		return err
 	}
 	return b.env.flushDyn(ctx)
@@ -449,7 +452,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 	if !ok {
 		return fmt.Errorf("%w: node id %d", ErrInvalidInput, n.id)
 	}
-	if err := page.at(ctx, b.env, pg, nodePageHeader()); err != nil {
+	if err := page.at(ctx, b.env, pg); err != nil {
 		return err
 	}
 	copy(page.words[record.NodeSlotOffset(s)/8:], slot[:])

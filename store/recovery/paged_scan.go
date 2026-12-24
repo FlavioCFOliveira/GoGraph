@@ -153,10 +153,10 @@ func (sc *pagedScan) run(ctx context.Context, log *wal.Log) error {
 	switch {
 	case tail == nil, errors.Is(tail, wal.ErrTornFrame):
 		sc.tailErr = tail
-	case isContainerCorruption(tail):
-		return fmt.Errorf("%w: WAL: %w", ErrPagedCorrupt, tail)
 	case isUncleanTail(tail):
 		sc.tailErr = tail
+	case isContainerCorruption(tail):
+		return fmt.Errorf("%w: WAL: %w", ErrPagedCorrupt, tail)
 	default:
 		return fmt.Errorf("recovery: read paged WAL: %w", tail)
 	}
@@ -179,7 +179,7 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 	if err != nil {
 		return pagedCorrupt(pos, "v5 record", err)
 	}
-	lsn := pos + wal.HeaderSizeV2 + uint64(len(f.Payload))
+	lsn := pos + wal.PagedHeaderSize + uint64(len(f.Payload))
 	txid := rv.TxID()
 	stream := -1
 	if txid != 0 {

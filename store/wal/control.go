@@ -160,7 +160,8 @@ const (
 	controlSize   = 64  // control versions 1 to 3
 	controlSizeV4 = 256 // one sector (storage format §3.4)
 	segHeaderSize = 32
-	segVersion    = 2
+	segVersion    = 2 // of a legacy log
+	segVersionV6  = 3 // of a [PagedVersion] log (storage format §14.1)
 )
 
 var (
@@ -212,6 +213,8 @@ type Control struct {
 // FileIdentity is what a file system keeps for one file and a copy of the file does not
 // have: its inode number, birth time and modification time. The control file records its
 // own, so that an open can tell that the directory was copied. It is a plain value.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
 type FileIdentity struct {
 	Inode              uint64
 	BirthSec, ModSec   int64
@@ -321,6 +324,8 @@ func decodeControlV4(b []byte) (Control, error) {
 		return Control{}, controlFormat("reserved bytes are not zero")
 	case b[c4SelfValid] > 1 || !c.Self.Valid && c.Self != (FileIdentity{}):
 		return Control{}, controlFormat("invalid identity of the file")
+	case c.DurableFloor < c.CheckpointRedoPos:
+		return Control{}, controlFormat("the durable position %d is below the redo position %d", c.DurableFloor, c.CheckpointRedoPos)
 	case c.StoreID == 0 || c.CheckpointSeq == 0:
 		return Control{}, controlFormat("store id or checkpoint sequence is zero")
 	}
@@ -361,7 +366,12 @@ func decodeControl(b []byte) (Control, error) {
 		case v == ControlVersionPaged:
 			return decodeControlV4(b)
 		case v > ControlVersionPaged:
-			// A later layout: this build cannot even check its checksum.
+			// A later layout. Every version ends with its checksum, at the length that the
+			// size field gives, so damage is not taken for one (storage format §3.4).
+			n := int(binary.LittleEndian.Uint16(b[6:8]))
+			if n < 12 || len(b) != n || binary.LittleEndian.Uint32(b[n-4:]) != crc32.Checksum(b[:n-4], castagnoli) {
+				return Control{}, ErrControlCorrupt
+			}
 			return Control{}, controlFormat("version %d is newer than version %d, the newest this build reads", v, ControlVersionPaged)
 		}
 	}
@@ -404,10 +414,18 @@ func newStoreID() (uint64, error) {
 	}
 }
 
-func encodeSegmentHeader(storeID, segNo uint64) [segHeaderSize]byte {
+// segmentVersion returns the version of the segment headers of a log of family fam.
+func (fam frameFamily) segmentVersion() uint16 {
+	if fam == familyPaged {
+		return segVersionV6
+	}
+	return segVersion
+}
+
+func encodeSegmentHeader(fam frameFamily, storeID, segNo uint64) [segHeaderSize]byte {
 	var b [segHeaderSize]byte
 	copy(b[0:4], segmentMagic[:])
-	binary.LittleEndian.PutUint16(b[4:6], segVersion)
+	binary.LittleEndian.PutUint16(b[4:6], fam.segmentVersion())
 	binary.LittleEndian.PutUint16(b[6:8], segHeaderSize)
 	binary.LittleEndian.PutUint64(b[8:16], storeID)
 	binary.LittleEndian.PutUint64(b[16:24], segNo)
@@ -417,9 +435,14 @@ func encodeSegmentHeader(storeID, segNo uint64) [segHeaderSize]byte {
 
 // decodeSegmentHeader validates a segment header and returns its store id and
 // segment number.
-func decodeSegmentHeader(b []byte) (storeID, segNo uint64, err error) {
+func decodeSegmentHeader(fam frameFamily, b []byte) (storeID, segNo uint64, err error) {
+	if fam == familyPaged && len(b) == segHeaderSize && [4]byte(b[0:4]) == segmentMagic &&
+		binary.LittleEndian.Uint32(b[28:32]) == crc32.Checksum(b[0:28], castagnoli) &&
+		(binary.LittleEndian.Uint16(b[4:6]) != segVersionV6 || binary.LittleEndian.Uint32(b[24:28]) != 0) {
+		return 0, 0, fmt.Errorf("%w: WAL segment header of version %d, this build reads version %d", pagefile.ErrFormat, binary.LittleEndian.Uint16(b[4:6]), segVersionV6)
+	}
 	if len(b) != segHeaderSize || [4]byte(b[0:4]) != segmentMagic ||
-		binary.LittleEndian.Uint16(b[4:6]) != segVersion ||
+		binary.LittleEndian.Uint16(b[4:6]) != fam.segmentVersion() ||
 		binary.LittleEndian.Uint16(b[6:8]) != segHeaderSize ||
 		binary.LittleEndian.Uint32(b[28:32]) != crc32.Checksum(b[0:28], castagnoli) {
 		return 0, 0, ErrSegmentHeader

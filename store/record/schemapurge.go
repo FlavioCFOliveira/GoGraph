@@ -369,7 +369,7 @@ func (p *SchemaPurger) collectChain(ctx context.Context, ref ChainRef, owner uin
 // latches the leaf (§15.1, 3390 C8).
 func (p *SchemaPurger) remove(ctx context.Context, tx undo.PurgeTx, key []byte) error {
 	w := p.s.env.wal
-	n := int64(1+len(p.maps))*ukPurgeBlockCredits + int64(len(p.pages))*8 + wal.RecordHeaderBytes + 16 + wal.HeaderSizeV2
+	n := int64(1+len(p.maps))*ukPurgeBlockCredits + int64(len(p.pages))*8 + wal.RecordHeaderBytes + 16 + wal.PagedHeaderSize
 	credited := true
 	if err := w.AcquireCredits(ctx, &p.credits, n); err != nil {
 		if !errors.Is(err, wal.ErrCreditsTooLarge) {

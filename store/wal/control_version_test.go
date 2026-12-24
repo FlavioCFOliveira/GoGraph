@@ -89,7 +89,7 @@ func TestControlVersion_LegacyConversionStaysLegacyUntilMarked(t *testing.T) {
 	if v := w.ControlVersion(); v != ControlVersionLegacy {
 		t.Fatalf("converted legacy log: ControlVersion() = %d, want %d", v, ControlVersionLegacy)
 	}
-	if err := w.MarkCheckpoint(w.DurableOffset()); err != nil {
+	if err := w.MarkCheckpoint(w.DurableOffset(), w.DurableOffset()); err != nil {
 		t.Fatal(err)
 	}
 	if v := readControlVersion(t, walPath); v != ControlVersionLegacy {
@@ -134,6 +134,7 @@ func TestControlVersion_DecodeAcceptsKnownVersionsOnly(t *testing.T) {
 		b := encodeControl(Control{StoreID: 7, PrevFramePosAtOR: NoFramePos})
 		binary.LittleEndian.PutUint16(b[4:6], v)
 		binary.LittleEndian.PutUint32(b[56:60], crc32.Checksum(b[0:56], castagnoli))
+		binary.LittleEndian.PutUint32(b[60:64], crc32.Checksum(b[0:60], castagnoli)) // where every later version has it
 		want := pagefile.ErrFormat
 		if v == 0 {
 			want = ErrControlCorrupt

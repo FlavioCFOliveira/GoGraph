@@ -1048,18 +1048,10 @@ func (s *ChainStore) writeSystemChainPage(ctx context.Context, sc *chainScratch,
 	}
 
 	// Apply: the chain page with atomic word stores (§1.3), then the
-	// space-map field (its header words first when the page is still zero).
+	// space-map field.
 	s.logger.BeginChange(f)
 	s.arena.StoreWords(f, 0, sc.words[:])
 	s.logger.BeginChange(mf)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&mwords[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		s.arena.StoreWords(mf, 1, h[1:])
-	}
 	atomic.StoreUint64(&mwords[word], pagefile.WithSpaceCode(mw, shift, pagefile.SpaceAllocated))
 
 	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysOvfWrite, nil)

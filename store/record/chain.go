@@ -487,17 +487,7 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	lower := encodeChainPage(sc, w.Owner, next, total, payload)
 	s.arena.StoreWords(f, 0, sc.words[:])
 
-	// Space map: the header words first when the page is still all zero
-	// (its first change is then logged as a full image, LSN 0 ≤ horizon).
 	s.logger.BeginChange(mf)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&mwords[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		s.arena.StoreWords(mf, 1, h[1:])
-	}
 	atomic.StoreUint64(&mwords[word], pagefile.WithSpaceCode(mw, shift, pagefile.SpaceAllocated))
 
 	ops := &sc.ops
@@ -531,7 +521,7 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 // the map page's MAP_SET (each at most one full-page image) — within
 // wal.MaxWriteRecordBytes, three page images plus headers — and its frame
 // header.
-const chainRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const chainRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // encodeChainPage builds the chain page image in sc.page and sc.words: common
 // header (LSN 0, CRC 0, set later by the logger and the write-back), nextPage,

@@ -1349,12 +1349,8 @@ func (p *Purger) readDirEntry(ctx context.Context, i int) (DirEntry, error) {
 	if err := s.copyWords(ctx, dirPage, dirOff/8, w[:], &p.hdr); err != nil {
 		return DirEntry{}, err
 	}
-	if hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}; hw == ([4]uint64{}) {
-		if w != ([4]uint64{}) {
-			return DirEntry{}, s.fail(corruptPage(dirPage, "directory entry set on a page without a header"))
-		}
-		return DirEntry{}, nil
-	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+	hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}
+	if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
 		return DirEntry{}, s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	e, err := DecodeDirEntry(w, dirPage)
@@ -1390,12 +1386,8 @@ func (p *Purger) spaceCode(ctx context.Context, page uint64) (pagefile.SpaceCode
 	if err := p.s.copyWords(ctx, mapPage, word, w[:], &p.hdr); err != nil {
 		return 0, err
 	}
-	if hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}; hw == ([4]uint64{}) {
-		if w[0] != 0 {
-			return 0, p.s.fail(corruptPage(mapPage, "space-map bits set without a page header"))
-		}
-		return pagefile.SpaceFree, nil
-	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeSpaceMap || h.Owner != g {
+	hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}
+	if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeSpaceMap || h.Owner != g {
 		return 0, p.s.fail(corruptPage(mapPage, "space-map page has a wrong type or owner"))
 	}
 	return pagefile.SpaceCodeAt(w[0], shift), nil

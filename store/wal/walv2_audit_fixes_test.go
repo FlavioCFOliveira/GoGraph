@@ -128,7 +128,7 @@ func TestListSegments_OutOfOrderUnlinkIsNotAGap(t *testing.T) {
 	})
 	appendFrames(t, w, 40, 64<<10, 0xD4) // three segments
 	end := w.DurableOffset()
-	if err := w.MarkCheckpoint(end); err != nil {
+	if err := w.MarkCheckpoint(end, end); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {

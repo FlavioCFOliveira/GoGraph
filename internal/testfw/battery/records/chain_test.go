@@ -394,29 +394,29 @@ func checkWalk(ctx context.Context, t *testing.T, cs *record.ChainStore, ref rec
 type chainDamage struct {
 	name  string
 	first bool
-	apply func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, last bool) string
+	apply func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, last bool, seed pagefile.Seed) string
 }
 
 // chainDamages are the damages TestChainCorruptionDetected applies. Every one
 // but bitflip recomputes the page CRC, so only record.ChainStore's own page
 // checks (§10.3: type, owner, hole, totalBytes, links) can detect it.
 var chainDamages = []chainDamage{
-	{name: "bitflip", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, _ uint64, _ bool) string {
+	{name: "bitflip", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, _ uint64, _ bool, _ pagefile.Seed) string {
 		return flipBit(r, p)
 	}},
-	{name: "owner", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool) string {
+	{name: "owner", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool, seed pagefile.Seed) string {
 		bit := r.IntN(40)
 		editHeader(p, func(h *pagefile.PageHeader) { h.Owner ^= 1 << bit })
-		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps)
+		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps, seed)
 		return fmt.Sprintf("owner bit %d flipped", bit)
 	}},
-	{name: "type", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool) string {
+	{name: "type", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool, seed pagefile.Seed) string {
 		typ := testfw.Pick(r, []pagefile.PageType{pagefile.PageTypeDynamic, pagefile.PageTypeBTreeLeaf, pagefile.PageTypeUndo})
 		editHeader(p, func(h *pagefile.PageHeader) { h.Type = typ })
-		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps)
+		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps, seed)
 		return fmt.Sprintf("page type %d", typ)
 	}},
-	{name: "hole", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool) string {
+	{name: "hole", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool, seed pagefile.Seed) string {
 		d := uint16(8 * testfw.IntBetween(r, 1, 4))
 		editHeader(p, func(h *pagefile.PageHeader) {
 			if h.Lower > record.ChainHeaderBytes+d {
@@ -425,17 +425,17 @@ var chainDamages = []chainDamage{
 				h.Lower += d
 			}
 		})
-		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps)
+		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps, seed)
 		return fmt.Sprintf("lower moved by %d", d)
 	}},
-	{name: "total", first: true, apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool) string {
+	{name: "total", first: true, apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, _ bool, seed pagefile.Seed) string {
 		const totalOff = 40 // §10.3: totalBytes, first page only
 		d := uint64(testfw.IntBetween(r, 1, 1<<20))
 		binary.LittleEndian.PutUint64(p[totalOff:], binary.LittleEndian.Uint64(p[totalOff:])+d)
-		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps)
+		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps, seed)
 		return fmt.Sprintf("totalBytes + %d", d)
 	}},
-	{name: "link", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, last bool) string {
+	{name: "link", apply: func(r *rand.Rand, p *[pagefile.PageSize]byte, pageNo uint64, last bool, seed pagefile.Seed) string {
 		const nextOff = 32 // §10.3: nextPage, 0 on the last page
 		var next uint64
 		switch {
@@ -447,7 +447,7 @@ var chainDamages = []chainDamage{
 			next = 1 << 40 // beyond the file
 		}
 		binary.LittleEndian.PutUint64(p[nextOff:], next)
-		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps)
+		pagefile.SetCRC(p, pageNo, pagefile.FileKindProps, seed)
 		return fmt.Sprintf("nextPage = %d", next)
 	}},
 }
@@ -488,6 +488,7 @@ func TestChainCorruptionDetected(t *testing.T) {
 	closeDurable(t, o, false)
 
 	path := pagePath(d.dir, pagefile.FileKindProps)
+	seed := pagefile.SeedOf(binary.LittleEndian.Uint64(readPage(t, path, 0)[48:])) // the store id of page 0
 	for _, dmg := range chainDamages {
 		t.Run(dmg.name, func(t *testing.T) {
 			i := r.IntN(npages)
@@ -497,7 +498,7 @@ func TestChainCorruptionDetected(t *testing.T) {
 			pageNo := pages[i]
 			orig := readPage(t, path, pageNo)
 			bad := *orig
-			what := dmg.apply(r, &bad, pageNo, i == npages-1)
+			what := dmg.apply(r, &bad, pageNo, i == npages-1, seed)
 			env.AddNote(fmt.Sprintf("damage %s on chain page %d of %d (page %d): %s", dmg.name, i, npages, pageNo, what))
 			writePage(t, path, pageNo, &bad)
 			defer writePage(t, path, pageNo, orig)

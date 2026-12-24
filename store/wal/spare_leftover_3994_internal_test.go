@@ -90,7 +90,7 @@ func TestSegmentPreparationFailureIsRepaired(t *testing.T) {
 			}
 			path := filepath.Join(env.TempDir(), "wal")
 			open := func() *Writer {
-				w, err := openSegmented(path, fsys, dirFsync, nil, MinSegmentSize, true, PagedVersion, MinBufferBytes, 7, true)
+				w, err := openSegmented(path, fsys, dirFsync, nil, MinSegmentSize, true, PagedVersion, MinBufferBytes, 7, &Options{RefuseUncleanTail: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -134,7 +134,7 @@ func TestSegmentPreparationFailureIsRepaired(t *testing.T) {
 func TestUnusedSegmentWithDataIsKept(t *testing.T) {
 	env := testfw.Begin(t)
 	path := filepath.Join(env.TempDir(), "wal")
-	w, err := openSegmented(path, osWALFS{}, parentDirFsync, nil, MinSegmentSize, false, PagedVersion, MinBufferBytes, 7, true)
+	w, err := openSegmented(path, osWALFS{}, parentDirFsync, nil, MinSegmentSize, false, PagedVersion, MinBufferBytes, 7, &Options{RefuseUncleanTail: true})
 	if err != nil {
 		t.Fatal(err)
 	}

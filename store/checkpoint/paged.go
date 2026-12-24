@@ -194,6 +194,10 @@ type PagedConfig struct {
 	// Files lists the data files fsynced by step 2; empty selects every
 	// kind (nodes, rels, props, dense, index, undo).
 	Files []pagefile.FileKind
+	// Stamp records in page 0 of a data file that every change below redoPos is in it
+	// (pagefile.DataFiles.WriteStamp). A store opened by graph/lpg/paged needs it; nil
+	// writes no stamp.
+	Stamp func(k pagefile.FileKind, seq, lineage, redoPos uint64) error
 	// MaxAge triggers a checkpoint when this long has passed since the last
 	// one and the WAL has grown since; 0 disables the age trigger.
 	MaxAge time.Duration
@@ -269,6 +273,7 @@ type Paged struct {
 	att    *ATT
 	counts CountFolder
 	files  []pagefile.FileKind
+	stamp  func(k pagefile.FileKind, seq, lineage, redoPos uint64) error
 
 	maxAge   time.Duration
 	walBytes int64
@@ -363,6 +368,7 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 		att:       cfg.ATT,
 		counts:    cfg.Counts,
 		files:     files,
+		stamp:     cfg.Stamp,
 		maxAge:    cfg.MaxAge,
 		walBytes:  cfg.WALBytes,
 		interval:  interval,
@@ -670,10 +676,8 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 		return pages, err
 	}
 	crashpoint.Breakpoint(CrashpointPagedFlushed)
-	for _, k := range c.files {
-		if err := c.pager.SyncFile(k); err != nil {
-			return pages, fmt.Errorf("checkpoint: %w", err)
-		}
+	if err := SyncStamped(c.wlog, c.pager, c.files, c.stamp, p0); err != nil {
+		return pages, err
 	}
 	crashpoint.Breakpoint(CrashpointPagedSynced)
 
@@ -697,7 +701,7 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 	crashpoint.Breakpoint(CrashpointPagedRecorded)
 
 	// Step 5: publish P0 as the recovery start, then reclaim below it.
-	if err := c.wlog.MarkCheckpoint(p0); err != nil {
+	if err := c.wlog.MarkCheckpoint(p0, recEnd); err != nil {
 		return pages, fmt.Errorf("checkpoint: mark: %w", err)
 	}
 	c.lastRedo.Store(p0)
@@ -711,6 +715,31 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 		return pages, fmt.Errorf("checkpoint: reclaim segments: %w", err)
 	}
 	return pages, nil
+}
+
+// SyncStamped ends step 2: it makes the log durable to p0, stamps each data file with the
+// next checkpoint, whose redo point p0 is, and fsyncs the file. Every page dirtied below p0
+// has been written back. stamp may be nil.
+//
+// The stamp says that the log was durable to p0, so it must be so first.
+func SyncStamped(wlog *wal.Writer, pager *pagecache.Pager, files []pagefile.FileKind, stamp func(k pagefile.FileKind, seq, lineage, redoPos uint64) error, p0 int64) error {
+	if stamp != nil {
+		if err := wlog.SyncGroup(p0); err != nil {
+			return fmt.Errorf("checkpoint: sync the log to the redo point: %w", err)
+		}
+	}
+	seq, lineage := wlog.NextCheckpoint()
+	for _, k := range files {
+		if stamp != nil {
+			if err := stamp(k, seq, lineage, uint64(p0)); err != nil { //nolint:gosec // G115: log positions are non-negative
+				return fmt.Errorf("checkpoint: %w", err)
+			}
+		}
+		if err := pager.SyncFile(k); err != nil {
+			return fmt.Errorf("checkpoint: %w", err)
+		}
+	}
+	return nil
 }
 
 // flush writes back every frame whose recLSN is below p0, in file and page

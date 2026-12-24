@@ -83,6 +83,7 @@ func TestHealthyBulkBuild(t *testing.T) {
 			env := testfw.Begin(t)
 			nodes, rels := bulkInput(env)
 			opts := bulk.BuildOptions{
+				UnnamedCodecs:  true, // checked only
 				Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8, Copy: env.Rand().IntN(2) == 0},
 				MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 				PageCacheBytes: bulk.MinBuildPageCacheBytes,

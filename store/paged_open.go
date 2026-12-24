@@ -127,7 +127,7 @@ type dirFormat uint8
 const (
 	// formatEmpty: no store at all (absent, empty, or no store file).
 	formatEmpty dirFormat = iota
-	// formatPaged: WAL control file version 3 and pages/.
+	// formatPaged: WAL control file version 4 and pages/.
 	formatPaged
 	// formatLegacy: the legacy snapshot + WAL format (control version 1 or 2, or
 	// a WAL without a control file).
@@ -135,7 +135,7 @@ const (
 	// formatUncommitted: data files, or the bulk staging directory, without
 	// a control file.
 	formatUncommitted
-	// formatLostData: control file version 3 without pages/.
+	// formatLostData: control file version 4 without pages/.
 	formatLostData
 	// formatLostControl: a store whose creation was committed, without its
 	// control file.
@@ -274,13 +274,13 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // Of the other fields of opts, Codec, WeightCodec and MaxTxnOps apply.
 //
 // The format gate (storage format §3.3) runs first and writes nothing:
-//   - WAL control file version 3 and pages/: the store is opened;
+//   - WAL control file version 4 and pages/: the store is opened;
 //   - a legacy store (control version 1 or 2, or a legacy
 //     WAL): refused with a [*LegacyFormatError] naming cmd/gograph-migrate;
 //   - data files, or the bulk builder's staging directory, without a
 //     control file: refused with an [*UncommittedStoreError] (a creation that
 //     never committed; never repaired);
-//   - control version 3 without pages/, or pages/ or wal.d/ of a committed
+//   - control version 4 without pages/, or pages/ or wal.d/ of a committed
 //     store without the control file: refused as corruption ([ErrCorruption]);
 //   - nothing: a new, empty store is created by the bulk builder
 //     (store/bulk.Build with no input), which writes and checkpoints every
@@ -367,7 +367,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	case formatLostControl:
 		return nil, errLostControl(dir, probeOf(&po))
 	case formatLostData:
-		return nil, fmt.Errorf("store: open %q: %w: WAL control file version 3 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
+		return nil, fmt.Errorf("store: open %q: %w: WAL control file version 4 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
 	default: // formatEmpty
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
@@ -402,8 +402,10 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	po.Weight, po.Codecs = &weight, &names
 	c, err := paged.Assemble(ctx, dir, &po)
 	if err != nil {
-		if errors.Is(err, pagefile.ErrDevelopmentStore) {
-			return nil, &LegacyFormatError{Dir: dir, ControlVersion: wal.ControlVersionDevelopment}
+		if fe, ok := errors.AsType[*pagefile.FormatError](err); ok && errors.Is(err, pagefile.ErrDevelopmentStore) {
+			// The control file is of format 2.0, so this is no old store: one of its
+			// files was replaced.
+			return nil, fmt.Errorf("store: open %q: %w: %s is a file of a development build before format 2.0, in a store of format 2.0", dir, ErrCorruption, fe.File)
 		}
 		if ute, ok := errors.AsType[*wal.UncleanTailError](err); ok {
 			metrics.IncCounter("store.OpenPaged.unclean", 1)
@@ -456,7 +458,7 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 
 // createPaged creates a new, empty paged store in dir with the bulk builder:
 // data files first, every system tree written and checkpointed, then the WAL
-// control file (version 3) renamed into place, the creation commit point
+// control file (version 4) renamed into place, the creation commit point
 // (storage format §3.2). A crash before that rename leaves an uncommitted
 // store that the gate refuses.
 //
@@ -467,6 +469,7 @@ func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding
 	if _, err := bulk.Build(ctx, dir, in, bulk.BuildOptions{
 		Weight:         weight,
 		Codecs:         names,
+		UnnamedCodecs:  true, // the names are those of the codecs of this open
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,
 		WALBufferBytes: wal.MinBufferBytes, // it logs an empty store

@@ -410,7 +410,7 @@ func TestUncleanWAL(t *testing.T) {
 // WAL segment of s that holds a frame, in its durable image.
 func corruptFirstFrame(tb testing.TB, s *storetest.Store[string, int64]) {
 	tb.Helper()
-	const segHeader, frameHeader = 32, 36 // store/wal FORMAT.md
+	const segHeader, frameHeader = 32, wal.PagedHeaderSize // store/wal FORMAT.md
 	d := s.Disk()
 	segDir := filepath.Join(s.Dir(), paged.WALFileName+".d")
 	ents, err := d.ReadDir(segDir)

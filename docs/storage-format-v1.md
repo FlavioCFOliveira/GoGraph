@@ -44,11 +44,20 @@ No page of any kind, in any mode (the in-memory mode of D3a included), holds a G
 ### 1.7 Records never straddle pages
 No record, entry, run, undo record or chain-page payload crosses a page boundary. Values larger than a page live in overflow chains (§10.3).
 
-### 1.8 All-zero rule [c4277]
-* A page whose `PageSize` bytes are all zero is valid and means **never written**: verification accepts it without a CRC check (PostgreSQL `PageIsVerified`, `src/backend/storage/page/bufpage.c:138-141`, REL_18_7). Its page LSN is 0, so every redo record applies to it.
-* All-zero is the valid empty state of: a record slot (not in use, epoch 0), a space-map page (every non-reserved page of its group free), an undo-directory page (every stream empty), a root-directory page (no tree), a meta-page slot (value 0).
-* A read at or beyond end of file returns an all-zero page.
-* A zero page found where an initialised page is required (B+tree child, undo-pointer target, dynamic run, chain page) is corruption, except during redo (§15.7).
+### 1.8 All-zero rule [c4277] [rmp #3996]
+**A page that some structure can reach is never all-zero on disk after a checkpoint, except while its INIT or its image is still in the WAL.** A page of zeros in such a place was lost, and is corruption. A page of zeros anywhere else was never written; it has no checksum and page LSN 0.
+
+| File | Pages that must not be zero | Bound |
+|---|---|---|
+| all | 0, 1, and the other fixed positions of §5.3 | written with their header at creation; a SPACE_MAP page of group g ≥ 1 when g < `mapGroups` |
+| nodes, rels | record pages `[2, 2 + ceil(idHighWater / perPage))` | meta slot 0 |
+| props, dense, index, undo | every page whose space-map code is not FREE | the space map |
+
+* The record that raises a bound also initialises the pages it covers (§5.4, §6), so no crash separates the two.
+* The first two rows are checked when a page is read from disk and is all zero, under the frame's exclusive latch: `*pagefile.CorruptError`, and the store fail-stops. The bounds are published after the record is appended. During redo they are not known yet; they are set from the meta pages after it.
+* In the last row the reader that follows a pointer to the page checks its type: a zero page where an initialised one is required (B+tree child, undo-pointer target, dynamic run, chain page) is corruption.
+* A read at or beyond the end of the file gives an all-zero page.
+* All-zero is still the valid empty state of a record slot (not in use, epoch 0) and of an entry of a directory page.
 
 ### 1.9 Reserved bytes [rmp #3996]
 Writers store zeros. A reader refuses a non-zero reserved byte or an unknown flag in page 0, a checkpoint stamp or the control file, whose checksum matches. The error is a format error (`pagefile.ErrFormat`), not corruption: another build wrote the file.
@@ -65,9 +74,10 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Code"
 |---|---|---|---|
 | `PageSize` | **16 384 B (16 KiB)**, compile-time | `pagefile.PageSize` | 3387 DECISION 4267 (D15b); [c4275] |
 | `PageHeaderBytes` | 32 | `pagefile.PageHeaderBytes` | 3394 [c4276] |
-| `FormatMajor` / `FormatMinor` | 2 / 1: development revision 1 of 2.0; Open requires equality (§5.1) | `pagefile.FormatMajor`, `FormatMinor` | rmp #3996 |
+| `FormatMajor` / `FormatMinor` | 2 / 4: development revision 4 of 2.0; Open requires equality (§5.1) | `pagefile.FormatMajor`, `FormatMinor` | rmp #3996 |
 | `PageFormatVersion` (header byte) | 1 | `pagefile.PageFormatVersion` | 3394 |
-| `WALFrameVersion` | 5 | `wal.PagedVersion` | 3394 [c4280]; 3410 |
+| `WALFrameVersion` | 6 | `wal.PagedVersion` | rmp #3996 |
+| WAL frame header | 48 | `wal.PagedHeaderSize` | rmp #3996 |
 | `ControlVersionPaged` | 4 | `wal.ControlVersionPaged` | 3394 [c4279]; rmp #3996 |
 | `RecordHeaderBytes` | 24 | `record.RecordHeaderBytes` | 3386 DECISION 4231, amended [c4282] |
 | `NodeSlotBytes` | 128 | `pagefile.NodeSlotBytes` | 3386 FINDING 4219; 3394 [c4284] |
@@ -187,7 +197,7 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 When the directory holds an incomplete store and a lock file, the gate classifies it again under the lock; a creation that is still running gives `wal.ErrWALLocked` [rmp #3993].
 
-In a v4 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
+In a v4 store every WAL frame has version 6 and every segment header version 3; another version with a right checksum is a format error (`pagefile.ErrFormat`). A v6 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
 
 ### 3.4 Control file (256 B, one sector) [rmp #3996]
 
@@ -197,22 +207,24 @@ In a v4 store every WAL frame has version 5; any other frame version there is co
 | 4 | 2 | u16 | `version` | 4 |
 | 6 | 2 | u16 | `size` | 256 |
 | 8 | 8 | u64 | `storeID` | random, minted at creation, non-zero |
-| 16 | 8 | u64 | `lineage` | random, minted at creation |
+| 16 | 8 | u64 | `lineage` | random, minted at creation, and anew when a copy or a backup becomes a store of its own (§5.6) |
 | 24 | 8 | u64 | `checkpointSeq` | 1 at creation, + 1 per checkpoint |
 | 32 | 8 | u64 | `incompat` | feature flags; none is defined, and a build refuses a store with one it does not know |
 | 40 | 16 | — | reserved | 0 |
 | 56 | 8 | u64 | `oldestRetainedPos` | first position of the oldest retained segment |
 | 64 | 8 | u64 | `prevFramePosAtOR` | position of the frame before it, `2^64−1` for none |
 | 72 | 8 | u64 | `checkpointRedoPos` | P0 |
-| 80 | 8 | u64 | `durableFloor` | reserved for the end of the CHECKPOINT record; 0 in revision 1 |
+| 80 | 8 | u64 | `durableFloor` | end of the last CHECKPOINT record: the log was durable to there (§14.8). At least `checkpointRedoPos`; 0 before the first checkpoint |
 | 88 | 8 | i64 | `createdUnixNano` | diagnostic |
-| 96 | 32 | — | `selfInode` u64, `selfBirthSec` i64, `selfModSec` i64, `selfBirthNsec` u32, `selfModNsec` u32 | identity of this file; 0 in revision 1 |
-| 128 | 1 | u8 | `selfValid` | 1: the identity is recorded; 0 in revision 1 |
+| 96 | 32 | — | `selfInode` u64, `selfBirthSec` i64, `selfModSec` i64, `selfBirthNsec` u32, `selfModNsec` u32 | identity of this control file: inode, birth time and modification time (§5.6) |
+| 128 | 1 | u8 | `selfValid` | 1: the file system gave all three; 0: identity unknown |
 | 129 | 1 | u8 | `checksumAlgo` | 0 = CRC32C, for pages, stamps and WAL; any other value is refused |
 | 130 | 122 | — | reserved | 0 |
 | 252 | 4 | u32 | `crc32c` | of bytes [0, 252), always CRC32C |
 
-A wrong length or checksum is corruption (`wal.ErrControlCorrupt`). A newer version, an unknown flag or algorithm, and a non-zero reserved byte are format errors. The file is written as a temporary file, fsynced, renamed, and the directory fsynced. Versions 1 and 2 (64 B) belong to the legacy store, version 3 to development builds.
+A wrong length or checksum is corruption (`wal.ErrControlCorrupt`). **Every later version keeps this rule:** bytes 0–7 are magic, version and size, and the last 4 bytes of the length in `size` are the CRC32C of all bytes before them. A build checks that before it reports a version it does not know, so a flipped bit in the version is corruption and not a newer version. A newer version, an unknown flag or algorithm, and a non-zero reserved byte are format errors. The file is written as a temporary file, fsynced, renamed, and the directory fsynced. Versions 1 and 2 (64 B) belong to the legacy store, version 3 to development builds.
+
+**Publication.** (1) Create the temporary file. (2) Set its modification time to the later of the clock and its birth time + 1 ms, and read its identity as the file system stored it. (3) Write the 256 bytes with these values. (4) Set the modification time again, because the write changed it, and compare; when it differs, write the file again with `selfValid` = 0. (5) Fsync, rename, fsync the directory. The rename keeps all three values. **An error at or after the rename stops the store**: either file may be the one on the disk. An error before it only fails the checkpoint.
 
 ---
 
@@ -254,7 +266,7 @@ Invariant: when `lower < upper`, bytes `[lower, upper)` are zero (FPI hole elisi
 | 12 | BTREE_INTERNAL | dense, index | as leaf | as leaf |
 
 ### 4.3 CRC32C (3392 R8) [c4276]
-`crc32c = CRC32C-Castagnoli(page[0:8] ‖ page[12:PageSize] ‖ LE64(pageNo) ‖ u8(fileKind))`. Page 0 is covered up to byte 4 096 only (§5.1). The field excludes itself; page number and file kind detect a page written at the wrong offset or into the wrong file (PostgreSQL mixes the block number into its checksum, `pg_checksum_page(page, blkno)`, `bufpage.c:110`). It is computed on the private write-back copy after the page LSN is set, and verified when a frame is filled from disk under X, never in an optimistic section. A page that is not all-zero and fails the CRC is corruption (typed error, fail-stop), except as §15.7 states for redo.
+`crc32c = CRC32C-Castagnoli(LE64(storeID) ‖ page[0:8] ‖ page[12:PageSize] ‖ LE64(pageNo) ‖ u8(fileKind))`. Page 0 is covered up to byte 4 096 only (§5.1) and does not start from the store id, because it carries it. A page of another store fails the checksum [rmp #3996]. The field excludes itself; page number and file kind detect a page written at the wrong offset or into the wrong file (PostgreSQL mixes the block number into its checksum, `pg_checksum_page(page, blkno)`, `bufpage.c:110`). It is computed on the private write-back copy after the page LSN is set, and verified when a frame is filled from disk under X, never in an optimistic section. A page that is not all-zero and fails the CRC is corruption (typed error, fail-stop), except as §15.7 states for redo.
 
 ### 4.4 Structural validation at fill
 Under the filling X latch, after the CRC: `pageType` valid for the file and position (§5.3), `formatVersion = 1`, `lower ≤ upper ≤ PageSize` and both multiples of 8 (or both 0), `itemCount` within the type's capacity, type-header invariants of §6–§13. Failure = corruption.
@@ -270,7 +282,7 @@ Bytes [0, 4 096) are the header: written once before the creation commit point, 
 |---|---|---|---|---|
 | 32 | 4 | [4]u8 | `magic` | ASCII `GGPF` |
 | 36 | 2 | u16 | `formatMajor` | 2 |
-| 38 | 2 | u16 | `formatMinor` | 1: the development revision of 2.0. Open requires equality. The release sets it to 0, and from then on it is information only |
+| 38 | 2 | u16 | `formatMinor` | the development revision of 2.0 (§2.1). Open requires equality. The release sets it to 0, and from then on it is information only |
 | 40 | 4 | u32 | `pageSize` | 16 384; must equal `PageSize` (3392 R3) |
 | 44 | 1 | u8 | `fileKind` | 1–6 (§3.1) |
 | 45 | 3 | — | reserved | 0 |
@@ -317,9 +329,9 @@ Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)`
 | index.bin | 4 | user tree id high-water (first user tree id = 16) |
 | index.bin | 5 | `statsGeneration`: the current statistics generation (§12.8); 0 = no set persisted [D545, 3443] |
 | index.bin | 6 | `synthKeyHighWater`: the largest synthetic node-key value that may have been handed out; 0 = none [D585, 3488] |
-| index.bin | 16–23 | bulk-load anchors: each names the anchor page — the first page of the highest level built so far — of one bulk load of an index.bin tree not yet published or fully aborted; 0 = free. Slots 7–15 and 24–63 are unused (0) [3744] |
+| index.bin | 16–23 | bulk-load anchors: each names the anchor page — the first page of the highest level built so far — of one bulk load of an index.bin tree not yet published or fully aborted; 0 = free. Slots 7, 9–15 and 24–63 are unused (0) [3744] |
 | props.bin | 0 | `statsPendingChain`: head page of the statistics chain being written (§12.8); 0 = none [D545, 3443] |
-| undo.bin | — | no slot used in v1 |
+| props, dense, index, undo | 8 | `mapGroups`: number of space-map groups whose SPACE_MAP page exists; 1 at creation [rmp #3996] |
 
 **Synthetic node-key high-water** [D585, 3488]. The Cypher engine gives every node its CREATE or MERGE makes a hidden user key `__cx_<hex>` or `__cx_merge_<hex>`, whose value it draws from one sequence per graph. Each undo stream takes a block of `SynthKeyBlock` = 1 024 consecutive values from the sequence and hands them out in order, so concurrent writers mint keys in disjoint ranges [D599]; the key bytes are unchanged. Slot 6 bounds that sequence: no value above it has been handed out. Before a key whose value exceeds the slot is written, one redo-only `SYS` record (sysKind 2 META_SET, txid 0, §14.5) raises the slot to the requested value rounded up to a multiple of `SynthKeyBlock` = 1 024 — the engine requests the newest value taken from the sequence plus one block per undo stream, so writers starting blocks together share one record [D599] — and the WAL is synced through that record; only then is the key written. An open (crash recovery included) starts the sequence at the slot's value, so a key is never handed out twice over the store's life; a crash or a reopen skips the unused rest of every stream's block and of the last reserved block, never reusing a value. A `__cx_` key written through the lpg API, outside the sequence, does not raise the slot; the engine's mint probe skips a key the store already holds.
 
@@ -339,6 +351,8 @@ Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)`
 These positions are reserved by rule, whatever the space map says; the allocator never returns them.
 
 ### 5.4 Id high-water and extents [c4300]
+**Record pages** [rmp #3996]. The record that raises `idHighWater` from a to b also initialises, as `WILL_INIT` blocks, the record pages `[2 + ceil(a/perPage), 2 + ceil(b/perPage))`. More than 200 pages take several records, each raising the slot part of the way. A raise that overtakes a smaller one initialises the pages of both; the other finds the slot raised and logs nothing. It latches the meta page before the new pages, outside the order of §15.1: no writer can hold a page above the high-water, and a reader that fills one waits for no other latch. The bulk builder writes the pages of gaps between preserved ids with their header.
+
 A writing transaction's undo stream takes fresh ids in extents of `IdExtentPages` = 1 whole record page (127 node ids, 255 relationship ids), aligned to the page, by one `META_SET` advancing `idHighWater` (3390 C16: concurrent creators write disjoint record pages and distinct token-index bitset words). Reused ids come from the free-id trees (§12.9). A crash leaks at most one partly used extent per stream; Close returns unused extent ids to the free-id trees. Ids are never handed out twice (3416).
 
 **Reserved id 0** [D550, 3450]. Id 0 is never allocated in either id space, so 0 always means "no node" or "no relationship". The first id is 1: on a fresh store (`idHighWater` = 0) the first extent is `[1, perPage)` and slot 0 of record page 2 stays unused (all-zero, §1.8); the bulk builder assigns dense ids from 1 and refuses a preserved id 0 or a relationship endpoint 0. No free-id tree entry ever sets the bit of id 0 (§12.9); a free id 0 read back is corruption.
@@ -360,7 +374,36 @@ Page 0 of each data file holds two stamps, in slot 0 (byte 4 096) and slot 1 (by
 | 48 | 76 | — | reserved, 0 |
 | 124 | 4 | u32 | `crc32c` of [0, 124) |
 
-A stamp says that every change below `redoPos` was written to this file before the stamp was. The creation writes stamp 1; slot 0 stays zero, which means "never written". A slot with a wrong checksum counts as empty. Revision 1 writes no other stamp and does not use them at open.
+A stamp says that every change below `redoPos` was written to this file before the stamp was. The creation writes stamp 1; slot 0 stays zero, which means "never written". A slot with a wrong checksum counts as empty; no crash produces one.
+
+**A checkpoint never writes [0, 4 096) of a data file**, the header, and writes only the 4 096-byte block of its own slot. The data files are therefore written in whole pages or in aligned blocks of 4 096 bytes. On Linux `DirectIO` is enabled only when the alignment that `statx` reports divides 4 096.
+
+**Crash safety.** Let c be the sequence of the control file on disk. The checkpoint in progress is c + 1 and writes slot (c + 1) mod 2; slot c is in another block and stays intact. A stamp lies in one sector, so its slot holds the old content or the new stamp. Before the control file c + 1 is durable, slot c is valid, and a stamp c + 1 names a redo point up to which the log was made durable before the stamp was written. After it, slot c + 1 of every file has been fsynced. A second attempt after an error before the rename writes the same slot again.
+
+**Checks at open**, over the slots with the `lineage` of the control file:
+
+* at least one has `seq` ≥ `checkpointSeq`; otherwise the file is older than the control file;
+* of these, the one with the lowest `seq` has `redoPos` ≥ P0 and `filePages` at most the size of the file;
+* no slot has a `redoPos` above the end of the log (§14.8, W4).
+
+A failure of the first two is `*store.MixedFilesError`, of the third `*store.LogDamageError`. Slots of another lineage are ignored.
+
+### 5.6 Copies of the directory [rmp #3996]
+**Shared files.** When a data file or a WAL segment has more than one hard link, Open refuses the store with `*store.SharedFilesError`: two directories would write the same file in place.
+
+**Detection.** The directory is a copy when `selfValid` is 0, when the file system gives no inode, birth time or modification time, when one of them differs from the recorded value, or when `wal.control` has more than one link. A crash, a restart, a rename of the directory and a snapshot of the whole volume keep the identity.
+
+**First open of a copy.** Open reads every page of the six files before redo and before it writes anything:
+
+* a page whose LSN is above the end of the log refuses the store (`*store.MixedFilesError`): the log lacks its changes;
+* a page with a wrong checksum is remembered (at most 65 536). Redo must rebuild it from an image or an INIT; one that remains bad afterwards refuses the store;
+* a page of zeros is accepted here; §1.8 holds at read, with the bounds set after redo.
+
+It then mints a new `lineage` and runs the end-of-recovery checkpoint, which records the new identity, so the next open does not read the pages again.
+
+**Why a copy of an open store is refused or right**, when it is detected and the tool reads each file from front to back. The stamps prove that every change below P0 is in the copied pages. The rules of §14.8 prove that the log is complete from P0 to its end V. The scan proves that no page is newer than V. A page torn by the copy holds a change above P0, whose first record after P0 is an image. Redo therefore gives the state at V.
+
+**Not detected:** files put back in place over the same store with their times kept (`cp -p`, `rsync -a --inplace`) when no checkpoint ran between the copy and the restore. Inode, birth time, modification time and content are then those of the original. A restore goes into an empty directory.
 
 ---
 
@@ -369,7 +412,7 @@ A stamp says that every change below `redoPos` was written to this file before t
 * Files props.bin, dense.bin, index.bin, undo.bin. Group g covers pages `[g·G, (g+1)·G)`, `G = 65 408`. Its SPACE_MAP page is page 2 when g = 0, page `g·G` when g ≥ 1.
 * Page layout: common header (`owner` = g), then 2 bits per page of the group starting at byte 32: page `g·G + i` uses bits `2·(i mod 4)` of byte `32 + i/4`.
 * Codes: `0` FREE, `1` ALLOCATED, `2` OPEN (a DYNAMIC page with ≥ 1/4 free units, accepting new runs), `3` RETIRED [D542, 3436]: a B+tree page (dense.bin, index.bin) unlinked from its tree, or a chain page (props.bin) of a retired statistics generation (§12.8) [D545, 3443], and not yet free. The allocator takes FREE pages only, so a RETIRED page is never handed out.
-* An all-zero map page is valid: every non-reserved page of the group is FREE. Map pages are never explicitly initialised.
+* The map page of group 0 is written at creation. Before the first allocation in a group g ≥ `mapGroups` (meta slot 8), one `SYS` record (sysKind 10 `MAP_INIT`) initialises its map page and sets the slot to g + 1 [rmp #3996]. A map page of zeros would read as "every page FREE", and live pages would be handed out; it is corruption (§1.8).
 * Allocation: the bit changes in the **same WAL record** as the `INIT` of the page (op `MAP_SET`), so a crash never leaks a page: a page a bulk load builds before its publishing root-grow is, on index.bin, reachable from a bulk-load anchor slot from the record that allocates it (§5.2), and Open retires what an anchor still names (§15.7). dense.bin bulk loads run only before the creation commit point (§3.2). Per-stream batches (3390 C16) are RAM reservations of FREE pages taken from distinct groups; the map page X latch is held only for the bit change.
 * Free: a page freed by purge or B+tree merge returns to FREE only after purge has passed the commit ts of the transaction that freed it (3436), in a `PURGE` or `SYS` record.
 * Retirement [D542, 3436]: the record that unlinks a B+tree page also sets its field ALLOCATED → RETIRED (§11.5); a `SYS PAGE_FREE` record sets RETIRED → FREE once no reader can hold the page number. The space maps are therefore the durable retired list: after recovery the reclaimer scans the SPACE_MAP pages of dense.bin, index.bin and props.bin [D545, 3443] (one per 1 022 MiB of file) and queues every RETIRED page (§15.7).
@@ -866,10 +909,29 @@ Token creation writes no undo (D22).
 
 ---
 
-## 14. WAL v5 [c4280]
+## 14. WAL: frame v6, record layout v5 [c4280] [rmp #3996]
 
 ### 14.1 Frame and LSN
-Frame = the existing 36 B header (`store/wal/FORMAT.md`) with `version = 5`, `flags = 0`, payload = exactly one v5 record. Positions are the existing logical `pos`. **LSN of a record = its end position `pos + 36 + length`** (`AppendRun` watermark, `writer.go:880-899`; PG `xloginsert.c:465-468`). Page LSN := record LSN; `SyncGroup(pageLSN)` makes the record durable. The insertion reservation (3390 C6) returns the record's start and its predecessor's start, so `prevLen` is fixed before the parallel copy.
+Frame = a 48 B header, then exactly one record (§14.2). Every size that includes a frame header uses 48.
+
+| Off | Width | Type | Field | Meaning |
+|---|---|---|---|---|
+| 0 | 4 | [4]u8 | `magic` | `GGWA` |
+| 4 | 2 | u16 | `version` | 6 |
+| 6 | 2 | u16 | `flags` | 0; any other value is a format error |
+| 8 | 4 | u32 | `length` | payload bytes, at most 2^30 |
+| 12 | 4 | u32 | `prevLen` | distance to the previous frame; 0 for the first frame of the store |
+| 16 | 8 | u64 | `pos` | logical position of the frame |
+| 24 | 8 | u64 | `storeID` | §3.4 |
+| 32 | 8 | u64 | `durablePos` | a position up to which the log was durable when the header was filled |
+| 40 | 4 | u32 | `payloadCRC` | CRC32C of the payload |
+| 44 | 4 | u32 | `headerCRC` | CRC32C of bytes [0, 44) |
+
+**Size, measured** (WAL bytes per commit, exact counts, one commit after the other): a new node with a relationship 2 621.5 → 2 743.9 (+4.7 %, 10.2 frames), one property 781.9 → 831.1 (+6.3 %, 4.1 frames). With the initialised record pages of §5.4 a new node with a relationship needs 2 574.6 bytes, less than before both changes, because the first write of a page logs no image. The header adds 12 bytes per frame; writes, fsyncs and allocations per commit are unchanged.
+
+A field is believed only after `headerCRC` matches. `durablePos` is loaded once, without a lock, from the value that the writer publishes after an fsync returned; the statement stays true for ever.
+
+**LSN of a record = its end position `pos + 48 + length`** (PG `xloginsert.c:465-468`). Page LSN := record LSN; `SyncGroup(pageLSN)` makes the record durable. The insertion reservation (3390 C6) returns the record's start and its predecessor's start, so `prevLen` is fixed before the parallel copy.
 
 ### 14.2 Record layout
 
@@ -958,6 +1020,54 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 ### 14.7 Sizes
 WAL credits are taken before the data X latch (3390 C8) **per record shape**, not as one fixed constant: `blocks × (PageSize + 64) + 64 + frame header`, where `blocks` counts every block the record may carry as a full-page image. A WRITE record has 2 blocks for a body held in its slot (data page, undo tail), 3 for an in-place run rewrite (+ dynamic page) and 4 for a new run (+ SPACE_MAP page, whose class change §10.2 logs in the same record), which exceeds `MaxWriteRecordBytes` = 49 408 (task 3420 FINDING 4514). `MaxWriteRecordBytes` remains the credit of a single-block-plus-undo record (B+tree leaf WRITE). `MaxSMORecordBytes` = 805 016. The existing 1 GiB frame cap stays the decoder's allocation bound.
 
+### 14.8 End of the log [rmp #3996]
+
+**Device.** The rules rest on four assumptions. Damage outside them (bit rot, lost files, foreign writes) is *media damage*.
+
+| Id | Assumption |
+|---|---|
+| A1 | When fsync returns nil, every byte written before it is durable |
+| A2 | A 512-byte aligned sector is written whole or not at all |
+| A3 | A sector never written since the file was extended reads as zeros. Where this fails (ext4 `data=writeback`), a power failure can lead to a refused open, never to a dropped commit |
+| A4 | After a power failure any subset of the unsynced sectors may be present, in any order, and the file size may be old or new |
+
+**Writer rule.** Every `write(2)` to a segment ends at a frame boundary or at a file offset that is a multiple of 4 096. A sector therefore holds all bytes of a frame that belong to it, or none of them, and then only zeros from the start of the frame. Segments are never recycled, because old frames would break this.
+
+**V** is the end of the longest valid prefix: every frame has both checksums, the store id, the expected `pos` and the expected `prevLen`. A **witness** proves that the log was durable beyond V:
+
+| Id | Witness |
+|---|---|
+| W1 | `durableFloor` of the control file is above V. It is the end of the last CHECKPOINT record, durable before the control file was written |
+| W2 | after V, in the same segment, a header with a right checksum and this store id, at the position its file offset implies, whose `durablePos` is above V |
+| W3 | a later segment holds a non-zero byte after its header; a segment is fsynced before its successor receives a byte |
+| W4 | `redoPos` of a checkpoint stamp of a data file is above V (§5.5) |
+
+W2 looks for the magic at every byte. The position test makes the image of a log inside a user value harmless.
+
+The frame at V is **unwritten in part** when it leaves the file, or when a sector that it touches holds only zeros from V, or from the start of the sector, to its end. When its header does not verify, only the sectors of the 48 header bytes count.
+
+| Rule, in this order | State at V | Open |
+|---|---|---|
+| C4 | the oldest retained segment is missing, or there is a gap | refuses the store: `wal.ErrSegmentGap` |
+| C2 | a witness | refuses the store with `*store.LogDamageError`; nothing is written |
+| C1 | the end of the file, or zeros to its end | opens; the zeros are cut |
+| C3 | a frame unwritten in part | cuts the log at V, fsyncs, opens; `PagedOutcome.DiscardedTail` holds the range and what was still readable in it |
+| C5 | any other frame that does not verify | refuses as C2: every sector of the frame was written, so it was changed afterwards |
+
+Every rule is applied before anything is removed or cut. A log that ends at or below the redo point, or inside or before the CHECKPOINT record, is C2 by W1, so its bytes stay for a repair.
+
+**A power failure or a killed process never gives C2 or C5.** Everything up to the end E of the last completed fsync is intact, so V ≥ E, and every witness names a position ≤ E. The frame at V was then never durable. If no sector of it were missing it would be valid, by the writer rule.
+
+**What stays undecidable.** Only media damage of the last seconds before a stop can give these cases, and only until the next checkpoint:
+
+| Id | Case | Open |
+|---|---|---|
+| U1 | a zeroed sector in a commit of the last one or two fsync rounds | C3: opens and reports the range |
+| U2 | after the last checkpoint, the log is cut exactly between two frames, or its last segment is deleted | C1: opens |
+| U3 | a damaged frame whose real content has a sector of zeros | C3 |
+
+A write that returns short breaks the writer rule; the writer then stops. A power failure right after it can lead to a refused open, and loses no acknowledged commit.
+
 ---
 
 ## 15. Protocols bound to the format
@@ -973,17 +1083,17 @@ WAL credits are taken before the data X latch (3390 C8) **per record shape**, no
 
 ### 15.3 Checkpoint [c4281]
 1. Under the reservation, read P0 and set `FPIHorizon = P0`.
-2. Flush, rate-limited (D27), every frame with `recLSN < P0`; `fsync` every data file.
+2. Flush, rate-limited (D27), every frame with `recLSN < P0`. Make the WAL durable to P0. Then, for each data file: write its stamp with `seq` = sequence of the control file + 1 (§5.5), and `fsync` the file.
 3. Count fold: wait until the visible frontier covers every commit appended before P0, then fold RAM deltas into COUNTS (`SYS COUNT_FOLD`), updating `count` and `lastChangeTS`. A counter whose new deltas sum to zero is still written, to advance `lastChangeTS`: recovery reads COMMIT records only from P0 (§15.7), so a cancelling pair with one delta before P0 and one after would otherwise be replayed in part.
 4. Capture ATT shards (each `capturePos ≥ P0`) and stream high-waters; append CHECKPOINT {redoLSN = P0, …}; `SyncGroup`.
-5. `MarkCheckpoint(P0)` (control file, `writer.go:1336`); `ReclaimSegments` below P0.
+5. `MarkCheckpoint(P0, end of the CHECKPOINT record)`: the control file with both positions, the second as `durableFloor` (§14.8); `ReclaimSegments` below P0.
 
 After step 2, min recLSN over dirty frames ≥ P0, so 3390 C7's `min(P0, min recLSN)` equals P0 (FINDING 4271).
 
 ### 15.4 Commit
 Commit ts allocated before the WAL force; COMMIT record (with count deltas) appended; `SyncGroup`; commit-status entry stored COMMITTED(ts) with one atomic store; `PublishCommit`. A commit never waits after the force (3390 C9 back-pressure points are stream acquisition and before `AllocateCommitTS`).
 
-**Transaction size limit [D654].** The COMMIT record's WAL credits — its main data (24 bytes, then 32 bytes per count delta: one per distinct counter the transaction changed) plus one record credit (`MaxWriteRecordBytes` + the 36-byte frame header) — are taken before the TXHDR latch, from at most half of the WAL buffer (`wal.ErrCreditsTooLarge` otherwise). A transaction with more than (`WALBufferBytes`/2 − 49 468)/32 count deltas — 260 598 with the 16 MiB default buffer — is therefore refused at commit with `paged.ErrTxTooLarge` (which wraps `wal.ErrCreditsTooLarge`): nothing is logged, the commit timestamp is abandoned, the transaction is rolled back and the store stays usable. The limit is raised by a larger `paged.Options.WALBufferBytes`, up to `wal.MaxBufferBytes`.
+**Transaction size limit [D654].** The COMMIT record's WAL credits — its main data (24 bytes, then 32 bytes per count delta: one per distinct counter the transaction changed) plus one record credit (`MaxWriteRecordBytes` + the 48-byte frame header) — are taken before the TXHDR latch, from at most half of the WAL buffer (`wal.ErrCreditsTooLarge` otherwise). A transaction with more than (`WALBufferBytes`/2 − 49 480)/32 count deltas — 260 597 with the 16 MiB default buffer — is therefore refused at commit with `paged.ErrTxTooLarge` (which wraps `wal.ErrCreditsTooLarge`): nothing is logged, the commit timestamp is abandoned, the transaction is rolled back and the store stays usable. The limit is raised by a larger `paged.Options.WALBufferBytes`, up to `wal.MaxBufferBytes`.
 
 ### 15.5 Rollback
 Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists) or `lastUndoPtr`, walk back; for each UPDATE restore `prevHeader` + before-image (or clear the slot when `INSERTED`; free the new run when `NEW_RUN`), IDXINS delete, IDXBIT clear (nothing for a no-flip IDXINS or IDXBIT, §13.3 [3739]), CHAINALLOC free (a chain page: `MAP_SET` FREE; a packed chain's head run [D629, 3524]: the run's units zeroed and cleared, `itemCount` decremented and the page's space class set, the page staying DYNAMIC) — each as a CLR with `undoNxtPtr` = predecessor; at the TXHDR emit END. The undo pointer restored into a node or relationship slot is the back-link the undo record holds while the restore holds the record page: 0 when purge has cut it (§15.6) [3942]. Before it restores the UPDATE of a node or relationship, rollback appends to the transaction's own stream a no-flip IDXINS or IDXBIT record (§13.3) for each index entry of the undone version that is still present and that the restored version does not justify: the write may have ended before it logged one, and purge of an older removal may have kept the entry for the undone version (§15.6) [3972]. A write that changes a version of its own statement in place (D570) allocates its chain after the UPDATE record of that version, so rollback frees the chain first; the records are then logged before the first page or head run of the chain is freed. These records are WRITE records after CLRs of the same transaction; undo passes over them. Apart from an undo page they may need, which the undo limits do not refuse, rollback never allocates; when the disk is full it goes on without the record, and the entry may stay as a candidate that every reader rejects. Cancellation hands the rest to the bounded rollback pool (3390 C14).
@@ -1004,8 +1114,8 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
 1. Take the lock. Read `wal.control` (§3.4); P0 = `checkpointRedoPos` — the only recovery start point.
-1a. Open the six files; validate page 0 of each (§5.1), its stamps (§5.5) and the codec names. Nothing has been written so far: an open that refuses the store here leaves it as it was [rmp #3996].
-2. [rmp #3992] Before Open changes any file it makes durable what it relies on, because the process before it may have died before its own fsync: fsync the store directory (the name of `wal.control`), the segment directory (the names of the segments) and the active segment (the end of the log that the scan found). Every older segment was fsynced before the log left it. The data files need no fsync here: the redo point moves only after a checkpoint has fsynced all six.
+1a. Open the six files; validate page 0 of each (§5.1), its links (§5.6), its stamps (§5.5) and the codec names; find the end of the log (§14.8); read every page when the directory is a copy (§5.6). Nothing has been written so far: an open that refuses the store here leaves it as it was [rmp #3996].
+2. [rmp #3992] Before Open changes any file it makes durable what it relies on, because the process before it may have died before its own fsync: fsync the store directory (the name of `wal.control`), the segment directory (the names of the segments) and the active segment (the end of the log that the scan found; a tail that no fsync covered is cut first, §14.8). Every older segment was fsynced before the log left it. The data files need no fsync here: the redo point moves only after a checkpoint has fsynced all six.
 3. One forward pass from P0: locate the CHECKPOINT with `redoLSN = P0` (none and P0 = 0 → empty initial state; none otherwise → corruption); load ATT, high-waters, max commit ts; apply ATT-relevant records with position ≥ their shard's `capturePos`; collect COMMIT deltas, max commit ts and per-stream sequences. A `SYS OVF_WRITE` record with a txid moves `lastUndoPtr` to the `CHAINALLOC` it appends; when its undo page block is an image, which holds no `APPEND`, that is the last record of the image [3970].
 4. Redo every block: `IMAGE` → restore; `WILL_INIT` → init; else read the page and apply iff page LSN < record LSN. The first record of any page after P0 is an image or an init (§15.2), so a page that fails its CRC before such a record is corruption.
 4a. [3740] Read the stream directory (§13.2) and size the commit-status table, the undo store, the rollback pool and purge to cover every stream that holds a loser or work for purge, at least the configured stream count; only the configured streams are handed to new transactions.

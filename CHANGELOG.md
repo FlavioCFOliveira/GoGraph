@@ -12,7 +12,7 @@ The snapshot and WAL engine is replaced by a paged storage engine. A program tha
 source, and its stores need a conversion. Changes in the results of Cypher statements are marked **Breaking** under
 *Changed*.
 
-**Storage format.** A store is a set of page files, a WAL of frame version 5 and a `wal.control` of version 3
+**Storage format.** A store is a set of page files, a WAL of frame version 6 and a `wal.control` of version 4
 ([docs/semver.md](docs/semver.md#on-disk-formats)).
 
 - `store.Open` and `store.OpenCtx` refuse a store of v0.19.0 or earlier with `*store.LegacyFormatError`
@@ -236,6 +236,15 @@ deprecated before.
   a long comparison at the deadline (rmp #3987).
 - `cypher.EngineOptions.MaxRegexSize` (default 20,000 instructions), `cypher.ErrRegexTooLarge` and
   `cypher/expr.EvalError.Unwrap`; the gauge `cypher.expr.regex_cache.bytes` (rmp #3988).
+  passes them to a build, which fails with `bulk.ErrUnnamedCodec` when one is missing, unless
+  `BuildOptions.UnnamedCodecs` states that the codecs have no names (rmp #3996).
+- `store.MixedFilesError` and `store.SharedFilesError`: an open refuses files that do not belong together, as in
+  a copy of an open store or after the restore of a single file, and files with a second hard link.
+  `Options.AssertNotCopied` skips the full read of the first open of a copy, and
+  `store/recovery.PagedOutcome.CopyCheck` says why it ran (rmp #3996).
+- `store.LogDamageError`, `store/recovery.PagedOutcome.DiscardedTail` and the metric
+  `store.recovery.paged.tail_discarded`: an open tells an unsynced end of the log, which it cuts and
+  reports, from damage of durable records, which it refuses (rmp #3996).
 - `store.Opened.Health` and `store.ErrDegraded` (`graph/lpg/paged.Graph.Health`, `ErrDegraded`): the state of
   the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
@@ -277,6 +286,8 @@ deprecated before.
 - **Breaking:** storage format 2.0. A store of a development build before it is refused with
   `store.LegacyFormatError`; no released version wrote one. `cmd/gograph-migrate` writes the new format
   (rmp #3996).
+- **Breaking:** `store/wal.Writer.MarkCheckpoint` takes the position up to which the log is durable, and the
+  frames of the paged storage engine have version 6 and a header of `wal.PagedHeaderSize` bytes (rmp #3996).
 - An open that refuses a store writes nothing. It checked the data files only after it had opened the log,
   which may cut an unfinished frame at its end (rmp #3996).
 - `bolt/server`: a connection that has not authenticated after 30 s, and one whose client stops for
@@ -478,6 +489,15 @@ deprecated before.
 - A read from an old snapshot no longer walks the whole version history of a node or relationship again for
   every row that reads it. The cost grew with rows times newer versions, and one such read could run for
   minutes while writers kept changing the node (rmp #4003).
+- A page of a data file that the disk lost and gives back as zeros is no longer taken for an empty page, which
+  hid nodes, relationships and values, or let the store hand out pages in use. The store stops with
+  `store.ErrCorruption`. A page of another store is recognised by its checksum (rmp #3996).
+- A copy of a store that was open, whose WAL was copied before its pages, is refused. It opened, and showed
+  parts of transactions (rmp #3996).
+- A power failure no longer makes a store unopenable. The disk may keep a later part of an unsynced write and
+  lose an earlier one; the open took this for damage of the log and refused the store, although no
+  acknowledged commit was missing. In the other direction, an open no longer takes a damaged last record,
+  or a log that ends before its last checkpoint, for an interrupted write (rmp #3996).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now

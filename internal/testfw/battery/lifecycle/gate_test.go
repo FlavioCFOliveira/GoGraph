@@ -222,11 +222,11 @@ func makePaged(ctx context.Context, t *testing.T, dir string) {
 }
 
 // corruptFirstFrame flips one payload byte of the first frame of the oldest
-// WAL segment that holds one (store/wal FORMAT.md: a 32-byte segment header,
-// a 36-byte frame header).
+// WAL segment that holds one (store/wal FORMAT.md: a 32-byte segment header
+// and a frame header; the byte lies in the payload with the header of either family).
 func corruptFirstFrame(t *testing.T, walPath string) {
 	t.Helper()
-	const segHeader, frameHeader = 32, 36
+	const segHeader, frameHeader = 32, wal.PagedHeaderSize
 	segDir := wal.SegmentDir(walPath)
 	ents, err := os.ReadDir(segDir)
 	if err != nil {

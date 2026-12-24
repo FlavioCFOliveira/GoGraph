@@ -37,6 +37,8 @@ type Codec[N comparable] interface {
 // written with [Int] may be opened with [Int64]. A codec without a name works, but a store
 // cannot tell two such codecs apart: give your own codec a name before you create a store
 // with it. A store keeps the name, or its absence, that it was created with.
+//
+// Concurrency: CodecName is called from any goroutine, and must be safe for that.
 type Named interface{ CodecName() string }
 
 // Name returns the name of codec c, a [Codec] or a [WeightCodec], or "" when it has none

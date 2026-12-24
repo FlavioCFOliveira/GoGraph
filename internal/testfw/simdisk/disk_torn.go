@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"slices"
 )
 
 // SectorRun names Sectors consecutive sectors of the file at Path, starting at
@@ -101,4 +102,54 @@ func (d *Disk) LastCrashTornSectors() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lastCrashTornSectors
+}
+
+// CrashHostSectors is [Disk.CrashHost] in which the write-back of every unsynced change
+// was in flight when the power went, growing files included: each sector of a file that
+// differs from its durable image reaches stable storage when keep says so, and each file
+// whose size differs has its new size when resized says so, else its old one. A sector
+// that did not get there holds what it held before, and zeros where the file grew.
+//
+// It is the state that assumptions A2 to A4 of the storage format allow: a sector is
+// written whole or not at all, in any order, and a sector never written since the file
+// was extended reads as zeros. A sector written twice since the last fsync has its first
+// or its last content here, never one in between.
+//
+// keep and resized run under the disk's lock and must not call it. Names follow the rules
+// of [Disk.CrashHost]. [Disk.LastCrashTornSectors] counts the sectors kept.
+func (d *Disk) CrashHostSectors(keep func(path string, sector int64) bool, resized func(path string) bool) {
+	d.incarnation.Lock()
+	defer d.incarnation.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	paths := make([]string, 0, len(d.files))
+	for p := range d.files {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths) // keep may draw from a seed
+	var torn int64
+	for _, p := range paths {
+		f := d.files[p]
+		old := f.durableImage()
+		if bytes.Equal(old, f.data) {
+			continue
+		}
+		size := len(old)
+		if len(f.data) != len(old) && resized(p) {
+			size = len(f.data)
+		}
+		img := make([]byte, size)
+		copy(img, old)
+		for off := 0; off < size; off += sectorSize {
+			end := min(off+sectorSize, size, len(f.data))
+			if off < end && !bytes.Equal(img[off:end], f.data[off:end]) && keep(p, int64(off/sectorSize)) {
+				copy(img[off:end], f.data[off:end])
+				torn++
+			}
+		}
+		f.durableData, f.durableLen = img, 0
+		f.truncPending, f.tornTailSet = false, false
+	}
+	d.crashHostLocked()
+	d.lastCrashTornSectors = torn
 }

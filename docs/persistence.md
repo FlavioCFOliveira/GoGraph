@@ -137,9 +137,11 @@ The format gate runs first and writes nothing (format §3.3):
 
 An open that refuses a store has written nothing.
 
-**Codecs.** A store records the names of its key and weight codecs when it is created (`codec.Named`) and opens only with codecs of the same names. The built-in codecs have names that describe the bytes, so a store written with `codec.Int()` opens with `codec.Int64()`. **Give a codec of your own a name before you create a store with it.** Two codecs without names cannot be told apart: the wrong one can read keys as other values, or add keys in another form, without an error. The name, or its absence, cannot be changed later. A caller of `bulk.Build` passes the names in `BuildOptions.Codecs`.
+**Codecs.** A store records the names of its key and weight codecs when it is created (`codec.Named`) and opens only with codecs of the same names. The built-in codecs have names that describe the bytes, so a store written with `codec.Int()` opens with `codec.Int64()`. **Give a codec of your own a name before you create a store with it.** Two codecs without names cannot be told apart: the wrong one can read keys as other values, or add keys in another form, without an error. The name, or its absence, cannot be changed later. A caller of `bulk.Build` passes the names in `BuildOptions.Codecs`; without them the build fails at once with `bulk.ErrUnnamedCodec`, unless `BuildOptions.UnnamedCodecs` states that the codecs have none.
 
-A WAL whose scan stops at a frame that fails its checksum, cannot be decoded, or at a damaged segment set is refused with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and the scan error) before anything is written; a torn final frame is clean. The paged engine has no read-only open.
+**The end of the log.** After a power failure or a killed process the log can end with records that no fsync covered. No commit in them was acknowledged; Open cuts them off and reports the range in `Opened.PagedRecovery().DiscardedTail` and the metric `store.recovery.paged.tail_discarded`. Damage of durable bytes is something else: acknowledged commits may be lost, so Open refuses the store with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and `*store.LogDamageError`, which names the position, the proof and how far the log had been durable) and writes nothing. The rules and the cases that cannot be told apart are in the format, §14.8. The paged engine has no read-only open.
+
+When a store reports a `DiscardedTail` and the machine did not lose power or crash, treat it as damage: a killed process alone leaves at most one frame, cut by the end of the file. Close the store before it takes new writes and compare it with a backup.
 
 `OpenPagedCtx` must not run concurrently with another open of, or a build into, the same directory. `ctx` bounds creation, recovery and the schema load; the engine's goroutines live until Close.
 
@@ -256,7 +258,7 @@ Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6
 
 ## 7. Recovery
 
-Open recovers the store before it returns (format §15.7): read `wal.control`; fsync the store directory, the segment directory and the active WAL segment, because the process before may have died before its own fsync; validate every file header; scan the WAL once from the last checkpoint's redo point; redo every page record the data files lack (full-page images repair torn pages); restore the clock and stream sequences; replay count deltas newer than their folded value; mark every unfinished transaction ABORTING and queue its rollback to the background rollback pool; finish interrupted tree releases and statistics refreshes; queue retired pages for freeing. Open reads the file headers, the pages the WAL tail touches and metadata pages, independent of the store's size. Readers never see an ABORTING transaction's writes.
+Open recovers the store before it returns (format §15.7): read `wal.control`; fsync the store directory, the segment directory and the active WAL segment, because the process before may have died before its own fsync; validate every file header; find the end of the log and cut a tail that no fsync covered; scan the WAL once from the last checkpoint's redo point; redo every page record the data files lack (full-page images repair torn pages); restore the clock and stream sequences; replay count deltas newer than their folded value; mark every unfinished transaction ABORTING and queue its rollback to the background rollback pool; finish interrupted tree releases and statistics refreshes; queue retired pages for freeing. Open reads the file headers, the pages the WAL tail touches and metadata pages, independent of the store's size. Readers never see an ABORTING transaction's writes.
 
 When the log holds any record after the CHECKPOINT record of the checkpoint that `wal.control` names, Open then runs one checkpoint before it returns. The next recovery starts at that checkpoint's redo point. It replays only what this Open's checkpoint logged (its count folds and its CHECKPOINT record) and what is written after it. If that checkpoint fails, Open fails and the store stays recoverable from the WAL.
 
@@ -305,6 +307,12 @@ Bolt status codes: `bolt/server/errors.go` and format §17.
 ## 11. Backup and restore
 
 A backup is a copy of the whole store directory, taken while no process has the store open. The module has no online backup.
+
+**A restore goes into an empty directory, never over an existing store.** The first open of a copy recognises it as one, reads every page once, and refuses a copy whose files do not belong together (`*store.MixedFilesError`). Files that are put back in place with their times kept cannot be recognised. `PagedRecovery().CopyCheck` and the metric `store.open.copy_check` say when an open read the whole store, and why.
+
+Some file systems give no stable identity, so that every open looks like the first open of a copy and reads the whole store (about 200 s for 100 GB at 500 MB/s): overlayfs with layers on several file systems and no `xino`, SMB mounts without persistent inode numbers, FUSE file systems that number files themselves, and any file system without birth times. There, `Options.AssertNotCopied` states that nobody copied or restored the directory since the store last ran, and skips the reading. A false statement can give wrong answers without an error.
+
+Do not make a copy out of hard links: the store refuses a data file or a log segment with a second link (`*store.SharedFilesError`).
 
 **Never copy the directory of an open store**, also when nothing seems to write to it. A copy reads the files one after another, while commits append to the WAL and checkpoints rewrite pages, move the redo position in `wal.control` and delete WAL segments. The copy then mixes several instants of the store. An open does not detect every such copy: some open without an error and later fail with `store.ErrCorruption`, and some answer with wrong values and no error at all.
 

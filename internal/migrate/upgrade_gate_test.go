@@ -205,7 +205,7 @@ func restampHeader(t *testing.T, dir string, off int, v uint16) {
 		t.Fatal(err)
 	}
 	binary.LittleEndian.PutUint16(page[off:off+2], v)
-	pagefile.SetCRC(&page, 0, pagefile.FileKindNodes)
+	pagefile.SetCRC(&page, 0, pagefile.FileKindNodes, 0)
 	if _, err := f.WriteAt(page[:], 0); err != nil {
 		t.Fatal(err)
 	}

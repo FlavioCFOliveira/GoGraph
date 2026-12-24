@@ -980,22 +980,27 @@ func relPageHeader() [4]uint64 {
 // recordPage accumulates the image of one record page of nodes.bin or
 // rels.bin; records arrive in id order, so each page is written once.
 type recordPage struct {
-	words [pagefile.PageSize / 8]uint64
-	kind  pagefile.FileKind
-	page  uint64
-	used  bool
+	words  [pagefile.PageSize / 8]uint64
+	header [4]uint64 // of every page of the file
+	kind   pagefile.FileKind
+	page   uint64
+	next   uint64 // the first page not written yet; 0 before the first
+	used   bool
 }
 
 // at returns the image of page, writing the previous page first.
-func (p *recordPage) at(ctx context.Context, e *env, page uint64, hdr [4]uint64) error {
+func (p *recordPage) at(ctx context.Context, e *env, page uint64) error {
 	if p.used && p.page == page {
 		return nil
 	}
 	if err := p.flush(ctx, e); err != nil {
 		return err
 	}
+	if err := p.fill(ctx, e, page); err != nil {
+		return err
+	}
 	p.words = [pagefile.PageSize / 8]uint64{}
-	copy(p.words[:4], hdr[:])
+	copy(p.words[:4], p.header[:])
 	p.page, p.used = page, true
 	return nil
 }
@@ -1006,7 +1011,29 @@ func (p *recordPage) flush(ctx context.Context, e *env) error {
 		return nil
 	}
 	p.used = false
+	p.next = p.page + 1
 	return e.putPage(ctx, p.kind, p.page, &p.words)
+}
+
+// fill writes the pages before end that hold no record, with their header only: every
+// page below the id high-water exists (§1.8).
+func (p *recordPage) fill(ctx context.Context, e *env, end uint64) error {
+	first := max(p.next, pagefile.RecordPagesEnd(p.kind, 0))
+	if first >= end {
+		return nil
+	}
+	p.words = [pagefile.PageSize / 8]uint64{}
+	copy(p.words[:4], p.header[:])
+	for pg := first; pg < end; pg++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := e.putPage(ctx, p.kind, pg, &p.words); err != nil {
+			return err
+		}
+	}
+	p.next = end
+	return nil
 }
 
 // tokenName returns the name of token kind/id.

@@ -43,6 +43,9 @@ const (
 	MetaSlotSchemaHighWater = 3
 	// MetaSlotUserTreeHighWater (index.bin): user tree id high-water.
 	MetaSlotUserTreeHighWater = 4
+	// MetaSlotMapGroups (props.bin, dense.bin, index.bin, undo.bin): the number of
+	// space-map groups whose SPACE_MAP page has been written (rmp #3996, format §6).
+	MetaSlotMapGroups = 8
 	// MetaSlotSynthKeyHighWater (index.bin): the largest synthetic node-key
 	// value the store may have handed out; 0 = none (D585, task 3488).
 	MetaSlotSynthKeyHighWater = 6
@@ -78,9 +81,10 @@ type MetaPage struct {
 	Slots [MetaSlots]uint64
 }
 
-// EncodeEmptyMeta writes the meta page of a new file of kind k into page:
-// pageType META, page LSN 0, every slot 0, checksum set (§3.2 step 1).
-func EncodeEmptyMeta(page *[PageSize]byte, k FileKind) error {
+// EncodeEmptyMeta writes the meta page of a new file of kind k into page: pageType META,
+// page LSN 0, the first space-map group counted in a file that has a space map, every
+// other slot 0, checksum set (§3.2 step 1).
+func EncodeEmptyMeta(page *[PageSize]byte, k FileKind, seed Seed) error {
 	if !k.Valid() {
 		return errInvalidFileKind
 	}
@@ -88,7 +92,10 @@ func EncodeEmptyMeta(page *[PageSize]byte, k FileKind) error {
 	if err := EncodeHeader(PageHeader{Type: PageTypeMeta, FormatVersion: PageFormatVersion}, page[:]); err != nil {
 		return err
 	}
-	SetCRC(page, MetaPageNo, k)
+	if k.HasSpaceMap() {
+		binary.LittleEndian.PutUint64(page[metaSlotsOff+8*MetaSlotMapGroups:], 1)
+	}
+	SetCRC(page, MetaPageNo, k, seed)
 	return nil
 }
 
@@ -97,11 +104,11 @@ func EncodeEmptyMeta(page *[PageSize]byte, k FileKind) error {
 // and fails with a *[CorruptError] on any of them or on an all-zero page
 // (creation always writes the meta page). Callers use it on a stable image: a
 // page-cache fill under the exclusive latch, or a private copy.
-func DecodeMeta(page *[PageSize]byte, k FileKind) (MetaPage, error) {
+func DecodeMeta(page *[PageSize]byte, k FileKind, seed Seed) (MetaPage, error) {
 	if !k.Valid() {
 		return MetaPage{}, errInvalidFileKind
 	}
-	empty, err := VerifyCRC(page, MetaPageNo, k)
+	empty, err := VerifyCRC(page, MetaPageNo, k, seed)
 	if err != nil {
 		return MetaPage{}, err
 	}

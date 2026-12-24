@@ -39,7 +39,7 @@ func TestReservedBytesOfPage0(t *testing.T) {
 		}
 		p := *good
 		p[i] = 1
-		SetCRC(&p, 0, FileKindDense)
+		SetCRC(&p, 0, FileKindDense, 0)
 		if _, err := DecodeFileHeader(&p, FileKindDense); !errors.Is(err, ErrFormat) || errors.Is(err, ErrCorrupt) {
 			t.Fatalf("reserved byte %d: %v, want a format error", i, err)
 		}
@@ -138,7 +138,7 @@ func TestOpenAllRefusesOtherFormats(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if s, ok := d.Stamps(FileKindUndo); ok != [2]bool{false, true} || s[1] != (Stamp{Kind: FileKindUndo, StoreID: 42, Lineage: 43, Seq: 1, FilePages: 2}) {
+		if s, ok := d.Stamps(FileKindUndo); ok != [2]bool{false, true} || s[1] != (Stamp{Kind: FileKindUndo, StoreID: 42, Lineage: 43, Seq: 1, FilePages: 12}) {
 			t.Errorf("stamps of a new store: %+v, %v", s, ok)
 		}
 		return d.Close()
@@ -179,7 +179,7 @@ func TestOpenAllRefusesOtherFormats(t *testing.T) {
 	}
 	other := edit(FileKindUndo, func(p *[PageSize]byte) {
 		p[128] = 'x'
-		SetCRC(p, 0, FileKindUndo)
+		SetCRC(p, 0, FileKindUndo, 0)
 	})
 	if err := open(t, other, nil); !errors.Is(err, ErrFormat) {
 		t.Errorf("files that disagree: %v", err)

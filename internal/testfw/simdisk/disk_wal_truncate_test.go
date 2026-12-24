@@ -114,7 +114,7 @@ func TestWAL_OpenWith_ReclaimUnsupported(t *testing.T) {
 		t.Fatalf("wal.OpenWith: %v", err)
 	}
 	defer func() { _ = w.Close() }()
-	if err := w.MarkCheckpoint(0); !errors.Is(err, wal.ErrSegmentsUnsupported) {
+	if err := w.MarkCheckpoint(0, 0); !errors.Is(err, wal.ErrSegmentsUnsupported) {
 		t.Fatalf("OpenWith MarkCheckpoint err = %v, want ErrSegmentsUnsupported", err)
 	}
 	if _, err := w.ReclaimSegments(); !errors.Is(err, wal.ErrSegmentsUnsupported) {

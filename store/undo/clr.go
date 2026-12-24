@@ -15,7 +15,7 @@ import (
 // leaf; a space-map page), each a full-page image at worst, the record
 // header and block references, the 8-byte main data and the frame header
 // (format §14.7).
-const clrCredits = 3*(pagefile.PageSize+64) + 64 + 8 + wal.HeaderSizeV2
+const clrCredits = 3*(pagefile.PageSize+64) + 64 + 8 + wal.PagedHeaderSize
 
 // CrashpointCLRLogged is the crashpoint (internal/crashpoint) hit after each
 // CLR is logged and its ABORTING entry recorded: a rollback, by a caller or by

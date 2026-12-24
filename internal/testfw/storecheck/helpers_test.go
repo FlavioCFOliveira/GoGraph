@@ -238,8 +238,12 @@ func editPage(t *testing.T, c *checker, b *backend, k pagefile.FileKind, pg uint
 		t.Fatalf("read %s page %d: %v", k, pg, err)
 	}
 	fn(&p)
+	var id [8]byte // the store id of page 0
+	if _, err := f.ReadAt(id[:], 48); err != nil {
+		t.Fatalf("read the store id of %s: %v", k, err)
+	}
 	if recrc {
-		pagefile.SetCRC(&p, pg, k)
+		pagefile.SetCRC(&p, pg, k, pagefile.SeedOf(binary.LittleEndian.Uint64(id[:])))
 	}
 	if _, err := f.WriteAt(p[:], off); err != nil {
 		t.Fatalf("write %s page %d: %v", k, pg, err)

@@ -56,9 +56,9 @@ func applyIOMode(f *os.File, mode IOMode, logger *slog.Logger) error {
 		}
 		offAl, memAl = st.Dio_offset_align, st.Dio_mem_align
 		memLimit := uint32(min(os.Getpagesize(), PageSize)) //nolint:gosec // G115: bounded above by PageSize (16384) and positive, so it fits uint32.
-		if PageSize%offAl != 0 || bits.OnesCount32(memAl) != 1 || memAl > memLimit {
-			dioErr = fmt.Errorf("direct-I/O alignment (offset %d, memory %d) does not fit page size %d and frame alignment %d",
-				offAl, memAl, PageSize, memLimit)
+		if StampBlockBytes%offAl != 0 || bits.OnesCount32(memAl) != 1 || memAl > memLimit {
+			dioErr = fmt.Errorf("direct-I/O alignment (offset %d, memory %d) does not fit stamp blocks of %d and frame alignment %d",
+				offAl, memAl, StampBlockBytes, memLimit)
 			return
 		}
 		flags, gerr := unix.FcntlInt(fd, unix.F_GETFL, 0)

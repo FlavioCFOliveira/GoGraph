@@ -23,7 +23,7 @@ func randomPage(r *rand.Rand, page *[pagefile.PageSize]byte, pageNo uint64, k pa
 	for i := 0; i < len(page); i += 8 {
 		binary.LittleEndian.PutUint64(page[i:], r.Uint64())
 	}
-	pagefile.SetCRC(page, pageNo, k)
+	pagefile.SetCRC(page, pageNo, k, 0)
 }
 
 // TestCRCDetectsEveryBitFlip flips every bit of random pages, one at a
@@ -38,13 +38,13 @@ func TestCRCDetectsEveryBitFlip(t *testing.T) {
 		k := testfw.Pick(r, []pagefile.FileKind{pagefile.FileKindNodes, pagefile.FileKindRels, pagefile.FileKindProps, pagefile.FileKindDense, pagefile.FileKindIndex, pagefile.FileKindUndo})
 		pageNo := randgen.Uint64(r, 1, 1<<48-1) // the checksum of page 0 covers its header block only
 		randomPage(r, &page, pageNo, k)
-		if empty, err := pagefile.VerifyCRC(&page, pageNo, k); err != nil || empty {
+		if empty, err := pagefile.VerifyCRC(&page, pageNo, k, 0); err != nil || empty {
 			t.Fatalf("VerifyCRC of an intact page: empty %v err %v", empty, err)
 		}
 		for i := range page {
 			for b := range 8 {
 				page[i] ^= 1 << b
-				empty, err := pagefile.VerifyCRC(&page, pageNo, k)
+				empty, err := pagefile.VerifyCRC(&page, pageNo, k, 0)
 				page[i] ^= 1 << b
 				var ce *pagefile.CorruptError
 				if empty || !errors.As(err, &ce) || !errors.Is(err, pagefile.ErrCorrupt) {
@@ -78,17 +78,17 @@ func TestCRCReference(t *testing.T) {
 		binary.LittleEndian.PutUint64(tail[:8], pageNo)
 		tail[8] = byte(k)
 		c = crc32.Update(c, table, tail[:])
-		if got := pagefile.ComputeCRC(&page, pageNo, k); got != c {
+		if got := pagefile.ComputeCRC(&page, pageNo, k, 0); got != c {
 			t.Fatalf("ComputeCRC = %#x, reference CRC32C over §4.3 = %#x", got, c)
 		}
 		if stored := binary.LittleEndian.Uint32(page[8:12]); stored != c {
 			t.Fatalf("SetCRC stored %#x at bytes 8-11, want %#x", stored, c)
 		}
-		if _, err := pagefile.VerifyCRC(&page, pageNo^1, k); !errors.Is(err, pagefile.ErrCorrupt) {
+		if _, err := pagefile.VerifyCRC(&page, pageNo^1, k, 0); !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("a page verified at the wrong page number: %v", err)
 		}
 		other := pagefile.FileKind(int(k)%6 + 1)
-		if _, err := pagefile.VerifyCRC(&page, pageNo, other); !errors.Is(err, pagefile.ErrCorrupt) {
+		if _, err := pagefile.VerifyCRC(&page, pageNo, other, 0); !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("a page of %s verified as %s: %v", k, other, err)
 		}
 	}
@@ -106,10 +106,10 @@ func TestAllZeroPage(t *testing.T) {
 		if !pagefile.IsZeroPage(&page) {
 			t.Fatalf("IsZeroPage of a zero page is false")
 		}
-		if empty, err := pagefile.VerifyCRC(&page, pageNo, k); !empty || err != nil {
+		if empty, err := pagefile.VerifyCRC(&page, pageNo, k, 0); !empty || err != nil {
 			t.Fatalf("VerifyCRC of an all-zero page: empty %v err %v, want valid and empty", empty, err)
 		}
-		if _, err := pagefile.DecodeMeta(&page, k); !errors.Is(err, pagefile.ErrCorrupt) {
+		if _, err := pagefile.DecodeMeta(&page, k, 0); !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("DecodeMeta of an all-zero page: %v, want pagefile.ErrCorrupt (creation always writes the meta page)", err)
 		}
 		i := r.IntN(pagefile.PageSize - 4)
@@ -120,7 +120,7 @@ func TestAllZeroPage(t *testing.T) {
 		if pagefile.IsZeroPage(&page) {
 			t.Fatalf("IsZeroPage true with byte %d set", i)
 		}
-		if empty, err := pagefile.VerifyCRC(&page, pageNo, k); empty || !errors.Is(err, pagefile.ErrCorrupt) {
+		if empty, err := pagefile.VerifyCRC(&page, pageNo, k, 0); empty || !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("VerifyCRC of a zero page with byte %d set and no checksum: empty %v err %v", i, empty, err)
 		}
 	}

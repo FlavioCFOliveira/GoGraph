@@ -140,7 +140,7 @@ func BenchmarkPhase3Truncate(b *testing.B) {
 			if err := w.Sync(); err != nil {
 				b.Fatal(err)
 			}
-			if err := w.MarkCheckpoint(redo); err != nil {
+			if err := w.MarkCheckpoint(redo, redo); err != nil {
 				b.Fatal(err)
 			}
 			b.StartTimer()

@@ -65,7 +65,7 @@ const PositionedVersion uint16 = 2
 // so the paged engine never replays a v1–v4 frame (storage format §3.3). A
 // [Writer] writes it only when [Options.FrameVersion] selects it (D16a: the
 // paged engine is built beside the current one, which keeps writing v4).
-const PagedVersion uint16 = 5
+const PagedVersion uint16 = 6
 
 // LegacyVersion is the frame version of the single-file log written by
 // releases before WAL v2: the 14-byte header of [HeaderSize], with no
@@ -82,6 +82,11 @@ const HeaderSize = 4 + 2 + 4 + 4
 // frame header: magic (4), version (2), flags (2), length (4),
 // position (8), prevLen (4), store id (8) and crc32c (4).
 const HeaderSizeV2 = 36
+
+// PagedHeaderSize is the size of the header of a [PagedVersion] frame (storage format
+// §14.1). The log position after a frame, the LSN of its record, is its own position plus
+// this size plus the length of its payload.
+const PagedHeaderSize = 48
 
 // headerSizeFor returns the header size of a frame of version v, or 0 for a
 // version this build does not know.
@@ -121,7 +126,7 @@ func familyFor(v uint16) frameFamily {
 func (fam frameFamily) headerSize(v uint16) int {
 	if fam == familyPaged {
 		if v == PagedVersion {
-			return HeaderSizeV2
+			return PagedHeaderSize
 		}
 		return 0
 	}
@@ -237,7 +242,10 @@ type Frame struct {
 	Pos     uint64
 	StoreID uint64
 	PrevLen uint32
-	Version uint16
+	// DurablePos is, in a [PagedVersion] frame, a position up to which the log was
+	// durable when the frame was written (storage format §14.1); 0 in any other frame.
+	DurablePos uint64
+	Version    uint16
 }
 
 // Encode writes f to w as a single binary frame. It returns the
@@ -370,6 +378,9 @@ func writeFrame(w io.Writer, header, payload []byte) (int, error) {
 // FrameSize returns the number of bytes f occupies on disk: its header (by
 // version) plus its payload. A Version of 0 counts as [LegacyVersion].
 func FrameSize(f Frame) int {
+	if f.Version == PagedVersion {
+		return PagedHeaderSize + len(f.Payload)
+	}
 	if f.Version >= PositionedVersion {
 		return HeaderSizeV2 + len(f.Payload)
 	}
@@ -395,12 +406,15 @@ func Decode(r io.Reader) (Frame, error) {
 // concurrent use on distinct readers.
 func DecodePaged(r io.Reader) (Frame, error) {
 	defer metrics.Time("store.wal.DecodePaged").Stop()
-	return decodeFrame(r, familyPaged)
+	return decodePagedFrame(r)
 }
 
 // decodeFrame is the body of [Decode] and [DecodePaged]: it reads one frame
 // whose version fam accepts.
 func decodeFrame(r io.Reader, fam frameFamily) (Frame, error) {
+	if fam == familyPaged {
+		return decodePagedFrame(r)
+	}
 	var head [HeaderSizeV2]byte
 	// The shortest header is the legacy one: fewer bytes than that is a torn
 	// tail whatever they contain, exactly as before the 36-byte header existed.

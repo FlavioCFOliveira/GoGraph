@@ -216,6 +216,8 @@ func applyOp(k pagefile.FileKind, pageNo uint64, typ pagefile.PageType, page *[p
 		}
 	case pagefile.PageTypeNodeRecords, pagefile.PageTypeRelRecords:
 		switch op.Code {
+		case wal.OpInit:
+			return applyInit(k, pageNo, page, op)
 		case wal.OpPut:
 			return applyPut(k, pageNo, page, op)
 		case wal.OpZero:

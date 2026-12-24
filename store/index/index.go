@@ -35,7 +35,7 @@ const (
 // before the tree latches its leaf (§15.1, 3390 C8): one B+tree leaf block and
 // the undo tail of a WRITE record (§14.7 MaxWriteRecordBytes), or the single
 // leaf block of a PURGE record, plus the frame header.
-const recordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const recordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // No-flip obligation records (rmp #3739). An add over a bit or entry that is
 // already present changes no leaf, but its transaction logs an undo-only WRITE

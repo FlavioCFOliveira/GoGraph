@@ -167,20 +167,22 @@ func TestCheckPageZero(t *testing.T) {
 			if _, err := f.WriteAt([]byte{1}, off); err != nil {
 				t.Fatalf("rewrite page 0 at %d: %v", off, err)
 			}
+			// The two blocks of the checkpoint stamps are written by every checkpoint.
+			stamps := off >= pagefile.HeaderBlockBytes && off < pagefile.HeaderBlockBytes+2*pagefile.StampBlockBytes
 			want := 0
-			if enabled {
+			if enabled && !stamps {
 				want = 1
 			}
 			vs := c.Violations()
 			if len(vs) != want {
 				t.Fatalf("enabled=%v: %d violations after page 0 was rewritten at %d, want %d", enabled, len(vs), off, want)
 			}
-			if enabled && (vs[0].Op.Kind != faultfs.KindWrite || vs[0].Op.Off != off || !strings.Contains(vs[0].Msg, "page 0")) {
+			if want == 1 && (vs[0].Op.Kind != faultfs.KindWrite || vs[0].Op.Off != off || !strings.Contains(vs[0].Msg, "page 0")) {
 				t.Fatalf("violation %+v does not describe the page-0 write at %d", vs[0], off)
 			}
 			mustClose(t, f)
 			mustClose(t, wf)
-			if !enabled {
+			if want == 0 {
 				c.CheckClosed(t)
 			}
 		}

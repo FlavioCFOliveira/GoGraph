@@ -59,7 +59,7 @@ func (noSyncDataFile) Sync() error { return nil }
 // operating-system filesystem with every file and directory sync elided. It
 // satisfies the WAL writer's filesystem seam (wal.OpenFSWithOptions). It is
 // stateless and safe for concurrent use.
-type noSyncWALFS struct{}
+type noSyncWALFS struct{ wal.OSIdentity }
 
 // OpenFile opens path with flag at mode 0600.
 func (noSyncWALFS) OpenFile(path string, flag int) (wal.WALFile, error) {

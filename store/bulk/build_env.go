@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -214,7 +215,7 @@ func (e *env) setMeta(ctx context.Context, k pagefile.FileKind, slot int, v uint
 }
 
 // setSpace changes the space-map field of allocation a from want to code,
-// unlogged, initialising the map page's header when it is still zero (§6).
+// unlogged. The allocator has created the map page (§6).
 func (e *env) setSpace(ctx context.Context, a pagefile.Allocation, want, code pagefile.SpaceCode) error {
 	word, shift, ok := pagefile.SpaceMapField(a.PageInGroup)
 	if !ok {
@@ -226,14 +227,6 @@ func (e *env) setSpace(ctx context.Context, a pagefile.Allocation, want, code pa
 	}
 	defer e.frames.ExclusiveRelease(f)
 	words := e.arena.Words(f)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&words[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		e.arena.StoreWords(f, 1, h[1:])
-	}
 	mw := atomic.LoadUint64(&words[word])
 	if got := pagefile.SpaceCodeAt(mw, shift); got != want {
 		return &pagefile.CorruptError{File: a.Kind, Page: a.MapPage,
@@ -380,10 +373,9 @@ func (e *env) checkpoint(ctx context.Context) error {
 	if err := e.flushAll(ctx); err != nil {
 		return err
 	}
-	for _, k := range pagefile.FileKinds() {
-		if err := e.pager.SyncFile(k); err != nil {
-			return fmt.Errorf("bulk: checkpoint: %w", err)
-		}
+	kinds := pagefile.FileKinds()
+	if err := checkpoint.SyncStamped(e.wal, e.pager, kinds[:], e.files.WriteStamp, p0); err != nil {
+		return fmt.Errorf("bulk: %w", err)
 	}
 	m := wal.CheckpointMain{
 		StreamHighWater: make([]uint64, pagefile.MaxUndoStreams),
@@ -405,7 +397,7 @@ func (e *env) checkpoint(ctx context.Context) error {
 	if err := e.wal.SyncGroup(lsn); err != nil {
 		return fmt.Errorf("bulk: sync checkpoint: %w", err)
 	}
-	if err := e.wal.MarkCheckpoint(p0); err != nil {
+	if err := e.wal.MarkCheckpoint(p0, lsn); err != nil {
 		return fmt.Errorf("bulk: mark checkpoint: %w", err)
 	}
 	if _, err := e.wal.ReclaimSegments(); err != nil {

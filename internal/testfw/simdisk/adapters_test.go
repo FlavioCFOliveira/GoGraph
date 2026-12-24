@@ -412,7 +412,7 @@ func TestAdapters_CorruptionDetectedByReader(t *testing.T) {
 		const pageNo = 2
 		var page [pagefile.PageSize]byte
 		copy(page[:], randBytes(env.Rand(), pagefile.PageSize))
-		pagefile.SetCRC(&page, pageNo, pagefile.FileKindNodes)
+		pagefile.SetCRC(&page, pageNo, pagefile.FileKindNodes, 0)
 		f, err := d.PageFS().OpenFile("db/nodes", os.O_CREATE|os.O_RDWR, pagefile.Buffered)
 		if err != nil {
 			t.Fatalf("OpenFile: %v", err)
@@ -440,7 +440,7 @@ func TestAdapters_CorruptionDetectedByReader(t *testing.T) {
 		if _, err := g.ReadAt(got[:], pageNo*pagefile.PageSize); err != nil {
 			t.Fatalf("ReadAt: %v", err)
 		}
-		if _, err := pagefile.VerifyCRC(&got, pageNo, pagefile.FileKindNodes); !errors.Is(err, pagefile.ErrCorrupt) {
+		if _, err := pagefile.VerifyCRC(&got, pageNo, pagefile.FileKindNodes, 0); !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("VerifyCRC on the corrupted page returned %v, want ErrCorrupt", err)
 		}
 	})

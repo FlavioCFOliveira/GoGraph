@@ -27,7 +27,7 @@ func TestStartFailureThenClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := bulk.Build(ctx, dir, &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}},
-		bulk.BuildOptions{Weight: w, MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes}); err != nil {
+		bulk.BuildOptions{Weight: w, UnnamedCodecs: true, MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes}); err != nil {
 		t.Fatalf("create store: %v", err)
 	}
 	c, err := paged.Assemble(ctx, dir, &paged.Options{Weight: &w, PageCacheBytes: 8 << 20})

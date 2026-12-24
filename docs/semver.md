@@ -87,10 +87,10 @@ Formats this version writes:
 
 | Format | Current version | Spec |
 |---|---|---|
-| Data files of a store (`pages/*.bin`) | 1.1 (`pagefile.FormatMajor`, `FormatMinor`); page header 1 (`pagefile.PageFormatVersion`) | [`storage-format-v1.md`](storage-format-v1.md). Minor versions 0 and 1 are opened, any other version is refused. |
-| WAL frame | 5 (`wal.PagedVersion`) | [`storage-format-v1.md` §14](storage-format-v1.md); the frame header is that of `store/wal/FORMAT.md` |
-| `wal.control` | 3 (`wal.ControlVersionPaged`) | [`storage-format-v1.md` §3](storage-format-v1.md) |
-| WAL segment header | 2 | `store/wal/FORMAT.md` |
+| Data files of a store (`pages/*.bin`) | 2.0 (`pagefile.FormatMajor`, `FormatMinor`); page header 1 (`pagefile.PageFormatVersion`) | [`storage-format-v1.md`](storage-format-v1.md). Until the release the minor version counts development revisions, and a build opens only its own. |
+| WAL frame | 6 (`wal.PagedVersion`) | [`storage-format-v1.md` §14](storage-format-v1.md) |
+| `wal.control` | 4 (`wal.ControlVersionPaged`) | [`storage-format-v1.md` §3](storage-format-v1.md) |
+| WAL segment header | 3 | `store/wal/FORMAT.md` |
 | csrfile       | 1               | `docs/csrfile-v1.md`. Weight-kind wire values **5 and 6** (the 1- and 2-byte kinds) were added in `v0.12.0` without a version step (rmp #2529): values 0-4 keep their meaning so every earlier file reads unchanged, and an older reader meeting a 5 or 6 refuses it with `ErrUnknownWeightKind` rather than misreading it. |
 
 Formats of v0.19.0 and earlier. `store.OpenCtx` refuses them; only `cmd/gograph-migrate` reads them

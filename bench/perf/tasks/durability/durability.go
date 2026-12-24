@@ -1187,7 +1187,9 @@ func taskTypes(k Keys) []*perf.TaskType {
 					},
 					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 						var err error
-						if o, err = store.OpenPagedCtx(ctx, dir, openOptions(nil), nil); err != nil {
+						// The image is a copy of a store that stood still; without this the
+						// open would read every page, and the task measures the replay.
+						if o, err = store.OpenPagedCtx(ctx, dir, openOptions(nil), &paged.Options{AssertNotCopied: true}); err != nil {
 							return perf.Result{}, err
 						}
 						if o.PagedRecovery() == nil {

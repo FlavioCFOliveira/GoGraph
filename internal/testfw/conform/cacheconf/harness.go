@@ -540,7 +540,7 @@ func (h *harness) checkFiles(m model) error {
 			img := (*[pagefile.PageSize]byte)(data[off : off+pagefile.PageSize])
 			want, written := m[pageKey{k, p}]
 			if written {
-				if empty, err := pagefile.VerifyCRC(img, p, k); err != nil || empty {
+				if empty, err := pagefile.VerifyCRC(img, p, k, pagefile.SeedOf(0)); err != nil || empty {
 					return fmt.Errorf("%s page %d on disk: VerifyCRC empty=%v err=%w", h.paths[k], p, empty, err)
 				}
 			}

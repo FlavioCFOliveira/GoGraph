@@ -89,7 +89,8 @@ const (
 	//
 	// Under DirectIO every ReadAt and WriteAt must use a buffer aligned to
 	// [PageSize] (a page-cache frame), a length that is a multiple of
-	// [PageSize], and an offset that is a multiple of [PageSize]. OpenFile
+	// [PageSize], and an offset that is a multiple of [PageSize]; or, for a
+	// checkpoint stamp, [StampBlockBytes] in place of [PageSize]. OpenFile
 	// verifies that the file system's alignment divides those units before
 	// enabling O_DIRECT.
 	DirectIO

@@ -95,7 +95,7 @@ func v5RunAppenders(t *testing.T, goroutines, perG int, reclaim bool) {
 				return
 			}
 			if reclaim {
-				if err := w.MarkCheckpoint(p0); err != nil {
+				if err := w.MarkCheckpoint(p0, p0); err != nil {
 					fail(err)
 					return
 				}
@@ -134,7 +134,7 @@ func v5RunAppenders(t *testing.T, goroutines, perG int, reclaim bool) {
 					lsn, err = w.AppendRecord(rec)
 				case 1:
 					// Credits for part of the frame: the rest comes from the pool.
-					if err = w.AcquireCredits(context.Background(), &c, int64(rng.IntN(HeaderSizeV2+len(rec))+1)); err == nil {
+					if err = w.AcquireCredits(context.Background(), &c, int64(rng.IntN(PagedHeaderSize+len(rec))+1)); err == nil {
 						lsn, err = w.AppendRecordFPIWith(&c, func(int64) ([]byte, error) { return rec, nil })
 						w.ReleaseCredits(&c)
 					}
@@ -347,7 +347,7 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 				}
 				credited := rng.IntN(2) == 0
 				if credited {
-					if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+HeaderSizeV2); err != nil {
+					if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+PagedHeaderSize); err != nil {
 						fail(err)
 						return
 					}
@@ -413,7 +413,7 @@ func TestV5Concurrent_CreditsUnderLatchesNoDeadlock(t *testing.T) {
 				wg.Go(func() {
 					var c Credits
 					for it := range iters {
-						if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+HeaderSizeV2); err != nil {
+						if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+PagedHeaderSize); err != nil {
 							failure.CompareAndSwap(nil, &err)
 							return
 						}
@@ -531,7 +531,7 @@ func TestV5Concurrent_PoisonReleasesEveryone(t *testing.T) {
 			for seq := uint64(0); seq < 1<<20; seq++ {
 				id := uint64(gi)<<32 | seq
 				rec := v5SysRecord(t, id, 4<<10)
-				if err := w.AcquireCredits(context.Background(), &c, int64(HeaderSizeV2+len(rec))); err != nil {
+				if err := w.AcquireCredits(context.Background(), &c, int64(PagedHeaderSize+len(rec))); err != nil {
 					return
 				}
 				lsn, err := w.AppendRecordFPIWith(&c, func(int64) ([]byte, error) { return rec, nil })

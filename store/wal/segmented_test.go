@@ -222,7 +222,7 @@ func TestOpen_DeletesUnfinishedSpareAndLeftovers(t *testing.T) {
 	})
 	appendFrames(t, w, 40, 64<<10, 0xB0) // three segments
 	// The control write of a checkpoint whose unlink never ran.
-	if err := w.MarkCheckpoint(w.DurableOffset()); err != nil {
+	if err := w.MarkCheckpoint(w.DurableOffset(), w.DurableOffset()); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {
@@ -305,7 +305,7 @@ func TestWriter_MarkCheckpointAndReclaimSegments(t *testing.T) {
 	defer func() { _ = w.Close() }()
 	appendFrames(t, w, 40, 64<<10, 0xC0)
 	redo := w.DurableOffset()
-	if err := w.MarkCheckpoint(redo); err != nil {
+	if err := w.MarkCheckpoint(redo, redo); err != nil {
 		t.Fatal(err)
 	}
 	log, err := OpenLog(walPath)

@@ -52,7 +52,15 @@ type version struct {
 	v    uint16
 }
 
-var versions = []version{{"v4", wal.CurrentVersion}, {"v5", wal.PagedVersion}}
+// header returns the size of a frame header of the version.
+func (v version) header() int {
+	if v.v == wal.PagedVersion {
+		return wal.PagedHeaderSize
+	}
+	return wal.HeaderSizeV2
+}
+
+var versions = []version{{"v4", wal.CurrentVersion}, {"v6", wal.PagedVersion}}
 
 // Workload sizes of the short layer.
 const (
@@ -61,7 +69,6 @@ const (
 	soakSeeds      = 200
 	groupOps       = 40
 	recordHeader   = wal.RecordHeaderBytes
-	frameHeader    = wal.HeaderSizeV2
 	maxSmallFrame  = 512
 	maxMediumFrame = 32 << 10
 )
@@ -185,7 +192,7 @@ func drawBody(r *rand.Rand, tag []byte) []byte {
 	case x < 92:
 		n = maxSmallFrame + r.IntN(maxMediumFrame)
 	default:
-		n = int(segSize) - waltest.SegmentHeaderSize - frameHeader - recordHeader + r.IntN(8193) - 4096
+		n = int(segSize) - waltest.SegmentHeaderSize - wal.PagedHeaderSize - recordHeader + r.IntN(8193) - 4096
 	}
 	n = max(n, len(tag)+1)
 	b := make([]byte, n)
@@ -369,7 +376,7 @@ func runAppendScan(t *testing.T, env *testfw.Env, newTarget Factory, v version) 
 	appended, _ := w.appendSome(r, wr, testfw.IntBetween(r, 6, 24), false)
 	total := 0
 	for _, p := range appended {
-		total += len(p) + frameHeader
+		total += len(p) + v.header()
 	}
 	for total < 2*int(segSize)+waltest.SegmentHeaderSize {
 		p := w.payload(r, drawBody(r, fmt.Appendf(nil, "fill%d:", len(appended))))
@@ -380,7 +387,7 @@ func runAppendScan(t *testing.T, env *testfw.Env, newTarget Factory, v version) 
 			t.Fatalf("walconf: append filler: %v", err)
 		}
 		appended = append(appended, p)
-		total += len(p) + frameHeader
+		total += len(p) + v.header()
 	}
 	if err := wr.Sync(); err != nil {
 		t.Fatalf("walconf: Sync: %v", err)
@@ -531,7 +538,7 @@ func runCorruptInside(t *testing.T, env *testfw.Env, newTarget Factory, v versio
 	}
 	idx := r.IntN(len(locs) - 1)
 	loc := locs[idx]
-	off := loc.Offset + frameHeader + r.Int64N(int64(len(loc.Frame.Payload)))
+	off := loc.Offset + int64(v.header()) + r.Int64N(int64(len(loc.Frame.Payload)))
 	bit := byte(1) << r.IntN(8)
 	env.AddNote(fmt.Sprintf("flip=frame %d of %d, %s+%d bit %#x", idx, len(locs), baseName(loc.Path), off, bit))
 	err := fileOp(w.tg.FS, loc.Path, func(f wal.WALFile) error {
@@ -681,7 +688,7 @@ func runFailStop(t *testing.T, env *testfw.Env, newTarget Factory, v version) {
 		// The suffix beyond the durable position at the failure is discarded
 		// (Writer fail-stop rule); frames made durable before the failure by
 		// a rollover fsync may survive although no Sync acknowledged them.
-		if end := int64(f.Pos) + frameHeader + int64(len(f.Payload)); end > durableAtFailure { //nolint:gosec // G115: a log position is below 2^63.
+		if end := int64(f.Pos) + int64(v.header()) + int64(len(f.Payload)); end > durableAtFailure { //nolint:gosec // G115: a log position is below 2^63.
 			t.Fatalf("walconf: after a fail-stop frame %d ends at %d, beyond the durable position %d at the failure: the unsynced suffix was not discarded (%d acknowledged, %d appended)",
 				i, end, durableAtFailure, acked, len(appended))
 		}
@@ -798,7 +805,7 @@ func runControl(t *testing.T, env *testfw.Env, newTarget Factory, v version) {
 			t.Fatalf("walconf: BeginCheckpoint: %v", err)
 		}
 	}
-	if err := wr.MarkCheckpoint(redo); err != nil {
+	if err := wr.MarkCheckpoint(redo, redo); err != nil {
 		t.Fatalf("walconf: MarkCheckpoint(%d): %v", redo, err)
 	}
 	reclaimed, err := wr.ReclaimSegments()

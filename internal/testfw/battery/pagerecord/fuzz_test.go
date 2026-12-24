@@ -60,7 +60,7 @@ func FuzzPageHeader(f *testing.F) {
 				t.Fatalf("EncodeFileHeader: %v", err)
 			}
 		case 1:
-			if err := pagefile.EncodeEmptyMeta(&page, k); err != nil {
+			if err := pagefile.EncodeEmptyMeta(&page, k, 0); err != nil {
 				t.Fatalf("EncodeEmptyMeta: %v", err)
 			}
 		default:
@@ -69,10 +69,10 @@ func FuzzPageHeader(f *testing.F) {
 			if err := pagefile.EncodeHeader(h, page[:]); err != nil {
 				t.Fatalf("EncodeHeader: %v", err)
 			}
-			pagefile.SetCRC(&page, pageNo, k)
+			pagefile.SetCRC(&page, pageNo, k, 0)
 		}
 		xorInto(page[:min(len(page), max(len(data), 1))], data)
-		empty, crcErr := pagefile.VerifyCRC(&page, pageNo, k)
+		empty, crcErr := pagefile.VerifyCRC(&page, pageNo, k, 0)
 		if crcErr != nil && !errors.Is(crcErr, pagefile.ErrCorrupt) {
 			t.Fatalf("VerifyCRC error %v is not pagefile.ErrCorrupt", crcErr)
 		}
@@ -93,7 +93,7 @@ func FuzzPageHeader(f *testing.F) {
 				t.Fatalf("DecodeFileHeader accepted a page with checksum error %v (empty %v) or %+v", crcErr, empty, fh)
 			}
 		}
-		if _, err := pagefile.DecodeMeta(&page, k); err == nil && (crcErr != nil || empty) {
+		if _, err := pagefile.DecodeMeta(&page, k, 0); err == nil && (crcErr != nil || empty) {
 			t.Fatalf("DecodeMeta accepted a page whose checksum fails (%v, empty %v)", crcErr, empty)
 		}
 	})

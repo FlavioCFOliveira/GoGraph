@@ -754,7 +754,7 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 		}
 		blocks += 2 // dynamic page, space map
 	}
-	need := blocks*creditBlockBytes + 64 + wal.HeaderSizeV2 - w.credits.Bytes()
+	need := blocks*creditBlockBytes + 64 + wal.PagedHeaderSize - w.credits.Bytes()
 	if need > 0 {
 		return s.wal.AcquireCredits(ctx, &w.credits, need)
 	}
@@ -821,8 +821,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	}
 	var hw [4]uint64
 	s.io.arena.CopyWords(nf, 0, hw[:])
-	pageType := pagefile.HeaderFromWords(hw).Type
-	if pageType != pagefile.PageTypeNone && pageType != pagefile.PageTypeNodeRecords {
+	if pagefile.HeaderFromWords(hw).Type != pagefile.PageTypeNodeRecords {
 		return 0, &pagefile.CorruptError{File: pagefile.FileKindNodes, Page: page, Reason: "node page has another page type"}
 	}
 
@@ -931,12 +930,6 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	}
 	encodeNodeSlot(&w.slot, h, w.next.Desc, body, ref)
 	s.logger.BeginChange(nf)
-	if pageType == pagefile.PageTypeNone {
-		// First write of the page: its header words, logged as a full
-		// image because the page LSN is 0 (§14.3).
-		nh := pagefile.PageHeader{Type: pagefile.PageTypeNodeRecords, FormatVersion: pagefile.PageFormatVersion}.Words()
-		s.io.arena.StoreWords(nf, 1, nh[1:])
-	}
 	s.io.arena.StoreWords(nf, slotWord(slot), w.slot[:])
 	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], NodeSlotBytes)
 	w.ops[0].Put(uint16(NodeSlotOffset(slot)), sb) //nolint:gosec // G115: slot offset < PageSize

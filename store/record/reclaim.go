@@ -80,7 +80,7 @@ const (
 // image, or at most reclaimBatch MAP_SET ops, both below a page plus 64
 // bytes), its reference, the record header, the main data and the frame
 // header.
-const pageFreeCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 8 + wal.HeaderSizeV2
+const pageFreeCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 8 + wal.PagedHeaderSize
 
 // ErrReclaimClosed reports a call after [PageReclaimer.Close].
 var ErrReclaimClosed = fmt.Errorf("record: page reclaimer closed: %w", pagefile.ErrStoreClosed)
@@ -593,7 +593,7 @@ func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
 		kind := pagefile.FileKind(k)
 		ext := alloc.Extent()
 		groups := (ext + pagefile.SpaceMapGroupPages - 1) / pagefile.SpaceMapGroupPages
-		for g := range groups {
+		for g := range min(groups, alloc.MapGroups()) { // no page of a later group was ever allocated
 			if err := ctx.Err(); err != nil {
 				return total, err
 			}
@@ -605,7 +605,7 @@ func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
 				return total, err
 			}
 			if pagefile.HeaderFromWords([4]uint64(img[:4])).Type != pagefile.PageTypeSpaceMap {
-				continue // never written: every page of the group is FREE
+				return total, &pagefile.CorruptError{File: kind, Page: mapPage, Reason: "space-map page has another page type"}
 			}
 			base := g * pagefile.SpaceMapGroupPages
 			limit := min(uint64(pagefile.SpaceMapGroupPages), ext-base)

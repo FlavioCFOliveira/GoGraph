@@ -181,8 +181,9 @@ type pagedLog struct {
 	// Write state, guarded by writeMu, together with the Writer's f, segNo,
 	// segStart and fileBase.
 	writeMu     sync.Mutex
-	written     int64 // log position written to the active segment
-	ringWritten int64 // ring cursor of the next byte to write
+	written     int64  // log position written to the active segment
+	ringWritten int64  // ring cursor of the next byte to write
+	block       []byte // the block that joins two parts of a write (writePair)
 	shut        bool
 
 	// Group-commit wait list, guarded by waitMu: the syncTo callers parked
@@ -430,7 +431,7 @@ func (p *pagedLog) reserveLocked(n int64, ringed bool) reservation {
 	}
 	r := reservation{start: p.resPos}
 	if p.resLast >= 0 {
-		//nolint:gosec // G115: the distance is one frame, at most HeaderSizeV2 + maxFrameSize (< 2^31)
+		//nolint:gosec // G115: the distance is one frame, at most PagedHeaderSize + maxFrameSize (< 2^31)
 		r.prevLen = uint32(p.resPos - p.resLast)
 	}
 	p.resLast = p.resPos
@@ -511,7 +512,7 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		return 0, false, err
 	}
 	crc := crc32.Update(0, castagnoli, payload)
-	n := int64(HeaderSizeV2 + len(payload))
+	n := int64(PagedHeaderSize + len(payload))
 	if n > p.directOver {
 		return p.appendDirect(payload, crc, n, check, horizon)
 	}
@@ -535,11 +536,16 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		c.n -= fromC
 		p.held.Add(-fromC)
 	}
-	var hdr [HeaderSizeV2]byte
-	//nolint:gosec // G115: bounded by the maxFrameSize check above; positions are non-negative
-	putHeaderV2(&hdr, PagedVersion, uint32(len(payload)), uint64(r.start), r.prevLen, p.w.storeID, crc)
-	p.copyIn(r.ringOff, hdr[:])
-	p.copyIn(r.ringOff+HeaderSizeV2, payload)
+	h := p.header(&r, payload, crc)
+	if i := r.ringOff % p.ringCap; i+PagedHeaderSize <= p.ringCap {
+		putPagedHeader(p.ring[i:], &h)
+	} else {
+		// The header wraps around the end of the ring: once per turn of the ring.
+		b := make([]byte, PagedHeaderSize)
+		putPagedHeader(b, &h)
+		p.copyIn(r.ringOff, b)
+	}
+	p.copyIn(r.ringOff+PagedHeaderSize, payload)
 	r.stripe.Add(-1)
 	if p.waiters.Load() > 0 {
 		p.notify()
@@ -568,18 +574,62 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, n int64, check bool,
 	if err := p.writeLocked(r.start); err != nil {
 		return 0, false, err
 	}
-	var hdr [HeaderSizeV2]byte
-	//nolint:gosec // G115: bounded by the maxFrameSize check in appendFrame; positions are non-negative
-	putHeaderV2(&hdr, PagedVersion, uint32(len(payload)), uint64(r.start), r.prevLen, p.w.storeID, crc)
-	if err := p.writeAll(hdr[:]); err != nil {
-		return 0, false, p.poison(err)
-	}
-	if err := p.writeAll(payload); err != nil {
+	h := p.header(&r, payload, crc)
+	hdr := make([]byte, PagedHeaderSize)
+	putPagedHeader(hdr, &h)
+	if err := p.writePair(hdr, payload); err != nil {
 		return 0, false, p.poison(err)
 	}
 	p.written = r.start + n
 	p.w.count(ctrDirectFrames)
 	return r.start + n, true, nil
+}
+
+// header returns the header of the frame reserved as r. The durable position in it was
+// reached before the frame can be: it proves, for ever, that the log was durable to there.
+func (p *pagedLog) header(r *reservation, payload []byte, crc uint32) frameHeader {
+	//nolint:gosec // G115: bounded by the maxFrameSize check in appendFrame; positions are non-negative
+	return frameHeader{
+		length: uint32(len(payload)), prevLen: r.prevLen, pos: uint64(r.start), storeID: p.w.storeID,
+		durablePos: uint64(p.w.durableAt.Load()), payloadCRC: crc,
+	}
+}
+
+// writeBlock is the unit of the file at which a write may end inside a frame.
+const writeBlock = 4096
+
+// writePair writes a and then b, whose end is the end of a frame, at the written position.
+//
+// A write to a segment ends at a frame or at a multiple of [writeBlock] in the file, so
+// that after a power failure a sector holds all bytes of a frame that belong to it, or
+// none (storage format §14.8). Where a ends anywhere else, the block around its end is put
+// together in p.block and written at once.
+func (p *pagedLog) writePair(a, b []byte) error {
+	if len(b) > 0 {
+		end := p.w.activeOffset(p.written) + int64(len(a)) // file offset at which a ends
+		if over := min(end%writeBlock, int64(len(a))); over > 0 {
+			head := int64(len(a)) - over
+			if head > 0 {
+				if err := p.writeAll(a[:head]); err != nil {
+					return err
+				}
+			}
+			rest := min(writeBlock-end%writeBlock, int64(len(b)))
+			p.block = append(append(p.block[:0], a[head:]...), b[:rest]...)
+			if err := p.writeAll(p.block); err != nil {
+				return err
+			}
+			a, b = b[rest:], nil
+		}
+	}
+	for _, x := range [2][]byte{a, b} {
+		if len(x) > 0 {
+			if err := p.writeAll(x); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // writeAll writes b to the active segment.
@@ -635,13 +685,8 @@ func (p *pagedLog) writeLocked(upto int64) error {
 		n := end - p.written
 		i := p.ringWritten % p.ringCap
 		first := min(n, p.ringCap-i)
-		if err := p.writeAll(p.ring[i : i+first]); err != nil {
+		if err := p.writePair(p.ring[i:i+first], p.ring[:n-first]); err != nil {
 			return p.poison(err)
-		}
-		if first < n {
-			if err := p.writeAll(p.ring[:n-first]); err != nil {
-				return p.poison(err)
-			}
 		}
 		p.written = end
 		p.ringWritten += n
@@ -897,7 +942,7 @@ func (p *pagedLog) close() error {
 // AcquireCredits adds n bytes of WAL buffer credits to c, waiting with ctx
 // while the buffer is short (storage format §15.1; 3390 C6, C8). A page writer
 // calls it while it holds no latch, for [MaxWriteRecordBytes] plus
-// [HeaderSizeV2] per record it is about to log, and then appends with
+// [PagedHeaderSize] per record it is about to log, and then appends with
 // [Writer.AppendRecordFPIWith], whose copy never waits while the credits cover
 // the frame. While it waits it may write the completed log prefix itself.
 //

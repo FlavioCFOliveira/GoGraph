@@ -590,7 +590,7 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	crashpoint.Breakpoint(CrashpointSort)
 	stats, err := bulk.Build(ctx, staging, &bulk.Input{
 		Nodes: p.nodes(ctx), Rels: p.rels(ctx), Indexes: idx, Constraints: cons,
-	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, Codecs: codecNames(cfg), MemoryBytes: cfg.MemoryBytes - share})
+	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, Codecs: codecNames(cfg), UnnamedCodecs: true, MemoryBytes: cfg.MemoryBytes - share})
 	if err != nil {
 		return fmt.Errorf("migrate: bulk build: %w", err)
 	}

@@ -172,11 +172,11 @@ func TestCRCMatchesSpecAndDetectsEveryByte(t *testing.T) {
 	var page [PageSize]byte
 	fillPattern(&page, 0x5A)
 	const pageNo, kind = 0x0000_1234_5678_9ABC, FileKindDense
-	if got, want := ComputeCRC(&page, pageNo, kind), specCRC(&page, pageNo, kind); got != want {
+	if got, want := ComputeCRC(&page, pageNo, kind, 0), specCRC(&page, pageNo, kind); got != want {
 		t.Fatalf("ComputeCRC = %#x, want %#x (§4.3)", got, want)
 	}
-	SetCRC(&page, pageNo, kind)
-	if empty, err := VerifyCRC(&page, pageNo, kind); empty || err != nil {
+	SetCRC(&page, pageNo, kind, 0)
+	if empty, err := VerifyCRC(&page, pageNo, kind, 0); empty || err != nil {
 		t.Fatalf("VerifyCRC of a sealed page = %v, %v", empty, err)
 	}
 	// One flipped bit in every byte (bit index rotating) must fail, the
@@ -184,7 +184,7 @@ func TestCRCMatchesSpecAndDetectsEveryByte(t *testing.T) {
 	for off := range PageSize {
 		bit := byte(1) << (off % 8)
 		page[off] ^= bit
-		_, err := VerifyCRC(&page, pageNo, kind)
+		_, err := VerifyCRC(&page, pageNo, kind, 0)
 		page[off] ^= bit
 		var ce *CorruptError
 		if !errors.As(err, &ce) || ce.Page != pageNo || ce.File != kind {
@@ -195,7 +195,7 @@ func TestCRCMatchesSpecAndDetectsEveryByte(t *testing.T) {
 		page uint64
 		kind FileKind
 	}{{pageNo + 1, kind}, {pageNo ^ 1<<40, kind}, {pageNo, FileKindIndex}} {
-		if _, err := VerifyCRC(&page, tc.page, tc.kind); !errors.Is(err, ErrCorrupt) {
+		if _, err := VerifyCRC(&page, tc.page, tc.kind, 0); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("VerifyCRC at page %d kind %v = %v, want ErrCorrupt (misplaced page)", tc.page, tc.kind, err)
 		}
 	}
@@ -205,7 +205,7 @@ func TestCRCZeroPage(t *testing.T) {
 	var page [PageSize]byte
 	for _, k := range FileKinds() {
 		for _, p := range []uint64{0, 1, 2, 1 << 47} {
-			if empty, err := VerifyCRC(&page, p, k); !empty || err != nil {
+			if empty, err := VerifyCRC(&page, p, k, 0); !empty || err != nil {
 				t.Fatalf("VerifyCRC(zero, %d, %v) = %v, %v; want empty", p, k, empty, err)
 			}
 		}
@@ -214,7 +214,7 @@ func TestCRCZeroPage(t *testing.T) {
 	if IsZeroPage(&page) {
 		t.Fatal("IsZeroPage with the last byte set = true")
 	}
-	if empty, err := VerifyCRC(&page, 9, FileKindProps); empty || !errors.Is(err, ErrCorrupt) {
+	if empty, err := VerifyCRC(&page, 9, FileKindProps, 0); empty || !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("VerifyCRC of a non-zero page without CRC = %v, %v", empty, err)
 	}
 }
@@ -332,7 +332,7 @@ func boolByte(b bool) uint8 {
 }
 
 func TestFileHeaderRejections(t *testing.T) {
-	reseal := func(p *[PageSize]byte) { SetCRC(p, 0, FileKindIndex) }
+	reseal := func(p *[PageSize]byte) { SetCRC(p, 0, FileKindIndex, 0) }
 	tests := []struct {
 		name    string
 		mutate  func(*[PageSize]byte)
@@ -359,7 +359,7 @@ func TestFileHeaderRejections(t *testing.T) {
 		{"meta type at page 0", func(p *[PageSize]byte) { p[12] = byte(PageTypeMeta); reseal(p) }, ErrCorrupt},
 		{"crc mismatch", func(p *[PageSize]byte) { p[50] ^= 1 }, ErrCorrupt},
 		{"all zero", func(p *[PageSize]byte) { *p = [PageSize]byte{} }, ErrCorrupt},
-		{"sealed for another kind", func(p *[PageSize]byte) { SetCRC(p, 0, FileKindNodes) }, ErrCorrupt},
+		{"sealed for another kind", func(p *[PageSize]byte) { SetCRC(p, 0, FileKindNodes, 0) }, ErrCorrupt},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -390,18 +390,23 @@ func TestMetaGoldenVectorAndRoundTrip(t *testing.T) {
 	for _, k := range FileKinds() {
 		var got [PageSize]byte
 		fillPattern(&got, 3)
-		if err := EncodeEmptyMeta(&got, k); err != nil {
+		if err := EncodeEmptyMeta(&got, k, 0); err != nil {
 			t.Fatal(err)
 		}
 		var want [PageSize]byte
 		h := specHeaderBytes(0, 0, 2, 1, 0, 0, 0, 0, 0, 0)
 		copy(want[:], h[:])
+		var slots [MetaSlots]uint64
+		if k.HasSpaceMap() {
+			slots[8] = 1 // the space map of group 0 is written at creation (§5.2)
+			want[64+8*8] = 1
+		}
 		binary.LittleEndian.PutUint32(want[8:], specCRC(&want, 1, k))
 		if got != want {
 			t.Fatalf("%v: EncodeEmptyMeta differs from §5.2 at byte %d", k, firstDiff(got[:], want[:]))
 		}
-		m, err := DecodeMeta(&got, k)
-		if err != nil || m != (MetaPage{}) {
+		m, err := DecodeMeta(&got, k, 0)
+		if err != nil || m != (MetaPage{Slots: slots}) {
 			t.Fatalf("%v: DecodeMeta(empty) = %+v, %v", k, m, err)
 		}
 		// Slot i at byte 64 + 8i (§5.2), and MetaSlotWord agrees.
@@ -413,8 +418,8 @@ func TestMetaGoldenVectorAndRoundTrip(t *testing.T) {
 			}
 			binary.LittleEndian.PutUint64(got[64+8*i:], uint64(i)*0x0101010101010101+1)
 		}
-		SetCRC(&got, 1, k)
-		m, err = DecodeMeta(&got, k)
+		SetCRC(&got, 1, k, 0)
+		m, err = DecodeMeta(&got, k, 0)
 		if err != nil || m.LSN != 0xABCDEF {
 			t.Fatalf("%v: DecodeMeta = %+v, %v", k, m, err)
 		}
@@ -434,24 +439,24 @@ func TestMetaGoldenVectorAndRoundTrip(t *testing.T) {
 func TestMetaRejections(t *testing.T) {
 	for _, off := range []int{32, 63, 576, PageSize - 1} {
 		var p [PageSize]byte
-		if err := EncodeEmptyMeta(&p, FileKindIndex); err != nil {
+		if err := EncodeEmptyMeta(&p, FileKindIndex, 0); err != nil {
 			t.Fatal(err)
 		}
 		p[off] = 1
-		SetCRC(&p, 1, FileKindIndex)
-		if _, err := DecodeMeta(&p, FileKindIndex); !errors.Is(err, ErrCorrupt) {
+		SetCRC(&p, 1, FileKindIndex, 0)
+		if _, err := DecodeMeta(&p, FileKindIndex, 0); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("reserved byte %d set: DecodeMeta = %v, want ErrCorrupt", off, err)
 		}
 	}
 	var zero [PageSize]byte
-	if _, err := DecodeMeta(&zero, FileKindNodes); !errors.Is(err, ErrCorrupt) {
+	if _, err := DecodeMeta(&zero, FileKindNodes, 0); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("DecodeMeta(all zero) = %v, want ErrCorrupt (creation always writes it)", err)
 	}
 	var p [PageSize]byte
-	if err := EncodeEmptyMeta(&p, FileKindNodes); err != nil {
+	if err := EncodeEmptyMeta(&p, FileKindNodes, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeMeta(&p, FileKindRels); !errors.Is(err, ErrCorrupt) {
+	if _, err := DecodeMeta(&p, FileKindRels, 0); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("meta of nodes.bin read as rels.bin = %v, want ErrCorrupt", err)
 	}
 }
@@ -521,8 +526,8 @@ func TestSpaceMapLayoutMatchesSpec(t *testing.T) {
 
 func TestCheckMapImage(t *testing.T) {
 	var img [PageSize / 8]uint64
-	if err := checkMapImage(&img, FileKindProps, 2, 0); err != nil {
-		t.Fatalf("all-zero map image: %v", err)
+	if err := checkMapImage(&img, FileKindProps, 2, 0); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("a map page of zeros would free every page: %v, want ErrCorrupt", err)
 	}
 	img[100] = 1
 	if err := checkMapImage(&img, FileKindProps, 2, 0); !errors.Is(err, ErrCorrupt) {

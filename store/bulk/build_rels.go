@@ -78,7 +78,7 @@ func (b *builder) buildRels(ctx context.Context) error {
 		return err
 	}
 	b.freeRel.tree = uint16(btree.TreeFreeRelIDs)
-	page := &recordPage{kind: pagefile.FileKindRels}
+	page := &recordPage{kind: pagefile.FileKindRels, header: relPageHeader()}
 	hw := pagefile.FirstID // id 0 is reserved
 	var n uint64
 	if b.in.Rels != nil {
@@ -106,6 +106,9 @@ func (b *builder) buildRels(ctx context.Context) error {
 		}
 	}
 	if err := page.flush(ctx, b.env); err != nil {
+		return err
+	}
+	if err := page.fill(ctx, b.env, pagefile.RecordPagesEnd(page.kind, hw)); err != nil {
 		return err
 	}
 	b.stats.Rels = n
@@ -156,7 +159,7 @@ func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlot
 	if !ok {
 		return fmt.Errorf("%w: relationship id %d", ErrInvalidInput, id)
 	}
-	if err := page.at(ctx, b.env, pg, relPageHeader()); err != nil {
+	if err := page.at(ctx, b.env, pg); err != nil {
 		return err
 	}
 	copy(page.words[record.RelSlotOffset(slot)/8:], img.Words[:])

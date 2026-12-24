@@ -300,7 +300,7 @@ func TestCrashAtEveryRecordRecoversValidTrees(t *testing.T) {
 		if err != nil {
 			t.Fatalf("record at %d: %v", f.Pos, err)
 		}
-		lsn := f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload))
+		lsn := f.Pos + wal.PagedHeaderSize + uint64(len(f.Payload))
 		if err := sh.apply(rv, lsn); err != nil {
 			t.Fatalf("redo of record %d (type %d) at %d: %v", records, rv.Type(), f.Pos, err)
 		}

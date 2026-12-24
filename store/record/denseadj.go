@@ -19,7 +19,7 @@ import (
 const (
 	// denseRecordCredits is the WAL credit of one dense WRITE record (leaf
 	// page and undo tail), taken holding no latch (§15.1, 3390 C8).
-	denseRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+	denseRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 	// denseCreateAttempts bounds the sub-tree creations an insert retries
 	// when purge drops an empty sub-tree under it.
 	denseCreateAttempts = 3

@@ -23,7 +23,7 @@ import (
 // most three blocks (two B+tree leaves and the meta page, or a chain page and
 // its space-map page), so it is bounded by MaxWriteRecordBytes (§14.7: three
 // full-page images and their block references fit it), plus the frame header.
-const sysRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const sysRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // sysEnv is the page cache, logger and WAL of index.bin as the token and
 // schema stores use them. It holds no mutable state.

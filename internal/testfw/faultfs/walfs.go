@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -290,11 +291,27 @@ func (wf *walFile) Close() error {
 	return wf.f.Close()
 }
 
+// Identity implements wal.IdentityFS over a backend that does.
+func (w *WALFS) Identity(path string) (wal.FileIdentity, uint64, error) {
+	if ids, ok := w.inner.(wal.IdentityFS); ok {
+		return ids.Identity(path)
+	}
+	return wal.FileIdentity{}, 0, errors.ErrUnsupported
+}
+
+// SetModTime implements wal.IdentityFS over a backend that does.
+func (w *WALFS) SetModTime(path string, t time.Time) error {
+	if ids, ok := w.inner.(wal.IdentityFS); ok {
+		return ids.SetModTime(path, t)
+	}
+	return errors.ErrUnsupported
+}
+
 // OSWALFS is the [WALBackend] over the operating system, with the
 // permissions of store/wal's own backend: files 0600, directories 0700.
 // It exists because store/wal's OS backend is unexported. It is stateless
 // and safe for concurrent use.
-type OSWALFS struct{}
+type OSWALFS struct{ wal.OSIdentity }
 
 var _ WALBackend = OSWALFS{}
 

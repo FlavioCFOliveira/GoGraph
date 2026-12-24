@@ -238,7 +238,7 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 		}
 		next := recs[j]
 		want := w.states[committedAt(recs, w.byTS, c)]
-		for _, torn := range []uint64{1, wal.HeaderSizeV2 - 1, wal.HeaderSizeV2 + (next.end-next.pos-wal.HeaderSizeV2)/2, next.end - next.pos - 1} {
+		for _, torn := range []uint64{1, wal.PagedHeaderSize - 1, wal.PagedHeaderSize + (next.end-next.pos-wal.PagedHeaderSize)/2, next.end - next.pos - 1} {
 			t.Run(fmt.Sprintf("torn cut=%d+%d", c, torn), func(t *testing.T) {
 				dir := filepath.Join(root, fmt.Sprintf("torn%d-%d", i, torn))
 				r := openCut(t, img, dir, recs, c+torn)
@@ -249,24 +249,24 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 				closePaged(t, r)
 			})
 		}
-		// Frame header (store/wal format.go HeaderSizeV2): magic 0–3,
-		// version 4–5, flags 6–7, length 8–11, position 12–19, prevLen
-		// 20–23, store id 24–31, crc32c 32–35; the payload follows.
+		// Frame header (storage format §14.2): magic 0–3, version 4–5, flags 6–7,
+		// length 8–11, position 12–19, prevLen 20–23, store id 24–31, durable position
+		// 32–39, payload checksum 40–43, header checksum 44–47; the payload follows. A
+		// frame that was written whole and does not verify is damage, whatever the byte
+		// (§14.8, C5): the store is refused.
 		for _, tc := range []struct {
 			name string
 			off  uint64
-			// mayDrop: the damage can make the frame look torn (a length
-			// pointing past the end of the log): the open may then succeed
-			// without the frame instead of refusing the store.
-			mayDrop bool
 		}{
-			{"magic", 0, false},
-			{"version", 4, false},
-			{"length", 8, true},
-			{"position", 12, false},
-			{"crc", 33, false},
-			{"payload first", wal.HeaderSizeV2, false},
-			{"payload last", next.end - next.pos - 1, false},
+			{"magic", 0},
+			{"version", 4},
+			{"length", 8},
+			{"position", 12},
+			{"durable position", 33},
+			{"payload checksum", 41},
+			{"header checksum", 45},
+			{"payload first", wal.PagedHeaderSize},
+			{"payload last", next.end - next.pos - 1},
 		} {
 			t.Run(fmt.Sprintf("corrupt %s cut=%d", tc.name, next.end), func(t *testing.T) {
 				dir := filepath.Join(root, fmt.Sprintf("crc%d-%s", i, tc.name))
@@ -274,17 +274,29 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 				cutWAL(t, dir, recs, next.end)
 				flipWALByte(t, dir, recs, next.pos+tc.off)
 				before := snapshotFiles(t, dir)
+				looksUnwritten := hasZeroSector(t, dir, next.pos, next.end)
 				o, err := openPagedStore(t.Context(), dir, pagedOpts(0))
 				if err == nil {
 					defer func() { _ = o.CloseCtx(context.Background()) }()
-					if !tc.mayDrop {
+					// Legal in one case only (§14.8, U3): the content of the frame has a
+					// sector of zeros, which looks like one that was never written, and
+					// its header still says where the frame ends. The open reports what
+					// it leaves out.
+					if tc.off < wal.PagedHeaderSize || !looksUnwritten {
 						t.Fatal("a store whose final frame is corrupt opened")
+					}
+					if d := o.PagedRecovery().DiscardedTail; d == nil || uint64(d.From) != next.pos || uint64(d.To) != next.end {
+						t.Fatalf("the open reports the discarded range %+v, want [%d, %d)", d, next.pos, next.end)
 					}
 					checkState(t, o, want)
 					return
 				}
-				if !errors.Is(err, store.ErrUncleanRecovery) && !errors.Is(err, pagefile.ErrCorrupt) {
-					t.Fatalf("open error %v is neither unclean nor corruption", err)
+				var damage *store.LogDamageError
+				if !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, pagefile.ErrCorrupt) || !errors.As(err, &damage) {
+					t.Fatalf("open error %v does not report the damage of the log", err)
+				}
+				if uint64(damage.End) != next.pos {
+					t.Fatalf("the damage is reported at %d, want %d", damage.End, next.pos)
 				}
 				if after := snapshotFiles(t, dir); !maps2Equal(before, after) {
 					t.Fatal("the refused open changed the store directory")
@@ -292,6 +304,27 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 			})
 		}
 	}
+}
+
+// hasZeroSector reports whether a 512-byte sector of the file holds only zeros of the
+// frame at [pos, end).
+func hasZeroSector(t *testing.T, dir string, pos, end uint64) bool {
+	t.Helper()
+	segs := segmentsOf(t, dir)
+	sg := segs[segmentAt(t, segs, pos)]
+	b, err := os.ReadFile(sg.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, to := segHeaderBytes+pos-sg.first, segHeaderBytes+end-sg.first
+	for from < to {
+		next := min(to, from/512*512+512)
+		if len(bytes.Trim(b[from:next], "\x00")) == 0 {
+			return true
+		}
+		from = next
+	}
+	return false
 }
 
 // snapshotFiles returns the content of every file under dir.
@@ -571,9 +604,10 @@ func tornPages(t *testing.T, dir string) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		seed := pagefile.SeedOf(binary.LittleEndian.Uint64(b[48:])) // the store id of page 0
 		for no := 0; (no+1)*pagefile.PageSize <= len(b); no++ {
 			copy(page[:], b[no*pagefile.PageSize:])
-			if _, err := pagefile.VerifyCRC(&page, uint64(no), k); err != nil {
+			if _, err := pagefile.VerifyCRC(&page, uint64(no), k, seed); err != nil {
 				out = append(out, fmt.Sprintf("%s:%d", e.Name(), no))
 			}
 		}
@@ -811,8 +845,7 @@ func TestPagedRecovery_InvalidOpsFailStop(t *testing.T) {
 }
 
 // resealFrame rewrites the payload of the WAL frame at logical position pos
-// of dir with edit and recomputes the frame's CRC32C (store/wal format.go
-// putHeaderV2: the payload, then header bytes 0–31).
+// of dir with edit and recomputes the frame's two checksums (storage format §14.1).
 func resealFrame(t *testing.T, dir string, pos uint64, edit func(payload []byte)) {
 	t.Helper()
 	segs := segmentsOf(t, dir)
@@ -823,19 +856,20 @@ func resealFrame(t *testing.T, dir string, pos uint64, edit func(payload []byte)
 	}
 	defer func() { _ = f.Close() }()
 	off := int64(segHeaderBytes + pos - sg.first)
-	var hdr [wal.HeaderSizeV2]byte
+	var hdr [wal.PagedHeaderSize]byte
 	if _, err := f.ReadAt(hdr[:], off); err != nil {
 		t.Fatal(err)
 	}
 	n := binary.LittleEndian.Uint32(hdr[8:12])
 	payload := make([]byte, n)
-	if _, err := f.ReadAt(payload, off+wal.HeaderSizeV2); err != nil {
+	if _, err := f.ReadAt(payload, off+wal.PagedHeaderSize); err != nil {
 		t.Fatal(err)
 	}
 	edit(payload[:n:n])
 	castagnoli := crc32.MakeTable(crc32.Castagnoli)
-	binary.LittleEndian.PutUint32(hdr[32:36], crc32.Update(crc32.Update(0, castagnoli, payload), castagnoli, hdr[0:32]))
-	if _, err := f.WriteAt(payload, off+wal.HeaderSizeV2); err != nil {
+	binary.LittleEndian.PutUint32(hdr[40:44], crc32.Checksum(payload, castagnoli))
+	binary.LittleEndian.PutUint32(hdr[44:48], crc32.Checksum(hdr[:44], castagnoli))
+	if _, err := f.WriteAt(payload, off+wal.PagedHeaderSize); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.WriteAt(hdr[:], off); err != nil {

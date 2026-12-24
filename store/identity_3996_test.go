@@ -14,8 +14,10 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -168,4 +170,58 @@ func TestDevelopmentStoreIsRefused(t *testing.T) {
 		t.Fatalf("open = %v, want a *store.LegacyFormatError about a development build", err)
 	}
 	requireSame3996(t, before, tree3996(t, dir))
+}
+
+// TestMixedFormatIsCorruption: one data file of a development build in a store of format
+// 2.0 is a store with a foreign file, which the error names. It is not an old store.
+func TestMixedFormatIsCorruption(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "s")
+	o, err := store.OpenPaged(dir, mixedOptions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, pagefile.PagesDir, pagefile.FileKindDense.String())
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own store
+	if err != nil {
+		t.Fatal(err)
+	}
+	developmentHeader(b[:pagefile.PageSize], pagefile.FileKindDense)
+	if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: the test's own store
+		t.Fatal(err)
+	}
+	_, err = store.OpenPaged(dir, mixedOptions(), nil)
+	if !errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrLegacyFormat) || !strings.Contains(err.Error(), "dense.bin") {
+		t.Errorf("open = %v, want corruption that names dense.bin", err)
+	}
+}
+
+func mixedOptions() store.Options[string, int64] {
+	return store.Options[string, int64]{Codec: codec.String(), WeightCodec: codec.Int64Weight()}
+}
+
+// developmentHeader makes page the page 0 that format 1 had: its checksum covers the whole
+// page, the page number and the kind.
+func developmentHeader(page []byte, k pagefile.FileKind) {
+	binary.LittleEndian.PutUint16(page[36:], 1) // formatMajor
+	table := crc32.MakeTable(crc32.Castagnoli)
+	crc := crc32.Update(0, table, page[:8])
+	crc = crc32.Update(crc, table, page[12:])
+	crc = crc32.Update(crc, table, append(make([]byte, 8), byte(k)))
+	binary.LittleEndian.PutUint32(page[8:], crc)
+}
+
+// TestAssembleCreatesNothing: a directory without a store stays as it was.
+func TestAssembleCreatesNothing(t *testing.T) {
+	testfw.Begin(t)
+	dir := t.TempDir()
+	if _, err := paged.Assemble(t.Context(), dir, nil); !errors.Is(err, paged.ErrNotCommitted) {
+		t.Fatalf("Assemble = %v, want ErrNotCommitted", err)
+	}
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 0 {
+		t.Errorf("Assemble left %v (%v)", ents, err)
+	}
 }

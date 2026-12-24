@@ -9,6 +9,8 @@ import (
 // CodecNames are the names of the codecs of a store, recorded in every file header
 // (§5.1): of the node keys, and of the relationship weights. An empty name says that the
 // codec has none (graph/codec.Named). It is a plain value.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
 type CodecNames struct{ Key, Weight string }
 
 // Validate reports a name that a file header cannot hold: longer than
@@ -38,6 +40,8 @@ func (n CodecNames) Check(opened CodecNames) error {
 // CodecMismatchError reports that a store was opened with another codec than the one it
 // was created with. It satisfies errors.Is(err, [ErrFormat]) and is read-only once
 // returned.
+//
+// Concurrency: read-only once returned, and safe for concurrent use.
 type CodecMismatchError struct {
 	Of            string // "node key" or "relationship weight"
 	Stored, Given string // the names; empty for a codec without one

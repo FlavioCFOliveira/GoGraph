@@ -17,7 +17,7 @@ const (
 	// FormatMinor counts the development revisions of format 2.0, and Open
 	// requires equality. The release sets it to 0; from then on a minor version
 	// is information only (§5.1).
-	FormatMinor = 1
+	FormatMinor = 4
 	// ChecksumCRC32C is the checksumAlgo code of CRC32C, the only one defined
 	// (§5.1). It covers pages, checkpoint stamps and the WAL.
 	ChecksumCRC32C = 0
@@ -223,7 +223,7 @@ func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	page[fhKeyCodecLen] = byte(copy(page[fhKeyCodec:], h.Codecs.Key))          //nolint:gosec // G115: at most MaxCodecNameBytes, checked above
 	page[fhWeightCodecLen] = byte(copy(page[fhWeightCodec:], h.Codecs.Weight)) //nolint:gosec // G115: as above
 	page[fhChecksumAlgo] = ChecksumCRC32C
-	SetCRC(page, 0, h.Kind)
+	SetCRC(page, 0, h.Kind, 0)
 	return nil
 }
 
@@ -243,7 +243,7 @@ func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 	if isDevelopmentHeader(page, k) {
 		return FileHeader{}, &FormatError{File: k, Reason: "created by a development build before format 2.0", development: true}
 	}
-	empty, err := VerifyCRC(page, 0, k)
+	empty, err := VerifyCRC(page, 0, k, 0)
 	if err != nil {
 		return FileHeader{}, err
 	}

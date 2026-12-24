@@ -99,6 +99,13 @@ type Options[N comparable, W any] struct {
 	// undo.DefaultMaxTxUndoBytes (2 GiB) or a quarter of a smaller
 	// UndoSpaceLimit; at most UndoSpaceLimit.
 	MaxTxUndoBytes int64
+	// AssertNotCopied states that nobody has copied or restored the directory of the store
+	// since the store last ran. The first open of a copy reads every page before it uses
+	// one, because the files may have been copied while the store was open. On a file
+	// system that gives no stable inode or birth time, every open looks like that one
+	// (docs/persistence.md); this option skips the reading. A false statement can give
+	// wrong answers without an error.
+	AssertNotCopied bool
 	// UndoSpaceLimit bounds the live undo space in bytes: 0 selects
 	// undo.DefaultUndoSpaceLimit (8 GiB); at least one page.
 	UndoSpaceLimit int64

@@ -124,6 +124,13 @@ type Options struct {
 	// selects undo.DefaultUndoSpaceLimit (8 GiB); at least one page and at
 	// least MaxTxUndoBytes.
 	UndoSpaceLimit int64
+	// AssertNotCopied states that nobody has copied or restored the directory of the store
+	// since the store last ran. The first open of a copy reads every page before it uses
+	// one, because the files may have been copied while the store was open. On a file
+	// system that gives no stable inode or birth time, every open looks like that one
+	// (docs/persistence.md); this option skips the reading. A false statement can give
+	// wrong answers without an error.
+	AssertNotCopied bool
 	// UndoRetentionBytes is the live undo above which the oldest revocable
 	// reader is revoked (mvcc.ErrSnapshotTooOld, task 3429): positive sets
 	// it, zero selects the undo space limit, negative disables revocation.

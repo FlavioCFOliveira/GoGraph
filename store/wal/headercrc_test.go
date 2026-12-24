@@ -29,7 +29,7 @@ func TestHeaderCRCMatchesStdlib(t *testing.T) {
 func TestPutHeaderV2NoAlloc(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() {
 		var h [HeaderSizeV2]byte
-		putHeaderV2(&h, PagedVersion, 64, 4096, 40, 7, 0xdeadbeef)
+		putHeaderV2(&h, CurrentVersion, 64, 4096, 40, 7, 0xdeadbeef)
 		sinkCRC = h[32]
 	}); n != 0 {
 		t.Fatalf("putHeaderV2 on a stack header: %v allocs, want 0", n)

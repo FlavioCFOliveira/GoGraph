@@ -4,6 +4,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // The error classes of the paged engine (sprint 382, docs/storage-format-v1.md
@@ -76,6 +77,19 @@ var (
 	// once one of those transactions ends. It is [paged.ErrNoWriteSlot].
 	ErrNoWriteSlot = paged.ErrNoWriteSlot
 )
+
+// LogDamageError reports that durable bytes of the write-ahead log are damaged or missing,
+// so that acknowledged commits may be lost. The open refuses the store with an
+// [*UncleanPagedError] that wraps it. It is [wal.LogDamageError].
+type LogDamageError = wal.LogDamageError
+
+// MixedFilesError reports files of a store that do not belong together, as after a copy of
+// an open store or a restore of single files. It is [pagefile.MixedFilesError].
+type MixedFilesError = pagefile.MixedFilesError
+
+// SharedFilesError reports a file of a store with a second hard link. It is
+// [pagefile.SharedFilesError].
+type SharedFilesError = pagefile.SharedFilesError
 
 // CodecMismatchError reports that a store was opened with another codec than the one it
 // was created with. It is [pagefile.CodecMismatchError].

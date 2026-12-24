@@ -537,7 +537,10 @@ Paged recovery (`store/recovery/paged.go`), once per open:
 | `store.recovery.paged.applied`        | Counter: op blocks applied.                                      |
 | `store.recovery.paged.skipped`        | Counter: op blocks skipped because the page was already newer.   |
 | `store.recovery.paged.losers`         | Counter: transactions found in flight, queued for rollback.      |
-| `store.recovery.paged.unclean`        | Counter: recoveries whose WAL did not end cleanly.               |
+| `store.recovery.paged.unclean`        | Counter: recoveries whose WAL holds damaged durable bytes.       |
+| `store.recovery.paged.tail_discarded` | Counter: opens that cut an unsynced end off the WAL.             |
+| `store.open.copy_check`               | Counter: opens that took the directory for a copy.               |
+| `store.open.copy_check.pages`         | Counter: pages those opens read before redo.                     |
 
 The `store.recovery.Decode`, `store.recovery.OpenTail`,
 `store.recovery.ScanTail.*` and `store.recovery.openCodec.*` series are emitted

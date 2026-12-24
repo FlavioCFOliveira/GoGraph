@@ -57,7 +57,7 @@ const (
 	countValueBytes = 16
 	// foldCredits is the WAL credit of one COUNT_FOLD record: one leaf block,
 	// image included, bounded by a WRITE record (§14.7).
-	foldCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+	foldCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 )
 
 // ErrInvalidCountsConfig reports a [CountsConfig] that misses a dependency or

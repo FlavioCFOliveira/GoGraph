@@ -24,6 +24,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // keyOff and valOff return the page offsets of the key and the value of
@@ -177,12 +178,20 @@ func structureRows() []corruptRow {
 			apply: func(t *testing.T, _ *testfw.Env, _ *checker, _ *fixture, b *backend) (string, uint64, *Input) {
 				seg := framedSegment(t, b)
 				editWAL(t, b, seg, func(data []byte) []byte {
-					data[32+36+4] ^= 0xFF // a payload byte of the segment's first frame
+					data[32+wal.PagedHeaderSize+4] ^= 0xFF // a payload byte of the segment's first frame
 					return data
 				})
 				return walFile, NoPage, nil
 			}},
-		{name: "wal-segment-truncated-mid-frame", level: LevelChecksum, kind: KindTornTail,
+		// The fixture is closed, so its log ends with the checkpoint that the control file
+		// names: a cut there is damage, and only bytes behind it can be an unsynced tail.
+		{name: "wal-unsynced-tail", level: LevelChecksum, kind: KindTornTail,
+			apply: func(t *testing.T, _ *testfw.Env, _ *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				segs := walSegments(t, b)
+				editWAL(t, b, segs[len(segs)-1], func(data []byte) []byte { return append(data, "GGWA\x06\x00\x00\x00"...) })
+				return walFile, NoPage, nil
+			}},
+		{name: "wal-segment-truncated-mid-frame", level: LevelChecksum, kind: KindWALFrame,
 			apply: func(t *testing.T, _ *testfw.Env, _ *checker, _ *fixture, b *backend) (string, uint64, *Input) {
 				segs := walSegments(t, b)
 				editWAL(t, b, segs[len(segs)-1], func(data []byte) []byte { return data[:len(data)-5] })

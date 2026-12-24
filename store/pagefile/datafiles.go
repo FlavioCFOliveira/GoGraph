@@ -56,7 +56,7 @@ type CreateOptions struct {
 //     meta page) of each; fsync each file; fsync PagesTmpDir;
 //  2. rename PagesTmpDir to [PagesDir]; fsync storeDir.
 //
-// Step 3 — writing wal.control version 3 with the same store id through a
+// Step 3 — writing wal.control version 4 with the same store id through a
 // temporary file, rename and directory fsync — is the creation commit point
 // and belongs to the caller (it owns the WAL control file). Until that rename
 // is durable the store is uncommitted: the open gate (§3.3) discards it with
@@ -104,18 +104,25 @@ func Create(storeDir string, opts CreateOptions) error { //nolint:gocritic // hu
 	if err := fsys.SyncDir(filepath.Dir(filepath.Clean(storeDir))); err != nil {
 		return fmt.Errorf("pagefile: create: sync parent of store directory: %w", err)
 	}
-	buf := make([]byte, 2*PageSize)
-	page0 := (*[PageSize]byte)(buf[:PageSize])
-	page1 := (*[PageSize]byte)(buf[PageSize:])
+	seed := SeedOf(opts.StoreID)
 	for _, k := range FileKinds() {
+		pages := initialPages(k)
+		buf := make([]byte, pages*PageSize)
+		at := func(pageNo uint64) *[PageSize]byte { return (*[PageSize]byte)(buf[pageNo*PageSize:]) }
+		page0 := at(0)
 		hdr := FileHeader{Kind: k, StoreID: opts.StoreID, CreatedUnixNano: created, Weight: opts.Weight, Codecs: opts.Codecs}
 		if err := EncodeFileHeader(hdr, page0); err != nil {
 			return fmt.Errorf("pagefile: create: %w", err)
 		}
-		EncodeStamp(Stamp{Kind: k, StoreID: opts.StoreID, Lineage: opts.Lineage, Seq: 1, FilePages: 2},
+		EncodeStamp(Stamp{Kind: k, StoreID: opts.StoreID, Lineage: opts.Lineage, Seq: 1, FilePages: pages},
 			(*[StampBlockBytes]byte)(page0[StampOffset(1):]))
-		if err := EncodeEmptyMeta(page1, k); err != nil {
+		if err := EncodeEmptyMeta(at(MetaPageNo), k, seed); err != nil {
 			return fmt.Errorf("pagefile: create: %w", err)
+		}
+		for p := uint64(MetaPageNo + 1); p < pages; p++ {
+			if err := encodeInitial(at(p), k, p, seed); err != nil {
+				return fmt.Errorf("pagefile: create: %w", err)
+			}
 		}
 		if err := createFile(fsys, filepath.Join(tmpDir, k.String()), buf); err != nil {
 			return fmt.Errorf("pagefile: create %s: %w", k, err)
@@ -276,6 +283,9 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 			return nil, d.closeAfter(fmt.Errorf("pagefile: open %s: %w", k, err))
 		}
 		d.files[k] = f
+		if err := d.checkLinks(k, filepath.Join(d.dir, k.String())); err != nil {
+			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", err))
+		}
 		if _, err := f.ReadAt(page[:], 0); err != nil {
 			if errors.Is(err, io.EOF) {
 				err = corrupt(k, 0, "file shorter than its header page")

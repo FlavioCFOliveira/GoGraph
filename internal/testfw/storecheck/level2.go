@@ -120,7 +120,7 @@ func (c *checker) checkMeta() error {
 		if err := c.readPage(k, pagefile.MetaPageNo, &c.scratch); err != nil {
 			return err
 		}
-		m, err := pagefile.DecodeMeta(&c.scratch, k)
+		m, err := pagefile.DecodeMeta(&c.scratch, k, c.seed())
 		if err != nil {
 			c.addPage(KindMeta, k, pagefile.MetaPageNo, -1, "%v", err)
 			continue
@@ -129,6 +129,12 @@ func (c *checker) checkMeta() error {
 		for i := usedMetaSlots[k]; i < pagefile.MetaSlots; i++ {
 			if k == pagefile.FileKindIndex && isAnchorSlot(i) {
 				continue // bulk-load anchors: checkAnchors
+			}
+			if k.HasSpaceMap() && i == pagefile.MetaSlotMapGroups {
+				if n := (c.pages[k] + pagefile.SpaceMapGroupPages - 1) / pagefile.SpaceMapGroupPages; m.Slots[i] < 1 || m.Slots[i] > n {
+					c.addPage(KindMeta, k, pagefile.MetaPageNo, int64(64+8*i), "%d space-map groups, want 1 to %d", m.Slots[i], n)
+				}
+				continue
 			}
 			if m.Slots[i] != 0 {
 				c.addPage(KindMeta, k, pagefile.MetaPageNo, int64(64+8*i), "unused meta slot %d holds %d", i, m.Slots[i])
