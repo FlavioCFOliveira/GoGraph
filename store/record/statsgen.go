@@ -481,10 +481,12 @@ func (l *statsPutLog) LogLeaf(c pagecache.PageChange) error {
 	if err != nil {
 		return err
 	}
+	logged := false
+	defer me.done(&logged)
 	l.changes = [2]pagecache.PageChange{c, mc}
 	rec := pagecache.PageRecord{Type: wal.RecSys, Main: l.main, Changes: l.changes[:]}
 	_, err = l.env.logger.LogWith(l.credits, &l.buf, &rec)
-	me.done(err)
+	logged = err == nil
 	l.changes = [2]pagecache.PageChange{}
 	return err
 }
@@ -555,8 +557,10 @@ func (s *StatsStore) writeChainPage(ctx context.Context, sc *chainScratch, meta 
 	if err != nil {
 		return err
 	}
+	logged := false
+	defer me.done(&logged)
 	err = s.writeChainPageLocked(ctx, sc, cr, a, f, metaChange, owner, next, total, payload)
-	me.done(err)
+	logged = err == nil
 	return err
 }
 

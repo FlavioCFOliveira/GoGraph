@@ -100,6 +100,7 @@ func (r *redoer) install(ctx context.Context, k pagefile.FileKind, pageNo, pos, 
 	if err != nil {
 		return fmt.Errorf("recovery: redo record at %d: bind %s page %d: %w", pos, k, pageNo, err)
 	}
+	defer r.frames.ExclusiveRelease(f)
 	return r.finish(f, k, pageNo, pos, lsn)
 }
 
@@ -112,9 +113,9 @@ func (r *redoer) applyBlock(ctx context.Context, k pagefile.FileKind, b wal.Bloc
 	if err != nil {
 		return fmt.Errorf("recovery: redo record at %d: fault %s page %d: %w", pos, k, b.PageNo, err)
 	}
+	defer r.frames.ExclusiveRelease(f)
 	r.arena.CopyWords(f, 0, r.words[:])
 	if r.words[0] >= lsn {
-		r.frames.ExclusiveRelease(f)
 		r.stats.Skipped++
 		return nil
 	}
@@ -123,11 +124,9 @@ func (r *redoer) applyBlock(ctx context.Context, k pagefile.FileKind, b wal.Bloc
 	}
 	width := fixedEntryWidth(&r.page)
 	if err := wal.ValidateOps(b.Ops, width); err != nil {
-		r.frames.ExclusiveRelease(f)
 		return pagedCorrupt(pos, fmt.Sprintf("ops of %s page %d", k, b.PageNo), err)
 	}
 	if err := applyOps(k, b.PageNo, &r.page, b.Ops, width); err != nil {
-		r.frames.ExclusiveRelease(f)
 		return pagedCorrupt(pos, fmt.Sprintf("ops of %s page %d", k, b.PageNo), err)
 	}
 	if err := r.finish(f, k, b.PageNo, pos, lsn); err != nil {
@@ -138,7 +137,7 @@ func (r *redoer) applyBlock(ctx context.Context, k pagefile.FileKind, b wal.Bloc
 }
 
 // finish sets the record's LSN on r.page, validates its header, and stores it
-// into frame f, which the caller holds exclusively; it releases f.
+// into frame f, which the caller holds exclusively.
 func (r *redoer) finish(f uint32, k pagefile.FileKind, pageNo, pos, lsn uint64) error {
 	binary.LittleEndian.PutUint64(r.page[0:], lsn)
 	for i := range r.words {
@@ -146,12 +145,10 @@ func (r *redoer) finish(f uint32, k pagefile.FileKind, pageNo, pos, lsn uint64) 
 	}
 	h := pagefile.HeaderFromWords([4]uint64{r.words[0], r.words[1], r.words[2], r.words[3]})
 	if err := h.Validate(k, pageNo); err != nil {
-		r.frames.ExclusiveRelease(f)
 		return pagedCorrupt(pos, fmt.Sprintf("%s page %d after redo", k, pageNo), err)
 	}
 	r.frames.MarkDirty(f, pos)
 	r.arena.StoreWords(f, 0, r.words[:])
-	r.frames.ExclusiveRelease(f)
 	return nil
 }
 

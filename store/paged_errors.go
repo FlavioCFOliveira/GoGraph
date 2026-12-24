@@ -64,6 +64,17 @@ var (
 	// ErrDegraded is wrapped by the error of [Opened.Health] while the store
 	// serves but a background service keeps failing. It is [paged.ErrDegraded].
 	ErrDegraded = paged.ErrDegraded
+	// ErrWritesRefused is wrapped by the error of [Opened.Health] while the store
+	// serves reads and refuses new write transactions, because one of its bounds is
+	// used up. It is [paged.ErrWritesRefused].
+	ErrWritesRefused = paged.ErrWritesRefused
+
+	// ErrNoWriteSlot reports a write transaction refused because every slot of the
+	// write admission was held and no write transaction ended for
+	// [paged.DefaultAdmissionWait]. Nothing was written. It is transient
+	// (Neo.TransientError.Transaction.MaximumTransactionLimitReached); a retry succeeds
+	// once one of those transactions ends. It is [paged.ErrNoWriteSlot].
+	ErrNoWriteSlot = paged.ErrNoWriteSlot
 )
 
 // CodecMismatchError reports that a store was opened with another codec than the one it

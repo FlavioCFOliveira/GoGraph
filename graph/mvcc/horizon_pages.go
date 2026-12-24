@@ -21,7 +21,7 @@ package mvcc
 // to another reader's — or finds every word in the span full. A graph read by
 // one goroutine at a time therefore allocates no page; a graph under
 // concurrent readers widens within a few contended claims to the full spread
-// the fixed array had, and the capacity is unchanged at [HorizonCapacity].
+// the fixed array had. Readers past [HorizonCapacity] go to horizon_overflow.go.
 //
 // # Why two inline words and not one
 //
@@ -74,6 +74,9 @@ func (h *Horizon) pageIfPresent(w int) *horizonPage {
 // slotAt returns slot's state. The caller holds the slot, or read its
 // occupancy bit as set, so its page exists.
 func (h *Horizon) slotAt(slot int) *horizonSlot {
+	if slot >= horizonSlots {
+		return h.overflowSlot(slot)
+	}
 	return &h.pageIfPresent(slot >> 6)[slot&63]
 }
 
@@ -81,6 +84,9 @@ func (h *Horizon) slotAt(slot int) *horizonSlot {
 // hold: it returns nil when the slot's page was never allocated, which means
 // the slot was never claimed and so reads as free.
 func (h *Horizon) slotIfPresent(slot int) *horizonSlot {
+	if slot >= horizonSlots {
+		return h.overflowSlot(slot)
+	}
 	p := h.pageIfPresent(slot >> 6)
 	if p == nil {
 		return nil

@@ -19,6 +19,7 @@ package mvcc
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ErrInvalidStamp reports a record stamp that names a transaction id the
@@ -52,9 +53,9 @@ type Snapshot struct {
 
 // WithSlot returns s bound to the reader registered in horizon slot slot, so a
 // read path can tell, when a check fails, whether that reader was revoked
-// ([Horizon.SnapshotRevoked]). A slot outside the horizon returns s unbound.
+// ([Horizon.SnapshotRevoked]). A number that is no slot returns s unbound.
 func (s Snapshot) WithSlot(slot int) Snapshot {
-	if slot < 0 || slot >= horizonSlots {
+	if slot < 0 || slot >= math.MaxUint32 {
 		s.slot = 0
 		return s
 	}

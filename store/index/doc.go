@@ -82,7 +82,10 @@
 // head down to the purged version and removes only entries none of them
 // justifies. So either purge's walk sees the writer's version, or the
 // writer's add runs after the removal and re-creates the entry: no live
-// version is ever left without its entries. The stripe index follows the
+// version is ever left without its entries. Purge does not read a version again
+// that an earlier walk read: it keeps which entries the committed versions hold,
+// and reads the ones written since and those of a writer in flight. history.go
+// states the condition for a removal and proves it. The stripe index follows the
 // token bitset (64 ids) and the per-stream id extents, so concurrent writers
 // of distinct extents rarely share a stripe.
 //

@@ -427,12 +427,14 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | `undo.purge.failing` | gauge | 1 while purge has stopped or repeats a pass that fails, else 0. Set each time the metrics publisher runs. |
 | `undo.purge.retries` | counter | Purge passes that ended in a transient error (a failed page read, a full disk, no free page frame or memory) and are repeated, 10 ms to 1 s later. |
 | `store.record.reclaim.retries` / `.failures` | counter | Passes of the page reclaimer (`store/record/reclaim.go`) that ended in a transient error and are repeated / errors that stopped it. |
-| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget and purge was behind its horizon. |
+| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget, or half of the commit-status entries were in use, and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
 | `undo.purge.failures` | counter | Errors that stopped purge, and with it the store. |
 | `undo.purge.history` | gauge | Streams whose head transaction has ended and is not yet purged, once per pass. |
 | `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. |
+| `undo.purge.held_seconds` | gauge | For how long the oldest snapshot has kept purge from history it would free, 0 when none does. Counted from the purge pass that first met it. Set each time the metrics publisher runs. |
+| `undo.purge.held_commits` | gauge | Commits after that snapshot. |
 | `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |
 | `undo.retention.held_by_plain_reader_passes` / `.suspended_passes` | counter | Retention passes held by a plain reader / suspended. |
 | `undo.purge.panics` | counter | A metrics-backend panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
@@ -510,7 +512,8 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.admission.in_use` | gauge | Admission slots held. |
 | `paged.admission.waiting` | gauge | Writers queued for a slot. |
 | `paged.admission.blocked` | counter | Acquisitions that had to queue, counted when they queue. |
-| `paged.admission.wait` | latency | Time a queued acquisition waited, admitted or ended by its context. |
+| `paged.admission.wait` | latency | Time a queued acquisition waited, admitted, refused or ended by its context. |
+| `paged.admission.refused` | counter | Writers refused with `paged.ErrNoWriteSlot`: every slot was held and none given back for `paged.DefaultAdmissionWait`. |
 | `paged.inmemory.abandoned.removed` | counter | Source: `graph/lpg/paged/memdir.go`. Directories of killed processes that the creation of an in-memory graph removed. |
 | `paged.inmemory.abandoned.errors` | counter | Failures to lock, list or remove an in-memory directory. The creation of the graph continues. |
 | `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
@@ -811,6 +814,9 @@ built once.
 | `lpg.mvcc.aborts` | gauge | Transactions refused publication. |
 | `lpg.mvcc.conflicts.total` | gauge | Cumulative conflicts, sampled with the commit count so the two can be divided without racing two scrapes. |
 | `lpg.mvcc.conflicts.total.store.<store>` | gauge | Cumulative conflicts per store. |
+| `lpg.mvcc.rings.entries` | gauge | Commit-status entries in use: write transactions in flight, and ended ones that are not purged. Source: `store/undo/purge.go`, set each time the metrics publisher runs. |
+| `lpg.mvcc.rings.capacity` | gauge | Entries of the streams that writers use: 256 for each. When none is free for a new transaction, writers are refused with `mvcc.ErrNoUndoStream`. |
+| `lpg.mvcc.snapshots.active` | gauge | Open snapshots: readers, and transactions of either kind. |
 | `lpg.mvcc.conflict_rate` | gauge | `conflicts / (commits + aborts)`. |
 | `lpg.mvcc.commit_waits` | counter | Writers that queued behind an in-flight writer of the same object. |
 | `lpg.mvcc.commit_wait_timeouts` / `.commit_wait_cancels` | counter | Those waits that ended at the wait budget (`mvcc.DefaultWaitBudget`) / by the caller's context. |

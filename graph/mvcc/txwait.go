@@ -438,8 +438,34 @@ func (t *WaitTable) wait(ctx context.Context, status *CommitStatus, head uint64,
 	}
 	sh.m[key] = q
 	sh.mu.Unlock()
-	metrics.IncCounter("lpg.mvcc.commit_waits", 1)
 	return t.park(ctx, w, deadline)
+}
+
+// abandon withdraws w, which its goroutine no longer waits on: a panic of the
+// context or of the metrics backend. A hand-off that chose w already is passed
+// on, so that no waiter behind it is stranded (rmp #3969).
+func (t *WaitTable) abandon(w *txWaiter) {
+	if w.state.CompareAndSwap(waiterWaiting, waiterAbandoned) {
+		return
+	}
+	<-w.ch
+	t.HandoffDone()
+	t.HandOff(w.inherit)
+}
+
+// parkDone counts the wait of the queued w and returns ctx's Done channel. Both
+// calls run code of the host: a panic of either abandons w and goes on.
+func (t *WaitTable) parkDone(ctx context.Context, w *txWaiter) <-chan struct{} {
+	returned := false
+	defer func() {
+		if !returned {
+			t.abandon(w)
+		}
+	}()
+	metrics.IncCounter("lpg.mvcc.commit_waits", 1)
+	done := ctx.Done()
+	returned = true
+	return done
 }
 
 // park waits for w's wake, deadline or ctx (see [WaitTable.Wait]).
@@ -450,12 +476,13 @@ func (t *WaitTable) park(ctx context.Context, w *txWaiter, deadline time.Time) (
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+	done := t.parkDone(ctx, w)
 	cancelled := false
 	select {
 	case <-w.ch:
 		return w.inherit, true, true, nil
 	case <-timer.C:
-	case <-ctx.Done():
+	case <-done:
 		cancelled = true
 	}
 	if w.state.CompareAndSwap(waiterWaiting, waiterAbandoned) {

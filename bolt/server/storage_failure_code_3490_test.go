@@ -79,6 +79,7 @@ func TestFailureCode_PagedStorageErrors_3490(t *testing.T) {
 		{name: "ENOSPC classified as disk full", err: pagefile.WrapDiskFull(enospc), code: codeResourceExhaustion, transient: true},
 		{name: "ErrUndoSpace", err: undo.ErrUndoSpace, code: codeResourceExhaustion, transient: true},
 		{name: "mvcc.ErrNoUndoStream", err: mvcc.ErrNoUndoStream, code: codeResourceExhaustion, transient: true},
+		{name: "ErrNoWriteSlot", err: store.ErrNoWriteSlot, code: txQuotaRefusalCode, transient: true},
 		// Transaction undo above its own bound: a client error, not retried
 		// (sprint 382 DECISION 560).
 		{name: "undo.ErrTxUndoLimit", err: undo.ErrTxUndoLimit, code: codeTxOutOfMemory, forwarded: true},

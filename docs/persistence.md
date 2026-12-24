@@ -215,7 +215,9 @@ To remove them by hand, stop every program that uses GoGraph with this temporary
 
 ### 5.2 Admission
 
-Every write transaction holds a slot of the store's admission gate (`graph/lpg/paged/admission.go`, D613, D617, D618): `Update` before its transaction is taken; an explicit transaction from its first write. Read-only explicit transactions take none. Limit: min(undo streams, max(1, shared budget / 16 / per-writer estimate)); the undo stream count when the store has no memory budget. A writer past the limit waits in arrival order until a slot frees or its context ends; saturation is never an error.
+Every write transaction holds a slot of the store's admission gate (`graph/lpg/paged/admission.go`, D613, D617, D618): `Update` before its transaction is taken; an explicit transaction from its first write (through Cypher, from its first writing statement, before the statement takes the schema gate). Read-only explicit transactions take none. Limit: min(undo streams, max(1, shared budget / 16 / per-writer estimate)); the undo stream count when the store has no memory budget. A writer past the limit waits in arrival order until a slot frees or its context ends. Saturation is backpressure for as long as write transactions end. Once none has ended for `paged.DefaultAdmissionWait` (5 s), because idle explicit transactions hold every slot, the waiting writers fail with `store.ErrNoWriteSlot`: nothing was written, an explicit transaction whose first write was refused can go on, and a retry succeeds once one of the others ends.
+
+Lock order: admission slot first, then the Cypher schema gate. No statement waits for a slot while it holds the gate, and a DDL statement runs no storage transaction while it holds the gate exclusively, so writers, explicit transactions and `DROP INDEX` cannot wait for each other in a cycle (rmp #4011).
 
 ### 5.3 Conflicts and waits
 
@@ -237,7 +239,12 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 
 ### 5.5 Undo space and retention
 
-Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. A failed page read, a full disk or a lack of memory does not stop purge: it repeats the pass, 10 ms to 1 s later, and `undo.ErrUndoSpace` names the cause meanwhile. An error that cannot pass stops the store. Below the limit, while live undo exceeds `UndoRetentionBytes` and purge has not yet freed all that no snapshot needs, a new first write waits the same bounded time for purge and then proceeds; it does not wait for history a reader holds. A reader is revoked only after a purge pass that left nothing else to free. Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6).
+Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. A failed page read, a full disk or a lack of memory does not stop purge: it repeats the pass, 10 ms to 1 s later, and `undo.ErrUndoSpace` names the cause meanwhile. An error that cannot pass stops the store. Below the limit, while live undo exceeds `UndoRetentionBytes` and purge has not yet freed all that no snapshot needs, a new first write waits the same bounded time for purge and then proceeds; it does not wait for history a reader holds. A reader is revoked only after a purge pass that left nothing else to free.
+
+**The number of transactions is bounded too.** Each write transaction, committed or rolled back, keeps an entry in the commit-status rings from its first write until purge has passed it: 256 for each undo stream, so 65,536 with the default 256 streams. Purge passes an entry once no snapshot is older than the transaction. While half of the entries are in use and purge is behind, a new first write waits for purge, as above. At three quarters the oldest revocable reader is revoked (not when `UndoRetentionBytes` is negative). When no stream has a free entry, a first write waits for as long as purge goes on freeing entries, and fails with `mvcc.ErrNoUndoStream` once it has freed none for 2 s (`mvcc.DefaultStreamAcquireWait`): a snapshot that cannot be revoked holds them, or purge fails. Small transactions reach this bound long before `UndoSpaceLimit`: with one writer, 65,536 commits take less than a second. The number of open snapshots has no such bound; each one is tracked.
+
+**What is never revoked:** an explicit transaction, read-only or not, and a snapshot whose reader did not opt in (`lpg.Graph.BeginRead`, `View`). One that stays open stops every write in the end. `Health` reports the state (§12), and the gauges `lpg.mvcc.rings.entries` and `undo.purge.held_seconds` show it coming.
+Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6). Its cost for a record that many transactions write grows with their number, not with the length of the version chain: the pointers of a chain once walked are kept, up to 1 MiB for each of the two purgers that walk it.
 
 ## 6. Durability
 
@@ -284,7 +291,8 @@ On Windows, and in a build with `-race`, the memory goes with the address space.
 | `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. The errors of the cursors of `Kernel()` match it too |
 | `store.ErrLegacyFormat`, `store.ErrUncommittedStore`, `store.ErrUncleanRecovery` | refused opens (§3) |
 | `paged.ErrTxTooLarge`, `txn.ErrTransactionTooLarge`, `undo.ErrTxUndoLimit` | transaction above a size bound (§5.4, §5.5) |
-| `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` | undo space or undo streams exhausted; transient |
+| `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` | undo space, or the entries of the commit-status rings, used up (§5.5); transient: a retry succeeds once the snapshots that hold them end. The text says for how long the oldest one has held purge back |
+| `store.ErrNoWriteSlot` | every write slot is held by a transaction that stays open (§5.2); transient |
 | `mvcc.ErrSerializationConflict`, `mvcc.ErrWaitBudgetExceeded` | write-write conflict (§5.3) |
 | `mvcc.ErrSnapshotTooOld` | a reader revoked by undo retention (§5.5) |
 
@@ -415,6 +423,8 @@ func state(opened *store.Opened[string, float64]) string {
 		return "closed"
 	case errors.Is(err, store.ErrStoreUnavailable):
 		return fmt.Sprintf("stopped, close and reopen the store: %v", err)
+	case errors.Is(err, store.ErrWritesRefused):
+		return fmt.Sprintf("serves reads only: %v", err)
 	case errors.Is(err, store.ErrDegraded):
 		return fmt.Sprintf("degraded: %v", err)
 	default:
@@ -427,12 +437,13 @@ func state(opened *store.Opened[string, float64]) string {
 |---|---|
 | nil | the store and its background services work |
 | an error that wraps `store.ErrDegraded` | the store serves, but purge, the page reclaimer or the last checkpoint failed and is tried again; the error names the service and the cause |
+| an error that wraps `store.ErrWritesRefused` | the store serves reads and refuses new write transactions, because a bound is used up: undo space, the commit-status rings (§5.5) or the slots of the write admission (§5.2). The error names the bound and says for how long the oldest snapshot has held purge back. It ends by itself once the snapshots or transactions that hold the bound end. It can come together with `store.ErrDegraded` |
 | an error that wraps `store.ErrStoreUnavailable` | the store has stopped |
 | an error that wraps `lpg.ErrClosed` | the store was closed; after a stop it wraps both errors, so test this one first |
 
 **Do not take a statement that succeeds as proof that the store runs.** After a failed WAL fsync, reading Cypher statements still answer from the committed data; after a failed data-page write they fail when they reach the store. `RETURN 1` reads nothing and succeeds on a stopped store. On a closed store every statement fails with `lpg.ErrClosed`.
 
-`Health` returns nil while an open transaction holds back purge and the undo space is used up: reads work and every write fails with `undo.ErrUndoSpace` (§5.5). One client that opens a transaction and goes silent is enough ([`bolt.md`](bolt.md#abandoned-transactions)). Watch the errors of the application's writes, and the gauge `undo.space.live_bytes` against `UndoSpaceLimit` ([`metrics.md`](metrics.md)). A check over Bolt: [`bolt.md`](bolt.md#health-check).
+**One transaction that stays open can stop every write.** It holds back purge until the undo space or the commit-status rings are used up; then reads work, and every write fails with `undo.ErrUndoSpace` or `mvcc.ErrNoUndoStream` (§5.5). One client that opens a transaction and goes silent is enough ([`bolt.md`](bolt.md#abandoned-transactions)). `Health` then returns `store.ErrWritesRefused`. To see it before it happens, watch the gauge `undo.purge.held_seconds`, and `lpg.mvcc.rings.entries` against `lpg.mvcc.rings.capacity` and `undo.space.live_bytes` against `UndoSpaceLimit` ([`metrics.md`](metrics.md)). A check over Bolt: [`bolt.md`](bolt.md#health-check).
 
 **Use the readers of `lpg.Graph` that return an error.** The others (`NodeLabels`, `HasNodeLabel`, `GetNodeProperty`, `NodeProperties`, `EdgeProperties`, `GetEdgeProperty` and their `ByID`, `AsOf` and `ReadView` forms) have no error result: on a stopped or closed store they answer as if the node had no label and no property.
 

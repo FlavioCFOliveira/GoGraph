@@ -30,17 +30,18 @@ package cypher
 //
 // No lock is held for the transaction's lifetime (rmp #2305, rmp #2306). What an
 // open transaction holds is its storage transaction: its snapshot, its
-// unpublished writes and, from its first write, one slot of the store's write
-// admission (docs/persistence.md §5.2), which bounds concurrent writers and makes
-// a writer past the bound wait rather than fail. Each statement takes the
-// engine's schema gate ([Engine.schemaGate]) weakly for its own duration and
-// releases it before returning, so between statements — across every client
-// round-trip — no lock is held.
+// unpublished writes and, from its first writing statement, one slot of the store's
+// write admission (docs/persistence.md §5.2), which bounds concurrent writers and makes
+// a writer past the bound wait, and fail only when no write transaction ends. Each
+// statement takes the engine's schema gate ([Engine.schemaGate]) weakly for its own
+// duration, after the admission slot, and releases it before returning, so between
+// statements — across every client round-trip — no lock is held.
 //
-// An ABANDONED transaction therefore blocks no reader and no writer of other
-// objects. It costs memory and capacity: the undo its snapshot needs cannot be
-// purged, it keeps its admission slot, and a writer that collides with one of its
-// uncommitted writes is refused. [server.Options.MaxTxIdleTime] reclaims it.
+// An ABANDONED transaction therefore blocks no reader, and at first no writer of other
+// objects; a writer that collides with one of its uncommitted writes is refused. But
+// the history its snapshot needs cannot be purged and it keeps its admission slot, so
+// one that stays open stops every write in the end (docs/persistence.md §5.5, §12).
+// [server.Options.MaxTxIdleTime] reclaims it.
 //
 // Schema changes take the same gate strongly ([Engine.lockSchemaForDDL]) for the
 // engine's catalogue change only. The store creates and validates the index or

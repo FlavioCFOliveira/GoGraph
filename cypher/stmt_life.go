@@ -19,6 +19,7 @@ package cypher
 
 import (
 	"context"
+	"io"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -128,4 +129,39 @@ func (l *stmtLife) release() {
 func (l *stmtLife) closeTree() {
 	defer func() { _ = recover() }()
 	_ = l.rs.Close() // the tree's error, if any, is already on the ResultSet
+}
+
+// runMaterialised runs the operator tree op and returns its Result, drained. A
+// panic below it — a function of the host, an operator — leaves here with the
+// tree closed and what the Result charged engine-wide returned, so nothing of the
+// statement stays open when the caller ends its snapshot or its transaction
+// (rmp #4016). The caller recovers the panic. fresh is nil for a reading statement
+// and mem for one that is not accounted.
+func (e *Engine) runMaterialised(ctx context.Context, op exec.Operator, cols []string, maxRows, maxBytes int64, mem *memtrack.Stmt, fresh *freshReader) *Result {
+	if e.treeForTest != nil {
+		op = e.treeForTest(op)
+	}
+	rs := exec.Run(ctx, op, cols)
+	var open io.Closer = rs
+	ended := false
+	defer func() { closeUnlessEnded(open, &ended) }()
+	r := newResultWithLimit(rs, cols, maxRows, maxBytes)
+	open = r // closes the tree too
+	r.globalMem = e.globalMem
+	r.mem.Bind(mem)
+	r.materializeFresh(fresh)
+	ended = true
+	return r
+}
+
+// closeUnlessEnded, deferred, closes c unless its use ended as it should. It serves
+// a call that may be left by a panic: a second panic, by Close, is dropped, so that
+// it does not hide the first. The error of Close is dropped too, because the failure
+// that ended the use is the one reported.
+func closeUnlessEnded(c io.Closer, ended *bool) {
+	if *ended {
+		return
+	}
+	defer func() { _ = recover() }()
+	_ = c.Close()
 }

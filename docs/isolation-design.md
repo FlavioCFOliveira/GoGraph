@@ -296,9 +296,10 @@ otherwise the commit is refused with a serialization conflict.
   detection.
 - **Admission.** Write transactions are bounded by `paged.Graph.admit`
   (`admission.go`); an explicit transaction takes its slot at its first write
-  (`Tx.ensureWriter`, decision D618). Stream acquisition
-  (`CommitStatus.Begin`) waits FIFO, bounded, then returns
-  `ErrNoUndoStream`.
+  (`Tx.ensureWriter`, decision D618). A writer waits FIFO for as long as slots
+  are given back, then gets `ErrNoWriteSlot`. Stream acquisition
+  (`CommitStatus.Begin`) waits FIFO for as long as purge frees entries, then
+  returns `ErrNoUndoStream`.
 
 ### 7.6 Statement-level snapshot (D574)
 

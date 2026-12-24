@@ -290,7 +290,23 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 // holder may then be stale; a latched root that no longer conforms or lost its
 // ROOT flag restarts the descent when the holder names another root now, and
 // is corruption only when the holder still names it ([Tree.staleRoot]).
+//
+// A caller releases the path after an error too. A panic of ctx releases it
+// here.
 func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
+	returned := false
+	defer func() {
+		if !returned {
+			t.env.releasePath(p)
+		}
+	}()
+	err := t.descendPath(ctx, key, toLevel, mode, p, failed)
+	returned = true
+	return err
+}
+
+// descendPath is the walk of [Tree.descend].
+func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
 	e := t.env
 	p.depth = 0
 	if err := t.openRoot(ctx, mode, p, failed); err != nil {

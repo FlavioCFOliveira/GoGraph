@@ -162,15 +162,15 @@ func (l *CLRLogger) LogChanges(changes []pagecache.PageChange) error {
 	s := l.s
 	l.main = wal.AppendCLRMain(l.main[:0], uint64(l.undoNxt))
 	l.prec = pagecache.PageRecord{Main: l.main, Changes: changes, TxID: l.txid, Type: wal.RecCLR}
-	s.att.LockTx(l.txid)
-	_, err := s.logger.LogWith(&l.credits, &l.log, &l.prec)
-	if err == nil {
-		err = s.att.SetLocked(wal.ATTEntry{
+	err := s.underATT(l.txid, func() error {
+		if _, err := s.logger.LogWith(&l.credits, &l.log, &l.prec); err != nil {
+			return err
+		}
+		return s.att.SetLocked(wal.ATTEntry{
 			TxID: l.txid, TxHdrPtr: uint64(l.txHdr), LastUndoPtr: uint64(l.tx.last),
 			UndoNxtPtr: uint64(l.undoNxt), State: wal.ATTAborting,
 		})
-	}
-	s.att.UnlockTx(l.txid)
+	})
 	l.prec = pagecache.PageRecord{}
 	if err != nil {
 		return s.fail(fmt.Errorf("log CLR of %#x: %w", l.txid, err))

@@ -85,11 +85,14 @@ and are freed by purge once no reader needs them.
 | `PurgeMaxTxs` | 256 (`undo.DefaultPurgeMaxTxs`) | Transactions purged per pass. |
 | `PurgeMaxRecords` | 16 384 (`undo.DefaultPurgeMaxRecords`) | Undo records visited per pass. |
 
-Open transactions hold undo. An explicit one, read-only or not, holds it until it
-ends, also when its client is silent; at `UndoSpaceLimit` every write fails while it
-stays open. A reading autocommit statement is revoked instead. If
-`undo.space.live_bytes` approaches `UndoRetentionBytes`, end or shorten the open
-transactions, or raise the limits.
+Open transactions hold undo, and the commit-status entry of every later write
+transaction: 256 for each of `Streams`. An explicit one, read-only or not, holds both until it
+ends, also when its client is silent; at `UndoSpaceLimit`, or when the entries are used
+up, every write fails while it stays open. A reading autocommit statement is revoked
+instead. If `undo.space.live_bytes` approaches `UndoRetentionBytes`, or
+`lpg.mvcc.rings.entries` approaches `lpg.mvcc.rings.capacity`, end or shorten the open
+transactions, or raise the limits. Details:
+[persistence.md §5.5](persistence.md#55-undo-space-and-retention).
 
 ## Concurrent writers
 
@@ -97,7 +100,9 @@ transactions, or raise the limits.
 simultaneously writing transactions. With a finite memory budget, write
 admission also limits them to max(1, shared remainder / 16 / 256 KiB). Writers
 past the limit wait in arrival order, bounded by their context; saturation is
-backpressure, not an error (`paged.admission.*` metrics).
+backpressure while write transactions end. Once none has ended for 5 s, because idle
+transactions hold every slot, the waiting writers fail with `store.ErrNoWriteSlot`
+(`paged.admission.*` metrics).
 
 ## Statement memory (Cypher)
 
@@ -156,8 +161,11 @@ the installed metrics backend ([backend integration](metrics.md#backend-integrat
 | `memtrack.budget.refused{consumer}` | counter | Any increase: reservations refused. |
 | `paged.admission.capacity`, `.in_use`, `.waiting` | gauge | `waiting` > 0 persistently: writers queued. |
 | `paged.admission.blocked`, `paged.admission.wait` | counter, latency | Admission delay. |
+| `paged.admission.refused` | counter | Any increase: idle transactions hold every write slot. |
 | `undo.space.live_bytes` | gauge | Approaching `UndoRetentionBytes` or `UndoSpaceLimit`. |
 | `undo.purge.lag_ts`, `undo.purge.history` | gauge | Growth: purge held back by old readers. |
+| `undo.purge.held_seconds`, `undo.purge.held_commits` | gauge | Growth: one old snapshot holds purge back. |
+| `lpg.mvcc.rings.entries` | gauge | Approaching `lpg.mvcc.rings.capacity`: writes will be refused. |
 | `undo.retention.revocations` | counter | Readers revoked with `ErrSnapshotTooOld`. |
 | `undo.purge.failures` | counter | Any increase. |
 | `store.wal.paged.directFrames` | counter | Frames larger than half the WAL buffer. |

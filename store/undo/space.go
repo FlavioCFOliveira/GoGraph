@@ -56,7 +56,10 @@ import (
 // new first write waits, within the same bound, while the live bytes exceed the
 // retention budget ([Retention]) and purge has not reached its horizon
 // ([Purger.behind]). It never fails for this, and it does not wait for history that a
-// reader holds: no wait frees that.
+// reader holds: no wait frees that. It waits in the same way while the commit-status
+// rings are half full, because one sequential writer of small transactions is already
+// faster than purge, whose passes end at each page latch the writer holds: the rings
+// then filled although no reader was open, and the writer was refused (rmp #3959).
 //
 // The limit is soft by at most one page per stream: a writer admitted below
 // the limit may still link pages until its own MaxTxUndoBytes, but each new
@@ -142,22 +145,27 @@ func (s *Store) admit(ctx context.Context) error {
 
 // spaceErr is the refusal of a write at the undo space limit. While purge keeps failing
 // it says so: waiting does not help then (rmp #3948).
+//
+// Otherwise it says for how long a snapshot has kept purge from the history.
 func (s *Store) spaceErr() error {
+	held := ""
 	if p := s.purger.Load(); p != nil {
+		held = p.heldText()
 		if cause := p.Retrying(); cause != nil {
 			return fmt.Errorf("%w: %d live undo bytes, limit %d; purge keeps failing: %v", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, cause) //nolint:errorlint // the class of this error is ErrUndoSpace alone
 		}
 	}
-	return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit)
+	return fmt.Errorf("%w: %d live undo bytes, limit %d%s", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, held)
 }
 
 // pace makes a new writer wait, no longer than admit does, while the live undo bytes
-// exceed the retention budget and purge has history it may free. It fails only with
+// exceed the retention budget, or the commit-status rings are half full, and purge has
+// history it may free. It fails only with
 // ctx's error. The caller holds no latch; its snapshot holds the horizon at most where
 // it is, which purge can reach.
 func (s *Store) pace(ctx context.Context) error {
 	p := s.purger.Load()
-	if p == nil || p.ret == nil || !p.ret.Over() || !p.behind() {
+	if p == nil || !p.overPace() || !p.behind() {
 		return nil
 	}
 	s.paceWait.Add(1)
@@ -166,7 +174,7 @@ func (s *Store) pace(ctx context.Context) error {
 	// Two passes that ran to their end since the wait began and purged nothing:
 	// what is left waits for something else, such as the next page of a stream.
 	over := func() bool {
-		return !p.ret.Over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
+		return !p.overPace() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
 	}
 	p.Notify()
 	for range admitYields {
@@ -206,7 +214,8 @@ type SpaceStats struct {
 	// waited; AdmitFailures those that gave up with [ErrUndoSpace].
 	AdmitWaits, AdmitFailures uint64
 	// PaceWaits counts new writers below the limit that waited because the live
-	// bytes exceeded the retention budget and purge was behind its horizon.
+	// bytes exceeded the retention budget, or the commit-status rings were half
+	// full, and purge was behind its horizon.
 	PaceWaits uint64
 }
 

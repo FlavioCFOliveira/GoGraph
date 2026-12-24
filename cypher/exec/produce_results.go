@@ -166,7 +166,16 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 		rs.closed = true
 		return rs
 	}
-	if err := plan.Init(ctx); err != nil {
+	initialised := false
+	defer func() {
+		if !initialised { // Init panicked: close what it opened, and keep its panic
+			defer func() { _ = recover() }()
+			_ = plan.Close()
+		}
+	}()
+	err := plan.Init(ctx)
+	initialised = true
+	if err != nil {
 		// A partially-initialised plan may already hold resources: a child
 		// operator whose own Init succeeded (e.g. ParallelScanProject, which
 		// has registered with the governor and spawned workers) must still receive Close,

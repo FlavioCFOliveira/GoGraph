@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/versionpath"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -27,6 +29,9 @@ import (
 // V0's entries, walks those versions (the head, then the before-images of the
 // undo chain until the version whose undo pointer is R), and removes every
 // entry none of them justifies, each in its own PURGE REMOVE record (txid T).
+//
+// The versions between are read once, however many records retire a version below
+// them: history.go keeps what a walk learnt and proves the removal.
 //
 // It runs under the stripe of the entity, before the record purger it wraps
 // (store/record.SlotPurger) clears the slot or cuts the chain below T's
@@ -87,6 +92,11 @@ type Purger struct {
 
 	// Scratch of the purge goroutine.
 	rb      undo.ReadBuffer
+	paths   versionpath.Paths
+	hist    histories
+	g       gathering
+	seed    maphash.Seed
+	hashBuf []byte
 	nb      record.NodeBuffer
 	relb    record.RelBuffer
 	headNB  record.NodeBuffer // the head version, read before V0 is decoded
@@ -102,7 +112,7 @@ type Purger struct {
 	lg      btree.RecordLogger
 	credits wal.Credits
 
-	visited, bits, entries, unreachable, walkLimit atomic.Uint64
+	visited, bits, entries, unreachable, walkLimit, walked atomic.Uint64
 }
 
 // cand is one index entry a retired version justified.
@@ -125,6 +135,10 @@ type PurgerStats struct {
 	// purged version; WalkLimit the records skipped because their chain
 	// exceeded record.MaxSupersedeWalk versions.
 	Visited, Bits, Entries, Unreachable, WalkLimit uint64
+	// Walked counts the undo records read to learn whether the chain reaches the
+	// purged version and which entries the newer versions hold: a few for each purged
+	// version, however long the chain is (rmp #3959, #4018).
+	Walked uint64
 }
 
 // NewPurger returns the index purger of x; next applies the data-record side
@@ -133,14 +147,14 @@ func NewPurger(x *Indexes, next undo.RecordPurger) (*Purger, error) {
 	if x == nil || next == nil {
 		return nil, fmt.Errorf("%w: the index purger needs the indexes and the next record purger", ErrInvalidConfig)
 	}
-	return &Purger{x: x, next: next}, nil
+	return &Purger{x: x, next: next, seed: maphash.MakeSeed()}, nil
 }
 
 // Stats returns the counters of p. It takes no lock.
 func (p *Purger) Stats() PurgerStats {
 	return PurgerStats{
 		Visited: p.visited.Load(), Bits: p.bits.Load(), Entries: p.entries.Load(),
-		Unreachable: p.unreachable.Load(), WalkLimit: p.walkLimit.Load(),
+		Unreachable: p.unreachable.Load(), WalkLimit: p.walkLimit.Load(), Walked: p.walked.Load(),
 	}
 }
 
@@ -193,6 +207,7 @@ var errHeadMoved = errors.New("index: the entity changed under purge")
 // changed under its walk, before anything was removed.
 func (p *Purger) purgeEntityOnce(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, e Entity) error {
 	id := rec.TargetID
+	cat := p.x.cat.Load()
 	p.cands, p.arena = p.cands[:0], p.arena[:0]
 	prev := record.HeaderFromWords(rec.PrevHeader)
 	if err := prev.Validate(); err != nil {
@@ -218,7 +233,7 @@ func (p *Purger) purgeEntityOnce(ctx context.Context, tx undo.PurgeTx, rec *undo
 	if err != nil || len(p.cands) == 0 {
 		return err
 	}
-	reached, err = p.walk(ctx, rec, e, id, head)
+	reached, err = p.walk(ctx, rec, e, id, head, cat)
 	if err != nil || !reached {
 		return err
 	}
@@ -236,7 +251,8 @@ type headVersion struct {
 // reach reads the head of entity id and reports whether its version chain
 // still names rec: the head's undo pointer, or a back-link of the UPDATE
 // records below it (read from the undo log, which holds them while T is
-// unpurged), is rec.Ptr. It decodes no before-image. An unreachable rec — the
+// unpurged), is rec.Ptr. The path of an earlier walk answers with one read
+// (internal/versionpath). It decodes no before-image. An unreachable rec — the
 // slot cleared or the chain cut by an earlier run, an insert or a null pointer
 // reached first, or the walk bound hit — is counted and reported false.
 func (p *Purger) reach(ctx context.Context, rec *undo.Record, e Entity, id uint64) (headVersion, bool, error) {
@@ -257,12 +273,31 @@ func (p *Purger) reach(ctx context.Context, rec *undo.Record, e Entity, id uint6
 		hv.rr, hv.h = rr, rr.Slot.Header
 	}
 	h := hv.h
+	if h.InUse() && h.UndoPtr != rec.Ptr {
+		if at, by, ok := p.paths.Superseder(rec); ok {
+			p.walked.Add(1)
+			u, err := p.x.undo.Read(ctx, at, undo.Expect{Kind: undo.KindUpdate, TargetKind: target, TargetID: id, TxID: by}, &p.rb)
+			if err != nil {
+				return hv, false, err
+			}
+			if u.BackLink() == rec.Ptr {
+				return hv, true, nil
+			}
+		}
+	}
+	// A committed head does not roll back, whatever the form of its stamp.
+	stamp := h.Stamp
+	if st, _ := p.x.status.Resolve(stamp); h.Uncommitted() && st == mvcc.StatusCommitted {
+		stamp = 0
+	}
+	p.paths.Start(stamp)
 	for steps := 0; ; steps++ {
 		switch {
 		case !h.InUse():
 			p.unreachable.Add(1)
 			return hv, false, nil
 		case h.UndoPtr == rec.Ptr:
+			p.paths.Reached(rec)
 			return hv, true, nil
 		case h.Has(record.FlagInserted) || h.UndoPtr.IsNull():
 			p.unreachable.Add(1)
@@ -285,6 +320,8 @@ func (p *Purger) reach(ctx context.Context, rec *undo.Record, e Entity, id uint6
 		if u.Flags&undo.FlagInserted != 0 {
 			return hv, false, corrupt("insert undo record named by a version that is not INSERTED")
 		}
+		p.walked.Add(1)
+		p.paths.Visit(&u)
 		h = record.HeaderFromWords(u.PrevHeader)
 		if err := h.Validate(); err != nil {
 			return hv, false, err
@@ -303,23 +340,37 @@ func (p *Purger) trim() {
 
 // walk justifies the candidates against every version from head, the head of
 // entity id that [Purger.reach] read, down to the version rec's write
-// produced, and reports whether it reached that version.
-func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64, head headVersion) (bool, error) {
-	target := undo.TargetNode
-	if e == EntityRel {
-		target = undo.TargetRel
-	}
-	h := head.h
+// produced, and reports whether it reached that version. A kept history stands
+// for the versions it holds (history.go); cat is the catalogue the candidates
+// were collected under.
+func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64, head headVersion, cat *catalog) (bool, error) {
 	if err := p.justifyHead(ctx, e, id, head); err != nil {
 		return false, err
 	}
+	if !p.anyLive() {
+		// Every candidate is justified: nothing to remove whether or not the walk
+		// reaches the version.
+		return false, nil
+	}
+	k := entityKey{id: id, e: e}
+	hist, at := p.hist.forPurge(k, cat, rec)
+	if hist != nil {
+		p.justifyKept(hist, at)
+		if !p.anyLive() {
+			return false, nil
+		}
+	}
+	if err := p.startGathering(ctx, e, id, head, hist != nil || p.paths.Kept(rec)); err != nil {
+		return false, err
+	}
+	h := head.h
 	for steps := 0; ; steps++ {
 		if !h.InUse() {
 			p.unreachable.Add(1)
 			return false, nil
 		}
-		if h.UndoPtr == rec.Ptr {
-			return true, nil
+		if hist != nil && h.UndoPtr == hist.top().ptr || h.UndoPtr == rec.Ptr {
+			break
 		}
 		if h.Has(record.FlagInserted) || h.UndoPtr.IsNull() {
 			p.unreachable.Add(1)
@@ -329,34 +380,85 @@ func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64
 			p.walkLimit.Add(1)
 			return false, nil
 		}
-		if !p.anyLive() {
-			// Every candidate is justified: nothing to remove whether or not
-			// the walk reaches the version.
+		if !p.g.on && !p.anyLive() {
 			return false, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: target, TargetID: id}
-		if h.Uncommitted() {
-			want.TxID = h.Stamp
-		}
-		u, err := p.x.undo.Read(ctx, h.UndoPtr, want, &p.rb)
-		if err != nil {
-			return false, err
-		}
-		if u.Flags&undo.FlagInserted != 0 {
-			return false, corrupt("insert undo record named by a version that is not INSERTED")
-		}
-		succ := h
-		h = record.HeaderFromWords(u.PrevHeader)
-		if err := h.Validate(); err != nil {
-			return false, err
-		}
-		if err := p.justifyOlder(ctx, e, id, head.h, succ, h, u.Image); err != nil {
+		var err error
+		if h, err = p.older(ctx, e, id, head.h, h); err != nil {
 			return false, err
 		}
 	}
+	p.g.writer(rec)
+	if err := p.keep(k, cat, hist, false); err != nil {
+		return false, err
+	}
+	if hist != nil && hist.at == len(hist.vers)-1 {
+		p.hist.drop(k) // purge has reached the newest version
+	}
+	return true, nil
+}
+
+// startGathering begins the gathering of a walk from head, with the head itself.
+func (p *Purger) startGathering(ctx context.Context, e Entity, id uint64, head headVersion, on bool) error {
+	var inFlight uint64
+	if on {
+		var err error
+		if inFlight, err = p.inFlight(ctx, e, id, head.h); err != nil {
+			return err
+		}
+	}
+	p.g.start(on, inFlight)
+	return p.gatherHead(ctx, e, id, head)
+}
+
+// keep adds what the walk that ended gathered to hist, the history of k, or makes one.
+// It returns errHeadMoved when the registered indexes changed since the examination of
+// the entity began: the versions may have been read under either catalogue.
+func (p *Purger) keep(k entityKey, cat *catalog, hist *history, whole bool) error {
+	if p.x.cat.Load() != cat {
+		p.hist.drop(k)
+		return errHeadMoved
+	}
+	if !p.g.on {
+		if hist != nil {
+			p.hist.drop(k)
+		}
+		return nil
+	}
+	if hist != nil {
+		p.g.drop(hist.top().ptr)
+	}
+	p.hist.add(k, cat, hist, &p.g, whole)
+	return nil
+}
+
+// older reads the version below h in a walk of entity id from the version head,
+// justifies the candidates with it and gathers it, and returns its header.
+func (p *Purger) older(ctx context.Context, e Entity, id uint64, head, h record.Header) (record.Header, error) {
+	if err := ctx.Err(); err != nil {
+		return h, err
+	}
+	want := undo.Expect{Kind: undo.KindUpdate, TargetKind: undo.TargetNode, TargetID: id}
+	if e == EntityRel {
+		want.TargetKind = undo.TargetRel
+	}
+	if h.Uncommitted() {
+		want.TxID = h.Stamp
+	}
+	p.walked.Add(1)
+	u, err := p.x.undo.Read(ctx, h.UndoPtr, want, &p.rb)
+	if err != nil {
+		return h, err
+	}
+	if u.Flags&undo.FlagInserted != 0 {
+		return h, corrupt("insert undo record named by a version that is not INSERTED")
+	}
+	p.g.writer(&u)
+	prev := record.HeaderFromWords(u.PrevHeader)
+	if err := prev.Validate(); err != nil {
+		return h, err
+	}
+	return prev, p.justifyOlder(ctx, e, id, head, h, prev, u.Image)
 }
 
 // anyLive reports whether a candidate is still unjustified.
@@ -371,8 +473,9 @@ func (p *Purger) anyLive() bool {
 
 // nodeVersion decodes the node version an UPDATE record describes (prev, its
 // prevHeader; img, its before-image) and either collects its entries as
-// candidates (collect) or justifies the candidates with it.
+// candidates (collect) or justifies the candidates with it and gathers it.
 func (p *Purger) nodeVersion(ctx context.Context, id uint64, prev record.Header, img []byte, collect bool) error {
+	gather := !collect && p.g.version(prev, p.x.status)
 	if !prev.InUse() || prev.Has(record.FlagDeleted) {
 		return nil
 	}
@@ -387,7 +490,10 @@ func (p *Purger) nodeVersion(ctx context.Context, id uint64, prev record.Header,
 	if collect {
 		return p.collectNode(ctx, id, ni.Slot.Desc, body)
 	}
-	return p.justifyNode(ctx, id, ni.Slot.Desc, body)
+	if err := p.justifyNode(ctx, id, ni.Slot.Desc, body); err != nil || !gather {
+		return err
+	}
+	return p.gatherNode(ctx, id, ni.Slot.Desc, body)
 }
 
 // justifyHead justifies the candidates with the newest version hv of entity id,
@@ -456,6 +562,7 @@ func (p *Purger) settle(ctx context.Context, e Entity, id uint64, head record.He
 
 // relVersion is nodeVersion for a relationship.
 func (p *Purger) relVersion(ctx context.Context, id uint64, prev record.Header, img []byte, collect bool) error {
+	gather := !collect && p.g.version(prev, p.x.status)
 	if !prev.InUse() || prev.Has(record.FlagDeleted) {
 		return nil
 	}
@@ -466,7 +573,10 @@ func (p *Purger) relVersion(ctx context.Context, id uint64, prev record.Header, 
 	if collect {
 		return p.collectRel(ctx, rr)
 	}
-	return p.justifyRel(ctx, rr)
+	if err := p.justifyRel(ctx, rr); err != nil || !gather {
+		return err
+	}
+	return p.gatherRel(ctx, rr)
 }
 
 // labels returns the labels of body, reading a chained list into p.chain.
@@ -750,10 +860,10 @@ func (p *Purger) recheck(ctx context.Context, tx undo.PurgeTx, rec *undo.Record)
 // walk may conclude so. The caller holds the entity's stripe. errHeadMoved
 // when the entity changed under the walk ([Purger.settle]).
 func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool, error) {
+	cat := p.x.cat.Load()
 	// M: the frontier first, then the horizon capped by it
 	// (mvcc.Horizon.Oldest), never below purge's high-water.
 	oldest := max(p.x.horizon.Oldest(p.x.clock.ReadTS()), floor)
-	target := undo.TargetNode
 	var head headVersion
 	if e == EntityNode {
 		nr, err := p.x.nodes.Read(ctx, id, &p.headNB)
@@ -762,7 +872,6 @@ func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool,
 		}
 		head.nr, head.h = nr, nr.Slot.Header
 	} else {
-		target = undo.TargetRel
 		rr, err := p.x.rels.Read(ctx, id, &p.headRB)
 		if err != nil {
 			return false, err
@@ -772,46 +881,55 @@ func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool,
 	if err := p.justifyHead(ctx, e, id, head); err != nil {
 		return false, err
 	}
-	h := head.h
-	for steps := 0; ; steps++ {
+	if !p.anyLive() {
+		return false, nil
+	}
+	k := entityKey{id: id, e: e}
+	hist, at := p.hist.forRecheck(k, cat, oldest)
+	if hist != nil {
+		p.justifyKept(hist, at)
 		if !p.anyLive() {
 			return false, nil
 		}
+	}
+	if err := p.startGathering(ctx, e, id, head, hist != nil || p.hist.kept[k] == nil); err != nil {
+		return false, err
+	}
+	h, whole := head.h, false
+	for steps := 0; ; steps++ {
+		if !p.g.on && !p.anyLive() {
+			return false, nil
+		}
+		if hist != nil && h.InUse() && h.UndoPtr == hist.top().ptr {
+			break
+		}
 		if !h.InUse() || h.Has(record.FlagInserted) || h.UndoPtr.IsNull() {
-			return true, nil // no older version
+			whole = true // no older version
+			break
 		}
 		follow, stale, err := p.below(h, oldest)
-		if err != nil || !follow {
-			return stale, err
+		if err != nil {
+			return false, err
+		}
+		if !follow {
+			if !stale {
+				return false, nil
+			}
+			break
 		}
 		if steps >= record.MaxSupersedeWalk {
 			p.walkLimit.Add(1)
 			return false, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: target, TargetID: id}
-		if h.Uncommitted() {
-			want.TxID = h.Stamp
-		}
 		p.x.seam.reads.Add(1)
-		u, err := p.x.undo.Read(ctx, h.UndoPtr, want, &p.rb)
-		if err != nil {
-			return false, err
-		}
-		if u.Flags&undo.FlagInserted != 0 {
-			return false, corrupt("insert undo record named by a version that is not INSERTED")
-		}
-		succ := h
-		h = record.HeaderFromWords(u.PrevHeader)
-		if err := h.Validate(); err != nil {
-			return false, err
-		}
-		if err := p.justifyOlder(ctx, e, id, head.h, succ, h, u.Image); err != nil {
+		if h, err = p.older(ctx, e, id, head.h, h); err != nil {
 			return false, err
 		}
 	}
+	if err := p.keep(k, cat, hist, whole); err != nil {
+		return false, err
+	}
+	return p.anyLive(), nil
 }
 
 // below decides, for a version with header h in a re-check walk, whether

@@ -437,7 +437,7 @@ func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 		(*f)() // test seam (rmp #3949); nil in production
 	}
 	r.mu.Lock()
-	idle := r.horizon.Active() == 0 && r.horizon.Unregistered() == 0
+	idle := r.horizon.Active() == 0
 	n := 0
 	for n < len(r.queue) && n < limit && (idle || oldest > r.queue[n].ts) {
 		n++

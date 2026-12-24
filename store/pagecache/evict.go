@@ -612,8 +612,7 @@ func (e *Evictor) popLatched(ctx context.Context) (uint32, bool, error) {
 			return UnmappedFrame, false, nil
 		}
 		e.wakeIfLow(left)
-		if err := e.frames.ExclusiveAcquire(ctx, f); err != nil {
-			e.free.push(start, f)
+		if err := e.latchPopped(ctx, start, f); err != nil {
 			return UnmappedFrame, false, err
 		}
 		if e.isFreeFrame(f) {
@@ -623,6 +622,20 @@ func (e *Evictor) popLatched(ctx context.Context) (uint32, bool, error) {
 		// frame leaves the free list; a sweep finds it again once it is bound.
 		e.frames.ExclusiveRelease(f)
 	}
+}
+
+// latchPopped takes the exclusive latch of frame f, popped from the free list at
+// stripe start. On an error, or a panic of ctx, f goes back to the list.
+func (e *Evictor) latchPopped(ctx context.Context, start, f uint32) error {
+	latched := false
+	defer func() {
+		if !latched {
+			e.free.push(start, f)
+		}
+	}()
+	err := e.frames.ExclusiveAcquire(ctx, f)
+	latched = err == nil
+	return err
 }
 
 // isFreeFrame reports whether f, exclusively latched by the caller, is FREE,

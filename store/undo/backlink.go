@@ -99,22 +99,24 @@ func (s *Store) CutBackLink(ctx context.Context, p Ptr, txid uint64, targetKind 
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if !c.held {
+			s.frames.ExclusiveRelease(f)
+		}
+	}()
 	var hdr [8]uint64
 	s.arena.CopyWords(f, 0, hdr[:])
 	pi, err := pageInfo(&hdr, page)
 	if err != nil {
-		s.frames.ExclusiveRelease(f)
 		return s.fail(err)
 	}
 	if UpdateFixedBytes > int(pi.Header.Lower)-off {
-		s.frames.ExclusiveRelease(f)
 		return s.fail(corruptPtr(p, "back-link cut beyond the page's appended bytes"))
 	}
 	var w [UpdateFixedBytes / 8]uint64
 	s.arena.CopyWords(f, off/8, w[:])
 	n := int(w[0] >> 32)
 	if n < UpdateFixedBytes || n%8 != 0 || n > MaxRecordBytes || n > int(pi.Header.Lower)-off {
-		s.frames.ExclusiveRelease(f)
 		return s.fail(corruptPtr(p, "back-link cut on a record of invalid size"))
 	}
 	var b [UpdateFixedBytes]byte
@@ -123,13 +125,10 @@ func (s *Store) CutBackLink(ctx context.Context, p Ptr, txid uint64, targetKind 
 	}
 	switch {
 	case Kind(b[0]) != KindUpdate:
-		s.frames.ExclusiveRelease(f)
 		return s.fail(corruptPtr(p, "back-link cut on a record that is not an UPDATE"))
 	case binary.LittleEndian.Uint64(b[8:]) != txid || TargetKind(b[20]) != targetKind || binary.LittleEndian.Uint64(b[24:]) != targetID:
-		s.frames.ExclusiveRelease(f)
 		return s.fail(corruptPtr(p, "back-link cut on an UPDATE of another transaction or target"))
 	case Ptr(binary.LittleEndian.Uint64(b[backLinkOff:])) != want:
-		s.frames.ExclusiveRelease(f)
 		return ErrBackLinkGone
 	}
 	c.Change = pagecache.PageChange{}

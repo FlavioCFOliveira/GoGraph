@@ -63,6 +63,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -145,14 +146,10 @@ func (e *Engine) execPagedStatement(
 	if berr != nil {
 		return nil, nil, berr
 	}
-	rs := exec.Run(ctx, op, cols)
-	r = newResultWithLimit(rs, cols, maxRows, maxBytes)
-	r.globalMem = e.globalMem
-	r.mem.Bind(memtrack.FromContext(ctx))
+	r = e.runMaterialised(ctx, op, cols, maxRows, maxBytes, memtrack.FromContext(ctx), newFreshReader(a))
 	r.counters = a.counters
-	r.materializeFresh(newFreshReader(a))
 	attachWriteProfile(r, op, prof)
-	if cerr := rs.Close(); cerr != nil && r.Err() == nil {
+	if cerr := r.rs.Close(); cerr != nil && r.Err() == nil {
 		r.matErr = cerr
 	}
 	return r, notes, nil
@@ -307,7 +304,9 @@ func (at *pagedAttempt) discard() {
 // [paged.Graph.Update] and returns the last attempt and Update's error. run
 // builds and executes the statement on the attempt's adapter; it returns the
 // statement's Result and notifications, or a build error. A panic in an
-// attempt is converted to [ErrInternalPanic], which rolls the attempt back.
+// attempt is converted to [ErrInternalPanic], which rolls the attempt back. Each
+// attempt holds the schema gate weakly from its physical build to its commit
+// checks. The caller must not hold the gate.
 func (e *Engine) runPagedAttempts(
 	ctx context.Context,
 	pg *paged.Graph[string, float64],
@@ -340,6 +339,15 @@ func (e *Engine) runPagedAttempts(
 				convertQueryPanic(p, &ferr, entrypoint, entrypoint+".panics")
 			}
 		}()
+		// The shared schema hold (rmp #2306): no DDL lands between this
+		// attempt's physical plan and its writes. It is taken here, once
+		// Update has given the attempt its write-admission slot, and never
+		// around Update, which waits for one ([Engine.schemaGate], rmp #4011).
+		schemaTok, gerr := e.schemaGate.WeakLockCtxAuto(ctx)
+		if gerr != nil {
+			return fmt.Errorf("cypher: acquire schema gate: %w", gerr)
+		}
+		defer e.schemaGate.WeakUnlock(schemaTok)
 		a := newPagedMutator(ctx, e, pg, tx, nil)
 		queryReg := a.nowReg.bind(e.reg, stmtNow)
 		r, notes, berr := run(a, queryReg)
@@ -487,6 +495,10 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 		return nil, err
 	}
 	defer endStmtMemory(entry, memSt)
+	// The write admission comes before the schema gate ([Engine.schemaGate]).
+	if err := admitseam.Admit(memCtx, tx.paged.tx); err != nil {
+		return nil, fmt.Errorf("cypher: write admission: %w", err)
+	}
 	// The shared schema hold of a statement (rmp #2306): no DDL lands between
 	// this statement's plan and its writes.
 	schemaTok, err := e.schemaGate.WeakLockCtxAuto(memCtx)

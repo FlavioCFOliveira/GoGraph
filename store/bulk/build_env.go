@@ -187,9 +187,9 @@ func (e *env) putPage(ctx context.Context, k pagefile.FileKind, page uint64, img
 	if err != nil {
 		return fmt.Errorf("bulk: %s page %d: %w", k, page, err)
 	}
+	defer e.frames.ExclusiveRelease(f)
 	e.arena.StoreWords(f, 0, img[:])
 	e.frames.MarkDirty(f, e.recLSN())
-	e.frames.ExclusiveRelease(f)
 	return nil
 }
 
@@ -203,14 +203,13 @@ func (e *env) setMeta(ctx context.Context, k pagefile.FileKind, slot int, v uint
 	if err != nil {
 		return fmt.Errorf("bulk: %s meta page: %w", k, err)
 	}
+	defer e.frames.ExclusiveRelease(f)
 	words := e.arena.Words(f)
 	if pagefile.HeaderFromWords([4]uint64{0, atomic.LoadUint64(&words[1]), 0, 0}).Type != pagefile.PageTypeMeta {
-		e.frames.ExclusiveRelease(f)
 		return &pagefile.CorruptError{File: k, Page: pagefile.MetaPageNo, Reason: "page 1 is not a meta page"}
 	}
 	atomic.StoreUint64(&words[w], v)
 	e.frames.MarkDirty(f, e.recLSN())
-	e.frames.ExclusiveRelease(f)
 	return nil
 }
 

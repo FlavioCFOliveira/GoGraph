@@ -490,6 +490,9 @@ RETURN count(*) AS items
   Over Bolt the failure is reported as
   `Neo.DatabaseError.Statement.ExecutionFailed`, never as a transient error, so
   a driver does not retry a statement whose earlier batches are committed.
+- **Schema changes.** A `DROP INDEX` or `DROP CONSTRAINT` of another client can
+  take effect between two batches; it does not wait for the statement. Each
+  batch runs and commits under the schema of its own time.
 - **Autocommit only.** The statement runs through `RunInTx`, `RunAny`, the
   `Session` forms of both, or a Bolt autocommit `RUN`. `Run` and every
   statement of an explicit transaction (`BeginTx`, `BeginReadTx`, Bolt

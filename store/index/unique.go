@@ -78,6 +78,7 @@ import (
 	"hash/maphash"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -243,7 +244,6 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	if txID == 0 {
 		return fmt.Errorf("%w: a UNIQUE insert follows the transaction's record write, which binds its txid", ErrInvalidConfig)
 	}
-	p := k.Index
 	sc := c.getScratch()
 	defer c.putScratch(sc)
 	enc, err := AppendKey(sc.enc[:0], v)
@@ -260,7 +260,7 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	if cap(w.key) > maxRetainedBytes {
 		defer func() { w.key = nil }()
 	}
-	vmu := &c.values[c.valueHash(sc)&c.vmask].mu
+	ins := uniqueInsert{k: k, w: w, sc: sc, v: v, key: key, flags: flags, id: id, vmu: &c.values[c.valueHash(sc)&c.vmask].mu}
 	if err := w.begin(ctx, insertReserve(len(key))); err != nil {
 		return err
 	}
@@ -271,18 +271,12 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		vmu.Lock()
-		head, err := c.resolve(ctx, k, sc, me, v, id)
-		if err != nil {
-			vmu.Unlock()
-			return err
-		}
+		head, err := c.tryInsertUnique(ctx, &ins, me)
 		if head != 0 {
 			// Blocked by another transaction in flight. One that is
 			// committing (or has ended, or is rolling back since) is waited
 			// for, holding no stripe, latch or credit, and the value
 			// resolved again (D651); any other dooms.
-			vmu.Unlock()
 			ended, err := cl.AwaitCommitting(ctx, head)
 			if err != nil {
 				return err
@@ -292,24 +286,6 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 			}
 			return cl.Doom(mvcc.NewConflict(uniqueStore(k), head, cl.StartTS(), cl.TxID()))
 		}
-		emu := c.x.lockEntity(p.def.Entity, id)
-		if err := w.takeCredits(ctx, c.x); err != nil {
-			emu.Unlock()
-			vmu.Unlock()
-			return err
-		}
-		w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: key}
-		err = p.tree.InsertUnique(ctx, btree.Entry{Key: key, Flags: flags}, len(key)-idBytes, sc.check, &w.log)
-		w.log.AbandonFill()
-		if errors.Is(err, btree.ErrKeyExists) {
-			// The entry is present: log the no-flip IDXINS record under the
-			// stripes and credits (Insert, rmp #3739).
-			err = w.logNoFlipInsert(ctx, p.def.TreeID, key)
-		}
-		// A retry waits for the value stripe again: hold no credits there.
-		c.x.wal.ReleaseCredits(&w.credits)
-		emu.Unlock()
-		vmu.Unlock()
 		switch {
 		case err == nil:
 			return nil
@@ -319,6 +295,51 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 			return err
 		}
 	}
+}
+
+// uniqueInsert is one insert of [Constraints.InsertUnique]: the entry key of v
+// for entity id and the value stripe it is decided under.
+type uniqueInsert struct {
+	k     *Constraint
+	w     *Writer
+	sc    *uniqueScratch
+	vmu   *sync.Mutex
+	key   []byte
+	v     value.PropertyValue
+	id    uint64
+	flags btree.EntryFlags
+}
+
+// tryInsertUnique resolves the value of in and, when nothing holds it, inserts
+// its entry, all under the value stripe. head is the stamp of a transaction in
+// flight that blocks the insert (then nothing was inserted and err is nil). It
+// returns btree.ErrUniqueWait when an entry no resolution covered was met. The
+// stripes and the credits are given back on every return, a panic included: the
+// host's code runs under them, through ctx (rmp #3969).
+func (c *Constraints) tryInsertUnique(ctx context.Context, in *uniqueInsert, me mvcc.Snapshot) (head uint64, err error) {
+	p, w := in.k.Index, in.w
+	in.vmu.Lock()
+	defer in.vmu.Unlock()
+	head, err = c.resolve(ctx, in.k, in.sc, me, in.v, in.id)
+	if err != nil || head != 0 {
+		return head, err
+	}
+	emu := c.x.lockEntity(p.def.Entity, in.id)
+	defer emu.Unlock()
+	if err := w.takeCredits(ctx, c.x); err != nil {
+		return 0, err
+	}
+	// A retry waits for the value stripe again: hold no credits there.
+	defer c.x.wal.ReleaseCredits(&w.credits)
+	w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: in.key}
+	err = p.tree.InsertUnique(ctx, btree.Entry{Key: in.key, Flags: in.flags}, len(in.key)-idBytes, in.sc.check, &w.log)
+	w.log.AbandonFill()
+	if errors.Is(err, btree.ErrKeyExists) {
+		// The entry is present: log the no-flip IDXINS record under the
+		// stripes and credits (Insert, rmp #3739).
+		err = w.logNoFlipInsert(ctx, p.def.TreeID, in.key)
+	}
+	return 0, err
 }
 
 // valueHash returns the value-stripe hash of sc.enc: the hash of its folded

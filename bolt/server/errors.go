@@ -115,6 +115,11 @@ func FailureCode(err error) string {
 		errors.Is(err, mvcc.ErrNoUndoStream) {
 		return "Neo.TransientError.Request.ResourceExhaustion"
 	}
+	// Every write slot of the store is held by a transaction that stays open: the
+	// limit of concurrent write transactions, whose Neo4j code this is (rmp #4013).
+	if errors.Is(err, store.ErrNoWriteSlot) {
+		return txQuotaRefusalCode
+	}
 	// A transaction whose undo would exceed its own size bound
 	// ([undo.ErrTxUndoLimit], sprint 382 DECISION 560) is deterministic for
 	// the same transaction and data, so it is a CLIENT error the driver must
@@ -648,7 +653,9 @@ func isResourceLimitErr(err error) bool {
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the
-// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]).
+// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]), and
+// for a write refused because every write slot of the store is held
+// ([store.ErrNoWriteSlot]).
 //
 // It is Neo4j's own code for precisely this condition — "unable to start new
 // transaction since the maximum number of concurrently executing transactions is

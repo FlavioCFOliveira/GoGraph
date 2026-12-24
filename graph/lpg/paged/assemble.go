@@ -157,6 +157,8 @@ type Components struct {
 	// purgeActions is the record purger chain (index → user keys → dense →
 	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
+	// slotPurger is the record purger of that chain whose counters tests read.
+	slotPurger *record.SlotPurger
 	// router routes rollbacks to the record stores; the rollback pool is
 	// built with it before recovery, and its fields are set once the stores
 	// exist, before [Components.Start].
@@ -687,6 +689,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: slot purger: %w", err)
 	}
+	c.slotPurger = slots
 	densePurger, err := record.NewDensePurger(c.Dense, slots)
 	if err != nil {
 		return fmt.Errorf("paged: dense purger: %w", err)

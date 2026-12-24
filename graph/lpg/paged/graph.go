@@ -626,8 +626,8 @@ func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) e
 // takes a slot (admission.go, D618), waiting in arrival order while the
 // admission limit of write transactions is alive, bounded by that write's
 // context, and keeps it until Commit or Rollback. A read-only transaction
-// takes none. A caller holding several written transactions at once may wait
-// there until one of them, or another writer, ends, or its context ends.
+// takes none. Once no write transaction has ended for [DefaultAdmissionWait] the
+// write is refused with [ErrNoWriteSlot]; the transaction can go on.
 func (g *Graph[N, W]) Begin(ctx context.Context) (*Tx[N, W], error) {
 	return g.begin(ctx, 0, mvcc.WaitQueue{})
 }
@@ -642,7 +642,8 @@ func budgetShared(b *memtrack.Budget) int64 {
 
 // begin takes a pooled transaction and starts it with txid flags and the
 // wait queue it inherited. A bounded transaction is admitted first
-// ([admission]): it waits, in arrival order and bounded by ctx, while the
+// ([admission]): it waits, in arrival order and bounded by ctx and
+// [DefaultAdmissionWait], while the
 // admission limit of write transactions is alive, so that excess writers hold
 // no transaction and no statement memory while they wait. An explicit
 // transaction is admitted at its first write instead ([Tx.ensureWriter],
@@ -678,7 +679,8 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // writer's place ([Graph.UpdateTS], tasks 3550, 3553); all within
 // mvcc.DefaultWaitBudget, after which the refusal is returned wrapped in
 // mvcc.ErrWaitBudgetExceeded. Any
-// other error of fn or of the commit is returned after the rollback. fn must
+// other error of fn or of the commit is returned after the rollback. A panic of
+// fn rolls the transaction back and goes on to the caller. fn must
 // not keep tx after it returns and must be safe to run more than once.
 //
 // A commit is returned only once it is visible to new snapshots — once every
@@ -688,8 +690,9 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 //
 // Each attempt is admitted before its transaction is taken (admission.go,
 // D613/D617): while the admission limit of write transactions is alive it
-// waits, in arrival order, until a slot frees or ctx ends; saturation is
-// never an error. Once the attempt has committed ctx no longer matters: Update
+// waits, in arrival order, until a slot frees or ctx ends, and fails with
+// [ErrNoWriteSlot] once no write transaction has ended for
+// [DefaultAdmissionWait]. Once the attempt has committed ctx no longer matters: Update
 // finishes the visibility wait and returns nil, so an error never stands for a
 // committed transaction, except one of a schema change that committed and could
 // not be put in force ([Graph.UpdateTS] reports its timestamp).
@@ -837,7 +840,7 @@ func (g *Graph[N, W]) ended(head uint64) bool {
 }
 
 // attempt runs fn once in a fresh bounded transaction and commits it, or
-// rolls it back on fn's error. It returns the commit timestamp
+// rolls it back on fn's error or panic. It returns the commit timestamp
 // ([Tx.CommitTS]). The transaction consumes inherited: it hands it on when
 // it ends, or, with keep non-nil (a writer keeping its place, task 3550),
 // moves into *keep the queue it holds when it does not commit.
@@ -852,7 +855,18 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 		return 0, err
 	}
 	tx.keepQ = keep
-	if err := fn(tx); err != nil {
+	returned := false
+	defer func() {
+		if !returned {
+			// fn panicked or ended the goroutine: nobody else holds tx. The
+			// panic goes on to the caller (rmp #4012). A rollback error is the
+			// store's own failure, reported by its next use.
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	err = fn(tx)
+	returned = true
+	if err != nil {
 		return 0, g.stopIfFatal(errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))))
 	}
 	return tx.CommitTS(ctx)

@@ -163,6 +163,9 @@ func (t *FrameTable) park(ctx context.Context, f uint32, m waitMode, want Bindin
 	if m == waitExclusive {
 		set |= bitXPending
 	}
+	// Taken before the waiter is queued: Done is the caller's code, and a panic
+	// in it must not leave a waiter behind (rmp #3969).
+	done := ctx.Done()
 	w := t.waits.get(f, m)
 
 	sh.mu.Lock()
@@ -194,7 +197,7 @@ func (t *FrameTable) park(ctx context.Context, f uint32, m waitMode, want Bindin
 	case <-w.ready:
 		t.waits.put(w)
 		return nil
-	case <-ctx.Done():
+	case <-done:
 	}
 
 	sh.mu.Lock()

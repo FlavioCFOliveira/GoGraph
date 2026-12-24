@@ -632,6 +632,9 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	frames := s.io.frames
 	df, mf := pagecache.UnmappedFrame, pagecache.UnmappedFrame
 	release := func() {
+		// Deferred, so that a panic of ctx leaves no latch behind either (rmp
+		// #3969). Cancel does nothing once the undo record is logged.
+		w.Tx.Cancel()
 		if mf != pagecache.UnmappedFrame {
 			frames.ExclusiveRelease(mf)
 		}
@@ -641,21 +644,19 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	}
 	rf, err := s.io.latchX(ctx, pagefile.FileKindRels, page)
 	if err != nil {
-		release()
 		return 0, err
 	}
 	defer frames.ExclusiveRelease(rf)
+	defer release()
 	var now [RelSlotWords]uint64
 	s.io.arena.CopyWords(rf, relSlotWord(slot), now[:])
 	if now != cur.words {
-		release()
 		return 0, errRetry
 	}
 	var hw [4]uint64
 	s.io.arena.CopyWords(rf, 0, hw[:])
 	pageType := pagefile.HeaderFromWords(hw).Type
 	if pageType != pagefile.PageTypeNone && pageType != pagefile.PageTypeRelRecords {
-		release()
 		return 0, &pagefile.CorruptError{File: pagefile.FileKindRels, Page: page, Reason: "relationship page has another page type"}
 	}
 
@@ -668,14 +669,12 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		if fresh {
 			df, err = s.dyn.io.pager.NewPage(ctx, pagefile.FileKindProps, w.space.page)
 			if err != nil {
-				df = pagecache.UnmappedFrame
-				release()
+				df = pagecache.UnmappedFrame // nothing to release
 				return 0, err
 			}
 		} else {
 			df, dh, err = s.dyn.latchPlace(ctx, &w.space)
 			if err != nil {
-				release()
 				return 0, err
 			}
 		}
@@ -691,7 +690,6 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		if !fresh {
 			c, err := s.dyn.classOf(ctx, w.space.page)
 			if err != nil {
-				release()
 				return 0, err
 			}
 			needMap = c != want
@@ -715,7 +713,6 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 			Flags:      l.flags,
 		})
 		if err != nil {
-			release()
 			return 0, err
 		}
 	}
@@ -727,8 +724,6 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		mf, changed, err = s.dyn.SetSpaceClass(ctx, w.space.page, want, fresh, &w.ops[2])
 		if err != nil {
 			mf = pagecache.UnmappedFrame
-			tx.Cancel()
-			release()
 			return 0, err
 		}
 		if !changed {
@@ -785,10 +780,8 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	}
 	if oerr != nil {
 		// An op the encoder refused: the frames changed and the record
-		// cannot be logged. The undo record was only prepared; abandon it
-		// and fail-stop.
-		tx.Cancel()
-		release()
+		// cannot be logged. The undo record was only prepared; it is
+		// abandoned, and the store fail-stops.
 		return 0, s.fail(oerr)
 	}
 	var lsn int64
@@ -797,7 +790,6 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 	} else {
 		lsn, err = tx.LogWrite(&w.credits, changes, w.CID)
 	}
-	release()
 	if err != nil {
 		return 0, s.fail(err)
 	}

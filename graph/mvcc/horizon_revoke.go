@@ -63,12 +63,11 @@ const (
 
 // MarkRevocable makes the reader in slot revocable. Only the slot's owner calls
 // it, after [Horizon.Publish] or [Horizon.Enter] and before [Horizon.Leave]. It is
-// a no-op for an unregistered reader, which cannot be revoked individually, and
-// for a slot that holds no published instant yet.
+// a no-op for a negative slot, and for a slot that holds no published instant yet.
 //
 // Safe for concurrent use with every other method.
 func (h *Horizon) MarkRevocable(slot int) {
-	if slot < 0 || slot >= horizonSlots {
+	if slot < 0 {
 		return
 	}
 	sl := h.slotIfPresent(slot)
@@ -89,12 +88,12 @@ func (h *Horizon) MarkRevocable(slot int) {
 	}
 }
 
-// Revoked reports whether the reader in slot has been revoked. One atomic load.
-// An unregistered reader is never revoked.
+// Revoked reports whether the reader in slot has been revoked. One atomic load. A
+// slot that was never handed out is never revoked.
 //
 // Safe for concurrent use.
 func (h *Horizon) Revoked(slot int) bool {
-	if slot < 0 || slot >= horizonSlots {
+	if slot < 0 {
 		return false
 	}
 	sl := h.slotIfPresent(slot)
@@ -130,8 +129,8 @@ const (
 	// RevokeNotRevocable means the oldest reader did not opt in to revocation,
 	// so it keeps holding the watermark.
 	RevokeNotRevocable
-	// RevokeSuspended means reclamation is suspended — a reader found no slot or
-	// is between its claim and its publish — so the oldest reader is unknown.
+	// RevokeSuspended means reclamation is suspended — a reader is between its claim
+	// and its publish — so the oldest reader is unknown.
 	RevokeSuspended
 	// RevokeRaced means the oldest reader left or changed while it was being
 	// revoked; the caller may try again.
@@ -169,55 +168,64 @@ func (r RevokeResult) String() string {
 // serialise it — the module calls it from the single vacuum sweeper — but a
 // concurrent call is safe: the compare-and-swap revokes each reader once.
 func (h *Horizon) RevokeOldest(fallback uint64) (RevokeResult, uint64) {
-	if h.unreg.Load() != 0 {
-		return RevokeSuspended, 0
-	}
-	oldest := fallback
-	victim := -1
-	var victimV uint64
-	plainAtOldest := false
+	sc := revokeScan{fallback: fallback, oldest: fallback}
 	for w := 0; w < horizonWords; w++ {
-		m := h.occ[w].bits.Load()
-		if m == 0 {
-			continue
-		}
-		p := h.pageIfPresent(w) // non-nil: a bit is set in this word
-		for m != 0 {
-			b := bits.TrailingZeros64(m)
-			m &= m - 1
-			slot := w<<6 + b
-			v := p[b].ts.Load()
-			if v == 0 || v == holdEverything {
-				return RevokeSuspended, 0
-			}
-			if v&slotRevoked != 0 {
-				continue
-			}
-			ts := (v &^ slotFlags) - 1
-			switch {
-			case ts < oldest:
-				oldest, victim, plainAtOldest = ts, -1, false
-				fallthrough
-			case ts == oldest && ts < fallback:
-				if v&slotRevocable == 0 {
-					plainAtOldest = true
-				} else if victim < 0 {
-					victim, victimV = slot, v
-				}
-			}
+		if m := h.occ[w].bits.Load(); m != 0 && !sc.page(h.pageIfPresent(w), m) { // a page: a bit is set in this word
+			return RevokeSuspended, 0
 		}
 	}
-	if h.unreg.Load() != 0 {
-		return RevokeSuspended, 0
+	for _, e := range h.overflow() {
+		if m := e.occ.bits.Load(); m != 0 && !sc.page(&e.page, m) {
+			return RevokeSuspended, 0
+		}
 	}
-	if oldest >= fallback {
+	if sc.oldest >= fallback {
 		return RevokeNone, 0
 	}
-	if plainAtOldest || victim < 0 {
-		return RevokeNotRevocable, oldest
+	if sc.plain || sc.victim == nil {
+		return RevokeNotRevocable, sc.oldest
 	}
-	if !h.slotAt(victim).ts.CompareAndSwap(victimV, victimV|slotRevoked) {
+	if !sc.victim.ts.CompareAndSwap(sc.victimV, sc.victimV|slotRevoked) {
 		return RevokeRaced, 0
 	}
-	return RevokeDone, oldest
+	return RevokeDone, sc.oldest
+}
+
+// revokeScan is the state of [Horizon.RevokeOldest]'s scan: the oldest start
+// timestamp seen, one revocable reader that has it, and whether a plain reader has
+// it too.
+type revokeScan struct {
+	victim           *horizonSlot
+	victimV          uint64
+	fallback, oldest uint64
+	plain            bool
+}
+
+// page adds the slots of p that m marks as occupied. It returns false when a slot
+// is claimed and its reader's start timestamp not yet published.
+func (sc *revokeScan) page(p *horizonPage, m uint64) bool {
+	for m != 0 {
+		b := bits.TrailingZeros64(m)
+		m &= m - 1
+		v := p[b].ts.Load()
+		if v == 0 || v == holdEverything {
+			return false
+		}
+		if v&slotRevoked != 0 {
+			continue
+		}
+		ts := (v &^ slotFlags) - 1
+		switch {
+		case ts < sc.oldest:
+			sc.oldest, sc.victim, sc.plain = ts, nil, false
+			fallthrough
+		case ts == sc.oldest && ts < sc.fallback:
+			if v&slotRevocable == 0 {
+				sc.plain = true
+			} else if sc.victim == nil {
+				sc.victim, sc.victimV = &p[b], v
+			}
+		}
+	}
+	return true
 }

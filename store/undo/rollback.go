@@ -430,13 +430,12 @@ func (p *RollbackPool) markAborting(txid uint64) error {
 // (0 before the first CLR). The section under the shard latch does no I/O
 // and no page latch is held.
 func (p *RollbackPool) setAborting(tx *Tx, undoNxt Ptr) error {
-	att := p.s.att
-	att.LockTx(tx.txid)
-	err := att.SetLocked(wal.ATTEntry{
-		TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(tx.last),
-		UndoNxtPtr: uint64(undoNxt), State: wal.ATTAborting,
+	err := p.s.underATT(tx.txid, func() error {
+		return p.s.att.SetLocked(wal.ATTEntry{
+			TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(tx.last),
+			UndoNxtPtr: uint64(undoNxt), State: wal.ATTAborting,
+		})
 	})
-	att.UnlockTx(tx.txid)
 	if err != nil {
 		return p.s.fail(fmt.Errorf("mark %#x ABORTING in the active-transaction table: %w", tx.txid, err))
 	}

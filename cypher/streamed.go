@@ -136,6 +136,9 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	// whatever work its operators have in flight.
 	opCtx, cancel := context.WithCancel(ctx)
 	life.cancel = cancel
+	if e.treeForTest != nil {
+		op = e.treeForTest(op)
+	}
 	rs := exec.Run(opCtx, op, cols)
 	life.rs = rs
 	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)

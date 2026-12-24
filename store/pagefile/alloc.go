@@ -211,16 +211,23 @@ func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocatio
 	if err != nil {
 		return 0, err
 	}
+	settled := false
+	defer func() {
+		if !settled {
+			// An error, or a panic of apply. A panic may follow the record that
+			// allocated the page: cancel makes scans read the map again.
+			a.cancel(al)
+		}
+	}()
 	if al.Page >= a.extent.Load() {
 		if err := a.grow(al.Page); err != nil {
-			a.cancel(al)
 			return 0, err
 		}
 	}
 	if err := apply(al); err != nil {
-		a.cancel(al)
 		return 0, err
 	}
+	settled = true
 	a.commit(al)
 	return al.Page, nil
 }
@@ -386,12 +393,15 @@ func (a *Allocator) commit(al Allocation) {
 	sh.mu.Unlock()
 }
 
-// cancel drops the reservation of an allocation that was not logged.
+// cancel drops the reservation of an allocation that did not end well. The
+// page is usually not allocated; the generation moves all the same, so that no
+// scan of an older map image hands out a page whose record was logged after all.
 func (a *Allocator) cancel(al Allocation) {
 	sh := a.shard(al.Group)
 	sh.mu.Lock()
 	delete(sh.reserved, al.Page)
 	st := sh.group(al.Group)
+	st.gen++
 	st.next = min(st.next, al.PageInGroup)
 	sh.mu.Unlock()
 }

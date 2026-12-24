@@ -220,22 +220,34 @@ from a listener built with keep-alive **off**, so it can actually fail.
 server.** With the default options nothing ends the transaction while its
 connection lives. Reads go on. There are two ways:
 
-* **Undo space.** An open explicit transaction, read or write, holds a snapshot from
-  its `BEGIN`. No version that the snapshot can still reach is purged, so the undo
-  space grows with the writes of all clients. At `UndoSpaceLimit` (8 GiB by default,
-  [persistence.md §5.5](persistence.md#55-undo-space-and-retention)) every write fails with
-  `Neo.TransientError.Request.ResourceExhaustion`, until the transaction ends. An
+* **History.** An open explicit transaction, read or write, holds a snapshot from
+  its `BEGIN`. No version that the snapshot can still reach is purged, and neither is
+  the entry of any later transaction, so both grow with the writes of all clients.
+  After 65,536 write transactions (256 for each undo stream), or at `UndoSpaceLimit`
+  (8 GiB by default), whichever comes first, every write fails with
+  `Neo.TransientError.Request.ResourceExhaustion`, until the transaction ends
+  ([persistence.md §5.5](persistence.md#55-undo-space-and-retention)). An
   explicit transaction is never revoked to make room; the stream of an autocommit
   statement is.
 * **Write admission.** A write transaction holds one of the slots of the store from its
   first write to its end: 256 by default, fewer with a memory budget
   ([persistence.md §5.2](persistence.md#52-admission)). A client that opens that many
-  connections, writes once on each and goes silent holds them all. The writes of the
-  other clients then wait without an error, for as long as their own timeout allows.
+  connections, writes once on each and goes silent holds them all. Every write of the
+  other clients then fails with
+  `Neo.TransientError.Transaction.MaximumTransactionLimitReached` once no write
+  transaction has ended for 5 s (`paged.DefaultAdmissionWait`), or when its own
+  timeout ends. While write transactions do end, a write waits for its turn, however
+  long the queue is.
 
 It also keeps what it wrote: a write to the same node or relationship is refused with
-`Neo.TransientError.Transaction.Outdated`. `store.Opened.Health` reports none of
-these, because the store itself works. An open transaction does not otherwise block
+`Neo.TransientError.Transaction.Outdated`.
+
+**The host can see it.** `store.Opened.Health` returns an error that wraps
+`store.ErrWritesRefused` while writes are refused, with the age of the oldest snapshot
+([persistence.md §12](persistence.md#12-detecting-a-stopped-store)). Before that, the gauge
+`undo.purge.held_seconds` says for how long one snapshot has held purge back.
+
+An open transaction does not otherwise block
 other readers and writers (`TestE2E_TwoExplicitWriteTransactionsOverlap`,
 `TestE2E_AnIdleExplicitTransactionDoesNotStallAnotherWriter`).
 
@@ -265,10 +277,10 @@ total bound and the connection read deadline are all disabled, and the read
 deadline is what used to tear the connection down and roll the transaction back as
 a side effect.
 
-**The count bounds are untouched**: `MaxConnections` (1024),
-`MaxOpenTxPerPrincipal` (2048) and the reclamation horizon's fixed 1024 slots. They
+**The count bounds are untouched**: `MaxConnections` (1024) and
+`MaxOpenTxPerPrincipal` (2048). They
 limit how many transactions are open, not what one of them costs: a single one is
-enough to use up the undo space.
+enough to stop every write.
 
 **The remedy is the operator's**, and it is PostgreSQL's: set `MaxTxIdleTime` to
 reclaim an abandoned transaction, `ConnTimeout` to reclaim the connection holding
@@ -985,6 +997,7 @@ The rules are tested in the order below; the first match wins.
 | `store.ErrStoreUnavailable` (the store has stopped and must be closed and opened again) | `Neo.TransientError.General.DatabaseUnavailable` |
 | `store.ErrCorruption`, `store.ErrIOFailure` | `Neo.DatabaseError.General.UnknownError` |
 | `store.ErrCacheExhausted`, `store.ErrDiskFull`, `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` (a resource of the store is used up) | `Neo.TransientError.Request.ResourceExhaustion` |
+| `store.ErrNoWriteSlot` (every write slot of the store is held by a transaction that stays open) | `Neo.TransientError.Transaction.MaximumTransactionLimitReached` |
 | `undo.ErrTxUndoLimit` (one transaction over `MaxTxUndoBytes`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `server.ErrAuthFailed` | `Neo.ClientError.Security.Unauthorized` |
 | `server.ErrInvalidTransition` | `Neo.ClientError.Request.InvalidFormat` |

@@ -484,6 +484,9 @@ func (p *Pager) ReadResident(k pagefile.FileKind, page uint64, head []uint64, fi
 // held: the wait never lands on a frame eviction gave to another page (sprint
 // 382 task 3436, FINDING 4651). Under a [TryOnly] context a held latch fails
 // with [ErrWouldBlock]. Errors are those of [Pager.Fault] and ctx's.
+//
+// A method of ctx may panic here, and the caller may hold other latches: a
+// section that holds a latch releases it in a deferred call (rmp #3969).
 func (p *Pager) LatchExclusive(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
 	// Checked once per call: the fault below does not check ctx on a hit, and
 	// write loops (chain writes, tree retirement, page reclamation) observe
@@ -547,42 +550,65 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 		if err := ctx.Err(); err != nil {
 			return UnmappedFrame, err
 		}
-		f, slot, err := p.acquire(ctx, r)
+		f, filled, err := p.faultMiss(ctx, file, k, page, b, r)
 		if err != nil {
 			return UnmappedFrame, err
 		}
-		// FILLING before the page-table entry is visible: a concurrent
-		// faulter that finds the entry waits for this fill
-		// ([FrameTable.Holds]) instead of spinning on a FREE frame.
-		p.frames.SetFrameState(f, FrameFilling)
-		got, installed, err := p.pages.Bind(fileIdx, page, f)
-		if err != nil {
-			p.drop(f, r, slot)
-			return UnmappedFrame, err
-		}
-		if !installed {
+		if !filled {
 			// A concurrent fault of the same page won: share its read.
-			p.drop(f, r, slot)
-			if err := p.frames.WaitUnlockedBound(ctx, got, b); err != nil {
+			if err := p.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return UnmappedFrame, err
 			}
 			continue
 		}
-		if err := p.fill(ctx, f, file, k, page); err != nil {
-			p.pages.Unbind(fileIdx, page, f)
-			p.drop(f, r, slot)
-			return UnmappedFrame, err
-		}
-		p.frames.Bind(f, b)
-		p.frames.SetFrameState(f, FrameBound)
-		p.touch(f, r)
-		p.frames.ExclusiveRelease(f)
-		p.stats.faults.Add(1)
-		if r != nil {
-			r.put(slot, f, b)
-		}
 		return f, nil
 	}
+}
+
+// faultMiss reads page of data file k, not resident, into a frame of ring r or
+// of the default strategy, and returns the frame. filled is false when a
+// concurrent fault installed the page first: f is then that fault's frame. The
+// frame taken for the read goes back on every other outcome, a panic of ctx
+// included.
+func (p *Pager) faultMiss(ctx context.Context, file pagefile.File, k pagefile.FileKind, page uint64, b Binding, r *Ring) (f uint32, filled bool, err error) {
+	f, slot, err := p.acquire(ctx, r)
+	if err != nil {
+		return UnmappedFrame, false, err
+	}
+	fileIdx := uint8(k)
+	bound := false
+	defer func(mine uint32) {
+		if filled {
+			return
+		}
+		if bound {
+			p.pages.Unbind(fileIdx, page, mine)
+		}
+		p.drop(mine, r, slot)
+	}(f)
+	// FILLING before the page-table entry is visible: a concurrent
+	// faulter that finds the entry waits for this fill
+	// ([FrameTable.Holds]) instead of spinning on a FREE frame.
+	p.frames.SetFrameState(f, FrameFilling)
+	got, bound, err := p.pages.Bind(fileIdx, page, f)
+	if err != nil {
+		return UnmappedFrame, false, err
+	}
+	if !bound {
+		return got, false, nil
+	}
+	if err := p.fill(ctx, f, file, k, page); err != nil {
+		return UnmappedFrame, false, err
+	}
+	p.frames.Bind(f, b)
+	p.frames.SetFrameState(f, FrameBound)
+	p.touch(f, r)
+	p.frames.ExclusiveRelease(f)
+	p.stats.faults.Add(1)
+	if r != nil {
+		r.put(slot, f, b)
+	}
+	return f, true, nil
 }
 
 // fill reads page of file k into frame f, which the caller holds exclusively

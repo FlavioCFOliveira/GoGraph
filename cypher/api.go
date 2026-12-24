@@ -73,7 +73,11 @@
 //     ordinary writers against each other.
 //   - the store's write admission — one slot per writing transaction
 //     (docs/persistence.md §5.2). A writer past the bound waits in arrival order,
-//     bounded by its context.
+//     bounded by its context, and is refused with [paged.ErrNoWriteSlot] when the
+//     transactions that hold the slots all stay open.
+//
+// The order is admission first, then the gate: no statement waits for an
+// admission slot while it holds the gate (rmp #4011).
 //
 // Reads ([Engine.Run]) take neither.
 //
@@ -925,9 +929,8 @@ type EngineOptions struct {
 	// MaxDeferredResults caps how many streamed Results ([Engine.RunStreamed],
 	// [Session.RunAnyStreamed]) may hold a read snapshot open at once, engine-wide
 	// (docs/design-statement-lifecycle.md, decision D3). Each one occupies a
-	// reader slot of the MVCC horizon until it is exhausted or closed, and the
-	// horizon has [mvcc.HorizonCapacity] slots shared by every reader; past
-	// them reclamation suspends. When the cap is reached a streamed call
+	// reader slot of the MVCC horizon until it is exhausted or closed, and keeps
+	// the history written since from being purged. When the cap is reached a streamed call
 	// degrades to the materialised path: it drains the statement and releases
 	// its snapshot before returning, exactly as [Engine.Run] does, so saturation
 	// costs memory and latency, never an error.
@@ -1550,6 +1553,17 @@ type Engine struct {
 	// core to 0.434 ns at 10 (it SCALES), where sync.RWMutex goes 3.75 ns to 89.5 ns
 	// (it DEGRADES 23.9×). See docs/benchmarks/mvcc-weak-strong-gate-2026-08-07.md.
 	//
+	// # Lock order (rmp #4011)
+	//
+	// A writing statement takes, in this order: its share of the memory pool (a
+	// bounded wait), its write-admission slot in the store, this gate weakly. It
+	// never waits for a slot while it holds the gate. Slot holders wait for the
+	// gate — the next statement of an explicit transaction does — and a DDL waiting
+	// for the strong hold stops every new weak one, so a statement that held the
+	// gate and waited for a slot closed a cycle of all three. A DDL takes the strong
+	// hold for the catalogue change only: it runs no storage transaction, and so
+	// needs no slot, while it holds it.
+	//
 	// The semantics are unchanged and that is deliberate: this is an implementation
 	// substitution, not a contract change. MVCC cannot subsume this gate, because
 	// what it guards is the CATALOG, which is not versioned; Memgraph and PostgreSQL
@@ -1589,6 +1603,10 @@ type Engine struct {
 	// the statement's goroutine, after batch k has committed and before batch k+1
 	// opens, so a test can observe the committed batches from another reader.
 	inTxBatchCommittedHookForTest func(batch int64)
+	// treeForTest is a TEST SEAM for rmp #4016, set only by in-package tests before
+	// the engine is shared: it wraps the operator tree of each statement, so that a
+	// test sees when the tree is closed.
+	treeForTest func(exec.Operator) exec.Operator
 	// disableRelTypeIndexForTest keeps every typed hop of a read on the full
 	// scan instead of the shared type index (rmp #3332). Written only by the
 	// in-package differential tests, before the engine is shared.
@@ -2668,12 +2686,8 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 			buildErr = err
 			return
 		}
-		rs := exec.Run(ctx, op, cols)
-		r = newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
-		r.globalMem = e.globalMem
-		r.mem.Bind(memSt)
+		r = e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
-		r.materialize()
 		learnResultSize(entry, r)
 	}()
 	if buildErr != nil {
@@ -3273,11 +3287,7 @@ func (e *Engine) profileMaterialised(
 			buildErr = berr
 			return
 		}
-		rs := exec.Run(ctx, op, cols)
-		r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
-		r.globalMem = e.globalMem
-		r.mem.Bind(memSt)
-		r.materialize()
+		r := e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
 		// Capture the tree BEFORE any Close, while the wrappers still hold their
 		// counters, so the rendering survives teardown. materialize has already
 		// driven every operator to exhaustion, so the counters are final here.
@@ -20578,23 +20588,11 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 		return e.runInTransactions(ctx, sess, entry, params, stmtNow)
 	}
 
-	// SHARED hold on the schema lock for the whole statement (rmp #2306). It does not
-	// exclude another writer — that is the point — but it does exclude a DDL, whose
-	// catalogue change must not land between the statement's plan and its writes.
-	// See [Engine.schemaGate].
-	//
-	// The wait is bounded by ctx (rmp #2984): a DDL holds the gate exclusively for
-	// its catalogue change, and a write arriving behind it used to wait past its own
-	// deadline. A refused acquisition returns here, before the store transaction is
-	// opened and before any mutator exists, so it applies nothing and holds nothing.
-	schemaTok, err := e.schemaGate.WeakLockCtxAuto(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("cypher: acquire schema gate: %w", err)
-	}
-	defer e.schemaGate.WeakUnlock(schemaTok)
-
 	// The paged engine runs the statement in its own storage transaction,
 	// committed or rolled back as a whole through its undo records (task 3450).
+	// Each attempt takes the schema gate weakly once it holds its write-admission
+	// slot ([Engine.runPagedAttempts]); nothing is held here, because Update waits
+	// for that slot (rmp #4011).
 	pg := pagedGraphOf(e.g)
 	if pg == nil {
 		return nil, errNotPagedEngine

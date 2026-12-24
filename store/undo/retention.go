@@ -30,6 +30,15 @@ import (
 // MarkRevocable) is never revoked: when it is the oldest, the history behind it
 // stays, and [RetentionStats.HeldByPlain] counts each pass that found this.
 //
+// # The commit-status rings
+//
+// A reader also keeps the entries of the transactions that ended after it began in the
+// commit-status rings (mvcc.CommitStatus), which have a fixed size: writers are refused
+// with mvcc.ErrNoUndoStream when no stream has a free entry. Small transactions fill the
+// rings long before their undo reaches a byte budget (rmp #3959: 65,536 commits held
+// 12 MiB of the 8 GiB budget). So the oldest reader that opted in is revoked as well when
+// the rings are nearly full ([Purger.ringsNearlyFull]), by the same rule.
+//
 // # Relation to the space limit
 //
 // The budget defaults to the store's UndoSpaceLimit, so revocation is the
@@ -48,7 +57,8 @@ type RetentionConfig struct {
 	Horizon *mvcc.Horizon
 	Clock   *mvcc.Clock
 	// Bytes is the retention budget: positive sets it, 0 selects the
-	// store's UndoSpaceLimit, negative disables revocation.
+	// store's UndoSpaceLimit, negative disables revocation, also for nearly
+	// full commit-status rings.
 	Bytes int64
 }
 
@@ -143,11 +153,12 @@ func (r *Retention) Stats() RetentionStats {
 }
 
 // enforce revokes the oldest revocable reader when the live undo bytes exceed
-// the budget, and reports whether purge should pass again at once (a reader
+// the budget or ringsFull reports that the commit-status rings are nearly full, and
+// reports whether purge should pass again at once (a reader
 // was revoked or left, so the horizon may have moved). Purge calls it after a
 // pass, so everything the current horizon allows is already purged.
-func (r *Retention) enforce() bool {
-	if !r.Over() {
+func (r *Retention) enforce(ringsFull bool) bool {
+	if r.Bytes() < 0 || !ringsFull && !r.Over() {
 		return false
 	}
 	res, _ := r.horizon.RevokeOldest(r.clock.ReadTS())

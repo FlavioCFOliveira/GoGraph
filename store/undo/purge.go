@@ -443,6 +443,11 @@ type Purger struct {
 	reached atomic.Uint64
 	history atomic.Int64
 	lag     atomic.Uint64
+	// heldTS is the start of the oldest snapshot that keeps purge from history,
+	// heldSince the time in Unix nanoseconds at which a pass first met it; 0 when none
+	// does. Written by the passes only.
+	heldTS    atomic.Uint64
+	heldSince atomic.Int64
 
 	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
 
@@ -509,6 +514,12 @@ type PurgeStats struct {
 	// §7).
 	History int
 	LagTS   uint64
+	// HeldFor is how long the oldest snapshot has kept purge from history that it
+	// would free otherwise, 0 when none does. It counts from the pass that first met
+	// the snapshot in its way, so a snapshot that nothing was committed after is not
+	// counted. HeldCommits is the number of commits after that snapshot.
+	HeldFor     time.Duration
+	HeldCommits uint64
 }
 
 // freePage is one page an ADVANCE frees.
@@ -758,7 +769,8 @@ func (p *Purger) Retrying() error {
 	return nil
 }
 
-// PublishMetrics sets the gauges of the undo space. The metrics publisher calls it, so
+// PublishMetrics sets the gauges of the undo space, of the commit-status rings and of
+// the snapshots that hold their entries. The metrics publisher calls it, so
 // they move although purge does not (rmp #3948).
 func (p *Purger) PublishMetrics() {
 	metrics.SetGauge("undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
@@ -767,6 +779,12 @@ func (p *Purger) PublishMetrics() {
 		failing = 1
 	}
 	metrics.SetGauge("undo.purge.failing", failing)
+	heldFor, heldCommits := p.held()
+	metrics.SetGauge("undo.purge.held_seconds", heldFor.Seconds())
+	metrics.SetGauge("undo.purge.held_commits", float64(heldCommits))
+	metrics.SetGauge("lpg.mvcc.rings.entries", float64(p.status.Entries()))
+	metrics.SetGauge("lpg.mvcc.rings.capacity", float64(p.ringEntries()))
+	metrics.SetGauge("lpg.mvcc.snapshots.active", float64(p.horizon.Active()))
 }
 
 // PurgedThrough returns the purged-through commit timestamp: every
@@ -775,6 +793,7 @@ func (p *Purger) PurgedThrough() uint64 { return p.purgedThrough.Load() }
 
 // Stats returns a point-in-time view of purge. It takes no lock.
 func (p *Purger) Stats() PurgeStats {
+	heldFor, heldCommits := p.held()
 	return PurgeStats{
 		Running:       p.running.Load(),
 		Starts:        p.starts.Load(),
@@ -791,8 +810,57 @@ func (p *Purger) Stats() PurgeStats {
 		PurgedThrough: p.purgedThrough.Load(),
 		History:       int(p.history.Load()),
 		LagTS:         p.lag.Load(),
+		HeldFor:       heldFor,
+		HeldCommits:   heldCommits,
 	}
 }
+
+// noteHeld records whether a snapshot keeps the pass that computed horizon from
+// history. A horizon of 0 is also that of a reader about to publish its start, for an
+// instant: it does not end the record of an older snapshot.
+func (p *Purger) noteHeld(horizon, frontier uint64) {
+	switch {
+	case horizon >= frontier:
+		p.heldSince.Store(0)
+	case p.heldSince.Load() == 0 || horizon != p.heldTS.Load() && horizon != 0:
+		p.heldTS.Store(horizon)
+		p.heldSince.Store(time.Now().UnixNano())
+	}
+}
+
+// held returns [PurgeStats.HeldFor] and [PurgeStats.HeldCommits].
+func (p *Purger) held() (time.Duration, uint64) {
+	since := p.heldSince.Load()
+	if since == 0 {
+		return 0, 0
+	}
+	frontier, ts := p.clock.ReadTS(), p.heldTS.Load()
+	return max(time.Since(time.Unix(0, since)), 0), max(frontier, ts) - ts
+}
+
+// heldText is held for the text of an error, empty when no snapshot holds purge.
+func (p *Purger) heldText() string {
+	d, n := p.held()
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; the oldest snapshot has held purge back for %v (%d commits)", d.Round(time.Millisecond), n)
+}
+
+// ringEntries is the number of commit-status entries of the streams writers use.
+func (p *Purger) ringEntries() int { return p.status.Serving() * mvcc.CommitRingSlots }
+
+// ringsHalfFull reports whether half of the commit-status entries are in use: new
+// writers then wait for a purge that is behind ([Store.pace]). A few atomic loads.
+func (p *Purger) ringsHalfFull() bool { return p.status.Entries() >= p.ringEntries()/2 }
+
+// ringsNearlyFull reports whether three quarters of the entries are in use: the oldest
+// revocable reader is then revoked ([Retention]). The rest lasts until it is gone.
+func (p *Purger) ringsNearlyFull() bool { return p.status.Entries() >= p.ringEntries()/4*3 }
+
+// overPace reports whether there is so much history that new writers wait for a purge
+// that is behind.
+func (p *Purger) overPace() bool { return p.ret != nil && p.ret.Over() || p.ringsHalfFull() }
 
 // failWith records the first fail-stop cause.
 func (p *Purger) failWith(cause error) error {
@@ -853,6 +921,10 @@ func (p *Purger) run(ctx context.Context) {
 		} else {
 			backoff = min(2*backoff, purgeMaxBackoff)
 		}
+		if p.overPace() && p.behind() {
+			// Writers wait for this worker, so no commit wakes it.
+			backoff = purgeMinBackoff
+		}
 		timer.Reset(backoff)
 		select {
 		case <-ctx.Done():
@@ -885,6 +957,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 	frontier := p.clock.ReadTS()
 	horizon := p.horizon.Oldest(frontier)
+	p.noteHeld(horizon, frontier)
 	p.hw = max(p.hw, horizon)
 	p.imgPage = 0 // pages may have been freed and reused since the last pass
 
@@ -998,7 +1071,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	// A reader is revoked for the history it holds, so only once the history
 	// it does not hold is gone: a pass that a bound or an unreleased head
 	// stopped has not purged all the horizon allows (rmp #3906).
-	if p.ret != nil && !more && !blocked && p.ret.enforce() {
+	if p.ret != nil && !more && !blocked && p.ret.enforce(p.ringsNearlyFull()) {
 		more = true
 	}
 	return progress, more, nil
@@ -1942,18 +2015,19 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	defer s.wal.ReleaseCredits(&p.credits)
 
 	var frames [1 + advanceMaxMaps]uint32
-	release := func(upto int) {
-		for k := upto - 1; k >= 0; k-- {
+	held := 0
+	defer func() {
+		for k := held - 1; k >= 0; k-- {
 			s.frames.ExclusiveRelease(frames[k])
 		}
-	}
+	}()
 	for k := range np {
 		f, err := s.latchX(ctx, pages[k])
 		if err != nil {
-			release(k)
 			return err
 		}
 		frames[k] = f
+		held++
 	}
 	frameOf := func(page uint64) uint32 {
 		for k := range np {
@@ -1968,7 +2042,6 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	// before the field existed (D614); this record sets it.
 	df := frameOf(dirPage)
 	if h := pagefile.HeaderFromWords(s.loadWords(df, 0)); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
-		release(np)
 		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	e, err := DecodeDirEntry(s.loadWords(df, dirOff/8), dirPage)
@@ -1976,13 +2049,11 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		err = corruptPage(dirPage, "directory head or free-from page disagrees with purge's state")
 	}
 	if err != nil {
-		release(np)
 		return s.fail(err)
 	}
 	for _, fp := range frees {
 		h := pagefile.HeaderFromWords(s.loadWords(frameOf(fp.mapPage), 0))
 		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != fp.group {
-			release(np)
 			return s.fail(corruptPage(fp.mapPage, "space-map page has a wrong type or owner"))
 		}
 	}
@@ -1990,7 +2061,6 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 		mw := s.arena.Words(frameOf(fp.mapPage))
 		word, shift, ok := pagefile.SpaceMapField(fp.idx)
 		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&mw[word]), shift) != pagefile.SpaceAllocated {
-			release(np)
 			return s.fail(corruptPage(fp.mapPage, "undo page to free is not ALLOCATED in the space map"))
 		}
 	}
@@ -2022,7 +2092,6 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	for k := range np {
 		ob, err := p.ops[k].Bytes()
 		if err != nil {
-			release(np)
 			return err
 		}
 		p.changes = append(p.changes, pagecache.PageChange{Ops: ob, Frame: frames[k]})
@@ -2053,7 +2122,6 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	p.prec = pagecache.PageRecord{Main: p.main, Changes: p.changes, TxID: txid, Type: wal.RecPurge}
 	_, err = s.logger.LogWith(&p.credits, &p.log, &p.prec)
 	clear(p.changes)
-	release(np)
 	p.imgPage = 0
 	if err != nil {
 		return s.fail(fmt.Errorf("log PURGE ADVANCE of stream %d: %w", i, err))

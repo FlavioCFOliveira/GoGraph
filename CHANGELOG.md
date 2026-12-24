@@ -219,6 +219,15 @@ deprecated before.
 
 ### Added
 
+- `store.ErrNoWriteSlot` (`graph/lpg/paged.ErrNoWriteSlot`), `paged.DefaultAdmissionWait` (5 s) and the metric
+  `paged.admission.refused` (rmp #4013).
+- `store.ErrWritesRefused` (`graph/lpg/paged.ErrWritesRefused`): `Opened.Health` returns it while the store
+  serves reads and refuses new write transactions, with the bound that is used up and for how long the oldest
+  snapshot has held purge back. `mvcc.ErrNoUndoStream` and `undo.ErrUndoSpace` say the latter too. New gauges
+  `lpg.mvcc.rings.entries`, `lpg.mvcc.rings.capacity`, `lpg.mvcc.snapshots.active`,
+  `undo.purge.held_seconds` and `undo.purge.held_commits`; new fields `mvcc.CommitStatusStats.Entries`,
+  `Serving` and `Ready`, `undo.PurgeStats.HeldFor` and `HeldCommits`, and `mvcc.CommitStatus.Entries`
+  (rmp #3959).
 - `graph/codec.Named` and `Name`: the name of a codec's wire form. A store records the names of its codecs and
   refuses to open with others (`store.CodecMismatchError`, `store.ErrFormat`). `bulk.BuildOptions.Codecs`
   passes them to a build (rmp #3996).
@@ -260,6 +269,11 @@ deprecated before.
 
 ### Changed
 
+- A write is refused with `store.ErrNoWriteSlot` when every write slot of the store is held and no write
+  transaction has ended for 5 s; over Bolt it is
+  `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. Idle explicit transactions made every other
+  writer wait without an error for as long as its context lived. While write transactions end, a writer still
+  waits for its turn. `Opened.Health` reports the state with `store.ErrWritesRefused` (rmp #4013).
 - **Breaking:** storage format 2.0. A store of a development build before it is refused with
   `store.LegacyFormatError`; no released version wrote one. `cmd/gograph-migrate` writes the new format
   (rmp #3996).
@@ -402,6 +416,33 @@ deprecated before.
   reused one page at the moment it was read. `RemoveEdge` could then do nothing in silence, and a delete could be
   refused with "node still has relationships" or a false corruption error. Stored data were not affected
   (rmp #4015).
+- Writers are no longer refused with `mvcc.ErrNoUndoStream` while purge could go on (rmp #3959):
+  - The purge of a record that every transaction writes, such as a hub node or a counter, read its whole chain
+    of versions for each one it removed. The further purge was behind, the slower it became, down to tens of
+    transactions a second with a small page cache. The cost of a version is now constant.
+  - The purge of the index entries of such a record compared each old value with every newer version. Purging
+    8,000 values of one node read 32 million undo records; it now reads 24,000 (rmp #4018).
+  - One sequential writer, without any reader, got ahead of purge until every commit-status ring was full. New
+    writers now wait for purge when the rings are half full, and a writer that finds them full waits for as long
+    as purge frees entries.
+  - A reader that can be revoked, such as the stream of an autocommit statement, stopped every writer after
+    65,536 commits with the default 256 streams. It is now revoked when the rings are three quarters full.
+  - More than 1,024 open snapshots stopped purge altogether. Snapshots past `mvcc.HorizonCapacity` are now
+    tracked like the others, and `Horizon.Unregistered` always returns 0.
+- A panic in a method of the caller's `context.Context` during a write no longer leaves page latches, the
+  mutexes of a UNIQUE value, cache frames or places in a wait queue held. After a host recovered such a panic,
+  the rollback, the next writer of the same page and `Close` waited without end. A write that panics half-way
+  through its log record still stops the store (rmp #3969).
+- A statement ended by a panic that the engine recovers (`cypher.ErrInternalPanic`), for example in a function
+  of the host, closes its operators before its snapshot or transaction ends. They stayed open, with their
+  share of `GlobalMaxResultBytes` still charged, until the garbage collector ran (rmp #4016).
+- A panic in the callback of `graph/lpg/paged.Graph.Update`, `UpdateTS` or `WriteImplicit` rolls the
+  transaction back before it goes on to the caller. The transaction stayed open for ever, so a host that
+  recovered the panic lost its undo stream, its admission slot and the items it had written (rmp #4012).
+- Writers, `DROP INDEX` or `DROP CONSTRAINT`, and explicit transactions no longer wait for each other without
+  end. A writing statement held the schema gate while it waited for a write-admission slot; it now takes the
+  slot first. A `CALL { … } IN TRANSACTIONS` statement no longer holds the gate between its batches, so a
+  `DROP` can take effect there (rmp #4011).
 - A writing statement whose read fails reports that failure; it could be a type error of the expression that
   used the missing value (rmp #4010).
 - A statement whose index read fails before the first row reports that failure; with a columnar plan it was

@@ -178,8 +178,11 @@ func (o *Opened[N, W]) WAL() *wal.Writer { return o.wlog }
 
 // Health reports the state of the store and its background services, for a health check
 // of the host. It returns nil while all is well; an error that wraps
-// [ErrStoreUnavailable] once the store has stopped; and one that wraps [ErrDegraded]
-// while the store serves but purge, the page reclaimer or the checkpoints keep failing.
+// [ErrStoreUnavailable] once the store has stopped; one that wraps [ErrDegraded]
+// while the store serves but purge, the page reclaimer or the checkpoints keep failing;
+// and one that wraps [ErrWritesRefused] while it serves reads and refuses new write
+// transactions, because the undo space, the commit-status rings or the slots of the
+// write admission are used up.
 // It costs a few atomic loads and does no I/O. Safe for concurrent use, also after
 // Close, when it returns the error of a closed store.
 func (o *Opened[N, W]) Health() error { return o.pg.Health() }

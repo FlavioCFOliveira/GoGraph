@@ -80,9 +80,8 @@ const (
 	// approximate.
 	//
 	// The bounds on COUNT are untouched and are what bound the resource:
-	// [Options.MaxConnections] (1024), [DefaultMaxOpenTxPerPrincipal] (2048) and
-	// the reclamation horizon's fixed slot count
-	// (graph/mvcc.HorizonCapacity, 1024). PostgreSQL bounds by count too; only
+	// [Options.MaxConnections] (1024) and [DefaultMaxOpenTxPerPrincipal] (2048).
+	// PostgreSQL bounds by count too; only
 	// the time bound goes.
 	//
 	// THE COST, stated rather than glossed: a client that has AUTHENTICATED, is
@@ -90,8 +89,8 @@ const (
 	// probes, its process simply never sends another Bolt message — is not
 	// reclaimed. It holds one of the 1024 connection slots and its two goroutines
 	// until it disconnects or the server shuts down, and where it left an explicit
-	// transaction open, that transaction pins the MVCC reclamation horizon and one
-	// of its 1024 slots for exactly as long. That is also what an idle pooled
+	// transaction open, that transaction pins the MVCC reclamation horizon for
+	// exactly as long. That is also what an idle pooled
 	// connection of an official driver looks like, so it cannot be bounded by
 	// default. The remedy is the operator's, and it is the one PostgreSQL offers
 	// for the same exposure: set [Options.MaxTxIdleTime] to reclaim the transaction
@@ -123,9 +122,10 @@ const (
 	// engine's writer serialisation from BEGIN until COMMIT/ROLLBACK: one stalled
 	// client then blocked every other writer on the server, a liveness denial of
 	// service (#1302). rmp #2305 retired that hold. An unfinished transaction now
-	// costs memory rather than other clients' progress: it pins the reclamation
-	// horizon, so no version it could still read is freed while it lives, and it
-	// occupies one of the horizon's fixed slots (graph/mvcc.HorizonCapacity).
+	// blocks no other client at once, but it pins the reclamation
+	// horizon, so no version it could still read is freed while it lives. The
+	// history grows until the store refuses every write (docs/bolt.md, Abandoned
+	// transactions).
 	//
 	// THE COST, stated rather than glossed: a long-running transaction is no
 	// longer killed for being long. A client looping RUN/PULL forever, or holding
@@ -156,11 +156,11 @@ const (
 	// the gates in this package's e2e_concurrent_write_tx_test.go assert exactly
 	// that against the official driver.
 	//
-	// What an abandoned transaction still costs is memory and horizon slots. It
+	// What an abandoned transaction still costs is history. It
 	// pins the reclamation horizon, so no version it could still read is freed
-	// while it lives, and it occupies one of the horizon's fixed slots
-	// (graph/mvcc.HorizonCapacity). An availability failure became a
-	// memory-and-slot failure.
+	// while it lives, and in the end the store refuses every write. An immediate
+	// availability failure became a slow one, which store.Opened.Health reports
+	// (docs/bolt.md, Abandoned transactions).
 	//
 	// # Why it is disabled (rmp #2807)
 	//

@@ -858,12 +858,13 @@ func (e *env) newPages(ctx context.Context, hint uint32, n int, fn func(pages []
 			}
 			r := fref{w: e.arena.Words(f), page: al.Page, b: pagecache.MakeBinding(uint8(e.kind), al.Page), f: f, latch: latchX}
 			pages[i] = allocPage{al: al, r: r}
-			err = run(i + 1)
-			if pages[i].r.latch == latchX {
-				// fn did not take ownership of the latch (an error path).
-				e.close(&pages[i].r)
-			}
-			return err
+			defer func() {
+				if pages[i].r.latch == latchX {
+					// fn did not take ownership of the latch (an error or a panic).
+					e.close(&pages[i].r)
+				}
+			}()
+			return run(i + 1)
 		})
 		return err
 	}

@@ -136,6 +136,7 @@ func (tx *Tx) begin(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer s.frames.ExclusiveRelease(f)
 	off := st.lower
 	ptr := MakePtr(st.tailPage, off)
 	rec := encodeTxHdr(tx.rec[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0)
@@ -150,7 +151,6 @@ func (tx *Tx) begin(ctx context.Context) error {
 	}
 	ob, err := ops.Bytes()
 	if err != nil {
-		s.frames.ExclusiveRelease(f)
 		return err
 	}
 	tx.main = wal.AppendTxBeginMain(tx.main[:0], wal.TxBeginMain{TxHdrPtr: uint64(ptr), Stream: tx.stream})
@@ -158,13 +158,12 @@ func (tx *Tx) begin(ctx context.Context) error {
 	s.logger.BeginChange(f)
 	s.applyAppend(f, off, rec, first)
 	// The ATT shard after the undo latch, across the append (3390 C6).
-	s.att.LockTx(tx.txid)
-	_, err = tx.logRecord(&tx.credits, wal.RecTxBegin)
-	if err == nil {
-		err = s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(ptr), LastUndoPtr: uint64(ptr), State: wal.ATTActive})
-	}
-	s.att.UnlockTx(tx.txid)
-	s.frames.ExclusiveRelease(f)
+	err = s.underATT(tx.txid, func() error {
+		if _, err := tx.logRecord(&tx.credits, wal.RecTxBegin); err != nil {
+			return err
+		}
+		return s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(ptr), LastUndoPtr: uint64(ptr), State: wal.ATTActive})
+	})
 	if err != nil {
 		return s.fail(fmt.Errorf("log TX_BEGIN of %#x: %w", tx.txid, err))
 	}
@@ -176,6 +175,14 @@ func (tx *Tx) begin(ctx context.Context) error {
 	s.bytes.Add(TxHdrBytes)
 	s.transactions.Add(1)
 	return nil
+}
+
+// underATT runs fn while it holds txid's shard of the active-transaction table,
+// and releases the shard also when fn panics.
+func (s *Store) underATT(txid uint64, fn func() error) error {
+	s.att.LockTx(txid)
+	defer s.att.UnlockTx(txid)
+	return fn()
 }
 
 // TxID returns the transaction id.
@@ -340,10 +347,16 @@ func (tx *Tx) latchTail(ctx context.Context) (uint32, error) {
 	if err != nil {
 		return pagecache.UnmappedFrame, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.frames.ExclusiveRelease(f)
+		}
+	}()
 	if err := tx.checkTail(f); err != nil {
-		s.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, s.fail(err)
 	}
+	ok = true
 	return f, nil
 }
 
@@ -566,16 +579,17 @@ func (tx *Tx) LogApplied(c *wal.Credits, typ wal.RecordType, main []byte, data [
 	} else {
 		tx.main = main
 	}
-	s.att.LockTx(tx.txid)
-	lsn, err := tx.logRecord(c, typ)
-	if err == nil {
+	var lsn int64
+	err := s.underATT(tx.txid, func() (err error) {
+		if lsn, err = tx.logRecord(c, typ); err != nil {
+			return err
+		}
 		e := wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(p.ptr), State: wal.ATTActive}
 		if !tx.undoNxt.IsNull() {
 			e.UndoNxtPtr, e.State = uint64(tx.undoNxt), wal.ATTAborting
 		}
-		err = s.att.SetLocked(e)
-	}
-	s.att.UnlockTx(tx.txid)
+		return s.att.SetLocked(e)
+	})
 	if err != nil {
 		err = fmt.Errorf("log record type %d of %#x: %w", typ, tx.txid, err)
 	}
@@ -953,6 +967,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	}
 	defer tx.dropCredits()
 	ls := latchSet{s: s}
+	defer ls.releaseAll()
 	nf, err := s.pager.NewPage(ctx, pagefile.FileKindUndo, al.Page)
 	if err != nil {
 		return err
@@ -961,12 +976,10 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	var tf uint32
 	if hasTail {
 		if tf, err = s.latchX(ctx, st.tailPage); err != nil {
-			ls.releaseAll()
 			return err
 		}
 		ls.add(tf)
 		if err := tx.checkTail(tf); err != nil {
-			ls.releaseAll()
 			return s.fail(err)
 		}
 	}
@@ -976,13 +989,11 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	}
 	f1, err := s.latchX(ctx, lo)
 	if err != nil {
-		ls.releaseAll()
 		return err
 	}
 	ls.add(f1)
 	f2, err := s.latchX(ctx, hi)
 	if err != nil {
-		ls.releaseAll()
 		return err
 	}
 	ls.add(f2)
@@ -997,7 +1008,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	if !dirZero {
 		h := pagefile.HeaderFromWords(dirHdr)
 		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
-			ls.releaseAll()
 			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 		}
 	}
@@ -1010,7 +1020,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		err = corruptPage(dirPage, "directory entry set on a page without a header")
 	}
 	if err != nil {
-		ls.releaseAll()
 		return s.fail(err)
 	}
 	mapHdr := s.loadWords(mf, 0)
@@ -1018,19 +1027,16 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	if !mapZero {
 		h := pagefile.HeaderFromWords(mapHdr)
 		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
-			ls.releaseAll()
 			return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
 		}
 	}
 	mword, shift, ok := pagefile.SpaceMapField(al.PageInGroup)
 	if !ok {
-		ls.releaseAll()
 		return s.fail(corruptPage(al.MapPage, "space-map field out of range"))
 	}
 	mapWords := s.arena.Words(mf)
 	cur := atomic.LoadUint64(&mapWords[mword])
 	if pagefile.SpaceCodeAt(cur, shift) != pagefile.SpaceFree {
-		ls.releaseAll()
 		return s.fail(corruptPage(al.MapPage, "allocated undo page is not FREE in the space map"))
 	}
 
@@ -1083,7 +1089,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		}
 		ob, err := o.Bytes()
 		if err != nil {
-			ls.releaseAll()
 			return err
 		}
 		frame := [4]uint32{nf, tf, df, mf}[i]
@@ -1123,7 +1128,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	}
 	atomic.StoreUint64(&mapWords[mword], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceAllocated))
 	_, err = tx.logRecord(&tx.credits, wal.RecUndoPageInit)
-	ls.releaseAll()
 	if err != nil {
 		return s.fail(fmt.Errorf("log UNDO_PAGE_INIT of stream %d: %w", tx.stream, err))
 	}

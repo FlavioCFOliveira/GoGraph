@@ -293,27 +293,34 @@ func (r *Ring) put(i int, f uint32, b Binding) {
 // evictor. On error the slot keeps its previous content.
 func (r *Ring) acquire(ctx context.Context) (uint32, int, error) {
 	i, f, b := r.take()
+	taken := false
+	defer func() {
+		if !taken { // an error, or a panic of ctx
+			r.put(i, f, b)
+		}
+	}()
 	if f != UnmappedFrame {
 		if r.ev.Reclaim(f, b) {
+			taken = true
 			return f, i, nil
 		}
 		if r.strategy.writesBack() && r.ownDirty(f, b) {
 			if err := r.pager.WriteBack(ctx, f); err != nil {
-				r.put(i, f, b)
 				return UnmappedFrame, -1, err
 			}
 			r.pager.stats.ringWriteBacks.Add(1)
 			if r.ev.Reclaim(f, b) {
 				r.pager.stats.ringDirtyReclaims.Add(1)
+				taken = true
 				return f, i, nil
 			}
 		}
 	}
 	nf, err := r.ev.AcquireFree(ctx)
 	if err != nil {
-		r.put(i, f, b)
 		return UnmappedFrame, -1, err
 	}
+	taken = true
 	return nf, i, nil
 }
 

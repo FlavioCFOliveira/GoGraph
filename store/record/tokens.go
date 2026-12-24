@@ -513,10 +513,12 @@ func (l *tokenCreateLog) LogLeaf(c pagecache.PageChange) error {
 	if err != nil {
 		return err
 	}
+	logged := false
+	defer me.done(&logged)
 	l.changes = [3]pagecache.PageChange{l.outer, c, mc}
 	rec := pagecache.PageRecord{Type: wal.RecSys, Main: l.main, Changes: l.changes[:]}
 	_, err = l.env.logger.LogWith(l.credits, &l.buf, &rec)
-	me.done(err)
+	logged = err == nil
 	l.changes = [3]pagecache.PageChange{}
 	return err
 }

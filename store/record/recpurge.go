@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/versionpath"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -230,6 +231,9 @@ type PurgeStats struct {
 	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit, DenseRemoved uint64
 	// Hinted counts head stamps rewritten by the §7.4 hint.
 	Hinted uint64
+	// Walked counts the undo records read to find what replaced a version. It
+	// grows by a few for each version purged, however long the chain is (rmp #3959).
+	Walked uint64
 }
 
 // SlotPurger implements [undo.RecordPurger] for node and relationship
@@ -262,12 +266,13 @@ type SlotPurger struct {
 	main       []byte
 	credits    wal.Credits
 	rb         undo.ReadBuffer
+	paths      versionpath.Paths
 	cut        undo.BackLinkCut
 	retiredPgs [maxPurgeRuns]uint64
 	nretired   int
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
-	retiredN, cuts, walkLimit, denseRemoved, hinted          atomic.Uint64
+	retiredN, cuts, walkLimit, denseRemoved, hinted, walked  atomic.Uint64
 }
 
 // purgeRun is one run a PURGE REMOVE record frees: a record body (the
@@ -304,7 +309,7 @@ func (p *SlotPurger) Stats() PurgeStats {
 		Removed: p.removed.Load(), Skipped: p.skipped.Load(), Slots: p.slots.Load(),
 		Released: p.released.Load(), Runs: p.runsFreed.Load(), ChainPages: p.chainFreed.Load(),
 		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(), WalkLimit: p.walkLimit.Load(),
-		DenseRemoved: p.denseRemoved.Load(), Hinted: p.hinted.Load(),
+		DenseRemoved: p.denseRemoved.Load(), Hinted: p.hinted.Load(), Walked: p.walked.Load(),
 	}
 }
 
@@ -699,7 +704,8 @@ func (l *purgeLeafLogger) LogLeaf(change pagecache.PageChange) error {
 // purgeSuperseded frees what the before-image of rec (version V0) references
 // and the version V1 that rec's write produced does not, when V1 is no longer
 // the head: it finds the UPDATE record R2 that replaced V1 by walking the
-// version chain from the head, and logs the frees with the cut of R2's
+// version chain from the head, or in the path of an earlier walk
+// (internal/versionpath), and logs the frees with the cut of R2's
 // back-link in one PURGE REMOVE record (see recpurge.go). It returns
 // errPurgeSkip when nothing links to rec (already cut) or nothing is to be
 // freed, errRetry when the record changed under the latches.
@@ -712,7 +718,20 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	want := undo.Expect{Kind: undo.KindUpdate, TargetKind: rec.TargetKind, TargetID: id}
 	var r2 undo.Record
 	found := false
-	for range MaxSupersedeWalk {
+	if at, by, ok := p.paths.Superseder(rec); ok {
+		kept := want
+		kept.TxID = by
+		p.walked.Add(1)
+		r, err := p.undo.Read(ctx, at, kept, &p.rb)
+		if err != nil {
+			return err
+		}
+		if r.BackLink() == rec.Ptr {
+			r2, found = r, true
+		}
+	}
+	p.paths.Start(p.head.Header.Stamp)
+	for n := 0; !found && n < MaxSupersedeWalk; n++ {
 		if ptr == 0 {
 			return errPurgeSkip
 		}
@@ -720,8 +739,11 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 		if err != nil {
 			return err
 		}
+		p.walked.Add(1)
+		p.paths.Visit(&r)
 		if r.BackLink() == rec.Ptr {
 			r2, found = r, true
+			p.paths.Reached(rec)
 			break
 		}
 		ptr = r.BackLink()

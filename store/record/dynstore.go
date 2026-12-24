@@ -441,13 +441,19 @@ func (s *DynStore) latchPlace(ctx context.Context, sp *runSpace) (uint32, dynHea
 	if err != nil {
 		return pagecache.UnmappedFrame, dynHead{}, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.io.frames.ExclusiveRelease(f)
+		}
+	}()
 	var head [dynHeadWords]uint64
 	s.io.arena.CopyWords(f, 0, head[:])
 	dh, err := decodeDynHead(&head, sp.page, false)
 	if err != nil || !dh.bm.spanIs(sp.first, sp.units, false) {
-		s.io.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, dynHead{}, errSpaceLost
 	}
+	ok = true
 	return f, dh, nil
 }
 
@@ -466,6 +472,12 @@ func (s *DynStore) latchRun(ctx context.Context, ref PagePtr, owner uint64, kind
 	if err != nil {
 		return pagecache.UnmappedFrame, dynHead{}, runHeader{}, err
 	}
+	held := false
+	defer func() {
+		if !held {
+			s.io.frames.ExclusiveRelease(f)
+		}
+	}()
 	var head [dynHeadWords]uint64
 	var rw [2]uint64
 	s.io.arena.CopyWords(f, 0, head[:])
@@ -475,9 +487,9 @@ func (s *DynStore) latchRun(ctx context.Context, ref PagePtr, owner uint64, kind
 		err = dynCorrupt(page, "run does not belong to the record that references it")
 	}
 	if err != nil {
-		s.io.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, dynHead{}, runHeader{}, err
 	}
+	held = true
 	return f, dh, h, nil
 }
 
@@ -641,17 +653,20 @@ func (s *DynStore) SetSpaceClass(ctx context.Context, page uint64, want pagefile
 	if err != nil {
 		return pagecache.UnmappedFrame, false, err
 	}
+	held := false
+	defer func() {
+		if !held {
+			s.io.frames.ExclusiveRelease(mf)
+		}
+	}()
 	mw := s.io.arena.Words(mf)
 	cur := pagefile.SpaceCodeAt(atomic.LoadUint64(&mw[word]), shift)
 	switch {
 	case fresh && cur != pagefile.SpaceFree:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, dynCorrupt(mapPage, "allocated dynamic page is not FREE in the space map")
 	case !fresh && cur == pagefile.SpaceFree:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, dynCorrupt(mapPage, "dynamic page with runs is FREE in the space map")
 	case cur == want:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, nil
 	}
 	s.logger.BeginChange(mf)
@@ -665,5 +680,6 @@ func (s *DynStore) SetSpaceClass(ctx context.Context, page uint64, want pagefile
 	}
 	atomic.StoreUint64(&mw[word], pagefile.WithSpaceCode(atomic.LoadUint64(&mw[word]), shift, want))
 	ops.MapSet(idx, uint8(want))
+	held = true
 	return mf, true, nil
 }

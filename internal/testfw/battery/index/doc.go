@@ -33,6 +33,11 @@
 //   - Statistics (TestStatisticsBundles): a refresh persists bundles that decode
 //     with exact label counts; a corrupted bundle is refused with
 //     stats.ErrBundleCorrupt and the store and a new engine stay usable.
+//   - Purge of entries under open snapshots (TestPurgeKeepsWhatSnapshotsSee_4018):
+//     a few entities change without pause, with returning values, deletes and
+//     rollbacks, while snapshots open and close and another index comes and goes;
+//     at every open snapshot the property and token indexes find what a scan of
+//     the records finds.
 //   - Dropping an index (TestDropSchemaFreesPages): once purge has run, the
 //     dropped tree's pages are free again, so rebuilding the same index does
 //     not grow index.bin.

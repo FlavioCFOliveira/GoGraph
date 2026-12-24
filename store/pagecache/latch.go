@@ -451,10 +451,35 @@ func (t *FrameTable) ExclusiveAcquireBound(ctx context.Context, f uint32, b Bind
 }
 
 // exclusiveAcquire is ExclusiveAcquire; with want other than anyBinding it
-// gives up (false, nil) once f stops holding want.
+// gives up (false, nil) once f stops holding want. ctx is used on the blocked
+// path only.
 func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Binding) (bool, error) {
 	w := &t.state[f]
-	parked := false
+	if s := w.Load(); !exclusiveBlocked(s) && w.CompareAndSwap(s, (s|bitX)&^bitXPending) {
+		return true, nil
+	}
+	return t.exclusiveWait(ctx, f, want)
+}
+
+// exclusiveWait is exclusiveAcquire past its first attempt.
+func (t *FrameTable) exclusiveWait(ctx context.Context, f uint32, want Binding) (bool, error) {
+	w := &t.state[f]
+	parked, returned := false, false
+	defer func() {
+		if !returned && parked {
+			// A method of ctx panicked (rmp #3969): withdraw the X_PENDING of an
+			// earlier park, as a waiter that gives up does.
+			t.dropPending(f)
+		}
+	}()
+	ok, err := t.exclusiveLoop(ctx, w, f, want, &parked)
+	returned = true
+	return ok, err
+}
+
+// exclusiveLoop is the loop of exclusiveWait. It sets *parked once a park may
+// have set X_PENDING.
+func (t *FrameTable) exclusiveLoop(ctx context.Context, w *atomic.Uint64, f uint32, want Binding, parked *bool) (bool, error) {
 	for spins := 0; ; spins++ {
 		s := w.Load()
 		if !exclusiveBlocked(s) {
@@ -465,7 +490,7 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 		}
 		if want != anyBinding {
 			if !t.Holds(f, want) {
-				if parked {
+				if *parked {
 					// An earlier park set X_PENDING; a waiter that gives up
 					// withdraws it, or shared acquirers of the frame's next
 					// page would wait for a writer that never comes.
@@ -489,7 +514,7 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 			}
 			return false, err
 		}
-		parked = true
+		*parked = true
 		spins = 0
 	}
 }

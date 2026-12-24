@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -321,6 +322,35 @@ func (t *Tx[N, W]) abortEmpty(txid uint64) error {
 	return err
 }
 
+func init() {
+	admitseam.Register(func(ctx context.Context, tx any) error {
+		t, ok := tx.(interface{ admitWriter(context.Context) error })
+		if !ok {
+			return fmt.Errorf("%w: %T is not a paged transaction", ErrInvalidConfig, tx)
+		}
+		return t.admitWriter(ctx)
+	})
+}
+
+// admitWriter takes the write-admission slot of an explicit transaction, unless
+// it holds one (a bounded transaction always does, [Graph.begin]). The slot is
+// kept until the transaction ends (D618). The transaction's first write calls it;
+// a caller that takes a lock of its own around its writes calls it before that
+// lock, through internal/admitseam (rmp #4011).
+func (t *Tx[N, W]) admitWriter(ctx context.Context) error {
+	if t.done {
+		return ErrTxDone
+	}
+	if t.admitted {
+		return nil
+	}
+	if err := t.g.admit.acquire(ctx); err != nil {
+		return err
+	}
+	t.admitted = true
+	return nil
+}
+
 // ensureWriter makes the transaction a writer at its first write: it mints
 // the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table
 // when bounded (before the first stamp reaches a page), binds the claim state
@@ -334,15 +364,13 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 		return nil
 	}
 	g := t.g
-	if !t.admitted {
-		// An explicit transaction's first write (D618); the slot is kept
-		// until the transaction ends, even when the begin below fails.
-		if err := g.admit.acquire(ctx); err != nil {
-			return err
-		}
-		t.admitted = true
+	if err := t.admitWriter(ctx); err != nil {
+		return err
 	}
 	txid, info, err := g.c.Status.Begin(ctx, t.flags&(mvcc.ImplicitTxBit|mvcc.BoundedTxBit))
+	if errors.Is(err, mvcc.ErrNoUndoStream) {
+		return fmt.Errorf("paged: begin write transaction: %w%s", err, g.c.heldText())
+	}
 	if err != nil {
 		return fmt.Errorf("paged: begin write transaction: %w", err)
 	}

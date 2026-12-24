@@ -126,7 +126,7 @@ type sysMetaEdit struct {
 // semaphore, so a different value is corruption — marks the frame dirty,
 // stores v with an atomic store (§1.3) and returns the edit and the block's
 // change (one META_SET op built in ops). The caller logs the change in its
-// record, then calls [sysMetaEdit.done] with the logging error.
+// record and defers [sysMetaEdit.done], which it tells whether it was logged.
 func (e *sysEnv) setMeta(ctx context.Context, slot int, want, v uint64, ops *wal.OpBuffer) (*sysMetaEdit, pagecache.PageChange, error) {
 	return e.setMetaOf(ctx, pagefile.FileKindIndex, slot, want, v, ops)
 }
@@ -141,37 +141,41 @@ func (e *sysEnv) setMetaOf(ctx context.Context, k pagefile.FileKind, slot int, w
 	if err != nil {
 		return nil, pagecache.PageChange{}, err
 	}
+	held := false
+	defer func() {
+		if !held {
+			e.frames.ExclusiveRelease(f)
+		}
+	}()
 	words := e.arena.Words(f)
 	h := pagefile.HeaderFromWords([4]uint64{
 		atomic.LoadUint64(&words[0]), atomic.LoadUint64(&words[1]),
 		atomic.LoadUint64(&words[2]), atomic.LoadUint64(&words[3]),
 	})
 	if h.Type != pagefile.PageTypeMeta {
-		e.frames.ExclusiveRelease(f)
 		return nil, pagecache.PageChange{}, metaCorruptOf(k, "page 1 is not a meta page")
 	}
 	cur := atomic.LoadUint64(&words[w])
 	if cur != want {
-		e.frames.ExclusiveRelease(f)
 		return nil, pagecache.PageChange{}, metaCorruptOf(k, "meta slot changed outside its store")
 	}
 	ops.Reset()
 	ops.MetaSet(uint8(slot), v) //nolint:gosec // G115: slot < pagefile.MetaSlots, checked by MetaSlotWord
 	b, err := ops.Bytes()
 	if err != nil {
-		e.frames.ExclusiveRelease(f)
 		return nil, pagecache.PageChange{}, err
 	}
 	e.logger.BeginChange(f)
 	atomic.StoreUint64(&words[w], v)
+	held = true
 	return &sysMetaEdit{env: e, words: words, frame: f, word: w, old: cur}, pagecache.PageChange{Frame: f, Ops: b}, nil
 }
 
-// done ends the edit: when its record was not logged (logErr != nil) the slot
-// gets its old value back, so the frame holds exactly the logged state; the
-// latch is released either way.
-func (m *sysMetaEdit) done(logErr error) {
-	if logErr != nil {
+// done ends the edit: when its record was not logged (*logged false: an error, or
+// a panic before it) the slot gets its old value back, so the frame holds exactly
+// the logged state; the latch is released either way. It is deferred.
+func (m *sysMetaEdit) done(logged *bool) {
+	if !*logged {
 		atomic.StoreUint64(&m.words[m.word], m.old)
 	}
 	m.env.frames.ExclusiveRelease(m.frame)
@@ -203,6 +207,8 @@ func (e *sysEnv) logMetaSetAt(ctx context.Context, k pagefile.FileKind, slot int
 	if err != nil {
 		return 0, err
 	}
+	logged := false
+	defer me.done(&logged)
 	var buf pagecache.LogBuffer
 	changes := [1]pagecache.PageChange{change}
 	rec := pagecache.PageRecord{
@@ -211,7 +217,7 @@ func (e *sysEnv) logMetaSetAt(ctx context.Context, k pagefile.FileKind, slot int
 		Changes: changes[:],
 	}
 	lsn, err := e.logger.LogWith(&cr, &buf, &rec)
-	me.done(err)
+	logged = err == nil
 	return lsn, err
 }
 

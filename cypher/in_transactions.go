@@ -30,8 +30,12 @@ package cypher
 //     entity the body created, or a property it set, readable after the CALL;
 //     at S0 it would not exist yet.
 //
-// The schema gate is held weakly for the whole statement, so the catalog a batch
-// was planned against is the catalog it commits against.
+// Each batch holds the schema gate weakly from its physical build to its commit
+// checks, as every autocommit write does; nothing is held between batches, so a
+// DDL statement can take effect between two of them. The gate is not held for the
+// whole statement, because each batch waits for a write-admission slot and that
+// wait must hold no gate ([Engine.schemaGate], rmp #4011). The outer query and the
+// clauses after the CALL are reads and take no gate.
 
 import (
 	"context"
@@ -189,12 +193,6 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	if err != nil {
 		return nil, err
 	}
-	schemaTok, err := e.schemaGate.WeakLockCtxAuto(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("cypher: acquire schema gate: %w", err)
-	}
-	defer e.schemaGate.WeakUnlock(schemaTok)
-
 	// The batches commit through one session, so each one starts after the
 	// previous one is visible. The caller's own session serves when there is one,
 	// which also gives the caller read-your-own-writes on its next statement.
@@ -224,11 +222,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		outer = op
 	}
 	outerClosed := false
-	defer func() {
-		if !outerClosed {
-			_ = outer.Close()
-		}
-	}()
+	defer closeUnlessEnded(outer, &outerClosed)
 	if ierr := outer.Init(ctx); ierr != nil {
 		return nil, &InTransactionsError{Batch: 1, Err: ierr}
 	}
@@ -345,10 +339,8 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	if berr != nil {
 		return nil, fail(0, fmt.Errorf("cypher: build plan: %w", berr))
 	}
-	r := newResultWithLimit(exec.Run(ctx, op, cols), cols, e.maxResultRows, e.maxResultBytes)
-	r.globalMem = e.globalMem
+	r := e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, nil, nil)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
-	r.materialize()
 	r.counters = &counters
 	if serr := endLife.check(); serr != nil {
 		_ = r.Close()
