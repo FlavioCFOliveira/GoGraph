@@ -24,10 +24,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 

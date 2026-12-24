@@ -82,10 +82,15 @@ var errControlInDoubt = errors.New("wal: the control file on the disk is the old
 // directory fsync. A paged control file also gets the identity of the new file, which c
 // then holds. An error that wraps errControlInDoubt must stop the writer.
 func (w *Writer) publishControl(c *Control, preRename, preDirFsync string) error {
+	return w.publishControlAt(w.path, c, preRename, preDirFsync)
+}
+
+// publishControlAt is publishControl for the log at walPath.
+func (w *Writer) publishControlAt(walPath string, c *Control, preRename, preDirFsync string) error {
+	path := ControlPath(walPath)
 	if c.Version != ControlVersionPaged {
-		return writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), encodeControl(*c), preRename, preDirFsync)
+		return writeFileDurably(w.fsys, w.dirFsync, path, encodeControl(*c), preRename, preDirFsync)
 	}
-	path := ControlPath(w.path)
 	tmp := path + tmpSuffix
 	discard := func(what string, err error) error {
 		_ = w.fsys.Remove(tmp) // a leftover is overwritten by the next one

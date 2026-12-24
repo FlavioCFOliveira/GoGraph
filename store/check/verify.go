@@ -1,0 +1,161 @@
+// Package check checks the files of a closed store, and repairs a damaged end of its
+// write-ahead log. An open of a store does neither: it refuses damage that it meets. The
+// command gograph-check runs both.
+package check
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// VerifyOptions configures [Verify]. The zero value is ready to use.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
+type VerifyOptions struct {
+	// CrossReferences also checks the content against itself: relationships against
+	// nodes, indexes and constraints against properties, counters against a recount. It
+	// takes several times as long, and memory in proportion to the number of nodes and
+	// relationships. The store must have been closed before: after a crash, open and
+	// close it first.
+	CrossReferences bool
+}
+
+// VerifyFinding is one defect of a store.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
+type VerifyFinding struct {
+	// File is the file, relative to the directory of the store; empty for the whole store.
+	File string
+	// Page is the page in it, and -1 when the finding is about no single page.
+	Page int64
+	// Offset is the byte in the page, or for the write-ahead log the position; -1 when
+	// there is none.
+	Offset int64
+	// Rule names the check that failed.
+	Rule string
+	// Text describes the finding.
+	Text string
+	// Harmless marks what a crash leaves and the next open puts right.
+	Harmless bool
+}
+
+func (f VerifyFinding) String() string {
+	s := f.File
+	if f.Page >= 0 {
+		s += fmt.Sprintf(" page %d", f.Page)
+	}
+	if f.Offset >= 0 {
+		s += fmt.Sprintf(" at %d", f.Offset)
+	}
+	return fmt.Sprintf("%s: %s: %s", s, f.Rule, f.Text)
+}
+
+// VerifyReport is what [Verify] found.
+//
+// Concurrency: read-only once returned, and safe for concurrent use.
+type VerifyReport struct {
+	Findings []VerifyFinding
+	// Truncated tells that there are more findings than the report keeps.
+	Truncated bool
+	// Pages and Frames are the pages and the records of the log that were read.
+	Pages, Frames uint64
+}
+
+// OK reports whether the store is sound: no finding, or harmless ones only.
+func (r *VerifyReport) OK() bool {
+	if r.Truncated {
+		return false
+	}
+	for i := range r.Findings {
+		if !r.Findings[i].Harmless {
+			return false
+		}
+	}
+	return true
+}
+
+// Verify reads the whole store in dir and checks it: every checksum, the headers and
+// stamps, the log, the space maps, the trees and the records (docs/persistence.md). It
+// writes nothing. No process may have the store open (wal.ErrWALLocked).
+//
+// The error reports that the check could not run: dir holds no store of this format, a
+// file cannot be read, or ctx ended. A damaged store gives a report and no error.
+//
+// After an unexpected end of the log (PagedOutcome.DiscardedTail of the open, without a
+// power failure), run it before the store takes new writes: it names the pages that are
+// newer than the log, and new writes hide them.
+func Verify(ctx context.Context, dir string, o VerifyOptions) (*VerifyReport, error) {
+	unlock, err := lockForReading(dir)
+	if err != nil {
+		return nil, fmt.Errorf("check: verify %q: %w", dir, err)
+	}
+	defer unlock()
+	return verify(ctx, dir, o)
+}
+
+// verify is Verify without the lock.
+func verify(ctx context.Context, dir string, o VerifyOptions) (*VerifyReport, error) {
+	level := storecheck.LevelStructure
+	if o.CrossReferences {
+		level = storecheck.LevelCrossRef
+	}
+	rep, err := storecheck.Check(ctx, storecheck.Input{FS: pagefile.NewOSFS(nil), WALFS: readOnlyWALFS{}, Dir: dir}, level)
+	if err != nil {
+		return nil, fmt.Errorf("check: verify %q: %w", dir, err)
+	}
+	out := &VerifyReport{Truncated: rep.Truncated, Pages: rep.Stats.Pages, Frames: rep.Stats.Frames}
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		page := int64(-1)
+		if f.Page != storecheck.NoPage {
+			page = int64(f.Page) //nolint:gosec // G115: a page number
+		}
+		out.Findings = append(out.Findings, VerifyFinding{File: f.File, Page: page, Offset: f.Offset, Rule: string(f.Kind), Text: f.Detail, Harmless: f.Kind.Benign()})
+	}
+	return out, nil
+}
+
+// readOnlyWALFS reads the log through the operating system.
+type readOnlyWALFS struct{}
+
+func (readOnlyWALFS) OpenFile(path string, _ int) (wal.WALFile, error) {
+	return os.Open(path) //nolint:gosec // G304: a file of the store that the caller names
+}
+
+func (readOnlyWALFS) ReadDir(dir string) ([]string, error) { return pagefile.NewOSFS(nil).ReadDir(dir) }
+
+// lockForReading makes sure that no process has the store in dir open, for as long as the
+// caller reads it, and that there is one. It creates nothing: a store without a lock file
+// has never been opened where it is, so nobody holds it.
+func lockForReading(dir string) (unlock func(), err error) {
+	walPath := filepath.Join(dir, paged.WALFileName)
+	c, ok, err := wal.ReadControl(walPath)
+	switch {
+	case err != nil && !errors.Is(err, wal.ErrControlCorrupt):
+		return nil, err
+	case err == nil && !ok:
+		if _, serr := os.Stat(filepath.Join(dir, pagefile.PagesDir)); serr != nil {
+			return nil, fmt.Errorf("%w: there is no store", fs.ErrNotExist)
+		}
+	case err == nil && c.Version != wal.ControlVersionPaged:
+		return nil, &store.LegacyFormatError{Dir: dir, ControlVersion: c.Version}
+	}
+	if _, err := os.Stat(wal.LockPath(walPath)); errors.Is(err, fs.ErrNotExist) {
+		return func() {}, nil
+	}
+	lock, err := wal.LockDir(walPath)
+	if err != nil {
+		return nil, err
+	}
+	return lock.Unlock, nil
+}

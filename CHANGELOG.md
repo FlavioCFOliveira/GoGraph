@@ -238,6 +238,13 @@ deprecated before.
   `cypher/expr.EvalError.Unwrap`; the gauge `cypher.expr.regex_cache.bytes` (rmp #3988).
   passes them to a build, which fails with `bulk.ErrUnnamedCodec` when one is missing, unless
   `BuildOptions.UnnamedCodecs` states that the codecs have no names (rmp #3996).
+- Package `store/check`: `Verify` and `Repair`, with `VerifyOptions`, `VerifyReport`, `VerifyFinding`, `RepairOptions`,
+  `RepairReport`, `LostCommit` and `ErrNotRepairable`, and the command `cmd/gograph-check`: a check of a closed
+  store that reads every page, and a repair that ends a damaged log in a copy and names the lost commits
+  (rmp #3997).
+- `store.Opened.BackupDir`: a backup of the store while it is in use, with `store.BackupOptions`,
+  `store.BackupInfo`, `store.ErrBackupInProgress`, `store.ErrBackupWALLimit` and `store.ErrBackupTarget`
+  (rmp #3997).
 - `store.MixedFilesError` and `store.SharedFilesError`: an open refuses files that do not belong together, as in
   a copy of an open store or after the restore of a single file, and files with a second hard link.
   `Options.AssertNotCopied` skips the full read of the first open of a copy, and

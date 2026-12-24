@@ -681,6 +681,9 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	return nil
 }
 
+// Bound returns the value given to [Pager.RaiseBound] for data file k.
+func (p *Pager) Bound(k pagefile.FileKind) uint64 { return p.bounds[k].Load() }
+
 // RaiseBound tells the Pager that the meta slot pagefile.BoundSlot(k) of data file k holds
 // v. From then on a page that the slot covers and that reads as zeros is corruption. The
 // caller has logged the record that raised the slot and initialised the pages, or redo has

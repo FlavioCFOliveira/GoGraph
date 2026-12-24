@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -194,7 +193,7 @@ func (c *checker) typeOf(k pagefile.FileKind, pg uint64) pagefile.PageType {
 }
 
 // logFS adapts the WAL seam to the read-only surface of wal.OpenLogFS.
-type logFS struct{ fs faultfs.WALBackend }
+type logFS struct{ fs WALFS }
 
 // Open opens path read-only.
 func (l logFS) Open(path string) (io.ReadCloser, error) {

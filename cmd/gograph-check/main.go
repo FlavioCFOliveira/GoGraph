@@ -1,0 +1,125 @@
+// Command gograph-check checks a store directory, and repairs a damaged end of its
+// write-ahead log.
+//
+// # Usage
+//
+//	gograph-check verify [-cross] DIR
+//	gograph-check cut-log DIR NEW-DIR
+//
+// verify reads the whole store and prints what is wrong with it. It writes nothing. With
+// -cross it also checks the content against itself, which takes longer and needs memory in
+// proportion to the store; after a crash, open and close the store before that.
+//
+// cut-log writes a copy of the store into NEW-DIR, which must be absent or empty, with the
+// log cut where its intact part ends, prints the commits that are lost with it, and
+// verifies the copy. It refuses damage that a cut cannot repair. DIR is never changed.
+//
+// No process may have the store open.
+//
+// Exit status: 0 the store is sound, or was repaired; 1 it is damaged; 2 the command could
+// not run.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/check"
+)
+
+// Exit statuses.
+const (
+	exitSound   = 0
+	exitDamaged = 1
+	exitFailed  = 2
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+const usage = "usage: gograph-check verify [-cross] DIR\n       gograph-check cut-log DIR NEW-DIR"
+
+// run is main's testable body.
+func run(ctx context.Context, args []string, out, errw io.Writer) int {
+	fail := func(err error) int {
+		_, _ = fmt.Fprintf(errw, "gograph-check: %v\n", err) // nothing is left to report to
+		return exitFailed
+	}
+	if len(args) == 0 {
+		return fail(errors.New(usage))
+	}
+	fs := flag.NewFlagSet("gograph-check "+args[0], flag.ContinueOnError)
+	fs.SetOutput(errw)
+	fs.Usage = func() { _, _ = fmt.Fprintln(errw, usage); fs.PrintDefaults() }
+	switch args[0] {
+	case "verify":
+		cross := fs.Bool("cross", false, "also check the content against itself")
+		if err := fs.Parse(args[1:]); err != nil {
+			return exitFailed // the flag set has said why
+		}
+		if fs.NArg() != 1 {
+			return fail(errors.New(usage))
+		}
+		rep, err := check.Verify(ctx, fs.Arg(0), check.VerifyOptions{CrossReferences: *cross})
+		if err != nil {
+			return fail(err)
+		}
+		return printReport(out, errw, rep)
+	case "cut-log":
+		if err := fs.Parse(args[1:]); err != nil {
+			return exitFailed
+		}
+		if fs.NArg() != 2 {
+			return fail(errors.New(usage))
+		}
+		rep, err := check.Repair(ctx, fs.Arg(0), fs.Arg(1), check.RepairOptions{CutLog: true})
+		if errors.Is(err, check.ErrNotRepairable) {
+			_, _ = fmt.Fprintf(errw, "gograph-check: %v\n", err)
+			return exitDamaged
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := fmt.Fprint(out, rep); err != nil {
+			return fail(err)
+		}
+		return printReport(out, errw, rep.Verify)
+	}
+	return fail(errors.New(usage))
+}
+
+// printReport writes rep and returns the exit status for it.
+func printReport(out, errw io.Writer, rep *check.VerifyReport) int {
+	for _, f := range rep.Findings {
+		note := ""
+		if f.Harmless {
+			note = " (harmless)"
+		}
+		if _, err := fmt.Fprintf(out, "%v%s\n", f, note); err != nil {
+			_, _ = fmt.Fprintf(errw, "gograph-check: %v\n", err)
+			return exitFailed
+		}
+	}
+	code, state := exitSound, "the store is sound"
+	if !rep.OK() {
+		code, state = exitDamaged, "THE STORE IS DAMAGED"
+	}
+	if rep.Truncated {
+		state += "; there are more findings"
+	}
+	if _, err := fmt.Fprintf(out, "%s: %d pages and %d log records read, %d findings\n", state, rep.Pages, rep.Frames, len(rep.Findings)); err != nil {
+		_, _ = fmt.Fprintf(errw, "gograph-check: %v\n", err)
+		return exitFailed
+	}
+	return code
+}

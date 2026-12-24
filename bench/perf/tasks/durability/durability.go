@@ -53,6 +53,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/check"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -971,6 +972,31 @@ func taskTypes(k Keys) []*perf.TaskType {
 						}
 						return usageAnnotate(rc, s)
 					},
+				}, nil
+			},
+		},
+		{
+			Name: "StoreVerify", Unit: "page", Packages: []string{"store/check"},
+			New: func(perf.Params) (perf.Task, error) {
+				var s *StoreDB
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) (err error) {
+						if s, err = storeOf(rc, k.Store); err != nil {
+							return err
+						}
+						return s.prepareReopen()
+					},
+					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						rep, err := check.Verify(ctx, s.fx.Dir(), check.VerifyOptions{})
+						if err != nil {
+							return perf.Result{}, err
+						}
+						if !rep.OK() {
+							return perf.Result{}, fmt.Errorf("%w: the closed store does not verify: %v", ErrDurability, rep.Findings)
+						}
+						return perf.Result{Count: int64(rep.Pages)}, nil //nolint:gosec // G115: a page count
+					},
+					teardown: func(ctx context.Context, _ *perf.RunContext, _ perf.Result) error { return s.reopen(ctx) },
 				}, nil
 			},
 		},

@@ -9,10 +9,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"

@@ -30,6 +30,7 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 | `store/undo` | Undo pages, per-stream history, rollback, purge, retention |
 | `store/wal` | WAL v5 records, group commit, segments, control file |
 | `store/checkpoint` | Fuzzy checkpointer and active-transaction table |
+| `store/check` | `Verify` and `Repair` of a closed store; `cmd/gograph-check` runs them (§11) |
 | `store/recovery` | Redo from the last checkpoint; queues unfinished transactions for rollback |
 | `store/kernel` | Read cursors over the store, used by `graph/lpg`, Cypher, `search` and CSR projection |
 | `store/txn`, `store/txn/pagedcommit` | `txn.Store`: buffered Begin / Commit / Rollback over the paged engine |
@@ -141,7 +142,7 @@ An open that refuses a store has written nothing.
 
 **The end of the log.** After a power failure or a killed process the log can end with records that no fsync covered. No commit in them was acknowledged; Open cuts them off and reports the range in `Opened.PagedRecovery().DiscardedTail` and the metric `store.recovery.paged.tail_discarded`. Damage of durable bytes is something else: acknowledged commits may be lost, so Open refuses the store with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and `*store.LogDamageError`, which names the position, the proof and how far the log had been durable) and writes nothing. The rules and the cases that cannot be told apart are in the format, §14.8. The paged engine has no read-only open.
 
-When a store reports a `DiscardedTail` and the machine did not lose power or crash, treat it as damage: a killed process alone leaves at most one frame, cut by the end of the file. Close the store before it takes new writes and compare it with a backup.
+When a store reports a `DiscardedTail` and the machine did not lose power or crash, treat it as damage: a killed process alone leaves at most one frame, cut by the end of the file. Close the store before it takes new writes and run `check.Verify` (§11): it names the pages that are newer than the log, and new writes hide them.
 
 `OpenPagedCtx` must not run concurrently with another open of, or a build into, the same directory. `ctx` bounds creation, recovery and the schema load; the engine's goroutines live until Close.
 
@@ -306,7 +307,7 @@ Bolt status codes: `bolt/server/errors.go` and format §17.
 
 ## 11. Backup and restore
 
-A backup is a copy of the whole store directory, taken while no process has the store open. The module has no online backup.
+A backup is a copy of the store that `Opened.BackupDir` makes while the store is in use, or a copy of the whole store directory taken while no process has it open.
 
 **A restore goes into an empty directory, never over an existing store.** The first open of a copy recognises it as one, reads every page once, and refuses a copy whose files do not belong together (`*store.MixedFilesError`). Files that are put back in place with their times kept cannot be recognised. `PagedRecovery().CopyCheck` and the metric `store.open.copy_check` say when an open read the whole store, and why.
 
@@ -316,7 +317,27 @@ Do not make a copy out of hard links: the store refuses a data file or a log seg
 
 **Never copy the directory of an open store**, also when nothing seems to write to it. A copy reads the files one after another, while commits append to the WAL and checkpoints rewrite pages, move the redo position in `wal.control` and delete WAL segments. The copy then mixes several instants of the store. An open does not detect every such copy: some open without an error and later fail with `store.ErrCorruption`, and some answer with wrong values and no error at all.
 
-### Back up
+### Back up an open store
+
+```go
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/store"
+)
+
+// backup writes a backup of the open store o into dir, for example
+// /backup/gograph-2026-12-24.
+func backup(ctx context.Context, o *store.Opened[string, float64], dir string) (store.BackupInfo, error) {
+	return o.BackupDir(ctx, dir, store.BackupOptions{})
+}
+```
+
+The directory must be absent or empty. The backup is a store: every commit acknowledged before the call is in it, and those up to `info.End` in the log. Readers and writers do not wait. The backup reads every data file once and keeps the WAL written meanwhile from being removed: at 500 MB/s, 100 GB take 200 s, and 50 MB/s of WAL then hold 10 GB. `BackupOptions.MaxHeldBytes` limits that (default: the size of the data files, at least 1 GiB); above it the backup fails with `store.ErrBackupWALLimit`, so a slow destination cannot fill the disk of the store. `BackupOptions.BytesPerSec` limits the reading. A failed or cancelled backup removes what it created. `Close` cancels a running backup.
+
+A backup opened where it was written changes. Copy it into an empty directory and open the copy; its first open reads every page, which also checks the medium.
+
+### Back up a closed store
 
 1. Close the store. In the process that has it open, call `Close` and check that it returns nil (§8); a program that serves Bolt closes it with `Server.Shutdown` ([`bolt.md`](bolt.md#graceful-shutdown)). A process that died without closing leaves a store that can be copied too: the open of the copy recovers it (§7).
 2. Copy the directory, with its permissions, to a directory that does not exist yet:
@@ -404,6 +425,14 @@ Compare the figures with those of the store at the time of the backup.
    ```
 
 3. Open the store with the codecs it was created with. Commits made after the backup are not in it.
+
+### Check and repair
+
+`check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole closed store and reports what is damaged, by file, page and rule. It writes nothing. `CrossReferences` (`-cross`) also checks the content against itself; after a crash, open and close the store before that.
+
+A store that Open refuses with `*store.LogDamageError` has lost or damaged records of its log. The way back is a backup. Without one, `check.Repair(ctx, src, dst, check.RepairOptions{CutLog: true})`, or `gograph-check cut-log DIR NEW-DIR`, writes a copy whose log ends where its intact part ends, and lists every commit that is lost with it. It refuses, with `check.ErrNotRepairable`, damage before the last checkpoint and stores whose pages hold changes from after the cut. It never changes the damaged store, and Open never runs it.
+
+`gograph-check` exits with 0 for a sound store, 1 for a damaged one, and 2 when it could not run. Neither finds a page whose last write the device silently lost while the version before it is intact; a file system with checksums (ZFS, Btrfs) does.
 
 ## 12. Detecting a stopped store
 

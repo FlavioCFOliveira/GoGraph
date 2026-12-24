@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // Level selects how much of a store [Check] verifies. Each level includes the
@@ -261,9 +261,18 @@ type Input struct {
 	// os.O_RDONLY.
 	FS pagefile.FS
 	// WALFS is the WAL filesystem; files are opened with os.O_RDONLY.
-	WALFS faultfs.WALBackend
+	WALFS WALFS
 	// Dir is the store directory.
 	Dir string
+}
+
+// WALFS is the part of the WAL's filesystem seam that a check needs. The backends of
+// store/wal have it.
+//
+// Concurrency: a check calls it from one goroutine.
+type WALFS interface {
+	OpenFile(path string, flag int) (wal.WALFile, error)
+	ReadDir(dir string) ([]string, error)
 }
 
 // ErrInvalidInput reports an [Input] or [Level] [Check] cannot use.

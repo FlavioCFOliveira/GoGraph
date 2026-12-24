@@ -148,6 +148,7 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 				}
 				continue
 			}
+			c.checkNewerThanLog(k, pg)
 		} else {
 			// Rebuilt by the tail: the on-disk copy may be torn and is not
 			// verified, but it is read, so every byte of the file is read.
@@ -155,6 +156,9 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 				return err
 			}
 			c.rep.Stats.Pages++
+			if _, err := pagefile.VerifyCRC(&c.scratch, pg, k, seed); err == nil {
+				c.checkNewerThanLog(k, pg)
+			}
 		}
 		if err := c.readPage(k, pg, &c.scratch); err != nil {
 			return err
@@ -181,6 +185,19 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 		c.lsn[k][pg] = h.LSN
 	}
 	return nil
+}
+
+// checkNewerThanLog reports a page, read from the disk into c.scratch, that is newer than
+// the log: the log has lost its end (§14.8, U2), or the page belongs to another copy of the
+// store. Redo may repair the page all the same. Level 3 makes the check with the undo
+// records at hand for the pages that redo leaves alone.
+func (c *checker) checkNewerThanLog(k pagefile.FileKind, pg uint64) {
+	if _, redone := c.redo.pages[pageKey{k, pg}]; !c.log.read || pg == 0 || c.level >= LevelCrossRef && !redone {
+		return
+	}
+	if lsn := binary.LittleEndian.Uint64(c.scratch[:]); lsn > uint64(c.log.end) { //nolint:gosec // G115: a log position
+		c.addPage(KindPageHeader, k, pg, 0, "page LSN %d is above the end of the log, %d", lsn, c.log.end)
+	}
 }
 
 // seed returns the state in which the page checksums of the store start.

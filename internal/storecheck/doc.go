@@ -1,5 +1,5 @@
-// Package storecheck is the offline consistency checker of GoGraph's test
-// framework: the counterpart of Apache Lucene's CheckIndex
+// Package storecheck is the offline consistency checker of a store, behind
+// check.Verify and the test framework: the counterpart of Apache Lucene's CheckIndex
 // (lucene/core/src/java/org/apache/lucene/index/CheckIndex.java), which the
 // Lucene test framework runs on every index directory a test closes
 // (tests/store/BaseDirectoryWrapper.close) and whose coverage
@@ -9,7 +9,7 @@
 //
 // storecheck reads a closed paged store — the six data files under pages/
 // and the write-ahead log — through the two filesystem seams of the engine
-// (pagefile.FS and the WAL seam, faultfs.WALBackend), verifies it against
+// (pagefile.FS and the WAL seam, [WALFS]), verifies it against
 // docs/storage-format-v1.md, and returns a [Report] whose every [Finding]
 // names its level, file, page, byte offset and kind. It never writes: data
 // files are opened with os.O_RDONLY and WAL files are opened read-only through

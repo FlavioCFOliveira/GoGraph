@@ -90,6 +90,8 @@ type Components struct {
 	// indexed by pagefile.FileKind; nil elsewhere.
 	Allocs [7]*pagefile.Allocator
 
+	backup backupSlot
+
 	Status  *mvcc.CommitStatus
 	Clock   *mvcc.Clock
 	Horizon *mvcc.Horizon
@@ -1254,6 +1256,7 @@ func (c *Components) Close(ctx context.Context) error {
 // doClose is the body of [Components.Close].
 func (c *Components) doClose(ctx context.Context) error {
 	c.closing.Store(true)
+	c.backup.stop()
 	var errs []error
 	qctx := ctx
 	if _, ok := ctx.Deadline(); !ok {

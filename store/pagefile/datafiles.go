@@ -347,6 +347,9 @@ func (d *DataFiles) File(k FileKind) File {
 	return d.files[k]
 }
 
+// FS returns the filesystem the files were opened through.
+func (d *DataFiles) FS() FS { return d.fsys }
+
 // Dir returns the directory holding the data files.
 func (d *DataFiles) Dir() string { return d.dir }
 

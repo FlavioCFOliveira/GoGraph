@@ -794,6 +794,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `SnapshotRelease` | node |  | graph/lpg, graph/mvcc |
 | `StoreDB` | node (fixture build) | nodes: int = 0, degree: int = 0 | store, bench/perf/fixture |
 | `StoreOpen` | open |  | store, store/recovery, graph/lpg/paged, store/wal, store/pagefile, store/record, store/undo, graph/codec |
+| `StoreVerify` | page |  | store/check |
 | `StructureGraph` | arc (fixture build) | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
 | `StructureSources` | feed (fixture build) | width: int = 0 |  |
 | `StructureStore` | arc (fixture build) | graph: string = rmat | store/bulk, graph/lpg/paged, bench/perf/fixture |

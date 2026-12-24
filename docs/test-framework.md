@@ -41,7 +41,7 @@ it. Each principle has one mechanism here:
 | A directory that forgets unsynced data at a crash | `simdisk.Disk.CrashHost`, `simdisk.Disk.CrashProcess` | `internal/testfw/simdisk` |
 | Random I/O errors, a full disk, open-handle tracking | `faultfs.Controller` | `internal/testfw/faultfs` |
 | Named test points inside protocols | `tpoint.Install` | `internal/testfw/tpoint` |
-| The index is checked whenever a test closes it | the epilogue of `storetest.Open`, `storecheck.Check` | `internal/testfw/storetest`, `internal/testfw/storecheck` |
+| The index is checked whenever a test closes it | the epilogue of `storetest.Open`, `storecheck.Check` | `internal/testfw/storetest`, `internal/storecheck` |
 | A naive model duels the real implementation | `model.Driver`, `model.AssertEqual` | `internal/testfw/model` |
 | One base test class per interface | the suites of section 8 | `internal/testfw/conform` |
 | The same work serial and on many threads | `stress.SameAsSerial` | `internal/testfw/stress` |
@@ -372,7 +372,7 @@ The other batteries cover storage and the graph surfaces: `internal/testfw/batte
 through Cypher and `store/txn`, UNIQUE and property indexes, long values, write conflicts, cancelled contexts
 and long read transactions, over a working set of fixed size. The store is closed and opened again, and its
 process killed with SIGKILL, many times. After each open the whole content is compared with the one that the
-acknowledged operations give, and `storecheck` checks the closed files at level 3. Samples of memory,
+acknowledged operations give, each writer reads its item back after every operation, and `storecheck` checks the closed files at level 3. Samples of memory,
 goroutines, files, undo, store and WAL size go to a CSV file; the run fails when one of them grows after the
 warm-up.
 
@@ -385,6 +385,8 @@ GOGRAPH_ENDURANCE=4h GOGRAPH_ENDURANCE_MIX=write GOGRAPH_ENDURANCE_DIR=/data/end
 
 The mixes are `write`, `read`, `smallcache` and `balanced`; without one the seed draws it. The directory must
 be empty or absent. It keeps the store, `samples.csv`, `lives.log` and `verdict.txt`.
+`GOGRAPH_ENDURANCE_MAXWRITE` limits what the run may write, in GiB: the writers slow down to spread it over the
+duration, and the run ends when it is reached. Without it a run with small caches writes hundreds of GB.
 `TestChecksDetectDefects` injects a lost write, a torn write, a snapshot that stays open and leaks of
 goroutines, files and memory, and requires each to be reported.
 

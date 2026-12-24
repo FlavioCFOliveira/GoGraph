@@ -1066,6 +1066,8 @@ Every rule is applied before anything is removed or cut. A log that ends at or b
 | U2 | after the last checkpoint, the log is cut exactly between two frames, or its last segment is deleted | C1: opens |
 | U3 | a damaged frame whose real content has a sector of zeros | C3 |
 
+`check.Verify` names the pages that are newer than a log which U2 has shortened, as long as no new write has passed their LSN. `check.Repair` with `CutLog` ends a log with proven damage (C2, C5) at V, in a copy, when `durableFloor` ≤ V, no stamp has a `redoPos` above V and no page an LSN above V; it reports the commits it drops.
+
 A write that returns short breaks the writer rule; the writer then stops. A power failure right after it can lead to a refused open, and loses no acknowledged commit.
 
 ---
@@ -1134,6 +1136,18 @@ Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregi
 * RAM keeps, per counter, the deltas of committed transactions with commit ts > horizon, ordered by commit ts, folded or not.
 * `count(s) = count − Σ(folded deltas with ts > s) + Σ(unfolded deltas with ts ≤ s) + own uncommitted deltas`.
 * The log is charged to the shared budget (D17a) and bounded by `CountDeltaLogMaxEntries` (RAM constant, set by 3442); trimming records `exactFloorTS`; only a snapshot with `s < exactFloorTS` declines to the exact path. On disk only `(count, lastChangeTS)` is stored.
+
+### 15.10 Online backup [rmp #3997]
+A backup is a store: a copy of the data files made while the store is in use, and the log that repairs it.
+
+1. Read the bounds of §1.8 of every file (**B**). Place a hold on the WAL at the redo point in force, run a checkpoint c, and move the hold to P0(c). A hold keeps segments from being removed; it is in memory only.
+2. Draw a new `lineage`.
+3. For each data file, take its size once and read its pages from the file. A page whose checksum is right is copied. A page of zeros is copied as it is, unless it lies below B: then it is damage. A page with a wrong checksum was being written; it is read through the page cache, which holds it, or reads it when no write of it can be running. Page 0 gets the header and one stamp {c, new lineage}.
+4. Read the insert position and make the WAL durable to it: **E**.
+5. Copy the segments from the one that holds P0(c), cut at E.
+6. Write the control file last: sequence c, P0(c), `durableFloor` = E, the new lineage, its own identity.
+
+**Why it is right.** Every change below P0(c) is in the files before step 3. A page read later has an LSN ≤ E: from a file, because a page is written only when the log is durable to its LSN; from the page cache, because its record was reserved before the read. The first change of a page after P0(c) is an image, so redo rebuilds an old or mixed page. A bound in B was published after its record was appended and is read before P0(c), so checkpoint c has written every page below B. `durableFloor` = E makes a shortened log a refusal. The backup holds exactly the commits whose COMMIT record ends at or below E; transactions in flight at E are rolled back when it is opened.
 
 ---
 

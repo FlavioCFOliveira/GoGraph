@@ -60,7 +60,7 @@ func (e *LogDamageError) Error() string {
 	if e.Cause != nil {
 		s += ": " + e.Cause.Error()
 	}
-	return s + "; nothing was changed, see docs/persistence.md"
+	return s + "; nothing was changed, see gograph-check"
 }
 
 // Is reports whether target is [pagefile.ErrCorrupt].
@@ -94,6 +94,7 @@ type tailScan struct {
 	// durable is the highest durable position in the header of a later frame, and at
 	// that frame's position; 0 for none.
 	durable, at int64
+	first       bool    // a frame at V itself counts too
 	frames      []int64 // offsets after V of later frames with an intact header
 }
 
@@ -254,7 +255,7 @@ func (l *Log) scanTail(i int, off, v int64, t *tailScan) error {
 			p += m
 			pos := v + bufOff + int64(p) - off
 			h, err := parsePagedHeader(buf[p:])
-			if err != nil || h.storeID != l.ctl.StoreID || int64(h.pos) != pos || pos == v { //nolint:gosec // G115: compared, not used
+			if err != nil || h.storeID != l.ctl.StoreID || int64(h.pos) != pos || pos == v && !t.first { //nolint:gosec // G115: compared, not used
 				continue
 			}
 			if d := int64(h.durablePos); d > t.durable && d <= pos { //nolint:gosec // G115: bounded by pos
@@ -307,6 +308,94 @@ func (l *Log) countDiscarded(i int, off int64, frames []int64) error {
 		if rv, err := DecodeRecord(fr.Payload); err == nil && rv.Type() == RecCommit {
 			l.discarded.Commits++
 		}
+	}
+	return nil
+}
+
+// DroppedFrame is a frame of a log after the place where it is damaged.
+//
+// Concurrency: read-only once returned, and safe for concurrent use.
+type DroppedFrame struct {
+	// Pos is its position, and End that of its end; 0 when it cannot be read.
+	Pos, End int64
+	// Readable tells that its content is intact. Commit tells that it then holds a
+	// COMMIT record, of transaction TxID with timestamp CommitTS.
+	Readable, Commit bool
+	TxID, CommitTS   uint64
+}
+
+// Damage describes a damaged log for a repair that cuts it.
+//
+// Concurrency: read-only once returned, and safe for concurrent use.
+type Damage struct {
+	*LogDamageError
+	// Segment and Offset are where the intact part ends in the files, and LastSegment is
+	// the last one that exists.
+	Segment, LastSegment uint64
+	Offset               int64
+	// Dropped are the frames after it that can still be found, in order. Truncated tells
+	// that there are more.
+	Dropped   []DroppedFrame
+	Truncated bool
+}
+
+// Damage reads the rest of a log whose [Log.TailError] is a [*LogDamageError]; it returns
+// nil for any other log. [Log.Frames] has run.
+func (l *Log) Damage() (*Damage, error) {
+	var e *LogDamageError
+	if !errors.As(l.tailErr, &e) {
+		return nil, nil
+	}
+	segs := l.list.segs
+	d := &Damage{LogDamageError: e, Segment: segs[l.stopSeg].no, LastSegment: segs[len(segs)-1].no, Offset: l.stopOff}
+	for i := l.stopSeg; i < len(segs); i++ {
+		off, pos := l.stopOff, e.End
+		t := tailScan{zeros: true}
+		if i > l.stopSeg {
+			if segs[i].firstPos < 0 {
+				continue // empty, or its first frame is damaged: its position is unknown
+			}
+			off, pos, t.first = segHeaderSize, segs[i].firstPos, true
+		}
+		if err := l.scanTail(i, off, pos, &t); err != nil {
+			return nil, fmt.Errorf("wal: read segment %d: %w", segs[i].no, err)
+		}
+		if err := l.readDropped(i, off, pos, t.frames, d); err != nil {
+			return nil, err
+		}
+		if len(t.frames) == maxTailFrames || len(d.Dropped) >= maxTailFrames {
+			d.Truncated = true
+			break
+		}
+	}
+	return d, nil
+}
+
+// readDropped appends to d the frames of segment i whose headers lie at the given offsets
+// after off, which is position pos.
+func (l *Log) readDropped(i int, off, pos int64, frames []int64, d *Damage) error {
+	end := int64(0)
+	for _, f := range frames {
+		if f < end {
+			continue // inside the payload of the frame before
+		}
+		rc, br, err := l.openSegmentAt(i, off+f)
+		if err != nil {
+			return fmt.Errorf("wal: read segment %d: %w", l.list.segs[i].no, err)
+		}
+		fr, err := decodePagedFrame(br)
+		_ = rc.Close() // read only
+		df := DroppedFrame{Pos: pos + f, Readable: err == nil}
+		if err == nil {
+			end = f + int64(FrameSize(fr))
+			df.End = pos + end
+			if rv, err := DecodeRecord(fr.Payload); err == nil && rv.Type() == RecCommit {
+				if cv, err := DecodeCommitMain(rv.Main()); err == nil {
+					df.Commit, df.TxID, df.CommitTS = true, rv.TxID(), cv.CommitTS()
+				}
+			}
+		}
+		d.Dropped = append(d.Dropped, df)
 	}
 	return nil
 }

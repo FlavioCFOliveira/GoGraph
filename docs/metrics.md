@@ -539,6 +539,8 @@ Paged recovery (`store/recovery/paged.go`), once per open:
 | `store.recovery.paged.losers`         | Counter: transactions found in flight, queued for rollback.      |
 | `store.recovery.paged.unclean`        | Counter: recoveries whose WAL holds damaged durable bytes.       |
 | `store.recovery.paged.tail_discarded` | Counter: opens that cut an unsynced end off the WAL.             |
+| `store.backup`                        | Latency histogram of online backups; `store.backup.errors` counts failures. |
+| `store.backup.pages_from_cache`       | Counter: pages a backup read from the page cache because a write of them was going on. |
 | `store.open.copy_check`               | Counter: opens that took the directory for a copy.               |
 | `store.open.copy_check.pages`         | Counter: pages those opens read before redo.                     |
 

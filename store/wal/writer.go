@@ -304,6 +304,10 @@ type segMeta struct {
 // [ErrWriterClosed] instead of the sticky error, while [Writer.Poisoned] still
 // reports the sticky error.
 type Writer struct {
+	// held keeps the segments from the one with holdPos on; guarded by segMu.
+	held    bool
+	holdPos int64
+
 	f WALFile
 
 	// syncErr is the sticky poison error: set under mu by the first
@@ -1978,6 +1982,9 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 	defer w.ctlMu.Unlock()
 	or := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
 	w.segMu.Lock()
+	if w.held {
+		or = min(or, w.holdPos)
+	}
 	var victims []segMeta
 	for i := 0; i+1 < len(w.segs) && w.segs[i+1].start <= or; i++ {
 		victims = append(victims, w.segs[i])

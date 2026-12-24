@@ -43,7 +43,7 @@
 //     not grow index.bin.
 //
 // Every store comes from internal/testfw/storetest, whose epilogue crashes,
-// recovers and runs internal/testfw/storecheck at level 3 (index entries in
+// recovers and runs internal/storecheck at level 3 (index entries in
 // both directions, constraints, the count store against a recount, the
 // statistics bundles), the battery's CheckIndex.
 //

@@ -13,6 +13,7 @@ fsync.latency = false
   StoreDB
   { "Commit" TxCommit(ops: 4) } : 100
   { "Open" StoreOpen } : 3
+  { "Verify" StoreVerify } : 3
   DiskUsage
   NewRound
 } : 3
