@@ -446,6 +446,41 @@ than about the code. They are therefore cited but **excluded** from the
 worst-observed rule below. A measurement without its conditions cannot set a
 threshold.
 
+#### Why `cypher` and `bench/cypher_ldbc` cost more (rmp #3941)
+
+Standalone `-race` runs, one after the other with no other test or build running,
+on 2026-12-24 (file uploads overlapped the first two minutes of the first run,
+`bench/cypher_ldbc` at `e4535f09`): darwin/arm64, 10 cores, `GOGRAPH_PARALLEL_SUITE=1`, data on the RAM
+drive, exit 0 in all. From the second run on, the load average before a run is
+what the run before it left.
+
+| Package | Commit | Wall | Load average before | Load average after |
+|---|---|---|---|---|
+| `cypher` | `e4535f09` | 1,391.3 s | 2.76 3.14 3.66 | 7.27 7.88 5.72 |
+| `cypher` | `e8d3e1ed` | 1,888.1 s | 7.27 7.88 5.72 | 8.29 8.33 6.20 |
+| `cypher` | `e8d3e1ed`, without the 177 tests added since `e4535f09` | 1,400.2 s | 8.29 8.33 6.20 | 7.51 7.80 6.25 |
+| `bench/cypher_ldbc` | `823230fa`, the engine before the paged one | 17.6 s | 3.41 3.50 4.91 | 2.93 3.39 4.84 |
+| | | 17.5 s | 3.70 3.38 3.99 | 3.21 3.29 3.94 |
+| `bench/cypher_ldbc` | `e4535f09` | 343.2 s | 4.32 6.70 7.17 | 3.01 4.21 5.80 |
+| | | 342.6 s | 2.93 3.39 4.84 | 3.64 3.47 4.37 |
+| `bench/cypher_ldbc` | `e8d3e1ed` | 344.6 s | 3.01 4.21 5.80 | 3.41 3.50 4.91 |
+| | | 344.7 s | 3.64 3.47 4.37 | 3.70 3.38 3.99 |
+
+* **`cypher`: the added tests are the whole increase.** They cost 488 s of the
+  497 s; without them the package takes 0.6 % more than before, which one run of
+  each cannot tell from noise. Two small engine costs measured on their own,
+  planning an uncached statement and opening a store, are rmp #3963 and #3964.
+* **`bench/cypher_ldbc`: the paged engine is the cause, not a later change.** The
+  package has the same tests at both later commits and takes 0.5 % more. Its time
+  is the building of its graphs, one implicit transaction per `AddNode`,
+  `SetNodeLabel` and `SetNodeProperty` call. A CPU profile of the `-race` run gives
+  33 % to system calls, 27 % to parking and waking threads and 29 % to the race
+  detector.
+
+`bench/cypher_ldbc` is therefore listed above the 240 s ceiling in every run. It has
+no override: the report fails nothing. Neither do these figures change the ceiling
+of `cypher`, which stays derived as stated below.
+
 #### The override rule
 
 `PKG_HARD_BUDGET_OVERRIDES` entries are **one stated rule, not a number fitted
@@ -555,7 +590,7 @@ it did before. The moved tests run under
 | `examples/26_social_scale_bench` | 56.8 s → 24.5 s | 61 s → 27 s | `TestCyclicJoinExercise` runs at rings of 400 and 1 200 users; `TestCyclicJoinExerciseAtExampleScales` (soak) at 4 000 and 12 000. One shared run serves four tests that each drove an identical run. |
 | `examples/24_social_network_cli` | 26.6 s → 13.7 s | 34 s → 13 s | The plandiff tests share two runs instead of three, at one timed run per scenario arm (`plandiffConfig.timingRuns`); the subcommand still times three. |
 | `examples/20_concurrent_reads` | 13.3 s → 8.2 s | 56 s → 30 s | One shared default run serves `TestRun`, `TestDeterministic` and the 8-worker arm of `TestConcurrencyInvariant`. |
-| `bench/cypher_ldbc` | 26.4 s → 19.0 s | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
+| `bench/cypher_ldbc` | 26.4 s → 19.0 s (345 s on the paged engine, rmp #3941) | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
 
 The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
 
