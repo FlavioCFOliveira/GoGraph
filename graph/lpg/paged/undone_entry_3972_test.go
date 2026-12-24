@@ -257,9 +257,15 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			refused := 0
-			for n := tc.fillFrom; n < tc.fillEnd && refused == 0; n++ {
-				if refusedReAdd3972(ctx, t, g, defs, n, tc.want) {
-					t.Logf("refused after %d creates", n)
+			// The re-add is refused between its two records only when the undo page has
+			// room for the first alone. Where a round starts on the page depends on when
+			// purge freed the page before, so one sweep can miss the case.
+			const sweeps = 20
+			span := tc.fillEnd - tc.fillFrom
+			for n := 0; n < sweeps*span && refused == 0; n++ {
+				fill := tc.fillFrom + n%span
+				if refusedReAdd3972(ctx, t, g, defs, fill, tc.want) {
+					t.Logf("refused after %d creates, in sweep %d", fill, n/span+1)
 					refused++
 				}
 			}
