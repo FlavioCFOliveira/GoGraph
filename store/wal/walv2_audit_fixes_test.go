@@ -163,11 +163,17 @@ func TestListSegments_OutOfOrderUnlinkIsNotAGap(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
+	if err := w2.MarkCheckpoint(end, end); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.ReclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
 	if err := w2.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(SegmentPath(walPath, 1)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the leftover segment 1 survived a writable open: %v", err)
+		t.Fatalf("the leftover segment 1 survived the first checkpoint of a writer: %v", err)
 	}
 
 	// Control: a gap above OR is still missing data.

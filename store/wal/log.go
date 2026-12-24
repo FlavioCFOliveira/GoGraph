@@ -102,8 +102,8 @@ type segListing struct {
 	// unfinished are trailing segments with a short or invalid header and no
 	// frames: interrupted spare creations, ignored and deleted by the writer.
 	unfinished []string
-	// leftovers are segments wholly below OR: interrupted unlinks, ignored and
-	// deleted by the writer.
+	// leftovers are segments wholly below OR: interrupted unlinks, ignored, and
+	// deleted by the writer after its first checkpoint.
 	leftovers []string
 	// start indexes segs at the segment that holds OR.
 	start int
@@ -307,6 +307,10 @@ type Log struct {
 	stopSeg   int
 	stopOff   int64
 	discarded *DiscardedRange
+	// proved is the highest position that a frame read proves to be durable, and unproved are
+	// the frames of the last segment that end above it (secure.go).
+	proved   int64
+	unproved []frameSpan
 }
 
 // OpenLog opens the write-ahead log at walPath on the operating-system
@@ -587,6 +591,9 @@ func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passe
 			*passedOR = true
 		}
 		size := int64(FrameSize(f))
+		if l.fam == familyPaged {
+			l.noteFrame(pos, size, int64(f.DurablePos), off == segHeaderSize) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+		}
 		off += size
 		*expected = pos + size
 		l.end = *expected

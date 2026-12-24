@@ -122,6 +122,9 @@ type Options struct {
 	// (storage format §14.8, W4). [PagedVersion] only.
 	DurableHint   int64
 	DurableHintBy string
+	// Copied says that the files are a copy of a store: what the log tells of its own
+	// durability is about the original, so the open trusts none of it (secure.go).
+	Copied bool
 }
 
 // ErrUncleanTail reports a log whose open-time scan stopped at a frame that
@@ -437,9 +440,15 @@ type Writer struct {
 	ctl   Control
 
 	// spareMu guards the prepared spare segment and the preparer state.
-	spareMu     sync.Mutex
-	spare       WALFile
-	spareNo     uint64
+	spareMu sync.Mutex
+	spare   WALFile
+	spareNo uint64
+	// spareFound says that spare was left by an earlier process.
+	spareFound bool
+	// leftovers are segments below the oldest retained position that the open found;
+	// guarded by ctlMu. marked says that this writer has published a control file since.
+	leftovers   []string
+	marked      bool
 	prepRunning bool
 	prepWG      sync.WaitGroup
 }
@@ -669,11 +678,23 @@ func legacyHasBytes(lfs LogFS, walPath string) (bool, error) {
 	return n > 0, nil
 }
 
-// attachSegments enumerates the segments, deletes interrupted spares and
-// leftovers below OR, establishes the end of the log from a full validating
+// attachSegments enumerates the segments, deletes interrupted spares, establishes the end of the log from a full validating
 // scan, truncates a benign torn tail, opens the active segment, and makes what
 // it found durable: the names of the segments and the end of the log.
+//
+// It takes the end of the log as durable only after it has made it so ([Writer.secureEnd]).
 func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
+	for n := 1; ; n++ {
+		err := w.attachOnce(lfs, opts)
+		if !errors.Is(err, errEndChanged) || n == maxSecureScans {
+			return err
+		}
+	}
+}
+
+// attachOnce is one attempt of [Writer.attachSegments]. errEndChanged asks for another one:
+// nothing was changed then.
+func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 	log, err := openLogFS(lfs, w.path, familyFor(w.frameVersion))
 	if err != nil {
 		return err
@@ -696,6 +717,12 @@ func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
 			return err
 		}
 	}
+	secured := false
+	if w.frameVersion == PagedVersion {
+		if secured, err = w.secureEnd(log, opts.Copied, errors.Is(tailErr, ErrTornFrame)); err != nil {
+			return err
+		}
+	}
 	if err := w.fsys.MkdirAll(SegmentDir(w.path)); err != nil {
 		return fmt.Errorf("wal: create segment directory: %w", err)
 	}
@@ -708,7 +735,11 @@ func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
 		retained = nil
 	}
 	removed := false
-	for _, p := range append(list.unfinished, list.leftovers...) {
+	// The leftovers below the oldest retained position wait for the first checkpoint of this
+	// writer ([Writer.ReclaimSegments]): the name of the control file that gives the position may
+	// not be durable, and the one before it, which a power failure would bring back, needs them.
+	w.leftovers = list.leftovers
+	for _, p := range list.unfinished {
 		if err := w.fsys.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("wal: remove stale segment %q: %w", p, err)
 		}
@@ -771,35 +802,21 @@ func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
 		// Discard the benign torn tail so new frames are never appended
 		// behind junk every reader stops at. The torn bytes were never part of
 		// an acknowledged commit, so discarding them loses nothing.
-		keep := int64(segHeaderSize)
-		if w.frameVersion == PagedVersion {
-			keep = log.stopOff
-		} else if no, off := log.TailSegment(); no == act.no {
-			keep = off
-		}
-		if err := truncateDurably(w.fsys, act.path, keep); err != nil {
-			return fmt.Errorf("wal: discard torn tail of segment %d: %w", act.no, err)
+		if w.frameVersion != PagedVersion { // secureEnd has cut a paged log
+			keep := int64(segHeaderSize)
+			if no, off := log.TailSegment(); no == act.no {
+				keep = off
+			}
+			if err := truncateDurably(w.fsys, act.path, keep); err != nil {
+				return fmt.Errorf("wal: discard torn tail of segment %d: %w", act.no, err)
+			}
 		}
 		w.discardedTail = tailErr
 		metrics.IncCounter("store.wal.Open.tornTailDiscarded", 1)
 	}
-	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
+	f, size, err := w.openActive(&act, w.discardedTail != nil || secured)
 	if err != nil {
-		return fmt.Errorf("wal: open segment %d: %w", act.no, err)
-	}
-	if w.discardedTail == nil { // truncateDurably has synced the segment otherwise
-		// The scan read the end of the log from the cache of the operating system. The
-		// writer takes it as durable, and page write-back relies on that, so it must be
-		// (rmp #3992). Every older segment was synced before the log left it.
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("wal: fsync end of segment %d: %w", act.no, err)
-		}
-	}
-	size, err := f.Seek(0, io.SeekEnd)
-	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("wal: probe segment %d: %w", act.no, err)
+		return err
 	}
 	w.f, w.segNo = f, act.no
 	if act.firstPos >= 0 {
@@ -832,9 +849,45 @@ func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
 			_ = sf.Close()
 			return fmt.Errorf("wal: probe spare segment: %w", err)
 		}
-		w.spare, w.spareNo = sf, retained[active+1].no
+		w.spare, w.spareNo, w.spareFound = sf, retained[active+1].no, true
 	}
 	return nil
+}
+
+// openActive opens act to append to it and returns its size. synced says that its frames are
+// durable; else it syncs them.
+func (w *Writer) openActive(act *segEntry, synced bool) (WALFile, int64, error) {
+	if w.frameVersion == PagedVersion && act.firstPos < 0 && !act.partial {
+		// Empty, as a spare: its name may not be durable (takeSpare).
+		if err := w.removeEmptySegment(act.path); err != nil {
+			return nil, 0, fmt.Errorf("wal: replace empty segment %d: %w", act.no, err)
+		}
+		f, err := w.createSegment(act.no)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := f.Close(); err != nil { // opened again below
+			return nil, 0, fmt.Errorf("wal: close segment %d: %w", act.no, err)
+		}
+	}
+	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		return nil, 0, fmt.Errorf("wal: open segment %d: %w", act.no, err)
+	}
+	if !synced {
+		// The writer takes the end of the log as durable, and page write-back relies on
+		// that (rmp #3992). Every older segment was synced before the log left it.
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("wal: fsync end of segment %d: %w", act.no, err)
+		}
+	}
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("wal: probe segment %d: %w", act.no, err)
+	}
+	return f, size, nil
 }
 
 // truncateDurably truncates the file at path to size and fsyncs it.
@@ -1061,12 +1114,14 @@ var errPreparerPanic = errors.New("wal: panic in the segment preparer")
 func (w *Writer) takeSpare(no uint64) (WALFile, error) {
 	w.prepWG.Wait()
 	w.spareMu.Lock()
-	f, fno := w.spare, w.spareNo
-	w.spare = nil
+	f, fno, found := w.spare, w.spareNo, w.spareFound
+	w.spare, w.spareFound = nil, false
 	w.spareMu.Unlock()
-	if f != nil && fno == no {
+	if f != nil && fno == no && !found {
 		return f, nil
 	}
+	// A spare of an earlier process is created again: that process may have died in the fsync
+	// that makes its name durable, and a later fsync of the directory would not tell (rmp #4050).
 	if f != nil {
 		_ = f.Close()
 	}
@@ -1875,7 +1930,7 @@ func (w *Writer) markCheckpoint(redoPos, floor int64) error {
 		metrics.IncCounter("store.wal.MarkCheckpoint.errors", 1)
 		return err
 	}
-	w.ctl = c
+	w.ctl, w.marked = c, true
 	return nil
 }
 
@@ -1960,6 +2015,26 @@ func (w *Writer) segmentStartAt(pos int64) (start, prevFramePos int64) {
 	return start, prevFramePos
 }
 
+// removeLeftoversLocked removes the leftovers of the open, oldest first, once this writer has
+// published a control file: no older one can come back then. The caller holds ctlMu.
+func (w *Writer) removeLeftoversLocked() error {
+	if !w.marked || len(w.leftovers) == 0 {
+		return nil
+	}
+	for _, p := range w.leftovers {
+		if err := w.fsys.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			metrics.IncCounter("store.wal.ReclaimSegments.errors", 1)
+			return fmt.Errorf("wal: remove leftover segment %q: %w", p, err)
+		}
+	}
+	if err := w.dirFsync(w.leftovers[0]); err != nil {
+		metrics.IncCounter("store.wal.ReclaimSegments.errors", 1)
+		return fmt.Errorf("wal: fsync segment directory: %w", err)
+	}
+	w.leftovers = nil
+	return nil
+}
+
 // ReclaimSegments unlinks every segment whose frames all lie below the oldest
 // retained position the control file records (never the active segment),
 // oldest first, and fsyncs the segment directory. When the control file still
@@ -1980,6 +2055,9 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 	}
 	w.ctlMu.Lock()
 	defer w.ctlMu.Unlock()
+	if err := w.removeLeftoversLocked(); err != nil {
+		return 0, err
+	}
 	or := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
 	w.segMu.Lock()
 	if w.held {

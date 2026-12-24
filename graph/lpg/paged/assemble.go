@@ -461,6 +461,7 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	walOpts := wal.Options{
 		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
 		BufferBytes: bufBytes, SyncLatency: o.SyncLatency, Lock: lock,
+		Copied:      copied != "",
 		DurableHint: int64(proved), DurableHintBy: "the checkpoint stamp of " + by.String(),
 		BeforeWrite: func(end int64) error {
 			if copied == "" {

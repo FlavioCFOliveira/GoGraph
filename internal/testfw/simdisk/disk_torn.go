@@ -115,6 +115,9 @@ func (d *Disk) LastCrashTornSectors() int64 {
 // was extended reads as zeros. A sector written twice since the last fsync has its first
 // or its last content here, never one in between.
 //
+// A page lost to a failed fsync takes part: a write that failed may have reached the disk in
+// part.
+//
 // keep and resized run under the disk's lock and must not call it. Names follow the rules
 // of [Disk.CrashHost]. [Disk.LastCrashTornSectors] counts the sectors kept.
 func (d *Disk) CrashHostSectors(keep func(path string, sector int64) bool, resized func(path string) bool) {

@@ -1,6 +1,6 @@
 package simdisk
 
-// disk_sync_retry_test.go — a failed fsync is permanent, and a retry is a lie
+// disk_sync_retry_test.go — a failed fsync loses its pages, and a retry is a lie
 // (rmp #2540, audit finding F6).
 //
 // Sync used to inject a one-shot fault and touch no data on either path, so a
@@ -22,6 +22,7 @@ package simdisk
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"testing"
 
@@ -115,43 +116,123 @@ func TestSyncSucceedsAndKeepsDataWithoutAFault(t *testing.T) {
 	}
 }
 
-// TestSyncRetryPoisonIsPermanent pins that the freeze outlives the retry: bytes
-// written AFTER the failure cannot become durable either, because a durable
-// prefix is contiguous and the bytes before them are gone.
-func TestSyncRetryPoisonIsPermanent(t *testing.T) {
+// TestLostPagesStayLostUntilWrittenAgain: after a failed fsync the pages written later become
+// durable, the lost ones do not however often the file is synced, and a lost page that is
+// written again does.
+func TestLostPagesStayLostUntilWrittenAgain(t *testing.T) {
+	testfw.Begin(t)
+	page := func(b byte) []byte { return bytes.Repeat([]byte{b}, osPageSize) }
+	for _, tc := range []struct {
+		name             string
+		rewrite, evict   bool
+		want1            byte // the first page after a power failure
+		wantLiveAfterEvt byte
+	}{
+		{"kept in the cache", false, false, 0, 'l'},
+		{"evicted", false, true, 0, 0},
+		{"written again", true, false, 'l', 'l'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testfw.Begin(t)
+			d := NewDisk(env.Rand().Uint64(), 0)
+			h, err := d.OpenFile("/data", os.O_CREATE|os.O_RDWR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := func(b []byte, off int64) {
+				t.Helper()
+				if _, err := h.Seek(off, io.SeekStart); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.Write(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.ArmSyncFaultForPath("/data")
+			write(page('l'), 0)
+			if err := h.Sync(); !errors.Is(err, ErrFault) {
+				t.Fatalf("first Sync = %v, want ErrFault", err)
+			}
+			if n := d.LostPages(); n != 1 {
+				t.Fatalf("%d lost pages, want 1", n)
+			}
+			if tc.evict {
+				if n := d.EvictLost(func(string, int64) bool { return true }); n != 1 {
+					t.Fatalf("%d pages evicted, want 1", n)
+				}
+			}
+			if live, _ := d.ReadFile("/data"); live[0] != tc.wantLiveAfterEvt {
+				t.Fatalf("the page reads %q, want %q", live[0], tc.wantLiveAfterEvt)
+			}
+			if tc.rewrite {
+				write([]byte("l"), 7) // one byte makes the whole page dirty
+			}
+			for i := range 3 {
+				write(page('a'), int64(i+1)*osPageSize)
+				if err := h.Sync(); err != nil {
+					t.Fatalf("later Sync %d = %v, want success", i, err)
+				}
+			}
+			_ = h.Close()
+			d.CrashHost()
+			want := append(page(tc.want1), page('a')...)
+			want = append(want, append(page('a'), page('a')...)...)
+			if got, err := d.ReadFile("/data"); err != nil || !bytes.Equal(got, want) {
+				t.Errorf("after the crash: %v, %d bytes, first %q, want %d bytes, first %q", err, len(got), got[:1], len(want), tc.want1)
+			}
+		})
+	}
+}
+
+// TestDirSyncFaultLosesNames: under [Disk.SetDirSyncFaultLoses] a rename, a creation and a
+// removal whose directory fsync failed are undone by a power failure although a later fsync of
+// the directory succeeded; a name made anew since then stays.
+func TestDirSyncFaultLosesNames(t *testing.T) {
 	env := testfw.Begin(t)
-	d := NewDisk(env.Rand().Uint64(), 0)
-
-	h, err := d.OpenFile("/data", os.O_CREATE|os.O_RDWR|os.O_APPEND)
-	if err != nil {
-		t.Fatalf("OpenFile: %v", err)
-	}
-	d.ArmSyncFaultAt(1)
-	if _, err := h.Write([]byte("lost")); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	if err := h.Sync(); !errors.Is(err, ErrFault) {
-		t.Fatalf("first Sync = %v, want ErrFault", err)
-	}
-
-	// Keep going as an unaware caller would: more writes, more fsyncs, all
-	// reporting success.
-	for i := 0; i < 3; i++ {
-		if _, err := h.Write([]byte("later")); err != nil {
-			t.Fatalf("Write: %v", err)
+	for _, again := range []bool{false, true} {
+		d := NewDisk(env.Rand().Uint64(), 0)
+		d.SetDirSyncFaultLoses(true)
+		writeFile(t, d, "db/ctl", []byte("1"))
+		writeFile(t, d, "db/gone", []byte("g"))
+		if err := d.DirSync("db"); err != nil {
+			t.Fatal(err)
 		}
-		if err := h.Sync(); err != nil {
-			t.Fatalf("later Sync %d = %v, want success", i, err)
+		publish := func(v string) {
+			writeFile(t, d, "db/tmp", []byte(v))
+			if err := d.Rename("db/tmp", "db/ctl"); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	_ = h.Close()
-	d.CrashHost()
-
-	got, _ := d.ReadFile("/data")
-	if len(got) != 0 {
-		t.Errorf("the file holds %q after the crash, want nothing. Every fsync after the failed "+
-			"one returned success and must have granted NOTHING: the durable image is a "+
-			"contiguous prefix, and the bytes at its head were dropped", got)
+		publish("2")
+		writeFile(t, d, "db/new", []byte("n"))
+		if err := d.Remove("db/gone"); err != nil {
+			t.Fatal(err)
+		}
+		d.ArmDirSyncFaultForPath("db")
+		if err := d.DirSync("db"); !errors.Is(err, ErrFault) {
+			t.Fatalf("DirSync = %v, want ErrFault", err)
+		}
+		if again {
+			publish("3")
+		}
+		if err := d.DirSync("db"); err != nil {
+			t.Fatal(err)
+		}
+		d.CrashProcess()
+		if d.Exists("db/gone") || !d.Exists("db/new") {
+			t.Error("a process kill undid a change of a name")
+		}
+		d.CrashHost()
+		want := "1"
+		if again {
+			want = "3"
+		}
+		if got, err := d.ReadFile("db/ctl"); string(got) != want || err != nil {
+			t.Errorf("again=%t: ctl = %q, %v, want %q", again, got, err, want)
+		}
+		if !d.Exists("db/gone") || d.Exists("db/new") {
+			t.Errorf("again=%t: gone is back: %t, new is there: %t, want true, false", again, d.Exists("db/gone"), d.Exists("db/new"))
+		}
 	}
 }
 

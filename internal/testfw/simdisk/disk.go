@@ -75,7 +75,13 @@ type Disk struct {
 	// is nonetheless the stronger statement — "every fsync of this directory
 	// fails" — and it therefore also fires for a ParentDirSync whose parent is
 	// that directory, because that call IS an fsync of it.
-	dirSyncFault       dirSyncArm
+	dirSyncFault dirSyncArm
+	// Lost changes of names, see [Disk.SetDirSyncFaultLoses].
+	dirFaultLoses bool
+	lostDirents   []direntUndo
+	lostDirs      map[string]struct{}
+	// syncFaultPath is the arm of [Disk.ArmSyncFaultForPath].
+	syncFaultPath      string
 	parentDirSyncFault dirSyncArm
 	// dirSyncFaults counts how many times a directory-fsync fault actually FIRED,
 	// through EITHER entry point — they are one primitive, so they share one
@@ -507,14 +513,16 @@ type simFile struct {
 	// the next successful Sync. See [simFile.truncatePendingTo].
 	truncPending   bool
 	truncPendingTo int64
-	// writebackLost records that an fsync on this file FAILED. Once set, the
-	// durable prefix can never advance again: see [FileHandle.Sync].
-	writebackLost bool
+	// lost holds the pages that a failed fsync marked clean without writing them
+	// (disk_lost.go).
+	lost          map[int64]struct{}
 	tornTailSet   bool
 	tornTailStart int64
 	tornTailKeep  int64
 	tornTailEnd   int64
 	direntDurable bool
+	// direntLost: a failed directory fsync dropped the name ([Disk.SetDirSyncFaultLoses]).
+	direntLost bool
 
 	// The identity of the file (wal.IdentityFS). mod advances with every change of the
 	// content; durableMod is what a host crash leaves of it.
@@ -617,6 +625,7 @@ func (f *simFile) truncatePendingTo(size int64) {
 	f.preserveDurableBelow(size)
 	f.truncPending = true
 	f.truncPendingTo = size
+	f.dropLostAbove(size)
 }
 
 // applyDurableTruncate shortens the durable image to size. It is called when a
@@ -687,6 +696,7 @@ func (f *simFile) markSyncedTo(n int64) {
 // [FileHandle.Truncate] does clear marks for vanished sectors is a separate,
 // pre-existing modelling choice — audit finding F13.)
 func (f *simFile) revertToDurable() int64 {
+	f.lost = nil
 	f.mod = f.durableMod
 	img := f.durableImage()
 	buf := make([]byte, len(img))
@@ -1320,7 +1330,7 @@ func (d *Disk) Rename(oldPath, newPath string) error {
 			rec.replacedFiles = map[string]*simFile{newPath: prev}
 		}
 		rec.oldDurable = f.direntDurable
-		f.direntDurable = durable
+		f.direntDurable, f.direntLost = durable, false
 		d.files[newPath] = f
 		// Moving the last name out of a directory published by rename empties
 		// that directory, so its own entry must go with it or it becomes the
@@ -1614,6 +1624,7 @@ func (d *Disk) hardenDurableDirentLocked(rec *direntUndo) {
 	}
 	if f, ok := d.files[rec.rename.newPath]; ok {
 		f.direntDurable = true
+		d.forgetLostLocked(rec.rename.newPath)
 	}
 }
 
@@ -2643,18 +2654,24 @@ func (d *Disk) ParentDirSync(childPath string) error {
 func (d *Disk) dirSyncLocked(dir, child string) error {
 	if d.dirSyncFault.fire(dir) || d.parentDirSyncFault.fire(child) {
 		d.dirSyncFaults++
+		if d.dirFaultLoses {
+			d.loseDirentsLocked(dir)
+		}
 		return ErrFault
 	}
 	for p, f := range d.files {
-		if pathpkg.Dir(p) == dir {
+		if pathpkg.Dir(p) == dir && !f.direntLost {
 			f.direntDurable = true
+			if len(d.lostDirents) > 0 {
+				d.forgetLostLocked(p)
+			}
 		}
 	}
 	// A directory whose parent is dir has its own name made durable too: this
 	// is how the post-publish ParentDirSync(live) durabilises the live
 	// snapshot directory's name.
 	for dp := range d.dirs {
-		if pathpkg.Dir(dp) == dir {
+		if _, lost := d.lostDirs[dp]; pathpkg.Dir(dp) == dir && !lost {
 			d.dirs[dp] = true
 		}
 	}
@@ -2799,6 +2816,7 @@ func (d *Disk) crashHostLocked() {
 	// And every open file descriptor with it (rmp #2544).
 	d.crashGen++
 	d.rollbackDirentUndosLocked()
+	d.undoLostLocked()
 	// Drop directories whose own dirent never became durable, taking their
 	// whole subtree with them (a lost directory rename loses every child).
 	for dp, durable := range d.dirs {
@@ -3201,6 +3219,7 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 	// return inside preserveDurableBelow and copies nothing.
 	h.file.preserveDurableBelow(h.pos)
 	copy(h.file.data[h.pos:end], p)
+	h.file.rewritten(h.pos, end)
 
 	// Decide, per touched sector, whether the write lands in a faulted sector
 	// and corrupt it. Iterating sectors in ascending index keeps the draw
@@ -3349,48 +3368,17 @@ func dropFaultMarksAbove(f *simFile, size int64) {
 // Sync fsyncs the file, granting durability to everything written before the
 // call returns.
 //
-// # A FAILED fsync is permanent, and a retry is a lie (rmp #2540)
+// # A failed fsync loses its pages, and a retry is a lie (rmp #2540, #4050)
 //
-// When Sync fails, this file's durable prefix is frozen for good: every later
-// Sync on it RETURNS SUCCESS AND ADVANCES NOTHING. That is not a simplification;
-// it is the behaviour the sources describe.
+// When Sync fails, every page of the file that was dirty is LOST: it reads as it was
+// written, every later Sync RETURNS SUCCESS WITHOUT WRITING IT, and a host crash takes it
+// away. Only writing the page again makes it dirty again. Later pages become durable as
+// usual, so the durable image can have holes. disk_lost.go gives the sources and the rest
+// of the rule: [Disk.EvictLost], [Disk.LostPages].
 //
-// On Linux, a write-back error marks the affected pages CLEAN and reports the
-// error to exactly one fsync caller, after which it is gone — so the dirty data
-// is discarded and a retried fsync returns success over bytes that no longer
-// exist anywhere. The canonical write-up is Rebello et al., "Can Applications
-// Recover from fsync Failures?" (USENIX ATC 2020), which measured this across
-// ext4, XFS and Btrfs and found the page state after a failure differs per
-// filesystem but is never "still dirty and retryable" on ext4 data=ordered.
-// PostgreSQL reached the same conclusion the expensive way and now PANICs rather
-// than retrying (its fsync failure handling, commit 9ccdd7f6 and the
-// "fsyncgate" thread of 2018).
-//
-// The audit that filed this was explicit that NO man page warns against retrying
-// fsync, so the behaviour is sourced to the measurements and to PostgreSQL's
-// response, never to a man page.
-//
-// # Why the model freezes the whole prefix
-//
-// The durable image is a contiguous PREFIX. The bytes the failed write-back was
-// carrying are gone, so nothing after them can be made durable either — there is
-// no way to express "durable, then a hole, then durable" in a watermark, and a
-// real reader stopping at the hole would see exactly the same thing.
-//
-// Bound: a caller that SEEKS BACK and rewrites the lost region could legitimately
-// make it durable again, and that is not modelled. No caller in this module does
-// — the WAL only appends — and modelling it would require tracking which bytes
-// were rewritten after the failure.
-//
-// # There is no live defect this protects against; it protects against a future one
-//
-// No current caller retries: the WAL poisons fail-stop, and RocksDB's equivalent
-// is structural, with seen_error short-circuiting every later call on the writer.
-// What the model could not express before was the consequence of INTRODUCING a
-// retry. An optimisation of the form "retry the fsync once before poisoning"
-// would have looked perfectly safe under DST and been a data-loss bug in
-// production. [TestSyncRetryAfterFailureLosesData] writes exactly that
-// optimisation and observes the loss.
+// A process that retries, or one that starts after it and reads the pages from the cache,
+// takes for durable what a power failure removes. [TestSyncRetryAfterFailureLosesData]
+// writes the first of these mistakes and observes the loss.
 func (h *FileHandle) Sync() error {
 	if err := h.dead(); err != nil {
 		return err
@@ -3411,13 +3399,10 @@ func (h *FileHandle) Sync() error {
 		// A failed fsync advances nothing: the bytes it was carrying are still
 		// only in the page cache, so a crash still loses them.
 		//
-		// It also POISONS the file's durable prefix permanently. On Linux a
-		// failed write-back marks the affected pages CLEAN and reports the error
-		// once, so the dirty data is discarded and a retried fsync returns
-		// SUCCESS over data that is already gone. Modelling the retry as a plain
-		// success would make "retry the fsync once before poisoning" look safe
-		// under simulation while being a data-loss bug in production (rmp #2540,
-		// audit finding F6).
+		// Its dirty pages are lost: a retried fsync returns SUCCESS and does not
+		// write them (disk_lost.go). Modelling the retry as a plain success would
+		// make "retry the fsync once before poisoning" look safe under simulation
+		// while being a data-loss bug in production (rmp #2540, audit finding F6).
 		h.disk.markWritebackLost(h.file)
 		return err
 	}
@@ -3477,23 +3462,19 @@ func (d *Disk) completeSync(f *simFile, req syncRequest) {
 	if d.hostCrashGen != req.gen {
 		return
 	}
-	if f.writebackLost {
-		// A retry after a failed fsync RETURNS SUCCESS AND GRANTS NOTHING. The
-		// pages the failed write-back was carrying were marked clean and dropped,
-		// so the bytes between the old watermark and here are gone; a durable
-		// prefix is contiguous, so nothing beyond them can become durable either,
-		// however many times the caller retries.
+	if len(f.lost) > 0 {
+		f.syncWithoutLost(req.covers)
 		return
 	}
 	f.markSyncedTo(req.covers)
 }
 
-// markWritebackLost records that an fsync on f failed, freezing its durable
-// prefix for good. The caller must not hold d.mu.
+// markWritebackLost records that an fsync on f failed: its dirty pages are lost.
+// The caller must not hold d.mu.
 func (d *Disk) markWritebackLost(f *simFile) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	f.writebackLost = true
+	f.loseDirtyPages()
 }
 
 // syncResultLocked returns the outcome the arms select for the Sync just
@@ -3505,6 +3486,10 @@ func (d *Disk) syncResultLocked(path string) error {
 	// perturbs the probabilistic fault stream.
 	if d.syncFaultArmed && d.syncCount == d.syncFaultAt {
 		d.syncFaultArmed = false
+		return ErrFault
+	}
+	if d.syncFaultPath != "" && d.syncFaultPath == path {
+		d.syncFaultPath = ""
 		return ErrFault
 	}
 	// Delayed-allocation disk-full: the bytes were buffered by Write but the

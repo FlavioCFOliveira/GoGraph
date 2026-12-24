@@ -50,9 +50,13 @@
 //   - Corruption. [Disk.CorruptRange] flips bytes of the durable image, so the
 //     damage survives a host crash; with a non-zero fault rate a written sector
 //     may be marked faulted and corrupted on every write into it.
-//   - Failed fsync. A Sync fails with [ErrFault] by seed draw or on an armed
-//     ordinal ([Disk.ArmSyncFaultAt]); after a failure the file's durable
-//     image never advances again, although later Syncs return nil (fsyncgate).
+//   - Failed fsync. A Sync fails with [ErrFault] by seed draw, on an armed
+//     ordinal ([Disk.ArmSyncFaultAt]) or for an armed path
+//     ([Disk.ArmSyncFaultForPath]). The pages it should have written are lost:
+//     they can still be read, later Syncs return nil without writing them, and
+//     only a new write makes them dirty again (fsyncgate). [Disk.EvictLost]
+//     takes them out of the cache. [Disk.SetDirSyncFaultLoses] applies the same
+//     rule to the names of a directory.
 //   - Dead handles. A [FileHandle] or adapter opened before a crash of either
 //     kind fails with [ErrCrashedDisk], which wraps fs.ErrClosed.
 //

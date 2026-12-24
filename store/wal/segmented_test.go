@@ -206,8 +206,9 @@ func TestWriter_RolloverFsyncFailurePoisons(t *testing.T) {
 
 // TestOpen_DeletesUnfinishedSpareAndLeftovers: an interrupted spare creation (a
 // trailing segment with a short header) and segments wholly below the oldest
-// retained position (an interrupted unlink) are ignored by readers and deleted
-// by the next writable open.
+// retained position (an interrupted unlink) are ignored by readers. The next
+// writable open deletes the first; the others go when it has published a
+// control file of its own (rmp #4050).
 func TestOpen_DeletesUnfinishedSpareAndLeftovers(t *testing.T) {
 	t.Parallel()
 	walPath := filepath.Join(t.TempDir(), "wal")
@@ -241,9 +242,23 @@ func TestOpen_DeletesUnfinishedSpareAndLeftovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = w2.Close() }()
+	if _, err := w2.ReclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
+	for _, no := range []uint64{1, 2} {
+		if _, err := os.Stat(SegmentPath(walPath, no)); err != nil {
+			t.Errorf("segment %d was deleted on the word of a control file of another process: %v", no, err)
+		}
+	}
+	if err := w2.MarkCheckpoint(w2.DurableOffset(), w2.DurableOffset()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.ReclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
 	for _, no := range []uint64{1, 2} {
 		if _, err := os.Stat(SegmentPath(walPath, no)); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("leftover segment %d below the oldest retained position survived the open: %v", no, err)
+			t.Errorf("leftover segment %d survived the first checkpoint: %v", no, err)
 		}
 	}
 	if b, err := os.ReadFile(unfinished); err == nil && len(b) < segHeaderSize { //nolint:gosec // test path

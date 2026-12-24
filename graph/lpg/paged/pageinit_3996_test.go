@@ -28,7 +28,7 @@ func TestRaisedPagesSurviveAnyPowerFailure(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	raised := false
-	for range testfw.AtLeast(r, 8) {
+	for round := range testfw.AtLeast(r, 8) {
 		d := simdisk.NewDisk(r.Uint64(), 0)
 		dir := "/sim/s"
 		if err := d.MkdirAll("/sim", 0); err != nil {
@@ -62,10 +62,15 @@ func TestRaisedPagesSurviveAnyPowerFailure(t *testing.T) {
 				}
 			})
 		}
-		if r.IntN(2) == 0 {
+		// In the first round the writers end and the disk keeps all, so that one round has ids
+		// beyond the first extent whatever the seed is.
+		share := r.IntN(5)
+		if round == 0 {
+			share = 4
+		}
+		if round == 0 || r.IntN(2) == 0 {
 			wg.Wait()
 		}
-		share := r.IntN(5)
 		d.CrashHostSectors(func(string, int64) bool { return r.IntN(4) < share }, func(string) bool { return r.IntN(2) == 0 })
 		wg.Wait()
 		_ = o.CloseCtx(context.Background()) // the dead process
