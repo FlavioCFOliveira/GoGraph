@@ -604,11 +604,10 @@ func (a *pagedMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
 
 // ─── node reads (every own write visible) ──────────────────────────────────
 
-// nodeExists reports whether node id exists as the transaction sees it.
+// nodeExists reports whether node id exists as the transaction sees it. It
+// reads the node's slot, never its body (kernel.Kernel.NodeExists).
 func (a *pagedMutatorAdapter) nodeExists(id uint64) (bool, error) {
-	nc := a.kernel().NodeCursor()
-	defer nc.Close()
-	ok, err := nc.Single(a.ctx, a.tx.Snapshot(), id)
+	ok, err := a.kernel().NodeExists(a.ctx, a.tx.Snapshot(), id)
 	if err != nil {
 		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}

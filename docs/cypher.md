@@ -1846,7 +1846,7 @@ range seek substitutes for a scan child, and the re-anchored scan the
 minimum-cardinality multi-label rewrite chooses. This surface synthesises a line
 for both, and the physical plans carry the same figure on the operator, computed
 by the same estimate helper. The count-store leaves (`LabelCountScan`,
-`AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
+`AllNodesCountScan`, `PagedRelCount`) carry `est. rows=1 exact` on the physical plans — they emit
 one row by construction — while the logical aggregation they replace carries no
 estimate. A `ParallelScanProject` that fuses a `WHERE` filter carries that
 filter's estimate on the physical plans, because it emits exactly the filter's
@@ -1958,6 +1958,13 @@ build in which profiling does not exist.
 >   live node id instead and reports one db-hit per node — the same figure a plain
 >   `MATCH (n) RETURN n` reports over the same graph. So the same count query can
 >   honestly report `1` or a full walk, and the cell tells you which happened.
+>   A count of the relationships of one or more types over a directed pattern with
+>   nothing else in it, `MATCH ()-[r:KNOWS|LIKES]->() RETURN count(r)`, is answered
+>   by `PagedRelCount`: one counter, and one db-hit, per type that exists. When a
+>   counter cannot answer for a snapshot, the operator counts that type from the
+>   relationship-type index and adds one db-hit per relationship. An undirected
+>   pattern, a label or property on an end, a `WHERE`, or a pattern without a type
+>   keeps the expansion.
 > - **A known `0`** — an operator that opens no access path at all: `Limit`, `Skip`,
 >   `Distinct`, `Eager`, `Union`, `UnionAll`, `CountRows`, the aggregations, the
 >   row sources (`Argument`, `SingleRow`, `StaticRows`), and the `Apply` family,

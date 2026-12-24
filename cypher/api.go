@@ -11111,6 +11111,11 @@ func buildOperatorRec(
 		if op, ok := tryBuildLabelCountScan(p, walker, labelSrc, schema, bopts); ok {
 			return op, nil
 		}
+		// The relationships of one or more types, counted from the count store
+		// instead of expanding every node (rmp #3582).
+		if op, ok := tryBuildRelCount(p, walker, schema, bopts); ok {
+			return op, nil
+		}
 		// Parallel aggregate fast path (#2111): min / max, multi-aggregate,
 		// count(<expr>), and every GROUP BY form over a bare full-node scan — above
 		// the threshold — are served by a ParallelAggregateScan whose per-worker

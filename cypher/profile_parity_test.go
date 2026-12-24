@@ -271,6 +271,7 @@ var profileCorpus = []string{
 	"MATCH (n:P) RETURN count(*)",
 	"MATCH (n:P) RETURN count(n)",
 	"MATCH (n) RETURN count(*)",
+	"MATCH ()-[r:K]->() RETURN count(r)",
 	"MATCH (n:P) RETURN n.age, count(*)",
 	"MATCH (n:P) RETURN sum(n.age)",
 	"MATCH (n:P) RETURN n.age, sum(n.big)",

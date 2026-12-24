@@ -129,6 +129,7 @@ var rowsRemovedCensus = map[string]struct {
 	"PagedAllShortestPaths": {classSilentRemoved, "GAP: as ShortestPath"},
 	"PagedNodeScan":         {classSilentRemoved, "GAP: the all-nodes and one-label forms emit every node they read; the label-conjunction form discards the driving label's candidates that lack another label, uncounted"},
 	"PagedNodeCount":        {classSilentRemoved, "emits one count row; it filters nothing"},
+	"PagedRelCount":         {classSilentRemoved, "emits one count row; it filters nothing"},
 
 	// ── SILENT: drives an inner plan measured in its own right ─────────────────
 	"Apply":           {classSilentRemoved, "drives an inner plan whose operators are wrapped and measured separately"},

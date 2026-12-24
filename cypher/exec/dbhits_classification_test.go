@@ -103,6 +103,7 @@ var dbHitsCensus = map[string]struct {
 	"PagedAllShortestPaths": {classMeasured, "as PagedShortestPath (op.s.t.reads)"},
 	"PagedNodeScan":         {classMeasured, "reports one record read per emitted row (op.rows); the candidates the label-conjunction form reads and discards are not counted"},
 	"PagedNodeCount":        {classMeasured, "reports one count-store read, plus the nodes a declined count scanned (op.hits)"},
+	"PagedRelCount":         {classMeasured, "reports one count-store read per type, plus the relationships a declined counter scanned (op.hits)"},
 	"AllNodesCountScan": {classMeasured, "PATH-AWARE: one db-hit when the O(1) live-node counter answers — the per-read " +
 		"charge Neo4j 5.26.0 makes for NodeCountFromCountStore (DelegatingQueryContext.scala:596 singleDbHit), adopted " +
 		"as user decision D4 (rmp #2789; it was a measured 0 before) — and one per node id consumed when the counter " +

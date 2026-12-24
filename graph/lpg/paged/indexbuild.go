@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -32,11 +34,10 @@ import (
 //     build waits until no snapshot older than F is registered: every
 //     writer that decided its purge flag without the building set has
 //     ended.
-//  2. Bulk phase: one sequential scan at one pinned snapshot S through the
-//     kernel's scan cursors (store/kernel NodeCursor/RelCursor.Scan, which
-//     read through the page cache's BulkRead ring), the entries externally
-//     sorted under the shared memory budget (indexsort.go), the tree built
-//     bottom-up (btree.Tree.BulkLoad, PostgreSQL REL_18_7 nbtsort.c).
+//  2. Bulk phase: one scan at one pinned snapshot S (see "Scans" below), the
+//     entries externally sorted under the shared memory budget (indexsort.go),
+//     the tree built bottom-up (btree.Tree.BulkLoad, PostgreSQL REL_18_7
+//     nbtsort.c).
 //  3. The index is registered as populating (index.Indexes.RegisterPopulating):
 //     every writer whose maintenance runs after this maintains it
 //     (indexmaint.go); no reader seeks it (store/kernel FindIndex). S stays
@@ -67,6 +68,22 @@ import (
 // BulkLoad must not run beside the tree's writers, and step 5 inserts
 // everything; a tree that is not empty makes BulkLoad refuse
 // (btree.ErrNotEmpty) and is likewise left to step 5.
+//
+// # Scans
+//
+// A build reads the entities that carry its label or relationship type at one
+// snapshot, in ascending id order, in one of two ways that give the same
+// entities ([Graph.byToken] takes the cheaper one, rmp #3583):
+//
+//   - through the token index (kernel.LabelScanCursor): the cost follows the
+//     number of carriers. An entry of that index is only a candidate, which
+//     the cursor rechecks against the version the snapshot sees; the index
+//     holds an entry for every carrier at any snapshot in the horizon, because
+//     a transaction adds it before it commits and only purge, or the rollback
+//     of that transaction, removes it;
+//   - through every entity (kernel NodeCursor/RelCursor.Scan, which read
+//     through the page cache's BulkRead ring), testing the token of each: the
+//     cost follows the size of the store, but each entity is read once.
 //
 // # Stale entries
 //
@@ -117,9 +134,15 @@ var (
 )
 
 const (
-	// buildBatchIDs bounds the entity ids one catch-up or validation
-	// transaction scans: its undo is at most that many index inserts.
+	// buildBatchIDs bounds the entity ids, or the carriers of the token, one
+	// catch-up or validation transaction scans: its undo is at most that many
+	// index inserts.
 	buildBatchIDs = 1024
+	// tokenScanFactor is how many times the carriers of a token must fit in
+	// the entities of their kind for a build to read them through the token
+	// index: an entity costs up to about twice as much there, where it is read
+	// for the recheck and again for its properties.
+	tokenScanFactor = 2
 	// buildCheckEvery is the scan stride between two ctx checks.
 	buildCheckEvery = 1024
 	// buildAdmissionWait bounds the wait for the build's memory admission.
@@ -398,7 +421,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		}
 	}()
 	var key []byte
-	err = g.scanEntities(ctx, pd, snap, 0, 0, func(id uint64, v value.PropertyValue) error {
+	add := func(id uint64, v value.PropertyValue) error {
 		var flags btree.EntryFlags
 		var kerr error
 		key, flags, kerr = index.AppendEntryKey(key[:0], v, id)
@@ -406,7 +429,16 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 			return fmt.Errorf("paged: index entry of entity %d: %w", id, kerr)
 		}
 		return s.add(key, flags)
-	})
+	}
+	byToken, err := g.byToken(ctx, pd)
+	if err != nil {
+		return err
+	}
+	if byToken {
+		_, err = g.scanCarriers(ctx, pd, snap, 0, 0, 0, add)
+	} else {
+		err = g.scanEntities(ctx, pd, snap, 0, 0, add)
+	}
 	if err != nil {
 		return err
 	}
@@ -436,6 +468,94 @@ func sortChunk(pool *memtrack.Pool) int64 {
 	return min(max(limit-pool.Used(), sortMinChunkBytes), sortChunkBytes)
 }
 
+// byToken reports whether a build reads the entities of pd through the token
+// index: when the durable counters give them as at most one in tokenScanFactor
+// of the entities of their kind. It is a choice of cost alone, so the counters
+// are read at the newest commit, whatever snapshot the scan has, and a counter
+// that declines chooses the scan of every entity.
+func (g *Graph[N, W]) byToken(ctx context.Context, pd index.PropDef) (bool, error) {
+	cc := g.c.Kernel.Counts(mvcc.Snapshot{StartTS: g.c.Clock.ReadTS()}, nil)
+	read := func(token uint32) (int64, bool, error) {
+		if pd.Entity == index.EntityNode {
+			return cc.Nodes(ctx, token)
+		}
+		return cc.Relationships(ctx, count.AnyLabel, token, count.AnyLabel)
+	}
+	carriers, exact, err := read(pd.Token)
+	if err != nil || !exact {
+		return false, err
+	}
+	all, exact, err := read(count.AnyLabel) // the same word as count.AnyType
+	return exact && carriers <= all/tokenScanFactor, err
+}
+
+// scanCarriers calls fn as [Graph.scanEntities] does, reading only the entities
+// the token index names. It stops after limit carriers of the token (0: no
+// limit), with or without the property, and returns the id from which another
+// call goes on, or to when no carrier is left.
+func (g *Graph[N, W]) scanCarriers(ctx context.Context, pd index.PropDef, s mvcc.Snapshot, from, to uint64, limit int, fn func(id uint64, v value.PropertyValue) error) (next uint64, err error) {
+	k := g.c.Kernel
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	lc := k.LabelScanCursor()
+	defer lc.Close()
+	var read func(id uint64) (bool, error) // positions pc on the properties of id
+	if pd.Entity == index.EntityNode {
+		nc := k.NodeCursor()
+		defer nc.Close()
+		lc.InitLabel(ctx, s, pd.Token, from, to)
+		read = func(id uint64) (bool, error) {
+			ok, err := nc.Single(ctx, s, id)
+			if err != nil || !ok {
+				return false, err
+			}
+			return true, nc.Properties(pc)
+		}
+	} else {
+		rc := k.RelCursor()
+		defer rc.Close()
+		lc.InitRelType(ctx, s, pd.Token, from, to)
+		read = func(id uint64) (bool, error) {
+			ok, err := rc.Single(ctx, s, id)
+			if err != nil || !ok {
+				return false, err
+			}
+			return true, rc.Properties(pc)
+		}
+	}
+	for n := 1; lc.Next(); n++ { // Next checks ctx
+		id := lc.ID()
+		ok, err := read(id)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("%w: entity %d of the token index is absent at the snapshot that admitted it", record.ErrCorrupt, id)
+		}
+		if err := visitProperty(pc, pd.PropKey, id, fn); err != nil {
+			return 0, err
+		}
+		if n == limit {
+			return id + 1, nil
+		}
+	}
+	return to, lc.Err()
+}
+
+// visitProperty calls fn with the value of property key of entity id, whose
+// properties pc holds, when it has one.
+func visitProperty(pc *kernel.PropertyCursor, key uint32, id uint64, fn func(id uint64, v value.PropertyValue) error) error {
+	found, err := pc.Find(key)
+	if err != nil || !found {
+		return err
+	}
+	v, err := pc.Value()
+	if err != nil {
+		return err
+	}
+	return fn(id, v)
+}
+
 // scanEntities calls fn for every entity of pd's kind, with id in
 // [from, to) (to = 0: no bound), that carries pd's token and holds pd's
 // property at snapshot s, in ascending id order. Nodes and relationships
@@ -444,17 +564,6 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 	k := g.c.Kernel
 	pc := k.PropertyCursor()
 	defer pc.Close()
-	visit := func(id uint64) error {
-		found, err := pc.Find(pd.PropKey)
-		if err != nil || !found {
-			return err
-		}
-		v, err := pc.Value()
-		if err != nil {
-			return err
-		}
-		return fn(id, v)
-	}
 	n := 0
 	tick := func() error {
 		n++
@@ -481,7 +590,7 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 			if err := nc.Properties(pc); err != nil {
 				return err
 			}
-			if err := visit(nc.ID()); err != nil {
+			if err := visitProperty(pc, pd.PropKey, nc.ID(), fn); err != nil {
 				return err
 			}
 		}
@@ -500,7 +609,7 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 		if err := rc.Properties(pc); err != nil {
 			return err
 		}
-		if err := visit(rc.ID()); err != nil {
+		if err := visitProperty(pc, pd.PropKey, rc.ID(), fn); err != nil {
 			return err
 		}
 	}
@@ -509,25 +618,36 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 
 // eachEntityBatch calls fn, inside bounded write transactions of
 // [Graph.Update], for every entity of pd's kind that carries pd's token and
-// holds pd's property at the transaction's snapshot: ids in ranges of
-// buildBatchIDs from 0 to the id high-water read now (an id allocated later
-// belongs to a transaction that started after the caller's wait, whose own
-// maintenance covers it). A batch Update re-runs scans its range again at
-// its new snapshot.
+// holds pd's property at the transaction's snapshot, up to the id high-water
+// read now (an id allocated later belongs to a transaction that started after
+// the caller's wait, whose own maintenance covers it). A transaction covers
+// buildBatchIDs carriers of the token, or as many ids when it scans every
+// entity. A batch Update re-runs scans again from the same id at its new
+// snapshot.
 func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn func(ctx context.Context, tx *Tx[N, W], id uint64, v value.PropertyValue) error) error {
 	hw := g.c.Kernel.NodeIDHighWater()
 	if pd.Entity == index.EntityRel {
 		hw = g.c.RelIDs.HighWater()
 	}
-	for from := uint64(0); from < hw; from += buildBatchIDs {
-		to := min(from+buildBatchIDs, hw)
+	byToken, err := g.byToken(ctx, pd)
+	if err != nil {
+		return err
+	}
+	for from := uint64(0); from < hw; {
+		var next uint64
 		if err := g.Update(ctx, func(tx *Tx[N, W]) error {
-			return g.scanEntities(ctx, pd, tx.Snapshot(), from, to, func(id uint64, v value.PropertyValue) error {
-				return fn(ctx, tx, id, v)
-			})
+			visit := func(id uint64, v value.PropertyValue) error { return fn(ctx, tx, id, v) }
+			if byToken {
+				var err error
+				next, err = g.scanCarriers(ctx, pd, tx.Snapshot(), from, hw, buildBatchIDs, visit)
+				return err
+			}
+			next = min(from+buildBatchIDs, hw)
+			return g.scanEntities(ctx, pd, tx.Snapshot(), from, next, visit)
 		}); err != nil {
 			return err
 		}
+		from = next
 	}
 	return nil
 }

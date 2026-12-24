@@ -359,6 +359,14 @@ deprecated before.
 - WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
   (rmp #3801).
 - Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
+- `DELETE`, `DETACH DELETE` and `MERGE` check that a node still exists without reading its labels and
+  properties (rmp #3599).
+- A count of the relationships of one or more types over a directed pattern with nothing else in it, such as
+  `MATCH ()-[r:KNOWS]->() RETURN count(r)`, reads one durable counter per type instead of expanding every
+  node. The plan shows `PagedRelCount` (rmp #3582).
+- `CREATE INDEX` on a property and `CREATE CONSTRAINT ... IS UNIQUE` read the nodes of the label, or the
+  relationships of the type, through its index when they are at most half of the store. Before, they read
+  every node or relationship (rmp #3583).
 - `make test-short`, and so `make ci`, reports a package above `HARD_BUDGET` and no longer fails on it
   (rmp #3935).
 
