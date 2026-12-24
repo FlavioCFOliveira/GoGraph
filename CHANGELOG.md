@@ -123,6 +123,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
+  its context when its write is already committed. It did when the context ended while the commit waited for
+  earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now
+  finished without the context (rmp #4002).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.

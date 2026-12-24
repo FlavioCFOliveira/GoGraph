@@ -668,8 +668,10 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // Each attempt is admitted before its transaction is taken (admission.go,
 // D613/D617): while the admission limit of write transactions is alive it
 // waits, in arrival order, until a slot frees or ctx ends; saturation is
-// never an error. When ctx ends during that wait the commit stands: the error
-// wraps ctx's error and [Graph.UpdateTS] still reports the timestamp.
+// never an error. Once the attempt has committed ctx no longer matters: Update
+// finishes the visibility wait and returns nil, so an error never stands for a
+// committed transaction, except one of a schema change that committed and could
+// not be put in force ([Graph.UpdateTS] reports its timestamp).
 func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
 	_, err := g.UpdateTS(ctx, fn)
 	return err
@@ -733,7 +735,11 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 			// with the timestamp, never re-run. The commit is returned only
 			// once a new snapshot sees it (D577).
 			if ts != 0 {
-				if werr := g.c.Clock.AwaitVisible(ctx, ts); werr != nil && err == nil {
+				// ctx no longer counts: an error would tell the caller that a
+				// committed transaction failed, and a retry would apply it
+				// twice (rmp #4002). The wait ends once the earlier commits
+				// have published or given up, which they do on their own.
+				if werr := g.c.Clock.AwaitVisible(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
 					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w", ts, werr)
 				}
 			}
