@@ -430,6 +430,10 @@ deprecated before.
 
 ### Fixed
 
+- Several `cypher.Engine` over one store: a `CREATE` or `DROP` of an index or a constraint decided from the catalogue its
+  engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
+  existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of
+  a definition that another one dropped and created again under the same name (rmp #4029).
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).

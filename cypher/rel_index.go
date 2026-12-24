@@ -63,9 +63,3 @@ func newRelIndex(kind relprop.Kind, relType, prop string) *relprop.Index {
 		Resolve:  func(graph.NodeID, graph.NodeID, string, func(relprop.Instance)) {},
 	})
 }
-
-// recordRelIndexDef records a relationship index definition; see
-// [Engine.recordIndexDef].
-func (e *Engine) recordRelIndexDef(name string, kind relprop.Kind, relType, prop string) {
-	e.indexDefReg.record(name, indexDefEntry{rel: kind, label: relType, property: prop})
-}

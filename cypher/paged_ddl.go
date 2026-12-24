@@ -44,7 +44,8 @@ package cypher
 //
 // The schema statements of one engine serialise on Engine.pagedDDL, so a name
 // check, the store call and the catalogue registration form one step against
-// the other schema statements; no reader or writer is excluded. The catalogue
+// the other schema statements; no reader or writer is excluded. The step begins with
+// the schema changes other engines have made (Engine.catchUpPagedSchema). The catalogue
 // mutations themselves run under the schema gate, briefly, as on the in-memory
 // engine.
 //
@@ -338,14 +339,19 @@ func (e *Engine) invalidatePlansIf(invalidate bool) {
 // recordPagedIndexDef records the definition of the index p describes in this
 // engine's index-definition registry.
 func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
+	e.indexDefReg.record(p.Name, indexDefOf(p))
+}
+
+// indexDefOf returns the registry entry of the index p describes. That of a lookup index
+// has no label and no property, as the store has none for it.
+func indexDefOf(p *ir.CreateIndex) indexDefEntry {
 	switch {
+	case p.Entity == ir.EntityRelationship && p.Type == ir.IndexTypeLookup:
+		return indexDefEntry{rel: relKindOfIR(p.Type)}
 	case p.Entity == ir.EntityRelationship:
-		e.recordRelIndexDef(p.Name, relKindOfIR(p.Type), p.Label, p.Property)
-	case p.Type == ir.IndexTypeBSI:
-		e.recordBSIIndexDef(p.Name, p.Label, p.Property)
-	default:
-		e.recordIndexDef(p.Name, p.Type == ir.IndexTypeHash, p.Label, p.Property)
+		return indexDefEntry{rel: relKindOfIR(p.Type), label: p.Label, property: p.Property}
 	}
+	return indexDefEntry{bsi: p.Type == ir.IndexTypeBSI, hash: p.Type == ir.IndexTypeHash, label: p.Label, property: p.Property}
 }
 
 // unregisterPagedIndexCatalogue removes the catalogue entry of index name, with
@@ -481,6 +487,16 @@ func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float6
 		return nil, err
 	}
 	defer release()
+	if err := e.catchUpPagedSchema(ctx, pg); err != nil {
+		switch plan.(type) {
+		case *ir.DropIndex, *ir.DropConstraint:
+			// A DROP reads the definition from the store, and it may be the one that
+			// cannot be catalogued.
+			slog.Default().Warn("cypher: a DROP goes on with an old planner catalogue", slog.String("error", err.Error()))
+		default:
+			return nil, err
+		}
+	}
 	switch p := plan.(type) {
 	case *ir.CreateIndex:
 		return e.createPagedIndex(ctx, pg, p)

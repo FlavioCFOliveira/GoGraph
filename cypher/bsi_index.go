@@ -73,12 +73,6 @@ func newBoundNodeBSIIndex(g *lpg.ReadView[string, float64], label, prop string) 
 	})
 }
 
-// recordBSIIndexDef records a bit-sliced index definition; see
-// [Engine.recordIndexDef].
-func (e *Engine) recordBSIIndexDef(name, label, property string) {
-	e.indexDefReg.record(name, indexDefEntry{bsi: true, label: label, property: property})
-}
-
 // findBoundBSI returns the bit-sliced index covering (label, propKey) and its
 // name.
 func findBoundBSI(idxMgr *index.Manager, label, propKey string) (*bsi.Index, string, bool) {
