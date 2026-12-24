@@ -99,9 +99,10 @@ func expected(err error) bool {
 }
 
 // runSchemaChild is the child: args are the store directory, the seed and the checkpoint
-// trigger in bytes. Each writer raises a counter of its own in every transaction, a third of
-// which roll back, and prints "ack <writer> <counter>" after each commit, until the process is
-// killed. An error it does not expect ends it with status childFailed.
+// trigger in bytes. It prints "ready" once the store is open. Each writer raises a counter of
+// its own in every transaction, a third of which roll back, and prints "ack <writer> <counter>"
+// after each commit, until the process is killed. An error it does not expect ends it with
+// status childFailed.
 func runSchemaChild(args []string) int {
 	if len(args) != 3 {
 		fmt.Fprintf(os.Stderr, "schema child: want 3 arguments, got %q\n", args)
@@ -118,6 +119,10 @@ func runSchemaChild(args []string) int {
 	o, err := store.OpenPagedCtx(ctx, args[0], schemaStoreOptions(), &paged.Options{CheckpointWALBytes: cp})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "schema child: open: %v\n", err)
+		return childFailed
+	}
+	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+		fmt.Fprintf(os.Stderr, "schema child: journal: %v\n", err)
 		return childFailed
 	}
 	eng := cypher.NewEngineWithOpened(o)
@@ -195,7 +200,9 @@ func schemaChildStep(ctx context.Context, eng *cypher.Engine, r *rand.Rand, w in
 // and a constraint beside writers, rollbacks and hubs, and opens the same store after each
 // kill. Every acknowledged commit is there and at most the one in flight besides, a read by an
 // index finds what a scan finds, a UNIQUE constraint in force holds, and the closed store passes
-// storecheck at level 3.
+// storecheck at level 3. A kill can also cut the creation of the store: the open then says that
+// it was never committed, which is right as long as no child has had the store open, and the next
+// child gets a new directory.
 func TestKillBesideSchemaChanges(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
@@ -206,12 +213,18 @@ func TestKillBesideSchemaChanges(t *testing.T) {
 	case testfw.Layer() >= testfw.Soak:
 		kills = 60
 	}
-	dir := filepath.Join(env.TempDir(), "store")
+	dir, opened, cut := filepath.Join(env.TempDir(), "store"), false, 0
 	last := map[int]int64{}
 	commits := int64(0)
-	for i := range kills {
+	// On a slow machine a kill may come before the first commit. Then the next one comes later,
+	// and a few more follow when no child got that far.
+	i := 0
+	for ; i < kills || commits == 0 && i < 3*kills; i++ {
 		cp := int64(testfw.IntBetween(r, 32<<10, 1<<20))
 		delay := time.Duration(testfw.IntBetween(r, killDelayMinMs, killDelayMaxMs)) * time.Millisecond
+		if commits == 0 {
+			delay <<= min(i, 5)
+		}
 		seed := r.Uint64()
 		ctx, cancel := context.WithTimeout(t.Context(), delay) // SIGKILL at the deadline
 		stdout, stderr, err := subproc.RunCtx(ctx, t, schemaChildMode, dir, strconv.FormatUint(seed, 10), strconv.FormatInt(cp, 10))
@@ -222,38 +235,44 @@ func TestKillBesideSchemaChanges(t *testing.T) {
 		before := last[0] + last[1] + last[2]
 		sc := bufio.NewScanner(bytes.NewReader(stdout))
 		for sc.Scan() {
+			opened = opened || sc.Text() == "ready"
 			var w int
 			var n int64
 			if _, err := fmt.Sscanf(sc.Text(), "ack %d %d", &w, &n); err == nil {
 				last[w] = max(last[w], n)
 			}
 		}
-		verifySchemaKill(t, dir, last)
+		if !verifySchemaKill(t, dir, opened, last) {
+			cut++
+			dir = filepath.Join(env.TempDir(), fmt.Sprintf("store%d", i+1))
+			continue
+		}
+		opened = true
 		if t.Failed() {
 			t.Fatalf("after kill %d of %d (seed %d, delay %v, checkpoint at %d bytes)", i+1, kills, seed, delay, cp)
 		}
 		commits += last[0] + last[1] + last[2] - before
 	}
-	t.Logf("%d kills, %d commits verified", kills, commits)
+	t.Logf("%d kills, %d of them in the creation of the store, %d commits verified", i, cut, commits)
 	if commits == 0 {
 		t.Error("no child acknowledged a commit: the kills test nothing")
 	}
 }
 
 // verifySchemaKill opens the store, compares it with the counters last, which it raises to
-// what it finds, and checks the closed store.
-func verifySchemaKill(t *testing.T, dir string, last map[int]int64) {
+// what it finds, and checks the closed store. opened reports that a child has had the store
+// open. It returns false when the kill cut the creation of the store.
+func verifySchemaKill(t *testing.T, dir string, opened bool, last map[int]int64) bool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	o, err := store.OpenPagedCtx(ctx, dir, schemaStoreOptions(), &paged.Options{})
-	var uncommitted *store.UncommittedStoreError
-	if last[0]+last[1]+last[2] == 0 && (errors.As(err, &uncommitted) || errors.Is(err, store.ErrUncommittedStore)) {
-		return // killed while it created the store
+	if !opened && errors.Is(err, store.ErrUncommittedStore) {
+		return false
 	}
 	if err != nil {
-		t.Errorf("open: %v", err)
-		return
+		t.Errorf("open (a child had the store open: %t): %v", opened, err)
+		return true
 	}
 	eng := cypher.NewEngineWithOpened(o)
 	read := func(q string, p map[string]int64) []string {
@@ -303,4 +322,5 @@ func verifySchemaKill(t *testing.T, dir string, last map[int]int64) {
 	case !rep.OK():
 		t.Errorf("the recovered store fails storecheck level 3:\n%s", rep)
 	}
+	return true
 }
