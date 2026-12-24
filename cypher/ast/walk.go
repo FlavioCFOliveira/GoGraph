@@ -7,7 +7,9 @@ import (
 
 // Walk yields root and its descendant nodes in depth-first preorder. It visits
 // UNION branches and list elements in order, including subquery bodies and
-// expressions inside patterns. A shared subtree is visited at each occurrence.
+// expressions inside patterns. A shared subtree is visited at each occurrence, but for the
+// WITH clauses of a parsed query: it holds them in its reading clauses and in its WITH list,
+// and two visits at each level made the walk of nested subqueries exponential (rmp #4046).
 // A nil root yields nothing. Breaking out of the
 // loop stops the entire traversal.
 func Walk(root Node) iter.Seq[Node] {
@@ -33,9 +35,6 @@ type walker struct {
 	depth    int        // the levels above the node visited
 	maxDepth int
 	tooDeep  bool // the walk ended at maxDepth
-	// once leaves out the WITH list of a query whose reading clauses hold the same
-	// clauses, so that each is visited once.
-	once bool
 }
 
 func (w *walker) node(node Node) bool {
@@ -62,15 +61,7 @@ func (w *walker) children(node Node) bool {
 	case *MultiQuery:
 		return walkNodes(w, n.Parts)
 	case *SingleQuery:
-		if w.once && n.LeadingCountSet {
-			return walkNodes(w, n.ReadingClauses) && walkNodes(w, n.UpdatingClauses) && w.node(n.Return)
-		}
-		at := len(n.ReadingClauses)
-		if n.LeadingCountSet {
-			at = min(max(n.LeadingClauseCount, 0), at)
-		}
-		return walkNodes(w, n.ReadingClauses[:at]) && walkNodes(w, n.With) &&
-			walkNodes(w, n.ReadingClauses[at:]) && walkNodes(w, n.UpdatingClauses) && w.node(n.Return)
+		return walkNodes(w, n.ReadingClauses) && walkNodes(w, n.OtherWith()) && walkNodes(w, n.UpdatingClauses) && w.node(n.Return)
 	case *Union:
 		return w.node(n.Query)
 	case *Match:

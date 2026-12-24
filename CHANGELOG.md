@@ -577,6 +577,13 @@ deprecated before.
   context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** a statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
+  took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
+  it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took
+  32 s in v0.19.0. Every part is now visited once, and a done context ends the lexer and the compilation. `ast.Walk`
+  visits the `WITH` clauses of a parsed query once, not twice, and `ast.SingleQuery.OtherWith` is new. A statement with
+  a literal in the `WHERE` of a `WITH` can now share its plan. The error of a very deep statement no longer repeats
+  every rule around it once its text has 4 KB (rmp #4046).
 - **Security:** the text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
   statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
   `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its

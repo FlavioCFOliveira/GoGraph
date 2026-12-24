@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -41,7 +42,13 @@ type visitor struct {
 	// limits. tooComplex is the refusal of [visitor.VisitScript].
 	limits     Limits
 	tooComplex error
+	// ctx ends the walk when it is done; nil never does. visits counts the nodes.
+	ctx    context.Context //nolint:containedctx // the generated Accept methods pass only the visitor on
+	visits uint32
 }
+
+// visitStep is the number of nodes after which the visitor looks at its context.
+const visitStep = 1024
 
 // newVisitor returns a visitor of a statement bounded by limits.
 func newVisitor(limits Limits) *visitor { return &visitor{limits: limits} }
@@ -87,6 +94,11 @@ func endPositionOf(ctx antlr.ParserRuleContext) ast.Position {
 func (v *visitor) visit(tree antlr.ParseTree) interface{} {
 	if tree == nil {
 		return nil
+	}
+	v.visits++
+	if v.visits%visitStep == 0 && v.ctx != nil && v.ctx.Err() != nil {
+		// Every caller passes an error up; [parseStatement] returns that of the context.
+		return &SemaError{Rule: "script", Message: "the context is done"}
 	}
 	return tree.Accept(v)
 }
@@ -232,9 +244,10 @@ func (v *visitor) VisitQuery(ctx *gen.QueryContext) interface{} {
 // VisitRegularQuery handles UNION of singleQuery.
 func (v *visitor) VisitRegularQuery(ctx *gen.RegularQueryContext) interface{} {
 	sq := ctx.SingleQuery()
-	first, ok := v.visit(sq).(*ast.SingleQuery)
+	result := v.visit(sq)
+	first, ok := result.(*ast.SingleQuery)
 	if !ok {
-		return v.visit(sq)
+		return result // an error; a second visit at each level of subqueries is exponential
 	}
 
 	unions := ctx.AllUnionSt()

@@ -298,8 +298,12 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 // ErrNotPopulating for any other definition, with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
-// the caller to drop or populate again. A store-level failure fail-stops the
+// the caller to drop. A store-level failure fail-stops the
 // store, as in [Graph.CreateIndex].
+//
+// After an error drop the definition and create it again, as [Graph.CreateIndex] does: a batch of
+// the failed call may still be rolled back in the background, and it would remove entries that
+// a second call on the same definition adds.
 func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) {
 	defer func() { err = g.stopIfFatal(err) }() // the bulk build and its registration run outside a Tx operation
 	c := g.c

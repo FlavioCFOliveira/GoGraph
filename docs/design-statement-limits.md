@@ -50,6 +50,18 @@ The highest value observed is 16.3 KiB for a clause of two steps (`MERGE ()`).
 A host that lowers `debug.SetMaxStack`, or runs on 32 bits, where the limit is 128 MiB,
 must lower the options in proportion.
 
+### Walks
+
+A walk visits every part of a statement once. A parsed query has its `WITH` clauses in two
+lists, `ReadingClauses` and `With`; a walk that follows both visits them twice, and those of
+subqueries inside one another 2^depth times. `ast.Walk` follows them once, and a walk of its
+own takes `ReadingClauses` and `SingleQuery.OtherWith` (rmp #4046).
+`TestNestedConstructsAreCompiledOnce` counts the objects a compilation allocates for every
+construct that nests, around itself and around the others, valid and with an error inside.
+
+The lexer looks at the context every 4,096 tokens, the visitor every 1,024 nodes, and the
+compilation between its passes, each of which takes milliseconds for the longest text.
+
 ### Options rejected
 
 * **A counter in every recursive function** (PostgreSQL's `check_stack_depth`). There are

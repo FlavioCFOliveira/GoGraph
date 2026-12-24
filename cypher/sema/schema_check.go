@@ -134,7 +134,7 @@ func (c *schemaChecker) singleQuery(q *ast.SingleQuery) {
 	for _, rc := range q.ReadingClauses {
 		c.readingClause(rc)
 	}
-	for _, w := range q.With {
+	for _, w := range q.OtherWith() {
 		c.withClause(w)
 	}
 	for _, uc := range q.UpdatingClauses {

@@ -166,7 +166,7 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 	if sq == nil {
 		return nil, nil
 	}
-	clauses := make([]hintClause, 0, len(sq.ReadingClauses)+len(sq.With)+len(sq.UpdatingClauses))
+	clauses := make([]hintClause, 0, len(sq.ReadingClauses)+len(sq.OtherWith())+len(sq.UpdatingClauses))
 	hasHints := false
 	for _, rc := range sq.ReadingClauses {
 		switch m := rc.(type) {
@@ -185,7 +185,7 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 	if !hasHints {
 		return nil, nil
 	}
-	for _, w := range sq.With {
+	for _, w := range sq.OtherWith() {
 		clauses = append(clauses, hintClause{w, w.Pos.Offset})
 	}
 	for _, uc := range sq.UpdatingClauses {

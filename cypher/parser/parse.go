@@ -494,6 +494,15 @@ func (b *bailErrorStrategy) RecoverInline(_ antlr.Parser) antlr.Token {
 // two stages below run identical code and differ in exactly one input: the
 // parser's error strategy.
 func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener) {
+	return lexNormalizedContext(context.Background(), normalized)
+}
+
+// lexStep is the number of tokens after which the lexer looks at its context.
+const lexStep = 4096
+
+// lexNormalizedContext is [lexNormalized] that stops when ctx is done. The stream then
+// ends early, and the caller, which looks at ctx, drops it.
+func lexNormalizedContext(ctx context.Context, normalized string) (*antlr.CommonTokenStream, *errorListener) {
 	lexErrListener := &errorListener{}
 	input := antlr.NewInputStream(normalized)
 	lexer := gen.NewCypherLexer(input)
@@ -508,7 +517,12 @@ func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener)
 	// query consumes every token regardless: this fetches them eagerly rather
 	// than adding work. Fill leaves the read index on the first
 	// default-channel token, which is exactly where the parser expects it.
-	stream.Fill()
+	for i := 0; stream.Sync(i); i += lexStep {
+		if ctx.Err() != nil {
+			return stream, lexErrListener
+		}
+	}
+	stream.Fill() // it is full: this sets the read index
 	collectErrCharErrors(lexErrListener, stream)
 	return stream, lexErrListener
 }
@@ -547,7 +561,10 @@ func parseAcceptingStream(normalized string) (gen.IScriptContext, *antlr.CommonT
 // parseAcceptingStreamContext is [parseAcceptingStream] under ctx and l: a done
 // context stops the parse and returns ctx.Err(), with a nil stream.
 func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limits) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	stream, lexErrListener := lexNormalized(normalized)
+	stream, lexErrListener := lexNormalizedContext(ctx, normalized)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if len(lexErrListener.errs) > 0 {
 		return nil, nil, lexErrListener.errs[0]
 	}
@@ -789,6 +806,7 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 
 	// Walk the parse tree.
 	v := newVisitor(opts.Limits)
+	v.ctx = ctx
 	v.hostExists = opts.HostExists
 	v.src = newSourceMap(original, query)
 	result := v.visit(tree)

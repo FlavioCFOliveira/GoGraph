@@ -320,13 +320,7 @@ func (a *analyser) singleQuery(q *ast.SingleQuery) {
 // [ast.ReadingClause], [ast.UpdatingClause], and *ast.With (each is a
 // distinct sealed interface).
 func orderClauses(q *ast.SingleQuery) []ast.Node {
-	// When LeadingCountSet is true (parser-generated MultiPartQ queries), WITH
-	// clauses are already embedded in q.ReadingClauses in document order, so
-	// q.With must be excluded to avoid processing each WITH clause twice.
-	withClauses := q.With
-	if q.LeadingCountSet {
-		withClauses = nil
-	}
+	withClauses := q.OtherWith()
 	total := len(q.ReadingClauses) + len(withClauses) + len(q.UpdatingClauses)
 	if total == 0 {
 		return nil

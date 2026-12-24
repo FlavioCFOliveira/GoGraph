@@ -363,10 +363,8 @@ func ImportingWith(q *SingleQuery) (*With, []string) {
 	for _, rc := range q.ReadingClauses {
 		consider(rc, clauseOffset(rc))
 	}
-	if !q.LeadingCountSet {
-		for _, w := range q.With {
-			consider(w, w.Pos.Offset)
-		}
+	for _, w := range q.OtherWith() {
+		consider(w, w.Pos.Offset)
 	}
 	for _, uc := range q.UpdatingClauses {
 		consider(uc, clauseOffset(uc))

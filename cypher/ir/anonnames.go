@@ -204,7 +204,7 @@ func (a *anonSubqueryNamer) nameSingleQuery(q *ast.SingleQuery) {
 	for _, uc := range q.UpdatingClauses {
 		a.nameUpdatingClause(uc)
 	}
-	for _, w := range q.With {
+	for _, w := range q.OtherWith() {
 		a.nameWith(w)
 	}
 	if q.Return != nil {
@@ -426,7 +426,7 @@ func (w *topLevelExprWalker) singleQuery(q *ast.SingleQuery) {
 	for _, uc := range q.UpdatingClauses {
 		w.updatingClause(uc)
 	}
-	for _, with := range q.With {
+	for _, with := range q.OtherWith() {
 		w.with(with)
 	}
 	if q.Return != nil {

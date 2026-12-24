@@ -1599,7 +1599,7 @@ func namesThrough(b *ast.SingleQuery) []string {
 			drop(w)
 		}
 	}
-	for _, w := range b.With {
+	for _, w := range b.OtherWith() {
 		drop(w)
 	}
 	return kept

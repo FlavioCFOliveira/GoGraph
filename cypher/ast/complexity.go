@@ -24,7 +24,7 @@ type Complexity struct {
 // count. It recurses at most maxDepth levels, so it is safe on a tree of any size.
 func Measure(root Node, maxSteps, maxDepth int) Complexity {
 	var c Complexity
-	w := walker{maxDepth: maxDepth, once: true}
+	w := walker{maxDepth: maxDepth}
 	w.yield = func(n Node) bool {
 		c.Depth = max(c.Depth, w.depth)
 		c.Steps += w.steps(n)
