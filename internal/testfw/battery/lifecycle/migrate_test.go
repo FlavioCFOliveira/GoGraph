@@ -103,8 +103,8 @@ func migrateAndRender(ctx context.Context, t *testing.T, env *testfw.Env, slug s
 	return rep, renderMigrated(ctx, t, dir, rep)
 }
 
-// renderMigrated opens the migrated store in dir, requires its counts to
-// equal rep's when no tail was replayed (Report.Nodes and Rels count the
+// renderMigrated opens the migrated store in dir, requires its counts to equal
+// Report.Counts, and rep's of the build when no tail was replayed (Report.Nodes and Rels count the
 // records the build wrote, before the tail's deletions), renders it, closes it
 // and checks it at storecheck level 3.
 func renderMigrated(ctx context.Context, t *testing.T, dir string, rep *migrate.Report) []string {
@@ -116,9 +116,9 @@ func renderMigrated(ctx context.Context, t *testing.T, dir string, rep *migrate.
 	g := o.Paged()
 	n, err1 := g.Order(ctx)
 	m, err2 := g.Size(ctx)
-	if err := errors.Join(err1, err2); err != nil || (rep.TailTxns == 0 && (n != rep.Nodes || m != rep.Rels)) {
+	if err := errors.Join(err1, err2); err != nil || n != rep.Counts.Nodes || m != rep.Counts.Rels || (rep.TailTxns == 0 && (n != rep.Nodes || m != rep.Rels)) {
 		_ = o.CloseCtx(ctx) // the test fails on the counts
-		t.Fatalf("migrated store holds %d nodes and %d relationships (%v); the report says %d and %d", n, m, err, rep.Nodes, rep.Rels)
+		t.Fatalf("migrated store holds %d nodes and %d relationships (%v); the report says %d and %d, %+v", n, m, err, rep.Nodes, rep.Rels, rep.Counts)
 	}
 	lines := render(ctx, t, g)
 	if err := o.CloseCtx(ctx); err != nil {
@@ -287,7 +287,7 @@ var legacySentinels = []error{
 	migrate.ErrBudget, migrate.ErrSourceInvalid, migrate.ErrScratchCorrupt, migrate.ErrStoreLocked,
 	migrate.ErrNotFound, migrate.ErrAlreadyMigrated, migrate.ErrBackupExists, migrate.ErrInconsistentLayout,
 	migrate.ErrInsufficientSpace, migrate.ErrInvalidConfig, migrate.ErrTailNotClean, migrate.ErrTailNeedsOldRecovery,
-	migrate.ErrTailChanged, migrate.ErrLegacyMirrorConflict, migrate.ErrSourceIncomplete, migrate.ErrTornTail,
+	migrate.ErrTailChanged, migrate.ErrLegacyMirrorConflict, migrate.ErrSourceIncomplete, migrate.ErrTornTail, migrate.ErrLogMismatch, txn.ErrNotSupportedByPagedStore,
 	snapshot.ErrCSRCorrupted, snapshot.ErrConstraintsCorrupted, snapshot.ErrCorrupted, snapshot.ErrEdgeHandlesCorrupted,
 	snapshot.ErrFieldTooLong, snapshot.ErrIndexDefsCorrupted, snapshot.ErrLabelsCorrupted, snapshot.ErrManifestCorrupted,
 	snapshot.ErrManifestTooLarge, snapshot.ErrManifestUnsupported, snapshot.ErrMapperApply, snapshot.ErrMapperCorrupted,

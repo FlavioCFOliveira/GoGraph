@@ -37,7 +37,7 @@ with `migrate.ErrNotFound`.
 |---|---|---|
 | No process has the store open | The tool takes the previous engine's exclusive, non-blocking `flock` on `<store>/wal.lock` for the whole run. | `migrate.ErrStoreLocked` |
 | Node keys are `string` and weights `float64` | The command uses `txn.NewStringCodec` and `txn.NewFloat64WeightCodec`, the codecs of the Cypher engine and `store.Open`. A store written with other codecs cannot be migrated with this command. | decode errors from the snapshot or WAL tail |
-| No part of the store is missing | A store without a log segment, the log's control file, the snapshot's manifest or a component would migrate to less than it held. See [Incomplete stores](#incomplete-stores). | `migrate.ErrSourceIncomplete` |
+| No part of the store is missing | A store whose snapshot holds another number of nodes or relationships than its manifest counts, or a store without a log segment, the log's control file, the snapshot's manifest or a component would migrate to less than it held. See [Incomplete stores](#incomplete-stores). | `migrate.ErrSourceIncomplete` |
 | The WAL tail is clean | A corrupt or over-cap tail is not migrated, nor is a torn one unless `-accept-torn-tail` is given. | `migrate.ErrTailNotClean`, with `migrate.ErrTornTail` for a torn one |
 | The WAL tail needs no previous-engine replay | See [Tails that need the previous engine](#tails-that-need-the-previous-engine). | `migrate.ErrTailNeedsOldRecovery` |
 | No `<store>.v2-backup` exists beside a non-paged `<store>` | The backup of an earlier migration must be moved away first. | `migrate.ErrBackupExists` |
@@ -123,13 +123,17 @@ files of another one.
 
 ### Output
 
-On success the command prints one line to standard output:
+On success the command prints two lines to standard output:
 
 ```
-migrated <store> in <duration>: <n> nodes, <n> relationships, <n> tail transactions replayed; <n> relationships without a live endpoint dropped, <n> multi-typed relationships split into one per type (<n> added); backup <store>.v2-backup
+migrated <store> in <duration>: <n> nodes and <n> relationships from the snapshot, <n> tail transactions replayed; <n> relationships without a live endpoint dropped, <n> multi-typed relationships split into one per type (<n> added); backup <store>.v2-backup
+the new store holds <n> nodes, <n> relationships (<n> without a type), <n> node labels, <n> node properties, <n> relationship properties, <n> constraints, <n> indexes
 ```
 
-With `-accept-torn-tail`, and only when the log did end that way, a second line follows. It names the
+The second line is counted in the finished store, the tail included, before it is published. A node with
+two labels counts as two node labels. [Verification](#verification) says how to compare it.
+
+With `-accept-torn-tail`, and only when the log did end that way, a third line follows. It names the
 log file, the offset of its end, the number of whole records before it and what cannot be read:
 
 ```
@@ -138,7 +142,7 @@ WARNING: the new store may lack the last commits of the old one: <file>: <reason
 
 The step log has the same text from step 1 on, so it is there also when the run is interrupted.
 
-The node and relationship figures are the records the bulk build wrote, before
+The node and relationship figures of the first line are the records the bulk build wrote, before
 the tail replay. Step progress is logged to standard error (`log/slog` text).
 On failure the command prints `gograph-migrate: <error>` to standard error and
 exits with status 1.
@@ -162,6 +166,7 @@ text, and `errors.Is` matches it.
 | `ErrTailNotClean` | The previous engine's recovery would classify the WAL tail as not clean: corruption, an undecodable committed op, an over-cap transaction, or a snapshot the log does not reach; or the log cannot be read. Wraps the stop reason. | Nothing is migrated; the tool offers no repair. |
 | `ErrTailNeedsOldRecovery` | See [below](#tails-that-need-the-previous-engine). | Follow that procedure. |
 | `ErrTailChanged` | The replay read a different tail than the gate scan: the source changed during the run. | Ensure nothing writes the store; rerun. |
+| `ErrLogMismatch` | A transaction of the log cannot be applied to what the snapshot holds. The snapshot is damaged or belongs to another state of the store. | Nothing is migrated. Bring back a copy of the store whose snapshot and log belong together. |
 | `ErrLegacyMirrorConflict` | A legacy undirected edge holds different values in its two directions. | Nothing is migrated; the tool offers no repair. |
 | `ErrBudget` | A sort buffer, a single record, or the staged store's page cache, WAL buffer and replay headroom do not fit `-memory-mib`. | Raise `-memory-mib`. |
 | `ErrSourceInvalid` | Content that cannot be carried over faithfully: a record the snapshot decoder skips, a duplicate node id, an unknown schema kind, a weight of the wrong width, a special file. | Nothing is migrated. |
@@ -180,6 +185,8 @@ errors of the paged store, and context cancellation.
   control file `wal.control`;
 * a snapshot without `manifest.json`, without a component that every snapshot has, or with a
   component that the manifest does not name;
+* a snapshot of v0.18.0 or v0.19.0 whose components hold another number of nodes or relationships
+  than the manifest counts;
 * a store whose last snapshot is in `snapshot.bak`: v0.19.0 was stopped while it published the next
   one. Open and close the store once with v0.19.0, which puts it back.
 
@@ -199,7 +206,10 @@ same one, and nothing on disk tells them apart. So the tool refuses, and you dec
 
 **What the tool cannot see:** a log cut exactly behind a commit record, and an imported snapshot
 (`cmd/gograph-import`) that was removed whole before the first checkpoint. Such a store looks like one
-that never held more. Compare the counts with those of the running store ([Verification](#verification)).
+that never held more. The same is true of `constraints.bin`, `indexdefs.bin` and `edgehandles.bin` (the
+types and properties of the relationships) when the file **and** its name in the manifest are gone, and of
+the nodes and relationships of a snapshot written before v0.18.0, whose counts are not compared. Compare
+the counts of the summary with those of the old store ([Verification](#verification)).
 
 ### Tails that need the previous engine
 
@@ -267,11 +277,20 @@ func main() {
 
 1. Open the migrated store with `store.OpenCtx(ctx, dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})`.
    A refusal is reported as in [store errors](#store-errors-after-migration).
-2. Compare counts with the report, through Cypher `MATCH (n) RETURN count(n)`
-   and `MATCH ()-[r]->() RETURN count(r)`. With 0 tail transactions they equal
-   the reported nodes and relationships; with a tail they differ by the tail's
-   net creations and deletions. Account for `dropped_rels` and
-   `split_added_rels` when comparing with counts taken on the source.
+2. Compare the second line of the summary with the counts of the old store, taken with v0.19.0 before
+   the migration:
+
+   | Count | Cypher |
+   |---|---|
+   | nodes | `MATCH (n) RETURN count(n)` |
+   | relationships | `MATCH ()-[r]->() RETURN count(r)` |
+   | relationships without a type | none in a store written through Cypher |
+   | node labels | `MATCH (n) UNWIND labels(n) AS l RETURN count(l)` |
+   | node properties | `MATCH (n) UNWIND keys(n) AS k RETURN count(k)` |
+   | relationship properties | `MATCH ()-[r]->() UNWIND keys(r) AS k RETURN count(k)` |
+
+   A relationship that the old store reported with several types is one relationship per type in the new
+   one, each with all its properties; `split_added_rels` says how many were added.
 3. Check that every expected constraint and index exists.
 4. Run the application's own read checks. Do not rely on ids from before the
    migration.

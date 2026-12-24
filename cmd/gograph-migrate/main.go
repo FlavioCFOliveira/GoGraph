@@ -93,11 +93,13 @@ func run(ctx context.Context, args []string, out, logw io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintf(out,
-		"migrated %s in %v: %d nodes, %d relationships, %d tail transactions replayed; "+
+		"migrated %s in %v: %d nodes and %d relationships from the snapshot, %d tail transactions replayed; "+
 			"%d relationships without a live endpoint dropped, %d multi-typed relationships split into one per type (%d added); "+
-			"backup %s\n",
+			"backup %s\n"+
+			"the new store holds %d nodes, %d relationships (%d without a type), %d node labels, %d node properties, %d relationship properties, %d constraints, %d indexes\n",
 		rep.Dir, rep.Duration, rep.Nodes, rep.Rels, rep.TailTxns, rep.DroppedRels, rep.SplitRels, rep.SplitAddedRels,
-		rep.BackupDir)
+		rep.BackupDir,
+		rep.Counts.Nodes, rep.Counts.Rels, rep.Counts.UntypedRels, rep.Counts.NodeLabels, rep.Counts.NodeProps, rep.Counts.RelProps, rep.Counts.Constraints, rep.Counts.Indexes)
 	if err == nil && rep.TornTail != "" {
 		_, err = fmt.Fprintf(out, "WARNING: the new store may lack the last commits of the old one: %s\n", rep.TornTail)
 	}

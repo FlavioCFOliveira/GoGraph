@@ -43,7 +43,7 @@ import (
 //     endpoints translated (inside the build's relationship stream).
 //  5. Build ([CrashpointBuild]): store/bulk Build into <dir>.migrating.
 //  6. Replay ([CrashpointReplay]): the staged store opened, the clock floor
-//     raised, the tail replayed ([ReplayTail]), a checkpoint made durable,
+//     raised, the tail replayed ([ReplayTail]), the store counted, a checkpoint made durable,
 //     the store closed.
 //  7. Publish ([CrashpointPublish]): <dir> renamed to <dir>.v2-backup,
 //     <dir>.migrating to <dir>, the parent directory fsynced.
@@ -102,7 +102,8 @@ var (
 	// an unknown schema kind, a weight of the wrong width, a special file.
 	ErrSourceInvalid = errors.New("migrate: the old store holds content that cannot be migrated")
 	// ErrSourceIncomplete reports a store of which a part is missing: log segments, the
-	// log's control file, the snapshot or one of its components. Migrating the rest would
+	// log's control file, the snapshot or one of its components; or a snapshot whose
+	// components hold fewer or more nodes or relationships than its manifest counts. Migrating the rest would
 	// lose acknowledged data without a word (rmp #4024).
 	ErrSourceIncomplete = errors.New("migrate: a part of the old store is missing")
 	// ErrScratchCorrupt reports a scratch file that does not read back as
@@ -160,7 +161,9 @@ type Config[N comparable, W any] struct {
 type Report struct {
 	// Dir is the migrated store; BackupDir the untouched source.
 	Dir, BackupDir string
-	// Nodes and Rels are the records the build wrote.
+	// Counts is what the new store holds, read back from it.
+	Counts Counts
+	// Nodes and Rels are the records the build wrote, before the tail was replayed.
 	Nodes, Rels uint64
 	// DroppedRels counts snapshot relationships with an endpoint that is no
 	// live node (tombstoned or never named by the mapper); the previous
@@ -191,7 +194,7 @@ type Report struct {
 // [ErrBackupExists], [ErrInconsistentLayout], [ErrStoreLocked],
 // [ErrInsufficientSpace], [ErrSourceIncomplete], [ErrTailNotClean], [ErrTornTail],
 // [ErrTailNeedsOldRecovery],
-// [ErrTailChanged], [ErrLegacyMirrorConflict], [ErrBudget],
+// [ErrTailChanged], [ErrLogMismatch], [ErrLegacyMirrorConflict], [ErrBudget],
 // [ErrSourceInvalid], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
 // failing its checksum), the bulk build's errors (a constraint the data
 // violates among them), the paged store's, and ctx's.
@@ -297,7 +300,7 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	crashpoint.Breakpoint(CrashpointBuild)
 
 	// Step 6: replay and checkpoint.
-	if err := replay(ctx, &cfg, g, staging, weight); err != nil {
+	if err := replay(ctx, &cfg, g, rep, staging, weight); err != nil {
 		return nil, err
 	}
 	cfg.Logger.Info("migrate: tail replayed and checkpointed", "txns", g.tail.Txns)
@@ -671,6 +674,9 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	if err != nil {
 		return fmt.Errorf("migrate: bulk build: %w", err)
 	}
+	if err := checkManifestCounts(g.tcfg.Manifest, p.read, rep.Nodes); err != nil {
+		return err
+	}
 	cfg.Logger.Info("migrate: paged store built", "nodes", stats.Nodes, "rels", stats.Rels,
 		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels)
 	return nil
@@ -694,7 +700,7 @@ func stagedPageCache(memory int64) (int64, error) {
 }
 
 // replay runs step 6 on the built store in staging.
-func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], staging string, weight pagefile.WeightEncoding) (err error) {
+func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], rep *Report, staging string, weight pagefile.WeightEncoding) (err error) {
 	pageCache, err := stagedPageCache(cfg.MemoryBytes)
 	if err != nil {
 		return err
@@ -737,6 +743,10 @@ func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate
 		// counter. The store has no other writer, RatchetTo's precondition.
 		pg.Components().Clock.RatchetTo(f)
 	}
+	if rep.Counts, err = census(ctx, pg); err != nil {
+		return err
+	}
+	rep.Counts.Constraints, rep.Counts.Indexes = len(g.tail.Constraints), len(g.tail.Indexes)
 	if err := pg.Components().Checkpoint.RunOnce(ctx); err != nil {
 		return fmt.Errorf("migrate: checkpoint the migrated store: %w", err)
 	}

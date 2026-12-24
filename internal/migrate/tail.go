@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
@@ -49,6 +50,12 @@ var (
 	// and was given store.WithFinalCheckpoint; a plain close does not
 	// checkpoint), then migrate. See docs/migration-v1.md.
 	ErrTailNeedsOldRecovery = errors.New("migrate: the old WAL tail needs the previous engine's recovery")
+	// ErrLogMismatch reports a transaction of the log that cannot be applied to what the
+	// snapshot holds: it deletes a node that still has relationships, writes to an entity
+	// that is not there, or violates a constraint. The previous engine accepted it, so the
+	// snapshot is damaged or belongs to another state of the store. It wraps the store's
+	// error.
+	ErrLogMismatch = errors.New("migrate: the old WAL does not fit the snapshot")
 	// ErrTailChanged reports a replay that did not read the tail the gate
 	// scan read (another transaction count or end position): the source
 	// changed between the two passes. The paged store must be discarded.
@@ -222,7 +229,8 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 //
 // An op the paged record model cannot express (a relationship-type change, a
 // metadata-only relationship removal) fails the replay with an error wrapping
-// [txn.ErrNotSupportedByPagedStore]. The replay stops at the first error, which
+// [txn.ErrNotSupportedByPagedStore]; one that does not fit the graph, with an error wrapping
+// [ErrLogMismatch]. The replay stops at the first error, which
 // it returns with the report so far: the transactions before it are committed
 // in g, so a failed migration discards g. ctx is checked before every
 // transaction. g must have no other writer while the replay runs.
@@ -438,6 +446,12 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W])
 	err := r.backend.CommitOpsCreated(ctx, ops, r.created)
 	clear(ops)
 	if err != nil {
+		for _, m := range []error{paged.ErrNodeHasRelationships, paged.ErrNodeNotFound, paged.ErrRelNotFound, index.ErrConstraintViolation} {
+			if errors.Is(err, m) {
+				err = fmt.Errorf("%w: %w", ErrLogMismatch, err)
+				break
+			}
+		}
 		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
 	}
 	for _, h := range r.removed {

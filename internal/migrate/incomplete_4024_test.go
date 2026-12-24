@@ -7,8 +7,10 @@ package migrate_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -76,16 +79,24 @@ func cut(t *testing.T, path string, size int64) {
 // dropFromManifest rewrites the manifest without the component name.
 func dropFromManifest(t *testing.T, dir, name string) {
 	t.Helper()
+	editManifest(t, dir, func(m *snapshot.Manifest) {
+		n := len(m.Files)
+		m.Files = slices.DeleteFunc(m.Files, func(e snapshot.FileEntry) bool { return e.Name == name })
+		if len(m.Files) != n-1 {
+			t.Fatalf("the manifest does not name %s", name)
+		}
+	})
+}
+
+// editManifest rewrites the manifest after edit.
+func editManifest(t *testing.T, dir string, edit func(*snapshot.Manifest)) {
+	t.Helper()
 	p := filepath.Join(dir, "snapshot", "manifest.json")
 	m, err := snapshot.ReadManifestFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := len(m.Files)
-	m.Files = slices.DeleteFunc(m.Files, func(e snapshot.FileEntry) bool { return e.Name == name })
-	if len(m.Files) != n-1 {
-		t.Fatalf("the manifest does not name %s", name)
-	}
+	edit(&m)
 	f, err := os.Create(p) //nolint:gosec // G304: a fixture file under t.TempDir
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +183,23 @@ func TestMigrateRefusesAnIncompleteStore(t *testing.T) {
 			dropFromManifest(t, dir, snapshot.MapperFile)
 			removeAll(t, in(dir, "snapshot", snapshot.MapperFile))
 		}, incomplete},
+		{"tombstones and their name", withTail, func(t *testing.T, dir string) {
+			t.Helper()
+			dropFromManifest(t, dir, snapshot.TombstonesFile)
+			removeAll(t, in(dir, "snapshot", snapshot.TombstonesFile))
+		}, incomplete},
+		{"a node more in the manifest", withTail, func(t *testing.T, dir string) {
+			t.Helper()
+			editManifest(t, dir, func(m *snapshot.Manifest) { m.Order += 2 })
+		}, incomplete},
+		{"a relationship more in the manifest", withTail, func(t *testing.T, dir string) {
+			t.Helper()
+			editManifest(t, dir, func(m *snapshot.Manifest) { m.Size++ })
+		}, incomplete},
+		{"a relationship less in the manifest", withTail, func(t *testing.T, dir string) {
+			t.Helper()
+			editManifest(t, dir, func(m *snapshot.Manifest) { m.Size-- })
+		}, incomplete},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testfw.Begin(t)
@@ -186,6 +214,75 @@ func TestMigrateRefusesAnIncompleteStore(t *testing.T) {
 			assertRefused(t, dir, source, err, tc.want...)
 		})
 	}
+}
+
+// TestMigrateCounts: the report counts what the new store holds, the tail included. An
+// imported snapshot counts deleted nodes in its manifest, and that is no difference.
+func TestMigrateCounts(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "store")
+	m := writeLegacy(t, dir, withTail)
+	editManifest(t, dir, func(m *snapshot.Manifest) { m.Order++ }) // one node of the fixture is deleted
+	rep, err := migrateDir(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := migrate.Counts{Nodes: uint64(len(m.nodes)), Constraints: len(m.cons), Indexes: len(m.idx)}
+	for _, n := range m.nodes {
+		want.NodeLabels += uint64(len(n.labels))
+		want.NodeProps += uint64(len(n.props))
+	}
+	for _, r := range m.rels {
+		split := uint64(max(1, len(r.types)))
+		if len(r.types) == 0 {
+			want.UntypedRels++
+		}
+		want.Rels += split
+		want.RelProps += split * uint64(len(r.props))
+	}
+	if rep.Counts != want {
+		t.Errorf("Counts = %+v, want %+v", rep.Counts, want)
+	}
+
+	// The types and the properties of the relationships are in edgehandles.bin alone. When
+	// its name in the manifest is gone too, only the counts show it: a store of untyped
+	// relationships looks the same.
+	dir = filepath.Join(t.TempDir(), "store")
+	writeLegacy(t, dir, legacyKind{name: "snapshot only", slug: "snapshot-only", frameVersion: 4, snapshot: true})
+	dropFromManifest(t, dir, snapshot.EdgeHandlesFile)
+	removeAll(t, filepath.Join(dir, "snapshot", snapshot.EdgeHandlesFile))
+	if rep, err = migrateDir(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if n := rep.Counts; n.Rels == 0 || n.UntypedRels != n.Rels || n.RelProps != 0 {
+		t.Errorf("Counts = %+v, want relationships without types and properties", n)
+	}
+}
+
+// TestMigrateLogMismatch: the snapshot's relationships have other handles than the log names,
+// behind a right checksum, so the log deletes a node whose relationships stay.
+func TestMigrateLogMismatch(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "store")
+	writeLegacy(t, dir, withTail)
+	p := filepath.Join(dir, "snapshot", snapshot.CSRFile)
+	b, err := os.ReadFile(p) //nolint:gosec // G304: a fixture file under t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	editManifest(t, dir, func(m *snapshot.Manifest) {
+		for i := range m.Size { // the handle column ends the file
+			h := b[uint64(len(b))-8*(i+1):]
+			binary.LittleEndian.PutUint64(h, binary.LittleEndian.Uint64(h)+1000)
+		}
+		m.Files[slices.IndexFunc(m.Files, func(e snapshot.FileEntry) bool { return e.Name == snapshot.CSRFile })].CRC32C = crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli))
+	})
+	if err := os.WriteFile(p, b, 0o600); err != nil { //nolint:gosec // G703: as above
+		t.Fatal(err)
+	}
+	source := treeDigest(t, dir)
+	_, err = migrateDir(t.Context(), dir)
+	assertRefused(t, dir, source, err, migrate.ErrLogMismatch, paged.ErrNodeHasRelationships)
 }
 
 // TestMigrateTornTail: the three ends that a crash and a loss have in common are refused,

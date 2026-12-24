@@ -125,7 +125,7 @@ func TestRunMigratesStore(t *testing.T) {
 		t.Fatalf("run: %v (log %s)", err, logw.String())
 	}
 	report := out.String()
-	for _, want := range []string{"migrated " + dir, "1 tail transactions replayed", "backup " + dir + migrate.BackupSuffix} {
+	for _, want := range []string{"migrated " + dir, "1 tail transactions replayed", "backup " + dir + migrate.BackupSuffix, "the new store holds 4 nodes, 3 relationships (0 without a type), "} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report %q lacks %q", report, want)
 		}
