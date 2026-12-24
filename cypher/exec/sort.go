@@ -35,6 +35,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -398,9 +399,10 @@ func (op *Sort) sortDecorated() error {
 	for i := range perm {
 		perm[i] = i
 	}
-	sort.SliceStable(perm, func(a, b int) bool {
-		return keysLess(op.keys, kv[perm[a]*k:], kv[perm[b]*k:])
-	})
+	if err := sortDecoratedPerm(op.ctx, op.keys, kv, perm); err != nil {
+		clear(kv)
+		return err
+	}
 
 	// UNDECORATE — apply the permutation to the rows.
 	permuteRows(op.rows, perm)
@@ -411,6 +413,33 @@ func (op *Sort) sortDecorated() error {
 	clear(kv)
 	op.permBuf = perm[:0]
 	return nil
+}
+
+// sortDecoratedPerm orders perm, the indexes of rows whose keys are the blocks of kv, by
+// those keys, keeping the order of equal rows. A comparison of lists or maps can be long
+// (rmp #3987), so with one among the keys the sort also ends with ctx.
+func sortDecoratedPerm(ctx context.Context, keys []SortKey, kv []expr.Value, perm []int) error {
+	k := len(keys)
+	if !slices.ContainsFunc(kv, expr.IsNested) {
+		sort.SliceStable(perm, func(a, b int) bool {
+			return keysLess(keys, kv[perm[a]*k:], kv[perm[b]*k:])
+		})
+		return nil
+	}
+	w := expr.NewWork(ctx)
+	sort.SliceStable(perm, func(a, b int) bool {
+		x, y := kv[perm[a]*k:], kv[perm[b]*k:]
+		for j := range keys {
+			if w.Stopped(1) {
+				return false
+			}
+			if c := expr.CompareWork(w, x[j], y[j]); c != 0 {
+				return (c < 0) == keys[j].Ascending
+			}
+		}
+		return false
+	})
+	return w.Err()
 }
 
 // decorateRows materialises the keys of rows into kv, which holds len(rows)*len(keys)
@@ -426,7 +455,8 @@ func decorateRows(ctx context.Context, keys []SortKey, rows []Row, kv []expr.Val
 }
 
 // decorateRow materialises the keys of row, the one at index i of its input, into kv.
-// Every 4096th row checks ctx.
+// Every 4096th row checks ctx, and every row with a list or map among its keys, whose
+// comparisons are long.
 func decorateRow(ctx context.Context, keys []SortKey, row Row, i int, kv []expr.Value) error {
 	if i%4096 == 0 {
 		if err := ctx.Err(); err != nil {
@@ -439,6 +469,11 @@ func decorateRow(ctx context.Context, keys []SortKey, row Row, i int, kv []expr.
 			return err
 		}
 		kv[j] = v
+		if expr.IsNested(v) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

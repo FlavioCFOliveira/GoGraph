@@ -31,7 +31,7 @@ func TestRegexCacheGauges(t *testing.T) {
 	defer metrics.SetBackend(nil)
 
 	c := newRegexCache(2)
-	_, _ = c.compile("a")
+	_, _ = c.get("a")
 	s.mu.Lock()
 	size, capacity := s.g[metricRegexCacheSize], s.g[metricRegexCacheCapacity]
 	s.mu.Unlock()
@@ -39,7 +39,7 @@ func TestRegexCacheGauges(t *testing.T) {
 		t.Fatalf("after one pattern: size=%v capacity=%v, want 1 and 2", size, capacity)
 	}
 	for i := 0; i < 4; i++ {
-		_, _ = c.compile(fmt.Sprintf("p%d", i))
+		_, _ = c.get(fmt.Sprintf("p%d", i))
 	}
 	s.mu.Lock()
 	size = s.g[metricRegexCacheSize]

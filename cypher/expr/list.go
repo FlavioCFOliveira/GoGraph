@@ -87,6 +87,12 @@ func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[s
 	if from > to {
 		from = to
 	}
+	if err := st.hold(0, int64(to-from)); err != nil {
+		return nil, err
+	}
+	if err := st.spend(to - from); err != nil {
+		return nil, err
+	}
 	result := make(ListValue, to-from)
 	copy(result, list[from:to])
 	return result, nil
@@ -145,10 +151,12 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 
 		// Apply WHERE predicate if present.
 		if n.Predicate != nil {
+			before := st.holding()
 			pv, err := evalExpr(n.Predicate, innerRow, st, params, reg)
 			if err != nil {
 				return nil, err
 			}
+			st.settle(before, pv)
 			if !IsTruthy(pv) {
 				continue
 			}
@@ -163,8 +171,13 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 
 		// Apply projection if present, otherwise use the element as-is.
 		if n.Projection != nil {
+			before := st.holding()
 			out, err := evalExpr(n.Projection, innerRow, st, params, reg)
 			if err != nil {
+				return nil, err
+			}
+			st.settle(before, out)
+			if err := st.admit(out); err != nil {
 				return nil, err
 			}
 			result = append(result, out)

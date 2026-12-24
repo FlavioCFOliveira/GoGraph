@@ -65,6 +65,13 @@ re-applied after any upstream refresh:
   `PROFILE`=91); `ID` and the literal/whitespace tokens below it moved by +2,
   exactly as FOREACH moved them before.
 
+- **Keywords that are names too** (rmp #4007) — not a change of the grammar but of
+  the generated parser, in `gen-patches.patch`: `Atom` and `NotExpression` take
+  `CASE`, `NOT` and `all(x IN` as the alternative the grammar gives them, without a
+  prediction, when the error strategy asks for it (`EagerKeywords`). The patch pins the
+  alternatives 3 (`caseExpression`) and 7 (`filterWith`) of `atom`, and the decisions 67
+  and 91: check them after any regeneration.
+
 - **Postfix list operators** (rmp #2918) — the subscript/slice alternative is
   removed from `listExpression` (now `IN propertyOrLabelExpression` only) and
   moved into `propertyOrLabelExpression`:

@@ -100,6 +100,7 @@ func TestStatementErrorsOnTheWire_3926(t *testing.T) {
 		{"CREATE (n:N) DELETE n RETURN n.k", nil, entityCode, "cannot read property"},
 		// GoGraph's own cap; Neo4j has none.
 		{"MATCH p = (:K)-[*]->() RETURN count(p)", nil, limitCode, "variable-length expand safety cap exceeded"},
+		{"RETURN 'a' =~ '" + strings.Repeat("a{1000}", 21) + "'", nil, limitCode, "the regular expression is larger than the limit"},
 		// Neo4j runs this one; GoGraph does not support it.
 		{"EXPLAIN CALL { CREATE (:N) } IN TRANSACTIONS", nil, syntaxErrorCode, "EXPLAIN and PROFILE are not supported"},
 	}
@@ -196,6 +197,7 @@ var classified3926 = map[string]struct {
 	"exec.ErrEagerMemoryExceeded":        {exec.ErrEagerMemoryExceeded, limitCode},
 	"exec.ErrDistinctMemoryExceeded":     {exec.ErrDistinctMemoryExceeded, limitCode},
 	"exec.ErrVarLenCapExceeded":          {exec.ErrVarLenCapExceeded, limitCode},
+	"expr.ErrRegexTooLarge":              {expr.ErrRegexTooLarge, limitCode},
 }
 
 // internal3926 lists the exported errors of the same packages that no fault of a
@@ -336,7 +338,9 @@ func TestEvalErrorKinds_3926(t *testing.T) {
 			msg, ok := "", false
 			for _, e := range lit.Elts {
 				if kv, isKV := e.(*ast.KeyValueExpr); isKV {
-					msg, ok = firstText(kv.Value)
+					if key, isIdent := kv.Key.(*ast.Ident); isIdent && key.Name == "Msg" {
+						msg, ok = firstText(kv.Value)
+					}
 				}
 			}
 			if !ok {

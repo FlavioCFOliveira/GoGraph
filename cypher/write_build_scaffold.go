@@ -88,6 +88,8 @@ func (sc *writeEvalScaffold) init(
 	// does not — the point of this whole type is that the two agree.
 	sc.subEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
 	sc.patEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
+	sc.subEval.stmtLimit, sc.subEval.stmtPool = e.maxStmtMemory, e.memPool
+	sc.subEval.maxRegexSize = e.maxRegexSize
 }
 
 // bindInto points bopts at this scaffold's evaluators and hands each of them the

@@ -1709,6 +1709,31 @@ written as `UNWIND $rows AS row CREATE …`. `SHOW` commands use the defaults. T
 operators are refused by the semantic analysis, with a `*sema.SemanticError`.
 The measurements behind the numbers are in [design-statement-limits.md](design-statement-limits.md).
 
+### Regular expressions
+
+`=~` runs in time proportional to the size of the pattern times the length of the
+subject. `MaxRegexSize` bounds the size, in instructions of the compiled pattern: about
+one for each letter, times the repetitions around it, so `(?:ab){100}` has 200. The
+default is 20,000 and the maximum 200,000; zero or a negative value selects the default.
+The text of a pattern may have at most four bytes for each instruction of the limit. A
+larger pattern is an error of the expression that wraps `cypher.ErrRegexTooLarge`.
+Subjects have no limit of their own: a long match ends with the context of its
+statement. The compilation counts for the memory of the statement, and the process keeps
+at most 1,024 compiled patterns and about 32 MiB of them.
+
+### Time of an expression
+
+A statement that is inside one expression ends soon after its context
+does: every loop of an expression looks at the context after a fixed amount of work,
+nested loops, membership tests, comparisons of lists and maps, `sort()` and regular
+expressions included. One call of a string function over one string is not interrupted;
+its input is at most the 1 GiB of strings an evaluation may build. Two bounds on values
+belong to this. An element of a list or map holds at most 1,000 nested levels and
+20,000,000 values, where a list inside two others counts twice: `WITH [a, a] AS a`
+repeated 30 times names 1,000,000,000 values in a few kilobytes, and is refused. The
+lists inside a list that `collect()`, `COLLECT { … }` or a pattern comprehension builds
+hold at most ten times `MaxCollectItems` values together.
+
 ### Statement memory budget
 
 `MemoryBudget`, `MaxStatementMemory` and `MemoryAdmissionWait` bound the memory
@@ -1731,9 +1756,17 @@ exact heap accounting.
   refused at once. A plan with no learned peak is admitted at once. `MemoryAdmissionWait` has effect only when `MemoryBudget`
   is positive.
 - **Exempt statements.** A statement whose plan retains nothing (an index point
-  lookup, a plain projection) is never admitted, accounted or refused. Such a
-  plan becomes accounted on its next executions once one execution returns at
-  least 1024 rows.
+  lookup, a plain projection) is never admitted, accounted or refused, unless its
+  text is longer than 2 KiB. Such a plan becomes accounted on its next executions
+  once one execution returns at least 1024 rows.
+- **Long plans.** Every operator keeps the row it emits, with a column for each
+  variable so far, and a scan or a hop keeps a cursor of 56 or 112 KiB, so a plan
+  of thousands of clauses holds memory whatever the graph contains. The amount is
+  estimated from the plan. A statement whose plan needs more than
+  `MaxStatementMemory`, or more than 1 GiB when no statement limit is set, is
+  refused with `ErrStatementMemoryExceeded` before it runs, also with tracking off;
+  from 8 MiB the amount is charged to the statement. 1 GiB is about 5,500 `MATCH`
+  of one node, or 11,000 `CREATE` of one node, in one statement.
 - **Growth never waits.** A statement that grows past what the pool or its
   per-statement bound can supply during execution fails at once.
 - **Atomicity.** A write that fails with either error is rolled back completely.
@@ -1746,6 +1779,14 @@ exact heap accounting.
   tracking cannot be switched off, and a zero `MaxStatementMemory` selects half
   of that remainder. With `MemoryBudgetBytes` 0 (the default) the store only
   tracks, and the options above apply to a pool that holds query memory only.
+- **Expressions.** The strings and lists an expression builds count for the
+  statement while it is evaluated, before they are allocated: concatenations,
+  comprehensions, `reduce()`, slices, and the results of `split`, `replace`,
+  `toLower`, `toUpper`, `reverse`, `substring`, `left`, `right`, `range`, `tail`,
+  `sort` and the list conversions, with their working copies. A loop is charged for
+  what it keeps, not for what it drops. The first 256 KiB of an evaluation are free
+  and not reported. Apart from this, one evaluation builds at most 1 GiB of strings
+  and 10,000,000 list elements in total, with every option.
 - **What the budget does not cover.** It counts the estimated bytes held by the
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.

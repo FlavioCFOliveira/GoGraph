@@ -17,11 +17,20 @@ func Walk(root Node) iter.Seq[Node] {
 	}
 }
 
+// WalkScopes calls enter for the nodes [Walk] yields, in its order, and leave for each of
+// them after its descendants. A false from enter stops the traversal; leave is then not
+// called for the nodes still open.
+func WalkScopes(root Node, enter func(Node) bool, leave func(Node)) {
+	w := walker{yield: enter, leave: leave}
+	w.node(root)
+}
+
 // walker visits the nodes of a tree. It recurses once per level of the tree, and
 // stops below maxDepth when that is positive.
 type walker struct {
 	yield    func(Node) bool
-	depth    int // the levels above the node visited
+	leave    func(Node) // or nil
+	depth    int        // the levels above the node visited
 	maxDepth int
 	tooDeep  bool // the walk ended at maxDepth
 	// once leaves out the WITH list of a query whose reading clauses hold the same
@@ -42,6 +51,9 @@ func (w *walker) node(node Node) bool {
 	w.depth++
 	more := w.yield(node) && w.children(node)
 	w.depth--
+	if more && w.leave != nil {
+		w.leave(node)
+	}
 	return more
 }
 

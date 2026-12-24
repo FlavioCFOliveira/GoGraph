@@ -1533,40 +1533,44 @@ func patternReads(e ast.Expression, bound func(string) bool, r *readSet) {
 // CALL subquery sees the variables its importing WITH names and no others, and a later
 // WITH of its body drops those it does not keep: a name used after that is another
 // variable (rmp #3902). An EXISTS, COUNT or COLLECT subquery sees them all.
+//
+// It visits n once, however deep the subqueries nest (rmp #4007).
 func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
-	var other map[string]struct{}
-	for x := range ast.Walk(n) {
-		cs, ok := x.(*ast.CallSubquery)
-		if !ok {
-			continue
+	var (
+		other  map[string]struct{}
+		bodies map[ast.Node][]string // the names that pass through each body not left yet
+		open   [][]string            // of the bodies around the node visited, those that pass through all
+	)
+	ast.WalkScopes(n, func(x ast.Node) bool {
+		if cs, ok := x.(*ast.CallSubquery); ok {
+			for _, b := range ast.QueryBranches(cs.Query) {
+				if bodies == nil {
+					bodies = make(map[ast.Node][]string)
+				}
+				bodies[b] = namesThrough(b)
+			}
+			return true
 		}
-		for _, b := range ast.QueryBranches(cs.Query) {
-			importing, kept := ast.ImportingWith(b)
-			drop := func(w *ast.With) {
-				if w == importing || w.Projection == nil || w.Projection.All {
-					return
-				}
-				kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool {
-					return !slices.ContainsFunc(w.Projection.Items, func(it *ast.ProjectionItem) bool {
-						return projectionColumnName(it) == name && targetName(it.Expr) == name
-					})
-				})
+		if kept, ok := bodies[x]; ok {
+			if len(open) > 0 {
+				around := open[len(open)-1]
+				kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool { return !slices.Contains(around, name) })
 			}
-			for _, rc := range b.ReadingClauses {
-				if w, isWith := rc.(*ast.With); isWith {
-					drop(w)
-				}
-			}
-			for _, w := range b.With {
-				drop(w)
-			}
-			for name := range mentionedNames(b) {
-				if !slices.Contains(kept, name) {
-					other = withName(other, name)
-				}
+			open = append(open, kept)
+			return true
+		}
+		if len(open) > 0 {
+			if name := mentionedName(x); name != nil && !slices.Contains(open[len(open)-1], *name) {
+				other = withName(other, *name)
 			}
 		}
-	}
+		return true
+	}, func(x ast.Node) {
+		if _, ok := bodies[x]; ok {
+			open = open[:len(open)-1]
+			delete(bodies, x)
+		}
+	})
 	if other == nil {
 		return bound
 	}
@@ -1574,6 +1578,31 @@ func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
 		_, isOther := other[name]
 		return !isOther && bound(name)
 	}
+}
+
+// namesThrough returns the variables that a CALL subquery with body b takes from its
+// importing WITH and that no later WITH of b drops.
+func namesThrough(b *ast.SingleQuery) []string {
+	importing, kept := ast.ImportingWith(b)
+	drop := func(w *ast.With) {
+		if w == importing || w.Projection == nil || w.Projection.All {
+			return
+		}
+		kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool {
+			return !slices.ContainsFunc(w.Projection.Items, func(it *ast.ProjectionItem) bool {
+				return projectionColumnName(it) == name && targetName(it.Expr) == name
+			})
+		})
+	}
+	for _, rc := range b.ReadingClauses {
+		if w, isWith := rc.(*ast.With); isWith {
+			drop(w)
+		}
+	}
+	for _, w := range b.With {
+		drop(w)
+	}
+	return kept
 }
 
 // collectReads accumulates every read under n.
@@ -1647,12 +1676,17 @@ func addClauseWrites(c ast.Node, bound func(string) bool, w *writeSet) {
 // re-references it counts as creating a node. The targets are variables of the scope
 // around the CALL.
 func subqueryWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
+	return bodyWrites(cs, boundIn(cs, bound))
+}
+
+// bodyWrites is [subqueryWrites] for a bound that already leaves out the other variables
+// under cs, the subqueries inside it included.
+func bodyWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
 	var w writeSet
-	bound = boundIn(cs, bound)
 	for _, b := range ast.QueryBranches(cs.Query) {
 		for _, rc := range b.ReadingClauses {
 			if inner, ok := rc.(*ast.CallSubquery); ok {
-				sw := subqueryWrites(inner, bound)
+				sw := bodyWrites(inner, bound)
 				w.merge(&sw)
 			}
 		}

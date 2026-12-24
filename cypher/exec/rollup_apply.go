@@ -183,6 +183,7 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 // for very large lists, every 4096 collected items.
 func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 	var list expr.ListValue
+	var nested expr.NestedElements
 	for {
 		if err := op.ctx.Err(); err != nil {
 			return nil, err
@@ -211,7 +212,7 @@ func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 		// Bound the list with the shared buffering-aggregator budget before the
 		// append (#1298). len(list) is the count already collected, so the check
 		// fires when adding this element would exceed the ceiling.
-		if op.maxItems > 0 && len(list) >= op.maxItems {
+		if op.maxItems > 0 && len(list) >= op.maxItems || nested.Exceed(v, op.maxItems) {
 			return nil, funcs.ErrCollectItemsExceeded
 		}
 		if op.mem.Active() {

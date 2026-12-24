@@ -199,7 +199,7 @@ var statementShapes = []statementShape{
 	repeated("value case", "WITH [0] AS a ", nestValue, "RETURN CASE a WHEN a THEN 1 END AS x"),
 	repeated("value grouped", "WITH [0] AS a ", nestValue, "RETURN a, count(*) AS x"),
 	repeated("value aggregated", "WITH [0] AS a ", nestValue,
-		"UNWIND [1,2] AS i RETURN collect(DISTINCT a) AS x, count(DISTINCT a) AS y"),
+		"UNWIND [1,2] AS i RETURN collect(DISTINCT a) AS x, count(DISTINCT a) AS y, max(a) AS z, min(a) AS w"),
 	repeated("value united", "WITH [0] AS a ", nestValue, "RETURN a UNION RETURN 1 AS a"),
 	repeated("value to string", "WITH [0] AS a ", nestValue, "RETURN toString(a) AS x"),
 	repeated("value stored", "WITH [0] AS a ", nestValue, "CREATE ({p: a})"),
@@ -273,11 +273,11 @@ func newShapeGraph() (*lpg.Graph[string, float64], error) {
 	return lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
 }
 
-// runShapes runs, in every mode, the longest statement of every shape that has at most
-// maxText bytes and is within limits, with stacks of at most stack bytes. The graph has
+// runShapes runs, in every mode, the longest statement that has at most maxText bytes and
+// is within limits, of one shape in every from the first one, with stacks of at most stack bytes. The graph has
 // one node, so that no chain of patterns multiplies rows. It prints the name of a shape
 // before it runs it: the last line names the one that ended the process.
-func runShapes(limits parser.Limits, stack, maxText int, only string) error {
+func runShapes(limits parser.Limits, stack, maxText, first, every int) error {
 	g, err := newShapeGraph()
 	if err != nil {
 		return err
@@ -287,13 +287,11 @@ func runShapes(limits parser.Limits, stack, maxText int, only string) error {
 		MaxStatementSteps: limits.MaxSteps, MaxExpressionDepth: limits.MaxExpressionDepth,
 	})
 	debug.SetMaxStack(stack)
-	for _, s := range statementShapes {
-		if only != "" && s.name != only {
-			continue
-		}
+	for i := first; i < len(statementShapes); i += every {
+		s := statementShapes[i]
 		n := s.longest(limits, maxText)
 		texts := []string{s.text(n), s.text(s.fitting(maxText))}
-		for i, mode := range shapeModes {
+		for m, mode := range shapeModes {
 			for _, q := range texts {
 				for _, prepare := range []string{"MATCH (n) DETACH DELETE n", "CREATE (a:A {b: 1})-[:R]->(a)"} {
 					if err := finishShape(e.RunInTx(context.Background(), prepare, nil)); err != nil {
@@ -309,7 +307,7 @@ func runShapes(limits parser.Limits, stack, maxText int, only string) error {
 				if q == s.text(n) && n > 1 && errors.Is(err, cypher.ErrStatementTooComplex) && !strings.HasPrefix(q, "SHOW") {
 					return fmt.Errorf("%s: refused %d repetitions the parser accepts: %w", s.name, n, err)
 				}
-				if i > 0 {
+				if m > 0 {
 					break // the parse, which refuses the longer text, is the same in every mode
 				}
 			}
@@ -341,17 +339,13 @@ func (s statementShape) longest(limits parser.Limits, maxText int) int {
 }
 
 func init() {
-	// Arguments: steps, depth, stack bytes, text bytes, and one shape or nothing.
+	// Arguments: steps, depth, stack bytes, text bytes, first shape, and step.
 	subproc.Register("cypher-statement-shapes", func(args []string) int {
-		var v [4]int
+		var v [6]int
 		for i := range v {
 			v[i], _ = strconv.Atoi(args[i])
 		}
-		only := ""
-		if len(args) > len(v) {
-			only = args[len(v)]
-		}
-		if err := runShapes(parser.Limits{MaxSteps: v[0], MaxExpressionDepth: v[1]}, v[2], v[3], only); err != nil {
+		if err := runShapes(parser.Limits{MaxSteps: v[0], MaxExpressionDepth: v[1]}, v[2], v[3], v[4], v[5]); err != nil {
 			fmt.Println("FAILED:", err)
 			return 1
 		}

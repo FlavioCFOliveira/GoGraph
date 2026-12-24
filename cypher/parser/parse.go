@@ -480,7 +480,43 @@ type bailErrorStrategy struct {
 // antlr.ErrorStrategy carries an unexported method, so bailErrorStrategy can
 // only satisfy it by promotion from the embedded runtime type. Assert it where
 // the embed is written rather than leaving SetErrorHandler to discover it.
-var _ antlr.ErrorStrategy = (*bailErrorStrategy)(nil)
+var (
+	_ antlr.ErrorStrategy = (*bailErrorStrategy)(nil)
+	_ gen.EagerKeywords   = (*bailErrorStrategy)(nil)
+	_ gen.EagerKeywords   = (*eagerStrategy)(nil)
+)
+
+// EagerKeywords makes the first stage read CASE, NOT and `all(x IN` as the grammar uses
+// them, not as names (rmp #4007). A statement that uses one as a name fails the first
+// stage, and the second one accepts it.
+func (b *bailErrorStrategy) EagerKeywords() bool { return true }
+
+// maxPredictedKeywords is the most words among CASE, NOT, ALL, ANY, NONE and SINGLE a
+// statement may have for the second stage to predict whether each is a name. The
+// prediction of one reads to the end of what it opens, so the time grows with the cube of
+// their nesting: some 100 ms for 32.
+const maxPredictedKeywords = 32
+
+// eagerStrategy is the default error strategy of a statement with more than
+// maxPredictedKeywords: one of these words needs backticks there to be a name.
+type eagerStrategy struct{ *antlr.DefaultErrorStrategy }
+
+func (*eagerStrategy) EagerKeywords() bool { return true }
+
+// limitPrediction gives p, a parser over stream with the default error strategy, the
+// strategy the keywords of the statement need.
+func limitPrediction(p *gen.CypherParser, stream *antlr.CommonTokenStream) {
+	n := 0
+	for _, tok := range stream.GetAllTokens() {
+		switch tok.GetTokenType() {
+		case gen.CypherParserCASE, gen.CypherParserNOT, gen.CypherParserALL, gen.CypherParserANY, gen.CypherParserNONE, gen.CypherParserSINGLE:
+			n++
+		}
+	}
+	if n > maxPredictedKeywords {
+		p.SetErrorHandler(&eagerStrategy{antlr.NewDefaultErrorStrategy()})
+	}
+}
 
 // ReportError records the abort and reports nothing. See [bailErrorStrategy].
 func (b *bailErrorStrategy) ReportError(_ antlr.Parser, _ antlr.RecognitionException) {
@@ -634,6 +670,7 @@ func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream
 
 	parseErrListener := &errorListener{}
 	p := gen.NewCypherParser(parserStream(ctx, stream))
+	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true
@@ -867,6 +904,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 	collectErrCharErrors(lexErrListener, stream)
 
 	p := gen.NewCypherParser(stream)
+	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

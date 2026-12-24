@@ -153,6 +153,8 @@ func (sc *readBuildScaffold) evaluators() *readEvaluators {
 	disabled := !sc.labelSrc.eng.adjacencyCountRewritesEnabled
 	ev.subEval.adjacencyCountsDisabled = disabled
 	ev.patEval.adjacencyCountsDisabled = disabled
+	ev.subEval.stmtLimit, ev.subEval.stmtPool = sc.labelSrc.eng.maxStmtMemory, sc.labelSrc.eng.memPool
+	ev.subEval.maxRegexSize = sc.labelSrc.eng.maxRegexSize
 	ev.subEval.bind(sc.params, &sc.bopts)
 	ev.patEval.bind(sc.params, &ev.subEval)
 	// A pinned read-only statement observes one state throughout, so a pattern

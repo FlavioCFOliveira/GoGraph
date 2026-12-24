@@ -23,6 +23,11 @@ import (
 // result is then the memory worth bounding.
 const memBigResultRows = 1024
 
+// memLongStatementBytes is the length of text from which a statement is accounted
+// whatever its plan: a subquery of one of its expressions may hold a plan of its own
+// (plan_memory.go), which is planned only when the expression is evaluated.
+const memLongStatementBytes = 2 << 10
+
 // Heap overheads charged per retained value by the aggregators that grow per
 // value, on top of the value's estimate (estimateValueSize). Calibrated against
 // the runtime/metrics live heap with the Q073 shape (TestMemtrackCalibration).
@@ -66,9 +71,10 @@ func planRetainsMemory(p ir.LogicalPlan) bool {
 }
 
 // memAccounted reports whether executions of the entry are accounted: its plan
-// retains memory, or an earlier execution returned a large result.
+// retains memory, for its input or for its length, or an earlier execution returned a
+// large result.
 func (entry *planCacheEntry) memAccounted() bool {
-	return entry.memRetains || entry.memBigResult.Load()
+	return entry.memRetains || entry.planBytes > 0 || entry.memBigResult.Load()
 }
 
 // beginStmtMemory opens the memory account of one execution of entry and returns
@@ -79,12 +85,19 @@ func (entry *planCacheEntry) memAccounted() bool {
 // transaction: the statement reserves the peak its plan reached on the previous
 // execution, waiting in FIFO order for at most the engine's admission wait or
 // until ctx is done. A statement whose plan has no learned peak yet, or reached
-// none, is admitted at once.
+// none, is admitted at once. A plan that holds much memory for its length alone
+// (plan_memory.go) is refused here when it is over the limit of a statement, and
+// charged otherwise.
 func (e *Engine) beginStmtMemory(ctx context.Context, entry *planCacheEntry) (context.Context, *memtrack.Stmt, error) {
+	if entry != nil && entry.planBytes > 0 {
+		if err := checkPlanMemory(entry.planBytes, planMemoryLimit(e.maxStmtMemory)); err != nil {
+			return ctx, nil, err
+		}
+	}
 	if e.memPool == nil || entry == nil || !entry.memAccounted() {
 		return ctx, nil, nil
 	}
-	sctx, st, err := e.memPool.Begin(ctx, entry.memPeak.Load(), e.memAdmissionWait, e.maxStmtMemory)
+	sctx, st, err := e.memPool.Begin(ctx, max(entry.memPeak.Load(), entry.planBytes), e.memAdmissionWait, e.maxStmtMemory)
 	if err != nil {
 		if errors.Is(err, memtrack.ErrPoolExhausted) {
 			cmetrics.IncCounter("cypher.memory.rejected.admission", 1)
@@ -93,6 +106,12 @@ func (e *Engine) beginStmtMemory(ctx context.Context, entry *planCacheEntry) (co
 	}
 	if w := st.AdmissionWait(); w > 0 {
 		cmetrics.ObserveLatency("cypher.memory.admission.wait", w)
+	}
+	if entry.planBytes > 0 {
+		if err := chargePlan(sctx, entry.planBytes); err != nil {
+			endStmtMemory(entry, st)
+			return ctx, nil, fmt.Errorf("cypher: plan of %d MiB: %w", entry.planBytes>>20, err)
+		}
 	}
 	return sctx, st, nil
 }

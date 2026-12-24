@@ -153,24 +153,28 @@ func (t *translator) namesBelow(proj *ast.Projection, child LogicalPlan) func(st
 func mentionedNames(root ast.Node) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for n := range ast.Walk(root) {
-			var name *string
-			switch v := n.(type) {
-			case *ast.Variable:
-				name = &v.Name
-			case *ast.NodePattern:
-				name = v.Variable
-			case *ast.RelationshipPattern:
-				name = v.Variable
-			case *ast.PathPattern:
-				name = v.Variable
-			case *ast.PatternComprehension:
-				name = v.Variable
-			}
-			if name != nil && !yield(*name) {
+			if name := mentionedName(n); name != nil && !yield(*name) {
 				return
 			}
 		}
 	}
+}
+
+// mentionedName returns the name n itself mentions, or nil.
+func mentionedName(n ast.Node) *string {
+	switch v := n.(type) {
+	case *ast.Variable:
+		return &v.Name
+	case *ast.NodePattern:
+		return v.Variable
+	case *ast.RelationshipPattern:
+		return v.Variable
+	case *ast.PathPattern:
+		return v.Variable
+	case *ast.PatternComprehension:
+		return v.Variable
+	}
+	return nil
 }
 
 // addPatternColumns gives agg a column for every variable that a pattern or a subquery of

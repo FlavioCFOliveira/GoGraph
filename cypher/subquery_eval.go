@@ -50,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // subqueryEvaluator implements [expr.SubqueryEvaluator] by compiling each
@@ -125,6 +126,13 @@ type subqueryEvaluator struct {
 	// forgets to bind degrades to the pre-#2507 behaviour — an unresolvable
 	// subquery predicate — rather than panicking mid-query.
 	outer *buildOpts
+
+	// stmtLimit is the resolved [EngineOptions.MaxStatementMemory], 0 without one, and
+	// stmtPool the engine's statement memory pool, nil when it tracks nothing.
+	stmtLimit int64
+	stmtPool  *memtrack.Pool
+	// maxRegexSize is the resolved [EngineOptions.MaxRegexSize].
+	maxRegexSize int
 }
 
 // bind attaches the enclosing query's parameter map and build options to the
@@ -362,6 +370,7 @@ func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return nil, err
 	}
+	var nested expr.NestedElements
 	for {
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
@@ -379,6 +388,10 @@ func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery
 		v := expr.Null
 		if len(r) > 0 && r[0] != nil {
 			v = r[0]
+		}
+		if nested.Exceed(v, limit) {
+			_ = cs.op.Close() // the budget error is the one reported
+			return nil, funcs.ErrCollectItemsExceeded
 		}
 		out = append(out, v)
 	}
@@ -491,6 +504,9 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
 	}
+	if err := e.admitPlan(innerPlan, len(outerVars)); err != nil {
+		return nil, err
+	}
 	var cs *compiledSubquery
 	switch innerPlan.(type) {
 	case *ir.Union, *ir.UnionAll:
@@ -502,6 +518,22 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 		return nil, err
 	}
 	return cs, nil
+}
+
+// admitPlan charges the memory the plan of a subquery holds for its length to the
+// statement, once: the pipeline is reused for every row.
+func (e *subqueryEvaluator) admitPlan(plan ir.LogicalPlan, outerWidth int) error {
+	bytes := planMemory(plan, outerWidth)
+	if bytes < planMemoryAccounted {
+		return nil
+	}
+	if err := checkPlanMemory(bytes, planMemoryLimit(e.stmtLimit)); err != nil {
+		return err
+	}
+	if e.outer == nil {
+		return nil
+	}
+	return chargePlan(e.outer.queryCtx, bytes)
 }
 
 // fits reports whether the pipeline, compiled for another row, serves row. A variable

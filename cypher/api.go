@@ -489,6 +489,8 @@ type buildOpts struct {
 	// consumes the triplets appended during the child build to associate
 	// IR chain elements with row slots.
 	expandTripletSeq []pathChainStep
+	// relCols is what [buildOpts.relColumns] returned last.
+	relCols []int
 	// maxCollectItems carries the Engine's per-group element budget for
 	// buffering aggregators (collect / percentileCont / percentileDisc) into
 	// buildEagerAggregation. The encoding mirrors EngineOptions.MaxCollectItems:
@@ -1029,6 +1031,14 @@ type EngineOptions struct {
 	// highest effective value is [parser.MaxExpressionDepthCeiling] (10,000).
 	MaxExpressionDepth int
 
+	// MaxRegexSize bounds a pattern of `=~`, in instructions of its compiled program: about
+	// one for each letter, times the repetitions around it. The time of a match grows with
+	// it and the subject. A larger pattern is an error that wraps [ErrRegexTooLarge].
+	//
+	// Zero or a negative value selects [expr.DefaultMaxRegexSize] (20,000). The highest
+	// effective value is [expr.MaxRegexSizeCeiling] (200,000).
+	MaxRegexSize int
+
 	// ParallelScanThreshold is the minimum live node count above which the
 	// planner prefers the morsel-parallel count reduce over the serial
 	// EagerAggregation pipeline (#1672). Zero (the default) selects
@@ -1459,6 +1469,8 @@ type Engine struct {
 	// limits bounds the statements the engine parses ([EngineOptions.MaxStatementSteps],
 	// [EngineOptions.MaxExpressionDepth]).
 	limits parser.Limits
+	// maxRegexSize is the resolved [EngineOptions.MaxRegexSize].
+	maxRegexSize int
 	// globalMem is the engine-wide ceiling on the aggregate estimated size of all
 	// concurrently-materialised results (EngineOptions.GlobalMaxResultBytes,
 	// #1842). A single instance is shared by every Result the engine produces, so
@@ -1933,6 +1945,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		g:                      g,
 		reg:                    reg,
 		limits:                 parser.Limits{MaxSteps: opts.MaxStatementSteps, MaxExpressionDepth: opts.MaxExpressionDepth},
+		maxRegexSize:           resolveMaxRegexSize(opts.MaxRegexSize),
 		constraintReg:          exec.NewConstraintRegistry(),
 		indexDefReg:            newIndexDefRegistry(),
 		idxMgr:                 index.NewManager(),
@@ -2274,6 +2287,19 @@ func checkParamPresence(refs []string, params map[string]expr.Value) error {
 // [EngineOptions.MaxStatementSteps] or [EngineOptions.MaxExpressionDepth]. No part of the
 // statement has run. The error is also a [*parser.ParseError].
 var ErrStatementTooComplex = parser.ErrTooComplex
+
+// ErrRegexTooLarge is the condition of a pattern of `=~` above
+// [EngineOptions.MaxRegexSize]. It is the error of the expression, as that of an invalid
+// pattern is.
+var ErrRegexTooLarge = expr.ErrRegexTooLarge
+
+// resolveMaxRegexSize applies the default and the ceiling of [EngineOptions.MaxRegexSize].
+func resolveMaxRegexSize(n int) int {
+	if n <= 0 {
+		return expr.DefaultMaxRegexSize
+	}
+	return min(n, expr.MaxRegexSizeCeiling)
+}
 
 // ErrInternalPanic wraps a recoverable panic that occurred while planning or
 // executing a query on behalf of a single caller. The engine's query
@@ -4804,10 +4830,14 @@ type planCacheEntry struct {
 	// every entry point but the autocommit write path refuses a non-nil one.
 	inTx *ir.CallSubquery
 	// memRetains memoises [planRetainsMemory] (rmp #3378): whether executing the
-	// plan can retain memory that grows with its input, which makes every
+	// plan can retain memory that grows with its input, or whether the text is long
+	// enough for its length to hold memory (memLongStatementBytes), which makes every
 	// execution accounted by the statement memory pool. Computed once at entry
 	// creation, like containsWrite.
 	memRetains bool
+	// planBytes is [planMemory] of the plan (rmp #3985), or 0 below
+	// planMemoryAccounted. Computed once at entry creation, like containsWrite.
+	planBytes int64
 	// memBigResult is set once an execution of a plan that retains nothing
 	// materialised a large result ([learnResultSize]); from then on its
 	// executions are accounted too. memPeak is the peak the previous accounted
@@ -5350,8 +5380,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		containsWrite:    ir.ContainsWrite(plan),
 		deleteNodeVars:   nodeVarsOfDelete(plan),
 		inTx:             ir.FindInTransactions(plan),
-		memRetains:       planRetainsMemory(plan),
+		memRetains:       len(query) > memLongStatementBytes || planRetainsMemory(plan),
 		literalSensitive: literalSensitive,
+	}
+	if bytes := planMemory(plan, 0); bytes >= planMemoryAccounted {
+		entry.planBytes = bytes
 	}
 	if e.countMemoHitsForTest {
 		entry.scalarUse.counting = true
@@ -10101,6 +10134,15 @@ func (b *buildOpts) stopped() error {
 	return b.queryCtx.Err()
 }
 
+// context returns the statement's context, or [context.Background] for a build without
+// a statement.
+func (b *buildOpts) context() context.Context {
+	if b == nil || b.queryCtx == nil {
+		return context.Background()
+	}
+	return b.queryCtx
+}
+
 // buildEntityCheck returns the operator that checks the variables of p over child, or
 // child when there is nothing to check: a column without the scalar fact holds the
 // ids of nodes the engine itself put there.
@@ -10738,11 +10780,7 @@ func buildOperatorRec(
 		// Resolving names here keeps the IR free of schema-index
 		// concerns; SiblingRelVars carries the names attached by
 		// matchPathPattern when the chain was built.
-		for _, name := range p.SiblingRelVars {
-			if col, ok := schema[name]; ok {
-				cfg.RelCols = append(cfg.RelCols, col)
-			}
-		}
+		cfg.RelCols = bopts.relColumns(p.SiblingRelVars, schema)
 		// The paged engine (task 3453) expands through a relationship-traversal
 		// cursor per source node: no CSR pair, no live-topology journal. A hop
 		// whose destination is already bound seeks that neighbour's run with
@@ -11201,7 +11239,7 @@ func buildOperatorRec(
 		// same one (#2509).
 		offset := p.Offset
 		if p.OffsetExpr != nil {
-			v, rerr := resolveCountExpr(p.OffsetExpr, params, reg, "SKIP")
+			v, rerr := resolveCountExpr(bopts.context(), p.OffsetExpr, params, reg, "SKIP")
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -11209,7 +11247,7 @@ func buildOperatorRec(
 		}
 		limit := p.Limit
 		if p.LimitExpr != nil {
-			v, rerr := resolveCountExpr(p.LimitExpr, params, reg, "LIMIT")
+			v, rerr := resolveCountExpr(bopts.context(), p.LimitExpr, params, reg, "LIMIT")
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -11260,7 +11298,7 @@ func buildOperatorRec(
 		}
 		limitN := p.Count
 		if p.CountExpr != nil {
-			n, rerr := resolveCountExpr(p.CountExpr, params, reg, "LIMIT")
+			n, rerr := resolveCountExpr(bopts.context(), p.CountExpr, params, reg, "LIMIT")
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -11304,7 +11342,7 @@ func buildOperatorRec(
 		}
 		skipN := p.Count
 		if p.CountExpr != nil {
-			n, rerr := resolveCountExpr(p.CountExpr, params, reg, "SKIP")
+			n, rerr := resolveCountExpr(bopts.context(), p.CountExpr, params, reg, "SKIP")
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -11545,7 +11583,7 @@ func buildOperatorRec(
 		// this point in the plan) are silently dropped — the exec op
 		// reads the row column at runtime and skips non-edge values, so
 		// passing a wrong col is also a soft no-op.
-		var excludedCols []int
+		excludedCols := make([]int, 0, len(p.ExcludedRelVars))
 		for _, v := range p.ExcludedRelVars {
 			if col, ok := schema[v]; ok {
 				excludedCols = append(excludedCols, col)
@@ -13235,7 +13273,7 @@ func buildEagerAggregation(
 			if exprContainsRowDependency(aggExpr.SecondArgExpr) {
 				secondArgIsRowDependent = true
 			} else {
-				v, evErr := expr.Eval(aggExpr.SecondArgExpr, expr.RowContext{}, params, reg)
+				v, evErr := expr.EvalWith(bopts.context(), aggExpr.SecondArgExpr, expr.RowContext{}, params, reg, nil, nil)
 				if evErr != nil {
 					return nil, evErr
 				}
@@ -14766,8 +14804,8 @@ func extractEqParamFromPredicate(pred, nodeVar string) (paramName, propKey strin
 //
 // kind is "SKIP" or "LIMIT" and is used in the error message. The
 // returned int64 is safe to pass to exec.NewSkip / exec.NewLimit.
-func resolveCountExpr(e ast.Expression, params map[string]expr.Value, reg expr.FunctionRegistry, kind string) (int64, error) {
-	v, err := expr.Eval(e, expr.RowContext{}, params, reg)
+func resolveCountExpr(ctx context.Context, e ast.Expression, params map[string]expr.Value, reg expr.FunctionRegistry, kind string) (int64, error) {
+	v, err := expr.EvalWith(ctx, e, expr.RowContext{}, params, reg, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("cypher: %s evaluation: %w", kind, err)
 	}
@@ -21058,7 +21096,7 @@ func tryFuseCyclicIntersect(
 	if midCol < 0 || midCol >= inputWidth || endCol < 0 || endCol >= inputWidth {
 		return nil
 	}
-	var relCols []int
+	relCols := make([]int, 0, len(mid.SiblingRelVars))
 	for _, name := range mid.SiblingRelVars {
 		if col, okCol := schema[name]; okCol {
 			relCols = append(relCols, col)

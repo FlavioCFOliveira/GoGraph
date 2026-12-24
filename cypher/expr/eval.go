@@ -167,7 +167,12 @@ type PatternEvaluator interface {
 // is not representable as a NULL (e.g. unknown operator, unsupported AST node).
 type EvalError struct {
 	Msg string
+
+	cause error // what Unwrap returns: nil, or a sentinel of this package
 }
+
+// Unwrap returns the sentinel of the condition, such as [ErrRegexTooLarge], or nil.
+func (e *EvalError) Unwrap() error { return e.cause }
 
 // Error implements the error interface.
 func (e *EvalError) Error() string { return "eval: " + e.Msg }
@@ -290,7 +295,10 @@ func (b *evalBudget) chargeBytes(n int64) error {
 // oversized list. It returns a typed [EvalError] on breach.
 func chargeListGrowth(st *evalCallState, n int64) error {
 	if st != nil {
-		return st.budget.charge(n)
+		if err := st.budget.charge(n); err != nil {
+			return err
+		}
+		return st.hold(0, n)
 	}
 	if n > DefaultMaxListElements {
 		return errListTooLarge(DefaultMaxListElements)
@@ -305,7 +313,10 @@ func chargeListGrowth(st *evalCallState, n int64) error {
 // a typed [EvalError] on breach (#1482).
 func chargeStringGrowth(st *evalCallState, n int64) error {
 	if st != nil {
-		return st.budget.chargeBytes(n)
+		if err := st.budget.chargeBytes(n); err != nil {
+			return err
+		}
+		return st.hold(n, 0)
 	}
 	if n > DefaultMaxStringEvalBytes {
 		return errStringTooLarge(DefaultMaxStringEvalBytes)
@@ -385,9 +396,9 @@ func EvalWith(ctx context.Context, expr ast.Expression, row RowContext, params m
 	// the pooled one-entry map binding-free expressions used to need on every
 	// evaluated row.
 	st := evalCallState{
-		ctx: ctx,
-		sub: subEval,
-		pat: patEval,
+		sub:  subEval,
+		pat:  patEval,
+		work: Work{ctx: ctx},
 		budget: evalBudget{
 			remaining:      DefaultMaxListElements,
 			limit:          DefaultMaxListElements,
@@ -395,6 +406,9 @@ func EvalWith(ctx context.Context, expr ast.Expression, row RowContext, params m
 			bytesLimit:     DefaultMaxStringEvalBytes,
 		},
 	}
+	// Deferred, as a function of the host may panic and the engine recovers it: an
+	// account of the evaluation's own has no other owner to return what it reserved.
+	defer st.release()
 	return evalExpr(expr, row, &st, params, reg)
 }
 
@@ -407,17 +421,18 @@ func EvalWith(ctx context.Context, expr ast.Expression, row RowContext, params m
 // evaluation — every helper reads it, and [evalBudget.charge] mutates it — not
 // because it is heap state: the value lives in [EvalWith]'s frame, no callee
 // retains it, and it never crosses an evaluator interface boundary (the
-// evaluators receive st.ctx, never st), so escape analysis keeps it on the
+// evaluators receive st.work.ctx, never st), so escape analysis keeps it on the
 // stack.
 //
 // A nil *evalCallState is the bare [Eval] path: no context, no evaluators, and
 // no cumulative budget. Every accessor below is nil-safe so both paths share
 // one call graph, exactly as the absent sentinel used to make them.
 type evalCallState struct {
-	ctx    context.Context //nolint:containedctx // per-evaluation cancellation scope, not stored beyond the call; see EvalWith
 	sub    SubqueryEvaluator
 	pat    PatternEvaluator
 	budget evalBudget
+	mem    evalMemory
+	work   Work // holds the context of the evaluation
 }
 
 // evalContext returns the evaluation's cancellation context, or
@@ -426,7 +441,7 @@ func (st *evalCallState) evalContext() context.Context {
 	if st == nil {
 		return context.Background()
 	}
-	return st.ctx
+	return st.work.ctx
 }
 
 // subquery returns the evaluation's context and [SubqueryEvaluator], or
@@ -435,7 +450,7 @@ func (st *evalCallState) subquery() (context.Context, SubqueryEvaluator) {
 	if st == nil {
 		return context.Background(), nil
 	}
-	return st.ctx, st.sub
+	return st.work.ctx, st.sub
 }
 
 // pattern returns the evaluation's context and [PatternEvaluator], or
@@ -444,7 +459,7 @@ func (st *evalCallState) pattern() (context.Context, PatternEvaluator) {
 	if st == nil {
 		return context.Background(), nil
 	}
-	return st.ctx, st.pat
+	return st.work.ctx, st.pat
 }
 
 func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) { // Main dispatch switch; all branches are simple delegations and cannot be split without obscuring the type mapping.
@@ -588,11 +603,19 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 // ─────────────────────────────────────────────────────────────────────────────
 
 func evalListLiteral(n *ast.ListLiteral, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
+	if err := st.hold(0, int64(len(n.Elements))); err != nil {
+		return nil, err
+	}
 	result := make(ListValue, len(n.Elements))
 	for i, elem := range n.Elements {
 		v, err := evalExpr(elem, row, st, params, reg)
 		if err != nil {
 			return nil, err
+		}
+		if IsNested(v) {
+			if err := st.admit(v); err != nil {
+				return nil, err
+			}
 		}
 		result[i] = v
 	}
@@ -605,6 +628,11 @@ func evalMapLiteral(n *ast.MapLiteral, row RowContext, st *evalCallState, params
 		v, err := evalExpr(n.Values[i], row, st, params, reg)
 		if err != nil {
 			return nil, err
+		}
+		if IsNested(v) {
+			if err := st.admit(v); err != nil {
+				return nil, err
+			}
 		}
 		result[k] = v
 	}
@@ -928,9 +956,12 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 	switch n.Operator {
 	// ── Equality / inequality ─────────────────────────────────────────────────
 	case "=":
-		return left.Equal(right), nil
+		return st.equal(left, right)
 	case "<>":
-		eq := left.Equal(right)
+		eq, err := st.equal(left, right)
+		if err != nil {
+			return nil, err
+		}
 		if IsNull(eq) {
 			return Null, nil
 		}
@@ -938,7 +969,7 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 
 	// ── Ordering comparisons ──────────────────────────────────────────────────
 	case "<", "<=", ">", ">=":
-		return evalOrdering(n.Operator, left, right)
+		return evalOrdering(st, n.Operator, left, right)
 
 	// ── Arithmetic ────────────────────────────────────────────────────────────
 	case "+":
@@ -960,17 +991,17 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 
 	// ── String operators ──────────────────────────────────────────────────────
 	case "CONTAINS":
-		return evalStringOp("CONTAINS", left, right)
+		return evalStringOp(st, "CONTAINS", left, right)
 	case "STARTS WITH":
-		return evalStringOp("STARTS WITH", left, right)
+		return evalStringOp(st, "STARTS WITH", left, right)
 	case "ENDS WITH":
-		return evalStringOp("ENDS WITH", left, right)
+		return evalStringOp(st, "ENDS WITH", left, right)
 	case "=~":
-		return evalStringOp("=~", left, right)
+		return evalStringOp(st, "=~", left, right)
 
 	// ── List / map membership ─────────────────────────────────────────────────
 	case "IN":
-		return evalIn(left, right)
+		return evalIn(st, left, right)
 
 	// ── XOR ──────────────────────────────────────────────────────────────────
 	case "XOR":
@@ -1095,7 +1126,7 @@ func evalDatePropertyOrdering(n *ast.BinaryOp, row RowContext, st *evalCallState
 			}
 		}
 	}
-	v, err = evalOrdering(n.Operator, lz.Property(p.Key), right)
+	v, err = evalOrdering(st, n.Operator, lz.Property(p.Key), right)
 	return v, true, err
 }
 
@@ -1280,7 +1311,7 @@ func eval3VLXOR(left, right Value) (Value, error) {
 // sort-friendly cmpFloat64 (which orders NaN after every finite number
 // for ORDER BY stability) does not leak that ordering decision into
 // runtime comparison results.
-func evalOrdering(op string, left, right Value) (Value, error) {
+func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error) {
 	if IsNull(left) || IsNull(right) {
 		return Null, nil
 	}
@@ -1300,7 +1331,11 @@ func evalOrdering(op string, left, right Value) (Value, error) {
 		}
 		return Null, nil
 	}
-	cmp, err := compareValues(left, right)
+	w := st.worker()
+	cmp, err := compareValues(w, left, right)
+	if werr := w.Err(); werr != nil {
+		return nil, werr
+	}
 	if err != nil {
 		return Null, nil //nolint:nilerr // type mismatch → NULL per openCypher
 	}
@@ -1319,7 +1354,7 @@ func evalOrdering(op string, left, right Value) (Value, error) {
 
 // compareValues compares two non-null values of compatible types.
 // Returns an error when the types are incompatible for ordering.
-func compareValues(a, b Value) (int, error) {
+func compareValues(w *Work, a, b Value) (int, error) {
 	// Promote Int to Float when comparing with Float.
 	a, b = promoteNumeric(a, b)
 	switch av := a.(type) {
@@ -1334,6 +1369,7 @@ func compareValues(a, b Value) (int, error) {
 	case StringValue:
 		if bv, ok := b.(StringValue); ok {
 			s1, s2 := string(av), string(bv)
+			w.Stopped(stringWork(min(len(s1), len(s2))))
 			if s1 < s2 {
 				return -1, nil
 			}
@@ -1355,7 +1391,7 @@ func compareValues(a, b Value) (int, error) {
 	if ka == KindList && kb == KindList {
 		al, _ := a.(ListValue) // kind pre-checked
 		bl, _ := b.(ListValue) // kind pre-checked
-		return compareListWith3VL(al, bl)
+		return compareListWith3VL(w, al, bl)
 	}
 	// Same-kind temporal and duration values delegate to compareSameKind,
 	// which already implements the canonical openCypher ordering for
@@ -1373,18 +1409,21 @@ func compareValues(a, b Value) (int, error) {
 // three-valued semantics: a definitive non-equal element wins; otherwise
 // any NULL element collapses the result to NULL by returning an error so
 // the surrounding ordering helper propagates NULL.
-func compareListWith3VL(al, bl ListValue) (int, error) {
+func compareListWith3VL(w *Work, al, bl ListValue) (int, error) {
 	n := len(al)
 	if len(bl) < n {
 		n = len(bl)
 	}
 	sawNull := false
 	for i := range n {
+		if w.Stopped(1) {
+			return 0, w.Err()
+		}
 		if IsNull(al[i]) || IsNull(bl[i]) {
 			sawNull = true
 			continue
 		}
-		c, err := compareValues(al[i], bl[i])
+		c, err := compareValues(w, al[i], bl[i])
 		if err != nil {
 			// Element-wise type mismatch: collapse to NULL.
 			sawNull = true
@@ -1461,6 +1500,9 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 			if err := chargeListGrowth(st, int64(len(ll))+1); err != nil {
 				return nil, err
 			}
+			if err := st.admit(right); err != nil {
+				return nil, err
+			}
 			result := make(ListValue, len(ll)+1)
 			copy(result, ll)
 			result[len(ll)] = right
@@ -1469,6 +1511,9 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 		if rl, rok := right.(ListValue); rok {
 			// element + list: prepend left to right.
 			if err := chargeListGrowth(st, int64(len(rl))+1); err != nil {
+				return nil, err
+			}
+			if err := st.admit(left); err != nil {
 				return nil, err
 			}
 			result := make(ListValue, 1+len(rl))
@@ -1525,6 +1570,9 @@ func concatStrings(st *evalCallState, l, r StringValue) (Value, error) {
 	if err := chargeStringGrowth(st, int64(len(l))+int64(len(r))); err != nil {
 		return nil, err
 	}
+	if err := st.spend(stringWork(len(l) + len(r))); err != nil {
+		return nil, err
+	}
 	return l + r, nil
 }
 
@@ -1535,6 +1583,18 @@ func concatStrings(st *evalCallState, l, r StringValue) (Value, error) {
 // share it, so both fail identically.
 func concatLists(st *evalCallState, l, r ListValue) (Value, error) {
 	if err := chargeListGrowth(st, int64(len(l))+int64(len(r))); err != nil {
+		return nil, err
+	}
+	// The shorter one is enough: what the longer one holds was admitted, and grows by
+	// no more than the work done here.
+	shorter := l
+	if len(r) < len(l) {
+		shorter = r
+	}
+	if err := st.admitAll(shorter); err != nil {
+		return nil, err
+	}
+	if err := st.spend(len(l) + len(r)); err != nil {
 		return nil, err
 	}
 	result := make(ListValue, len(l)+len(r))
@@ -1735,7 +1795,7 @@ func evalFloatArith(op string, a, b float64) (Value, error) {
 // evalStringOp handles CONTAINS, STARTS WITH, ENDS WITH, =~. An operand that is null or no
 // String gives null, as in Neo4j, but for the pattern of a String =~, which must be a
 // String and a valid pattern (rmp #3920).
-func evalStringOp(op string, left, right Value) (Value, error) {
+func evalStringOp(st *evalCallState, op string, left, right Value) (Value, error) {
 	if IsNull(left) || IsNull(right) {
 		return Null, nil
 	}
@@ -1748,6 +1808,9 @@ func evalStringOp(op string, left, right Value) (Value, error) {
 		return Null, nil
 	}
 	s, pattern := string(ls), string(rs)
+	if err := st.spend(stringWork(len(s))); err != nil {
+		return nil, err
+	}
 	switch op {
 	case "CONTAINS":
 		return BoolValue(strings.Contains(s, pattern)), nil
@@ -1760,18 +1823,14 @@ func evalStringOp(op string, left, right Value) (Value, error) {
 		// java.util.regex.Matcher.matches(): the pattern must match the entire
 		// subject string, not merely a substring of it. Go's regexp.MatchString
 		// is an unanchored search (find), so the cache compiles the pattern
-		// anchored ([compileFullMatch]).
-		re, err := regexCacheShared.compile(pattern)
-		if err != nil {
-			return nil, &EvalError{Msg: "ArgumentError: InvalidArgumentValue: invalid regular expression: " + err.Error()}
-		}
-		return BoolValue(re.MatchString(s)), nil
+		// anchored ([compilePattern]).
+		return matchRegex(st, s, pattern)
 	}
 	return Null, nil
 }
 
 // evalIn evaluates value IN list.
-func evalIn(left, right Value) (Value, error) {
+func evalIn(st *evalCallState, left, right Value) (Value, error) {
 	if IsNull(right) {
 		return Null, nil
 	}
@@ -1792,8 +1851,22 @@ func evalIn(left, right Value) (Value, error) {
 	}
 	// Scan the list. Track whether we encountered any NULL to decide final result.
 	sawNull := false
-	for _, elem := range list {
-		eq := left.Equal(elem)
+	nested := IsNested(left)
+	for i, elem := range list {
+		if i%workPerCheck == 0 {
+			if err := st.spend(min(workPerCheck, len(list)-i)); err != nil {
+				return nil, err
+			}
+		}
+		var eq Value
+		if nested {
+			var err error
+			if eq, err = st.equal(left, elem); err != nil {
+				return nil, err
+			}
+		} else {
+			eq = left.Equal(elem)
+		}
 		if IsTruthy(eq) {
 			return BoolValue(true), nil
 		}
@@ -2045,6 +2118,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 	fold := site != nil && site.fold && !site.noFold.Load()
 	var result Value
 	var err error
+	var held int64 // the elements of the result charged before the call
 	if memo := foldedValue(site, fold); memo != nil {
 		result, err = memo.v, memo.err
 	} else {
@@ -2055,9 +2129,30 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 			if aerr != nil {
 				return nil, aerr
 			}
-			args[i] = resolveFunctionArg(v, structural)
+			args[i] = resolveFunctionArg(st.worker(), v, structural)
+			if cerr := st.spend(argumentWork(v)); cerr != nil {
+				return nil, cerr
+			}
 		}
-		result, err = fn(args)
+		if !n.Host {
+			bytes, slots := functionBuilds(name, args)
+			if bytes > 0 {
+				if cerr := chargeStringGrowth(st, bytes); cerr != nil {
+					return nil, cerr
+				}
+			}
+			if slots > 0 {
+				if cerr := st.hold(0, slots); cerr != nil {
+					return nil, cerr
+				}
+				held = slots
+			}
+		}
+		if l, ok := sortedList(n, name, args); ok && site != nil && st != nil {
+			result, err = st.sortList(l)
+		} else {
+			result, err = fn(args)
+		}
 		if fold {
 			if foldableArgs(args, mapArgFoldable(site.name)) {
 				site.value.CompareAndSwap(nil, &foldedCall{v: result, err: err})
@@ -2085,6 +2180,9 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		if cerr := chargeListGrowth(st, int64(len(lv))); cerr != nil {
 			return nil, cerr
 		}
+		if held > 0 && st != nil {
+			st.mem.held.slots -= int64(len(lv))
+		}
 	}
 	return result, nil
 }
@@ -2107,13 +2205,34 @@ func structuralListFunction(name string) bool {
 // replaced by the node it stands for — except inside the list argument of a
 // structural list function, which reads no element. A bare lazy node is always
 // replaced, so every function sees a node argument as a [NodeValue].
-func resolveFunctionArg(v Value, structural bool) Value {
+func resolveFunctionArg(w *Work, v Value, structural bool) Value {
 	if structural {
 		if _, isList := v.(ListValue); isList {
 			return v
 		}
 	}
-	return ResolveLazyNodes(v)
+	r, _ := resolveLazyNodes(w, v)
+	return r
+}
+
+// argumentWork is the work a function does over an argument it reads once.
+func argumentWork(v Value) int {
+	switch x := v.(type) {
+	case StringValue:
+		return stringWork(len(x))
+	case ListValue:
+		return len(x)
+	}
+	return 0
+}
+
+// sortedList returns the list a call of the built-in function sort() orders.
+func sortedList(n *ast.FunctionInvocation, name string, args []Value) (ListValue, bool) {
+	if name != "sort" || n.Host || len(args) != 1 {
+		return nil, false
+	}
+	l, ok := args[0].(ListValue)
+	return l, ok
 }
 
 // evalCoalesce returns the first of args that is not null, or null.
@@ -2124,7 +2243,7 @@ func evalCoalesce(args []ast.Expression, row RowContext, st *evalCallState, para
 			return nil, err
 		}
 		if !IsNull(v) {
-			return resolveFunctionArg(v, false), nil
+			return resolveFunctionArg(st.worker(), v, false), st.worker().Err()
 		}
 	}
 	return Null, nil
@@ -2187,10 +2306,12 @@ func countQuantifierMatches(name string, lc *ast.ListComprehension, list ListVal
 		var predVal Value
 		var err error
 		if lc.Predicate != nil {
+			before := st.holding()
 			predVal, err = evalExpr(lc.Predicate, innerRow, st, params, reg)
 			if err != nil {
 				return quantifierCounts{}, err
 			}
+			st.settle(before, predVal)
 		} else {
 			predVal = BoolValue(true)
 		}
@@ -2299,6 +2420,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 	// check (#1477).
 	ctx := st.evalContext()
 	probe := depthProbeStride(n.Projection)
+	before := st.holding()
 	for i, elem := range list {
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
@@ -2308,6 +2430,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 		if err != nil {
 			return nil, err
 		}
+		st.settle(before, acc)
 		// reduce can deepen the accumulator by one nesting level per iteration
 		// (reduce(acc=[0], … | [acc])) while charging only one element against
 		// the element budget, so depth escapes the element ceiling. Reject an
@@ -2372,6 +2495,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	// each concat allocates (#1475); this loop adds the cancellation check (#1477).
 	ctx := st.evalContext()
 	probe := depthProbeStride(lc.Projection)
+	before := st.holding()
 	for i, elem := range list {
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
@@ -2382,6 +2506,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 		if err != nil {
 			return nil, err
 		}
+		st.settle(before, acc)
 		// See evalReduceExpr: bound accumulator nesting depth so a reduce
 		// cannot build a value deep enough to overflow a downstream walker.
 		if i%probe == 0 && ExceedsValueDepth(acc) {

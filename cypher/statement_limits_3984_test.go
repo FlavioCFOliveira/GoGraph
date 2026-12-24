@@ -24,11 +24,18 @@ import (
 // with the ceilings of [parser.Limits] and the longest text divided by 32 too. A
 // recursion that follows a statement without a bound ends the child process.
 func TestStatementShapesKeepTheirStack(t *testing.T) {
-	testfw.Begin(t)
-	const scale = 32
-	out, stderr, err := subproc.RunWithTimeout(t, 5*time.Minute, "cypher-statement-shapes",
+	env := testfw.Begin(t)
+	scale, stack, first, every := 32, 512<<20/32/2, 0, 1
+	if raceOn {
+		// The detector makes frames larger, and the test many times slower: no margin,
+		// and an eighth of the shapes.
+		scale, stack, every = 64, 512<<20/64, 8
+		first = env.Rand().IntN(every)
+	}
+	out, stderr, err := subproc.RunWithTimeout(t, 10*time.Minute, "cypher-statement-shapes",
 		strconv.Itoa(parser.MaxStepsCeiling/scale), strconv.Itoa(parser.MaxExpressionDepthCeiling/scale),
-		strconv.Itoa(512<<20/scale/2), strconv.Itoa(1<<20/scale))
+		strconv.Itoa(stack), strconv.Itoa(1<<20/scale),
+		strconv.Itoa(first), strconv.Itoa(every))
 	if err != nil {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		t.Fatalf("%v; the last statement was\n%s\n%.3000s", err, lines[len(lines)-1], stderr)

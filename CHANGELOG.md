@@ -222,6 +222,11 @@ deprecated before.
 - `graph/codec.Named` and `Name`: the name of a codec's wire form. A store records the names of its codecs and
   refuses to open with others (`store.CodecMismatchError`, `store.ErrFormat`). `bulk.BuildOptions.Codecs`
   passes them to a build (rmp #3996).
+- `cypher/ast.WalkScopes`: `Walk` that also says when a node is left (rmp #4007).
+- `cypher/expr.Work`, `NewWork`, `CompareWork`, `IsNested` and `NestedElements`, with which an operator ends
+  a long comparison at the deadline (rmp #3987).
+- `cypher.EngineOptions.MaxRegexSize` (default 20,000 instructions), `cypher.ErrRegexTooLarge` and
+  `cypher/expr.EvalError.Unwrap`; the gauge `cypher.expr.regex_cache.bytes` (rmp #3988).
 - `store.Opened.Health` and `store.ErrDegraded` (`graph/lpg/paged.Graph.Health`, `ErrDegraded`): the state of
   the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
@@ -398,6 +403,29 @@ deprecated before.
   given back when Close returns, and the address space once nothing refers to the store
   (`docs/persistence.md` §8). An index build or a write that waits for a transaction nobody ends stops
   waiting then; it waited for ever. The errors of `Kernel()` cursors match `lpg.ErrClosed` (rmp #4010).
+- Nested `CASE`, `NOT ( … )`, `all(x IN … )` and `CALL { … }` compile in time proportional to their depth, or
+  to its square. 64 nested `CASE` took 3 s to parse, 240 nested `NOT (` 10 s, and 154 nested `CALL` 10 s to
+  plan. In a statement that is refused as it stands and has more than 32 of the words `CASE`, `NOT`, `ALL`,
+  `ANY`, `NONE` and `SINGLE`, a variable with such a name needs backticks (rmp #4007).
+- **Security:** a pattern of `=~` is bounded in size, and a long match ends with the context of its
+  statement. A pattern of 24 KB took 512 MiB for its groups, which are no longer kept, and a match of 64 KiB
+  held a deadline of 200 ms for 4.5 s. The cache of compiled patterns is bounded by bytes too (rmp #3988).
+- **Security:** a statement whose work is inside one expression ends at its deadline. `x IN list` in a
+  comprehension, comparisons and sorts of large lists, string functions, `sort()`, the expressions of
+  `LIMIT`, `SKIP` and `SHOW … WHERE`, and `ORDER BY`, `DISTINCT` and grouping by a list did not look at the
+  context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
+  not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
+  20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
+  `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
+  limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
+  (rmp #3986).
+- **Security:** a statement of thousands of clauses no longer takes gigabytes over an empty graph.
+  `OPTIONAL MATCH ()` 8,000 times allocated 2.7 GiB outside every limit. What a plan holds for its length is
+  now estimated, charged to the statement, and refused with `cypher.ErrStatementMemoryExceeded` above
+  `MaxStatementMemory`, or above 1 GiB without it. The build of a chain of hops, and the variables of
+  `ExplainTable` and `ExplainLogical`, no longer grow with the square and the cube of the statement
+  (rmp #3985).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now

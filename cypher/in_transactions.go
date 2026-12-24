@@ -163,10 +163,10 @@ func (e *Engine) planHasInTransactions(query string) bool {
 
 // inTxBatchSize evaluates the batch size of cs: its literal, its parameter, or
 // [DefaultInTransactionsBatchSize].
-func inTxBatchSize(cs *ir.CallSubquery, params map[string]expr.Value, reg expr.FunctionRegistry) (int64, error) {
+func inTxBatchSize(ctx context.Context, cs *ir.CallSubquery, params map[string]expr.Value, reg expr.FunctionRegistry) (int64, error) {
 	n := cs.BatchSize
 	if cs.BatchSizeExpr != nil {
-		v, err := resolveCountExpr(cs.BatchSizeExpr, params, reg, "CALL { … } IN TRANSACTIONS OF")
+		v, err := resolveCountExpr(ctx, cs.BatchSizeExpr, params, reg, "CALL { … } IN TRANSACTIONS OF")
 		if err != nil {
 			return 0, err
 		}
@@ -185,7 +185,7 @@ func inTxBatchSize(cs *ir.CallSubquery, params map[string]expr.Value, reg expr.F
 // parameters are checked. sess is the caller's session, or nil.
 func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, stmtNow time.Time) (*Result, error) {
 	cs := entry.inTx
-	n, err := inTxBatchSize(cs, params, e.reg)
+	n, err := inTxBatchSize(ctx, cs, params, e.reg)
 	if err != nil {
 		return nil, err
 	}

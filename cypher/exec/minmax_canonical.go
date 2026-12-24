@@ -14,6 +14,7 @@ package exec
 // the public API, and minmax_canonical_test.go pins the two together.
 
 import (
+	"cmp"
 	"math"
 	"slices"
 
@@ -25,74 +26,77 @@ import (
 // already know that Compare(a, b) == 0; for such a pair it is a strict total
 // order on representations, so a set of tied values has exactly one
 // canonical-least member whatever order it is visited in.
+func canonicalBefore(a, b expr.Value) bool { return canonicalOrder(a, b) < 0 }
+
+// canonicalOrder is the canonical order as a three-way comparison: negative when a
+// precedes b, 0 when neither does. It visits each pair of elements once; asking first
+// whether a precedes b and then whether b precedes a doubled the work at each level of a
+// nested list (rmp #3987).
 //
 // The order: an integer precedes a float; two floats order by IEEE-754 bit
 // pattern; two DateTimes by UTC offset, then location name; two lists element by
 // element; two maps by sorted key list, then value by value. Every other kind
-// ties under Compare only when the representations are identical, so it reports
-// false.
-func canonicalBefore(a, b expr.Value) bool {
+// ties under Compare only when the representations are identical, so it is 0.
+func canonicalOrder(a, b expr.Value) int {
 	switch av := a.(type) {
 	case expr.IntegerValue:
-		_, isFloat := b.(expr.FloatValue)
-		return isFloat
+		if _, isFloat := b.(expr.FloatValue); isFloat {
+			return -1
+		}
 	case expr.FloatValue:
-		bv, ok := b.(expr.FloatValue)
-		return ok && math.Float64bits(float64(av)) < math.Float64bits(float64(bv))
+		switch bv := b.(type) {
+		case expr.IntegerValue:
+			return 1
+		case expr.FloatValue:
+			return cmp.Compare(math.Float64bits(float64(av)), math.Float64bits(float64(bv)))
+		}
 	case expr.DateTimeValue:
 		bv, ok := b.(expr.DateTimeValue)
 		if !ok {
-			return false
+			return 0
 		}
 		_, ao := av.T.Zone()
 		_, bo := bv.T.Zone()
 		if ao != bo {
-			return ao < bo
+			return cmp.Compare(ao, bo)
 		}
-		return av.T.Location().String() < bv.T.Location().String()
+		return cmp.Compare(av.T.Location().String(), bv.T.Location().String())
 	case expr.ListValue:
 		bv, ok := b.(expr.ListValue)
 		if !ok {
-			return false
+			return 0
 		}
 		for i := range min(len(av), len(bv)) {
-			if canonicalBefore(av[i], bv[i]) {
-				return true
-			}
-			if canonicalBefore(bv[i], av[i]) {
-				return false
+			if c := canonicalOrder(av[i], bv[i]); c != 0 {
+				return c
 			}
 		}
-		return false
 	case expr.MapValue:
-		bv, ok := b.(expr.MapValue)
-		return ok && canonicalMapBefore(av, bv)
+		if bv, ok := b.(expr.MapValue); ok {
+			return canonicalMapOrder(av, bv)
+		}
 	}
-	return false
+	return 0
 }
 
-// canonicalMapBefore orders two maps that [expr.Compare] ties (it compares maps
-// by hash): by their sorted key lists, then key by key by Compare and, for a
-// Compare-tie, by [canonicalBefore]. It allocates the two key lists, which is
-// paid only when two map extrema tie.
-func canonicalMapBefore(a, b expr.MapValue) bool {
+// canonicalMapOrder orders two maps that [expr.Compare] ties: by their sorted key
+// lists, then key by key by Compare and, for a Compare-tie, by [canonicalOrder]. It
+// allocates the two key lists, which is paid only when two map extrema tie.
+func canonicalMapOrder(a, b expr.MapValue) int {
 	ak := sortedKeys(a)
 	bk := sortedKeys(b)
 	if c := slices.Compare(ak, bk); c != 0 {
-		return c < 0
+		return c
 	}
 	for _, k := range ak {
 		if c := expr.Compare(a[k], b[k]); c != 0 {
-			return c < 0
+			return c
 		}
-		if canonicalBefore(a[k], b[k]) {
-			return true
-		}
-		if canonicalBefore(b[k], a[k]) {
-			return false
+		if c := canonicalOrder(a[k], b[k]); c != 0 {
+			return c
 		}
 	}
-	return false
+	return 0
 }
 
 func sortedKeys(m expr.MapValue) []string {

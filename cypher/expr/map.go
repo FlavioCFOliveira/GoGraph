@@ -99,6 +99,9 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 		if err != nil {
 			return nil, err
 		}
+		if err := st.admit(v); err != nil {
+			return nil, err
+		}
 		key := item.Key
 		if key == "" {
 			// Variable reference: derive the key from the expression.

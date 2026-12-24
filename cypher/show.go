@@ -90,7 +90,7 @@ const showIndexStateOnline = "ONLINE"
 func (e *Engine) newShowResult(ctx context.Context, cols []string, rows []exec.Row, proj *ir.ShowProjection, params map[string]expr.Value) (*Result, error) {
 	if proj != nil {
 		var err error
-		if cols, rows, err = e.applyShowProjection(cols, rows, proj, params); err != nil {
+		if cols, rows, err = e.applyShowProjection(ctx, cols, rows, proj, params); err != nil {
 			return nil, err
 		}
 	}
@@ -104,7 +104,7 @@ func (e *Engine) newShowResult(ctx context.Context, cols []string, rows []exec.R
 // and the rejected RETURN sub-clauses), so this evaluates the WHERE predicate and
 // the RETURN items per row against the yielded scope and never has to re-check
 // scoping. Output order follows the (name-sorted) input order.
-func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.ShowProjection, params map[string]expr.Value) ([]string, []exec.Row, error) {
+func (e *Engine) applyShowProjection(ctx context.Context, cols []string, rows []exec.Row, proj *ir.ShowProjection, params map[string]expr.Value) ([]string, []exec.Row, error) {
 	colIdx := make(map[string]int, len(cols))
 	for i, c := range cols {
 		colIdx[c] = i
@@ -119,7 +119,7 @@ func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.Sh
 	outCols := showOutputColumns(proj)
 	out := make([]exec.Row, 0, len(rows))
 	// A per-row scope reused across rows: it is fully overwritten each
-	// iteration and only read (never retained) by expr.Eval. The names are
+	// iteration and only read (never retained) by expr.EvalWith. The names are
 	// projection outputs no plan layout describes, so they live in the
 	// context's overflow map.
 	scope := expr.RowContextOf(make(map[string]expr.Value, len(proj.Project)))
@@ -128,7 +128,7 @@ func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.Sh
 			scope.Set(p.Output, row[srcIdx[i]])
 		}
 		if proj.Where != nil {
-			v, err := expr.Eval(proj.Where, scope, params, e.reg)
+			v, err := expr.EvalWith(ctx, proj.Where, scope, params, e.reg, nil, nil)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -136,7 +136,7 @@ func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.Sh
 				continue
 			}
 		}
-		outRow, err := e.showOutputRow(proj, scope, srcIdx, row, params)
+		outRow, err := e.showOutputRow(ctx, proj, scope, srcIdx, row, params)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -163,7 +163,7 @@ func showOutputColumns(proj *ir.ShowProjection) []string {
 // showOutputRow builds one output row from the yielded scope: the RETURN items
 // evaluated per row when a RETURN is present (yielded values in order for
 // RETURN *), otherwise the yielded values themselves.
-func (e *Engine) showOutputRow(proj *ir.ShowProjection, scope expr.RowContext, srcIdx []int, row exec.Row, params map[string]expr.Value) (exec.Row, error) {
+func (e *Engine) showOutputRow(ctx context.Context, proj *ir.ShowProjection, scope expr.RowContext, srcIdx []int, row exec.Row, params map[string]expr.Value) (exec.Row, error) {
 	yielded := func() exec.Row {
 		vals := make(exec.Row, len(proj.Project))
 		for i := range proj.Project {
@@ -176,7 +176,7 @@ func (e *Engine) showOutputRow(proj *ir.ShowProjection, scope expr.RowContext, s
 	}
 	vals := make(exec.Row, len(proj.Return.Items))
 	for i, item := range proj.Return.Items {
-		v, err := expr.Eval(item.Expr, scope, params, e.reg)
+		v, err := expr.EvalWith(ctx, item.Expr, scope, params, e.reg, nil, nil)
 		if err != nil {
 			return nil, err
 		}

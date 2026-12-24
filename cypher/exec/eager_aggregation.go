@@ -33,6 +33,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
@@ -289,6 +290,13 @@ func (op *EagerAggregation) consume() error {
 		}
 		if !ok {
 			break
+		}
+		// Hashing and comparing a list or map can be long: look at the context for
+		// each row with one.
+		if slices.ContainsFunc(row, expr.IsNested) {
+			if err := op.ctx.Err(); err != nil {
+				return err
+			}
 		}
 
 		entry, err := op.getOrCreate(row)

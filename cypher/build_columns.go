@@ -181,6 +181,35 @@ func columnsForAll(schema map[string]int, exprs []ast.Expression, names []string
 	return out
 }
 
+// relColumns returns the columns of the relationship variables names, those of the
+// earlier hops of a clause, without the ones schema does not have. The hops of a chain
+// share one list, of which each reads a prefix: a list for each would grow with the
+// square of the hops (rmp #3985). The caller must not change it.
+func (b *buildOpts) relColumns(names []string, schema map[string]int) []int {
+	var shared []int
+	if b != nil {
+		shared = b.relCols
+	}
+	n := 0
+	for _, name := range names {
+		col, ok := schema[name]
+		if !ok {
+			continue
+		}
+		if n == len(shared) {
+			shared = append(shared, col)
+		} else if shared[n] != col {
+			// Another chain: a list of its own, as operators hold this one.
+			shared = append(append(make([]int, 0, len(names)), shared[:n]...), col)
+		}
+		n++
+	}
+	if b != nil {
+		b.relCols = shared
+	}
+	return shared[:n:n]
+}
+
 // armFacts holds the relationship and path facts of the plan around an Apply while
 // the Apply's inner arm is built.
 type armFacts struct {

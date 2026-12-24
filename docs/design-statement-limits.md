@@ -64,3 +64,114 @@ must lower the options in proportion.
   values has the same length as a hostile chain.
 * **Counting tokens before the parse.** It cannot tell a comma of a list from a comma of
   a pattern without a grammar.
+
+## Memory of a plan
+
+An operator keeps the row it emits until the next one, and a row has a column for every
+variable bound before it: n clauses hold n²/2 columns of 16 bytes for each row an
+operator keeps. A scan keeps a node cursor (56 KiB) and a hop a relationship cursor
+(112 KiB), with their page buffers. `planMemory` (`cypher/plan_memory.go`) adds this up
+over the logical plan, once, when the plan enters the cache, so an execution pays one
+comparison. The limit applies before the physical plan is built.
+
+The estimate against the bytes allocated by a run over a graph of one node, 3,000 clauses:
+
+| Clause | Estimate, MiB | Allocated, MiB |
+|---|---|---|
+| `MATCH ()` | 307 | 362 |
+| `OPTIONAL MATCH ()` | 448 | 511 |
+| `MATCH (a)-[r]->(b)` | 1,158 | 960 |
+| `CREATE ()` | 72 | 77 |
+| `MERGE (:Q {a: 1})` | 281 | 352 |
+| `MERGE (a)-[:R]->()` | 418 | 445 |
+| `CALL { RETURN 1 AS a }` | 149 | 156 |
+
+A clause whose input has no rows is estimated as if it had, so a plan can be refused that
+would have used less.
+
+Options rejected:
+
+* **One row shared by the chain**, each operator writing its columns behind those of its
+  input. It makes the memory linear, but every operator that keeps or forwards a row must
+  then know who owns the spare columns; an error there is wrong data, not a refusal.
+* **Leaving out columns nothing reads** (`()` binds an anonymous variable). It helps only
+  statements without names, and changes the column layout every operator relies on.
+* **Charging each operator as it runs.** The memory is taken by the time the last one
+  asks, and a chunk of the accounting (256 KiB for each operator) is larger than what
+  most of them hold.
+* **An option of its own.** It is memory of the statement, which has one.
+
+## Memory of an expression
+
+`cypher/expr/evalmem.go` counts what one evaluation holds: bytes of strings, and list
+elements at 24 bytes. A function is charged before it is called, from its name and
+arguments, because its signature has no place for a context and its result is what must
+not be allocated. Beyond 256 KiB the evaluation draws from the account of its statement,
+or from one of its own when the plan of the statement retains nothing.
+
+The loops of a comprehension, a quantifier and `reduce()` give back what an iteration
+built and did not keep. Without that, `reduce(s = '', x IN list | s + x)` counts the
+square of its result.
+
+Options rejected:
+
+* **Charging the result after the call.** The memory is taken by then, and `split` over a
+  string of 256 MiB takes 4 GiB in one call.
+* **A context argument for functions.** It breaks `expr.BuiltinFn`, which hosts implement.
+  A function of the host is not estimated; the elements of a list it returns count.
+* **Accounting every statement.** An index lookup would pay the admission for a check that
+  only large values need.
+
+## Time of an expression
+
+`expr.Work` counts elements visited, and strings at 16 bytes a unit, in one counter that
+every loop of an evaluation shares, and looks at the context each 16,384 units. The
+former rule, a look each 4,096 iterations of one loop, never came with a list of 4,095
+elements whose predicate read a million.
+
+The comparison of two values has no error to return, and a comparator of a sort cannot
+have one. `Work` is therefore sticky: once the context is done every call returns at once
+with a meaningless result, and the caller asks for the error at the end.
+
+A list can hold itself twice, so the work to read a value is not bounded by its memory.
+The size of a list or map is counted when it becomes an element of another
+(`evalCallState.admit`), with the same counter. Its readers outside the evaluator
+(hashing, ordering, encoding) then need at most the time of 20,000,000 visits for one
+value, and operators look at the context for every row that has a list or map as a key.
+Scalars are never counted.
+
+Options rejected: a smaller stride (any fixed stride has an iteration that is long
+enough); a goroutine for each evaluation that the caller abandons (it goes on using the
+processor); a flag set by a timer (one timer for each statement, for a check that costs
+as much).
+
+## Regular expressions
+
+Go matches in time linear in the subject, so nothing backtracks without end, and the
+product of pattern and subject is what must be bounded. The pattern has a limit, checked
+on its syntax tree before it is compiled, as PostgreSQL bounds the states of its
+automaton (`REG_MAX_COMPILE_SPACE`). The subject has none: the limit that suits a pattern
+of ten instructions refuses nothing with one of ten thousand. A match of more than 2^19
+steps reads the subject through a reader that ends it when the context is done.
+
+The state of a match has a slot for each group in each instruction. Groups have no use in
+`=~`, so a pattern with more than eight is compiled without them.
+
+Options rejected: refusing a long subject; splitting it, which changes what `.*` matches;
+a limit on the text only, as `(?:a{30}){30}` shows; and an own engine that polls.
+
+## Time of the compilation
+
+The parser predicts which alternative of a rule a word begins. It caches a prediction
+that needs only the next words; one that depends on the enclosing rules is repeated, and
+carries a state for each of them. `CASE`, `NOT` and the quantifiers may be names too, so
+each nested one was predicted by reading to the end of the outermost one. The first stage
+of the parse now takes them for what the grammar uses them for, which is the alternative
+the prediction prefers whenever it fits, so a statement it accepts has the same tree.
+Any other statement goes to the second stage, which predicts them as before when there are
+at most 32, and otherwise takes them as keywords as well: the time of a refusal is bounded
+too. `TestNestedConstructsParseInLinearTime` counts the predictions for 35 constructs.
+
+Options rejected: removing the words from `symbol`, which refuses `RETURN case` and
+`MATCH (n:All)`; prediction without context for the whole parse, which rejects valid
+statements; and lower limits on nesting.

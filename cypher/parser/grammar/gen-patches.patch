@@ -1,7 +1,17 @@
 diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parser.go
 --- a/cypher/parser/gen/cypher_parser.go
 +++ b/cypher/parser/gen/cypher_parser.go
-@@ -12601,11 +12601,21 @@
+@@ -9115,7 +9115,8 @@
+ 	p.SetState(588)
+ 	p.GetErrorHandler().Sync(p)
+ 
+-	if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
++	// notKeywordFix: NOT is a `symbol` too; see [EagerKeywords].
++	if eagerNot(p) || p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
+ 		{
+ 			p.SetState(587)
+ 			p.Match(CypherParserNOT)
+@@ -12922,11 +12923,25 @@
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
  	p.SetState(755)
  	p.GetErrorHandler().Sync(p)
@@ -10,21 +20,25 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	if p.HasError() {
  		goto errorExit
 +	}
-+	atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext())
++	// atomKeywordFix: a word such as CASE is a `symbol` too; see [EagerKeywords].
++	atomAlt = eagerAtom(p)
++	if atomAlt == 0 {
++		atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext())
+ 	}
 +	// atomNumericIDFix: a purely-numeric token (e.g. "3", "42") was lexed as ID
 +	// instead of DIGIT due to lexer-rule ordering. AdaptivePredict picks the
 +	// Symbol alternative (11) for it; force the Literal alternative (1) so the
 +	// integer flows through NumLit and becomes an IntLiteral in the AST.
 +	if atomAlt == 11 && isNumericIDToken(p.GetTokenStream().LT(1)) {
 +		atomAlt = 1
- 	}
++	}
  
 -	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext()) {
 +	switch atomAlt {
  	case 1:
  		p.EnterOuterAlt(localctx, 1)
  		{
-@@ -17118,9 +17128,16 @@
+@@ -17439,9 +17454,16 @@
  	localctx = NewLiteralContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 160, CypherParserRULE_literal)
  	p.SetState(966)
@@ -44,12 +58,10 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	}
  
  	switch p.GetTokenStream().LA(1) {
-@@ -17136,6 +17153,21 @@
- 		{
- 			p.SetState(960)
+@@ -17459,6 +17481,21 @@
  			p.NumLit()
-+		}
-+
+ 		}
+ 
 +	case CypherParserID:
 +		// literalNumericIDFix: a purely-numeric token was lexed as ID instead of
 +		// DIGIT due to lexer-rule ordering. Treat it as a NumLit so that integer
@@ -63,10 +75,12 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +		} else {
 +			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
 +			goto errorExit
- 		}
- 
++		}
++
  	case CypherParserNULL_W:
-@@ -17325,7 +17357,6 @@
+ 		p.EnterOuterAlt(localctx, 3)
+ 		{
+@@ -17646,7 +17683,6 @@
  func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
  	localctx = NewRangeLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 162, CypherParserRULE_rangeLit)
@@ -74,7 +88,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  
  	p.EnterOuterAlt(localctx, 1)
  	{
-@@ -17336,28 +17367,19 @@
+@@ -17657,28 +17693,19 @@
  			goto errorExit
  		}
  	}
@@ -110,7 +124,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  		{
  			p.SetState(972)
  			p.Match(CypherParserRANGE)
-@@ -17366,21 +17388,14 @@
+@@ -17687,21 +17714,14 @@
  				goto errorExit
  			}
  		}
@@ -134,7 +148,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	}
  
  errorExit:
-@@ -17593,7 +17608,18 @@
+@@ -17914,7 +17934,18 @@
  	localctx = NewNumLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 166, CypherParserRULE_numLit)
  	p.EnterOuterAlt(localctx, 1)
@@ -154,7 +168,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  		p.SetState(980)
  		p.Match(CypherParserDIGIT)
  		if p.HasError() {
-@@ -19055,6 +19081,70 @@
+@@ -19376,6 +19407,70 @@
  	return localctx
  }
  
@@ -225,3 +239,52 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  // IForeachStContext is an interface to support dynamic dispatch.
  type IForeachStContext interface {
  	antlr.ParserRuleContext
+@@ -19901,4 +19996,48 @@
+ 	}
+ 	p.ExitRule()
+ 	return localctx
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// Keyword workarounds (rmp #4007)
++//
++// CASE, NOT, ALL, ANY, NONE and SINGLE may name a variable or a function too. The
++// prediction told `NOT (…)` from a call of a function named not by reading to the end of
++// the parentheses, once for each nested one, and kept a configuration for each level it
++// was in: the time grew with the cube of the nesting. Like the block above, these helpers
++// are re-applied by gen-patches.patch, with their calls in Atom and NotExpression.
++// ─────────────────────────────────────────────────────────────────────────────
++
++// EagerKeywords is an error strategy that makes the parser take the words above for what
++// the grammar uses them for, without a prediction, where they stand as they do there:
++// CASE and NOT at the start of an expression, and `all(x IN`. In each place that is the
++// lowest alternative the word can begin, and a prediction chooses the lowest of those
++// that fit, so a parse that succeeds gives the tree the prediction would.
++type EagerKeywords interface{ EagerKeywords() bool }
++
++func eagerKeywords(p *CypherParser) bool {
++	e, ok := p.GetErrorHandler().(EagerKeywords)
++	return ok && e.EagerKeywords()
+ }
++
++// eagerAtom returns the alternative of the rule atom that the next word begins under
++// [EagerKeywords], or 0 to predict it.
++func eagerAtom(p *CypherParser) int {
++	switch s := p.GetTokenStream(); s.LA(1) {
++	case CypherParserCASE:
++		if eagerKeywords(p) {
++			return 3 // caseExpression
++		}
++	case CypherParserALL, CypherParserANY, CypherParserNONE, CypherParserSINGLE:
++		if s.LA(2) == CypherParserLPAREN && s.LA(4) == CypherParserIN && eagerKeywords(p) {
++			return 7 // filterWith
++		}
++	}
++	return 0
++}
++
++// eagerNot reports whether the next word is NOT and is the operator under
++// [EagerKeywords].
++func eagerNot(p *CypherParser) bool {
++	return p.GetTokenStream().LA(1) == CypherParserNOT && eagerKeywords(p)
++}

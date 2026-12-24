@@ -45,7 +45,11 @@ func evalCaseSimple(n *ast.CaseExpression, row RowContext, st *evalCallState, pa
 			return nil, err
 		}
 		// 3VL equality: NULL subject or NULL cond produces NULL, which is not truthy.
-		if IsTruthy(subject.Equal(cond)) {
+		eq, err := st.equal(subject, cond)
+		if err != nil {
+			return nil, err
+		}
+		if IsTruthy(eq) {
 			return evalExpr(alt.Consequent, row, st, params, reg)
 		}
 	}

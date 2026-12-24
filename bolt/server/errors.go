@@ -477,6 +477,10 @@ func messageErrorCode(msg string) string {
 // function, a parameter, or a value no property can hold. ok is false for every other
 // error.
 func statementErrorCode(err error) (code string, ok bool) {
+	// An [*expr.EvalError] too, but a limit of the engine refuses the statement.
+	if errors.Is(err, expr.ErrRegexTooLarge) {
+		return "Neo.ClientError.General.LimitExceeded", true
+	}
 	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
 	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
 	// user-condition families are classified; evaluator-internal failures

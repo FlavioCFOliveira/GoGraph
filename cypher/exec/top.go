@@ -320,7 +320,9 @@ func (op *Top) consumeAndFinish() error {
 				if err := op.decorateArrivals(); err != nil {
 					return err
 				}
-				op.selectBest()
+				if err := op.selectBest(); err != nil {
+					return err
+				}
 				selected = true
 			}
 			continue
@@ -364,8 +366,7 @@ func (op *Top) consumeAndFinish() error {
 	if err := op.decorateArrivals(); err != nil {
 		return err
 	}
-	op.orderArrivalsAndTruncate()
-	return nil
+	return op.orderArrivalsAndTruncate()
 }
 
 // decorateArrivals materialises the sort keys of every buffered arrival into the
@@ -473,19 +474,15 @@ func (op *Top) takePerm(n int) []int {
 // arena. Reaching them through a per-entry slice header instead costs a random
 // 64-byte-strided load per operand and measured 22.80ms against Sort's 8.88ms on
 // the 120 000-row fixture at n == M, where this is the only path taken.
-func (op *Top) sortArrivalPerm(perm []int) {
+func (op *Top) sortArrivalPerm(perm []int) error {
 	if op.h.decorated {
-		k := len(op.keys)
-		kv := op.kvBuf
-		sort.SliceStable(perm, func(a, b int) bool {
-			return keysLess(op.keys, kv[perm[a]*k:], kv[perm[b]*k:])
-		})
-		return
+		return sortDecoratedPerm(op.ctx, op.keys, op.kvBuf, perm)
 	}
 	rows := op.rows
 	sort.SliceStable(perm, func(a, b int) bool {
 		return rowCompareForKeys(rows[perm[a]], rows[perm[b]], op.keys) < 0
 	})
+	return nil
 }
 
 // selectBest is PostgreSQL's make_bounded_heap without the heapify: it orders
@@ -495,10 +492,12 @@ func (op *Top) sortArrivalPerm(perm []int) {
 // The entries are built directly from the permutation rather than by permuting
 // the rows first, which is why each one's arrival ordinal is simply the index
 // the permutation names.
-func (op *Top) selectBest() {
+func (op *Top) selectBest() error {
 	k := len(op.keys)
 	perm := op.takePerm(len(op.rows))
-	op.sortArrivalPerm(perm)
+	if err := op.sortArrivalPerm(perm); err != nil {
+		return err
+	}
 
 	ents := op.h.entries[:0]
 	if cap(ents) < op.n {
@@ -533,6 +532,7 @@ func (op *Top) selectBest() {
 	clear(op.rows)
 	op.rows = op.rows[:0]
 	op.permBuf = perm[:0]
+	return nil
 }
 
 // emitFromEntries moves the retained entries' rows into the emission buffer and
@@ -600,10 +600,12 @@ func (op *Top) emitFromEntries(ordered bool) {
 // orderArrivalsAndTruncate finishes a run that never crossed the threshold: the
 // rows are still in arrival order, so they are ordered exactly as [Sort] orders
 // them and then cut to the bound.
-func (op *Top) orderArrivalsAndTruncate() {
+func (op *Top) orderArrivalsAndTruncate() error {
 	if len(op.rows) > 1 {
 		perm := op.takePerm(len(op.rows))
-		op.sortArrivalPerm(perm)
+		if err := op.sortArrivalPerm(perm); err != nil {
+			return err
+		}
 		permuteRows(op.rows, perm)
 		op.permBuf = perm[:0]
 	}
@@ -614,10 +616,11 @@ func (op *Top) orderArrivalsAndTruncate() {
 	op.kvBuf = op.kvBuf[:0]
 
 	if len(op.rows) <= op.n {
-		return
+		return nil
 	}
 	clear(op.rows[op.n:]) // do not pin the rows past the bound
 	op.rows = op.rows[:op.n]
+	return nil
 }
 
 // replaceWorst overwrites the heap root with the candidate row and restores the

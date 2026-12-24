@@ -9115,7 +9115,8 @@ func (p *CypherParser) NotExpression() (localctx INotExpressionContext) {
 	p.SetState(588)
 	p.GetErrorHandler().Sync(p)
 
-	if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
+	// notKeywordFix: NOT is a `symbol` too; see [EagerKeywords].
+	if eagerNot(p) || p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
 		{
 			p.SetState(587)
 			p.Match(CypherParserNOT)
@@ -12927,7 +12928,11 @@ func (p *CypherParser) Atom() (localctx IAtomContext) {
 	if p.HasError() {
 		goto errorExit
 	}
-	atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext())
+	// atomKeywordFix: a word such as CASE is a `symbol` too; see [EagerKeywords].
+	atomAlt = eagerAtom(p)
+	if atomAlt == 0 {
+		atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext())
+	}
 	// atomNumericIDFix: a purely-numeric token (e.g. "3", "42") was lexed as ID
 	// instead of DIGIT due to lexer-rule ordering. AdaptivePredict picks the
 	// Symbol alternative (11) for it; force the Literal alternative (1) so the
@@ -19991,4 +19996,48 @@ errorExit:
 	}
 	p.ExitRule()
 	return localctx
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Keyword workarounds (rmp #4007)
+//
+// CASE, NOT, ALL, ANY, NONE and SINGLE may name a variable or a function too. The
+// prediction told `NOT (…)` from a call of a function named not by reading to the end of
+// the parentheses, once for each nested one, and kept a configuration for each level it
+// was in: the time grew with the cube of the nesting. Like the block above, these helpers
+// are re-applied by gen-patches.patch, with their calls in Atom and NotExpression.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// EagerKeywords is an error strategy that makes the parser take the words above for what
+// the grammar uses them for, without a prediction, where they stand as they do there:
+// CASE and NOT at the start of an expression, and `all(x IN`. In each place that is the
+// lowest alternative the word can begin, and a prediction chooses the lowest of those
+// that fit, so a parse that succeeds gives the tree the prediction would.
+type EagerKeywords interface{ EagerKeywords() bool }
+
+func eagerKeywords(p *CypherParser) bool {
+	e, ok := p.GetErrorHandler().(EagerKeywords)
+	return ok && e.EagerKeywords()
+}
+
+// eagerAtom returns the alternative of the rule atom that the next word begins under
+// [EagerKeywords], or 0 to predict it.
+func eagerAtom(p *CypherParser) int {
+	switch s := p.GetTokenStream(); s.LA(1) {
+	case CypherParserCASE:
+		if eagerKeywords(p) {
+			return 3 // caseExpression
+		}
+	case CypherParserALL, CypherParserANY, CypherParserNONE, CypherParserSINGLE:
+		if s.LA(2) == CypherParserLPAREN && s.LA(4) == CypherParserIN && eagerKeywords(p) {
+			return 7 // filterWith
+		}
+	}
+	return 0
+}
+
+// eagerNot reports whether the next word is NOT and is the operator under
+// [EagerKeywords].
+func eagerNot(p *CypherParser) bool {
+	return p.GetTokenStream().LA(1) == CypherParserNOT && eagerKeywords(p)
 }

@@ -1063,6 +1063,65 @@ type RelDisjoint struct {
 	Outer, Inner []string
 }
 
+// unionVars returns the distinct variables of plans, in order. It descends a chain of
+// applies with one set, so that it is linear in the variables: a set for each level of
+// the chain made one call quadratic, and the rendering of a plan cubic (rmp #3985).
+func unionVars(plans ...LogicalPlan) []string {
+	u := varUnion{seen: make(map[string]struct{})}
+	for _, p := range plans {
+		u.addPlan(p)
+	}
+	return u.names
+}
+
+type varUnion struct {
+	seen  map[string]struct{}
+	names []string
+}
+
+func (u *varUnion) add(names ...string) {
+	for _, name := range names {
+		if _, ok := u.seen[name]; !ok {
+			u.seen[name] = struct{}{}
+			u.names = append(u.names, name)
+		}
+	}
+}
+
+// addPlan adds the variables p exposes ([LogicalPlan.Vars]).
+func (u *varUnion) addPlan(p LogicalPlan) {
+	switch n := p.(type) {
+	case *Apply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *CorrelatedApply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *OptionalApply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *RollUpApply:
+		if n.Outer != nil {
+			u.addPlan(n.Outer)
+		}
+		u.add(n.CollectVar)
+	case *Selection:
+		if n.Child != nil {
+			u.addPlan(n.Child)
+		}
+	case *Eager:
+		u.addPlan(n.Child)
+	case *EntityCheck:
+		u.addPlan(n.Child)
+	case *SemiApply:
+		u.addPlan(n.Outer)
+	case *AntiSemiApply:
+		u.addPlan(n.Outer)
+	default:
+		u.add(p.Vars()...)
+	}
+}
+
 // NewApply creates an Apply operator.
 func NewApply(outer, inner LogicalPlan) *Apply {
 	return &Apply{Outer: outer, Inner: inner}
@@ -1072,23 +1131,7 @@ func NewApply(outer, inner LogicalPlan) *Apply {
 func (a *Apply) Children() []LogicalPlan { return []LogicalPlan{a.Outer, a.Inner} }
 
 // Vars implements LogicalPlan.
-func (a *Apply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range a.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range a.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (a *Apply) Vars() []string { return unionVars(a.Outer, a.Inner) }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1131,23 +1174,7 @@ func (c *CorrelatedApply) Children() []LogicalPlan { return []LogicalPlan{c.Oute
 
 // Vars implements LogicalPlan. The outer variables come first; inner variables
 // not already present are appended.
-func (c *CorrelatedApply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range c.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range c.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (c *CorrelatedApply) Vars() []string { return unionVars(c.Outer, c.Inner) }
 
 // Foreach is the FOREACH updating clause: for each element of a list, bind the
 // loop variable and run the body's updating clauses as side-effects, without
@@ -1226,23 +1253,7 @@ func (o *OptionalApply) Children() []LogicalPlan { return []LogicalPlan{o.Outer,
 
 // Vars implements LogicalPlan. The outer variables come first; inner variables
 // not already present are appended.
-func (o *OptionalApply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range o.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range o.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (o *OptionalApply) Vars() []string { return unionVars(o.Outer, o.Inner) }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1453,16 +1464,7 @@ func (r *RollUpApply) Vars() []string {
 	if r.Outer == nil {
 		return []string{r.CollectVar}
 	}
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range r.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	out = append(out, r.CollectVar)
-	return out
+	return append(unionVars(r.Outer), r.CollectVar)
 }
 
 // CallSubquery is the CALL { … } inline subquery clause (rmp #2046): for each

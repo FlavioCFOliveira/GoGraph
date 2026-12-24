@@ -352,7 +352,9 @@ func (v ListValue) Hash() uint64 {
 // Equal returns Null if either operand is Null or contains Null. Returns
 // BoolValue(false) if lengths differ. Otherwise returns Null if any element
 // comparison yields Null, else BoolValue(all elements equal).
-func (v ListValue) Equal(other Value) Value {
+func (v ListValue) Equal(other Value) Value { return equalLists(nil, v, other) }
+
+func equalLists(w *Work, v ListValue, other Value) Value {
 	if IsNull(other) {
 		return Null
 	}
@@ -365,7 +367,10 @@ func (v ListValue) Equal(other Value) Value {
 	// pure mix of TRUEs and NULLs yields NULL; all-TRUE yields TRUE.
 	sawNull := false
 	for i := range v {
-		r := v[i].Equal(o[i])
+		if w.Stopped(1) {
+			return Null
+		}
+		r := equalValues(w, v[i], o[i])
 		if IsNull(r) {
 			sawNull = true
 			continue
@@ -424,7 +429,9 @@ func (v MapValue) Hash() uint64 {
 // Equal returns Null if either operand is Null. Returns BoolValue(false) if
 // key sets differ. Otherwise returns Null if any value comparison yields Null,
 // else BoolValue(all values equal).
-func (v MapValue) Equal(other Value) Value {
+func (v MapValue) Equal(other Value) Value { return equalMaps(nil, v, other) }
+
+func equalMaps(w *Work, v MapValue, other Value) Value {
 	if IsNull(other) {
 		return Null
 	}
@@ -444,11 +451,14 @@ func (v MapValue) Equal(other Value) Value {
 	// maps across different calls.
 	sawNull := false
 	for k, val := range v {
+		if w.Stopped(1) {
+			return Null
+		}
 		oval, exists := o[k]
 		if !exists {
 			return BoolValue(false)
 		}
-		r := val.Equal(oval)
+		r := equalValues(w, val, oval)
 		if IsNull(r) {
 			sawNull = true
 			continue
@@ -720,22 +730,25 @@ func (v *LazyNodeValue) Materialize() (NodeValue, bool) {
 // — passes the value through it, so each sees exactly the node it would have
 // seen had the list been built whole.
 func ResolveLazyNodes(v Value) Value {
-	r, _ := resolveLazyNodes(v)
+	r, _ := resolveLazyNodes(nil, v)
 	return r
 }
 
 // resolveLazyNodes is [ResolveLazyNodes], also reporting whether it replaced
 // anything.
-func resolveLazyNodes(v Value) (Value, bool) {
+func resolveLazyNodes(w *Work, v Value) (Value, bool) {
 	switch t := v.(type) {
 	case *LazyNodeValue:
 		if nv, built := t.Materialize(); built {
 			return nv, true
 		}
 	case ListValue:
+		if w.Stopped(len(t)) {
+			return v, false
+		}
 		var out ListValue
 		for i, e := range t {
-			r, changed := resolveLazyNodes(e)
+			r, changed := resolveLazyNodes(w, e)
 			if !changed {
 				if out != nil {
 					out[i] = e
@@ -752,9 +765,12 @@ func resolveLazyNodes(v Value) (Value, bool) {
 			return out, true
 		}
 	case MapValue:
+		if w.Stopped(len(t)) {
+			return v, false
+		}
 		var out MapValue
 		for k, e := range t {
-			r, changed := resolveLazyNodes(e)
+			r, changed := resolveLazyNodes(w, e)
 			if !changed {
 				continue
 			}
@@ -1387,7 +1403,7 @@ func compareSameKind(k Kind, a, b Value) int {
 	case KindBool:
 		return compareBool(bool(a.(BoolValue)), bool(b.(BoolValue))) //nolint:forcetypeassert // kind pre-checked
 	case KindList:
-		return compareList(a.(ListValue), b.(ListValue)) //nolint:forcetypeassert // kind pre-checked
+		return compareList(nil, a.(ListValue), b.(ListValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindNode:
 		// A node is a NodeValue or a lazy node (rmp #3339): both order by id.
 		ia, _ := LazyNodeID(a)
@@ -1398,7 +1414,7 @@ func compareSameKind(k Kind, a, b Value) int {
 	case KindPath:
 		return comparePath(a.(PathValue), b.(PathValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindMap:
-		return compareMap(a.(MapValue), b.(MapValue)) //nolint:forcetypeassert // kind pre-checked
+		return compareMap(nil, a.(MapValue), b.(MapValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindDate:
 		da, db := a.(DateValue), b.(DateValue) //nolint:forcetypeassert // kind pre-checked
 		if c := cmpInt64(int64(da.Year), int64(db.Year)); c != 0 {
@@ -1462,14 +1478,18 @@ func compareBool(a, b bool) int {
 	return 1
 }
 
-// compareList compares two ListValues lexicographically.
-func compareList(al, bl ListValue) int {
+// compareList compares two ListValues lexicographically. The result means nothing once w
+// has stopped, as that of compareMap.
+func compareList(w *Work, al, bl ListValue) int {
 	minLen := len(al)
 	if len(bl) < minLen {
 		minLen = len(bl)
 	}
 	for i := range minLen {
-		if c := Compare(al[i], bl[i]); c != 0 {
+		if w.Stopped(1) {
+			return 0
+		}
+		if c := CompareWork(w, al[i], bl[i]); c != 0 {
 			return c
 		}
 	}
@@ -1487,19 +1507,22 @@ func compareList(al, bl ListValue) int {
 // two values. That is the element-wise comparison of the entries sorted by key,
 // without sorting them. It returns 0 exactly when the maps are [Equivalent]
 // (CIP2016-06-14: equivalent values share one position in the order).
-func compareMap(am, bm MapValue) int {
+func compareMap(w *Work, am, bm MapValue) int {
 	if len(am) != len(bm) {
 		return cmpInt64(int64(len(am)), int64(len(bm)))
 	}
 	var at string // the smallest key found to differ, when c != 0
 	c := 0
 	for k, av := range am {
+		if w.Stopped(1) {
+			return 0
+		}
 		if c != 0 && k >= at {
 			continue
 		}
 		d := -1
 		if bv, ok := bm[k]; ok {
-			d = Compare(av, bv)
+			d = CompareWork(w, av, bv)
 		}
 		if d != 0 {
 			at, c = k, d
