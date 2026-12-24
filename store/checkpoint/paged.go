@@ -580,8 +580,15 @@ func (c *Paged) Failing() error {
 	return nil
 }
 
+// maxFailurePause bounds the pause between a background checkpoint that failed and the next.
+// Each one begins with a new redo point, after which the first change of every page is logged
+// with its whole image. On a full disk, tried again at every poll, they made the log take the
+// space that was left several times as fast, and a log that cannot grow stops the store (rmp #4056).
+const maxFailurePause = 10 * time.Second
+
 // loop is the trigger loop: explicit triggers, the WAL-size trigger and the
-// age trigger, polled every interval.
+// age trigger, polled every interval. After a checkpoint of its own that failed it waits, from
+// one interval doubled up to maxFailurePause.
 func (c *Paged) loop(ctx context.Context) {
 	defer func() {
 		for {
@@ -595,6 +602,8 @@ func (c *Paged) loop(ctx context.Context) {
 	}()
 	ticker := c.clk.NewTicker(c.interval)
 	defer ticker.Stop()
+	var pause time.Duration // after failed checkpoints in a row
+	var next time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -614,12 +623,17 @@ func (c *Paged) loop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if c.due() {
+			if c.due() && !c.clk.Now().Before(next) {
 				// A background checkpoint: the only one paced (DECISION
 				// 553). The error is recorded in Stats (LastError,
 				// Failures) and metrics; the loop has no caller to return
 				// it to.
-				_ = c.run(ctx, true)
+				if err := c.run(ctx, true); err != nil {
+					pause = min(max(2*pause, c.interval), maxFailurePause)
+					next = c.clk.Now().Add(pause)
+				} else {
+					pause = 0
+				}
 			}
 		}
 	}

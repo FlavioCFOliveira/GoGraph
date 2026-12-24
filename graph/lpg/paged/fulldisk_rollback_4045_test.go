@@ -223,6 +223,66 @@ func TestStoppedStoreIsIdle_4045(t *testing.T) {
 	}
 }
 
+// TestCheckpointsPauseOnAFullDisk_4056: a due checkpoint that fails is not tried again at
+// every poll, because each try makes the log grow faster; once there is space one succeeds.
+func TestCheckpointsPauseOnAFullDisk_4056(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "s")
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		fsys := &fullFS{OSFS: pagefile.NewOSFS(nil)}
+		o, err := store.OpenPagedCtx(ctx, dir, store.Options[int, float64]{Codec: codec.Int(), WeightCodec: codec.Float64Weight()},
+			&paged.Options{FS: fsys, Streams: 4, PageCacheBytes: 16 << 20, CheckpointInterval: 100 * time.Hour, CheckpointWALBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := o.Paged()
+		n := 0
+		write := func(d time.Duration) (logged int64) {
+			t.Helper()
+			from := g.Components().WAL.InsertPos()
+			for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+				n++
+				if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+					id, _, err := tx.MergeNode(ctx, n%500)
+					if err != nil {
+						return err
+					}
+					return tx.SetNodeProperty(ctx, id, "p", value.StringValue(strings.Repeat("x", 300)+string(rune('a'+n%26))))
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return g.Components().WAL.InsertPos() - from
+		}
+		write(20 * time.Second)
+		room := write(time.Minute)
+		ckpt := g.Components().Checkpoint
+		if ckpt.Stats().Checkpoints == 0 {
+			t.Fatal("no checkpoint was due, so the test proves nothing")
+		}
+		fsys.full.Store(true)
+		write(20 * time.Second) // until one is due
+		before := ckpt.Stats()
+		full := write(time.Minute)
+		s := ckpt.Stats()
+		if tries := s.Failures - before.Failures; tries < 4 || tries > 20 {
+			t.Errorf("%d checkpoints tried in a minute without space, want 4 to 20", tries)
+		}
+		if full > 2*room {
+			t.Errorf("the log grew by %d bytes in a minute without space, by %d in one with it", full, room)
+		}
+		fsys.full.Store(false)
+		write(11 * time.Second)
+		if s := ckpt.Stats(); s.Checkpoints == before.Checkpoints || ckpt.Failing() != nil {
+			t.Errorf("no checkpoint within 11 s of the space: %+v", s)
+		}
+		if err := o.CloseCtx(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 // countOne is a metrics backend that keeps the sum of one counter.
 type countOne struct {
 	name string
