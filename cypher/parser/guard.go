@@ -1,5 +1,11 @@
 package parser
 
+import (
+	"errors"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
+
 // This file implements the pre-parse input guard. A Cypher query is parsed by
 // building an ANTLR parse tree and walking it with a recursive visitor (see
 // visitor.go). Each level of bracket/paren/brace nesting consumes one Go stack
@@ -95,14 +101,84 @@ const (
 // typed nil is deliberately avoided (callers compare the interface against nil).
 func CheckQueryLength(query string) *ParseError {
 	if len(query) > maxQueryBytes {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query too large: " + itoa(len(query)) +
-				" bytes exceeds the limit of " + itoa(maxQueryBytes) + " bytes",
-		}
+		return tooComplex("query too large: " + itoa(len(query)) +
+			" bytes exceeds the limit of " + itoa(maxQueryBytes) + " bytes")
 	}
 	return nil
+}
+
+// ErrTooComplex is the condition every limit on the size or the shape of a statement
+// reports: length, bracket nesting, operators, CASE, steps and expression depth. The
+// error a parse returns is a [*ParseError] that wraps it, so that
+// errors.Is(err, ErrTooComplex) tells a statement the parser refuses to handle from one
+// that is wrong.
+var ErrTooComplex = errors.New("statement too complex")
+
+// The limits a [Limits] field of zero selects.
+const (
+	// DefaultMaxSteps bounds [ast.Complexity.Steps].
+	DefaultMaxSteps = 20_000
+	// DefaultMaxExpressionDepth bounds [ast.Complexity.Depth].
+	DefaultMaxExpressionDepth = 2_000
+)
+
+// The highest values [Limits] can set: they keep every recursion over a statement
+// inside the stack Go gives a goroutine. The measurements are in
+// docs/design-statement-limits.md.
+const (
+	// MaxStepsCeiling is the highest effective [Limits.MaxSteps].
+	MaxStepsCeiling = 30_000
+	// MaxExpressionDepthCeiling is the highest effective [Limits.MaxExpressionDepth].
+	MaxExpressionDepthCeiling = 10_000
+)
+
+// Limits bounds the shape of a statement a parse accepts. The recursions of a
+// compilation, of the plan and of the evaluation follow the length of a statement, not
+// only its brackets: one level for each clause, hop, or `.name` of a chain. Go ends the
+// process when a stack is full, so the parse refuses what would fill it, once, and
+// nothing after it needs a check.
+type Limits struct {
+	// MaxSteps bounds the [ast.Complexity.Steps] of the statement. Zero or less selects
+	// [DefaultMaxSteps]; the effective value is at most [MaxStepsCeiling].
+	MaxSteps int
+	// MaxExpressionDepth bounds the [ast.Complexity.Depth] of the statement. Zero or
+	// less selects [DefaultMaxExpressionDepth]; the effective value is at most
+	// [MaxExpressionDepthCeiling]. A chain of infix operators has the lower, fixed
+	// limits of [guardInput] and of the semantic analysis.
+	MaxExpressionDepth int
+}
+
+// effective returns the limits l selects.
+func (l Limits) effective() Limits {
+	if l.MaxSteps <= 0 {
+		l.MaxSteps = DefaultMaxSteps
+	}
+	if l.MaxExpressionDepth <= 0 {
+		l.MaxExpressionDepth = DefaultMaxExpressionDepth
+	}
+	return Limits{
+		MaxSteps:           min(l.MaxSteps, MaxStepsCeiling),
+		MaxExpressionDepth: min(l.MaxExpressionDepth, MaxExpressionDepthCeiling),
+	}
+}
+
+// check returns the error of a query that exceeds l, and nil for any other.
+func (l Limits) check(q ast.Query) error {
+	l = l.effective()
+	c := ast.Measure(q, l.MaxSteps, l.MaxExpressionDepth)
+	switch {
+	case c.Depth > l.MaxExpressionDepth:
+		return tooComplex("expression too deep: more than " + itoa(l.MaxExpressionDepth) + " levels")
+	case c.Steps > l.MaxSteps:
+		return tooComplex("statement too long: more than " + itoa(l.MaxSteps) +
+			" clauses, pattern parts, relationships and updated items")
+	}
+	return nil
+}
+
+// tooComplex returns the error of a statement over a limit.
+func tooComplex(msg string) *ParseError {
+	return &ParseError{Line: 1, Message: msg, cause: ErrTooComplex}
 }
 
 // guardInput validates a raw query string before lexing and parsing. It returns
@@ -124,28 +200,16 @@ func guardInput(query string) *ParseError {
 		return err
 	}
 	if depth := maxBracketDepth(query); depth > maxNestingDepth {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query nesting too deep: bracket depth " + itoa(depth) +
-				" exceeds the limit of " + itoa(maxNestingDepth),
-		}
+		return tooComplex("query nesting too deep: bracket depth " + itoa(depth) +
+			" exceeds the limit of " + itoa(maxNestingDepth))
 	}
 	if count := countCASEKeywords(query); count > maxCASEKeywords {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query nesting too deep: CASE keyword count " + itoa(count) +
-				" exceeds the limit of " + itoa(maxCASEKeywords),
-		}
+		return tooComplex("query nesting too deep: CASE keyword count " + itoa(count) +
+			" exceeds the limit of " + itoa(maxCASEKeywords))
 	}
 	if count := countBinaryOpTokens(query); count > maxBinaryOpTokens {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query expression too complex: binary operator count " + itoa(count) +
-				" exceeds the limit of " + itoa(maxBinaryOpTokens),
-		}
+		return tooComplex("query expression too complex: binary operator count " + itoa(count) +
+			" exceeds the limit of " + itoa(maxBinaryOpTokens))
 	}
 	return nil
 }

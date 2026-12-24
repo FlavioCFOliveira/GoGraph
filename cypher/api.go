@@ -1009,6 +1009,25 @@ type EngineOptions struct {
 	// when neither bounds the pool.
 	MemoryAdmissionWait time.Duration
 
+	// MaxStatementSteps bounds the length of a statement, in steps: a clause, a UNION
+	// branch, a pattern part, a relationship pattern and an item of SET, REMOVE or
+	// DELETE is one step each ([ast.Complexity] has the exact list). The plan of a
+	// statement is a chain that long, and a longer one could fill the goroutine stack,
+	// which ends the process. A statement above it fails before any part of it runs,
+	// with an error that wraps [ErrStatementTooComplex].
+	//
+	// Zero or a negative value selects [parser.DefaultMaxSteps] (20,000). The highest
+	// effective value is [parser.MaxStepsCeiling] (30,000): it cannot be switched off.
+	MaxStatementSteps int
+
+	// MaxExpressionDepth bounds the nesting of a statement, in levels of its syntax tree:
+	// each `.name` and each `[index]` of a chain is one level. It protects the stack as
+	// MaxStatementSteps does, with the same error.
+	//
+	// Zero or a negative value selects [parser.DefaultMaxExpressionDepth] (2,000). The
+	// highest effective value is [parser.MaxExpressionDepthCeiling] (10,000).
+	MaxExpressionDepth int
+
 	// ParallelScanThreshold is the minimum live node count above which the
 	// planner prefers the morsel-parallel count reduce over the serial
 	// EagerAggregation pipeline (#1672). Zero (the default) selects
@@ -1436,6 +1455,9 @@ type Engine struct {
 	// differential tests compare results with extraction on and off — and is
 	// written before the engine is used, never concurrently with a query.
 	literalExtractionOff bool
+	// limits bounds the statements the engine parses ([EngineOptions.MaxStatementSteps],
+	// [EngineOptions.MaxExpressionDepth]).
+	limits parser.Limits
 	// globalMem is the engine-wide ceiling on the aggregate estimated size of all
 	// concurrently-materialised results (EngineOptions.GlobalMaxResultBytes,
 	// #1842). A single instance is shared by every Result the engine produces, so
@@ -1907,6 +1929,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		maxTxnOps:              maxTxnOps,
 		g:                      g,
 		reg:                    reg,
+		limits:                 parser.Limits{MaxSteps: opts.MaxStatementSteps, MaxExpressionDepth: opts.MaxExpressionDepth},
 		constraintReg:          exec.NewConstraintRegistry(),
 		indexDefReg:            newIndexDefRegistry(),
 		idxMgr:                 index.NewManager(),
@@ -2232,8 +2255,22 @@ func checkParamPresence(refs []string, params map[string]expr.Value) error {
 		}
 		return nil
 	}
-	return sema.CheckParamPresence(refs, params)
+	if err := sema.CheckParamPresence(refs, params); err != nil {
+		return err
+	}
+	for _, name := range refs {
+		if expr.ParameterTooDeep(params[name]) {
+			return fmt.Errorf("cypher: param %q: %w (%d levels)", name, ErrParamNestedTooDeep, expr.MaxValueDepth)
+		}
+	}
+	return nil
 }
+
+// ErrStatementTooComplex is the condition of a statement the parser refuses for its size
+// or its shape: longer than 1 MiB, brackets or operators over the fixed limits, or above
+// [EngineOptions.MaxStatementSteps] or [EngineOptions.MaxExpressionDepth]. No part of the
+// statement has run. The error is also a [*parser.ParseError].
+var ErrStatementTooComplex = parser.ErrTooComplex
 
 // ErrInternalPanic wraps a recoverable panic that occurred while planning or
 // executing a query on behalf of a single caller. The engine's query

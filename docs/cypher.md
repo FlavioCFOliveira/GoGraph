@@ -1647,6 +1647,28 @@ promptly), because an unbounded `MATCH` otherwise materialises every row under
 the graph's visibility barrier. All three caps trip **inside** the barrier
 during materialisation, before the surplus reaches the caller.
 
+### Statement size
+
+The parser refuses a statement whose size or shape could fill the goroutine stack, which
+would end the host process. The error wraps `cypher.ErrStatementTooComplex` and is a
+`*parser.ParseError`; no part of the statement has run, and an explicit transaction goes
+on as after a syntax error.
+
+| Bound | Default | Option |
+|---|---|---|
+| Text | 1 MiB | Fixed |
+| Nested brackets; `CASE` keywords | 256 each | Fixed |
+| Infix operators: in the text; nested | 512; 1,000 | Fixed |
+| Steps: queries, clauses (two for `WITH`) and their `WHERE`, `DISTINCT`, `ORDER BY`, `SKIP` and `LIMIT`, pattern parts, relationships, items of `SET`, `REMOVE` and `DELETE`, and levels of lists and maps a projection builds | 20,000 | `MaxStatementSteps`, at most 30,000 |
+| Levels of an expression: each `.name` and `[index]` of a chain is one | 2,000 | `MaxExpressionDepth`, at most 10,000 |
+
+Zero or a negative value selects the default, and a value above the maximum selects the
+maximum: neither limit can be switched off. The elements of a list, the entries of a map
+and the items of a `RETURN` are not steps, so a script that creates many nodes is better
+written as `UNWIND $rows AS row CREATE …`. `SHOW` commands use the defaults. The nested
+operators are refused by the semantic analysis, with a `*sema.SemanticError`.
+The measurements behind the numbers are in [design-statement-limits.md](design-statement-limits.md).
+
 ### Statement memory budget
 
 `MemoryBudget`, `MaxStatementMemory` and `MemoryAdmissionWait` bound the memory

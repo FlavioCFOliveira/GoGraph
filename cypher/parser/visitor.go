@@ -36,10 +36,15 @@ type visitor struct {
 	src *sourceMap
 	// hostExists makes exists() a call like any other ([ParseStatementHostExists]).
 	hostExists bool
+	// limits bounds the statement. Building a node from its children does not recurse
+	// into them; a walk of what was built does, so it runs only on a query within
+	// limits. tooComplex is the refusal of [visitor.VisitScript].
+	limits     Limits
+	tooComplex error
 }
 
-// newVisitor allocates a zero-value visitor ready to use.
-func newVisitor() *visitor { return &visitor{} }
+// newVisitor returns a visitor of a statement bounded by limits.
+func newVisitor(limits Limits) *visitor { return &visitor{limits: limits} }
 
 // positionOf extracts the start source position from any parse-tree node.
 func positionOf(ctx antlr.ParserRuleContext) ast.Position {
@@ -152,6 +157,9 @@ func (v *visitor) VisitScript(ctx *gen.ScriptContext) interface{} {
 	}
 	q := v.visit(ctx.Query())
 	if aq, ok := q.(ast.Query); ok {
+		if v.tooComplex = v.limits.check(aq); v.tooComplex != nil {
+			return nil
+		}
 		if err := checkInTransactionsPlacement(aq); err != nil {
 			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err.Error()}
 		}
@@ -2440,7 +2448,7 @@ func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
 		return unsupported(ctx, "atom", "unrecognised COLLECT subquery body")
 	}
 	for _, b := range ast.QueryBranches(body) {
-		if err := subqueryUpdateError("COLLECT", b); err != nil {
+		if err := v.subqueryUpdateError("COLLECT", b); err != nil {
 			return &SemaError{Rule: "collectSubquery", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		if b.Return == nil || b.Return.Projection == nil || b.Return.Projection.All || len(b.Return.Projection.Items) != 1 {
@@ -2455,8 +2463,12 @@ func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
 }
 
 // queryHasWriteClause reports whether q writes to the graph anywhere, including
-// inside a nested CALL { … } body or a nested subquery expression.
-func queryHasWriteClause(q ast.Query) bool {
+// inside a nested CALL { … } body or a nested subquery expression. It does not look into
+// a query over the limits: [visitor.VisitScript] refuses the statement that holds it.
+func (v *visitor) queryHasWriteClause(q ast.Query) bool {
+	if v.limits.check(q) != nil {
+		return false
+	}
 	for n := range ast.Walk(q) {
 		switch n.(type) {
 		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
@@ -2608,7 +2620,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 		// EXISTS { fullQuery } — convert to ExistsSubquery with Query field.
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
-			if err := existsSubqueryHasUpdateClause(q); err != nil {
+			if err := v.existsSubqueryHasUpdateClause(q); err != nil {
 				return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 			}
 			return &ast.ExistsSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2618,7 +2630,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 			// [subqueryBody].
 			if len(q.Parts) > 0 {
 				for _, part := range q.Parts {
-					if err := existsSubqueryHasUpdateClause(part); err != nil {
+					if err := v.existsSubqueryHasUpdateClause(part); err != nil {
 						return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 					}
 				}
@@ -2649,7 +2661,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 		if serr != nil {
 			return serr
 		}
-		if err := existsSubqueryHasUpdateClause(q); err != nil {
+		if err := v.existsSubqueryHasUpdateClause(q); err != nil {
 			return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.ExistsSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2685,8 +2697,8 @@ func (v *visitor) visitSubqueryReadingBlock(ctx antlr.ParserRuleContext, rss []g
 // existsSubqueryHasUpdateClause reports whether sq writes to the graph.
 // EXISTS { … } is a read-only existence check, so any embedded update is
 // rejected at compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
-func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
-	return subqueryUpdateError("EXISTS", sq)
+func (v *visitor) existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
+	return v.subqueryUpdateError("EXISTS", sq)
 }
 
 // subqueryUpdateError returns the InvalidClauseComposition error for a
@@ -2696,8 +2708,8 @@ func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
 // inside a nested CALL { … } body: an expression subquery is read-only, and a
 // write nested in a CALL inside it was otherwise executed by the planner's
 // SemiApply lowering of a WHERE EXISTS (rmp #2046).
-func subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
-	if sq == nil || !queryHasWriteClause(sq) {
+func (v *visitor) subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
+	if sq == nil || !v.queryHasWriteClause(sq) {
 		return nil
 	}
 	return fmt.Errorf("InvalidClauseComposition: %s subquery cannot contain update clauses", kind)
@@ -2716,7 +2728,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		}
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
-			if err := subqueryUpdateError("COUNT", q); err != nil {
+			if err := v.subqueryUpdateError("COUNT", q); err != nil {
 				return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 			}
 			return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2725,7 +2737,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 			// sibling so the two cannot drift (rmp #2627). See [subqueryBody].
 			if len(q.Parts) > 0 {
 				for _, part := range q.Parts {
-					if err := subqueryUpdateError("COUNT", part); err != nil {
+					if err := v.subqueryUpdateError("COUNT", part); err != nil {
 						return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 					}
 				}
@@ -2753,7 +2765,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		if serr != nil {
 			return serr
 		}
-		if err := subqueryUpdateError("COUNT", q); err != nil {
+		if err := v.subqueryUpdateError("COUNT", q); err != nil {
 			return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}

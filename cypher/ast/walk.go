@@ -12,26 +12,47 @@ import (
 // loop stops the entire traversal.
 func Walk(root Node) iter.Seq[Node] {
 	return func(yield func(Node) bool) {
-		w := walker(yield)
+		w := walker{yield: yield}
 		w.node(root)
 	}
 }
 
-type walker func(Node) bool
+// walker visits the nodes of a tree. It recurses once per level of the tree, and
+// stops below maxDepth when that is positive.
+type walker struct {
+	yield    func(Node) bool
+	depth    int // the levels above the node visited
+	maxDepth int
+	tooDeep  bool // the walk ended at maxDepth
+	// once leaves out the WITH list of a query whose reading clauses hold the same
+	// clauses, so that each is visited once.
+	once bool
+}
 
-func (w walker) node(node Node) bool {
+func (w *walker) node(node Node) bool {
 	// Optional concrete children (for example Match.Where) become typed nil
 	// pointers when passed as Node. All implementations of Node are pointers.
 	if node == nil || reflect.ValueOf(node).IsNil() {
 		return true
 	}
-	if !w(node) {
+	if w.maxDepth > 0 && w.depth >= w.maxDepth {
+		w.tooDeep = true
 		return false
 	}
+	w.depth++
+	more := w.yield(node) && w.children(node)
+	w.depth--
+	return more
+}
+
+func (w *walker) children(node Node) bool {
 	switch n := node.(type) {
 	case *MultiQuery:
 		return walkNodes(w, n.Parts)
 	case *SingleQuery:
+		if w.once && n.LeadingCountSet {
+			return walkNodes(w, n.ReadingClauses) && walkNodes(w, n.UpdatingClauses) && w.node(n.Return)
+		}
 		at := len(n.ReadingClauses)
 		if n.LeadingCountSet {
 			at = min(max(n.LeadingClauseCount, 0), at)
@@ -92,7 +113,7 @@ func (w walker) node(node Node) bool {
 	return true
 }
 
-func walkNodes[T Node](w walker, nodes []T) bool {
+func walkNodes[T Node](w *walker, nodes []T) bool {
 	for _, n := range nodes {
 		if !w.node(n) {
 			return false
@@ -101,7 +122,7 @@ func walkNodes[T Node](w walker, nodes []T) bool {
 	return true
 }
 
-func (w walker) projection(p *Projection) bool {
+func (w *walker) projection(p *Projection) bool {
 	if p == nil {
 		return true
 	}
@@ -118,7 +139,7 @@ func (w walker) projection(p *Projection) bool {
 	return w.node(p.Skip) && w.node(p.Limit)
 }
 
-func (w walker) setItems(items []*SetItem) bool {
+func (w *walker) setItems(items []*SetItem) bool {
 	for _, item := range items {
 		if item != nil && (!w.node(item.Target) || !w.node(item.Value)) {
 			return false
@@ -127,7 +148,7 @@ func (w walker) setItems(items []*SetItem) bool {
 	return true
 }
 
-func (w walker) expression(expr Expression) bool {
+func (w *walker) expression(expr Expression) bool {
 	switch n := expr.(type) {
 	case *Property:
 		return w.node(n.Receiver)

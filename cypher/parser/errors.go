@@ -41,7 +41,12 @@ type ParseError struct {
 	// Line and Column of the first problematic token (1-based line, 0-based column).
 	Line   int
 	Column int
+
+	cause error // what Unwrap returns: nil, or ErrTooComplex
 }
+
+// Unwrap returns [ErrTooComplex] for a statement over a limit and nil for a syntax error.
+func (e *ParseError) Unwrap() error { return e.cause }
 
 // Error returns a human-readable description of the syntax error.
 //

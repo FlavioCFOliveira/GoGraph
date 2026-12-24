@@ -683,7 +683,7 @@ func Parse(query string) (ast.Query, error) {
 //
 // Errors: as [Parse].
 func ParseStatement(query string) (ast.Query, PlanMode, error) {
-	return parseStatement(context.Background(), query, false)
+	return parseStatement(context.Background(), query, Options{})
 }
 
 // ParseStatementContext is [ParseStatement] that stops when ctx is done.
@@ -700,18 +700,34 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 // builds its own lexer, parser and listeners. ctx is read, never retained after
 // the call returns.
 func ParseStatementContext(ctx context.Context, query string) (ast.Query, PlanMode, error) {
-	return parseStatement(ctx, query, false)
+	return parseStatement(ctx, query, Options{})
 }
 
 // ParseStatementHostExists is [ParseStatementContext] for a registry that replaces the
 // openCypher function exists(): a call of it stays an [ast.FunctionInvocation], with any
 // arguments, instead of becoming the null test or the subquery the function stands for.
 func ParseStatementHostExists(ctx context.Context, query string) (ast.Query, PlanMode, error) {
-	return parseStatement(ctx, query, true)
+	return parseStatement(ctx, query, Options{HostExists: true})
 }
 
-// parseStatement is the body of [ParseStatement] and [ParseStatementContext].
-func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Query, PlanMode, error) {
+// Options changes how [ParseStatementOptions] parses. The zero value is
+// [ParseStatementContext].
+type Options struct {
+	// Limits bounds the shape of the statement.
+	Limits Limits
+	// HostExists keeps a call of exists() a function call: see
+	// [ParseStatementHostExists].
+	HostExists bool
+}
+
+// ParseStatementOptions is [ParseStatementContext] under opts. A statement over a limit
+// of opts is a [*ParseError] that wraps [ErrTooComplex].
+func ParseStatementOptions(ctx context.Context, query string, opts Options) (ast.Query, PlanMode, error) {
+	return parseStatement(ctx, query, opts)
+}
+
+// parseStatement is the body of [ParseStatement] and its variants.
+func parseStatement(ctx context.Context, query string, opts Options) (ast.Query, PlanMode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
@@ -765,14 +781,17 @@ func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Que
 	}
 
 	// Walk the parse tree.
-	v := newVisitor()
-	v.hostExists = hostExists
+	v := newVisitor(opts.Limits)
+	v.hostExists = opts.HostExists
 	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
 
+	if v.tooComplex != nil {
+		return nil, PlanModeNone, v.tooComplex
+	}
 	if se, ok := result.(*SemaError); ok {
 		return nil, PlanModeNone, se
 	}
@@ -882,10 +901,13 @@ func ParseStrict(query string) (ast.Query, []error) {
 	}
 
 	// Walk the parse tree.
-	v := newVisitor()
+	v := newVisitor(Limits{})
 	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 
+	if v.tooComplex != nil {
+		return nil, []error{v.tooComplex}
+	}
 	if se, ok := result.(*SemaError); ok {
 		return nil, []error{se}
 	}

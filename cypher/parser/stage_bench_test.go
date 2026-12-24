@@ -136,7 +136,7 @@ func BenchmarkFrontEndStage(b *testing.B) {
 			sinkTree = parseStage(lexStage(norm))
 		}},
 		{"LexParseVisit", func(_, norm string) {
-			sinkAny = newVisitor().visit(parseStage(lexStage(norm)))
+			sinkAny = newVisitor(Limits{}).visit(parseStage(lexStage(norm)))
 		}},
 		{"Full", func(raw, _ string) {
 			var q any

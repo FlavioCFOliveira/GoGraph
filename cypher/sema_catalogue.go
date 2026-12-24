@@ -12,13 +12,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 )
 
-// parse is [parser.ParseStatementContext] for the engine's registry: exists() is a
+// parse parses query under the limits of the engine and for its registry: exists() is a
 // function of the host when the registry replaces it.
 func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, error) {
-	if !resolvesBuiltins(e.reg) && e.isHostFunction("exists") {
-		return parser.ParseStatementHostExists(ctx, query)
-	}
-	return parser.ParseStatementContext(ctx, query)
+	return parser.ParseStatementOptions(ctx, query, parser.Options{
+		Limits:     e.limits,
+		HostExists: !resolvesBuiltins(e.reg) && e.isHostFunction("exists"),
+	})
 }
 
 // analyse marks the calls of the host's functions in q and returns the semantic errors

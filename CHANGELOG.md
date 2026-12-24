@@ -25,6 +25,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   is refused at compile time. Before, it passed the analysis and failed when it ran.
   `cypher/ast.ExistsSubquery` gains the field `Call`, set for the pattern form (rmp #3840).
 
+- `cypher.EngineOptions.MaxStatementSteps` (default 20,000) and `MaxExpressionDepth` (default 2,000), and
+  `cypher.ErrStatementTooComplex`, which the errors of every limit on the size of a statement wrap.
+  `cypher/parser.ParseStatementOptions`, `Options`, `Limits` and `ErrTooComplex`, `ParseError.Unwrap`,
+  `cypher/ast.Measure`, `Complexity` and `ValueNesting`, and `cypher/expr.ParameterTooDeep` (rmp #3984).
+
 ### Changed
 
 - **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
@@ -133,6 +138,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
 - A page that is newer than the end of the write-ahead log stops the store with an error that says so
   (rmp #3992).
+- **Security:** one statement below 1 MiB no longer ends the host process with a stack overflow. Chains of
+  `.name` or `[index]`, thousands of clauses, relationships, pattern parts or `UNION` branches, and values
+  that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
+  `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
+  nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.

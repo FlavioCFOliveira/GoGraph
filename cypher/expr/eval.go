@@ -2298,6 +2298,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 	// before each concat allocates (#1475); this loop adds the cancellation
 	// check (#1477).
 	ctx := st.evalContext()
+	probe := depthProbeStride(n.Projection)
 	for i, elem := range list {
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
@@ -2310,11 +2311,11 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 		// reduce can deepen the accumulator by one nesting level per iteration
 		// (reduce(acc=[0], … | [acc])) while charging only one element against
 		// the element budget, so depth escapes the element ceiling. Reject an
-		// over-deep/over-large accumulator early — on the same stride as the
-		// cancellation check — before it can overflow a downstream recursive
-		// walker's stack (#value-depth). The loop-end check below is the
-		// backstop for a reduce that ends before the first stride.
-		if i%ctxIterCheckStride == 0 && ExceedsValueDepth(acc) {
+		// over-deep/over-large accumulator early, before it can overflow the
+		// stack of a recursive walker, which the next iteration may call on it.
+		// The loop-end check below is the backstop for a reduce that ends
+		// before the first stride.
+		if i%probe == 0 && ExceedsValueDepth(acc) {
 			return nil, errValueTooDeep()
 		}
 	}
@@ -2370,6 +2371,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	// The per-evaluation list-element budget is charged inside evalArith before
 	// each concat allocates (#1475); this loop adds the cancellation check (#1477).
 	ctx := st.evalContext()
+	probe := depthProbeStride(lc.Projection)
 	for i, elem := range list {
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
@@ -2382,7 +2384,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 		}
 		// See evalReduceExpr: bound accumulator nesting depth so a reduce
 		// cannot build a value deep enough to overflow a downstream walker.
-		if i%ctxIterCheckStride == 0 && ExceedsValueDepth(acc) {
+		if i%probe == 0 && ExceedsValueDepth(acc) {
 			return nil, errValueTooDeep()
 		}
 	}
