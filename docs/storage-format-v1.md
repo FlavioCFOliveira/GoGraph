@@ -945,6 +945,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
 1. Read `wal.control` (v3); P0 = `checkpointRedoPos` — the only recovery start point.
+1a. [rmp #3992] Before Open changes any file it makes durable what it relies on, because the process before it may have died before its own fsync: fsync the store directory (the name of `wal.control`), the segment directory (the names of the segments) and the active segment (the end of the log that the scan found). Every older segment was fsynced before the log left it. The data files need no fsync here: the redo point moves only after a checkpoint has fsynced all six.
 2. Open the six files; validate every page 0 (§5.1).
 3. One forward pass from P0: locate the CHECKPOINT with `redoLSN = P0` (none and P0 = 0 → empty initial state; none otherwise → corruption); load ATT, high-waters, max commit ts; apply ATT-relevant records with position ≥ their shard's `capturePos`; collect COMMIT deltas, max commit ts and per-stream sequences. A `SYS OVF_WRITE` record with a txid moves `lastUndoPtr` to the `CHAINALLOC` it appends; when its undo page block is an image, which holds no `APPEND`, that is the last record of the image [3970].
 4. Redo every block: `IMAGE` → restore; `WILL_INIT` → init; else read the page and apply iff page LSN < record LSN. The first record of any page after P0 is an image or an init (§15.2), so a page that fails its CRC before such a record is corruption.

@@ -46,6 +46,13 @@ type WALGate interface {
 	EnsureDurable(lsn uint64) error
 }
 
+// durableLog is implemented by a [WALGate] that knows how far the log is durable
+// (*wal.Writer). The Pager then refuses a page that is newer than the log.
+type durableLog interface {
+	// DurablePos is the durable end of the log, one atomic load.
+	DurablePos() int64
+}
+
 // DefaultMaxConcurrentIO is the default bound on concurrent data-file reads
 // and writes of a Pager: the queue depth measured on Darwin with F_NOCACHE
 // (8 workers, 22 125 IOPS cold vs 2 372 at QD1; task 3384 FINDING 4197).
@@ -107,7 +114,9 @@ type PagerConfig struct {
 //     (3390 C8). No other latch is held across the read.
 //   - every read is verified under the filling exclusive latch: an all-zero
 //     page is a valid empty page; otherwise CRC32C and §4.4 structure, and a
-//     failure fail-stops the Pager ([ErrFailed]) (3392 R8);
+//     failure fail-stops the Pager ([ErrFailed]) (3392 R8). So does a page
+//     whose LSN is past the durable end of the log, which write-back never
+//     leaves (rmp #3992);
 //   - [Pager.NewPage] binds a zeroed frame without reading the file and
 //     returns it exclusively latched (PostgreSQL RBM_ZERO_AND_LOCK,
 //     xlogutils.c:388-400, REL_18_7): the page allocator and redo of full-page
@@ -149,6 +158,7 @@ type Pager struct {
 	files  [pagefile.FileKindUndo + 1]pagefile.File
 	source FrameSource
 	wal    WALGate
+	log    durableLog // wal, when it implements it; nil otherwise
 
 	scratch *Arena      // one page per I/O slot
 	slots   chan uint32 // I/O admission limiter: free scratch slots
@@ -220,6 +230,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		wal:    cfg.WAL,
 		acct:   cfg.Acct,
 	}
+	p.log, _ = cfg.WAL.(durableLog) // nil without the position
 	for k, f := range cfg.Files {
 		if !k.Valid() || f == nil {
 			return nil, fmt.Errorf("%w: data file %s", ErrInvalidConfig, k)
@@ -599,6 +610,12 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 		if err != nil {
 			p.stats.checksumFailures.Add(1)
 			return p.fail(err)
+		}
+		// Write-back forces the log up to the page's LSN first, so a page on disk is
+		// never newer than the durable log, unless the log lost its end (rmp #3992).
+		// Its changes could then belong to a transaction nothing else knows.
+		if p.log != nil && h.LSN > uint64(p.log.DurablePos()) { //nolint:gosec // G115: log positions are non-negative
+			return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is newer than the end of the write-ahead log: the log has lost its last records"})
 		}
 	}
 	if raceBuild {

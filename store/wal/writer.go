@@ -647,7 +647,8 @@ func legacyHasBytes(lfs LogFS, walPath string) (bool, error) {
 
 // attachSegments enumerates the segments, deletes interrupted spares and
 // leftovers below OR, establishes the end of the log from a full validating
-// scan, truncates a benign torn tail, and opens the active segment.
+// scan, truncates a benign torn tail, opens the active segment, and makes what
+// it found durable: the names of the segments and the end of the log.
 func (w *Writer) attachSegments(lfs LogFS) error {
 	if err := w.fsys.MkdirAll(SegmentDir(w.path)); err != nil {
 		return fmt.Errorf("wal: create segment directory: %w", err)
@@ -706,7 +707,10 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 		}
 		removed = true
 	}
-	if removed {
+	// The process before this one may have died between the creation of a segment and
+	// the fsync that makes its name durable. The segment is used from here on, so its
+	// name must not be lost at a power failure (rmp #3992).
+	if removed || active >= 0 {
 		if err := w.dirFsync(SegmentPath(w.path, 0)); err != nil {
 			return fmt.Errorf("wal: fsync segment directory: %w", err)
 		}
@@ -739,6 +743,15 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
 	if err != nil {
 		return fmt.Errorf("wal: open segment %d: %w", act.no, err)
+	}
+	if w.discardedTail == nil { // truncateDurably has synced the segment otherwise
+		// The scan read the end of the log from the cache of the operating system. The
+		// writer takes it as durable, and page write-back relies on that, so it must be
+		// (rmp #3992). Every older segment was synced before the log left it.
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("wal: fsync end of segment %d: %w", act.no, err)
+		}
 	}
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {

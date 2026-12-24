@@ -127,6 +127,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now
   finished without the context (rmp #4002).
+- A power failure during an open that follows the kill of a process no longer damages the store. The open
+  took the end of the log, and the names of the log segments, as durable although the killed process had not
+  synced them. The next open was then refused, or the store lost commits that this open had acknowledged, or
+  showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
+- A page that is newer than the end of the write-ahead log stops the store with an error that says so
+  (rmp #3992).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.
