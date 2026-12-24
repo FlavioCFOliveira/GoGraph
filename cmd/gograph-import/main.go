@@ -39,10 +39,15 @@
 //	edges.csv:  src,dst,type,since
 //	            n1,n2,KNOWS,2020
 //
-// Property values are typed by inspection: an integer parses as an integer, a
-// decimal as a float, true/false as a boolean, anything else as a string. Pass
-// -string-props to disable inference and store every property as a string, which
-// is the safe choice when a column holds identifiers that merely look numeric.
+// Property values are typed by inspection: an integer that fits 64 bits parses as
+// an integer, a decimal with a point or an exponent as a float (the nearest
+// float64), true/false as a boolean, anything else as a string: a longer integer,
+// and words such as Nan and Infinity, keep their text. Spaces around a number or a
+// boolean and leading zeros are not part of the value, so 007 is 7. An empty cell
+// sets no property, quoted or not. Pass -string-props to disable inference and
+// store every property as a string, which is the safe choice when a column holds
+// identifiers that merely look numeric. A UTF-8 byte order mark at the start of a
+// file is skipped, and a line break inside a quoted cell is read as LF.
 //
 // # Store format
 //
@@ -282,6 +287,14 @@ func columnIndex(header []string, name string) int {
 	return -1
 }
 
+// isDecimal reports whether s is a decimal number with a point or an exponent.
+// strconv.ParseFloat accepts more, all of it text here: an integer too large for
+// an int64, whose digits a float would drop, the words Nan, Inf and Infinity, and
+// hexadecimal floats (rmp #4000).
+func isDecimal(s string) bool {
+	return strings.ContainsAny(s, ".eE") && strings.Trim(s, "+-0123456789.eE") == ""
+}
+
 // propertyValue types a CSV cell.
 //
 // Inference is convenient and occasionally wrong: an identifier column of digits
@@ -296,8 +309,10 @@ func propertyValue(cell string, asString bool) lpg.PropertyValue {
 	if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return lpg.Int64Value(i)
 	}
-	if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
-		return lpg.Float64Value(f)
+	if isDecimal(trimmed) {
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return lpg.Float64Value(f)
+		}
 	}
 	switch strings.ToLower(trimmed) {
 	case "true":

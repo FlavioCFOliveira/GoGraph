@@ -434,21 +434,14 @@ func formatLocalDateTime(t time.Time) string {
 // (or "Z" for UTC). Like formatLocalDateTime, the seconds field is
 // elided when seconds and nanoseconds are both zero.
 func formatDateTime(t time.Time) string {
-	zoneName, offset := t.Zone()
+	_, offset := t.Zone()
 	zone := formatOffsetSec(offset)
 	dateHeader := formatDateHeader(t)
 	timeTail := formatHMSNanos(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
-	// Append the IANA timezone name in square brackets when the location is a
-	// named timezone (not a raw UTC-offset zone). Named timezones can be
-	// identified by the presence of "/" in the name (IANA format) or by the
-	// location name not matching the offset abbreviation pattern (e.g.
-	// "UTC+1", "UTC", "GMT"). The openCypher TCK uses the format
-	// "yyyy-mm-ddThh:mm:ss+hh:mm[TZ/Name]" for named-timezone datetimes.
-	loc := t.Location()
-	locName := loc.String()
-	if locName != "UTC" && locName != "Local" && locName != "" &&
-		locName != zoneName && strings.Contains(locName, "/") {
-		zone = zone + "[" + locName + "]"
+	// The openCypher TCK writes a date-time of a named zone as
+	// "yyyy-mm-ddThh:mm:ss+hh:mm[TZ/Name]".
+	if name := calendar.ZoneName(t); name != "" {
+		zone += "[" + name + "]"
 	}
 	return dateHeader + "T" + timeTail + zone
 }

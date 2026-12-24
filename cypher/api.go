@@ -4364,13 +4364,15 @@ func (e *Engine) RunInTxAny(ctx context.Context, query string, params map[string
 
 // ErrUnsupportedParamType is the sentinel wrapped by [BindParams] when a
 // parameter value's Go type cannot be converted to an [expr.Value] (for
-// example, a Bolt Point Struct sent as a raw parameter). It is a
+// example, a Bolt Struct that is no supported type, or a uint64 above
+// math.MaxInt64). It is a
 // CLIENT fault — the request carried a value the engine cannot bind — so a
 // front-end can classify it via [errors.Is] and map it to the appropriate
 // client-error status (the Bolt server maps it to
-// Neo.ClientError.Statement.TypeError). The wrapped message names only the
-// offending Go type, which is the caller's own input and discloses nothing
-// about internal server state.
+// Neo.ClientError.Statement.TypeError). The wrapped message names the parameter,
+// the position in it, the offending Go type and, for an unsigned integer, its
+// value: all of them the caller's own input, which discloses nothing about
+// internal server state.
 var ErrUnsupportedParamType = errors.New("cypher: unsupported parameter type")
 
 // ErrParamNestedTooDeep is the sentinel wrapped by [BindParams] when a parameter
@@ -4393,24 +4395,30 @@ var ErrParamNestedTooDeep = errors.New("nested deeper than the supported limit")
 //   - nil, and a nil pointer     → expr.Null
 //   - bool                       → expr.BoolValue
 //   - int, int8, int16, int32, int64 → expr.IntegerValue
-//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (a uint or uint64 above
-//     math.MaxInt64 wraps to a negative int64)
-//   - float32, float64           → expr.FloatValue
-//   - string                     → expr.StringValue
+//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (a value above
+//     math.MaxInt64 is refused: a Cypher INTEGER is an int64)
+//   - float32, float64           → expr.FloatValue, exact: every float32 is a
+//     float64, NaN and the infinities included
+//   - string                     → expr.StringValue, byte for byte (invalid
+//     UTF-8 included)
 //   - a named type whose underlying type is one of the scalars above (for
 //     example `type Label string`) → the same value as its underlying type
 //   - time.Time                  → expr.DateTimeValue, keeping the instant and
-//     the location (the monotonic clock reading is dropped)
+//     the location (the monotonic clock reading is dropped). The store keeps the
+//     offset, and the zone name when the location is a zone of the time zone
+//     database; [time.Local] and a [time.FixedZone] keep the offset only
 //   - time.Duration              → expr.DurationValue of seconds and nanoseconds
 //   - expr.Value (including the expr temporal values the engine returns) →
 //     passed through unchanged
-//   - any slice or array, []any included → expr.ListValue (recursively converted)
+//   - any slice or array, []any included → expr.ListValue (recursively
+//     converted); a nil slice is the empty list, not null
 //   - any map with string keys, map[string]any included → expr.MapValue
-//     (recursively converted)
+//     (recursively converted); a nil map is the empty map, not null
 //   - a non-nil pointer          → the value it points to
 //
-// Returns an error wrapping [ErrUnsupportedParamType] for any other value: a
-// slice or array of a uint8-kind element, []byte and [N]byte included (Cypher
+// Returns an error wrapping [ErrUnsupportedParamType], which names the parameter
+// and the position in it, for any other value: an unsigned integer above
+// math.MaxInt64, a slice or array of a uint8-kind element, []byte and [N]byte included (Cypher
 // has no bytes value), a map whose key type is not a
 // string kind, and a channel, function, struct (other than time.Time),
 // complex number, uintptr or unsafe pointer. Returns an error wrapping
@@ -4585,7 +4593,12 @@ func bindReflect(v any, depth int) (expr.Value, error) {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return expr.IntegerValue(rv.Int()), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return expr.IntegerValue(int64(rv.Uint())), nil // documented wrap, as for the unnamed uint64
+		u := rv.Uint()
+		if u > math.MaxInt64 {
+			// The conversion would store a negative number (rmp #4000).
+			return nil, fmt.Errorf("%w %T: %d is above the largest INTEGER, %d", ErrUnsupportedParamType, v, u, int64(math.MaxInt64))
+		}
+		return expr.IntegerValue(int64(u)), nil
 	case reflect.Float32, reflect.Float64:
 		return expr.FloatValue(rv.Float()), nil
 	default:
@@ -4630,7 +4643,8 @@ func bindReflectElem(rv reflect.Value, depth int) (expr.Value, error) {
 }
 
 // bindNumeric converts Go numeric primitives to expr.Value.
-// Returns (value, true) on match, (nil, false) if v is not a numeric type.
+// Returns (value, true) on match, and (nil, false) if v is not a numeric type or
+// is an unsigned integer above math.MaxInt64, which [bindReflect] refuses.
 func bindNumeric(v any) (expr.Value, bool) {
 	switch t := v.(type) {
 	case int:
@@ -4644,7 +4658,10 @@ func bindNumeric(v any) (expr.Value, bool) {
 	case int64:
 		return expr.IntegerValue(t), true
 	case uint:
-		return expr.IntegerValue(int64(t)), true // intentional truncation documented
+		if uint64(t) > math.MaxInt64 {
+			return nil, false
+		}
+		return expr.IntegerValue(int64(t)), true
 	case uint8:
 		return expr.IntegerValue(int64(t)), true
 	case uint16:
@@ -4652,7 +4669,10 @@ func bindNumeric(v any) (expr.Value, bool) {
 	case uint32:
 		return expr.IntegerValue(int64(t)), true
 	case uint64:
-		return expr.IntegerValue(int64(t)), true // intentional truncation documented
+		if t > math.MaxInt64 {
+			return nil, false
+		}
+		return expr.IntegerValue(int64(t)), true
 	case float32:
 		return expr.FloatValue(float64(t)), true
 	case float64:

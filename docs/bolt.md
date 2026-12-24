@@ -582,6 +582,26 @@ caller that needs the distinction reads it there rather than over Bolt. A Bolt
 client that needs it has no protocol-level route to it and must derive it from
 the statement it sent.
 
+### Values: what is exact and what is refused
+
+Integers, floats, strings and booleans cross the wire bit for bit, NaN and invalid UTF-8 included.
+A value that GoGraph cannot hold is refused, never changed:
+
+| Parameter | Result |
+|---|---|
+| Bytes | `Neo.ClientError.Statement.TypeError`; Cypher has no such value here |
+| Date, LocalDateTime or DateTime outside the years -999,999,999 to 999,999,999 | `TypeError` |
+| time of day, nanosecond or offset (beyond ±18:00) out of range; unknown time zone name | `TypeError` |
+| Duration of `-2^63` seconds with negative nanoseconds | `TypeError` |
+| a map that repeats a key | the last value counts, as the PackStream specification says ("Dictionary") |
+
+A DateTime keeps its zone name when the zone is one of the time zone database, with or without a
+slash (`Europe/Lisbon`, `CET`); any other location is sent as an offset. Under Bolt 4.4 the
+Structure `DateTimeZoneId` (`0x66`) carries no offset, so the two instants of an hour that the zone
+repeats are the same bytes. That is a limit of the protocol (Bolt structure semantics, "Known
+Limitations"); Bolt 5 sends the instant. A stored `lpg.TimeValue` or `lpg.BytesValue`, which Cypher
+cannot read, is sent as null.
+
 ## Auto-commit and explicit transactions
 
 Both read and write queries may run in auto-commit mode (no `BEGIN`/`COMMIT`).

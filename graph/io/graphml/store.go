@@ -9,6 +9,7 @@ import (
 	"io"
 	"strconv"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
@@ -124,6 +125,7 @@ func encodeKeyElem(enc *xml.Encoder, k *keyElem) error {
 type storeSchema struct {
 	keyKinds  map[string]map[lpg.PropertyKind]struct{}
 	names     []string
+	ids       map[keyRef]string // the <key> id of every (name, kind) pair
 	anyLabels bool
 }
 
@@ -159,6 +161,7 @@ func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, er
 		return nil, err
 	}
 	sc.names = sortedNames(sc.keyKinds)
+	sc.ids = assignKeyIDs(sc.names, sc.keyKinds)
 	return sc, nil
 }
 
@@ -234,10 +237,8 @@ func encodeSchemaKeys(enc *xml.Encoder, schema *storeSchema) error {
 		if err := validateXMLText(kn); err != nil {
 			return fmt.Errorf("graphml: property key %q: %w", kn, err)
 		}
-		kinds := sortedKinds(schema.keyKinds[kn])
-		multi := len(kinds) > 1
-		for _, kind := range kinds {
-			if err := encodeKeyElem(enc, &keyElem{ID: graphMLKeyID(kn, kind, multi), For: "node", AttrName: kn, AttrType: graphMLAttrType(kind)}); err != nil {
+		for _, kind := range sortedKinds(schema.keyKinds[kn]) {
+			if err := encodeKeyElem(enc, &keyElem{ID: schema.ids[keyRef{kn, kind}], For: "node", AttrName: kn, AttrType: graphMLAttrType(kind)}); err != nil {
 				return err
 			}
 		}
@@ -283,7 +284,7 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 			if err := validateXMLText(sv); err != nil {
 				return fmt.Errorf("graphml: node %q property %q: %w", name, p.Key, err)
 			}
-			if err := encodeDataElem(enc, graphMLKeyID(p.Key, p.Value.Kind(), len(schema.keyKinds[p.Key]) > 1), sv); err != nil {
+			if err := encodeDataElem(enc, schema.ids[keyRef{p.Key, p.Value.Kind()}], sv); err != nil {
 				return err
 			}
 		}
@@ -417,8 +418,8 @@ func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio
 			for _, d := range n.Data {
 				if d.Key == labelsKeyID {
 					var labels []string
-					if err := json.Unmarshal([]byte(d.Value), &labels); err != nil {
-						return fmt.Errorf("graphml: node %q labels: %w", n.ID, err)
+					if err := jsontext.Unmarshal([]byte(d.Value), &labels); err != nil {
+						return fmt.Errorf("graphml: node %q labels: %w", n.ID, surrogateErr(err))
 					}
 					for _, lbl := range labels {
 						if err := sink.AddLabel(ctx, n.ID, lbl); err != nil {
@@ -428,7 +429,7 @@ func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio
 					continue
 				}
 				decl, ok := keyIndex[d.Key]
-				if !ok || d.Key == weightKey {
+				if !ok || (d.Key == weightKey && decl.For == "edge") {
 					continue
 				}
 				pv, err := deserialisePropertyValue(decl.AttrType, d.Value)

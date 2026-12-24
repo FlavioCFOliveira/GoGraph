@@ -82,6 +82,10 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64])
 	edges := src.Nodes(ctx)
 	defer edges.Close()
 	for edges.Next(ctx) {
+		// Every target and every isolated node is a node of this scan too.
+		if err := checkKey(edges.Key()); err != nil {
+			return flushOnError(bw, err)
+		}
 		srcName := quote(edges.Key())
 		err := src.OutRels(ctx, edges.ID(), func(dst string, weight int64) error {
 			scratch = scratch[:0]

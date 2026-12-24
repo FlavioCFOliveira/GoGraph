@@ -1364,11 +1364,28 @@ res, err := eng.RunAny(ctx,
 whether the query contains a writing clause.
 
 `BindParams` converts native Go types to `expr.Value`. The supported
-conversions are: `nil` (→ `expr.Null`), `bool`, every signed and unsigned
-integer width (`int`, `int8`…`int64`, `uint`…`uint64`; unsigned values are
-truncated to `int64`), `float32`/`float64`, `string`, `[]any` (recursively),
-`map[string]any` (recursively), and any `expr.Value` (passed through
-unchanged). Other types return an error.
+conversions are:
+
+| Go value | Cypher value |
+|---|---|
+| `nil`, a nil pointer | `null` |
+| `bool`, `string` | the same value; a string keeps its bytes, invalid UTF-8 included |
+| every signed and unsigned integer width | INTEGER, the same number; an unsigned value above `math.MaxInt64` is refused |
+| `float32`, `float64` | FLOAT, exact, NaN and the infinities included |
+| `time.Time` | DATETIME: the instant, the offset, and the zone when it is one of the time zone database (`time.Local` and a `time.FixedZone` keep the offset only); the monotonic reading is dropped |
+| `time.Duration` | DURATION of seconds and nanoseconds |
+| any slice or array, any map with string keys | LIST, MAP, recursively; a nil one is empty, not `null` |
+| a pointer; a named type over a scalar | the value it points to; the value of its underlying type |
+| an `expr.Value` | passed through unchanged |
+
+Every other value is refused with an error that matches `cypher.ErrUnsupportedParamType` and names
+the parameter and the position in it (`key "rows": list[1]: …`): bytes, a struct, a map with other
+keys, a channel, a function, a complex number. Nesting beyond 32 levels is refused with
+`cypher.ErrParamNestedTooDeep`.
+
+A write refuses an `expr.DateValue` that is no day of the calendar and an `expr.LocalDateTimeValue`
+whose clock is not in UTC, with `exec.ErrUnsupportedPropertyValue`: no constructor builds them, and the
+store could only keep another value.
 
 A property-vs-parameter equality (`n.prop = $p` or `$p = n.prop`, with `n`
 scanned by a label) is type-checked at plan time only when a property-type

@@ -32,6 +32,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
   (`exists((n)-[:KNOWS]->())`). It compiles to `IS NOT NULL` or to `EXISTS { … }`; any other argument
   is refused at compile time. Before, it passed the analysis and failed when it ran.
   `cypher/ast.ExistsSubquery` gains the field `Call`, set for the pattern form (rmp #3840).
+- `graph/io/dot.ErrInvalidUTF8`: a node key that is not valid UTF-8 (rmp #4000).
 
 - `cypher.EngineOptions.MaxStatementSteps` (default 20,000) and `MaxExpressionDepth` (default 2,000), and
   `cypher.ErrStatementTooComplex`, which the errors of every limit on the size of a statement wrap.
@@ -46,6 +47,23 @@ and the project follows [Semantic Versioning](https://semver.org/).
   to change them, or to `NoTimeout` for the old behaviour (rmp #3989, #3990).
 - `bolt/server.Server.Shutdown` closes the connections that remain when its context ends, or after 30 s;
   it left them open. `Serve` does the same 30 s after its own context ends (rmp #3990).
+- **Breaking:** values that were changed without an error on their way in or out are refused or kept
+  exactly (rmp #4000):
+  - `BindParams` refuses a `uint` or `uint64` above `math.MaxInt64` with `ErrUnsupportedParamType`, which
+    names the parameter and the position; it bound a negative number, which was then stored.
+  - A write refuses an `expr.DateValue` that is no day of the calendar and an `expr.LocalDateTimeValue`
+    whose clock is not in UTC; it stored another day or another time.
+  - A date-time in a zone whose name has no slash (`CET`, `Japan`) keeps the zone in its text, in the
+    store and over Bolt; it kept the offset. A `time.FixedZone` that carries the name of a zone with
+    another offset keeps its offset; it was stored with the zone.
+  - Bolt refuses a Date, LocalDateTime or DateTime parameter outside the openCypher years, and a Duration
+    of -2^63 seconds with negative nanoseconds; they wrapped to other values.
+  - `gograph-import` stores an integer beyond 64 bits, and cells such as `Nan`, `Infinity` and `0x1p4`,
+    as the string they are; it stored floats. It skips a byte order mark instead of adding it to the name
+    of the first column.
+  - The JSON Lines reader refuses a lone surrogate escape (`\ud800`), and GraphML refuses it in labels and
+    lists; it became U+FFFD. Both refuse a list element that is not a pair of strings.
+  - The DOT writers refuse a node key that is not valid UTF-8; its bytes became U+FFFD.
 - **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
   null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
   projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
@@ -177,6 +195,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
 - `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
   descriptor. It now waits and tries again (rmp #3991).
+- GraphML: the writer gave one `<key>` id to a property with several kinds and to another whose name ended
+  in a kind (`a` and `a_long`), and a reader mixed their values; a `weight` key declared `for="all"` gave
+  every edge the weight 0; and a node lost a property `weight` whose key has no `for` (rmp #4000).
+- CSV: a first node key that starts with a byte order mark lost it on import (rmp #4000).
+- A list property of a deleted relationship keeps an element that Cypher cannot read, as null (rmp #4000).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.

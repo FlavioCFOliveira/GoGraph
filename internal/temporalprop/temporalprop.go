@@ -7,38 +7,45 @@
 package temporalprop
 
 import (
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
 // FromExpr returns the stored form of v and true when v is one of the six
-// temporal kinds, and false for any other value.
+// temporal kinds, and false for any other value. It is false too for a value
+// that a constructor of cypher/expr never builds and that the stored form could
+// only change: a [expr.DateValue] that is no day of the calendar (month 13,
+// February 30) and an [expr.LocalDateTimeValue] whose clock is not in UTC
+// (rmp #4000).
 func FromExpr(v expr.Value) (lpg.Temporal, bool) {
 	switch x := v.(type) {
 	case expr.DateValue:
-		return lpg.Temporal{Kind: lpg.TemporalDate, Days: daysOf(x)}, true
+		days, ok := daysOf(x)
+		if !ok {
+			return lpg.Temporal{}, false
+		}
+		return lpg.Temporal{Kind: lpg.TemporalDate, Days: days}, true
 	case expr.LocalTimeValue:
 		return lpg.Temporal{Kind: lpg.TemporalLocalTime, Nanos: x.Nanos}, true
 	case expr.TimeValue:
 		return lpg.Temporal{Kind: lpg.TemporalTime, Nanos: x.Nanos, Offset: x.OffsetSec}, true
 	case expr.LocalDateTimeValue:
+		if _, off := x.T.Zone(); off != 0 {
+			return lpg.Temporal{}, false
+		}
 		return lpg.Temporal{Kind: lpg.TemporalLocalDateTime, Seconds: x.T.Unix(), Nanos: int64(x.T.Nanosecond())}, true
 	case expr.DateTimeValue:
 		_, off := x.T.Zone()
-		zone := x.T.Location().String()
-		if !strings.Contains(zone, "/") {
-			zone = "" // a fixed offset; only an IANA name is kept, as expr renders it
-		}
 		return lpg.Temporal{
 			Kind:    lpg.TemporalDateTime,
 			Seconds: x.T.Unix(),
 			Nanos:   int64(x.T.Nanosecond()),
-			Offset:  int32(off), //nolint:gosec // G115: a zone offset is within ±18h
-			Zone:    zone,
+			Offset:  int32(off),             //nolint:gosec // G115: a zone offset is within ±18h
+			Zone:    calendar.ZoneName(x.T), // "" for a fixed offset, as expr renders it
 		}, true
 	case expr.DurationValue:
 		return lpg.Temporal{Kind: lpg.TemporalDuration, Months: x.Months, Days: x.Days, Seconds: x.Seconds, Nanos: int64(x.Nanos)}, true
@@ -96,17 +103,19 @@ func dateOf(days int64) expr.DateValue {
 	return expr.DateValue{Year: u.Year() + int(cycles)*400, Month: int(u.Month()), Day: u.Day()}
 }
 
-// daysOf returns the day count since 1970-01-01 of d, the inverse of dateOf.
-// Its arithmetic wraps, so it is exact whenever that count fits an int64,
-// which holds for every date dateOf returns.
-func daysOf(d expr.DateValue) int64 {
+// daysOf returns the day count since 1970-01-01 of d, the inverse of dateOf; ok
+// is false when d is no day of the calendar. Its arithmetic wraps, so it is
+// exact whenever that count fits an int64, which holds for every date dateOf
+// returns.
+func daysOf(d expr.DateValue) (days int64, ok bool) {
 	y := int64(d.Year)
 	cycles := y / 400
 	if y%400 < 0 {
 		cycles--
 	}
 	first := time.Date(int(y-cycles*400), time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC)
-	return first.Unix()/86400 + cycles*daysPer400Years
+	ok = int(first.Month()) == d.Month && first.Day() == d.Day
+	return first.Unix()/86400 + cycles*daysPer400Years, ok
 }
 
 // zones memoises time.LoadLocation by IANA name. time.LoadLocation reads the

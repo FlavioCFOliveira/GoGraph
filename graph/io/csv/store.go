@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 	"unsafe"
 
@@ -145,7 +146,8 @@ func (rw *rowWriter) write(srcCell, dstCell string, weight int64) error {
 		weightCell = sanitizeFormulaCell(weightCell)
 	}
 	c := rw.opts.Comment
-	if startsWithRune(srcCell, c) || startsWithRune(dstCell, c) || startsWithRune(weightCell, c) {
+	if startsWithRune(srcCell, c) || startsWithRune(dstCell, c) || startsWithRune(weightCell, c) ||
+		(rw.written == 0 && strings.HasPrefix(srcCell, bom)) {
 		rw.cw.Flush()
 		if err := rw.cw.Error(); err != nil {
 			return err

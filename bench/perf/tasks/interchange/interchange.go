@@ -837,14 +837,15 @@ func Register(reg *perf.Registry) error {
 		pkg   string
 		c     codec
 		extra []string
+		read  []string // more of the read
 	}{
-		{"CSV", "graph/io/csv", codecCSV, nil},
-		{"GraphML", "graph/io/graphml", codecGraphML, []string{"graph/lpg/value"}},
-		{"JSONL", "graph/io/jsonl", codecJSONL, []string{"graph/lpg/value"}},
+		{"CSV", "graph/io/csv", codecCSV, nil, nil},
+		{"GraphML", "graph/io/graphml", codecGraphML, []string{"graph/lpg/value"}, []string{"graph/io/internal/jsontext"}},
+		{"JSONL", "graph/io/jsonl", codecJSONL, []string{"graph/lpg/value"}, []string{"graph/io/internal/jsontext"}},
 	} {
 		errs = append(errs,
 			reg.Register(&perf.TaskType{Name: c.name + "Write", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/kernel", "graph/io/internal/storeio", "graph/codec", "store/record"}, c.extra), New: f.newWrite(c.name+"Write", c.c)}),
-			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/bulk", "graph/io/internal/storeio", "graph/codec"}, c.extra), New: f.newRead(c.name+"Read", c.c)}),
+			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/bulk", "graph/io/internal/storeio", "graph/codec"}, c.extra, c.read), New: f.newRead(c.name+"Read", c.c)}),
 		)
 	}
 	return errors.Join(errs...)

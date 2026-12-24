@@ -61,6 +61,12 @@ type fzNode struct {
 
 func fzLeaf(v any) fzNode { return fzNode{typed: v, boxed: v} }
 
+// fzUnsigned is the leaf v, an unsigned integer of the value u: an INTEGER holds no
+// value above math.MaxInt64 (rmp #4000).
+func fzUnsigned(v any, u uint64) fzNode {
+	return fzNode{typed: v, boxed: v, unsupported: u > math.MaxInt64}
+}
+
 // fzGen draws one parameter tree from c. depth is the generator's own recursion
 // depth, used only to bound it.
 func fzGen(c *fuzzconsume.Consumer, depth int) fzNode {
@@ -250,7 +256,8 @@ func fzLeafOf(c *fuzzconsume.Consumer, k int) fzNode {
 	case 5:
 		switch c.Intn(5) {
 		case 0:
-			return fzLeaf(uint(c.Uint64()))
+			u := uint(c.Uint64())
+			return fzUnsigned(u, uint64(u))
 		case 1:
 			return fzLeaf(c.Byte())
 		case 2:
@@ -258,7 +265,8 @@ func fzLeafOf(c *fuzzconsume.Consumer, k int) fzNode {
 		case 3:
 			return fzLeaf(c.Uint32())
 		default:
-			return fzLeaf(c.Uint64())
+			u := c.Uint64()
+			return fzUnsigned(u, u)
 		}
 	case 6:
 		return fzLeaf(c.Float64())

@@ -52,6 +52,8 @@ The byte cap (`Options.MaxBytes`) draws at most cap+1 bytes from the source; onc
 
 A node key containing a carriage return followed by a line feed (CR LF) is refused: `Write`, `WriteCtx`, `WriteStore` and `WriteStoreCtx` fail with `csv.ErrCRLFInKey`. The reader parses with `encoding/csv`, which removes the CR of every CR LF, inside a quoted field too, and CSV has no escape that could carry it (rmp #3761). A lone CR or LF in a key round-trips. In a file written by another tool, a CR LF inside a quoted field is read as LF.
 
+The readers skip a UTF-8 byte order mark at the start of the input. A first key that itself starts with U+FEFF is therefore written quoted, and round-trips (rmp #4000).
+
 ## GraphML
 
 The reader accepts the conventional shape:
@@ -81,14 +83,21 @@ its own id `p_<name>_<attr.type>` and the shared `attr.name` — and every
 `<data>` references the id matching that value's kind, so each value
 round-trips with its own type rather than failing the import or silently
 degrading (#1791). The reader resolves each `<data>` purely by its key id,
-so this is transparent and back-compatible with single-key files.
+so this is transparent and back-compatible with single-key files. When
+such an id is already the id of another property (`a` of two kinds beside a
+property `a_long`), a `_` is appended until it is free (rmp #4000).
+
+The key named `weight` holds the edge weights when it is declared
+`for="edge"`, `for="all"` or without `for`. In the last two cases a node's
+`<data>` of that key is a property of the node.
 
 ## DOT (Graphviz)
 
 DOT is write-only in v1. The exporter emits a `digraph G` with one
 `<id> -> <id> [label="<w>"]` edge per stored edge, with the weight
 label omitted when zero. Identifiers containing non-alphanumeric
-characters are double-quoted with proper escaping.
+characters are double-quoted with proper escaping. A key that is not valid
+UTF-8 is refused with `dot.ErrInvalidUTF8` (rmp #4000).
 
 ```go
 dot.Write(os.Stdout, g)
@@ -110,7 +119,27 @@ tooling.
 
 JSON text is UTF-8. A node key or string property value (a list element included) that is not valid UTF-8 is refused: every JSON Lines writer fails with `jsonl.ErrInvalidUTF8` instead of writing U+FFFD (rmp #3763), as the GraphML writer refuses it with `graphml.ErrInvalidXMLChar`. Labels and property keys are always valid UTF-8, because the store refuses any other name. Arbitrary bytes belong in a `PropBytes` value, written as base64.
 
-Readers refuse an input line that is not valid UTF-8 with an error wrapping `jsonl.ErrInvalidUTF8` that names the row (rmp #3766), and stop there as for any malformed line. A lone surrogate written as a JSON escape (`\ud800`) is valid UTF-8 text and is still decoded as U+FFFD.
+Readers refuse an input line that is not valid UTF-8 with an error wrapping `jsonl.ErrInvalidUTF8` that names the row (rmp #3766), and stop there as for any malformed line. A lone surrogate written as a JSON escape (`\ud800`) names no character and is refused with the same error, in the text of a list value too; `encoding/json` alone reads it as U+FFFD (rmp #4000). The JSON text of lists and labels inside GraphML follows the same rule, with an error wrapping `graphml.ErrInvalidXMLChar`.
+
+## What a format does not carry
+
+The formats exchange node keys, edges with an `int64` weight and, in the
+property-aware GraphML and JSON Lines functions, node labels and node
+properties. The rest is left out without an error:
+
+- **Exports** leave out relationship types and relationship properties; `Write`
+  and `WriteStore`, CSV and DOT leave out labels and node properties too.
+- **CSV import** reads the first three columns of a row and ignores the others.
+- **GraphML import** ignores the `<data>` of an edge other than its weight, a
+  `<data>` whose key has no `<key>` before the `<graph>`, the `<default>` of a
+  key, and every `<graph>` after the first. An unknown `attr.type` is read as a
+  string.
+- **JSON Lines import** ignores fields it does not know.
+
+A number in text is read as the nearest `float64`. The three spellings of a
+non-finite float stand for one NaN and two infinities, so the payload bits of a
+NaN are not kept. A `PropTime` value is an instant: the store returns it in UTC,
+so its original zone reaches no export.
 
 ## Node labels
 

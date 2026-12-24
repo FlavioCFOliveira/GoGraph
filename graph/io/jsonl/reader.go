@@ -15,7 +15,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -118,7 +118,8 @@ type Record struct {
 // A line that is not valid UTF-8 is refused with [ErrInvalidUTF8] before it
 // is decoded: [encoding/json] replaces each invalid byte inside a string with
 // U+FFFD, which would alter an imported key or value silently (rmp #3766);
-// outside a string the line is not JSON anyway. [utf8.Valid] reads the
+// outside a string the line is not JSON anyway. A lone surrogate escape
+// ("\ud800") would become U+FFFD too and is refused alike (rmp #4000). [utf8.Valid] reads the
 // scanner's buffer in place, so the line is not copied.
 //
 // When the byte cap trips or the source fails mid-line the scanner delivers the
@@ -130,7 +131,7 @@ func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
 	var err error
 	if !utf8.Valid(line) {
 		err = fmt.Errorf("jsonl row %d: %w", row, ErrInvalidUTF8)
-	} else if uerr := json.Unmarshal(line, rec); uerr != nil {
+	} else if uerr := unmarshal(line, rec); uerr != nil {
 		err = fmt.Errorf("jsonl row %d: %w", row, uerr)
 	}
 	if err != nil {
@@ -140,6 +141,18 @@ func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
 		case scErr != nil:
 			return fmt.Errorf("jsonl: read: %w (%w)", scErr, err)
 		}
+	}
+	return err
+}
+
+// unmarshal is [json.Unmarshal], but a lone surrogate escape is an error wrapping
+// [ErrInvalidUTF8].
+func unmarshal(data []byte, v any) error { return surrogateErr(jsontext.Unmarshal(data, v)) }
+
+// surrogateErr makes an error for a lone surrogate match [ErrInvalidUTF8].
+func surrogateErr(err error) error {
+	if errors.Is(err, jsontext.ErrLoneSurrogate) {
+		return fmt.Errorf("%w: %w", ErrInvalidUTF8, err)
 	}
 	return err
 }
@@ -453,9 +466,9 @@ func decodePropertyValueDepth(kind, value string, depth int) (lpg.PropertyValue,
 			return lpg.PropertyValue{}, ErrListTooDeep
 		}
 		// The value is a JSON array of [kindString, encodedValueString] pairs.
-		var pairs [][2]string
-		if err := json.Unmarshal([]byte(value), &pairs); err != nil {
-			return lpg.PropertyValue{}, fmt.Errorf("list: %w", err)
+		pairs, err := jsontext.UnmarshalPairs([]byte(value))
+		if err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("list: %w", surrogateErr(err))
 		}
 		elems := make([]lpg.PropertyValue, len(pairs))
 		for i, p := range pairs {

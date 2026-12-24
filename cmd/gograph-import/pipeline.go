@@ -116,7 +116,12 @@ func openCSV(path string) (*csvFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", path, err)
 	}
-	r := csv.NewReader(bufio.NewReaderSize(f, runBufBytes))
+	br := bufio.NewReaderSize(f, runBufBytes)
+	// A byte order mark is no part of the first column's name.
+	if bom, _ := br.Peek(3); string(bom) == "\xEF\xBB\xBF" {
+		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
+	}
+	r := csv.NewReader(br)
 	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
 	header, err := r.Read()
 	if err != nil {

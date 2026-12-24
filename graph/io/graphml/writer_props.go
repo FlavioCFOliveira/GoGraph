@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -268,9 +269,9 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 		return lpg.PointValue(p), nil
 	case "list":
 		// The value is a JSON array of [attrTypeString, encodedValueString] pairs.
-		var pairs [][2]string
-		if err := json.Unmarshal([]byte(s), &pairs); err != nil {
-			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %q: %w", s, err)
+		pairs, err := jsontext.UnmarshalPairs([]byte(s))
+		if err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %q: %w", s, surrogateErr(err))
 		}
 		elems := make([]lpg.PropertyValue, len(pairs))
 		for i, p := range pairs {
@@ -285,6 +286,15 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 		// "string" or any unknown type — treat as plain string.
 		return lpg.StringValue(s), nil
 	}
+}
+
+// surrogateErr makes an error for a lone surrogate escape in the JSON text of a
+// list or of the labels match [ErrInvalidXMLChar]: a surrogate is no XML character.
+func surrogateErr(err error) error {
+	if errors.Is(err, jsontext.ErrLoneSurrogate) {
+		return fmt.Errorf("%w: %w", ErrInvalidXMLChar, err)
+	}
+	return err
 }
 
 // WriteWithProps writes a GraphML document to w for the LPG g.
@@ -341,21 +351,50 @@ func encodeDataElem(enc *xml.Encoder, key, value string) error {
 
 // labelsKeyID is the reserved <key id> carrying a node's labels (#1793). Like
 // the "w" weight key it has no "p_" prefix, so it never collides with a
-// property key (which graphMLKeyID always prefixes with "p_").
+// property key (which assignKeyIDs always prefixes with "p_").
 const labelsKeyID = "labels"
 
-// graphMLKeyID returns the <key id="..."> for property (name, kind). We prefix
-// with "p_" to avoid collision with the reserved "w" edge-weight key. A name
-// observed with a single kind keeps the legacy "p_<name>" id so homogeneous
-// exports are byte-identical; a name observed with multiple kinds gets a
-// per-kind id "p_<name>_<attrType>" so each value round-trips with its own
-// type (#1791). attr.type values are drawn from a fixed underscore-free
-// vocabulary, so distinct (name, kind) pairs always yield distinct ids.
-func graphMLKeyID(name string, kind lpg.PropertyKind, multiKind bool) string {
-	if multiKind {
-		return "p_" + name + "_" + graphMLAttrType(kind)
+// keyRef names one <key> declaration of the writer: a property name with a kind.
+type keyRef struct {
+	name string
+	kind lpg.PropertyKind
+}
+
+// assignKeyIDs returns the <key id="..."> of every (property name, kind) pair. The
+// "p_" prefix keeps them apart from the reserved "w" and "labels" keys. A name with a
+// single kind keeps the legacy id "p_<name>", so homogeneous exports are
+// byte-identical; a name with several kinds gets one id per kind,
+// "p_<name>_<attrType>", so each value round-trips with its own type (#1791).
+//
+// The second form can spell the first one of another name: a property "a" of kinds
+// long and string, and a property "a_long". A "_" is then appended until the id is
+// free; with one id for both, a reader took the values of one property for the other
+// (rmp #4000).
+func assignKeyIDs(names []string, kinds map[string]map[lpg.PropertyKind]struct{}) map[keyRef]string {
+	ids := make(map[keyRef]string, len(names))
+	used := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			for kind := range kinds[name] {
+				ids[keyRef{name, kind}] = "p_" + name
+			}
+			used["p_"+name] = struct{}{}
+		}
 	}
-	return "p_" + name
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			continue
+		}
+		for _, kind := range sortedKinds(kinds[name]) {
+			id := "p_" + name + "_" + graphMLAttrType(kind)
+			for _, taken := used[id]; taken; _, taken = used[id] {
+				id += "_"
+			}
+			used[id] = struct{}{}
+			ids[keyRef{name, kind}] = id
+		}
+	}
+	return ids
 }
 
 // sortedNames returns the map keys in a stable lexicographic order so the
@@ -491,8 +530,8 @@ func readWithProps(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph
 				// works even if a writer ever omits the <key> declaration.
 				if d.Key == labelsKeyID {
 					var labels []string
-					if err := json.Unmarshal([]byte(d.Value), &labels); err != nil {
-						return fmt.Errorf("graphml: node %q labels: %w", n.ID, err)
+					if err := jsontext.Unmarshal([]byte(d.Value), &labels); err != nil {
+						return fmt.Errorf("graphml: node %q labels: %w", n.ID, surrogateErr(err))
 					}
 					for _, lbl := range labels {
 						if err := g.SetNodeLabel(n.ID, lbl); err != nil {
@@ -505,8 +544,9 @@ func readWithProps(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph
 				if !ok {
 					continue
 				}
-				// Skip the edge-weight key if it appears on a node.
-				if d.Key == weightKey {
+				// Skip the edge-weight key if it appears on a node, unless it is
+				// declared for nodes too: it is then a property of the node.
+				if d.Key == weightKey && decl.For == "edge" {
 					continue
 				}
 				pv, err := deserialisePropertyValue(decl.AttrType, d.Value)

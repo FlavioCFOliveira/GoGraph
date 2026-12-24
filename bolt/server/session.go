@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
@@ -16,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -2715,15 +2715,20 @@ func exprValueToPackstream(v expr.Value, boltMajor uint8) packstream.Value {
 // the negotiated Bolt version expects. Bolt v5.0+ uses the UTC convention (the
 // epoch second is the true UTC instant); Bolt v4.4 uses the legacy convention
 // (the seconds field is the wall-clock instant expressed as if UTC). A zone
-// carrying an IANA name (detected the same way as [expr.DateTimeValue.String],
-// i.e. the location name contains "/") is encoded as a named-zone Struct; any
-// other zone (UTC or fixed offset) is encoded as an offset Struct (task #1434).
+// carrying an IANA name ([calendar.ZoneName], the rule of
+// [expr.DateTimeValue.String] and of the store) is encoded as a named-zone
+// Struct; any other zone (UTC or fixed offset) is encoded as an offset Struct
+// (task #1434).
+//
+// The legacy named-zone Struct carries no offset, so it cannot tell the two
+// instants of an hour that the zone repeats apart. That is a limit of the
+// protocol (Bolt structure semantics, "Known Limitations"), which v5 lifts.
 func dateTimeToPackstream(x expr.DateTimeValue, boltMajor uint8) packstream.Value {
 	utcEpochSec := x.T.Unix()
 	nano := int64(x.T.Nanosecond())
 	_, offsetSec := x.T.Zone()
-	locName := x.T.Location().String()
-	named := strings.Contains(locName, "/")
+	locName := calendar.ZoneName(x.T)
+	named := locName != ""
 
 	if boltMajor >= 5 {
 		// UTC mode: the seconds field is the true UTC epoch second.

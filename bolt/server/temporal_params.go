@@ -22,6 +22,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
@@ -152,7 +153,7 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		return pointFromStruct(s)
 	case tagDate:
 		day, ok := int64Fields(f, 1)
-		if !ok || day[0] > math.MaxInt64/86400 || day[0] < math.MinInt64/86400 {
+		if !ok || !yearInRange(lpg.Temporal{Kind: lpg.TemporalDate, Days: day[0]}) {
 			return nil, false
 		}
 		t := time.Unix(day[0]*86400, 0).UTC()
@@ -171,13 +172,18 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		return expr.TimeValue{Nanos: n[0], OffsetSec: int32(n[1])}, true //nolint:gosec // G115: bounded to ±18h above
 	case tagLocalDateTime:
 		n, ok := int64Fields(f, 2)
-		if !ok || !validNano(n[1]) {
+		if !ok || !validNano(n[1]) || !yearInRange(lpg.Temporal{Kind: lpg.TemporalLocalDateTime, Seconds: n[0]}) {
 			return nil, false
 		}
 		return expr.LocalDateTimeValue{T: time.Unix(n[0], n[1]).UTC()}, true
 	case tagDateTimeUTC, tagDateTimeLegacy:
 		n, ok := int64Fields(f, 3)
 		if !ok || !validNano(n[1]) || n[2] < -maxOffsetSec || n[2] > maxOffsetSec {
+			return nil, false
+		}
+		// The offset moves the clock by less than a day: a value this close to
+		// the limits is judged again where it is stored.
+		if !yearInRange(lpg.Temporal{Kind: lpg.TemporalLocalDateTime, Seconds: n[0]}) {
 			return nil, false
 		}
 		utc := n[0]
@@ -192,7 +198,8 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		}
 		n, ok := int64Fields(f[:2], 2)
 		zone, isStr := f[2].(string)
-		if !ok || !isStr || zone == "" || !validNano(n[1]) {
+		if !ok || !isStr || zone == "" || !validNano(n[1]) ||
+			!yearInRange(lpg.Temporal{Kind: lpg.TemporalLocalDateTime, Seconds: n[0]}) {
 			return nil, false
 		}
 		loc, err := calendar.NamedZone(zone)
@@ -207,7 +214,9 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		return expr.NewDateTime(w.Year(), int(w.Month()), w.Day(), w.Hour(), w.Minute(), w.Second(), w.Nanosecond(), loc), true
 	case tagDuration:
 		n, ok := int64Fields(f, 4)
-		if !ok || n[3] <= -1_000_000_000 || n[3] >= 1_000_000_000 {
+		// NewDuration borrows a second for negative nanoseconds, which the
+		// smallest int64 does not have.
+		if !ok || n[3] <= -1_000_000_000 || n[3] >= 1_000_000_000 || (n[3] < 0 && n[2] == math.MinInt64) {
 			return nil, false
 		}
 		return expr.NewDuration(n[0], n[1], n[2], int32(n[3])), true //nolint:gosec // G115: bounded to ±1e9 above
@@ -232,6 +241,11 @@ func int64Fields(f []packstream.Value, n int) ([4]int64, bool) {
 	}
 	return out, true
 }
+
+// yearInRange reports whether t lies in the years of the openCypher temporal types,
+// -999,999,999 to 999,999,999. Farther out [time.Time] wraps, and the value would
+// come back as another one.
+func yearInRange(t lpg.Temporal) bool { return t.YearInRange() }
 
 // validNano reports whether n is a nanosecond-of-second.
 func validNano(n int64) bool { return n >= 0 && n < 1_000_000_000 }

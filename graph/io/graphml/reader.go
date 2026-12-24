@@ -447,7 +447,7 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjli
 
 func findWeightKey(keys []keyDecl) string {
 	for _, k := range keys {
-		if k.AttrName == "weight" && (k.For == "edge" || k.For == "") {
+		if k.AttrName == "weight" && (k.For == "edge" || k.For == "all" || k.For == "") {
 			return k.ID
 		}
 	}

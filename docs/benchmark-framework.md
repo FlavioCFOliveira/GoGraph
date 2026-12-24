@@ -708,7 +708,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `GenerationAcquire` | acquire | wait: bool = false | graph/generation |
 | `GenerationOpen` | csr (fixture build) |  | graph/csr, graph/generation |
 | `GenerationPublish` | publish | count: int = 0, interval: duration = 100us | graph/generation |
-| `GraphMLRead` | record |  | graph/io/graphml, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value |
+| `GraphMLRead` | record |  | graph/io/graphml, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value, graph/io/internal/jsontext |
 | `GraphMLWrite` | record |  | graph/io/graphml, store/kernel, graph/io/internal/storeio, graph/codec, store/record, graph/lpg/value |
 | `GraphalyticsCheck` | node | algorithm: string (required), graph: string (required) | search, search/centrality, search/community, graph/csr |
 | `GraphalyticsGraph` | arc (fixture build) | dataset: string (required), name: string | internal/shapegen, graph/csr |
@@ -722,7 +722,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `IndexVerify` | check |  | store/index, store/btree, graph/lpg/paged, store/kernel |
 | `IndexedWrite` | write | indexes: bool = true | graph/lpg/paged, store/index |
 | `InterchangeOpen` | record (fixture build) | degree: int = 4 | bench/perf/fixture, store/bulk, graph/io/csv, graph/io/graphml, graph/io/jsonl |
-| `JSONLRead` | record |  | graph/io/jsonl, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value |
+| `JSONLRead` | record |  | graph/io/jsonl, store/bulk, graph/io/internal/storeio, graph/codec, graph/lpg/value, graph/io/internal/jsontext |
 | `JSONLWrite` | record |  | graph/io/jsonl, store/kernel, graph/io/internal/storeio, graph/codec, store/record, graph/lpg/value |
 | `KCore` | node | graph: string = simple | search, graph/csr |
 | `Katz` | node | tolerance: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |

@@ -6,7 +6,7 @@
 // temporal functions (package cypher/funcs). It builds no Cypher value and
 // knows no Cypher error.
 //
-// Every function is pure, except [Zone] and [NamedZone], which read the time
+// Every function is pure, except [Zone], [NamedZone] and [ZoneName], which read the time
 // zone database, and is safe for concurrent use.
 package calendar
 
@@ -223,6 +223,39 @@ func NamedZone(name string) (*time.Location, error) {
 		return nil, fmt.Errorf("time zone %q: %w", known, err)
 	}
 	return loc, nil
+}
+
+// ZoneName returns the name of the zone of t in the time zone database, and "" when t is
+// in UTC, in [time.Local] or at a fixed offset. It is the one rule by which a date-time
+// has a named zone: its text, its stored form and its Bolt form all follow it, so none
+// of them loses a zone that another keeps.
+//
+// A name with "/" is a zone, known to this program or not. A name without one (CET,
+// Japan) is a zone when it is known and its offset changes over time; a [time.FixedZone]
+// may carry any name, also one of a zone whose offset is another, and is then an offset.
+func ZoneName(t time.Time) string {
+	name := t.Location().String()
+	switch name {
+	case "", "UTC", "Local":
+		return ""
+	}
+	start, end := t.ZoneBounds()
+	fixed := start.IsZero() && end.IsZero()
+	if !strings.Contains(name, "/") {
+		if fixed || zoneNames()[strings.ToLower(name)] != name {
+			return ""
+		}
+		return name
+	}
+	if fixed && !strings.HasPrefix(name, "Etc/") {
+		if loc, err := NamedZone(name); err == nil {
+			_, have := t.Zone()
+			if _, want := t.In(loc).Zone(); have != want {
+				return ""
+			}
+		}
+	}
+	return name
 }
 
 // Zone returns the time zone that the "timezone" component s names: an offset ±HH:MM or
