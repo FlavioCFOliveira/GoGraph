@@ -369,6 +369,10 @@ deprecated before.
 
 ### Fixed
 
+- A traversal of a node with many relationships could return none of them, without an error, when the page cache
+  reused one page at the moment it was read. `RemoveEdge` could then do nothing in silence, and a delete could be
+  refused with "node still has relationships" or a false corruption error. Stored data were not affected
+  (rmp #4015).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now

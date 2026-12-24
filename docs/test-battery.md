@@ -326,6 +326,7 @@ The breakpoints compiled into production packages:
 |---|---|
 | `store/checkpoint` | `checkpoint.paged.flushed`, `.synced`, `.recorded`, `.marked` |
 | `store/wal` | `checkpoint.control-tmp-pre-rename`, `checkpoint.control-renamed-pre-dirfsync`, `checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync`, `wal.control.tmp-written-pre-rename`, `wal.control.renamed-pre-dirfsync`, `wal.segment.spare-created-pre-dirfsync`, `wal.rollover.old-flushed-pre-fsync`, `wal.rollover.switched-pre-first-frame`, `wal.sync.pre-datasync`; for logs of the former engine: `checkpoint.legacy-stub-renamed-pre-dirfsync`, `wal.appendrun.frame-emitted`, `wal.control-v2.tmp-pre-rename`, `wal.control-v2.renamed-pre-dirfsync`, `wal.migrate.control-written-pre-seal`, `wal.migrate.sealed-pre-first-v2-frame` |
+| `store/btree` | `btree.root-layer.meta-opened` (for tests with `gograph_testpoint`) |
 | `store/undo` | `undo.rollback.clr-logged`, `undo.purge.record-purged`, `undo.purge.advance-logged` |
 | `store/bulk` | `bulk.build.nodes`, `.relationships`, `.adjacency`, `.indexes`, `.published` |
 | `store/snapshot` | `snapshot.publish.archived-pre-rename`, `snapshot.publish.renamed-pre-dirfsync` |

@@ -66,6 +66,10 @@
 //   - checkpoint.paged.recorded
 //   - checkpoint.paged.synced
 //
+// store/btree:
+//
+//   - btree.root-layer.meta-opened
+//
 // store/undo:
 //
 //   - undo.purge.advance-logged

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -186,6 +187,10 @@ func (e *env) releasePath(p *path) {
 // errEmpty is the internal signal of a descent into a tree with no root page.
 var errEmpty = errors.New("btree: empty tree")
 
+// testPointMetaOpened is the test point between the opening of the meta page and the
+// load of the root layer's root page number (rmp #4015).
+const testPointMetaOpened = "btree.root-layer.meta-opened"
+
 // openRoot opens the page holding t's root page number and returns it with
 // the root page number (0: empty tree).
 func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *waitFrame) error {
@@ -220,6 +225,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 		if err != nil {
 			return err
 		}
+		crashpoint.Breakpoint(testPointMetaOpened) // the frame may change from here on
 		p.holder, p.holderAt = h, metaRootWord()
 		root := h.load(p.holderAt)
 		if root != 0 && !e.checkPage(root) {
@@ -274,7 +280,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 // root is S-latched before its parent is released. On success the path's
 // deepest step is open (optimistic or S) and every ancestor has been validated
 // or released. A tree lower than toLevel stops at its root. errEmpty reports a
-// tree without root (the holder is open).
+// tree without root; the holder is open and was valid when it said so.
 //
 // In shared mode the root holder is released before the root is latched:
 // structure modifications latch the root before its holder (format §15.1,
@@ -291,6 +297,13 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 		return err
 	}
 	if p.root == 0 {
+		// The frame may hold another page by now: a 0 read from it says nothing. A
+		// caller that took it for an empty tree returned no entries, and no error
+		// (rmp #4015).
+		if !e.valid(&p.holder) {
+			*failed = p.holder.waitFrame()
+			return errRestart
+		}
 		return errEmpty
 	}
 	page, parent, expect := p.root, &p.holder, -1
