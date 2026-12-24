@@ -2774,11 +2774,13 @@ func (e *Engine) buildReadPhysicalNotes(
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
 	// value, which is what the rendering paths pass and what a writer needs.
-	rv := e.g.ReadAt(snap)
+	var sc readBuildScaffold // see below
+	sc.view = *e.g.ReadAt(snap)
+	rv := &sc.view
 	if life != nil {
 		life.pv = pagedOf(rv)
 	}
-	queryReg = pagedStatementRegistry(queryReg, rv)
+	queryReg = sc.stmtReg.bind(queryReg, rv)
 	// ONE heap object for the per-execution build objects (rmp #2693): the
 	// walker, the label resolver and the build options, which have exactly the
 	// same lifetime and are mutually reachable. The subquery evaluator (EXISTS { … }
@@ -2788,7 +2790,6 @@ func (e *Engine) buildReadPhysicalNotes(
 	// built on first use, so a statement that holds neither does not pay for them
 	// (rmp #3100). See [readBuildScaffold] for why that is safe and why it is not
 	// pooled.
-	var sc readBuildScaffold
 	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, queryReg)
 	// Hand the evaluators this query's parameters, so an inner plan is compiled
 	// in a scope that can resolve them and an inline property map can match a
@@ -15479,20 +15480,10 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 						return
 					}
 				}
-				// A bare variable tested for null (rmp #3335; `WHERE d IS NOT
-				// NULL` over a CASE result carried as an id) reads no state of
-				// the entity: a plain node's raw cell is null exactly when the
-				// materialised node is. Recorded like a pattern predicate's
-				// identity read, so it binds the raw cell when nothing else in
-				// the expression needs the node.
-				if rv, ok := v.Operand.(*ast.Variable); ok {
-					get(rv.Name)
-					if subqIdentity == nil {
-						subqIdentity = map[string]bool{}
-					}
-					if _, seen := subqIdentity[rv.Name]; !seen {
-						subqIdentity[rv.Name] = false
-					}
+				if subqIdentity == nil {
+					subqIdentity = map[string]bool{}
+				}
+				if recordNullTest(v.Operand, subqIdentity, get, walk) {
 					return
 				}
 			}
@@ -15583,6 +15574,43 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 		u.internPresenceMaps()
 	}
 	return uses, bailout
+}
+
+// recordNullTest records, for [analyseNodeScalarUse], the use of an operand of IS
+// [NOT] NULL, and reports false for an operand the ordinary walk must classify.
+//
+// A bare variable tested for null (rmp #3335; `WHERE d IS NOT NULL` over a CASE
+// result carried as an id) reads no state of the entity: a plain node's raw cell
+// is null exactly when the materialised node is. It is recorded like a pattern
+// predicate's identity read, so it binds the raw cell when nothing else in the
+// expression needs the node.
+//
+// The same holds for a bare variable a CASE returns to the test (rmp #3571): a
+// filter pushed below `WITH CASE WHEN v.k = 1 THEN v END AS d` tests the CASE
+// itself, and only for null.
+func recordNullTest(operand ast.Expression, identity map[string]bool, get func(string) *nodeScalarUse, walk func(ast.Expression)) bool {
+	switch x := operand.(type) {
+	case *ast.Variable:
+		get(x.Name)
+		if _, seen := identity[x.Name]; !seen {
+			identity[x.Name] = false
+		}
+		return true
+	case *ast.CaseExpression:
+		result := func(r ast.Expression) {
+			if !recordNullTest(r, identity, get, walk) {
+				walk(r)
+			}
+		}
+		walk(x.Subject)
+		for _, alt := range x.Alternatives {
+			walk(alt.Condition)
+			result(alt.Consequent)
+		}
+		result(x.ElseExpr)
+		return true
+	}
+	return false
 }
 
 // resolveDeferredUses settles, after [analyseNodeScalarUse]'s walk, the uses the

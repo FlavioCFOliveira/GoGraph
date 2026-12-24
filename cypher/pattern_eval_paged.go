@@ -88,41 +88,54 @@ func (pe *patternEvaluator) pagedNodePatternOK(np *ast.NodePattern, props *nodeP
 	return ok
 }
 
+// labelTokenRoom is the room of the stack buffers the callers of
+// [pagedLabelTokens] pass: a node pattern rarely names more labels.
+const labelTokenRoom = 4
+
+// pagedLabelTokens appends to dst the token of every label of names. known is
+// false when a label was never created, which no node carries.
+func pagedLabelTokens(ctx context.Context, ps exec.PagedSource, names []string, dst []uint32) (toks []uint32, known bool, err error) {
+	ts := ps.PagedTokens()
+	for _, name := range names {
+		tok, ok, err := ts.Lookup(ctx, record.TokenLabel, name)
+		if err != nil {
+			return dst, false, fmt.Errorf("cypher: resolve label %q: %w", name, err)
+		}
+		if !ok {
+			return dst, false, nil
+		}
+		dst = append(dst, tok)
+	}
+	return dst, true, nil
+}
+
 // pagedNodeMatches reports whether node id exists at ps's snapshot, carries
 // every label of labels and holds every property of props with an equal
 // value. A label or property key that was never created is carried by no
 // node.
 func pagedNodeMatches(ctx context.Context, ps exec.PagedSource, id uint64, labels []string, props *nodePropValues) (bool, error) {
+	var buf [labelTokenRoom]uint32
+	toks, known, err := pagedLabelTokens(ctx, ps, labels, buf[:0])
+	if err != nil || !known {
+		return false, err
+	}
+	return pagedNodeHolds(ctx, ps, id, toks, props)
+}
+
+// pagedNodeHolds is [pagedNodeMatches] for labels resolved to their tokens
+// ([pagedLabelTokens]), so a caller testing many nodes resolves the names once.
+func pagedNodeHolds(ctx context.Context, ps exec.PagedSource, id uint64, labels []uint32, props *nodePropValues) (bool, error) {
 	k := ps.PagedKernel()
 	nc := k.NodeCursor()
 	defer nc.Close()
-	exists, err := nc.Single(ctx, ps.PagedSnapshot(), id)
-	if err != nil {
-		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-	}
-	if !exists {
-		return false, nil
-	}
-	ts := ps.PagedTokens()
-	for _, name := range labels {
-		tok, ok, lerr := ts.Lookup(ctx, record.TokenLabel, name)
-		if lerr != nil {
-			return false, fmt.Errorf("cypher: resolve label %q: %w", name, lerr)
-		}
-		if !ok {
-			return false, nil
-		}
-		has, herr := nc.HasLabel(tok)
-		if herr != nil {
-			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, herr)
-		}
-		if !has {
-			return false, nil
-		}
+	ok, err := pagedNodeHasLabels(ctx, nc, ps.PagedSnapshot(), id, labels)
+	if err != nil || !ok {
+		return false, err
 	}
 	if props == nil {
 		return true, nil
 	}
+	ts := ps.PagedTokens()
 	pc := k.PropertyCursor()
 	defer pc.Close()
 	if err := nc.Properties(pc); err != nil {
@@ -200,10 +213,15 @@ func (pe *patternEvaluator) pagedForEachStart(ctx context.Context, startNode *as
 // self-loop once; an incoming hop includes the node's self-loops.
 //
 // The candidates are collected before the caller recurses, so no cursor is
-// held across a nested traversal.
+// held across a nested traversal. They are the top of the evaluator's hopBuf
+// stack: the caller notes len(pe.hopBuf) before the call and gives it to
+// [patternEvaluator.releaseHops] when it has read them, on every return. Until
+// then a nested hop pushes above them — in the same array or, when it grows, in
+// a new one — so the returned slice never changes.
 func (pe *patternEvaluator) pagedFixedCandidates(ctx context.Context, cur graph.NodeID, s step, dir ast.RelDirection, into bool, nbr graph.NodeID) ([]candidateHop, error) {
 	ps := pe.paged
-	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel, typeBuf[:0])
 	if err != nil || !fillable {
 		return nil, err
 	}
@@ -215,7 +233,7 @@ func (pe *patternEvaluator) pagedFixedCandidates(ctx context.Context, cur graph.
 	} else {
 		tc.Init(ctx, snap, uint64(cur), pagedHopDirection(dir), types)
 	}
-	var out []candidateHop
+	base := len(pe.hopBuf)
 	for tc.Next() {
 		pe.relTypeChecks++
 		rel := tc.RelID()
@@ -228,7 +246,7 @@ func (pe *patternEvaluator) pagedFixedCandidates(ctx context.Context, cur graph.
 				continue
 			}
 		}
-		out = append(out, candidateHop{
+		pe.hopBuf = append(pe.hopBuf, candidateHop{
 			srcID:   graph.NodeID(tc.Source()),
 			dstID:   graph.NodeID(tc.Target()),
 			handle:  rel,
@@ -239,8 +257,11 @@ func (pe *patternEvaluator) pagedFixedCandidates(ctx context.Context, cur graph.
 	if err := tc.Err(); err != nil {
 		return nil, fmt.Errorf("cypher: paged traversal of node %d: %w", cur, err)
 	}
-	return out, nil
+	return pe.hopBuf[base:], nil
 }
+
+// releaseHops pops the candidates pushed on hopBuf since its length was base.
+func (pe *patternEvaluator) releaseHops(base int) { pe.hopBuf = pe.hopBuf[:base] }
 
 // pagedMatchHop is [patternEvaluator.matchUnboundHop] on the paged engine: it
 // tries every relationship the fixed hop s may cross from srcID and recurses
@@ -253,6 +274,22 @@ func (pe *patternEvaluator) pagedMatchHop(ctx context.Context, srcID graph.NodeI
 	if endBound && !endOK {
 		return false, nil
 	}
+	// The end node's labels are resolved once for all its candidates (rmp #3535).
+	// A label never created is carried by no node, so nothing is read then.
+	var endLabels []uint32
+	var labelBuf [labelTokenRoom]uint32
+	checkEnd := s.node != nil && (len(s.node.Labels) > 0 || s.nodeProps != nil)
+	if checkEnd {
+		toks, known, err := pagedLabelTokens(context.Background(), pe.paged, s.node.Labels, labelBuf[:0])
+		if err != nil {
+			pe.paged.PagedReadFailed(err)
+		}
+		if !known {
+			return false, nil
+		}
+		endLabels = toks
+	}
+	defer pe.releaseHops(len(pe.hopBuf))
 	cands, err := pe.pagedFixedCandidates(ctx, srcID, s, hopDirection(s.rel), endBound, endID)
 	if err != nil {
 		return false, err
@@ -266,8 +303,14 @@ func (pe *patternEvaluator) pagedMatchHop(ctx context.Context, srcID graph.NodeI
 			continue
 		}
 		dst := c.traversalDst()
-		if !pe.endNodePatternOK(s, dst) {
-			continue
+		if checkEnd {
+			ok, err := pagedNodeHolds(context.Background(), pe.paged, uint64(dst), endLabels, s.nodeProps)
+			if err != nil {
+				pe.paged.PagedReadFailed(err)
+			}
+			if !ok {
+				continue
+			}
 		}
 		found, merr := pe.matchSteps(ctx, dst, remaining, row, pushRel(used, inst))
 		if merr != nil || found {
@@ -397,7 +440,8 @@ func (pe *patternEvaluator) pagedBoundRel(c candidateHop, id uint64, start, end 
 // start → end, carries one of the hop's types and satisfies its property map.
 func (pe *patternEvaluator) pagedRelFillsHop(ctx context.Context, id uint64, start, end graph.NodeID, s step) (bool, error) {
 	ps := pe.paged
-	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel, typeBuf[:0])
 	if err != nil || !fillable {
 		return false, err
 	}

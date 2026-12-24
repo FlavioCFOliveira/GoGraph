@@ -219,6 +219,7 @@ type tokenKindState struct {
 // tokenBuf is the per-call scratch of a lookup: a value copy.
 type tokenBuf struct {
 	val []byte
+	key []byte
 }
 
 // NewTokenStore returns the token store over cfg. It opens (creating them on
@@ -531,7 +532,8 @@ func (s *TokenStore) lookupTree(ctx context.Context, kind TokenKind, name string
 	}
 	b := s.buf()
 	defer s.bufs.Put(b)
-	key, _ := tokenNameKey(nil, kind, name, 0)
+	key, _ := tokenNameKey(b.key[:0], kind, name, 0)
+	b.key = key
 	v, flags, found, err := s.names.Get(ctx, key, b.val[:0])
 	b.val = v[:0]
 	if err != nil || !found {

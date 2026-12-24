@@ -339,7 +339,7 @@ func (c *PropCursor) addFloatRange(lo, hi float64) {
 // addPoint adds the equality range of v's encoding.
 func (c *PropCursor) addPoint(v value.PropertyValue) error {
 	mark := len(c.buf)
-	enc, err := AppendKey(c.buf, v)
+	enc, err := appendKeyVia(c.buf, &c.lk.val, v)
 	if err != nil {
 		return err
 	}
@@ -370,7 +370,7 @@ func (c *PropCursor) addClassRange(lo, hi *Bound) error {
 	var loEnc, hiEnc []byte
 	mark := len(c.buf)
 	if lo != nil {
-		enc, err := AppendKey(c.buf, lo.Value)
+		enc, err := appendKeyVia(c.buf, &c.lk.val, lo.Value)
 		if err != nil {
 			return err
 		}
@@ -379,7 +379,7 @@ func (c *PropCursor) addClassRange(lo, hi *Bound) error {
 	}
 	loEnd := len(c.buf)
 	if hi != nil {
-		enc, err := AppendKey(c.buf, hi.Value)
+		enc, err := appendKeyVia(c.buf, &c.lk.val, hi.Value)
 		if err != nil {
 			return err
 		}

@@ -159,6 +159,7 @@ type Cursor struct {
 	hiBuf [maxKeyBuf]byte
 	last  [maxKeyBuf]byte
 	ctx   context.Context //nolint:containedctx // a cursor is a scoped iteration bound to its caller's context
+	tree  Tree            // the cursor's own copy, which t points to
 	t     *Tree
 	err   error
 	key   []byte
@@ -205,7 +206,10 @@ func (t *Tree) Seek(ctx context.Context, lo, hi []byte) *Cursor {
 	if c == nil {
 		c = new(Cursor)
 	}
-	c.ctx, c.t, c.err, c.key, c.val, c.flags = ctx, t, nil, nil, nil, 0
+	// A copy, so that a caller's sub-tree handle ([Forest.Subtree]) does not
+	// escape: one allocation per seek (rmp #3535). A Tree never changes.
+	c.tree = *t
+	c.ctx, c.t, c.err, c.key, c.val, c.flags = ctx, &c.tree, nil, nil, nil, 0
 	c.state, c.page, c.idx, c.lastN = cursorStart, 0, 0, 0
 	c.f, c.v = pagecache.UnmappedFrame, 0
 	c.lw, c.lazy, c.eager = nil, false, false

@@ -170,6 +170,8 @@ type VisBuffer struct {
 	props []byte
 	slot  [NodeSlotWords]uint64 // the slot copy of [Visibility.NodeExists] and [Visibility.NodeLabels]
 	rslot [RelSlotWords]uint64  // the slot copy of [Visibility.RelType]
+	key   [DenseKeyBytes]byte   // the record key of [Visibility.DenseVersion]
+	walks *walkMemo             // where long chain walks ended; nil until the first one
 }
 
 // nodeBuf returns b's node buffer, allocating it on first use.
@@ -186,6 +188,63 @@ func (b *VisBuffer) relBuf() *RelBuffer {
 		b.rel = new(RelBuffer)
 	}
 	return b.rel
+}
+
+// walkMemo remembers where the chain walks of one [VisBuffer] ended, so that a
+// record many transactions changed after a snapshot is not walked again for every
+// row that reads it (rmp #4003). It holds node and relationship versions only.
+//
+// An entry never becomes stale. It is kept only when the version that replaced
+// the remembered one is committed and invisible to the snapshot: versions are
+// added at the head of a chain and a committed one is never removed from between
+// two others while a reader needs the older, so every later walk at an equal
+// snapshot ends at the same version. A snapshot is equal in every field, its
+// transaction, its write sequence and its reader's horizon slot included.
+//
+// Bounds: a walk shorter than walkMemoMinSteps is not remembered, so a record
+// with few newer versions costs nothing more; one entry per slot, chosen by id,
+// the later walk replacing the earlier one; an image is at most one undo record,
+// under a page.
+//
+// A walkMemo belongs to its VisBuffer and is not safe for concurrent use.
+type walkMemo [walkMemoSlots]walkEnd
+
+const (
+	walkMemoSlots    = 16
+	walkMemoMinSteps = 4
+)
+
+// walkEnd is one remembered walk: the version of record (kind, id) visible at
+// snap. A zero kind marks an unused entry.
+type walkEnd struct {
+	image  []byte // the entry's own copy
+	header Header
+	snap   mvcc.Snapshot
+	id     uint64
+	kind   undo.TargetKind
+}
+
+// recall returns the version a walk of t at s ended at, when b remembers one.
+func (b *VisBuffer) recall(t Target, s mvcc.Snapshot) (Version, bool) {
+	if b.walks == nil || t.Key != nil {
+		return Version{}, false
+	}
+	e := &b.walks[t.ID%walkMemoSlots]
+	if e.kind != t.Kind || e.id != t.ID || e.snap != s {
+		return Version{}, false
+	}
+	return Version{Image: e.image, Header: e.header, Older: true, Exists: true}, true
+}
+
+// remember records that a walk of t at s ended at ver, an older version that
+// exists; it copies the image, which aliases b's undo record.
+func (b *VisBuffer) remember(t Target, s mvcc.Snapshot, ver *Version) {
+	if b.walks == nil {
+		b.walks = new(walkMemo)
+	}
+	e := &b.walks[t.ID%walkMemoSlots]
+	e.image = append(e.image[:0], ver.Image...)
+	e.header, e.snap, e.id, e.kind = ver.Header, s, t.ID, t.Kind
 }
 
 // NodeView is the version of a node visible at a snapshot: its slot and its
@@ -232,7 +291,9 @@ func (v *Visibility) Sees(h Header, s mvcc.Snapshot) (bool, error) {
 // target, key and cid — and every predecessor against the chain order; a
 // mismatch returns an error wrapping [ErrCorrupt] (the undo store fail-stops
 // on its own checks). Resolve waits only on latches and page I/O, honouring
-// ctx; it allocates nothing on the hot path.
+// ctx; it allocates nothing on the hot path. The end of a long walk is
+// remembered in b, and a later walk of the same record at an equal snapshot ends
+// there without reading the chain again ([walkMemo]).
 //
 // A reader that has been revoked no longer holds the purge horizon, so purge
 // may forget a writer and free and reuse its undo page between the step that
@@ -266,6 +327,7 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		// named a transaction (it was not a commit timestamp).
 		prevStamp uint64
 		prevOwn   bool
+		steps     int // undo records read
 	)
 	for {
 		if !h.InUse() {
@@ -299,6 +361,8 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 				ver.Image = b.rec.Image
 				if prevTS >= mvcc.TxIDBase {
 					ver.revertibleBy = prevStamp
+				} else if steps >= walkMemoMinSteps && ver.Exists && t.Key == nil {
+					b.remember(t, s, &ver)
 				}
 			}
 			return ver, nil
@@ -312,6 +376,15 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		if err := ctx.Err(); err != nil {
 			return Version{}, err
 		}
+		if steps == 0 {
+			if ver, ok := b.recall(t, s); ok {
+				if v.horizon != nil && v.horizon.SnapshotRevoked(s) {
+					return Version{}, mvcc.ErrSnapshotTooOld // as the walk would report it
+				}
+				return ver, nil
+			}
+		}
+		steps++
 		if f := v.beforeUndoRead.Load(); f != nil {
 			(*f)(t)
 		}
@@ -719,9 +792,10 @@ func (v *Visibility) DenseVersion(ctx context.Context, node uint64, e DenseEntry
 	if v.dense == nil {
 		return DenseEntry{}, false, fmt.Errorf("%w: visibility has no dense store", ErrInvalidConfig)
 	}
-	var key [DenseKeyBytes]byte
-	e.Key.put(&key)
-	ver, err := v.Resolve(ctx, e.Header, Target{Kind: undo.TargetDense, ID: node, Key: key[:]}, s, b)
+	// The key is b's, not a local: a local escapes through the Target, one
+	// allocation per dense entry read (rmp #3576).
+	e.Key.put(&b.key)
+	ver, err := v.Resolve(ctx, e.Header, Target{Kind: undo.TargetDense, ID: node, Key: b.key[:]}, s, b)
 	if err != nil || !ver.Exists {
 		return DenseEntry{}, false, err
 	}

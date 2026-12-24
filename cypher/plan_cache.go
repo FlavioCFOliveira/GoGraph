@@ -358,17 +358,14 @@ func (s *planCacheShard) resetFree() {
 	}
 }
 
-// shardFor returns the shard that owns key. The seed is per-cache and drawn at
-// construction, so the shard a given query text lands in is not predictable
-// from outside the process — an attacker cannot craft a set of query texts that
-// all collide on one shard and evict a hot plan from it.
-func (c *planCache) shardFor(key string) *planCacheShard {
-	s, _ := c.locate(key)
-	return s
-}
-
 // locate returns the shard that owns key and the key's hash, which is also what
-// the ghost queue remembers.
+// the ghost queue remembers. The seed is per-cache and drawn at construction, so
+// the shard a given query text lands in is not predictable from outside the
+// process — an attacker cannot craft a set of query texts that all collide on one
+// shard and evict a hot plan from it.
+//
+// Every statement calls it, and TestPlanCache_ShardLookupInlines fails when the
+// compiler stops inlining it.
 func (c *planCache) locate(key string) (*planCacheShard, uint64) {
 	h := maphash.String(c.seed, key)
 	return &c.shards[h&c.mask], h
@@ -392,7 +389,7 @@ func (c *planCache) get(key string) (*planCacheEntry, bool) {
 // ([Engine.parseAndAnalyseContext]). It still records the access in the entry's
 // S3-FIFO frequency.
 func (c *planCache) lookup(key string) (*planCacheEntry, bool) {
-	s := c.shardFor(key)
+	s, _ := c.locate(key)
 	s.mu.Lock()
 	i, ok := s.by[key]
 	var v *planCacheEntry

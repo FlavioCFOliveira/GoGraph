@@ -39,7 +39,7 @@ var (
 // the horizon for the duration of fn.
 func (g *Graph[N, W]) ReadData(ctx context.Context, s *Snapshot, fn func(BackendReader[N]) error) error {
 	if st, ok := s.BackendState().(*readState[N, W]); ok {
-		return fn(st.view)
+		return fn(&st.view)
 	}
 	return g.withRead(ctx, func(v *ReadView[N, W]) error { return fn(v) })
 }

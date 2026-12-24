@@ -181,10 +181,15 @@ func makeExpandDstLabelAdmit(
 
 // pushDstLabelIntoExpand applies the far-endpoint label push to the row-mode
 // plan (rmp #3333): when sel's whole predicate is a bare label test on the ToVar
-// of the [ir.Expand] directly below it, and child — that Expand, built — is a
-// plain [exec.Expand] carrying no destination gate yet, the labels become its
-// gate and it reports true; the caller then returns child in place of a Filter.
-// Otherwise it changes nothing and reports false.
+// of the [ir.Expand] directly below it, and child — that Expand, built — is an
+// [exec.PagedExpand], the labels become its gate and it reports true; the caller
+// then returns child in place of a Filter. Otherwise it changes nothing and
+// reports false.
+//
+// child carries no gate yet and is not an OPTIONAL expansion, so nothing is
+// overwritten and no NULL-extended row is lost: an [ir.Expand] is built without
+// either, and a gate is installed only for a Selection above the expansion,
+// which here is sel itself.
 func pushDstLabelIntoExpand(
 	sel *ir.Selection, child exec.Operator, walker nodeWalkerIface, bopts *buildOpts,
 ) bool {
@@ -203,8 +208,8 @@ func pushDstLabelIntoExpand(
 	if !ok || lw.g == nil {
 		return false
 	}
-	exp, ok := exec.UnwrapProfiled(child).(*exec.Expand)
-	if !ok || exp.HasDstAdmit() {
+	exp, ok := exec.UnwrapProfiled(child).(*exec.PagedExpand)
+	if !ok {
 		return false
 	}
 	admit := makeExpandDstLabelAdmit(labels, lw.g)

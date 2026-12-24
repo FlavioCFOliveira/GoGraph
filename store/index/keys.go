@@ -83,8 +83,23 @@ const (
 // kind, a nested list, an invalid temporal or point); dst is then returned
 // unchanged in length.
 func AppendKey(dst []byte, v value.PropertyValue) ([]byte, error) {
-	var stack [64]byte
-	ve, err := record.AppendValue(stack[:0], v)
+	return appendKeyVia(dst, nil, v)
+}
+
+// appendKeyVia is [AppendKey] with the stored form of v built in *scratch, which
+// the caller owns and reuses, so an encoding allocates nothing once scratch has
+// grown (rmp #3534); a nil scratch builds it on the heap.
+func appendKeyVia(dst []byte, scratch *[]byte, v value.PropertyValue) ([]byte, error) {
+	var ve []byte
+	if scratch != nil {
+		ve = (*scratch)[:0]
+	} else {
+		ve = make([]byte, 0, 64)
+	}
+	ve, err := record.AppendValue(ve, v)
+	if scratch != nil {
+		*scratch = ve
+	}
 	if err != nil {
 		return dst, err
 	}

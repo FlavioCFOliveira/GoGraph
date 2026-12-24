@@ -63,8 +63,17 @@ func newPagedHashSeek(sub index.Subscriber, seekVal expr.Value, guard *hashSeekG
 	default:
 		return nil, false
 	}
-	lookup := exec.NewPagedNodeIndex(guard.snap.paged, guard.label, guard.key, leafExtraLabels(guard.leaf, guard.label))
-	return exec.NewNodeByIndexSeek(lookup, seekVal), true
+	leaf := new(pagedSeekLeaf)
+	leaf.idx = *exec.NewPagedNodeIndex(guard.snap.paged, guard.label, guard.key, leafExtraLabels(guard.leaf, guard.label))
+	leaf.op = *exec.NewNodeByIndexSeek(&leaf.idx, seekVal)
+	return &leaf.op, true
+}
+
+// pagedSeekLeaf holds an equality seek and the lookup it reads through in one
+// allocation (rmp #3534): the operator is the lookup's only user.
+type pagedSeekLeaf struct {
+	idx exec.PagedPropIndex
+	op  exec.NodeByIndexSeek
 }
 
 // newPagedSeekSet builds the paged key-set seek of guard's (label, key).

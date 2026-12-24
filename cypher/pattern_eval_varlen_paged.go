@@ -71,15 +71,19 @@ func pagedHopDirection(d ast.RelDirection) record.Direction {
 	}
 }
 
-// pagedHopTypes resolves the hop's relationship type names to tokens. fillable is
-// false when the hop names types and none of them exists, so no relationship
-// can fill it; an untyped hop returns (nil, true).
-func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.RelationshipPattern) (types []uint32, fillable bool, err error) {
+// hopTypeRoom is the room of the stack buffers the callers of [pagedHopTypes]
+// pass: a hop rarely names more types.
+const hopTypeRoom = 4
+
+// pagedHopTypes resolves the hop's relationship type names to tokens, appended
+// to buf (empty). fillable is false when the hop names types and none of them
+// exists, so no relationship can fill it; an untyped hop returns (nil, true).
+func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.RelationshipPattern, buf []uint32) (types []uint32, fillable bool, err error) {
 	if rel == nil || len(rel.Types) == 0 {
 		return nil, true, nil
 	}
 	ts := ps.PagedTokens()
-	types = make([]uint32, 0, len(rel.Types))
+	types = buf
 	for _, name := range rel.Types {
 		id, ok, err := ts.Lookup(ctx, record.TokenRelType, name)
 		if err != nil {
@@ -116,7 +120,8 @@ func pagedRelPropsMatch(ctx context.Context, ps exec.PagedSource, relID uint64, 
 // not already on used — reserving each appended candidate in mem first. Every
 // relationship read is charged to the traversal budget.
 func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.PagedSource, mem *memtrack.Local, cur graph.NodeID, s step, dir ast.RelDirection, used relPath, buf []candidateHop) ([]candidateHop, error) {
-	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel, typeBuf[:0])
 	if err != nil || !fillable {
 		return buf, err
 	}

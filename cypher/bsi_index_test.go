@@ -316,6 +316,59 @@ func TestBSIIndex_DifferentialAgainstBTreeAndScan(t *testing.T) {
 	}
 }
 
+// TestBSIIndex_IntegerAggregatesServedByIndex runs every aggregate the index can
+// serve over a property that holds integers only, on an engine with the index and
+// on one without, across rounds of random writes, and requires the index to
+// answer each one itself. The other differential mixes floats and strings into the
+// property, so there the index hands every aggregate that reads a value to the row
+// path, and a wrong average goes unnoticed (rmp #3618).
+func TestBSIIndex_IntegerAggregatesServedByIndex(t *testing.T) {
+	env := testfw.Begin(t)
+	rng := env.Rand()
+	const nodes = 200
+	idxEng, scanEng := NewEngine(lpgtest.StringFloat64(t)), NewEngine(lpgtest.StringFloat64(t))
+	var vals strings.Builder
+	for i := range nodes {
+		if i > 0 {
+			vals.WriteByte(',')
+		}
+		fmt.Fprint(&vals, rng.Int64N(4000)-2000)
+	}
+	bsiApply(t, fmt.Sprintf("WITH [%s] AS vs UNWIND range(0, %d) AS i CREATE (:L {k: i, p: vs[i]})", vals.String(), nodes-1), idxEng, scanEng)
+	riMust(t, idxEng, "CREATE INDEX lp FOR (n:L) ON (n.p) OPTIONS {indexType: 'bsi'}")
+	for round := range 3 {
+		lo := rng.Int64N(2000) - 2000
+		hi := lo + 500 + rng.Int64N(1500)
+		where := []string{
+			"",
+			fmt.Sprintf(" WHERE n.p >= %d AND n.p < %d", lo, hi),
+			fmt.Sprintf(" WHERE n.p > %d", lo),
+			fmt.Sprintf(" WHERE n.p > %d AND n.p < %d", hi, lo), // empty interval
+		}
+		for _, w := range where {
+			for _, ret := range []string{"avg(n.p)", "sum(n.p)", "min(n.p)", "max(n.p)", "count(n.p)",
+				"avg(n.p), sum(n.p), min(n.p), max(n.p), count(n.p)"} {
+				q := "MATCH (n:L)" + w + " RETURN " + ret
+				if !bsiServed(t, idxEng, q) {
+					t.Fatalf("round %d: %s was not answered by the index", round, q)
+				}
+				bsiSameOutcome(t, fmt.Sprintf("round %d", round), bsiQuery{q: q}, scanEng, idxEng)
+			}
+		}
+		for range 10 {
+			k := rng.IntN(nodes)
+			switch rng.IntN(4) {
+			case 0:
+				bsiApply(t, fmt.Sprintf("MATCH (n:L {k: %d}) REMOVE n.p", k), idxEng, scanEng)
+			case 1:
+				bsiApply(t, fmt.Sprintf("MATCH (n:L {k: %d}) DETACH DELETE n", k), idxEng, scanEng)
+			default:
+				bsiApply(t, fmt.Sprintf("MATCH (n:L {k: %d}) SET n.p = %d", k, rng.Int64N(4000)-2000), idxEng, scanEng)
+			}
+		}
+	}
+}
+
 // TestBSIIndex_IdentityFallbacks pins the result-identity conditions of design
 // §5.2: when SUM could overflow or AVG round, the leaf falls back and the
 // answer, value or error, is the row path's.

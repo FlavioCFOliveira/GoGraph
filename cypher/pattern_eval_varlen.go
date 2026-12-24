@@ -289,7 +289,8 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 // accepted when a node dequeued at depth d < max carries a qualifying
 // relationship back to it.
 func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
-	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel, typeBuf[:0])
 	if err != nil {
 		return false, err
 	}

@@ -19,7 +19,7 @@ import (
 )
 
 func TestParallelAggregate_ColumnarWorkersAllocationsPerRow(t *testing.T) {
-	t.Skip("deferred: paged planner lacks the optimisation, rmp #3536 (D656)")
+	skipPooledAllocationGate(t)
 	const n = 8192 // eight morsels: enough for several workers, small enough to stay cheap
 	prev := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(prev)

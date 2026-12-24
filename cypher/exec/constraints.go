@@ -215,11 +215,7 @@ func (t *ConstraintTxn) TrackReservationsSince(gen uint64) {
 
 // SetStraddleStateReader installs state, which returns a [StraddleReader] over
 // this transaction's touched nodes in the latest committed state without and
-// with its writes. An explicit transaction installs it at BEGIN. It is read
-// only when a write would be refused under a UNIQUE constraint registered after
-// the transaction began, to recognise a release the transaction made before
-// that constraint existed and which therefore recorded no mark (rmp #2948); see
-// [ConstraintRegistry.adoptStraddledRelease].
+// with its writes. Nothing in the module installs or reads one.
 func (t *ConstraintTxn) SetStraddleStateReader(state func() StraddleReader) {
 	if t == nil {
 		return
@@ -290,26 +286,6 @@ func mergeReservedGen(old, gen uint64) uint64 {
 		return old | gen
 	}
 	return gen
-}
-
-// unmarkReserved withdraws a reservation mark: the reservation was rolled back.
-func (t *ConstraintTxn) unmarkReserved(key ckey, val string) {
-	if t == nil || t.reserved == nil {
-		return
-	}
-	m := t.reserved
-	kv := ckeyval{key: key, val: val}
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv == kv {
-			m.inline[i] = m.inline[m.n-1]
-			m.inline[m.n-1] = reservedMark{}
-			m.n--
-			return
-		}
-	}
-	if m.spill != nil {
-		delete(m.spill, kv)
-	}
 }
 
 // markReleased records that this transaction has released val under key.
@@ -1405,10 +1381,8 @@ func (r *ConstraintRegistry) checkSetPropertyLocked(ct *ConstraintTxn, labels []
 // It is a no-op when no unique constraint exists for (label, prop).
 // # DO NOT CALL THIS FROM A WRITE PATH (rmp #2357/#2358)
 //
-// Its only legitimate caller is [releaseConstraintValue], where it IS the journaled
-// inverse of a release: a rolled-back release must put the value back.
-//
-// Every write path must reserve through [reserveConstraintValue] and nothing else.
+// Every write path must reserve through [ConstraintRegistry.ReserveSetProperty]
+// and nothing else.
 // Eleven write sites used to call this immediately AFTER their reserve, and every
 // one of those calls was dead weight: the body below is the SAME set insert as
 // [ConstraintRegistry.ReserveSetProperty]'s phase 2, over the same (labels, prop,

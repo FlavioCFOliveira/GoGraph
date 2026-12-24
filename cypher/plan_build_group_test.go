@@ -45,7 +45,7 @@ func TestPlanBuildGroupCollapsesConcurrentBuilds(t *testing.T) {
 	var builds atomic.Int64
 	leaderIn := make(chan struct{})
 	release := make(chan struct{})
-	want := newTestEntry("shared")
+	want := newTestEntry()
 
 	build := func(string) (*planCacheEntry, error) {
 		if builds.Add(1) == 1 {
@@ -155,13 +155,13 @@ func TestPlanBuildGroupDoesNotBlockOtherKeys(t *testing.T) {
 		_, _ = g.do("a", 0, func(string) (*planCacheEntry, error) {
 			close(aIn)
 			<-bDone // "b" must be able to finish while "a" is still building
-			return newTestEntry("a"), nil
+			return newTestEntry(), nil
 		})
 	}()
 
 	<-aIn
 	if _, err := g.do("b", 0, func(string) (*planCacheEntry, error) {
-		return newTestEntry("b"), nil
+		return newTestEntry(), nil
 	}); err != nil {
 		t.Fatalf("do(b) while a was in flight: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestPlanBuildGroupPanickingLeaderReleasesWaiters(t *testing.T) {
 	g := newPlanBuildGroup()
 	leaderIn := make(chan struct{})
 	release := make(chan struct{})
-	want := newTestEntry("rebuilt")
+	want := newTestEntry()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -231,7 +231,7 @@ func TestBuildPlanCacheEntryRoutesThroughTheGroup(t *testing.T) {
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"
-	planted := newTestEntry("planted")
+	planted := newTestEntry()
 
 	done := make(chan struct{})
 	close(done) // already complete: do must adopt the result without building
@@ -341,7 +341,7 @@ func TestBuildPlanCacheEntryDoesNotAdoptABuildFromBeforeAClear(t *testing.T) {
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"
-	planted := newTestEntry("planted")
+	planted := newTestEntry()
 
 	done := make(chan struct{})
 	close(done)

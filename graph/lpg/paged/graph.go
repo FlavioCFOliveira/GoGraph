@@ -378,10 +378,16 @@ func (g *Graph[N, W]) failStop(err error) error {
 // read view, which every [Graph.PagedView] of the snapshot returns (task
 // 3458), so the snapshot's read failures and its revocation are shared by
 // every statement reading through it.
+//
+// The view and the snapshot handed to the caller are fields, so one BeginRead
+// is one allocation (rmp #3570). It is never reused: the caller and the
+// statements may hold either for as long as they like, and an ended snapshot is
+// recognised by its own released and closed marks.
 type readState[N comparable, W any] struct {
 	slot     int
 	released atomic.Bool
-	view     *ReadView[N, W]
+	view     ReadView[N, W]
+	snap     Snapshot
 }
 
 // pin registers a reader in the horizon, then reads the visible frontier
@@ -408,8 +414,9 @@ func (g *Graph[N, W]) unpin(slot int) {
 func (g *Graph[N, W]) BeginRead() *Snapshot {
 	slot, s := g.pin()
 	st := &readState[N, W]{slot: slot}
-	st.view = &ReadView[N, W]{g: g, snap: s, slot: slot}
-	return NewSnapshot(s.StartTS, 0, st)
+	st.view.g, st.view.snap, st.view.slot = g, s, slot
+	st.snap = Snapshot{startTS: s.StartTS, state: st}
+	return &st.snap
 }
 
 // EndRead implements Backend. A snapshot not opened by BeginRead is
@@ -460,7 +467,7 @@ func (g *Graph[N, W]) PagedView(s *Snapshot) any {
 		return nil
 	}
 	if st, ok := s.BackendState().(*readState[N, W]); ok {
-		return st.view
+		return &st.view
 	}
 	return &ReadView[N, W]{g: g, snap: mvcc.Snapshot{StartTS: s.StartTS()}, slot: -1}
 }

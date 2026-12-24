@@ -24,3 +24,7 @@ package cypher
 // one suspect. Set at the measured values with no headroom, like
 // [readPathAllocCeiling].
 const readPathSameLabelAllocCeiling = 23
+
+// raceOn reports whether the race detector is active; see
+// readpath_alloc_race_test.go.
+const raceOn = false

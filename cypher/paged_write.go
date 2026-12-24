@@ -21,8 +21,7 @@ package cypher
 // storage-level abort — Rollback, or Commit, which rolls it back (task 3557) —
 // so no statement savepoint is needed.
 //
-// No path here keeps a cypher-level undo log, or uses the UNIQUE reservation
-// journal (cypher/exec/constraint_journal.go) or the index buffer:
+// No path here keeps a cypher-level undo log or uses the index buffer:
 // the storage transaction's abort undoes every write, its UNIQUE entries
 // included.
 //

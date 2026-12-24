@@ -152,6 +152,12 @@ type patternEvaluator struct {
 	varLenFrame           int
 	varLenBufs            [][]candidateHop
 
+	// hopBuf is the stack of the candidates the live fixed hops still have to
+	// try ([patternEvaluator.pagedFixedCandidates], rmp #3535, #3569): one array
+	// for the statement instead of one per hop and row. It holds at most the
+	// candidates of the hops of one path, and no pointer.
+	hopBuf []candidateHop
+
 	// memoVerdicts licenses [patternEvaluator.EvalPattern] to reuse a pattern
 	// predicate's verdict across rows of the statement (rmp #3344). It is set
 	// only by [readBuildScaffold.evaluators], from [buildOpts.pinnedRead]: a
@@ -461,6 +467,7 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 	// One traversal cursor in the hop's direction: an undirected hop reads a
 	// self-loop once, an incoming hop includes the node's self-loops — the
 	// multiplicities the two collectors below produce.
+	defer pe.releaseHops(len(pe.hopBuf))
 	cands, err := pe.pagedFixedCandidates(ctx, srcID, s, dir, false, 0)
 	if err != nil {
 		return err

@@ -723,7 +723,6 @@ var (
 // PURPOSE, so the gate now measures the loaded condition on a quiet host instead
 // of waiting for the full parallel run to produce it by accident.
 func TestReadPathAllocationCeiling(t *testing.T) {
-	t.Skip("deferred: paged engine allocates more, rmp #3570 (D656)")
 	if os.Getenv(readPathAllocChildEnv) == "1" {
 		runReadPathAllocChild(t)
 		return

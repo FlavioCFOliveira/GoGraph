@@ -212,10 +212,6 @@ func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
 
 	for _, q := range dstLabelQueries {
 		t.Run(q.name, func(t *testing.T) {
-			if q.name == "expand_into" || q.name == "two_hops" {
-				// The row-mode push (rmp #3333) takes only the in-memory Expand.
-				t.Skip("deferred: paged planner lacks the optimisation, rmp #3533 (D656)")
-			}
 			before := cypher.ExpandDstLabelPushCount()
 			got := dstLabelRows(t, push, q.query)
 			fired := cypher.ExpandDstLabelPushCount() - before

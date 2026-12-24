@@ -843,10 +843,7 @@ func columnarExpandOf(op exec.Operator) (setDstAdmit func(exec.DstAdmit), col ex
 // behind the overlay and resolves, and re-evaluates, every call on every row,
 // statement constants such as date($ref) included (rmp #3596).
 func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
-	if host, ok := reg.(*nowAwareRegistry); ok {
-		return &statementGraphAwareRegistry{graphAwareRegistry: graphAwareRegistry{delegate: reg, g: v}, host: host}
-	}
-	return newGraphAwareRegistry(reg, v)
+	return new(statementGraphAwareRegistry).bind(reg, v)
 }
 
 // statementGraphAwareRegistry is the [graphAwareRegistry] overlay of one
@@ -866,6 +863,18 @@ func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, f
 type statementGraphAwareRegistry struct {
 	graphAwareRegistry
 	host *nowAwareRegistry
+}
+
+// bind is [pagedStatementRegistry] over storage the caller owns, r's own when
+// reg is a [nowAwareRegistry]. The registry it returns then aliases r, so a
+// caller binds one r once.
+func (r *statementGraphAwareRegistry) bind(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
+	host, ok := reg.(*nowAwareRegistry)
+	if !ok {
+		return newGraphAwareRegistry(reg, v)
+	}
+	r.graphAwareRegistry, r.host = graphAwareRegistry{delegate: reg, g: v}, host
+	return r
 }
 
 // isViewBoundCall reports whether n calls a function the overlay binds to its

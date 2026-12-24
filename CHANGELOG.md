@@ -382,6 +382,14 @@ deprecated before.
   every node or relationship (rmp #3583).
 - `make test-short`, and so `make ci`, reports a package above `HARD_BUDGET` and no longer fails on it
   (rmp #3935).
+- Counting or testing the relationships of a node with a very large number of them no longer allocates
+  memory for each relationship, as in `COUNT { (a)-[:K]->() }` or `WHERE (a)<-[:K]-(:L)` (rmp #3576, #3535,
+  #3569).
+- In a pattern of several hops that is not run column by column, the label of a hop's end node is tested while
+  the relationships are read. `EXPLAIN` and `PROFILE` then show no `Filter` above that hop (rmp #3533).
+- A `CASE` that is only tested for null no longer loads the whole node it returns (rmp #3571).
+- A statement whose plan is cached allocates less for each run: 17 objects instead of 21 for a count by
+  label, 38 instead of 46 for a point lookup of five properties (rmp #3534, #3568, #3570).
 
 ### Removed
 
@@ -426,6 +434,9 @@ deprecated before.
   `MaxStatementMemory`, or above 1 GiB without it. The build of a chain of hops, and the variables of
   `ExplainTable` and `ExplainLogical`, no longer grow with the square and the cube of the statement
   (rmp #3985).
+- A read from an old snapshot no longer walks the whole version history of a node or relationship again for
+  every row that reads it. The cost grew with rows times newer versions, and one such read could run for
+  minutes while writers kept changing the node (rmp #4003).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now

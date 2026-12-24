@@ -2,9 +2,14 @@ package cypher
 
 import (
 	"fmt"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // TestPlanCacheShard_IsCacheLineSized pins the padding planCacheShardPadBytes
@@ -110,7 +115,7 @@ func TestPlanCache_TotalBoundIsExact_UnderChurn(t *testing.T) {
 			c := newPlanCache(capacity)
 			for i := range capacity * 50 {
 				key := fmt.Sprintf("q-%d", i)
-				c.loadOrStore(key, newTestEntry(key))
+				c.loadOrStore(key, newTestEntry())
 				if got := c.Len(); got > capacity {
 					t.Fatalf("after %d inserts Len = %d; exceeds the declared total bound %d", i+1, got, capacity)
 				}
@@ -139,7 +144,7 @@ func TestPlanCache_TotalBoundIsExact_UnderConcurrentChurn(t *testing.T) {
 			defer wg.Done()
 			for i := range insertsEach {
 				key := fmt.Sprintf("g%d-q%d", g, i)
-				c.loadOrStore(key, newTestEntry(key))
+				c.loadOrStore(key, newTestEntry())
 				c.get(key)
 				if got := c.Len(); got > capacity {
 					t.Errorf("goroutine %d insert %d: Len = %d exceeds bound %d", g, i, got, capacity)
@@ -168,7 +173,7 @@ func sameShardKeys(t *testing.T, c *planCache, n int) []string {
 	buckets := make(map[*planCacheShard][]string)
 	for i := range 100_000 {
 		k := fmt.Sprintf("same-shard-probe-%d", i)
-		s := c.shardFor(k)
+		s, _ := c.locate(k)
 		buckets[s] = append(buckets[s], k)
 		if len(buckets[s]) == n {
 			return buckets[s]
@@ -194,7 +199,7 @@ func TestPlanCache_PerShardS3FIFOOrder(t *testing.T) {
 	a, b, cc, d := keys[0], keys[1], keys[2], keys[3]
 
 	for _, k := range []string{a, b, cc} {
-		c.loadOrStore(k, newTestEntry(k))
+		c.loadOrStore(k, newTestEntry())
 	}
 	// Hit a twice, so the eviction promotes it and b, the oldest key not
 	// reused, is that shard's victim.
@@ -203,7 +208,7 @@ func TestPlanCache_PerShardS3FIFOOrder(t *testing.T) {
 			t.Fatalf("get(%q) missed immediately after store", a)
 		}
 	}
-	c.loadOrStore(d, newTestEntry(d))
+	c.loadOrStore(d, newTestEntry())
 
 	if _, ok := c.get(b); ok {
 		t.Errorf("key %q survived; the shard's oldest key not reused must be the victim", b)
@@ -225,7 +230,7 @@ func TestPlanCache_FreshInsertSurvives_AnyShard(t *testing.T) {
 	c := newPlanCache(capacity)
 	for i := range capacity * 20 {
 		key := fmt.Sprintf("fresh-%d", i)
-		c.loadOrStore(key, newTestEntry(key))
+		c.loadOrStore(key, newTestEntry())
 		if _, ok := c.get(key); !ok {
 			t.Fatalf("insert %d: the freshly installed key %q was evicted by its own insert", i, key)
 		}
@@ -240,7 +245,7 @@ func TestPlanCache_Clear_EmptiesEveryShard(t *testing.T) {
 	const n = 500
 	for i := range n {
 		key := fmt.Sprintf("clear-%d", i)
-		c.loadOrStore(key, newTestEntry(key))
+		c.loadOrStore(key, newTestEntry())
 	}
 	if got := c.Len(); got != n {
 		t.Fatalf("before clear Len = %d; want %d", got, n)
@@ -280,7 +285,7 @@ func TestPlanCache_Clear_ConcurrentWithLookups(t *testing.T) {
 			for i := range rounds {
 				key := fmt.Sprintf("g%d-k%d", g, i%64)
 				if _, ok := c.get(key); !ok {
-					c.loadOrStore(key, newTestEntry(key))
+					c.loadOrStore(key, newTestEntry())
 				}
 			}
 		}()
@@ -294,5 +299,55 @@ func TestPlanCache_Clear_ConcurrentWithLookups(t *testing.T) {
 	wg.Wait()
 	if got := c.Len(); got > capacity {
 		t.Fatalf("final Len = %d; exceeds bound %d", got, capacity)
+	}
+}
+
+// inlinedInto returns the names of the functions the compiler inlined into the
+// body of the function at entry, read from the binary's own inline tables.
+func inlinedInto(entry uintptr) map[string]bool {
+	out := map[string]bool{}
+	self := runtime.FuncForPC(entry)
+	for pc := entry; ; pc++ {
+		if f := runtime.FuncForPC(pc); f == nil || f.Entry() != self.Entry() {
+			return out
+		}
+		// CallersFrames takes return addresses, one past the instruction.
+		frames := runtime.CallersFrames([]uintptr{pc + 1})
+		for {
+			fr, more := frames.Next()
+			if fr.Function != self.Name() {
+				out[fr.Function] = true
+			}
+			if !more {
+				break
+			}
+		}
+	}
+}
+
+// TestPlanCache_ShardLookupInlines fails when locate stops being inlined into the
+// cache's two entry points: every statement runs it, and one more statement in it
+// can pass the compiler's budget silently (rmp #2855). A wrapper around it had
+// done so unnoticed.
+func TestPlanCache_ShardLookupInlines(t *testing.T) {
+	testfw.Begin(t)
+	if testing.CoverMode() != "" {
+		t.Skip("coverage counters add to a function's inlining cost")
+	}
+	for _, tc := range []struct {
+		caller string
+		entry  uintptr
+	}{
+		{"lookup", reflect.ValueOf((*planCache).lookup).Pointer()},
+		{"loadOrStoreAt", reflect.ValueOf((*planCache).loadOrStoreAt).Pointer()},
+	} {
+		got := inlinedInto(tc.entry)
+		found := false
+		for name := range got {
+			found = found || strings.HasSuffix(name, ".(*planCache).locate")
+		}
+		if !found {
+			t.Errorf("locate is not inlined into planCache.%s; inlined there: %v", tc.caller, got)
+		}
 	}
 }

@@ -33,8 +33,7 @@ import (
 //
 // The subquery and pattern evaluators share that lifetime too, but most
 // statements never call them, so they live in [readEvaluators] and are built on
-// first use (rmp #3100). Embedded, they made the scaffold 872 B, in the 896 B
-// size class; without them it is 632 B, in the 640 B class.
+// first use (rmp #3100).
 //
 // # Why merging them is safe
 //
@@ -59,6 +58,12 @@ import (
 // state to the next query on any caller that closed twice or read after Close.
 // A wrong plan is worse than a slow one.
 type readBuildScaffold struct {
+	// view is the execution's read view and stmtReg its function registry
+	// (rmp #3570): both live exactly as long as the build objects that point at
+	// them.
+	view    lpg.ReadView[string, float64]
+	stmtReg statementGraphAwareRegistry
+
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver
 	bopts    buildOpts
@@ -77,13 +82,11 @@ type readBuildScaffold struct {
 //
 // # Why they are not embedded in the scaffold
 //
-// Together they are 264 of the scaffold's 872 bytes, and a statement that holds
-// no subquery, pattern predicate or pattern comprehension never calls either —
-// yet the scaffold is allocated on every execution, plan-cache hits included.
-// Embedded, they put the scaffold in the 896 B size class; held behind a pointer
-// that only such a statement fills, the scaffold fits the 640 B class and the
-// statements that need them pay one extra allocation of the size they used to
-// occupy inside it.
+// A statement that holds no subquery, pattern predicate or pattern comprehension
+// never calls either, yet the scaffold is allocated on every execution,
+// plan-cache hits included. Held behind a pointer that only such a statement
+// fills, they cost the other statements nothing, and the statements that need
+// them one extra allocation of the size they would occupy inside it.
 type readEvaluators struct {
 	subEval subqueryEvaluator
 	patEval patternEvaluator

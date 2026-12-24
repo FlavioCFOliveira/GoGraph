@@ -19,7 +19,7 @@ func TestPlanCache_LargeChurn_Eviction(t *testing.T) {
 	c := newPlanCache(capacity)
 	for i := range queries {
 		key := fmt.Sprintf("query_%d", i)
-		c.loadOrStore(key, newTestEntry(key))
+		c.loadOrStore(key, newTestEntry())
 	}
 	// queries is five orders of magnitude above capacity, so every shard has
 	// been offered far more keys than its own bound: the saturated cache holds
@@ -55,7 +55,7 @@ func TestPlanCache_EvictionPreservesCapacity(t *testing.T) {
 		base := cycle * perCycle
 		for i := range perCycle {
 			key := fmt.Sprintf("q-%d", base+i)
-			c.loadOrStore(key, newTestEntry(key))
+			c.loadOrStore(key, newTestEntry())
 			if got := c.Len(); got > cacheSize {
 				t.Fatalf("cycle %d insert %d: Len = %d exceeds the declared total bound %d",
 					cycle, i, got, cacheSize)
