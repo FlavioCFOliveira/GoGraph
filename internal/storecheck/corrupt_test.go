@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -427,7 +428,49 @@ func crossRefRows() []corruptRow {
 				return "", 0, nil
 			}},
 		orphanRunRow(),
+		{name: "node-stamp-never-minted", level: LevelCrossRef, kind: KindMVCC,
+			apply: func(t *testing.T, env *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				for i := range c.s2.nodes {
+					r := &c.s2.nodes[i]
+					if _, _, history, _ := c.olderNode(r.id, nodeVersion{slot: r.slot, body: r.body}); !history {
+						stampNeverMinted(t, env, c, b, pagefile.FileKindNodes, r.page, r.off)
+						return nodesFile, r.page, nil
+					}
+				}
+				t.Fatal("no node without older versions")
+				return "", 0, nil
+			}},
+		{name: "relationship-stamp-never-minted", level: LevelCrossRef, kind: KindMVCC,
+			apply: func(t *testing.T, env *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				for i := range c.s2.rels {
+					r := &c.s2.rels[i]
+					if _, _, history, _ := c.olderRel(r.id, &relVersion{slot: r.slot, body: r.body}); !history {
+						stampNeverMinted(t, env, c, b, pagefile.FileKindRels, r.page, r.off)
+						return relsFile, r.page, nil
+					}
+				}
+				t.Fatal("no relationship without older versions")
+				return "", 0, nil
+			}},
 	}
+}
+
+// stampNeverMinted stamps the record at off with the id of a transaction that never was:
+// one above the last of its stream, or any of a stream that had none (rmp #4055).
+func stampNeverMinted(t *testing.T, env *testfw.Env, c *checker, b *backend, k pagefile.FileKind, pg uint64, off int) {
+	t.Helper()
+	stream := env.Rand().IntN(mvcc.MaxUndoStreams)
+	if env.Rand().IntN(2) == 0 {
+		for s := range c.log.minted {
+			stream = s
+			break
+		}
+	}
+	txid := mvcc.TxIDBase | uint64(stream)<<49 | (c.log.minted[stream] + 1)
+	if mvcc.TxIDStream(txid) != stream || mvcc.TxIDSeq(txid) != c.log.minted[stream]+1 {
+		t.Fatalf("transaction id %#x is not of stream %d", txid, stream)
+	}
+	editPage(t, c, b, k, pg, true, func(p *page) { putU64(p, off, txid) })
 }
 
 // indexTree returns the tree of the live schema definition named name.

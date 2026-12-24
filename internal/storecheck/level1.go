@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -29,6 +30,16 @@ type walInfo struct {
 	// checkpoint's active-transaction table plus transactions begun after it
 	// with no COMMIT or END.
 	losers map[uint64]bool
+	// minted is, per undo stream, the highest sequence of a transaction id the log
+	// knows of, as recovery restores it (§7.3, I5); a stream it does not name had none.
+	minted map[int]uint64
+}
+
+// neverMinted reports whether no transaction can have had txid. Readers resolve it as
+// recovery leaves the sequences: an id at or below them that is not open is committed.
+func (w *walInfo) neverMinted(txid uint64) bool {
+	seq := mvcc.TxIDSeq(txid)
+	return seq == 0 || seq > w.minted[mvcc.TxIDStream(txid)]
 }
 
 // level1 runs the checksum level (§3, §4, §5.1, §14).
@@ -240,12 +251,15 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 	}
 	walPath := filepath.Join(c.in.Dir, walBaseName)
 	lg, err := wal.OpenLogFSWithOptions(logFS{c.in.WALFS}, walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	if err != nil && !IsDamage(err) {
+		return nil, fmt.Errorf("storecheck: open the log: %w", err)
+	}
 	if err != nil {
 		c.add(KindWALFrame, walFile, NoPage, -1, "open log: %v", err)
 		return nil, nil
 	}
 	defer func() { _ = lg.Close() }() // Close releases nothing (wal.Log.Close)
-	info := walInfo{read: true, losers: map[uint64]bool{}}
+	info := walInfo{read: true, losers: map[uint64]bool{}, minted: map[int]uint64{}}
 	p0 := c.ctl.CheckpointRedoPos
 	var tail []tailRecord
 	for f := range lg.Frames() {
@@ -269,6 +283,9 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 	}
 	info.end = lg.TailOffset()
 	if terr := lg.TailError(); terr != nil {
+		if !IsDamage(terr) {
+			return nil, fmt.Errorf("storecheck: read the log at position %d: %w", info.end, terr)
+		}
 		seg, off := lg.TailSegment()
 		if errors.Is(terr, wal.ErrTornFrame) {
 			c.add(KindTornTail, walFile, NoPage, info.end, "torn final frame after segment %d offset %d: %v", seg, off, terr)
@@ -288,12 +305,20 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 // table; later TX_BEGIN, COMMIT and END records update them.
 func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos int64) {
 	info.atCheckpoint = false
+	if txid := rv.TxID(); txid >= mvcc.TxIDBase {
+		s := mvcc.TxIDStream(txid)
+		info.minted[s] = max(info.minted[s], mvcc.TxIDSeq(txid))
+	}
 	switch rv.Type() {
 	case wal.RecCheckpoint:
 		cv, err := wal.DecodeCheckpointMain(rv.Main())
 		if err != nil {
 			c.add(KindWALRecord, walFile, NoPage, pos, "CHECKPOINT main data: %v", err)
 			return
+		}
+		for i := range cv.HighWaterCount() {
+			s, hw := cv.HighWater(i)
+			info.minted[s] = max(info.minted[s], hw)
 		}
 		if cv.RedoLSN() != p0 {
 			return

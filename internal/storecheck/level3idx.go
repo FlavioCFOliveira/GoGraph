@@ -758,8 +758,14 @@ func (c *checker) checkMVCC() error {
 	maxTS := c.log.maxCommitTS
 	checkTS := c.log.read && c.log.ckpt
 	stamp := func(k pagefile.FileKind, pg uint64, off int, what string, id uint64, h record.Header) {
-		if checkTS && !h.Uncommitted() && h.Stamp > maxTS {
+		switch {
+		case !checkTS:
+		case !h.Uncommitted() && h.Stamp > maxTS:
 			c.addPage(KindMVCC, k, pg, int64(off), "%s %d stamped %d, above the largest commit timestamp %d", what, id, h.Stamp, maxTS)
+		case h.Uncommitted() && !c.log.losers[h.Stamp] && c.log.neverMinted(h.Stamp):
+			// The id of a transaction that ended is sound: a page written while it was
+			// open keeps it until something else changes the page (§7.4).
+			c.addPage(KindMVCC, k, pg, int64(off), "%s %d stamped by transaction %#x, which never was", what, id, h.Stamp)
 		}
 	}
 	for i := range c.s2.nodes {

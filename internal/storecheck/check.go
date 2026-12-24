@@ -295,6 +295,30 @@ type WALFS interface {
 	ReadDir(dir string) ([]string, error)
 }
 
+// damages are the errors that say that a store is damaged: its content, its log or its
+// format.
+var damages = [...]error{
+	pagefile.ErrCorrupt, // also a log whose end is damaged (wal.LogDamageError)
+	pagefile.ErrFormat,
+	wal.ErrControlCorrupt, wal.ErrControlRecordCorrupt, wal.ErrMissingControl, wal.ErrEngineMismatch,
+	wal.ErrSegmentHeader, wal.ErrSegmentGap, wal.ErrTornSegment, wal.ErrForeignStore, wal.ErrLegacyNotSealed,
+	wal.ErrFramePosition, wal.ErrPrevLink, wal.ErrTornFrame, wal.ErrTornFrameMasksData, wal.ErrBadMagic,
+	wal.ErrUnsupportedVersion, wal.ErrHeaderCRC, wal.ErrCRCMismatch, wal.ErrFrameTooLarge,
+	wal.ErrRecordCorrupt, wal.ErrRecordInvalid,
+}
+
+// IsDamage reports whether err, of a read or an open of a store, says that the store is
+// damaged. Any other error is about the process or the system: no file descriptor is left,
+// a file cannot be read, memory ran out.
+func IsDamage(err error) bool {
+	for _, d := range damages {
+		if errors.Is(err, d) {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrMemory reports that [Input.MemoryBytes] is not enough.
 var ErrMemory = errors.New("check: what was written since the last checkpoint does not fit the memory allowed")
 

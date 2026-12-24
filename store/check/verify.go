@@ -118,6 +118,11 @@ func (r *VerifyReport) OK() bool {
 // (store.ErrUncommittedStore), a file cannot be read, the memory does not
 // suffice (ErrMemory), or ctx ended. A damaged store gives a report and no error.
 //
+// The recovery in memory leaves the counters store.recovery.* and the gauges of the process
+// alone, with two exceptions: its end sets paged.admission.* and store.pagecache.goroutines,
+// until the next publication of a store that the process has open, at most 10 s later.
+// The counters and latencies of the log, of checkpoints and of the purge count its work too.
+//
 // After an unexpected end of the log (PagedOutcome.DiscardedTail of the open, without a
 // power failure), run it before the store takes new writes: it names the pages that are
 // newer than the log, and new writes hide them.

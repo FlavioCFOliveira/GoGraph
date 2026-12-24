@@ -390,13 +390,13 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	sc.stats.ReclaimQueued = n
 	out.Stats = sc.stats
 
-	metrics.IncCounter("store.recovery.paged.records", sc.stats.Records)
-	metrics.IncCounter("store.recovery.paged.images", sc.stats.Images)
-	metrics.IncCounter("store.recovery.paged.applied", sc.stats.Applied)
-	metrics.IncCounter("store.recovery.paged.skipped", sc.stats.Skipped)
-	metrics.IncCounter("store.recovery.paged.losers", uint64(len(losers)))
+	metrics.IncCounterContext(ctx, "store.recovery.paged.records", sc.stats.Records)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.images", sc.stats.Images)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.applied", sc.stats.Applied)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.skipped", sc.stats.Skipped)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.losers", uint64(len(losers)))
 	if !out.IsClean() {
-		metrics.IncCounter("store.recovery.paged.unclean", 1)
+		metrics.IncCounterContext(ctx, "store.recovery.paged.unclean", 1)
 	}
 	return out, nil
 }

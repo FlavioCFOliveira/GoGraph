@@ -604,7 +604,7 @@ func (c *Components) recover(ctx context.Context, o *Options) error {
 		out.TailErr = c.WAL.DiscardedTail()
 	}
 	if out.DiscardedTail = c.WAL.Discarded(); out.DiscardedTail != nil {
-		metrics.IncCounter("store.recovery.paged.tail_discarded", 1)
+		metrics.IncCounterContext(ctx, "store.recovery.paged.tail_discarded", 1)
 	}
 	c.Recovery = out
 	return nil

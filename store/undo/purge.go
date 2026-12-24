@@ -1073,7 +1073,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 	}
 
-	p.publish(horizon, frontier)
+	p.publish(ctx, horizon, frontier)
 	p.reached.Add(1)
 	if p.afterPass != nil {
 		did, err := p.afterPass(ctx)
@@ -1152,7 +1152,7 @@ func (p *Purger) ready(i int) bool {
 // allocated their timestamps after the rollback ended); a head whose
 // successors' bound is unknown — a rolled-back head of a previous incarnation,
 // a purged head whose advance is deferred — holds the value where it is.
-func (p *Purger) publish(horizon, frontier uint64) {
+func (p *Purger) publish(ctx context.Context, horizon, frontier uint64) {
 	through := horizon
 	oldest := uint64(0)
 	history := 0
@@ -1192,9 +1192,9 @@ func (p *Purger) publish(horizon, frontier uint64) {
 	} else {
 		p.lag.Store(0)
 	}
-	metrics.SetGauge("undo.purge.history", float64(history))
-	metrics.SetGauge("undo.purge.lag_ts", float64(p.lag.Load()))
-	metrics.SetGauge("undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
+	metrics.SetGaugeContext(ctx, "undo.purge.history", float64(history))
+	metrics.SetGaugeContext(ctx, "undo.purge.lag_ts", float64(p.lag.Load()))
+	metrics.SetGaugeContext(ctx, "undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
 	if hold {
 		return
 	}

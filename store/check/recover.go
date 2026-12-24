@@ -8,9 +8,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -24,13 +23,17 @@ import (
 // recover besides the log: such transactions, or index builds that never finished. damage says
 // why the open refuses the store. The error reports that the recovery could not run.
 func recoverInMemory(ctx context.Context, o *overlay, dir string) (pending bool, damage, err error) {
+	ctx = metrics.Quiet(ctx)
 	c, err := paged.Assemble(ctx, dir, &paged.Options{
 		FS: o, WALFS: overlayWAL{o}, AssertNotCopied: true, Label: "verify",
 		// Only the open and the close write checkpoints.
 		CheckpointInterval: 1 << 62, CheckpointWALBytes: 1 << 62,
 	})
 	if err == nil {
-		pending, err = settle(ctx, c)
+		// The gauges of the process describe the stores it has open.
+		if c.Publisher, err = metrics.NewPublisher(&metrics.PublisherConfig{Sources: []func(){func() {}}}); err == nil {
+			pending, err = settle(ctx, c)
+		}
 		err = errors.Join(err, c.Close(context.WithoutCancel(ctx)))
 	}
 	switch {
@@ -40,9 +43,9 @@ func recoverInMemory(ctx context.Context, o *overlay, dir string) (pending bool,
 		return pending, nil, fmt.Errorf("%w: the recovery changes more than %d bytes", ErrMemory, o.limit)
 	case ctx.Err() != nil:
 		return pending, nil, ctx.Err()
-	case !errors.Is(err, pagefile.ErrCorrupt) &&
-		(errors.Is(err, pagefile.ErrIOFailure) || errors.Is(err, pagecache.ErrCacheExhausted) || errors.Is(err, memtrack.ErrPoolExhausted)):
-		// A file could not be read, or memory ran out: that says nothing about the store.
+	case !storecheck.IsDamage(err):
+		// A file could not be opened or read, or memory ran out: that says nothing about
+		// the store.
 		return pending, nil, fmt.Errorf("recover the store in memory: %w", err)
 	}
 	return pending, err, nil

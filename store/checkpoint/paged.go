@@ -686,7 +686,7 @@ func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	c.checkpoints.Add(1)
 	c.lastErr.Store(nil)
 	c.lastAt.Store(c.clk.Now().UnixNano())
-	metrics.SetGauge(metricPagedRedoDistance, float64(c.wlog.InsertPos()-c.lastRedo.Load()))
+	metrics.SetGaugeContext(ctx, metricPagedRedoDistance, float64(c.wlog.InsertPos()-c.lastRedo.Load()))
 	return nil
 }
 
