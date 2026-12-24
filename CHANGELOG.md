@@ -293,6 +293,10 @@ deprecated before.
 - **Breaking:** storage format 2.0. A store of a development build before it is refused with
   `store.LegacyFormatError`; no released version wrote one. `cmd/gograph-migrate` writes the new format
   (rmp #3996).
+- **Breaking:** the readers of `graph/io/csv` and `gograph-import` refuse a CSV record of more than 16 MiB, which they
+  accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
+  `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
+  of more than 262,144 cells (rmp #4030).
 - **Breaking:** `store/wal.Writer.MarkCheckpoint` takes the position up to which the log is durable, and the
   frames of the paged storage engine have version 6 and a header of `wal.PagedHeaderSize` bytes (rmp #3996).
 - An open that refuses a store writes nothing. It checked the data files only after it had opened the log,
@@ -438,9 +442,11 @@ deprecated before.
   in memory (rmp #4030):
   - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.
   - An interrupt takes effect within a row, also while the header is read.
-  - A CSV record of more than 16 MiB is refused with `csv.ErrRecordTooLarge` and its line; for a quote that is never
-    closed, that is the line of the quote. Such a file of 300 MB took 1.3 GB of memory. `gograph-import -max-record` and
-    `csv.Options.MaxRecordBytes` set another limit. `gograph-import` also refuses a row of more than 262,144 cells.
+  - A quote that is never closed is refused at the new limit of a record (under *Changed*). Such a file of 300 MB took
+    1.3 GB of memory.
+  - Many labels on one key no longer take a time that grows with their square: 60,000 took 5.5 s. A key with more
+    than 65,535 labels, which was refused at the end, is refused there.
+  - The error for a missing column names at most ten columns of the header, not all.
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).

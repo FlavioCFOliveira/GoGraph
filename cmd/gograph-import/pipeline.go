@@ -115,6 +115,10 @@ type csvFile struct {
 // whatever it holds, so the limit on the size of a record does not bound them.
 const maxColumns = 1 << 18
 
+// maxNodeLabels is the most labels of a node that bulk.Build accepts. The import stops
+// there, so the rows of one key cannot fill the memory with labels.
+const maxNodeLabels = 1<<16 - 1
+
 // ctxReader fails with the error of ctx once it is done, so that an interrupt takes
 // effect within a row, however long.
 type ctxReader struct {
@@ -300,15 +304,15 @@ func (p *pipeline) sortNodes(ctx context.Context) (*sortCursor, error) {
 	header := in.header
 	keyIdx := columnIndex(header, cfg.keyCol)
 	if keyIdx < 0 {
-		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %v)",
-			cfg.nodesPath, cfg.keyCol, header)
+		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %s)",
+			cfg.nodesPath, cfg.keyCol, columnList(header))
 	}
 	p.labelCol = make([]bool, len(header))
 	for _, name := range cfg.labelCols {
 		i := columnIndex(header, name)
 		if i < 0 {
-			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %v)",
-				cfg.nodesPath, name, header)
+			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %s)",
+				cfg.nodesPath, name, columnList(header))
 		}
 		p.labelCol[i] = true
 	}
@@ -370,8 +374,8 @@ func (p *pipeline) sortEdges(ctx context.Context) (*sortCursor, error) {
 	header := in.header
 	srcIdx, dstIdx := columnIndex(header, cfg.srcCol), columnIndex(header, cfg.dstCol)
 	if srcIdx < 0 || dstIdx < 0 {
-		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %v)",
-			cfg.edgesPath, cfg.srcCol, cfg.dstCol, header)
+		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %s)",
+			cfg.edgesPath, cfg.srcCol, cfg.dstCol, columnList(header))
 	}
 	typeIdx, weightIdx := columnIndex(header, cfg.typeCol), columnIndex(header, cfg.weightCol)
 	p.edgeCols = newPropNames(header)
@@ -472,7 +476,7 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		cols    = p.nodeCols
 		key     []byte // the current group's key
 		keyEnc  []byte
-		labels  []string
+		labels  labelSet
 		props   []bulk.Property
 		node    bulk.Node
 		pending bool
@@ -486,13 +490,14 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		if keyEnc, err = codec.Encode(keyEnc[:0], string(key)); err != nil {
 			return err
 		}
-		node = bulk.Node{Key: keyEnc, Labels: labels, Props: props}
+		node = bulk.Node{Key: keyEnc, Labels: labels.list, Props: props}
 		if !yield(&node, nil) {
 			stopped = true
 		}
 		cols.reset()
 		clear(props) // drop the values' references until the next node
-		labels, props = labels[:0], props[:0]
+		labels.reset()
+		props = props[:0]
 		return nil
 	}
 	for n := 0; ; n++ {
@@ -532,7 +537,10 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 			}
 			cells = tail
 			if p.labelCol[col] {
-				labels = addLabel(labels, cell)
+				labels.add(cell)
+				if len(labels.list) > maxNodeLabels {
+					return fmt.Errorf("node %q has more than %d labels", key, maxNodeLabels)
+				}
 				continue
 			}
 			props = cols.set(props, int(col), string(cell), p.cfg.stringProps) //nolint:gosec // G115: col < len(cols.ids), checked above
@@ -544,15 +552,42 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 	return nil
 }
 
-// addLabel appends label to labels unless it is already there.
-func addLabel(labels []string, label []byte) []string {
-	for _, l := range labels {
-		if l == string(label) {
-			return labels
-		}
-	}
-	return append(labels, string(label))
+// labelSet collects the distinct labels of one node, in the order of their first
+// appearance.
+type labelSet struct {
+	list []string
+	seen map[string]struct{} // the labels of list once they are many, else nil
 }
+
+// fewLabels is the number of labels up to which a set compares a label with each: for
+// so few that is faster than a map.
+const fewLabels = 16
+
+// add adds label unless it is already there.
+func (s *labelSet) add(label []byte) {
+	if s.seen == nil {
+		if slices.ContainsFunc(s.list, func(l string) bool { return l == string(label) }) {
+			return
+		}
+		if len(s.list) == fewLabels {
+			s.seen = make(map[string]struct{}, 4*fewLabels)
+			for _, l := range s.list {
+				s.seen[l] = struct{}{}
+			}
+		}
+	} else if _, ok := s.seen[string(label)]; ok {
+		return
+	}
+	l := string(label)
+	s.list = append(s.list, l)
+	if s.seen != nil {
+		s.seen[l] = struct{}{}
+	}
+}
+
+// reset empties the set for the next node. It drops the map, whose clearing would cost
+// its size again for each later node.
+func (s *labelSet) reset() { s.list, s.seen = s.list[:0], nil }
 
 // keyReader reads the key file: the distinct node keys in ascending order,
 // the n-th (from 0) being node pagefile.FirstID+n.

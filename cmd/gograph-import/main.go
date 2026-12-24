@@ -298,6 +298,26 @@ func columnIndex(header []string, name string) int {
 	return -1
 }
 
+// columnList describes header for an error: up to ten names, each cut to 40 bytes, and
+// how many there are when that is not all.
+func columnList(header []string) string {
+	const names, bytes = 10, 40
+	var b strings.Builder
+	for i, h := range header[:min(len(header), names)] {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if len(h) > bytes {
+			h = strings.ToValidUTF8(h[:bytes], "") + "…"
+		}
+		b.WriteString(strconv.Quote(h))
+	}
+	if len(header) > names {
+		fmt.Fprintf(&b, ", … %d in all", len(header))
+	}
+	return b.String()
+}
+
 // isDecimal reports whether s is a decimal number with a point or an exponent.
 // strconv.ParseFloat accepts more, all of it text here: an integer too large for
 // an int64, whose digits a float would drop, the words Nan, Inf and Infinity, and
