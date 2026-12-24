@@ -35,6 +35,7 @@ var goGuides = []string{
 	"docs/migration-v1.md",
 	"docs/operations-larger-than-ram.md",
 	"docs/persistence.md",
+	"docs/production.md",
 	"docs/semver.md",
 	"docs/tier2.md",
 }

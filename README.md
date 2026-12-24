@@ -177,6 +177,9 @@ release does **not** establish.
   operator API. Engine-wide memory ceilings are bounded by default and derived
   from a container's cap where one exists.
 
+**To run GoGraph in production, start with [docs/production.md](docs/production.md)**: configuration, limits,
+monitoring, backup, upgrade and the known limits.
+
 Subsystem references: [docs/persistence.md](docs/persistence.md)
 (opening a store, durability, recovery, backup and restore, stopped stores, upgrade) · [docs/tier2.md](docs/tier2.md) (csrfile)
 · [docs/io.md](docs/io.md) (interchange formats)

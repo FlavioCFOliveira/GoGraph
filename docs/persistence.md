@@ -127,7 +127,6 @@ The format gate runs first and writes nothing (format §3.3):
 |---|---|
 | absent or empty | a new, empty store is created by `bulk.Build` with no input, then opened |
 | `wal.control` v4 and `pages/` | the store is opened and recovered (§7) |
-| a store of a development build before storage format 2.0 (`wal.control` v3) | `*store.LegacyFormatError`; no conversion exists: create the store again from its source data |
 | a store created with other codecs | `*store.CodecMismatchError` (wraps `store.ErrFormat`), see below |
 | a store of a newer format or with a feature this build does not know | error wrapping `store.ErrFormat` |
 | `wal.control` v1/v2, or a single-file WAL without control file | `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`); its message names `cmd/gograph-migrate` |
@@ -226,6 +225,10 @@ Lock order: admission slot first, then the Cypher schema gate. No statement wait
 
 Writes are first-updater-wins. A write refused by a version committed after the transaction's snapshot, or by a writer still in flight, returns `mvcc.ErrSerializationConflict`. `Update` re-runs `fn` at once after a newer committed version and waits behind an in-flight writer, keeping its place in the queue; after `mvcc.DefaultWaitBudget` (1 s) it returns the last refusal wrapped in `mvcc.ErrWaitBudgetExceeded` (which also satisfies `errors.Is(err, mvcc.ErrSerializationConflict)`). A write of an explicit transaction (`Begin`) is not re-run: its refusal is returned to the caller. A writer blocked by an in-flight explicit transaction is refused at once rather than parked, because an explicit transaction may run caller code across round-trips. Isolation level and anomalies: [`isolation-design.md`](isolation-design.md).
 
+**A node with many relationships.** The relationships of one type at one node leave the node record once in their life, when they pass 170 (255 in a store without weights). A transaction that began before that change was committed, and writes a relationship of that type at that node, gets `mvcc.ErrSerializationConflict`; it succeeds when it is run again. After the change, writers of different relationships of the node do not conflict (rmp #4033).
+
+**Indexes and constraints beside writers.** `CREATE INDEX` and `CREATE CONSTRAINT` run while others write. The build first waits until every transaction that was open before it has ended, read-only ones and idle ones too, bounded by its context; end them first. `DROP INDEX` does not wait for them.
+
 A UNIQUE insert refused by a transaction that is committing waits for it, then checks again: the loser gets a constraint violation, not a serialization conflict (D651). A wait that would close a cycle of committing transactions dooms the waiter instead.
 
 ### 5.4 Commit
@@ -315,7 +318,7 @@ Some file systems give no stable identity, so that every open looks like the fir
 
 Do not make a copy out of hard links: the store refuses a data file or a log segment with a second link (`*store.SharedFilesError`).
 
-**Never copy the directory of an open store**, also when nothing seems to write to it. A copy reads the files one after another, while commits append to the WAL and checkpoints rewrite pages, move the redo position in `wal.control` and delete WAL segments. The copy then mixes several instants of the store. An open does not detect every such copy: some open without an error and later fail with `store.ErrCorruption`, and some answer with wrong values and no error at all.
+**Never copy the directory of an open store**, also when nothing seems to write to it. A copy reads the files one after another, while commits append to the WAL and checkpoints rewrite pages, move the redo position in `wal.control` and delete WAL segments. The copy then mixes several instants of the store. The first open of a copy refuses it when it sees that (`*store.MixedFilesError`); do not count on it, and use `BackupDir`.
 
 ### Back up an open store
 
@@ -428,7 +431,10 @@ Compare the figures with those of the store at the time of the backup.
 
 ### Check and repair
 
-`check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole closed store and reports what is damaged, by file, page and rule. It writes nothing. `CrossReferences` (`-cross`) also checks the content against itself; after a crash, open and close the store before that.
+`check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole closed store and reports what is damaged, by file, page and rule. It writes nothing. `CrossReferences` (`-cross`) also checks the content against itself.
+
+It also reads a store that was not closed, as a killed process leaves it: a sound one gives no finding that counts as damage. For `-cross` after a crash, open and close the store first.
+<!-- rmp #4049: check when the fix lands, then delete this line -->
 
 The content check reports a property index that lacks an entry (rule `property-index`) and two holders of one value under a UNIQUE constraint (rule `constraint`). The records are the data and the index is derived from them, so no backup is needed: drop the index and create it again. For a constraint, drop it, find the values held twice (`MATCH (n:L) WITH n.k AS k, collect(n) AS ns WHERE size(ns) > 1 RETURN k, ns`), correct them and create the constraint again; `CREATE CONSTRAINT` refuses while a value is held twice. `Repair` does not do this: it only cuts a damaged log.
 
@@ -510,4 +516,4 @@ To recover, close the store and open it again. `Close` returns the cause; that i
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `a53279d9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `e11ab547`: every section was read again and compared with the code; the backup, verify, restore and repair steps and the programs were run. The measurement in §3.2 was not repeated. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

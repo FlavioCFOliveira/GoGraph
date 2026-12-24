@@ -814,8 +814,9 @@ the project applies — the race detector and coverage counters — so it applie
 neither. Since 2026-09-15 it is also the only phase built **without** `-race`,
 which makes it the only phase in which the repository's `//go:build !race` files
 compile at all; its package list is chosen on that basis and the Makefile records
-the measurement. Cost: **50 s** for seven packages (2026-09-15, reference host);
-`bench/cyclicjoin`, the eighth, adds about 22 s.
+the measurement. `./cypher` alone takes about 3 minutes on a
+quiet Apple M4 and has taken 7 on a busy one; the other seven packages take well
+under a minute together.
 
 ### Why every layer passes an explicit `-timeout`
 
@@ -939,7 +940,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 5 | `build` | 8.2 s | `go build ./...` |
 | 6 | `vulncheck` | 2.7 s | `govulncheck` over the module (needs the network) |
 | 7 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
-| 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
+| 8 | `test-uninstrumented` | 50 s then; more than 3 min now (see above) | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
 | 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** |
 | 11 | `test-fw-invariants` | not measured in `make ci` | the kernel cursor state machine, built with `-tags=gograph_invariants` — its only run |
@@ -977,7 +978,7 @@ across the seven packages carrying such a file measured **seven** tests present
 only in the non-race build; six of them ran in no other stage. Two bound the
 allocation a forged length prefix can provoke — security assertions — and three
 pin the production form of the barrier guard. Their packages therefore joined
-`UNINSTR_PKGS`, which is what takes `test-uninstrumented` from 1 s to 50 s. That
+`UNINSTR_PKGS`, which took `test-uninstrumented` from 1 s to 50 s then. That
 is a strengthening, not a like-for-like move: under `cover-gate` those allocation
 assertions ran with coverage counters active, and coverage counters allocate on
 their own account.
@@ -1431,4 +1432,4 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `2ef8127e`: the layers, tags, `make` targets and file names; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-24 against commit `e11ab547`: the layers, tags, timeouts, budgets, `make` targets and file names; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

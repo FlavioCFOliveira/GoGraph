@@ -675,4 +675,4 @@ and update the "Last reviewed" footer at the bottom of this file.
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `76cdae1a`. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-24 against commit `e11ab547`: the packages, files, targets, breakpoints and counts it names; no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

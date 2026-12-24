@@ -1,5 +1,4 @@
 # Changelog
-
 All notable changes to GoGraph are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
@@ -9,8 +8,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ### Breaking changes since v0.19.0
 
 The snapshot and WAL engine is replaced by a paged storage engine. A program that uses v0.19.0 needs changes to its
-source, and its stores need a conversion. Changes in the results of Cypher statements are marked **Breaking** under
-*Changed*.
+source, and its stores need a conversion. What the engine itself got wrong while it was built is not listed below,
+because no release had it.
 
 **Storage format.** A store is a set of page files, a WAL of frame version 6 and a `wal.control` of version 4
 ([docs/semver.md](docs/semver.md#on-disk-formats)).
@@ -69,6 +68,77 @@ no second type on a relationship. Address a relationship by its handle.
 - Always an empty result: `Graph.EdgeLabelsAt`, `EdgeLabelsAtAsOf`, `EdgePropertiesAt`, `EdgePropertiesAtAsOf`;
   `ReadView.EdgeLabelsAt`, `EdgePropertiesAt`, `EdgeWeight`, `OutDegreeByTypeBoundedByID`.
 
+**Results of Cypher statements.**
+
+- Expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
+  null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
+  projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
+  and one that is no string, is an error too. A null operand still gives null. An error does not hide a
+  result that another operand decides: `error OR true` is true (rmp #3920).
+- `sum()`, `avg()`, `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()`
+  raise `InvalidArgumentType` for a value that is neither null nor of a type they accept; they skipped
+  it. `sum()` and `avg()` accept durations and return a duration, where they returned 0 and null;
+  numbers and durations in one group are an error (rmp #3919).
+- A component that a temporal value or a point does not have (`duration('P1D').foo`,
+  `localtime('10:00').year`) is an error; it gave null (rmp #3931).
+- `CREATE` and `MERGE` of a relationship at a null node raise an `ArgumentError`. `CREATE`, and
+  `MERGE` of one relationship between bound nodes, left the relationship out without an error (rmp #3928).
+- An `ORDER BY` key whose evaluation fails ends the statement with that error, as the same
+  expression in `RETURN` does; it was sorted as null, in an arbitrary order. The percentile argument of
+  `percentileCont()` and `percentileDisc()` must be a number; an error, a null or another value was taken
+  for 0.5 (rmp #3916).
+- The temporal functions follow Neo4j 5 where the openCypher TCK is silent (rmp #3921):
+  - A string that is no temporal value raises an `ArgumentError`; it gave null. So does a value that does
+    not exist, in a string or a map: `localtime('99:99')` gave `100:39`, `date('2019-366')` a day of 2020
+    and `date({year: 2020, month: 13})` a day of 2021. `24:00`, second 60, more than nine decimals of a
+    second, an offset beyond ±18:00, `duration('P')`, units out of order (`P1M1Y`) and a duration longer
+    than an Int64 of seconds are refused.
+  - A map component must be an Integer. A smaller unit needs the larger one (`{year: 2020, day: 5}` needs
+    `month`), a date needs `year`, the components of two date forms do not mix, and `duration()` refuses a
+    key it does not know, which it ignored.
+  - An unknown time zone, `timezone: null` and an offset that the named zone does not have are errors;
+    they gave UTC or were ignored. `EST`, `HST`, `MST` and `ROC` are no zone names. A `timezone` that is
+    an offset is written `±HH:MM`.
+  - A time that a clock change skips moves forward by the gap, and one that it repeats is the first of the
+    two, in every zone. `time({…, timezone: 'Asia/Tokyo'})` applies the zone, which it ignored.
+  - `X.truncate()` refuses an unknown unit and a source without the date or the time it needs, and applies
+    `week`, `quarter`, `ordinalDay` and `dayOfQuarter`, which it ignored.
+- The branches of a UNION must return the same column names, also with `*` and without
+  AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
+  write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
+- Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
+  (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
+  node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`
+  was compared by its offset everywhere. Neo4j compares both by offset; `docs/cypher.md` states the difference and
+  what happens to data that hold such pairs. `lpg.CompareTemporal` returns 0 for them. Earlier versions are
+  affected.
+
+**Values, import and the log.**
+
+- The readers of `graph/io/csv` and `gograph-import` refuse a CSV record of more than 16 MiB, which they
+  accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
+  `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
+  of more than 262,144 cells (rmp #4030).
+- `store/wal.Writer.MarkCheckpoint` takes, as a second argument, the position up to which the log is durable (rmp
+  #3996).
+- Values that were changed without an error on their way in or out are refused or kept
+  exactly (rmp #4000):
+  - `BindParams` refuses a `uint` or `uint64` above `math.MaxInt64` with `ErrUnsupportedParamType`, which
+    names the parameter and the position; it bound a negative number, which was then stored.
+  - A write refuses an `expr.DateValue` that is no day of the calendar and an `expr.LocalDateTimeValue`
+    whose clock is not in UTC; it stored another day or another time.
+  - A date-time in a zone whose name has no slash (`CET`, `Japan`) keeps the zone in its text, in the
+    store and over Bolt; it kept the offset. A `time.FixedZone` that carries the name of a zone with
+    another offset keeps its offset; it was stored with the zone.
+  - Bolt refuses a Date, LocalDateTime or DateTime parameter outside the openCypher years, and a Duration
+    of -2^63 seconds with negative nanoseconds; they wrapped to other values.
+  - `gograph-import` stores an integer beyond 64 bits, and cells such as `Nan`, `Infinity` and `0x1p4`,
+    as the string they are; it stored floats. It skips a byte order mark instead of adding it to the name
+    of the first column.
+  - The JSON Lines reader refuses a lone surrogate escape (`\ud800`), and GraphML refuses it in labels and
+    lists; it became U+FFFD. Both refuse a list element that is not a pair of strings.
+  - The DOT writers refuse a node key that is not valid UTF-8; its bytes became U+FFFD.
+
 **Removed packages.** `store/bulkimport`; use `store/bulk.Build` or `cmd/gograph-import`. Outside the API that
 [docs/semver.md](docs/semver.md) defines: `cmd/sim`, `cmd/sim-xrelease-helper`, `bench/csrorder` and `examples/`.
 
@@ -76,7 +146,7 @@ no second type on a relationship. Address a relationship by its handle.
 deprecated before.
 
 - `bolt/server` (1):
-  - `NextBookmark`. **Replacement:** none; each `Server` numbers its own bookmarks.
+  - `NextBookmark`. **Replacement:** none; each `Server` numbers its own bookmarks (rmp #3772).
 - `cypher` (16):
   - methods and fields of `Engine`: `ConstraintSpecsForSnapshot`, `IndexSpecsForSnapshot`, `RecoveredIndexPopulation`;
     `ConstraintDefsFromRecovery`, `IndexDef`, `IndexDefsFromRecovery`, `IndexPayloadSource`,
@@ -206,25 +276,105 @@ deprecated before.
 1. Stop the program and copy the store directory (`cp -Rp STORE BACKUP`).
 2. Build the converter: `go build -o gograph-migrate ./cmd/gograph-migrate` in a checkout of this version. It converts
    stores with `string` keys and `float64` weights.
-3. Run `gograph-migrate -store STORE`. It prints the number of nodes and relationships it wrote and the path of the kept
-   original.
+3. Run `gograph-migrate -store STORE`. Its first line names the kept original; its second line counts the nodes,
+   relationships, labels, properties, constraints and indexes of the new store.
 4. When it refuses with `the old WAL tail needs the previous engine's recovery`, nothing has changed. That is the normal
    answer for a store whose constraints were created after its last checkpoint. Take one checkpoint with v0.19.0, using
    the program in [docs/migration-v1.md](docs/migration-v1.md#tails-that-need-the-previous-engine), and repeat step 3.
+   When it refuses with `ErrTornTail` or says that a part of the store is missing, see
+   [Incomplete stores](docs/migration-v1.md#incomplete-stores).
 5. Change the program: `lpg.New` as above; `cypher.NewEngineWithOpened(opened)` in place of the constructors with
    constraints, schema or recovery; no `store/checkpoint` wiring; `Opened.PagedRecovery` in place of `Opened.Recovery`.
-6. Open the store, and compare the counts of nodes and relationships, the constraints and the indexes with those from
-   before.
+6. Open the store, and compare the second line of step 3 with the counts of the old store
+   ([docs/migration-v1.md](docs/migration-v1.md#verification) has the statements).
 7. To go back: `mv STORE STORE.migrated`, `mv STORE.v2-backup STORE`, and start the program built with v0.19.0.
+
+### Security
+
+- A pattern of `=~` is bounded in size, and a long match ends with the context of its
+  statement. A pattern of 24 KB took 512 MiB for its groups, which are no longer kept, and a match of 64 KiB
+  held a deadline of 200 ms for 4.5 s. The cache of compiled patterns is bounded by bytes too (rmp #3988).
+- A statement whose work is inside one expression ends at its deadline. `x IN list` in a
+  comprehension, comparisons and sorts of large lists, string functions, `sort()`, the expressions of
+  `LIMIT`, `SKIP` and `SHOW … WHERE`, and `ORDER BY`, `DISTINCT` and grouping by a list did not look at the
+  context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
+  not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
+  20,000,000 values or 1,000 levels (rmp #3987).
+- The processor time of parsing one statement is bounded. Nested comprehensions and patterns took time with
+  the cube of their depth: 6.5 s for 1,717 bytes. A statement whose brackets make the parser read more than 1,200 tokens
+  ahead (and one more for each 8 of its own), such as 29 comprehensions around one another, is now refused with
+  `cypher.ErrStatementTooComplex`; the TCK needs at most 36 (rmp #4043).
+- A statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
+  took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
+  it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took
+  32 s in v0.19.0. Every part is now visited once, and a done context ends the lexer and the compilation. `ast.Walk`
+  visits the `WITH` clauses of a parsed query once, not twice, and `ast.SingleQuery.OtherWith` is new. A statement with
+  a literal in the `WHERE` of a `WITH` can now share its plan. The error of a very deep statement no longer repeats
+  every rule around it once its text has 4 KB (rmp #4046).
+- The text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
+  statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
+  `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
+  indentation (`…101 └─ Filter`), and a cell of a table has at most 500 characters. The text counts for
+  `MaxStatementMemory` and `MemoryBudget` (rmp #4041).
+- What the parser remembers of the grammar has a bound of about 128 MiB for the process. It grew with
+  every statement of a new shape and was never freed: 1,000 statements of random nested brackets, some 200 bytes each,
+  left 2.3 GB, outside every limit. Earlier versions are affected. New metrics:
+  `cypher.parser.prediction_cache.bytes`, `.capacity_bytes` and `.resets` (rmp #4042).
+- The memory of parsing counts for `MaxStatementMemory` and `MemoryBudget`. It was outside every limit:
+  a list of 450,000 numbers, a text of 900 KB, took 1.4 GB, and the statements of several clients added up. A text of
+  more than 2 KiB now reserves the estimate of its parse first, and waits for room like any statement. One that can
+  never fit is refused with `ErrStatementMemoryExceeded`, so **a long statement that ran under a small limit can now be
+  refused**: a list of numbers needs about 1.4 KB for each byte of its text. A chain of names and subscripts that is too
+  deep is refused before its tree is built, and a text with an error is read only up to the error. The plan cache keeps
+  at most 256 MiB of plans of long texts. `cypher/ir.ParseDDLReserved` and `cypher/parser.Options.Reserve` are new
+  (rmp #4031).
+- `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
+  `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
+  limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
+  (rmp #3986).
+- A statement of thousands of clauses no longer takes gigabytes over an empty graph.
+  `OPTIONAL MATCH ()` 8,000 times allocated 2.7 GiB outside every limit. What a plan holds for its length is
+  now estimated, charged to the statement, and refused with `cypher.ErrStatementMemoryExceeded` above
+  `MaxStatementMemory`, or above 1 GiB without it. The build of a chain of hops, and the variables of
+  `ExplainTable` and `ExplainLogical`, no longer grow with the square and the cube of the statement
+  (rmp #3985).
+- One statement below 1 MiB no longer ends the host process with a stack overflow. Chains of
+  `.name` or `[index]`, thousands of clauses, relationships, pattern parts or `UNION` branches, and values
+  that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
+  `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
+  nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
+- An unterminated escaped name, string or comment no longer hides nesting from the limits of the parser: one open
+  backtick followed by some hundred thousand parentheses ended the process with a stack overflow. The text is refused,
+  with the place of the opener, and brackets and `CASE` are counted again on the tokens the parser reads (rmp #4027).
+- A small hostile CSV file no longer costs `gograph-import` minutes, or it and `graph/io/csv` a multiple of the file
+  in memory (rmp #4030):
+  - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.
+  - An interrupt takes effect within a row, also while the header is read.
+  - A quote that is never closed is refused at the new limit of a record (under *Changed*). Such a file of 300 MB took
+    1.3 GB of memory.
+  - Many labels on one key no longer take a time that grows with their square: 60,000 took 5.5 s. A key with more
+    than 65,535 labels, which was refused at the end, is refused there.
+  - The error for a missing column names at most ten columns of the header, not all.
+- `bolt/server`: clients that finished the Bolt handshake and stayed silent could hold every connection
+  slot for ever, without credentials (rmp #3989).
+- `bolt/server`: a client that stopped reading held its connection for ever, and `Serve` never returned
+  after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
 
 ### Added
 
+- The paged storage engine: a store can be larger than memory. New packages: `graph/lpg/paged`, `graph/lpg/value`,
+  `graph/codec`, `graph/csr/storecsr`, `store/pagefile`, `store/pagecache`, `store/record`, `store/btree`,
+  `store/index`, `store/undo`, `store/kernel`, `store/check` and `store/txn/pagedcommit`; `store.OpenPagedCtx`,
+  `store/bulk.Build`; and the commands `cmd/gograph-migrate` and `cmd/gograph-check`. How to run it:
+  [docs/production.md](docs/production.md).
 - `cypher/ir.NamedPath.Reversed`: the plan below walks the path from its last node (rmp #3897).
 - `CALL db.schema.visualization()` returns the schema of the data: one row with a virtual node for each label and a
   virtual relationship for each combination of start label, type and end label that exists. It returned no row.
   `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271).
 - `store.ErrNoWriteSlot` (`graph/lpg/paged.ErrNoWriteSlot`), `paged.DefaultAdmissionWait` (5 s) and the metric
-  `paged.admission.refused` (rmp #4013).
+  `paged.admission.refused`: a write is refused when open transactions hold every write slot of the store and none has
+  ended for 5 s; over Bolt it is `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. While write
+  transactions end, a writer waits for its turn (rmp #4013).
 - `store.ErrWritesRefused` (`graph/lpg/paged.ErrWritesRefused`): `Opened.Health` returns it while the store
   serves reads and refuses new write transactions, with the bound that is used up and for how long the oldest
   snapshot has held purge back. `mvcc.ErrNoUndoStream` and `undo.ErrUndoSpace` say the latter too. New gauges
@@ -232,16 +382,15 @@ deprecated before.
   `undo.purge.held_seconds` and `undo.purge.held_commits`; new fields `mvcc.CommitStatusStats.Entries`,
   `Serving` and `Ready`, `undo.PurgeStats.HeldFor` and `HeldCommits`, and `mvcc.CommitStatus.Entries`
   (rmp #3959).
-- `graph/codec.Named` and `Name`: the name of a codec's wire form. A store records the names of its codecs and
-  refuses to open with others (`store.CodecMismatchError`, `store.ErrFormat`). `bulk.BuildOptions.Codecs`
-  passes them to a build (rmp #3996).
+- `graph/codec.Named` and `Name`: the name of a codec's wire form. A store records the names of its codecs and refuses
+  to open with others (`store.CodecMismatchError`, `store.ErrFormat`). `bulk.BuildOptions.Codecs` passes them to a
+  build, which fails with `bulk.ErrUnnamedCodec` when one is missing, unless `BuildOptions.UnnamedCodecs` states that
+  the codecs have no names (rmp #3996).
 - `cypher/ast.WalkScopes`: `Walk` that also says when a node is left (rmp #4007).
 - `cypher/expr.Work`, `NewWork`, `CompareWork`, `IsNested` and `NestedElements`, with which an operator ends
   a long comparison at the deadline (rmp #3987).
 - `cypher.EngineOptions.MaxRegexSize` (default 20,000 instructions), `cypher.ErrRegexTooLarge` and
   `cypher/expr.EvalError.Unwrap`; the gauge `cypher.expr.regex_cache.bytes` (rmp #3988).
-  passes them to a build, which fails with `bulk.ErrUnnamedCodec` when one is missing, unless
-  `BuildOptions.UnnamedCodecs` states that the codecs have no names (rmp #3996).
 - Package `store/check`: `Verify` and `Repair`, with `VerifyOptions`, `VerifyReport`, `VerifyFinding`, `RepairOptions`,
   `RepairReport`, `LostCommit` and `ErrNotRepairable`, and the command `cmd/gograph-check`: a check of a closed
   store that reads every page, and a repair that ends a damaged log in a copy and names the lost commits
@@ -293,80 +442,14 @@ deprecated before.
   this reads less, instead of every `C` and its relationships. A named path that ends at a node of the row, in an
   `OPTIONAL MATCH` or a subquery, is walked from that node. Rows are the same; without `ORDER BY` their order can
   differ. `EngineOptions.DisableAnchorSwap` switches the first off (rmp #3897).
-- A write is refused with `store.ErrNoWriteSlot` when every write slot of the store is held and no write
-  transaction has ended for 5 s; over Bolt it is
-  `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. Idle explicit transactions made every other
-  writer wait without an error for as long as its context lived. While write transactions end, a writer still
-  waits for its turn. `Opened.Health` reports the state with `store.ErrWritesRefused` (rmp #4013).
-- **Breaking:** storage format 2.0. A store of a development build before it is refused with
-  `store.LegacyFormatError`; no released version wrote one. `cmd/gograph-migrate` writes the new format
-  (rmp #3996).
-- **Breaking:** the readers of `graph/io/csv` and `gograph-import` refuse a CSV record of more than 16 MiB, which they
-  accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
-  `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
-  of more than 262,144 cells (rmp #4030).
-- **Breaking:** `store/wal.Writer.MarkCheckpoint` takes the position up to which the log is durable, and the
-  frames of the paged storage engine have version 6 and a header of `wal.PagedHeaderSize` bytes (rmp #3996).
-- An open that refuses a store writes nothing. It checked the data files only after it had opened the log,
-  which may cut an unfinished frame at its end (rmp #3996).
 - `bolt/server`: a connection that has not authenticated after 30 s, and one whose client stops for
   15 min in the middle of a message or of reading a response, is closed. Before, neither had a limit.
   Idle connections after `LOGON` are not affected. Set `Options.AuthTimeout` or `Options.StallTimeout`
   to change them, or to `NoTimeout` for the old behaviour (rmp #3989, #3990).
 - `bolt/server.Server.Shutdown` closes the connections that remain when its context ends, or after 30 s;
   it left them open. `Serve` does the same 30 s after its own context ends (rmp #3990).
-- **Breaking:** values that were changed without an error on their way in or out are refused or kept
-  exactly (rmp #4000):
-  - `BindParams` refuses a `uint` or `uint64` above `math.MaxInt64` with `ErrUnsupportedParamType`, which
-    names the parameter and the position; it bound a negative number, which was then stored.
-  - A write refuses an `expr.DateValue` that is no day of the calendar and an `expr.LocalDateTimeValue`
-    whose clock is not in UTC; it stored another day or another time.
-  - A date-time in a zone whose name has no slash (`CET`, `Japan`) keeps the zone in its text, in the
-    store and over Bolt; it kept the offset. A `time.FixedZone` that carries the name of a zone with
-    another offset keeps its offset; it was stored with the zone.
-  - Bolt refuses a Date, LocalDateTime or DateTime parameter outside the openCypher years, and a Duration
-    of -2^63 seconds with negative nanoseconds; they wrapped to other values.
-  - `gograph-import` stores an integer beyond 64 bits, and cells such as `Nan`, `Infinity` and `0x1p4`,
-    as the string they are; it stored floats. It skips a byte order mark instead of adding it to the name
-    of the first column.
-  - The JSON Lines reader refuses a lone surrogate escape (`\ud800`), and GraphML refuses it in labels and
-    lists; it became U+FFFD. Both refuse a list element that is not a pair of strings.
-  - The DOT writers refuse a node key that is not valid UTF-8; its bytes became U+FFFD.
-- **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
-  null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
-  projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
-  and one that is no string, is an error too. A null operand still gives null. An error does not hide a
-  result that another operand decides: `error OR true` is true (rmp #3920).
-- **Breaking:** `sum()`, `avg()`, `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()`
-  raise `InvalidArgumentType` for a value that is neither null nor of a type they accept; they skipped
-  it. `sum()` and `avg()` accept durations and return a duration, where they returned 0 and null;
-  numbers and durations in one group are an error (rmp #3919).
 - `stDev()` of one value is 0.0 instead of null, and `stDevP()` of one NaN or infinity is 0.0 instead of
   NaN (rmp #3919).
-- **Breaking:** a component that a temporal value or a point does not have (`duration('P1D').foo`,
-  `localtime('10:00').year`) is an error; it gave null (rmp #3931).
-- **Breaking:** `CREATE` and `MERGE` of a relationship at a null node raise an `ArgumentError`. `CREATE`, and
-  `MERGE` of one relationship between bound nodes, left the relationship out without an error (rmp #3928).
-- **Breaking:** an `ORDER BY` key whose evaluation fails ends the statement with that error, as the same
-  expression in `RETURN` does; it was sorted as null, in an arbitrary order. The percentile argument of
-  `percentileCont()` and `percentileDisc()` must be a number; an error, a null or another value was taken
-  for 0.5 (rmp #3916).
-- **Breaking:** the temporal functions follow Neo4j 5 where the openCypher TCK is silent (rmp #3921):
-  - A string that is no temporal value raises an `ArgumentError`; it gave null. So does a value that does
-    not exist, in a string or a map: `localtime('99:99')` gave `100:39`, `date('2019-366')` a day of 2020
-    and `date({year: 2020, month: 13})` a day of 2021. `24:00`, second 60, more than nine decimals of a
-    second, an offset beyond ±18:00, `duration('P')`, units out of order (`P1M1Y`) and a duration longer
-    than an Int64 of seconds are refused.
-  - A map component must be an Integer. A smaller unit needs the larger one (`{year: 2020, day: 5}` needs
-    `month`), a date needs `year`, the components of two date forms do not mix, and `duration()` refuses a
-    key it does not know, which it ignored.
-  - An unknown time zone, `timezone: null` and an offset that the named zone does not have are errors;
-    they gave UTC or were ignored. `EST`, `HST`, `MST` and `ROC` are no zone names. A `timezone` that is
-    an offset is written `±HH:MM`.
-  - A time that a clock change skips moves forward by the gap, and one that it repeats is the first of the
-    two, in every zone. `time({…, timezone: 'Asia/Tokyo'})` applies the zone, which it ignored.
-  - `X.truncate()` refuses an unknown unit and a source without the date or the time it needs, and applies
-    `week`, `quarter`, `ordinalDay` and `dayOfQuarter`, which it ignored.
 - The temporal strings also accept the forms of Neo4j that gave null: one-digit fields (`2020-1-1`),
   quarter dates (`2020-Q1-05`), a decimal comma, a leading `T`, `datetime('2020-01-01')` and durations with
   a sign before the `P` (rmp #3921).
@@ -386,9 +469,6 @@ deprecated before.
 - `keys()` returns the keys in ascending byte order (rmp #3788).
 - Conditions of a WHERE that read one side of a Cartesian product are applied before the product:
   `MATCH (a), (b) WHERE id(a) = $s AND id(b) = $d` no longer tests every pair of nodes (rmp #3825).
-- **Breaking:** the branches of a UNION must return the same column names, also with `*` and without
-  AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
-  write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
 - A pattern that names a variable holding a value of the wrong kind raises `InvalidArgumentType`
   instead of matching the entity whose id the value equals; an element of a list literal has a type,
   so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
@@ -416,64 +496,18 @@ deprecated before.
 - WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
   (rmp #3801).
 - Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
-- `DELETE`, `DETACH DELETE` and `MERGE` check that a node still exists without reading its labels and
-  properties (rmp #3599).
 - A count of the relationships of one or more types over a directed pattern with nothing else in it, such as
   `MATCH ()-[r:KNOWS]->() RETURN count(r)`, reads one durable counter per type instead of expanding every
   node. The plan shows `PagedRelCount` (rmp #3582).
-- `CREATE INDEX` on a property and `CREATE CONSTRAINT ... IS UNIQUE` read the nodes of the label, or the
-  relationships of the type, through its index when they are at most half of the store. Before, they read
-  every node or relationship (rmp #3583).
 - `make test-short`, and so `make ci`, reports a package above `HARD_BUDGET` and no longer fails on it
   (rmp #3935).
-- Counting or testing the relationships of a node with a very large number of them no longer allocates
-  memory for each relationship, as in `COUNT { (a)-[:K]->() }` or `WHERE (a)<-[:K]-(:L)` (rmp #3576, #3535,
-  #3569).
-- In a pattern of several hops that is not run column by column, the label of a hop's end node is tested while
-  the relationships are read. `EXPLAIN` and `PROFILE` then show no `Filter` above that hop (rmp #3533).
-- A `CASE` that is only tested for null no longer loads the whole node it returns (rmp #3571).
-- A statement whose plan is cached allocates less for each run: 17 objects instead of 21 for a count by
-  label, 38 instead of 46 for a point lookup of five properties (rmp #3534, #3568, #3570).
-
-### Removed
-
-- **Breaking:** `bolt/server.NextBookmark`. No server used it since each `Server` numbers its own
-  bookmarks (rmp #3772, #3774); it kept a process-wide counter.
 
 ### Fixed
 
-- A transaction could stop seeing its own changes to the relationships of a node, without an error, when another
-  transaction made that node pass about 170 relationships of a type (255 without a weight) after the first one had
-  begun. A `MERGE` from the node could then create a duplicate, and a `DELETE` or `SET` could do nothing, also within
-  one autocommit statement. The first transaction is now refused with a serialization conflict, as for every other
-  change of such a node; an autocommit statement runs again. `DETACH DELETE` of the node reports that conflict and no
-  longer "node still has relationships". The same conflict refuses a relationship to such a node when another
-  transaction deleted the node and created it again under its key meanwhile; it was added to the new node. v0.19.0 is
-  not affected (rmp #4033).
 - A panic in the clauses before or after a `CALL { … } IN TRANSACTIONS`, in a procedure or function of the host for
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the
   statement and apply those batches twice (rmp #4034).
-- A `CREATE INDEX` or `CREATE CONSTRAINT` that fails while it reads the existing data no longer leaves its
-  definition behind when the undo space is full: a UNIQUE constraint stayed in force until the next open, and the same
-  `CREATE` was refused because the name existed. A drop that fails for another reason is made up for by the next schema
-  statement (rmp #4038).
-  - A `DROP` that meets a step of a build waits for that step. It failed with `record.ErrSchemaConflict`, also with
-    `IF EXISTS`.
-- A transaction rolled back while `CREATE INDEX` or `CREATE CONSTRAINT` ran could remove an index entry that committed
-  data needs, for good and without an error: reads by that index missed the node or relationship, and a UNIQUE
-  constraint accepted a second holder of the value. It took a transaction that wrote the value the entity already had,
-  by removing and setting a label for example. The build now waits until such a transaction has ended. A development
-  store that built an index beside other writers should be checked with `gograph-check verify -cross`
-  ([docs/persistence.md](docs/persistence.md#check-and-repair)). v0.19.0 is not affected (rmp #4035).
-- An index dropped while its `CREATE INDEX` was still reading the store stayed registered. Every later write of that
-  label and property failed with "tree not found" until the store was opened again. In a store that had created some 4,000
-  indexes before, an index created next could make it an index in use without its entries, and reads by that property
-  missed rows; the build of the dropped index could also go on in the next one, and make it lose entries. A constraint
-  dropped at the moment its creation was committed could stay in force in the same way.
-  In such a store the rollback of a transaction, also one that a crash had cut off, could remove entries of the index
-  that had taken the place of a dropped one, and a UNIQUE constraint then accepted a second holder of a value. The place
-  of a dropped index is now given away only when no unfinished rollback can name it. v0.19.0 is not affected (rmp #4040).
 - A clause after a leading `CALL { … } IN TRANSACTIONS` whose body returns nothing read a column that is not its own:
   `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
   after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,
@@ -482,27 +516,6 @@ deprecated before.
   engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
   existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of
   a definition that another one dropped and created again under the same name (rmp #4029).
-- A write beside `CREATE INDEX` could leave an entry in the new index that was never removed. No read returned a wrong
-  row, but it took space, and `gograph-check verify -cross` reported it as damage. Create the index again to remove such
-  an entry. v0.19.0 is not affected (rmp #4036).
-- A small hostile CSV file no longer costs `gograph-import` minutes, or it and `graph/io/csv` a multiple of the file
-  in memory (rmp #4030):
-  - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.
-  - An interrupt takes effect within a row, also while the header is read.
-  - A quote that is never closed is refused at the new limit of a record (under *Changed*). Such a file of 300 MB took
-    1.3 GB of memory.
-  - Many labels on one key no longer take a time that grows with their square: 60,000 took 5.5 s. A key with more
-    than 65,535 labels, which was refused at the end, is refused there.
-  - The error for a missing column names at most ten columns of the header, not all.
-- Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
-  (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
-  node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`
-  was compared by its offset everywhere. Neo4j compares both by offset; `docs/cypher.md` states the difference and
-  what happens to data that hold such pairs. `lpg.CompareTemporal` returns 0 for them. Earlier versions are
-  affected.
-- The check of a long list under a UNIQUE constraint reads each stored value that begins like it once. Its time grew
-  with the stored values times the elements of the list: 0.3 s for a list of 290 elements beside 200 others. A
-  writer that waits for the check of an equal value stops when its context ends (rmp #4025).
 - `query.WithProperty` finds a node whose list equals the given one, and a `DateTime` or `Time` with another
   offset; it found neither, without an error. `query.WithRange` with a bound that has no order, such as a list, a
   boolean or a duration, fails with `query.ErrUnorderedBound`; it matched nothing in silence. Earlier versions are
@@ -527,105 +540,13 @@ deprecated before.
 - `<`, `<=`, `>` and `>=` between an integer above 2^53 and a float compare the two as numbers. The integer was
   rounded first, so `9007199254740993 > 9007199254740992.0` was false, a filter could return or delete a row too
   many or too few, and the answer changed with a range index. Earlier versions are affected (rmp #4020).
-- A traversal of a node with many relationships could return none of them, without an error, when the page cache
-  reused one page at the moment it was read. `RemoveEdge` could then do nothing in silence, and a delete could be
-  refused with "node still has relationships" or a false corruption error. Stored data were not affected
-  (rmp #4015).
-- Writers are no longer refused with `mvcc.ErrNoUndoStream` while purge could go on (rmp #3959):
-  - The purge of a record that every transaction writes, such as a hub node or a counter, read its whole chain
-    of versions for each one it removed. The further purge was behind, the slower it became, down to tens of
-    transactions a second with a small page cache. The cost of a version is now constant.
-  - The purge of the index entries of such a record compared each old value with every newer version. Purging
-    8,000 values of one node read 32 million undo records; it now reads 24,000 (rmp #4018).
-  - One sequential writer, without any reader, got ahead of purge until every commit-status ring was full. New
-    writers now wait for purge when the rings are half full, and a writer that finds them full waits for as long
-    as purge frees entries.
-  - A reader that can be revoked, such as the stream of an autocommit statement, stopped every writer after
-    65,536 commits with the default 256 streams. It is now revoked when the rings are three quarters full.
-  - More than 1,024 open snapshots stopped purge altogether. Snapshots past `mvcc.HorizonCapacity` are now
-    tracked like the others, and `Horizon.Unregistered` always returns 0.
-- A panic in a method of the caller's `context.Context` during a write no longer leaves page latches, the
-  mutexes of a UNIQUE value, cache frames or places in a wait queue held. After a host recovered such a panic,
-  the rollback, the next writer of the same page and `Close` waited without end. A write that panics half-way
-  through its log record still stops the store (rmp #3969).
 - A statement ended by a panic that the engine recovers (`cypher.ErrInternalPanic`), for example in a function
   of the host, closes its operators before its snapshot or transaction ends. They stayed open, with their
   share of `GlobalMaxResultBytes` still charged, until the garbage collector ran (rmp #4016).
-- A panic in the callback of `graph/lpg/paged.Graph.Update`, `UpdateTS` or `WriteImplicit` rolls the
-  transaction back before it goes on to the caller. The transaction stayed open for ever, so a host that
-  recovered the panic lost its undo stream, its admission slot and the items it had written (rmp #4012).
-- Writers, `DROP INDEX` or `DROP CONSTRAINT`, and explicit transactions no longer wait for each other without
-  end. A writing statement held the schema gate while it waited for a write-admission slot; it now takes the
-  slot first. A `CALL { … } IN TRANSACTIONS` statement no longer holds the gate between its batches, so a
-  `DROP` can take effect there (rmp #4011).
-- A writing statement whose read fails reports that failure; it could be a type error of the expression that
-  used the missing value (rmp #4010).
-- A statement whose index read fails before the first row reports that failure; with a columnar plan it was
-  an internal panic (rmp #4010).
-- `CloseCtx` that gives up waiting no longer kills the host process: it unmapped the page cache under the
-  readers and writers still at work. They now end with an error that matches `lpg.ErrClosed`. The memory is
-  given back when Close returns, and the address space once nothing refers to the store
-  (`docs/persistence.md` §8). An index build or a write that waits for a transaction nobody ends stops
-  waiting then; it waited for ever. The errors of `Kernel()` cursors match `lpg.ErrClosed` (rmp #4010).
 - Nested `CASE`, `NOT ( … )`, `all(x IN … )` and `CALL { … }` compile in time proportional to their depth, or
   to its square. 64 nested `CASE` took 3 s to parse, 240 nested `NOT (` 10 s, and 154 nested `CALL` 10 s to
   plan. In a statement that is refused as it stands and has more than 32 of the words `CASE`, `NOT`, `ALL`,
   `ANY`, `NONE` and `SINGLE`, a variable with such a name needs backticks (rmp #4007).
-- **Security:** a pattern of `=~` is bounded in size, and a long match ends with the context of its
-  statement. A pattern of 24 KB took 512 MiB for its groups, which are no longer kept, and a match of 64 KiB
-  held a deadline of 200 ms for 4.5 s. The cache of compiled patterns is bounded by bytes too (rmp #3988).
-- **Security:** a statement whose work is inside one expression ends at its deadline. `x IN list` in a
-  comprehension, comparisons and sorts of large lists, string functions, `sort()`, the expressions of
-  `LIMIT`, `SKIP` and `SHOW … WHERE`, and `ORDER BY`, `DISTINCT` and grouping by a list did not look at the
-  context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
-  not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
-  20,000,000 values or 1,000 levels (rmp #3987).
-- **Security:** the processor time of parsing one statement is bounded. Nested comprehensions and patterns took time with
-  the cube of their depth: 6.5 s for 1,717 bytes. A statement whose brackets make the parser read more than 1,200 tokens
-  ahead (and one more for each 8 of its own), such as 29 comprehensions around one another, is now refused with
-  `cypher.ErrStatementTooComplex`; the TCK needs at most 36 (rmp #4043).
-- **Security:** a statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
-  took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
-  it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took
-  32 s in v0.19.0. Every part is now visited once, and a done context ends the lexer and the compilation. `ast.Walk`
-  visits the `WITH` clauses of a parsed query once, not twice, and `ast.SingleQuery.OtherWith` is new. A statement with
-  a literal in the `WHERE` of a `WITH` can now share its plan. The error of a very deep statement no longer repeats
-  every rule around it once its text has 4 KB (rmp #4046).
-- **Security:** the text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
-  statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
-  `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
-  indentation (`…101 └─ Filter`), and a cell of a table has at most 500 characters. The text counts for
-  `MaxStatementMemory` and `MemoryBudget` (rmp #4041).
-- **Security:** what the parser remembers of the grammar has a bound of about 128 MiB for the process. It grew with
-  every statement of a new shape and was never freed: 1,000 statements of random nested brackets, some 200 bytes each,
-  left 2.3 GB, outside every limit. Earlier versions are affected. New metrics:
-  `cypher.parser.prediction_cache.bytes`, `.capacity_bytes` and `.resets` (rmp #4042).
-- **Security:** the memory of parsing counts for `MaxStatementMemory` and `MemoryBudget`. It was outside every limit:
-  a list of 450,000 numbers, a text of 900 KB, took 1.4 GB, and the statements of several clients added up. A text of
-  more than 2 KiB now reserves the estimate of its parse first, and waits for room like any statement. One that can
-  never fit is refused with `ErrStatementMemoryExceeded`, so **a long statement that ran under a small limit can now be
-  refused**: a list of numbers needs about 1.4 KB for each byte of its text. A chain of names and subscripts that is too
-  deep is refused before its tree is built, and a text with an error is read only up to the error. The plan cache keeps
-  at most 256 MiB of plans of long texts. `cypher/ir.ParseDDLReserved` and `cypher/parser.Options.Reserve` are new
-  (rmp #4031).
-- **Security:** `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
-  `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
-  limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
-  (rmp #3986).
-- **Security:** a statement of thousands of clauses no longer takes gigabytes over an empty graph.
-  `OPTIONAL MATCH ()` 8,000 times allocated 2.7 GiB outside every limit. What a plan holds for its length is
-  now estimated, charged to the statement, and refused with `cypher.ErrStatementMemoryExceeded` above
-  `MaxStatementMemory`, or above 1 GiB without it. The build of a chain of hops, and the variables of
-  `ExplainTable` and `ExplainLogical`, no longer grow with the square and the cube of the statement
-  (rmp #3985).
-- A read from an old snapshot no longer walks the whole version history of a node or relationship again for
-  every row that reads it. The cost grew with rows times newer versions, and one such read could run for
-  minutes while writers kept changing the node (rmp #4003).
-- A page of a data file that the disk lost and gives back as zeros is no longer taken for an empty page, which
-  hid nodes, relationships and values, or let the store hand out pages in use. The store stops with
-  `store.ErrCorruption`. A page of another store is recognised by its checksum (rmp #3996).
-- A copy of a store that was open, whose WAL was copied before its pages, is refused. It opened, and showed
-  parts of transactions (rmp #3996).
 - `gograph-migrate` refuses a store of which a part is missing (a log segment, `wal.control`, the snapshot's manifest or
   one of its components, or a snapshot left in `snapshot.bak`), and one whose log ends inside a record or a transaction.
   It could publish the rest as the whole store, without a word. `-accept-torn-tail` migrates the second kind and reports
@@ -635,76 +556,17 @@ deprecated before.
   counted in the new store (rmp #4024).
 - Two runs of `gograph-migrate` with one `-scratch` directory, on stores of the same base name, no longer delete each
   other's files: each works in a private folder of random name (rmp #4024).
-- `check.Verify`, `check.Repair` and `gograph-check` return `store.ErrFormat` (exit status 2) for a store that a build
-  with another format wrote, instead of calling it damaged (rmp #3997).
-- `Close` keeps to the limit of its context while a checkpoint of the background is paced or a backup runs, and
-  a checkpoint that somebody waits for stops pacing (rmp #3997).
-- A power failure no longer makes a store unopenable. The disk may keep a later part of an unsynced write and
-  lose an earlier one; the open took this for damage of the log and refused the store, although no
-  acknowledged commit was missing. In the other direction, an open no longer takes a damaged last record,
-  or a log that ends before its last checkpoint, for an interrupted write (rmp #3996).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now
   finished without the context (rmp #4002).
-- A power failure during an open that follows the kill of a process no longer damages the store. The open
-  took the end of the log, and the names of the log segments, as durable although the killed process had not
-  synced them. The next open was then refused, or the store lost commits that this open had acknowledged, or
-  showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
-- A store that is opened, written and closed again and again no longer grows without bound. `Close` lets purge
-  finish the history that the session left, for at most one second (rmp #3998).
-- One failed page read no longer stops purge for good, after which the undo space filled up and every write
-  failed with `undo.ErrUndoSpace`. Purge and the page reclaimer repeat a step that fails for a reason that may
-  pass. An error that cannot pass stops the store at once, with its cause. The gauge `undo.space.live_bytes`
-  no longer freezes when purge stops (rmp #3948).
-- The creation of a store takes the lock of the store first. Two processes that opened the same new directory
-  could both create it, and the one that failed removed the files of the other, which went on acknowledging
-  commits. The second one now gets `wal.ErrWALLocked`. A creation that fails removes only its own files
-  (rmp #3993).
 - A log segment that could not be prepared, for example on a full disk, no longer stops the store at a later
   commit with `file exists`. On Linux an `fdatasync` that a signal interrupts is repeated (rmp #3994).
-- An open of a store that lost only `wal.control` reports damage (`store.ErrCorruption`) and says what is
-  missing. It used to advise to remove the directory, which held all the data (rmp #3995).
-- A creation of a store that a power failure cuts at the first sync of its directory is recognised as one that was never
-  committed (`store.ErrUncommittedStore`). It could be reported as a damaged store without `wal.control`, with the advice
-  to restore a backup. No commit was concerned (rmp #4044).
-- On a disk without space, a statement that finds no free page frame reports the full disk (`store.ErrDiskFull` with the
-  error of the operating system, next to `store.ErrCacheExhausted`) instead of the lack of frames alone. The write-back
-  of pages pauses between its attempts instead of keeping a processor busy, and goes on by itself once there is space
-  (rmp #4045).
-- A backup or a repaired copy that a crash cuts is reported as an unfinished copy (`store.ErrUncommittedStore`,
-  `UncommittedStoreError.Copy`). It was reported as a store that had lost its control file (rmp #4045).
-- A page that is newer than the end of the write-ahead log stops the store with an error that says so
-  (rmp #3992).
-- **Security:** one statement below 1 MiB no longer ends the host process with a stack overflow. Chains of
-  `.name` or `[index]`, thousands of clauses, relationships, pattern parts or `UNION` branches, and values
-  that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
-  `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
-  nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
-- An unterminated escaped name, string or comment no longer hides nesting from the limits of the parser: one open
-  backtick followed by some hundred thousand parentheses ended the process with a stack overflow. The text is refused,
-  with the place of the opener, and brackets and `CASE` are counted again on the tokens the parser reads (rmp #4027).
-- A process that is killed with an in-memory graph no longer leaves its directory `gograph-mem-*` in the temporary
-  directory for good. The next `lpg.New` of the same user and host removes it, when a lock proves that its process is
-  gone. Directories of earlier versions have no lock and stay; see section 4 of `docs/persistence.md` (rmp #4006).
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
   least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
   were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
-- The creation of a store takes 12 MiB less memory: it had the log buffer of a large bulk load, whatever the caller
-  asked for. `store/bulk.BuildOptions.WALBufferBytes` sets the size of that buffer (rmp #3622).
-- `bolt/server`: clients that finished the Bolt handshake and stayed silent could hold every connection
-  slot for ever, without credentials (rmp #3989).
-- `bolt/server`: a client that stopped reading held its connection for ever, and `Serve` never returned
-  after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
 - `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
   descriptor. It now waits and tries again (rmp #3991).
-- After `Close`, every read of `graph/lpg`, `cypher`, `graph/query`, `graph/csr/storecsr`, `graph/io` and
-  the store sources of `search` fails with an error that matches `lpg.ErrClosed`, results and transactions
-  that were still open included; reads returned `pagecache: closed` or `record: token store closed`. A
-  statement that reads no page (`RETURN 1`) and `BeginReadTx` are refused too. The error of a store that
-  stopped and was then closed matches `lpg.ErrStoreUnavailable` as well (rmp #3999).
-- The error of a streamed statement whose read failed is that failure; it could be a type error of the
-  expression that used the missing value (rmp #3999).
 - GraphML: the writer gave one `<key>` id to a property with several kinds and to another whose name ended
   in a kind (`a` and `a_long`), and a reader mixed their values; a `weight` key declared `for="all"` gave
   every edge the weight 0; and a node lost a property `weight` whose key has no `for` (rmp #4000).
@@ -712,72 +574,6 @@ deprecated before.
 - A list property of a deleted relationship keeps an element that Cypher cannot read, as null (rmp #4000).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
-- A first write that is refused no longer costs the store a part of its write capacity until it is reopened.
-  When a transaction failed at its first write, because of the undo space limit, a full disk, a context that
-  ended or a panic of the metrics backend, one of its undo streams stopped working some 255 transactions
-  later. With all streams lost, every write failed with `mvcc.ErrNoUndoStream` (rmp #3973).
-- An index entry no longer stays for good after a write that failed or was cut off by a crash. It did when
-  the write gave a node or relationship a label, value or deleted key back whose old index entry was still
-  there, stopped before its own index records, and purge ran meanwhile. Queries were not affected: they
-  check every entry. The rollback of a large transaction that changed existing nodes takes about a fifth
-  longer, and about 70 % longer when single statements also gave them values stored in a chain. Entries
-  already left in an existing store stay (rmp #3972).
-- A crash or a stop after an I/O error no longer leaves space of a long property value unused for good. It
-  did when the transaction was interrupted right after it took a page or a run for the value, and that was
-  the first change of its undo page after a checkpoint: recovery missed the allocation and did not undo it.
-  Space already lost in an existing store is not recovered (rmp #3970).
-- Two writers could wait for each other until their contexts ended: a write that held an index page waited for
-  the memory of a second page after the page cache had given that memory to another page (rmp #3951).
-- `store/undo`: `PurgeStats.History` and the metric `undo.purge.history` counted a transaction that was
-  already purged when its undo ended exactly at the end of a page, until a later write used the same
-  undo stream (rmp #3954).
-- A scan of an index or of the relationships of a dense node could skip entries without an error. A page
-  that a merge removed from the tree was reused under a reader that had started just before the merge, when
-  no other reader was active (rmp #3949).
-- A crash could lose the entries of a B+tree page, and the store then stopped with "page corrupt". A page
-  that a cancelled page allocation had cleared was written to its file before the WAL held the last change
-  of its earlier content. Reading such a page again also stopped a running store (rmp #3950).
-- The rollback of a transaction in the background, after a crash or a cancelled rollback, could report a valid
-  store as corrupt and stop it, when a dropped index or the emptied relationship tree of a node was freed at
-  the same time (rmp #3952).
-- `DROP INDEX` while the same index is being built or checked no longer leaks a page of the index file, or stops
-  the reuse of its pages until the store is opened again (rmp #3956).
-- Purge drops the empty relationship tree of a node also when a busy page, the end of its context or a crash
-  stopped it after it had removed the last entry; the tree and its pages stayed in the store for good
-  (rmp #3961).
-- The rollback of a transaction that added more than about 170 relationships of one type to a node no longer
-  leaves an empty page in the file of the relationship trees for good (rmp #3965).
-- The same page no longer stays when the transaction, or the process, ends right after it created the
-  relationship tree and before it wrote the first entry (rmp #3967).
-- A transaction no longer commits a write that failed half-way. When a write of a transaction of `graph/lpg` or
-  `graph/lpg/paged` failed after its first change (its context ended, or a UNIQUE value was refused) and the
-  caller committed all the same, the commit kept the part already written: a relationship missing from its
-  nodes, a node or value missing from an index, a duplicate of a UNIQUE value, wrong counts. The commit is now
-  refused with `paged.ErrWriteFailed` and everything is rolled back; later writes of the transaction are
-  refused too. A write refused before it changed anything still leaves the transaction usable (rmp #3968).
-- A write or a query that runs at the moment of a `DROP INDEX` or of the `DROP CONSTRAINT` of a UNIQUE
-  constraint no longer fails with "btree: tree not found" (rmp #3962).
-- A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
-  could report a valid page as corrupt ("run does not belong to the record that references it") or return
-  the rolled-back values, and a write could then commit them. Purge could free a large property value, or
-  fail, in the same way. Nodes whose record exceeds 96 bytes were affected (rmp #3940).
-- A purge that runs while a write over the purged version of a node or relationship rolls back no longer
-  leaves that version linked to the purged undo record. After a crash, purge could then stop for good, or free
-  the storage of a live record and lose its committed properties (rmp #3942).
-- Purge no longer stops with a corruption error when a transaction rolls back while purge reads a relationship
-  or a long property list that the transaction wrote; undo space and ids were then not reclaimed until the
-  store was opened again (rmp #3945).
-- A write of a UNIQUE value whose other writer rolls back at that moment succeeds or reports a conflict; for a
-  value longer than 1023 bytes it could report a valid page as corrupt (rmp #3946).
-- A read whose snapshot was revoked reports `ErrSnapshotTooOld` also when purge has already freed the version it
-  reads; it could report a valid page as corrupt (rmp #3943).
-- Two transactions that create the same key longer than about 4000 bytes, one of which rolls back, no longer get
-  a corruption error for a valid page (rmp #3947).
-- The gauge `memtrack.budget.reserved_bytes{consumer="query"}` counts only what open statements hold; memory of
-  another consumer that was being taken or returned could appear in it (rmp #3953).
-- A rollback that is interrupted, by the end of its context or by a read error, right after it logged a step is
-  finished in the background from the next step. The logged step ran again, reported corruption and stopped the
-  store until it was opened again (rmp #3957).
 - A subquery that matches a relationship of the outer row again with a property map
   (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
   reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
@@ -824,25 +620,6 @@ deprecated before.
   what the body wrote for the element before (rmp #3909).
 - A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
   (rmp #3910).
-- A scan of all nodes or relationships passes over pages whose ids are all free. After a large delete, or
-  the rollback of a large create, every later scan read all those pages again, also after the store was
-  opened again (rmp #3912).
-- A write to a relationship deleted earlier in the statement no longer reaches a parallel relationship, and
-  copying from it is an error. A MERGE action that copies a relationship onto a node takes the properties of
-  that relationship (rmp #3907).
-- `ON CREATE SET` and `ON MATCH SET` write what `SET` writes for the same items: a null removes the
-  property, and a relationship or a map in a variable is copied. An integer is never taken for a node; SET
-  did so too (rmp #3908).
-- The body of a FOREACH runs for one element after the other, also when it has a MERGE, so the MERGE sees
-  what the body wrote for the element before (rmp #3909).
-- A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
-  (rmp #3910).
-- Undo history stays near the retention budget (`UndoRetentionBytes`) when purge gets too little processor
-  time: a new writer waits a bounded time for purge and then proceeds. A reader is cancelled with
-  `ErrSnapshotTooOld` only for history that it holds, no longer because purge is behind (rmp #3906).
-- With many concurrent writers a statement no longer fails with `ErrCacheExhausted` while the page cache is
-  being written back: it waits as long as write-back advances, or until its context ends. A write-back
-  worker could also wait for a page whose writer waited for a free frame (rmp #3905).
 - Of two adjacent updating clauses that can touch the same entity, the first finishes for every row before
   the second starts. They ran row by row, and the last row could undo the second (rmp #3893).
 - A named path of a MERGE holds the elements of the MERGE, inside a FOREACH too. It could hold the nodes and

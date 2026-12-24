@@ -654,10 +654,8 @@ zero while the histogram fires.
 
 **Why a declined label count is counted separately.** `N`, the live-node count for
 a label, is the denominator of every selectivity and of the staleness fraction.
-`lpg.Graph.LabelCountExact` answers *exact or nothing* and declines whenever any
-MVCC history is unreclaimed — which under a concurrent writer is the normal state
-— because a count has no object to be re-checked against. The estimator used to
-read that as `n, _ :=`, so a decline arrived as the number zero and its `n <= 0`
+The cheap exact count answers *exact or nothing*, because a count has no object to
+be re-checked against. The estimator used to read that as `n, _ :=`, so a decline arrived as the number zero and its `n <= 0`
 guard demoted the estimate; a decline and an empty label were indistinguishable.
 They are now separate facts with separate counters (rmp #2771). A rising
 `cypher.stats.label_count.declined` with a flat `…fallback.no_count` is the healthy
@@ -785,7 +783,6 @@ left the pool and were not returned.
 | `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |
 | `store.pool.edge_handles_encoders` | `store/snapshot` `edgeHandlesEncoders` | zstd encoder of an edge-handles snapshot file. |
 | `store.pool.edge_handles_decoders` | `store/snapshot` `edgeHandlesDecoders` | zstd decoder of an edge-handles snapshot file. |
-| `store.pool.encode_scratch` | `store/txn` `encodeScratchPool` | WAL frame encode scratch of a commit. |
 
 `search.JohnsonAPSP` has no pool of its own: it borrows from the Dijkstra pool
 and is counted by `search.pool.dijkstra.*`.
@@ -888,7 +885,7 @@ under the name of that variant:
 | `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
 | `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
 | `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
-| `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.Profile.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
+| `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.ExplainTable.panics` / `cypher.Profile.panics` / `cypher.ProfileTable.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
 | `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
 | `cypher.memory.rejected.admission` / `cypher.memory.rejected.pool` / `cypher.memory.rejected.statement` | Counter: statements refused before they ran, because the pool was exhausted while they grew, or because of `MaxStatementMemory`. |
 | `cypher.parser.prediction_cache.resets` | Counter: times the parser replaced what it remembers of the grammar by new tables, because it had passed its bound. Ordinary workloads never do it. |
@@ -945,7 +942,7 @@ nothing else:
 | `internal.migrate.ReplayTail.txns` / `internal.migrate.ReplayTail.absentHandle` | Counter: transactions replayed, and operations on a relationship that is no longer there. |
 | `store.recovery.Decode` / `store.recovery.OpenTail` / `store.recovery.ScanTail` | Decoding of a legacy operation, opening and scan of a legacy log. |
 | `store.recovery.ScanTail.commitAnnex` / `store.recovery.ScanTail.committedTxnCorruptOp` / `store.recovery.ScanTail.txnTooLarge` | Counter: scans ended by a commit record that cannot be decoded, by such an operation of a committed transaction, or by a transaction above the size limit. |
-| `store.recovery.ScanTail.ignoredKind` / `store.recovery.ScanTail.missingWeightCodec` / `store.recovery.ScanTail.orphanedOps` | Counter: operations of a kind the replay does not apply, weighted ones read without a codec, and those of transactions that never committed. |
+| `store.recovery.ScanTail.missingWeightCodec` / `store.recovery.ScanTail.orphanedOps` | Counter: weighted operations read without a codec, and those of transactions that never committed. |
 | `store.recovery.openCodec.missingSnapshot` / `store.recovery.openCodec.olderSnapshotThanCheckpoint` / `store.recovery.openCodec.snapshotWALMismatch` | Counter: legacy logs whose start is gone and whose snapshot is absent, those with a snapshot older than the last checkpoint, and those the snapshot does not reach. |
 
 ## Error counters
@@ -1023,4 +1020,4 @@ under concurrent load.
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `2ef8127e`: every metric name; the descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-24 against commit `e11ab547`: every metric name, in both directions; the descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

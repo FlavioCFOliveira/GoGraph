@@ -110,9 +110,7 @@ value, and the default for all four — **disables** the bound; a positive value
 applies it verbatim, with no default substituted; a **negative value is refused**
 by `NewServer`, which returns a `*server.NegativeTimeoutError` naming the field
 and the value (every offending field is reported at once, and
-`errors.Is(err, server.ErrNegativeTimeout)` classifies it). Coercing a negative to
-a default was the previous behaviour; it hid the caller's mistake and installed a
-bound they never asked for.
+`errors.Is(err, server.ErrNegativeTimeout)` classifies it).
 
 Every other field below falls back to a default when left at the zero value. In
 `AuthTimeout` and `StallTimeout`, `server.NoTimeout` (-1) removes the bound, and
@@ -123,14 +121,14 @@ any other negative value is refused with the same error.
 | `MaxConnections` | 1024 | Upper bound on concurrent connections. When the limit is reached, a newly accepted connection is closed immediately rather than queued. |
 | `MaxMessageBytes` | `proto.DefaultMaxMessageBytes` (16 MiB) | Caps the cumulative payload of one Bolt message reassembled across chunks, closing the Slowloris-style vector of an unbounded chunk stream. |
 | `MaxInFlightPerConnection` | `DefaultMaxInFlightPerConnection` (1024) | Caps the number of `RUN` statements issued inside a single explicit transaction before `COMMIT`/`ROLLBACK`. Exceeding it returns a `Neo.ClientError.General.LimitExceeded` failure. Auto-commit cursors are not counted. |
-| `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. **Disabled by default since rmp #2807**: it was 30 s, and it ran while the message loop executed the client's own statement, so it closed BUSY connections — measured at 110 ms against a 100 ms bound on a 900 ms statement. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. It is not needed against clients that do not authenticate or stop half-way: `AuthTimeout` and `StallTimeout` bound those by default. |
+| `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. It is off by default because it also runs while the server executes the client's own statement, and so closes busy connections. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. It is not needed against clients that do not authenticate or stop half-way: `AuthTimeout` and `StallTimeout` bound those by default. |
 | `AuthTimeout` | `DefaultAuthTimeout` (30 s) | Time from the accept of a connection to its successful `LOGON` (`HELLO` before Bolt 5.1), TLS handshake and version negotiation included, and from a `LOGOFF` to the next `LOGON`. One deadline for the whole phase: no message renews it. The connection is closed without a message. The time the `AuthHandler` takes counts, so a handler that asks a slow remote service needs a larger value. Neo4j applies the same 30 s (`internal.server.bolt.unauth_connection_timeout`). |
 | `StallTimeout` | `DefaultStallTimeout` (15 min) | How long the server waits, in the middle of a transfer, for a client that neither reads nor sends one more byte: while it writes a response, and while it reads a message that has begun. Each byte that moves starts it again, so a slow client is not closed; a stalled one is closed between one and two times the value after the last byte. A connection idle between messages, or waiting for a long statement, is not subject to it. Neo4j applies the same 15 min to a client that does not read (`internal.dbms.bolt.outbound_buffer_throttle.max_duration`). The kernel reports progress only when a good part of the socket buffers (several MiB) is free again, so a much lower value closes slow clients that do read. |
 | `DatabaseName` | `DefaultDatabaseName` (`neo4j`) | The name reported in result metadata for a client that selects no database. A client that names one has its own name echoed back. See the `db` note under [Protocol conformance notes](#protocol-conformance-notes). |
 | `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction, or an open autocommit result stream (see [Streamed results](#streamed-results)), may go without the client sending a message, after which the transaction is rolled back or the stream closed. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
 | `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the decoded-collection memory in flight across **all** connections while messages are being decoded, so the per-message cap multiplied by `MaxConnections` is not the real bound. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one; otherwise it takes one eighth of the cgroup memory limit, less the page cache, when that is below 1 GiB, and 1 GiB when it is not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. When the pool is drawn down, further inbound decodes fail fast with a retryable transient error rather than allocating. |
-| `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout`, both of which also ship at 0. The cost is that a transaction which keeps talking but never finishes holds its versions and its horizon slot for as long as its connection lives. |
+| `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout` are also 0 by default. Without it, a transaction that keeps talking and never ends holds undo space and, once it has written, a write slot for as long as its connection lives. |
 | `DefaultStatementTimeout` | `DefaultStatementTimeout` (**0 — disabled**) | The autocommit counterpart: the bound applied to a bare `RUN` outside an explicit transaction when the client supplies no timeout: the `RUN` extra `tx_timeout` in milliseconds (the key the Bolt specification defines and the official drivers send), or, only when `tx_timeout` is absent, the legacy key `timeout`. A client timeout binds that one statement only. A `tx_timeout` that is not a positive Integer within range counts as unset and still disables the `timeout` fallback. Inside an explicit transaction a `RUN` timeout is not used; the transaction's own deadline, set at `BEGIN`, applies. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `statement_timeout`. THE COST, stated plainly: a default server has no wall-clock bound on an autocommit statement, which is the state #1828 recorded as a defect. A super-linear query whose result collapses to a single row (a disconnected Cartesian product such as `MATCH (a),(b),(c),(d),(e) RETURN count(*)`) never trips the row or byte caps and pins a CPU core until it finishes or the client disconnects. What still bounds it: the engine's result caps for any statement whose result actually grows, `MaxConnections` for how many can run at once, and cancellation on disconnect. Set this field, or `MaxStatementTimeout`, to bound it by the clock. |
 | `MaxStatementTimeout` | 0 (no server-side cap) | Server-side ceiling on per-statement execution time. A client-supplied timeout (`tx_timeout`, or `timeout` when `tx_timeout` is absent) is silently clamped to it, and when positive it is applied unconditionally to a client that supplies none. |
 
@@ -258,38 +256,12 @@ sending messages and never commits, and `cypher.EngineOptions` and `MaxStatement
 against long statements. To end one transaction by hand, see
 [Inspecting and terminating transactions](#inspecting-and-terminating-transactions).
 
-**rmp #2806 raised those bounds; rmp #2807 removed them.** `MaxTxIdleTime` went
-from 5 s to 30 minutes and then to **0**; `DefaultTxTimeout` and
-`DefaultStatementTimeout` went from 30 s to 30 minutes and then to **0**;
-`ConnTimeout` went from 30 s to **0**. Zero means disabled, and it is the posture
-both peers ship: PostgreSQL's `statement_timeout`, `transaction_timeout`,
-`idle_in_transaction_session_timeout` and `idle_session_timeout` are all 0, with
-the documentation advising against setting them globally, and Neo4j's
-`db.transaction.timeout` is 0.
-
-THE COST, stated rather than glossed: **one abandoned transaction holds every
-version it could still read, and one of the 1024 horizon slots, for as long as its
-connection lives.** Not 5 s, not half an hour — indefinitely. *N* abandoned
-transactions hold *N* slots on the same terms, so the horizon's capacity is
-exhaustible by silent clients alone, and `MaxConnections` (1024) is what bounds how
-many of them there can be. Nothing reclaims them on a timer: the idle bound, the
-total bound and the connection read deadline are all disabled, and the read
-deadline is what used to tear the connection down and roll the transaction back as
-a side effect.
-
-**The count bounds are untouched**: `MaxConnections` (1024) and
-`MaxOpenTxPerPrincipal` (2048). They
-limit how many transactions are open, not what one of them costs: a single one is
-enough to stop every write.
-
-**The remedy is the operator's**, and it is PostgreSQL's: set `MaxTxIdleTime` to
-reclaim an abandoned transaction, `ConnTimeout` to reclaim the connection holding
-it, and `DefaultTxTimeout` for a total bound. `Server.Transactions` and
-`Server.TerminateTransaction` remain the manual route for one transaction at a
-time. The end-to-end gates for the disabled defaults, each paired with a bounded
-control arm, are `TestDefaults_NoWallClockBoundOnAnIdleConnectionOrItsTransaction`
-and `TestDefaults_NoWallClockBoundOnAnAutocommitStatement`
-(`bolt/server/default_timeouts_reach_test.go`).
+All four time limits are 0, which means off, as in PostgreSQL and Neo4j. **One silent
+client can therefore stop every write**: its transaction keeps the history it could
+still read and its entry in the commit-status rings, until the undo space
+(`UndoSpaceLimit`, 8 GiB by default) or the 65,536 entries are used up.
+`MaxConnections` (1024) and `MaxOpenTxPerPrincipal` (2048) limit how many transactions
+are open, not what one of them costs.
 
 `DefaultTxTimeout` alone cannot separate an abandoned transaction from legitimate
 long work: lowering it shortens the exposure and kills slow-but-healthy
@@ -298,22 +270,12 @@ working client sends messages and an abandoned one does not — every inbound
 message pushes the idle deadline forward, while the total-lifetime deadline is
 untouched.
 
-`MaxOpenTxPerPrincipal` bounds the other dimension, and it binds on **both** modes.
-It once could not be the binding constraint for a write transaction, because the
-engine capped concurrently-open write transactions at one server-wide; rmp #2305
-retired that hold, so write transactions now overlap freely and the quota is a real
-limit for them too. It counts open transactions, not `BEGIN`s waiting to be
-admitted — a burst of concurrent `BEGIN`s from one principal is bounded by
-`MaxConnections`.
+`MaxOpenTxPerPrincipal` limits the open transactions of one principal, reading and
+writing ones alike. It counts open transactions, not `BEGIN`s that wait; those are
+bounded by `MaxConnections`.
 
-Since rmp #2307 a read transaction does hold one thing: an MVCC read snapshot,
-pinned at `BEGIN` for its whole lifetime. That is what gives it **snapshot
-isolation across all of its statements** — a commit landing between two `RUN`s is
-invisible to the second — and it is also why the two bounds above matter more
-than they did: while the handle is open, no version it can still reach may be
-purged. Both reaps roll the transaction back, which releases the snapshot; a
-leaked snapshot shows as growth of the gauge `undo.space.live_bytes`, because
-it holds back the purge of the undo history it can still reach.
+A read transaction holds one snapshot from its `BEGIN` to its end, so all its statements
+see the same state, whatever others commit meanwhile.
 
 ### Read-your-own-writes IS guaranteed per connection
 
@@ -367,8 +329,7 @@ if err := srv.TerminateTransaction(txID); err != nil {
 `Transactions` returns a point-in-time snapshot of every open explicit
 transaction, oldest first, so the one most likely to be blocking others comes
 first. `TerminateTransaction` rolls one back atomically — every statement of it,
-exactly as a client `ROLLBACK` would. It does **not** release a writer lock: the
-engine's writer serialisation and visibility barrier were retired, so what an
+exactly as a client `ROLLBACK` would. What an
 abandoned transaction holds is undo space, and a write admission slot once it has
 written (see [Abandoned transactions](#abandoned-transactions)); both are free once
 it has ended.
@@ -396,12 +357,6 @@ interrupted immediately: the client receives `Neo.ClientError.Transaction.Termin
 at the RUN or at the PULL that follows it, and none of the statement's writes
 survive. Call `Transactions` again to confirm
 it has gone. Both calls are safe from any goroutine while the server is serving.
-
-(A 2026-07 measurement recorded here — a reader blocked behind an abandoned
-`BEGIN` served 203 ms after an operator terminated it — described the pre-rmp
-#2305 engine, in which an open write transaction blocked readers. On the current
-engine there is no such reader to release, so the figure no longer measures
-anything and has been withdrawn rather than restated.)
 
 Neo4j offers the equivalent as `SHOW TRANSACTIONS` and `TERMINATE TRANSACTIONS`
 in Community, and Memgraph offers both; the Go API is the embeddable form of the
@@ -881,11 +836,9 @@ Cardinality is bounded by construction: the label is chosen by a type switch ove
 the message types `bolt/proto` defines, never taken from the wire, and the
 fourteen names are built once at init so an emission allocates nothing.
 
-Two of these quantities are conceptually gauges — the number of live
-connections and the number of open transactions. The `metrics.Backend`
-interface exposes only a monotonic, non-decrementing counter (`IncCounter`), so
-each gauge is emitted as a pair of counters and the live value is the
-derivation:
+The gauges `bolt.server.conn.slots.in_use` and `bolt.server.conn.slots.capacity` show
+the live connections against `MaxConnections`. The number of open transactions is the
+difference of two counters, as is the number of connections:
 
 ```
 live connections   = bolt.server.conn.accepted − bolt.server.conn.closed
@@ -970,11 +923,12 @@ cypher-shell -a bolt://localhost:7687 -u neo4j -p password \
     "MATCH (h:HealthCheck) REMOVE h.unused"
 ```
 
-Neither check finds a store that has no space left for undo records or data
-files: it accepts the transaction and refuses the first change with
-`Neo.TransientError.Request.ResourceExhaustion`. Watch the errors of the
-application's own writes for that code. A host that embeds the server asks the store
-with `Opened.Health`, which also reports a background service that keeps failing
+Neither check finds a store that refuses writes only: no space left for undo records
+or on the disk, or every write slot held. It accepts the transaction and refuses the
+first change with a `Neo.TransientError` code. Watch the errors of the
+application's own writes. A host that embeds the server asks the store with
+`Opened.Health`, which returns `store.ErrWritesRefused` for used-up undo space, rings
+and slots, and reports a background service that keeps failing
 ([persistence.md §12](persistence.md#12-detecting-a-stopped-store)).
 
 ---
@@ -1084,14 +1038,12 @@ and the three `:Probe` nodes of batches 1 to 3 stay committed. An internal
 cause keeps the prefix and is replaced by the generic text above.
 
 The 65535-byte token limit (`lpg.MaxTokenLen`) is enforced by every engine, so a
-store-less (in-memory) engine and a WAL-backed one both raise
+graph in memory and a store on disk both raise
 `Neo.ClientError.Schema.TokenLengthError` for the same label, relationship type or
 property key, before anything is written. A client can check a token before it
 sends a statement: the limit is a byte length, not a character count.
-`store/snapshot.ErrFieldTooLong` has no Bolt code of its own. Only the
-checkpointer, bulk import and the offline tools write snapshots, so no Bolt
-statement can return it; if one ever did, it would be a server fault and would
-reach the client as `Neo.DatabaseError.General.UnknownError`.
+`store/snapshot.ErrFieldTooLong` has no Bolt code of its own. Only
+the migration of old stores uses that package, so no Bolt statement can return it.
 
 A few codes are produced directly by the session handlers rather than by the
 `FailureCode` map above:
@@ -1122,8 +1074,8 @@ A few codes are produced directly by the session handlers rather than by the
 
 - The server accepts any `*tls.Config` in `Options.TLSConfig`. Ensure the
   certificate chain is complete (leaf + intermediates).
-- Drivers that perform hostname verification require the certificate `CN` or a
-  `SAN` entry to match the address used by the driver.
+- Drivers that verify the host name need a `subjectAltName` entry that matches the
+  address the driver uses. The Go driver ignores the `CN`.
 - For development, connect with the scheme `bolt+ssc://` (or `neo4j+ssc://`),
   which encrypts and does not verify the certificate. `bolt+s://` verifies it.
 
@@ -1147,7 +1099,7 @@ behind a build tag:
 go test -tags=drivercompat -run TestDriverCompatibility -v ./bolt/server/
 ```
 
-The position at the time of this review (2026-12-03, rmp #2048) is **PASS=32,
+The position at the time of this review (2026-12-24, commit `e11ab547`) is **PASS=32,
 FAIL=4, DEGRADED=1** against a floor of 32. Temporal (rmp #2200) and `Point2D`
 (rmp #2048) parameters round-trip. Each remaining failure is a known gap with a
 cause:
@@ -1168,9 +1120,9 @@ cause:
 - [docs/cypher.md](cypher.md) — Cypher language reference
 - [docs/benchmarks/cypher.md](benchmarks/cypher.md) — IC1–IC14 benchmark results
 - [docs/metrics.md](metrics.md) — observability metrics
-- [examples/23_bolt_server](../examples/23_bolt_server) — runnable embedding example (start + graceful shutdown)
+- [docs/production.md](production.md) — a complete server with limits, health, metrics and backups
 
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `76cdae1a`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `e11ab547`: every section was read again and compared with `bolt/server`; the driver suite and the programs were run. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

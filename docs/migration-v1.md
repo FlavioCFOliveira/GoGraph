@@ -14,7 +14,7 @@ writes nothing.
 
 | Source (previous engine) | Result (paged engine) |
 |---|---|
-| `<store>/snapshot/` (published snapshot, `manifest.json`) | `<store>/pages/` and a version 3 WAL control file |
+| `<store>/snapshot/` (published snapshot, `manifest.json`) | `<store>/pages/` and a version 4 WAL control file |
 | `<store>/wal` (single-file log), or `<store>/wal.control` and `<store>/wal.d` (segmented log) | the WAL tail replayed into the paged store, then checkpointed |
 | constraints (`constraints.bin`) and index definitions (`indexdefs.bin`), with every CREATE/DROP of the WAL tail applied | the same constraints and indexes, created by the bulk build |
 

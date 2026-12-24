@@ -43,6 +43,7 @@ DOCS=(
   "docs/test-battery.md"
   "docs/test-layers.md"
   "docs/metrics.md"
+  "docs/production.md"
 )
 
 MAX_COMMITS_BEHIND="${MAX_COMMITS_BEHIND:-200}"

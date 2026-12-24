@@ -87,7 +87,7 @@ Formats this version writes:
 
 | Format | Current version | Spec |
 |---|---|---|
-| Data files of a store (`pages/*.bin`) | 2.0 (`pagefile.FormatMajor`, `FormatMinor`); page header 1 (`pagefile.PageFormatVersion`) | [`storage-format-v1.md`](storage-format-v1.md). Until the release the minor version counts development revisions, and a build opens only its own. |
+| Data files of a store (`pages/*.bin`) | 2.0 (`pagefile.FormatMajor`, `FormatMinor`); page header 1 (`pagefile.PageFormatVersion`) | [`storage-format-v1.md`](storage-format-v1.md). A build opens only stores of its own format version. |
 | WAL frame | 6 (`wal.PagedVersion`) | [`storage-format-v1.md` §14](storage-format-v1.md) |
 | `wal.control` | 4 (`wal.ControlVersionPaged`) | [`storage-format-v1.md` §3](storage-format-v1.md) |
 | WAL segment header | 3 | `store/wal/FORMAT.md` |
@@ -117,7 +117,7 @@ This is the one place that states them.
 | Platform | Status |
 |---|---|
 | linux/amd64, linux/arm64, darwin/amd64, darwin/arm64 | Supported. The whole module builds, and releases are published for them. The full test suite is run on darwin/arm64 before a release; no gate runs it on the other three. |
-| windows/amd64 | Not supported. The library, `cmd/gograph-import` and `cmd/gograph-migrate` build; `cmd/gograph-bench` does not, and nothing is tested. The WAL lock is a file that only a clean close removes: after a crash every open fails with `wal.ErrWALLocked` until `wal.lock` is deleted by hand, with no process using the store. Directory entries are not synced. |
+| windows/amd64 | Not supported. The library, `cmd/gograph-import`, `cmd/gograph-migrate` and `cmd/gograph-check` build; `cmd/gograph-bench` does not, and nothing is tested. The WAL lock is a file that only a clean close removes: after a crash every open fails with `wal.ErrWALLocked` until `wal.lock` is deleted by hand, with no process using the store. Directory entries are not synced. |
 | 32-bit platforms | Not supported. `search/flow` and `bolt/server` do not compile. |
 
 A module that requires GoGraph needs the Go version of the `go` line of `go.mod` or a later one. cgo is not needed.
