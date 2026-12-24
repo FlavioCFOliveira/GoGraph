@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,18 @@ func TestExitStatus(t *testing.T) {
 	check(exitDamaged, "THE STORE IS DAMAGED", "verify", hurt)
 	repaired := filepath.Join(t.TempDir(), "r")
 	check(exitLoss, "may have been a commit that was acknowledged", "cut-log", hurt, repaired)
-	check(exitSound, "the store is sound", "verify", repaired)
+	check(exitSound, "it was not closed", "verify", repaired)
+	check(exitFailed, "does not fit the memory allowed", "verify", "-memory-mib", "1", repaired)
+	check(exitFailed, "-memory-mib must be", "verify", "-memory-mib", "0", repaired)
+	running, err := store.OpenPaged(dir, store.Options[string, float64]{Codec: codec.String(), WeightCodec: codec.Float64Weight()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(exitFailed, "locked", "verify", dir)
+	check(exitFailed, "locked", "cut-log", dir, filepath.Join(t.TempDir(), "r"))
+	if err := running.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	foreign := filepath.Join(t.TempDir(), "foreign")
 	if err := os.CopyFS(foreign, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
@@ -86,11 +98,18 @@ func hurtStore(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := o.Paged().Update(ctx, func(tx *paged.Tx[string, float64]) error {
-		_, _, err := tx.CreateKeyedNode(ctx, "n", nil, nil)
-		return err
-	}); err != nil {
-		t.Fatal(err)
+	for i := range 3 {
+		if err := o.Paged().Update(ctx, func(tx *paged.Tx[string, float64]) error {
+			// More nodes than the pages of a new store hold, and more than 1 MiB of log.
+			for k := range 2000 {
+				if _, _, err := tx.CreateKeyedNode(ctx, fmt.Sprint("n", i, "-", k), nil, nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.CopyFS(dir, os.DirFS(live)); err != nil {
 		t.Fatal(err)

@@ -30,7 +30,7 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 | `store/undo` | Undo pages, per-stream history, rollback, purge, retention |
 | `store/wal` | WAL v5 records in v6 frames (format §14), group commit, segments, control file |
 | `store/checkpoint` | Fuzzy checkpointer and active-transaction table |
-| `store/check` | `Verify` and `Repair` of a closed store; `cmd/gograph-check` runs them (§11) |
+| `store/check` | `Verify` and `Repair` of a store that no process has open; `cmd/gograph-check` runs them (§11) |
 | `store/recovery` | Redo from the last checkpoint; queues unfinished transactions for rollback |
 | `store/kernel` | Read cursors over the store, used by `graph/lpg`, Cypher, `search` and CSR projection |
 | `store/txn`, `store/txn/pagedcommit` | `txn.Store`: buffered Begin / Commit / Rollback over the paged engine |
@@ -437,16 +437,15 @@ Compare the figures with those of the store at the time of the backup.
 
 ### Check and repair
 
-`check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole closed store and reports what is damaged, by file, page and rule. It writes nothing. `CrossReferences` (`-cross`) also checks the content against itself.
+`check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole store and reports what is damaged, by file, page and rule. It writes nothing and needs no permission to write. `CrossReferences` (`-cross`) also checks the content against itself. A store that a process has open is refused with `wal.ErrWALLocked`.
 
-It also reads a store that was not closed, as a killed process leaves it: a sound one gives no finding that counts as damage. For `-cross` after a crash, open and close the store first.
-<!-- rmp #4049: check when the fix lands, then delete this line -->
+**A store that was not closed**, because its process was killed or the power failed, or because it is a backup made by `BackupDir`, is judged as the next open finds it. The files are read first as they are; a wrong checksum, header or log record in them is damage, whatever a recovery makes of it. Then the recovery of an open runs in memory, over the unchanged files, and its result is checked. A store that the recovery refuses is damaged. The report says that the store was recovered (`VerifyReport.Recovered`), and names as harmless what a crash may leave and an open repairs: a page torn on disk that the log holds whole, and an end of the log that was never synced. The recovery holds in memory what was written since the last checkpoint, at most `VerifyOptions.MemoryBytes` (`-memory-mib`, default 2 GiB) for the log records with their pages, and as much again for the pages the recovery writes, plus a page cache of 64 MiB. When that is not enough, `Verify` fails with `check.ErrMemory` and `gograph-check` exits with 2: nothing is said about the store then. Allow more, or open and close the store first; the checkpoint of the close leaves nothing to recover.
 
 The content check reports a property index that lacks an entry (rule `property-index`) and two holders of one value under a UNIQUE constraint (rule `constraint`). The records are the data and the index is derived from them, so no backup is needed: drop the index and create it again. For a constraint, drop it, find the values held twice (`MATCH (n:L) WITH n.k AS k, collect(n) AS ns WHERE size(ns) > 1 RETURN k, ns`), correct them and create the constraint again; `CREATE CONSTRAINT` refuses while a value is held twice. `Repair` does not do this: it only cuts a damaged log.
 
 A store that Open refuses with `*store.LogDamageError` has lost or damaged records of its log. The way back is a backup. Without one, `check.Repair(ctx, src, dst, check.RepairOptions{CutLog: true})`, or `gograph-check cut-log DIR NEW-DIR`, writes a copy whose log ends where its intact part ends, and lists the commits that are lost with it. The record at the cut is damaged, so nobody can say what it was: **a repaired store may always lack an acknowledged commit**, and the report says so. It refuses, with `check.ErrNotRepairable`, damage before the last checkpoint and stores whose pages hold changes from after the cut. It never changes the damaged store, and Open never runs it.
 
-`gograph-check` exits with 0 for a sound store, 1 for a damaged one, 2 when it could not run, also because a build with another format wrote the store (`store.ErrFormat`), and 3 when `cut-log` wrote a sound copy that lacks records. Neither finds a page whose last write the device silently lost while the version before it is intact; a file system with checksums (ZFS, Btrfs) does.
+`gograph-check` exits with 0 for a sound store, 1 for a damaged one, 2 when it could not run, also because a build with another format wrote the store (`store.ErrFormat`), a process has it open, or the memory did not suffice, and 3 when `cut-log` wrote a sound copy that lacks records. Neither finds a page whose last write the device silently lost while the version before it is intact; a file system with checksums (ZFS, Btrfs) does.
 
 ## 12. Detecting a stopped store
 

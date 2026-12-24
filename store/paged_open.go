@@ -239,6 +239,40 @@ func inspectSettled(dir string, p formatProbe) (f dirFormat, version uint16, err
 	return inspectFormatWith(dir, p)
 }
 
+// errFormat returns the error for a directory of format f that holds something, and no store
+// that can be opened.
+func errFormat(dir string, f dirFormat, version uint16, p formatProbe) error {
+	switch f {
+	case formatLegacy:
+		return &LegacyFormatError{Dir: dir, ControlVersion: version}
+	case formatUncommitted:
+		return &UncommittedStoreError{Dir: dir}
+	case formatUnfinishedCopy:
+		return &UncommittedStoreError{Dir: dir, Copy: true}
+	case formatLostControl:
+		return errLostControl(dir, p)
+	case formatLostData:
+		return fmt.Errorf("store: open %q: %w: WAL control file version 4 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
+	}
+	return nil
+}
+
+// CheckFormat runs the format gate of [OpenPagedCtx] on dir and writes nothing. It returns nil
+// when dir holds a store of this format, an error that satisfies errors.Is(err, fs.ErrNotExist)
+// when it holds none, and otherwise the error with which an open refuses it. A nil error says
+// nothing about the content of the store.
+func CheckFormat(dir string) error {
+	p := probeOf(&paged.Options{})
+	f, version, err := inspectSettled(dir, p)
+	if err != nil {
+		return err
+	}
+	if f == formatEmpty {
+		return fmt.Errorf("store: %q: %w: there is no store", dir, fs.ErrNotExist)
+	}
+	return errFormat(dir, f, version, p)
+}
+
 // errLostControl describes a committed store without its WAL control file. It must
 // never advise to delete anything: only this file is missing (rmp #3995).
 func errLostControl(dir string, p formatProbe) error {
@@ -378,16 +412,8 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
-	case formatLegacy:
-		return nil, &LegacyFormatError{Dir: dir, ControlVersion: version}
-	case formatUncommitted:
-		return nil, &UncommittedStoreError{Dir: dir}
-	case formatUnfinishedCopy:
-		return nil, &UncommittedStoreError{Dir: dir, Copy: true}
-	case formatLostControl:
-		return nil, errLostControl(dir, probeOf(&po))
-	case formatLostData:
-		return nil, fmt.Errorf("store: open %q: %w: WAL control file version 4 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
+	case formatLegacy, formatUncommitted, formatUnfinishedCopy, formatLostControl, formatLostData:
+		return nil, errFormat(dir, f, version, probeOf(&po))
 	default: // formatEmpty
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)

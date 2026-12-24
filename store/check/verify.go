@@ -26,10 +26,23 @@ type VerifyOptions struct {
 	// CrossReferences also checks the content against itself: relationships against
 	// nodes, indexes and constraints against properties, counters against a recount. It
 	// takes several times as long, and memory in proportion to the number of nodes and
-	// relationships. The store must have been closed before: after a crash, open and
-	// close it first.
+	// relationships.
 	CrossReferences bool
+	// MemoryBytes bounds the memory for what was written since the last checkpoint of a
+	// store that was not closed; 0 selects DefaultMemoryBytes. The page cache of the
+	// recovery (64 MiB) and what CrossReferences needs come on top. Verify fails with
+	// ErrMemory when it is not enough.
+	MemoryBytes int64
 }
+
+// DefaultMemoryBytes is the bound that VerifyOptions.MemoryBytes selects with 0. A store takes
+// a checkpoint after 256 MiB of log by default.
+const DefaultMemoryBytes int64 = 2 << 30
+
+// ErrMemory reports that a store that was not closed holds more changes since its last
+// checkpoint than VerifyOptions.MemoryBytes allows to recover in memory. It says nothing about
+// the store: allow more, or open and close the store, and verify it then.
+var ErrMemory = storecheck.ErrMemory
 
 // VerifyFinding is one defect of a store.
 //
@@ -68,6 +81,10 @@ type VerifyReport struct {
 	Findings []VerifyFinding
 	// Truncated tells that there are more findings than the report keeps.
 	Truncated bool
+	// Recovered tells that the store was not closed and that its recovery, run in memory,
+	// went through: the next open does the same. What the crash left and the recovery puts
+	// right is among the findings, as harmless.
+	Recovered bool
 	// Pages and Frames are the pages and the records of the log that were read.
 	Pages, Frames uint64
 }
@@ -89,8 +106,17 @@ func (r *VerifyReport) OK() bool {
 // stamps, the log, the space maps, the trees and the records (docs/persistence.md). It
 // writes nothing. No process may have the store open (wal.ErrWALLocked).
 //
+// A store that was not closed, because its process was killed or the power failed, is judged
+// as the next open finds it: Verify runs the recovery of an open in memory and checks its
+// result. That needs a second reading, and memory in proportion to what was written since the
+// last checkpoint (VerifyOptions.MemoryBytes). A store that the recovery refuses is damaged,
+// and so is one whose files are: a wrong checksum, header or log record is reported even when
+// the recovery goes through.
+//
 // The error reports that the check could not run: dir holds no store, or one that a build
-// with another format wrote (store.ErrFormat), a file cannot be read, or ctx ended. A damaged store gives a report and no error.
+// with another format wrote (store.ErrFormat), its creation never committed
+// (store.ErrUncommittedStore), a file cannot be read, the memory does not
+// suffice (ErrMemory), or ctx ended. A damaged store gives a report and no error.
 //
 // After an unexpected end of the log (PagedOutcome.DiscardedTail of the open, without a
 // power failure), run it before the store takes new writes: it names the pages that are
@@ -110,11 +136,11 @@ func verify(ctx context.Context, dir string, o VerifyOptions) (*VerifyReport, er
 	if o.CrossReferences {
 		level = storecheck.LevelCrossRef
 	}
-	rep, err := storecheck.Check(ctx, storecheck.Input{FS: pagefile.NewOSFS(nil), WALFS: readOnlyWALFS{}, Dir: dir}, level)
+	rep, recovered, err := verifyStore(ctx, pagefile.NewOSFS(nil), readOnlyWALFS{}, dir, level, o.MemoryBytes)
 	if err != nil {
 		return nil, fmt.Errorf("check: verify %q: %w", dir, err)
 	}
-	out := &VerifyReport{Truncated: rep.Truncated, Pages: rep.Stats.Pages, Frames: rep.Stats.Frames}
+	out := &VerifyReport{Truncated: rep.Truncated, Recovered: recovered, Pages: rep.Stats.Pages, Frames: rep.Stats.Frames}
 	for i := range rep.Findings {
 		f := &rep.Findings[i]
 		page := int64(-1)
@@ -172,24 +198,17 @@ func firstPage(path string) (*[pagefile.PageSize]byte, error) {
 // has never been opened where it is, so nobody holds it.
 func lockForReading(dir string) (unlock func(), err error) {
 	walPath := filepath.Join(dir, paged.WALFileName)
-	c, ok, err := wal.ReadControl(walPath)
-	switch {
-	case err != nil && !errors.Is(err, wal.ErrControlCorrupt):
+	// A lost or damaged control file is damage, and the check says so.
+	if err := store.CheckFormat(dir); err != nil && !errors.Is(err, store.ErrCorruption) && !errors.Is(err, wal.ErrControlCorrupt) {
 		return nil, err
-	case err == nil && !ok:
-		if _, serr := os.Stat(filepath.Join(dir, pagefile.PagesDir)); serr != nil {
-			return nil, fmt.Errorf("%w: there is no store", fs.ErrNotExist)
-		}
-	case err == nil && c.Version != wal.ControlVersionPaged:
-		return nil, &store.LegacyFormatError{Dir: dir, ControlVersion: c.Version}
 	}
 	if err := otherFormat(dir); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(wal.LockPath(walPath)); errors.Is(err, fs.ErrNotExist) {
+	lock, err := wal.LockDirForReading(walPath)
+	if errors.Is(err, fs.ErrNotExist) {
 		return func() {}, nil
 	}
-	lock, err := wal.LockDir(walPath)
 	if err != nil {
 		return nil, err
 	}

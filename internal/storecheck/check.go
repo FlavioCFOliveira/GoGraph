@@ -70,6 +70,9 @@ const (
 	// KindTornTail: the log ends in a torn final frame. Benign: recovery
 	// discards it (§14.1); reported for information.
 	KindTornTail Kind = "wal-torn-tail"
+	// KindTornPage: a page on disk is torn, and the log holds it whole. Benign:
+	// recovery takes it from there (§15.7). Reported with [Input.OnlyClosed].
+	KindTornPage Kind = "torn-page"
 	// KindMeta: a meta page or an id high-water is invalid or contradicted
 	// by the data (§5.2, §5.4).
 	KindMeta Kind = "meta"
@@ -152,17 +155,23 @@ const (
 	// KindLSN: a page LSN or the checkpoint redo position lies beyond the end
 	// of the log, or the checkpoint record is missing (§14.6, §15.7).
 	KindLSN Kind = "lsn"
+	// KindRecovery: an open cannot recover the store (check.Verify).
+	KindRecovery Kind = "recovery"
 )
 
 // Benign reports whether a finding of kind k is informational rather than
 // corruption.
-func (k Kind) Benign() bool { return k == KindTornTail }
+func (k Kind) Benign() bool { return k == KindTornTail || k == KindTornPage }
 
 // NoPage is the [Finding.Page] of a finding that is not bound to a page.
 const NoPage = ^uint64(0)
 
 // MaxFindings bounds the findings one [Check] keeps.
 const MaxFindings = 1000
+
+// maxBenign bounds the benign findings among them. Further ones are left out without
+// [Report.Truncated]: they must not push damage out of the report.
+const maxBenign = 100
 
 // Finding is one defect [Check] found.
 type Finding struct {
@@ -226,6 +235,10 @@ type Report struct {
 	Truncated bool
 	// Stats counts what was examined.
 	Stats Stats
+	// Unclosed reports that the log goes on behind the last checkpoint, or that
+	// transactions were open at it: the store was not closed, and an open has to
+	// recover it.
+	Unclosed bool
 }
 
 // OK reports whether the store passed: no finding other than a benign one.
@@ -264,6 +277,13 @@ type Input struct {
 	WALFS WALFS
 	// Dir is the store directory.
 	Dir string
+	// OnlyClosed ends the check after level 1 when the store was not closed
+	// ([Report.Unclosed]): the higher levels hold for a closed store only.
+	OnlyClosed bool
+	// MemoryBytes bounds the records after the last checkpoint and the pages they change,
+	// which the check holds in memory; 0 sets no bound. [Check] fails with [ErrMemory]
+	// beyond it.
+	MemoryBytes int64
 }
 
 // WALFS is the part of the WAL's filesystem seam that a check needs. The backends of
@@ -274,6 +294,9 @@ type WALFS interface {
 	OpenFile(path string, flag int) (wal.WALFile, error)
 	ReadDir(dir string) ([]string, error)
 }
+
+// ErrMemory reports that [Input.MemoryBytes] is not enough.
+var ErrMemory = errors.New("check: what was written since the last checkpoint does not fit the memory allowed")
 
 // ErrInvalidInput reports an [Input] or [Level] [Check] cannot use.
 var ErrInvalidInput = errors.New("storecheck: invalid input")
@@ -297,12 +320,27 @@ func Check(ctx context.Context, in Input, level Level) (*Report, error) {
 	return c.rep, nil
 }
 
+// unclosed reports whether the log says that the store was not closed.
+func (c *checker) unclosed() bool {
+	return c.log.read && (!c.log.atCheckpoint || len(c.log.losers) > 0)
+}
+
+// charge counts n more bytes of the log and the pages it changes.
+func (c *checker) charge(n int64) error {
+	c.held += n
+	if c.in.MemoryBytes > 0 && c.held > c.in.MemoryBytes {
+		return fmt.Errorf("%w: more than %d bytes", ErrMemory, c.in.MemoryBytes)
+	}
+	return nil
+}
+
 // run executes the levels in order.
 func (c *checker) run() error {
 	if err := c.level1(); err != nil {
 		return err
 	}
-	if c.level < LevelStructure {
+	c.rep.Unclosed = c.unclosed()
+	if c.level < LevelStructure || c.in.OnlyClosed && c.rep.Unclosed {
 		return nil
 	}
 	if err := c.level2(); err != nil {

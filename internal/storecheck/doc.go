@@ -55,14 +55,17 @@
 //
 // # Precondition and the WAL tail
 //
-// The store must have been closed cleanly; a store that crashed must have
-// been opened (recovery) and closed again before it is checked. Even then
+// Level 1 holds for every store that no process has open. For the levels above it
+// the store must have been closed cleanly; a store that crashed must have
+// been opened (recovery) and closed again before it is checked, which
+// check.Verify does in memory ([Input.OnlyClosed]). Even then
 // the data files are not the whole state: Close's final checkpoint folds the
 // count deltas after its redo position (§15.3 step 3), so the folded pages
 // live only in the WAL. Level 1 therefore redoes every retained record at or
 // after the control file's checkpoint redo position into an in-memory page
 // overlay (§14.3, §14.4, §15.7 step 4) — full-page images, WILL_INIT
-// rebuilds, and op blocks applied iff the page LSN is below the record's —
+// rebuilds, and op blocks applied iff the page LSN is below the record's, by the
+// code recovery applies them with (internal/pageredo) —
 // and every level reads that overlay before the files. A page the tail
 // rebuilds from an image or an init may be torn on disk (§15.7); its CRC
 // is not verified.
@@ -101,7 +104,7 @@
 //
 // Every loop is bounded by a file's page count or a format constant; a page
 // number read from a page is checked against the file's page count before it
-// is read. At most [MaxFindings] findings are kept ([Report.Truncated]). The
+// is read. At most [MaxFindings] findings are kept ([Report.Truncated]), and at most 100 benign ones. The
 // level-3 indexes of a store (tree entries, live records) are held in memory:
 // storecheck is a test tool sized for test stores.
 //

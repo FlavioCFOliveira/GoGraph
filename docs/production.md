@@ -267,9 +267,8 @@ go build -o gograph-check github.com/FlavioCFOliveira/GoGraph/cmd/gograph-check
 ./gograph-check verify -cross /backup/20261224T030000Z
 ```
 
-It exits with 0 for a sound store, 1 for a damaged one and 2 when it could not run. It also reads a store
-whose process was killed; for `-cross`, open and close that store first.
-<!-- rmp #4049: check when the fix lands, then delete this line -->
+It exits with 0 for a sound store, 1 for a damaged one and 2 when it could not run. It also judges a store
+whose process was killed, with `-cross` too.
 
 **Restore** with the server stopped, into a directory that does not exist:
 

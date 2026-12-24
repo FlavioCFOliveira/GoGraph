@@ -336,26 +336,6 @@ func mixedOptions() store.Options[string, int64] {
 	return store.Options[string, int64]{Codec: codec.String(), WeightCodec: codec.Int64Weight()}
 }
 
-// TestVerifyOfAKilledStore: a store that was killed before its first checkpoint, so that
-// the log alone holds what changed in the pages, is sound.
-func TestVerifyOfAKilledStore(t *testing.T) {
-	testfw.Begin(t)
-	live, dir := filepath.Join(t.TempDir(), "live"), filepath.Join(t.TempDir(), "s")
-	o := openVerify(t, live)
-	for k := range 5 {
-		putNode(t, o, k)
-	}
-	if err := os.CopyFS(dir, os.DirFS(live)); err != nil {
-		t.Fatal(err)
-	}
-	if err := o.CloseCtx(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{}); err != nil || !rep.OK() {
-		t.Errorf("Verify = %+v, %v; want a sound store", rep, err)
-	}
-}
-
 // TestStoreOfAnotherFormat: a sound store that another build wrote is not damaged. The
 // check and the repair say that they cannot read it.
 func TestStoreOfAnotherFormat(t *testing.T) {

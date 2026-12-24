@@ -24,9 +24,13 @@ import (
 // The lock file is not the WAL data file: creating a dedicated LOCK
 // sentinel avoids any interaction between the flock held here and the
 // O_APPEND writes the [Writer] makes to the WAL data file.
-func acquireLock(path string) (*os.File, error) {
+func acquireLock(path string) (*os.File, error) { return lockFile(path, os.O_CREATE|os.O_RDWR) }
+
+// lockFile is acquireLock on the file at path opened with flag: flock(2) needs no permission
+// to write.
+func lockFile(path string, flag int) (*os.File, error) {
 	//nolint:gosec // caller-supplied WAL directory path; walNoFollow rejects a symlinked LOCK component (CWE-59)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|walNoFollow, 0o600)
+	f, err := os.OpenFile(path, flag|walNoFollow, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open lock file %q: %w", path, err)
 	}

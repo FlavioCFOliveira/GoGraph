@@ -187,6 +187,7 @@ func killOnce(t *testing.T, env *testfw.Env) int {
 
 	octx, ocancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer ocancel()
+	requireSoundUnopened(octx, t, dir, ready)
 	o, err := store.OpenPagedCtx(octx, dir, childOptions(), &paged.Options{})
 	var uncommitted *store.UncommittedStoreError
 	if !ready && (errors.As(err, &uncommitted) || errors.Is(err, store.ErrUncommittedStore)) {

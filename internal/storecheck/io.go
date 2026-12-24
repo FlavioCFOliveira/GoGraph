@@ -40,6 +40,10 @@ type checker struct {
 	cur Level
 	// steps counts loop iterations for ctxEvery.
 	steps uint64
+	// held is what charge has counted.
+	held int64
+	// benign counts the benign findings.
+	benign int
 
 	files [7]pagefile.File
 	// pages is each file's page count, a trailing partial page included,
@@ -97,6 +101,12 @@ func fileName(k pagefile.FileKind) string { return pagefile.PagesDir + "/" + k.S
 
 // add records a finding of the running level.
 func (c *checker) add(kind Kind, file string, pg uint64, off int64, format string, args ...any) {
+	if kind.Benign() {
+		c.benign++
+		if c.benign > maxBenign {
+			return
+		}
+	}
 	if len(c.rep.Findings) >= MaxFindings {
 		c.rep.Truncated = true
 		return

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/check"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -266,6 +268,7 @@ func verifySchemaKill(t *testing.T, dir string, opened bool, last map[int]int64)
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
+	requireSoundUnopened(ctx, t, dir, opened)
 	o, err := store.OpenPagedCtx(ctx, dir, schemaStoreOptions(), &paged.Options{})
 	if !opened && errors.Is(err, store.ErrUncommittedStore) {
 		return false
@@ -323,4 +326,20 @@ func verifySchemaKill(t *testing.T, dir string, opened bool, last map[int]int64)
 		t.Errorf("the recovered store fails storecheck level 3:\n%s", rep)
 	}
 	return true
+}
+
+// requireSoundUnopened checks, with check.Verify, the store in dir as a kill left it: it is
+// sound before an open has recovered it (rmp #4049). opened reports that a child has had the
+// store open; without that the kill may have cut its creation.
+func requireSoundUnopened(ctx context.Context, t *testing.T, dir string, opened bool) {
+	t.Helper()
+	for _, cross := range []bool{false, true} {
+		rep, err := check.Verify(ctx, dir, check.VerifyOptions{CrossReferences: cross})
+		if !opened && (errors.Is(err, store.ErrUncommittedStore) || errors.Is(err, fs.ErrNotExist)) {
+			return
+		}
+		if err != nil || !rep.OK() {
+			t.Errorf("Verify of the killed store (a child had it open: %t, cross %t) = %+v, %v; want a sound one", opened, cross, rep, err)
+		}
+	}
 }

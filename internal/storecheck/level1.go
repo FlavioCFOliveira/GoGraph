@@ -23,6 +23,8 @@ type walInfo struct {
 	// maxCommitTS is the largest commit timestamp the last checkpoint and
 	// the COMMIT records after it name.
 	maxCommitTS uint64
+	// atCheckpoint reports that the last record is that CHECKPOINT.
+	atCheckpoint bool
 	// losers are the transactions active at the end of the log: the last
 	// checkpoint's active-transaction table plus transactions begun after it
 	// with no COMMIT or END.
@@ -158,6 +160,8 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 			c.rep.Stats.Pages++
 			if _, err := pagefile.VerifyCRC(&c.scratch, pg, k, seed); err == nil {
 				c.checkNewerThanLog(k, pg)
+			} else if c.in.OnlyClosed {
+				c.addPage(KindTornPage, k, pg, 8, "torn on disk, and whole in the log: an open repairs it")
 			}
 		}
 		if err := c.readPage(k, pg, &c.scratch); err != nil {
@@ -192,7 +196,8 @@ func (c *checker) checkPages(k pagefile.FileKind) error {
 // store. Redo may repair the page all the same. Level 3 makes the check with the undo
 // records at hand for the pages that redo leaves alone.
 func (c *checker) checkNewerThanLog(k pagefile.FileKind, pg uint64) {
-	if _, redone := c.redo.pages[pageKey{k, pg}]; !c.log.read || pg == 0 || c.level >= LevelCrossRef && !redone {
+	later := c.level >= LevelCrossRef && (!c.in.OnlyClosed || !c.unclosed()) // level 3 runs
+	if _, redone := c.redo.pages[pageKey{k, pg}]; !c.log.read || pg == 0 || later && !redone {
 		return
 	}
 	if lsn := binary.LittleEndian.Uint64(c.scratch[:]); lsn > uint64(c.log.end) { //nolint:gosec // G115: a log position
@@ -256,6 +261,9 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 		}
 		c.noteRecord(&info, rv, p0, pos)
 		if f.Pos >= p0 {
+			if err := c.charge(int64(len(f.Payload))); err != nil {
+				return nil, err
+			}
 			tail = append(tail, tailRecord{payload: f.Payload, pos: pos, lsn: f.Pos + wal.PagedHeaderSize + uint64(len(f.Payload))})
 		}
 	}
@@ -268,6 +276,9 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 			c.add(KindWALFrame, walFile, NoPage, info.end, "log stops after segment %d offset %d: %v", seg, off, terr)
 		}
 	}
+	if d := lg.Discarded(); d != nil && c.in.OnlyClosed && lg.TailError() == nil {
+		c.add(KindTornTail, walFile, NoPage, d.From, "the log up to position %d was never synced: an open cuts it off (%d whole records, %d commits, none acknowledged unless the disk has lost a part)", d.To, d.Frames, d.Commits)
+	}
 	c.log = info
 	return tail, nil
 }
@@ -276,6 +287,7 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 // control file's redo position resets the losers to its active-transaction
 // table; later TX_BEGIN, COMMIT and END records update them.
 func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos int64) {
+	info.atCheckpoint = false
 	switch rv.Type() {
 	case wal.RecCheckpoint:
 		cv, err := wal.DecodeCheckpointMain(rv.Main())
@@ -286,7 +298,7 @@ func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos in
 		if cv.RedoLSN() != p0 {
 			return
 		}
-		info.ckpt = true
+		info.ckpt, info.atCheckpoint = true, true
 		info.maxCommitTS = max(info.maxCommitTS, cv.MaxCommitTS())
 		clear(info.losers)
 		for i := range cv.ATTCount() {

@@ -173,3 +173,20 @@ func uncovered(iv [][2]int64, size int64) (int64, bool) {
 	}
 	return next, false
 }
+
+// TestBenignFindingsHideNoDamage: a power failure can tear more pages than a report holds, and
+// a damaged page behind them is still in the report (rmp #4049).
+func TestBenignFindingsHideNoDamage(t *testing.T) {
+	testfw.Begin(t)
+	c := &checker{rep: &Report{}}
+	for range 2 * MaxFindings {
+		c.add(KindTornPage, "pages/nodes.bin", 1, 8, "torn")
+	}
+	if !c.rep.OK() || c.rep.Truncated {
+		t.Errorf("torn pages alone: %d findings, truncated %t; want a sound store", len(c.rep.Findings), c.rep.Truncated)
+	}
+	c.add(KindChecksum, "pages/nodes.bin", 2, 8, "damaged")
+	if c.rep.OK() || c.rep.Truncated || c.rep.Findings[len(c.rep.Findings)-1].Kind != KindChecksum {
+		t.Errorf("the damage behind the torn pages is not reported: %d findings, truncated %t", len(c.rep.Findings), c.rep.Truncated)
+	}
+}

@@ -3,12 +3,14 @@
 //
 // # Usage
 //
-//	gograph-check verify [-cross] DIR
+//	gograph-check verify [-cross] [-memory-mib N] DIR
 //	gograph-check cut-log DIR NEW-DIR
 //
 // verify reads the whole store and prints what is wrong with it. It writes nothing. With
 // -cross it also checks the content against itself, which takes longer and needs memory in
-// proportion to the store; after a crash, open and close the store before that.
+// proportion to the store. A store that was not closed is recovered in memory first, as an open
+// does, and judged by the result; -memory-mib bounds the memory for that (2048), and the command
+// fails with status 2 when it is not enough.
 //
 // cut-log writes a copy of the store into NEW-DIR, which must be absent or empty, with the
 // log cut where its intact part ends, prints the commits that are lost with it, and
@@ -48,7 +50,7 @@ func main() {
 	os.Exit(code)
 }
 
-const usage = "usage: gograph-check verify [-cross] DIR\n       gograph-check cut-log DIR NEW-DIR"
+const usage = "usage: gograph-check verify [-cross] [-memory-mib N] DIR\n       gograph-check cut-log DIR NEW-DIR"
 
 // run is main's testable body.
 func run(ctx context.Context, args []string, out, errw io.Writer) int {
@@ -65,13 +67,17 @@ func run(ctx context.Context, args []string, out, errw io.Writer) int {
 	switch args[0] {
 	case "verify":
 		cross := fs.Bool("cross", false, "also check the content against itself")
+		mib := fs.Int64("memory-mib", check.DefaultMemoryBytes>>20, "memory in MiB for the changes since the last checkpoint of a store that was not closed")
 		if err := fs.Parse(args[1:]); err != nil {
 			return exitFailed // the flag set has said why
 		}
 		if fs.NArg() != 1 {
 			return fail(errors.New(usage))
 		}
-		rep, err := check.Verify(ctx, fs.Arg(0), check.VerifyOptions{CrossReferences: *cross})
+		if *mib < 1 || *mib > 1<<30 {
+			return fail(fmt.Errorf("-memory-mib must be between 1 and %d", 1<<30))
+		}
+		rep, err := check.Verify(ctx, fs.Arg(0), check.VerifyOptions{CrossReferences: *cross, MemoryBytes: *mib << 20})
 		if err != nil {
 			return fail(err)
 		}
@@ -117,6 +123,9 @@ func printReport(out, errw io.Writer, rep *check.VerifyReport, sound string) int
 		}
 	}
 	code, state := exitSound, sound
+	if rep.Recovered {
+		state += " (it was not closed: an open recovers it, as this check did in memory)"
+	}
 	if !rep.OK() {
 		code, state = exitDamaged, "THE STORE IS DAMAGED"
 	}
