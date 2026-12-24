@@ -370,4 +370,57 @@ func TestIndexBuildBesideBusyWriters_4035(t *testing.T) {
 	check3996(t, osInput3996(dir))
 }
 
+// TestIndexBuildBesideAHeldNode_4040: one node is held by one transaction after the other, with
+// hardly a gap, none of which touches the value of the index. The build ends all the same.
+func TestIndexBuildBesideAHeldNode_4040(t *testing.T) {
+	for _, hold := range []time.Duration{0, 2 * time.Millisecond} {
+		t.Run(hold.String(), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "s")
+			o := must3996(t, dir, nil)
+			g := o.Paged()
+			b := start4035(t, g, record.SchemaNodes, 0)
+			stop, done := make(chan struct{}), make(chan error, 1)
+			go func() {
+				done <- func() error {
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							return nil
+						default:
+						}
+						tx, err := g.Begin(b.ctx)
+						if err != nil {
+							return err
+						}
+						err = tx.SetNodeProperty(b.ctx, b.id, "z", value.Int64Value(int64(i)))
+						time.Sleep(hold)
+						if err := errors.Join(err, tx.Rollback(b.ctx)); err != nil && !errors.Is(err, mvcc.ErrSerializationConflict) {
+							return err
+						}
+					}
+				}()
+			}()
+			time.Sleep(20 * time.Millisecond)
+			b.release()
+			select {
+			case err := <-b.built:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("the build did not end in 10 s")
+			}
+			close(stop)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			if !t.Failed() && !b.finds(1) {
+				t.Error("the index does not find the committed value")
+			}
+			close3996(t, o)
+			check3996(t, osInput3996(dir))
+		})
+	}
+}
+
 var errAbort4035 = errors.New("rolled back on purpose")

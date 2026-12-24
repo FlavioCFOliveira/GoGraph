@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -222,15 +223,25 @@ func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 				t.g.unregister(&ch.def)
 			}
 		case ch.def.Kind == record.SchemaConstraint:
+			// The tree is opened outside enterMu. It is there: the snapshot of this
+			// transaction, still open, is older than any drop.
+			var tree *btree.Tree
+			pd, hasTree := treeDefOf(&ch.def)
+			if hasTree && ch.def.State == record.SchemaPopulating {
+				var err error
+				if tree, err = c.Indexes.OpenTree(ctx, pd); err != nil {
+					errs = append(errs, fmt.Errorf("paged: open backing index of constraint %q: %w", ch.def.Name, err))
+					t.g.leave(ch.def.ID)
+					continue
+				}
+			}
 			register(&ch.def, func() error {
-				if ch.def.State == record.SchemaPopulating {
+				if tree != nil {
 					// Register the backing tree first, as populating: Add's own
 					// Register then returns it unchanged, and no reader seeks
 					// the index before its validation ends.
-					if pd, ok := treeDefOf(&ch.def); ok {
-						if _, err := c.Indexes.RegisterPopulating(ctx, pd); err != nil {
-							return fmt.Errorf("paged: register backing index of constraint %q: %w", ch.def.Name, err)
-						}
+					if _, err := c.Indexes.EnrolPopulating(pd, tree); err != nil {
+						return fmt.Errorf("paged: register backing index of constraint %q: %w", ch.def.Name, err)
 					}
 				}
 				if _, err := c.Constraints.Add(ctx, ch.def); err != nil {
@@ -270,7 +281,22 @@ func (g *Graph[N, W]) leave(id uint32) {
 	delete(g.entering, id)
 }
 
-// register runs f, which puts definition id into the registries, unless a transaction
+// isEntering reports whether the note of enter stands: no transaction has dropped definition
+// id. A caller that took a snapshot before it asks may use the definition's tree until it
+// releases that snapshot: a drop commits after the snapshot then, so purge keeps the tree.
+func (g *Graph[N, W]) isEntering(id uint32) bool {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	_, ok := g.entering[id]
+	return ok
+}
+
+// errDropped is the error of a build whose definition id was dropped meanwhile.
+func errDropped(id uint32) error {
+	return fmt.Errorf("%w: schema id %d was dropped during its build", record.ErrSchemaNotFound, id)
+}
+
+// register runs f, which puts definition id into the registries and waits for nothing, unless a transaction
 // dropped the definition since enter; it reports whether f ran. Schema ids are never used
 // again, so a note is that of this definition.
 func (g *Graph[N, W]) register(id uint32, f func() error) (bool, error) {

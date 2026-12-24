@@ -385,6 +385,38 @@ func (t *Tree) walkPages(ctx context.Context, root uint64, fn func(pages []uint6
 	return corrupt(e.kind, root, "B+tree deeper than MaxTreeHeight")
 }
 
+// AppendDropped appends to dst the ids of the trees that are DROPPED and whose release has not
+// begun, in ascending order. It reads the root-directory pages.
+func (dir *Directory) AppendDropped(ctx context.Context, dst []uint32) ([]uint32, error) {
+	e := dir.env
+	pe, _ := e.edits.Get().(*pageEdit)
+	if pe == nil {
+		pe = new(pageEdit)
+	}
+	defer e.done(pe)
+	t := Tree{env: e}
+	at := uint64(0) // the page in pe.img
+	for id := uint32(1); id < MaxTrees; id++ {
+		page, w := dirLocation(id)
+		if page >= e.alloc.Extent() {
+			break
+		}
+		if page != at {
+			if err := t.copyPage(ctx, page, &pe.img); err != nil {
+				return dst, err
+			}
+			at = page
+		}
+		if pagefile.PageType(pe.img[offType]) != pagefile.PageTypeRootDirectory {
+			continue
+		}
+		if flags := le.Uint64(pe.img[8*(w+1):]) >> 48; flags&treeDropped != 0 && flags&treeReleasing == 0 {
+			dst = append(dst, id)
+		}
+	}
+	return dst, nil
+}
+
 // ResumeReleases completes every release a crash interrupted: each
 // root-directory entry marked RELEASING is released again
 // ([Directory.Release] is idempotent on such an entry). It then retires the

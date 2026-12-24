@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -27,11 +28,12 @@ import (
 //
 //  1. the backing index tree, when the definition names one and no other
 //     SCHEMA entry names it: btree.Directory.Drop (one SMO record; already
-//     DROPPED is accepted), then btree.Directory.Release (SMO RELEASING, SYS
-//     PAGE_RETIRE of every page, SMO clear; the pages go to the reclaimer).
-//     Release is resumable on a RELEASING entry, and a cleared entry
-//     (ErrTreeNotFound) means an earlier run, or Directory.ResumeReleases at
-//     open, completed it;
+//     DROPPED is accepted). Its release, btree.Directory.Release (SMO
+//     RELEASING, SYS PAGE_RETIRE of every page, SMO clear; the pages go to the
+//     reclaimer), follows at the end of a pass, once no unfinished rollback
+//     can name the tree ([SchemaPurger.AfterPass], treerelease.go). Release is
+//     resumable on a RELEASING entry, and a cleared entry (ErrTreeNotFound)
+//     means an earlier run, or Directory.ResumeReleases at open, completed it;
 //  2. the SCHEMA entry and its text chain, in ONE PURGE REMOVE record (txid
 //     T): the SCHEMA leaf, then the props.bin SPACE_MAP pages of the chain
 //     pages it frees (MAP_SET FREE), in the latch order of §15.1.
@@ -45,7 +47,7 @@ import (
 // DECISION 548, task 3436; §12.3, §15.6): rollback removed the SCHEMA entry
 // (and the CHAINALLOC undo freed its text chain), so the tree is named only by
 // the INSERTED undo record, whose image is the created value. Purge of the
-// rolled-back transaction checks that the entry is gone and releases the tree
+// rolled-back transaction checks that the entry is gone and drops the tree
 // as step 1 does, unless another entry names it. Drop and Release are
 // idempotent, so a re-run after a crash repeats them harmlessly.
 //
@@ -56,7 +58,7 @@ import (
 // names. The tree-id allocator and the DDL (tasks 3444/3458) must therefore
 // hand out an id only when its directory entry is clear and no SCHEMA entry
 // names it, and write the SCHEMA entry naming a new tree before creating the
-// tree; the scan of [SchemaPurger.releaseTree] refuses to drop a tree another
+// tree; the scan of [SchemaPurger.dropTree] refuses to drop a tree another
 // entry names.
 
 // SchemaPurger implements [undo.RecordPurger] for the committed DROP records
@@ -74,9 +76,15 @@ import (
 // chain of a definition whose drop is being purged fails under it, and then
 // reports the definition absent.
 type SchemaPurger struct {
-	s    *SchemaStore
-	dir  *btree.Directory
-	next undo.RecordPurger
+	s      *SchemaStore
+	dir    *btree.Directory
+	status *mvcc.CommitStatus
+	next   undo.RecordPurger
+
+	// queue holds the dropped trees not released yet (treerelease.go); waiting is their
+	// number, for Stats.
+	queue   treeQueue
+	waiting atomic.Int64
 
 	// Scratch of the purge goroutine.
 	val     []byte
@@ -107,16 +115,21 @@ type SchemaPurgeStats struct {
 	// already gone; RolledBack rolled-back CREATE records whose backing tree
 	// purge released (or found released or shared).
 	Removed, Trees, Shared, ChainPages, Skipped, RolledBack uint64
+	// Waiting is the number of dropped trees that wait for rollbacks to end before their
+	// release (treerelease.go).
+	Waiting int64
 }
 
 // NewSchemaPurger returns the schema purger over s, releasing backing trees
 // through dir (the B+tree directory of index.bin); next purges the target
-// kinds other than SCHEMA (nil refuses them with ErrPurgeUnsupported).
-func NewSchemaPurger(s *SchemaStore, dir *btree.Directory, next undo.RecordPurger) (*SchemaPurger, error) {
-	if s == nil || dir == nil {
-		return nil, fmt.Errorf("%w: schema purger needs the schema store and the B+tree directory", ErrInvalidConfig)
+// kinds other than SCHEMA (nil refuses them with ErrPurgeUnsupported). status tells which
+// rollbacks are unfinished. The caller plugs [SchemaPurger.AfterPass] into the purge that
+// calls p; without it no tree is released.
+func NewSchemaPurger(s *SchemaStore, dir *btree.Directory, status *mvcc.CommitStatus, next undo.RecordPurger) (*SchemaPurger, error) {
+	if s == nil || dir == nil || status == nil {
+		return nil, fmt.Errorf("%w: schema purger needs the schema store, the B+tree directory and the commit-status table", ErrInvalidConfig)
 	}
-	return &SchemaPurger{s: s, dir: dir, next: next}, nil
+	return &SchemaPurger{s: s, dir: dir, status: status, next: next}, nil
 }
 
 // Stats returns the counters of p. It takes no lock.
@@ -124,6 +137,7 @@ func (p *SchemaPurger) Stats() SchemaPurgeStats {
 	return SchemaPurgeStats{
 		Removed: p.removed.Load(), Trees: p.trees.Load(), Shared: p.shared.Load(),
 		ChainPages: p.chainPages.Load(), Skipped: p.skipped.Load(), RolledBack: p.rolledBack.Load(),
+		Waiting: p.waiting.Load(),
 	}
 }
 
@@ -215,7 +229,7 @@ func (p *SchemaPurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 		return undo.ReleasedID{}, err
 	}
 	if def.TreeID != 0 {
-		if err := p.releaseTree(ctx, id, def.TreeID); err != nil {
+		if err := p.dropTree(ctx, id, def.TreeID); err != nil {
 			return undo.ReleasedID{}, err
 		}
 	}
@@ -266,17 +280,17 @@ func (p *SchemaPurger) purgeRolledBackCreate(ctx context.Context, rec *undo.Reco
 	if found {
 		return corrupt("rolled-back schema CREATE still holds its SCHEMA entry")
 	}
-	if err := p.releaseTree(ctx, id, def.TreeID); err != nil {
+	if err := p.dropTree(ctx, id, def.TreeID); err != nil {
 		return err
 	}
 	p.rolledBack.Add(1)
 	return nil
 }
 
-// releaseTree drops and releases tree, the backing tree of definition id,
-// unless another SCHEMA entry names it. Each directory step is idempotent:
-// an already DROPPED tree is released, a cleared entry is complete.
-func (p *SchemaPurger) releaseTree(ctx context.Context, id, tree uint32) error {
+// dropTree marks tree, the backing tree of definition id, DROPPED, unless another SCHEMA entry
+// names it, and leaves its release to [SchemaPurger.AfterPass]. It is idempotent: a tree
+// DROPPED already is queued once, and one without an entry is released.
+func (p *SchemaPurger) dropTree(ctx context.Context, id, tree uint32) error {
 	shared, err := p.treeNamedByOther(ctx, id, tree)
 	if err != nil {
 		return err
@@ -288,16 +302,13 @@ func (p *SchemaPurger) releaseTree(ctx context.Context, id, tree uint32) error {
 	err = p.dir.Drop(ctx, tree)
 	switch {
 	case err == nil, errors.Is(err, btree.ErrTreeDropped):
+		p.queue.add(tree)
+		return nil
 	case errors.Is(err, btree.ErrTreeNotFound):
 		return nil // released by an earlier run or by ResumeReleases
 	default:
 		return fmt.Errorf("record: drop backing tree %d of schema %d: %w", tree, id, err)
 	}
-	if err := p.dir.Release(ctx, tree); err != nil && !errors.Is(err, btree.ErrTreeNotFound) {
-		return fmt.Errorf("record: release backing tree %d of schema %d: %w", tree, id, err)
-	}
-	p.trees.Add(1)
-	return nil
 }
 
 // treeNamedByOther reports whether the head of a SCHEMA entry other than id

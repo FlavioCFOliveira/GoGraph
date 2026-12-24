@@ -29,7 +29,7 @@ import (
 //     the caller creates the tree (btree.Directory.Create) only after
 //     [SchemaStore.CreateWithTree] returns. A purge of a rolled-back CREATE
 //     that named the same id earlier then finds the new entry and leaves the
-//     tree alone (SchemaPurger.releaseTree).
+//     tree alone (SchemaPurger.dropTree).
 //
 // Fresh ids come from the user-tree high-water (meta slot 4), advanced by one
 // redo-only SYS META_SET record, exactly as schema and token ids are. Once

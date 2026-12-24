@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -306,8 +307,11 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 	if err != nil {
 		return err
 	}
+	if !ok {
+		return fmt.Errorf("%w: %w", ErrNotPopulating, errDropped(id))
+	}
 	pd, hasTree := treeDefOf(&def)
-	if !ok || def.Kind != record.SchemaIndex || def.State != record.SchemaPopulating || !hasTree {
+	if def.Kind != record.SchemaIndex || def.State != record.SchemaPopulating || !hasTree {
 		return fmt.Errorf("%w: schema id %d", ErrNotPopulating, id)
 	}
 	p, registered := c.Indexes.Property(pd.TreeID)
@@ -361,16 +365,25 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 	// committed after S is purged before purge can see the index.
 	slot, snap := g.pin()
 	defer g.unpin(slot)
+	// Nothing held the tree before S: a definition dropped by then has lost it, and its tree
+	// id may name the tree of another index already (rmp #4040).
+	if !g.isEntering(id) {
+		return nil, errDropped(id)
+	}
 	if err := g.bulkPhase(ctx, pd, snap); err != nil {
+		return nil, err
+	}
+	tree, err := g.c.Indexes.OpenTree(ctx, pd)
+	if err != nil {
 		return nil, err
 	}
 	var p *index.PropIndex
 	registered, err := g.register(id, func() (err error) {
-		p, err = g.c.Indexes.RegisterPopulating(ctx, pd)
+		p, err = g.c.Indexes.EnrolPopulating(pd, tree)
 		return err
 	})
 	if err == nil && !registered {
-		err = fmt.Errorf("%w: schema id %d was dropped during its build", record.ErrSchemaNotFound, id)
+		err = errDropped(id)
 	}
 	return p, err
 }
@@ -674,7 +687,7 @@ func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDe
 	var aside []uint64
 	for from := uint64(0); from < hw; {
 		var next uint64
-		if err := g.entryBatch(ctx, p, &aside, func(s mvcc.Snapshot, visit entryVisitor) (err error) {
+		if err := g.entryBatch(ctx, id, p, &aside, func(s mvcc.Snapshot, visit entryVisitor) (err error) {
 			if byToken {
 				next, err = g.scanCarriers(ctx, pd, s, from, hw, buildBatchIDs, visit)
 				return err
@@ -731,14 +744,22 @@ type entryVisitor = func(id uint64, v value.PropertyValue) error
 
 // entryBatch runs scan in one transaction, inserts the entry of each value it visits into
 // p, and appends to aside the entities whose entry is not settled ([Tx.buildEntry]).
-func (g *Graph[N, W]) entryBatch(ctx context.Context, p *index.PropIndex, aside *[]uint64, scan func(s mvcc.Snapshot, visit entryVisitor) error) error {
+//
+// Between two batches a build holds no snapshot, so definition id can be dropped, its tree
+// released and the tree id given to another index. Each batch therefore begins with a look at
+// the registry: p still there means that no drop was published before the snapshot of the
+// batch, and that snapshot then keeps purge from the tree until the batch has ended (rmp #4040).
+func (g *Graph[N, W]) entryBatch(ctx context.Context, id uint32, p *index.PropIndex, aside *[]uint64, scan func(s mvcc.Snapshot, visit entryVisitor) error) error {
 	n := len(*aside)
 	return g.Update(ctx, func(tx *Tx[N, W]) error {
 		*aside = (*aside)[:n] // the transaction may run again
-		return scan(tx.Snapshot(), func(id uint64, v value.PropertyValue) error {
-			settled, err := tx.buildEntry(ctx, p, v, id)
+		if now, ok := g.c.Indexes.Property(p.Def().TreeID); !ok || now != p {
+			return errDropped(id)
+		}
+		return scan(tx.Snapshot(), func(ent uint64, v value.PropertyValue) error {
+			settled, err := tx.buildEntry(ctx, p, v, ent)
 			if err == nil && !settled {
-				*aside = append(*aside, id)
+				*aside = append(*aside, ent)
 			}
 			return err
 		})
@@ -771,7 +792,7 @@ func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropD
 		}
 		var left []uint64
 		for ids := range slices.Chunk(aside, buildBatchIDs) {
-			if err := g.entryBatch(ctx, p, &left, func(s mvcc.Snapshot, visit entryVisitor) error {
+			if err := g.entryBatch(ctx, id, p, &left, func(s mvcc.Snapshot, visit entryVisitor) error {
 				for _, ent := range ids {
 					if err := g.scanEntities(ctx, pd, s, ent, ent+1, visit); err != nil {
 						return err
@@ -998,7 +1019,10 @@ func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
 
 // dropLeftovers drops the definitions whose own CREATE failed and could not drop them. A
 // failure leaves them listed for the next schema statement; the one that calls goes on, as
-// it does not need them gone.
+// it does not need them gone. The counter paged.schema.leftover.drop_failures counts it, and
+// [Graph.DropUnacknowledgedSchema] returns the error to a caller that wants it.
 func (g *Graph[N, W]) dropLeftovers(ctx context.Context) {
-	_ = g.DropUnacknowledgedSchema(ctx) // they stay listed
+	if err := g.DropUnacknowledgedSchema(ctx); err != nil {
+		cmetrics.IncCounter(metricLeftoverFailures, 1)
+	}
 }

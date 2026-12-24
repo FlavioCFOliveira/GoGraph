@@ -298,6 +298,19 @@ func (x *Indexes) Register(ctx context.Context, def PropDef) (*PropIndex, error)
 // register is [Indexes.Register]; a newly registered index starts populating
 // (populate.go) when populating is set.
 func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*PropIndex, error) {
+	if p, ok := x.Property(def.TreeID); ok && p.def == def {
+		return p, nil
+	}
+	t, err := x.OpenTree(ctx, def)
+	if err != nil {
+		return nil, err
+	}
+	return x.enrol(def, t, populating)
+}
+
+// OpenTree opens the tree of def and checks that it is one of a property index. It may wait for
+// page I/O, honouring ctx; [Indexes.EnrolPopulating] then registers the index without waiting.
+func (x *Indexes) OpenTree(ctx context.Context, def PropDef) (*btree.Tree, error) {
 	if !def.Entity.valid() || def.TreeID < btree.FirstUserTree || def.TreeID >= btree.MaxTrees {
 		return nil, fmt.Errorf("%w: property index %+v", ErrInvalidConfig, def)
 	}
@@ -308,6 +321,11 @@ func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*
 	if t.Descriptor() != PropertyDescriptor() {
 		return nil, fmt.Errorf("%w: tree %d has shape %+v", ErrInvalidConfig, def.TreeID, t.Descriptor())
 	}
+	return t, nil
+}
+
+// enrol puts the index of def over its open tree t into the registry.
+func (x *Indexes) enrol(def PropDef, t *btree.Tree, populating bool) (*PropIndex, error) {
 	x.regMu.Lock()
 	defer x.regMu.Unlock()
 	old := x.cat.Load()
@@ -453,6 +471,11 @@ func (w *Writer) begin(ctx context.Context, n int) error {
 // it writes the version before the entry, and its rollback removes the entry, under
 // this stripe, before the version. So when the newest version is nobody's in flight,
 // the entry stays for as long as a version needs it.
+//
+// An entry that is not there needs no such care: the build adds it, and only the rollback of
+// the build removes it. No older transaction can name it by the id of the tree, since that id
+// was not given out before the rollbacks of such transactions had ended
+// (store/record treerelease.go, rmp #4040).
 func (w *Writer) present(ctx context.Context, p *PropIndex, id uint64, key []byte) error {
 	if !w.Build {
 		return w.logNoFlipInsert(ctx, p.def.TreeID, key)

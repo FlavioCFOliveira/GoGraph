@@ -469,8 +469,11 @@ deprecated before.
 - An index dropped while its `CREATE INDEX` was still reading the store stayed registered. Every later write of that
   label and property failed with "tree not found" until the store was opened again. In a store that had created some 4,000
   indexes before, an index created next could make it an index in use without its entries, and reads by that property
-  missed rows. A constraint dropped at the moment its creation was committed could stay in force in the same way.
-  v0.19.0 is not affected (rmp #4040).
+  missed rows; the build of the dropped index could also go on in the next one, and make it lose entries. A constraint
+  dropped at the moment its creation was committed could stay in force in the same way.
+  In such a store the rollback of a transaction, also one that a crash had cut off, could remove entries of the index
+  that had taken the place of a dropped one, and a UNIQUE constraint then accepted a second holder of a value. The place
+  of a dropped index is now given away only when no unfinished rollback can name it. v0.19.0 is not affected (rmp #4040).
 - A clause after a leading `CALL { … } IN TRANSACTIONS` whose body returns nothing read a column that is not its own:
   `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
   after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,

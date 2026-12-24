@@ -679,7 +679,9 @@ Entry for tree id `i` (1–4 095) at page `3 + (16·i)/(PageSize − 32)`, offse
 | 12 | 2 | u16 | `entryWidth` |
 | 14 | 2 | u16 | `treeFlags`: bit 0 IN_USE, bit 1 DROPPED, bit 2 RELEASING [D542, 3436] |
 
-Root changes are part of the SMO record. A user tree id is reused only after purge has freed the dropped tree. Versioned records never store root pages (FINDING 4272).
+Root changes are part of the SMO record. A user tree id is reused only after purge has freed the dropped tree, and purge frees it only when no unfinished rollback can name it [4040]. Versioned records never store root pages (FINDING 4272).
+
+When a DROPPED tree is released [4040]: an undo record of an index entry names its tree by the id, and rollback deletes by tree id and key. Purge of a DROP therefore marks the tree DROPPED and removes the SCHEMA entry, but releases the tree only once every rollback that was unfinished at some time after purge reached the DROP has ended, those of recovery losers included. A rollback that meets a DROPPED tree changes nothing in it. Every transaction whose undo names the tree began before the DROP, and has ended or is being rolled back when purge reaches the DROP, so no undo record that is still to be applied names a free id. Meanwhile the entry keeps the id from being given out. A DROPPED entry that no SCHEMA entry names after an open is one that waited when the process ended; purge queues it again.
 
 Release of a DROPPED tree [D542, 3436]: (1) an `SMO` record sets RELEASING (the entry keeps `rootPage`); (2) `SYS PAGE_RETIRE` records mark every page of the tree RETIRED (§6; idempotent); (3) an `SMO` record clears the entry; (4) the pages go to the reclaimer. After a crash, Open completes every RELEASING entry by repeating (2)–(4) before the reclaimer scans the space maps (§15.7), so no page still named by an entry is freed. A release, and the drop of a dense sub-tree (§12.10), wait for the deletes in progress in the same tree; later ones find it dropped: a background rollback holds no horizon slot (rmp #3952). The same holds for its page splits: a transaction younger than the DROP does not hold purge back (rmp #3956).
 

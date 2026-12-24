@@ -516,6 +516,7 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.inmemory.abandoned.errors` | counter | Failures to lock, list or remove an in-memory directory. The creation of the graph continues. |
 | `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
 | `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
+| `paged.schema.leftover.drop_failures` | counter | Source: `graph/lpg/paged/indexbuild.go`. Attempts of a schema statement to drop the definitions that earlier, failed CREATEs could not drop, which failed too. The definitions stay listed for the next schema statement or open. |
 | `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
 
 ### `internal/metrics`

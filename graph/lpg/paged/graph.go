@@ -138,8 +138,11 @@ type Graph[N comparable, W any] struct {
 	// unacked lists the POPULATING definitions of a CREATE that was never
 	// acknowledged: those the open found, and those a failed CREATE could not
 	// drop. [Graph.DropUnacknowledgedSchema] drops them; guarded by unackedMu.
-	unackedMu sync.Mutex
-	unacked   []populatingDef
+	// unackedTurn holds a token for the one call that drops them at a time; a waiter ends
+	// with its context.
+	unackedMu   sync.Mutex
+	unacked     []populatingDef
+	unackedTurn chan struct{}
 	// statsAcct is the store's one planner-statistics memory account
 	// ([Graph.PlannerStatsAccount]), created once.
 	statsAcctOnce sync.Once
@@ -219,6 +222,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	}
 	g.txPool.New = func() any { return newTx(g) }
 	g.unacked, c.populating = c.populating, nil
+	g.unackedTurn = make(chan struct{}, 1)
 	return g, nil
 }
 

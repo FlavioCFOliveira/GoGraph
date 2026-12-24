@@ -41,6 +41,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -55,6 +56,10 @@ const PlannerStatsAccountName = "planner-statistics"
 
 // metricResumeDropped counts the unacknowledged definitions an open dropped.
 const metricResumeDropped = "paged.schema.resume.dropped"
+
+// metricLeftoverFailures counts the failed attempts of a schema statement to drop the
+// definitions of earlier CREATEs that failed.
+const metricLeftoverFailures = "paged.schema.leftover.drop_failures"
 
 // populatingDef is one definition [Components.Start] loaded POPULATING, or that a failed
 // CREATE left so.
@@ -86,6 +91,13 @@ func (g *Graph[N, W]) PlannerStatsAccount() (*memtrack.Account, error) {
 	return g.statsAcct, g.statsAcctErr
 }
 
+// unackedCount returns the number of listed definitions.
+func (g *Graph[N, W]) unackedCount() int {
+	g.unackedMu.Lock()
+	defer g.unackedMu.Unlock()
+	return len(g.unacked)
+}
+
 // DropUnacknowledgedSchema drops, in one write transaction, every schema
 // definition [Components.Start] found POPULATING, or that a failed CREATE could not
 // drop (see the file comment), and returns once that transaction is committed and visible, so no later
@@ -105,9 +117,18 @@ func (g *Graph[N, W]) PlannerStatsAccount() (*memtrack.Account, error) {
 // (rmp #3752 F5). Safe for concurrent use; after a success later calls do
 // nothing.
 func (g *Graph[N, W]) DropUnacknowledgedSchema(ctx context.Context) error {
+	if g.unackedCount() == 0 {
+		return nil
+	}
+	select {
+	case g.unackedTurn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("paged: drop unacknowledged schema definitions: %w", ctx.Err())
+	}
+	defer func() { <-g.unackedTurn }()
 	g.unackedMu.Lock()
-	defer g.unackedMu.Unlock()
-	defs := g.unacked
+	defs := slices.Clone(g.unacked) // another failed CREATE may append meanwhile
+	g.unackedMu.Unlock()
 	if len(defs) == 0 {
 		return nil
 	}
@@ -144,7 +165,9 @@ func (g *Graph[N, W]) DropUnacknowledgedSchema(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: drop %d unacknowledged schema definitions: %w", len(defs), err)
 	}
-	g.unacked = nil
+	g.unackedMu.Lock()
+	g.unacked = g.unacked[len(defs):]
+	g.unackedMu.Unlock()
 	if dropped > 0 {
 		cmetrics.IncCounter(metricResumeDropped, dropped)
 	}

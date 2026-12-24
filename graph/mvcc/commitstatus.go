@@ -754,6 +754,22 @@ func (t *CommitStatus) nextOf(s int) uint64 {
 	return t.extraNext[s-t.nstreams].Load()
 }
 
+// AppendAborting appends to dst the txids of the transactions being rolled back
+// ([StatusAborting]), at runtime or as recovery losers. A transaction whose rollback began
+// before the call and has not ended is in it. A few atomic loads per stream.
+func (t *CommitStatus) AppendAborting(dst []uint64) []uint64 {
+	for s := range t.nstreams {
+		key := t.streams[s].owner.Load()
+		if key == 0 {
+			continue
+		}
+		if st, _ := t.Resolve(key); st == StatusAborting {
+			dst = append(dst, key)
+		}
+	}
+	return dst
+}
+
 // Info returns the [CommitInfo] of txid while it holds its stream, or nil.
 func (t *CommitStatus) Info(txid uint64) *CommitInfo {
 	sl, key := t.entry(txid)

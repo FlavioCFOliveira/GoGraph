@@ -1,11 +1,14 @@
 package paged_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -141,5 +144,79 @@ func TestDropBeforeConstraintIsInForce_4040(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCloseWhileADroppedTreeWaits_4040: the store is closed while the tree of a dropped index waits for a
+// rollback in the pool. The files check, no definition names the tree, and the next open
+// finishes the rollback and releases the tree.
+func TestCloseWhileADroppedTreeWaits_4040(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "s")
+	o := must3996(t, dir, nil)
+	g := o.Paged()
+	id, err := g.CreateIndex(ctx, paged.IndexSpec{Name: "x", Token: "X", PropKey: "p", Entity: record.SchemaNodes, Kind: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 60_000 {
+		if _, err := tx.CreateNode(ctx, []string{"X"}, []paged.Property{{Key: "p", Value: value.Int64Value(int64(i))}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = tx.Rollback(ended) // reports the end of its context; the pool goes on
+	if err := g.Update(ctx, func(tx *paged.Tx[int, int64]) error { return tx.DropSchema(ctx, id) }); err != nil {
+		t.Fatal(err)
+	}
+	g.Components().Purger.Drain(ctx)
+	dropped := func() int {
+		trees, err := g.Components().Directory.AppendDropped(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(trees)
+	}
+	if n := dropped(); n != 1 {
+		t.Errorf("%d dropped trees at the close, want 1: the case is not tested", n)
+	}
+	close3996(t, o)
+	check3996(t, osInput3996(dir))
+
+	o = must3996(t, dir, nil)
+	g = o.Paged()
+	for deadline := time.Now().Add(30 * time.Second); dropped() > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the tree is not released")
+		}
+	}
+	close3996(t, o)
+	check3996(t, osInput3996(dir))
+}
+
+// TestPopulateOfADroppedIndex_4040: a definition dropped before its build begins is refused with an error
+// that names the drop.
+func TestPopulateOfADroppedIndex_4040(t *testing.T) {
+	ctx := t.Context()
+	o := must3996(t, filepath.Join(t.TempDir(), "s"), nil)
+	defer close3996(t, o)
+	g := o.Paged()
+	id, err := g.CreateIndex(ctx, paged.IndexSpec{Name: "x", Token: "X", PropKey: "p", Entity: record.SchemaNodes, Kind: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.PopulateIndex(ctx, id); !errors.Is(err, paged.ErrNotPopulating) || errors.Is(err, record.ErrSchemaNotFound) {
+		t.Errorf("an ONLINE index: error %v, want %v alone", err, paged.ErrNotPopulating)
+	}
+	if err := g.Update(ctx, func(tx *paged.Tx[int, int64]) error { return tx.DropSchema(ctx, id) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.PopulateIndex(ctx, id); !errors.Is(err, paged.ErrNotPopulating) || !errors.Is(err, record.ErrSchemaNotFound) {
+		t.Errorf("a dropped index: error %v, want %v and %v", err, paged.ErrNotPopulating, record.ErrSchemaNotFound)
 	}
 }

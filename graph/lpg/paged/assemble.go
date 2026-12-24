@@ -161,6 +161,8 @@ type Components struct {
 	purgeActions undo.RecordPurger
 	// slotPurger is the record purger of that chain whose counters tests read.
 	slotPurger *record.SlotPurger
+	// schemaPurger releases the trees of dropped indexes after each pass of purge.
+	schemaPurger *record.SchemaPurger
 	// router routes rollbacks to the record stores; the rollback pool is
 	// built with it before recovery, and its fields are set once the stores
 	// exist, before [Components.Start].
@@ -738,7 +740,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: relationship purge target: %w", err)
 	}
-	schemaPurger, err := record.NewSchemaPurger(c.Schema, c.Directory, nil)
+	schemaPurger, err := record.NewSchemaPurger(c.Schema, c.Directory, c.Status, nil)
 	if err != nil {
 		return fmt.Errorf("paged: schema purger: %w", err)
 	}
@@ -746,7 +748,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: slot purger: %w", err)
 	}
-	c.slotPurger = slots
+	c.slotPurger, c.schemaPurger = slots, schemaPurger
 	densePurger, err := record.NewDensePurger(c.Dense, slots)
 	if err != nil {
 		return fmt.Errorf("paged: dense purger: %w", err)
@@ -869,6 +871,7 @@ func (c *Components) finishPurge(o *Options) error {
 		Store: c.Undo, Status: c.Status, Horizon: c.Horizon, Clock: c.Clock, Ring: ring,
 		Actions:   c.purgeActions,
 		Hooks:     []undo.PurgeHook{undo.IDReleaseHook{Nodes: c.NodeIDs, Rels: c.RelIDs}, c.Reclaimer},
+		AfterPass: c.schemaPurger.AfterPass,
 		Retention: c.Retention, Acct: pacct, MaxTxs: o.PurgeMaxTxs, MaxRecords: o.PurgeMaxRecords,
 		Label: o.Label,
 	}); err != nil {

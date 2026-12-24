@@ -322,6 +322,10 @@ type PurgeConfig struct {
 	// Hooks are notified of released ids and of the purged-through
 	// timestamp; at most MaxPurgeHooks.
 	Hooks []PurgeHook
+	// AfterPass, when non-nil, is called on the purge goroutine at the end of every pass,
+	// under pagecache.TryOnly, for work that a record purger put off; it reports whether it
+	// did some. Its errors are treated as those of Actions.
+	AfterPass func(ctx context.Context) (progress bool, err error)
 	// Retention, when non-nil, is enforced after every pass (task 3429).
 	Retention *Retention
 	// Acct, when non-nil, is charged for purge's per-stream state.
@@ -398,10 +402,12 @@ type Purger struct {
 	actions RecordPurger
 	hooks   []PurgeHook
 	ret     *Retention
-	acct    *memtrack.Account
-	acctB   int64
-	maxTxs  int
-	maxRecs int
+	// afterPass is PurgeConfig.AfterPass.
+	afterPass func(ctx context.Context) (bool, error)
+	acct      *memtrack.Account
+	acctB     int64
+	maxTxs    int
+	maxRecs   int
 
 	streams []purgeStream
 	heap    []int32
@@ -556,19 +562,20 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 	}
 	n := cfg.Store.Streams()
 	p := &Purger{
-		label:   storeLabel(cfg.Label),
-		s:       cfg.Store,
-		status:  cfg.Status,
-		horizon: cfg.Horizon,
-		clock:   cfg.Clock,
-		ring:    cfg.Ring,
-		actions: cfg.Actions,
-		hooks:   append([]PurgeHook(nil), cfg.Hooks...),
-		ret:     cfg.Retention,
-		acct:    cfg.Acct,
-		maxTxs:  cfg.MaxTxs,
-		maxRecs: cfg.MaxRecords,
-		wake:    make(chan struct{}, 1),
+		label:     storeLabel(cfg.Label),
+		s:         cfg.Store,
+		status:    cfg.Status,
+		horizon:   cfg.Horizon,
+		clock:     cfg.Clock,
+		ring:      cfg.Ring,
+		actions:   cfg.Actions,
+		hooks:     append([]PurgeHook(nil), cfg.Hooks...),
+		ret:       cfg.Retention,
+		afterPass: cfg.AfterPass,
+		acct:      cfg.Acct,
+		maxTxs:    cfg.MaxTxs,
+		maxRecs:   cfg.MaxRecords,
+		wake:      make(chan struct{}, 1),
 	}
 	if p.maxTxs == 0 {
 		p.maxTxs = DefaultPurgeMaxTxs
@@ -1068,6 +1075,12 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 
 	p.publish(horizon, frontier)
 	p.reached.Add(1)
+	if p.afterPass != nil {
+		did, err := p.afterPass(ctx)
+		if progress = progress || did; err != nil {
+			return progress, false, err
+		}
+	}
 	// A reader is revoked for the history it holds, so only once the history
 	// it does not hold is gone: a pass that a bound or an unreleased head
 	// stopped has not purged all the horizon allows (rmp #3906).
