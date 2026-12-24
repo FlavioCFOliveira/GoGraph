@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
@@ -103,7 +104,7 @@ func TestStatementErrorsOnTheWire_3926(t *testing.T) {
 		{"EXPLAIN CALL { CREATE (:N) } IN TRANSACTIONS", nil, syntaxErrorCode, "EXPLAIN and PROFILE are not supported"},
 	}
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	addr := startTestServerWithEngine(t, eng, server.Options{})
+	addr := startTestServerWithEngine(t, eng, server.Options{ConnTimeout: 2 * time.Minute}) // the expansion up to the cap takes seconds under -race on a loaded host
 	c := newBoltTestClient(t, addr)
 	defer c.close(t)
 	c.negotiate(t)
