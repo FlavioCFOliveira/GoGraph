@@ -42,3 +42,7 @@ func SetReaderPanicHookForTest(h func()) (restore func()) {
 	readerPanicHookForTest = h
 	return func() { readerPanicHookForTest = prev }
 }
+
+// SetDrainTimeoutForTest shortens the time a stopping server gives its
+// connections to end. It must be called before Serve.
+func (s *Server) SetDrainTimeoutForTest(d time.Duration) { s.drainTimeout = d }

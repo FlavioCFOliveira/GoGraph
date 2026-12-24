@@ -102,7 +102,8 @@ opts := server.Options{TLSConfig: cfg}
 
 `Options` exposes the bounds that protect the server under load.
 
-**The four TIMEOUT fields carry a three-way contract** (rmp #2807): `0` — the zero
+**`ConnTimeout`, `MaxTxIdleTime`, `DefaultTxTimeout` and `DefaultStatementTimeout`
+carry a three-way contract** (rmp #2807): `0` — the zero
 value, and the default for all four — **disables** the bound; a positive value
 applies it verbatim, with no default substituted; a **negative value is refused**
 by `NewServer`, which returns a `*server.NegativeTimeoutError` naming the field
@@ -111,22 +112,62 @@ and the value (every offending field is reported at once, and
 a default was the previous behaviour; it hid the caller's mistake and installed a
 bound they never asked for.
 
-Every other field below still falls back to a default when left at the zero
-value.
+Every other field below falls back to a default when left at the zero value. In
+`AuthTimeout` and `StallTimeout`, `server.NoTimeout` (-1) removes the bound, and
+any other negative value is refused with the same error.
 
 | Field | Default | Effect |
 |---|---|---|
 | `MaxConnections` | 1024 | Upper bound on concurrent connections. When the limit is reached, a newly accepted connection is closed immediately rather than queued. |
 | `MaxMessageBytes` | `proto.DefaultMaxMessageBytes` (16 MiB) | Caps the cumulative payload of one Bolt message reassembled across chunks, closing the Slowloris-style vector of an unbounded chunk stream. |
 | `MaxInFlightPerConnection` | `DefaultMaxInFlightPerConnection` (1024) | Caps the number of `RUN` statements issued inside a single explicit transaction before `COMMIT`/`ROLLBACK`. Exceeding it returns a `Neo.ClientError.General.LimitExceeded` failure. Auto-commit cursors are not counted. |
-| `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. **Disabled by default since rmp #2807**: it was 30 s, and it ran while the message loop executed the client's own statement, so it closed BUSY connections — measured at 110 ms against a 100 ms bound on a 900 ms statement. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. The unauthenticated version-negotiation handshake is bounded separately and unconditionally (`DefaultHandshakeTimeout`, 10 s); the window between that handshake and a successful `LOGON` is bounded by this field alone. |
+| `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. **Disabled by default since rmp #2807**: it was 30 s, and it ran while the message loop executed the client's own statement, so it closed BUSY connections — measured at 110 ms against a 100 ms bound on a 900 ms statement. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. It is not needed against clients that do not authenticate or stop half-way: `AuthTimeout` and `StallTimeout` bound those by default. |
+| `AuthTimeout` | `DefaultAuthTimeout` (30 s) | Time from the accept of a connection to its successful `LOGON` (`HELLO` before Bolt 5.1), TLS handshake and version negotiation included, and from a `LOGOFF` to the next `LOGON`. One deadline for the whole phase: no message renews it. The connection is closed without a message. The time the `AuthHandler` takes counts, so a handler that asks a slow remote service needs a larger value. Neo4j applies the same 30 s (`internal.server.bolt.unauth_connection_timeout`). |
+| `StallTimeout` | `DefaultStallTimeout` (15 min) | How long the server waits, in the middle of a transfer, for a client that neither reads nor sends one more byte: while it writes a response, and while it reads a message that has begun. Each byte that moves starts it again, so a slow client is not closed; a stalled one is closed between one and two times the value after the last byte. A connection idle between messages, or waiting for a long statement, is not subject to it. Neo4j applies the same 15 min to a client that does not read (`internal.dbms.bolt.outbound_buffer_throttle.max_duration`). The kernel reports progress only when a good part of the socket buffers (several MiB) is free again, so a much lower value closes slow clients that do read. |
 | `DatabaseName` | `DefaultDatabaseName` (`neo4j`) | The name reported in result metadata for a client that selects no database. A client that names one has its own name echoed back. See the `db` note under [Protocol conformance notes](#protocol-conformance-notes). |
 | `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction, or an open autocommit result stream (see [Streamed results](#streamed-results)), may go without the client sending a message, after which the transaction is rolled back or the stream closed. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
-| `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the decoded-collection memory in flight across **all** connections while messages are being decoded, so the per-message cap multiplied by `MaxConnections` is not the real bound. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one, and falls back to 1 GiB when they have not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. When the pool is drawn down, further inbound decodes fail fast with a retryable transient error rather than allocating. |
+| `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the decoded-collection memory in flight across **all** connections while messages are being decoded, so the per-message cap multiplied by `MaxConnections` is not the real bound. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one; otherwise it takes one eighth of the cgroup memory limit, less the page cache, when that is below 1 GiB, and 1 GiB when it is not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. When the pool is drawn down, further inbound decodes fail fast with a retryable transient error rather than allocating. |
 | `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout`, both of which also ship at 0. The cost is that a transaction which keeps talking but never finishes holds its versions and its horizon slot for as long as its connection lives. |
 | `DefaultStatementTimeout` | `DefaultStatementTimeout` (**0 — disabled**) | The autocommit counterpart: the bound applied to a bare `RUN` outside an explicit transaction when the client supplies no timeout: the `RUN` extra `tx_timeout` in milliseconds (the key the Bolt specification defines and the official drivers send), or, only when `tx_timeout` is absent, the legacy key `timeout`. A client timeout binds that one statement only. A `tx_timeout` that is not a positive Integer within range counts as unset and still disables the `timeout` fallback. Inside an explicit transaction a `RUN` timeout is not used; the transaction's own deadline, set at `BEGIN`, applies. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `statement_timeout`. THE COST, stated plainly: a default server has no wall-clock bound on an autocommit statement, which is the state #1828 recorded as a defect. A super-linear query whose result collapses to a single row (a disconnected Cartesian product such as `MATCH (a),(b),(c),(d),(e) RETURN count(*)`) never trips the row or byte caps and pins a CPU core until it finishes or the client disconnects. What still bounds it: the engine's result caps for any statement whose result actually grows, `MaxConnections` for how many can run at once, and cancellation on disconnect. Set this field, or `MaxStatementTimeout`, to bound it by the clock. |
 | `MaxStatementTimeout` | 0 (no server-side cap) | Server-side ceiling on per-statement execution time. A client-supplied timeout (`tx_timeout`, or `timeout` when `tx_timeout` is absent) is silently clamped to it, and when positive it is applied unconditionally to a client that supplies none. |
+
+### Every wait a client controls
+
+Each wait of the server that ends only when a client acts has a bound:
+
+| Wait | Bound | Default |
+|---|---|---|
+| A free connection slot | None is waited for: a connection past `MaxConnections` is closed at once | 1024 slots |
+| TLS handshake and version negotiation | `DefaultHandshakeTimeout`, fixed; ended at once when the server stops | 10 s |
+| Accept to `LOGON`, and `LOGOFF` to `LOGON`, whatever is sent meanwhile | `AuthTimeout` | 30 s |
+| The rest of a message that has begun | `StallTimeout` without a byte, and `ConnTimeout` for the whole message | 15 min, and none |
+| The client to read a response | `StallTimeout` without a byte, and `ConnTimeout` for one message | 15 min, and none |
+| The next message, after `LOGON` | `ConnTimeout`; TCP keep-alive when the client's host is gone | none; 30 s |
+| The next message, in an open transaction or result stream | `MaxTxIdleTime`, `DefaultTxTimeout` | none |
+| The last response, when a connection ends | Fixed | 2 s |
+| The TLS `close_notify`, when a connection ends | Fixed, in `crypto/tls` | 5 s |
+| Connections to end, in `Shutdown` and when the context of `Serve` ends | The context of `Shutdown`, at most 30 s; then they are closed | 30 s |
+
+**An authenticated client may stay idle for ever by default, and that is the one
+wait without a limit.** The official drivers depend on it: `neo4j-go-driver` keeps
+a pooled connection for one hour (`MaxConnectionLifetime`) and by default does not
+test it before use (`ConnectionLivenessCheckTimeout`). A host that wants a limit
+sets `ConnTimeout`.
+
+These bounds limit how long a client can hold a slot, not how often it can come
+back. Limit connections per address in front of a server that untrusted networks
+can reach.
+
+Whichever bound ends a connection, its open transaction is rolled back and its
+slot is freed, and `bolt.server.conn.closures` counts it by reason (see
+[Metrics](#metrics)).
+
+**Errors of `Accept`.** When the process has no free file descriptor (`EMFILE`,
+`ENFILE`), or a queued client gave up, `Serve` waits 5 ms, doubling up to 1 s, and
+accepts again. `bolt.server.accept.errors` counts these errors, and a warning is
+logged at most once per second. An error of the listener itself ends `Serve`,
+which returns it.
 
 The four remaining fields are not bounds and so are not in the table: `Auth`
 (required — see [Authentication](#authentication)), `TLSConfig` (see [TLS](#tls)),
@@ -137,7 +178,8 @@ receives both accept-loop and session-level events; leave it nil for the default
 ### Liveness: TCP keep-alive
 
 **The server enables TCP keep-alive on every accepted connection**, and since
-rmp #2807 that is its only automatic liveness check on an established connection.
+rmp #2807 that is its only automatic liveness check on a connection idle after
+`LOGON`.
 The parameters are fixed, not configurable:
 
 | Constant | Value | Meaning |
@@ -156,8 +198,9 @@ that silently dropped its state, a client host that went away without sending
 the teardown rolls back any open transaction.
 
 **What it does not detect:** a client that is alive and merely silent. Its stack
-answers every probe, so keep-alive holds the connection open indefinitely. Set
-`Options.ConnTimeout` if that case matters — this is exactly PostgreSQL's split
+answers every probe, so keep-alive holds the connection open indefinitely. Nor
+does the kernel probe while data it sent is unacknowledged; `StallTimeout` covers
+that case. Set `Options.ConnTimeout` if a silent client matters — this is exactly PostgreSQL's split
 between TCP keep-alive for liveness and `idle_session_timeout` for policy.
 
 The parameters are set on the accepted connection, not on the listener, so the
@@ -598,12 +641,16 @@ if err := srv.Shutdown(ctx); err != nil {
 ```
 
 `Shutdown` stops accepting new connections and waits for all active connections
-to close. The wait is the **shorter** of the context deadline and a fixed 30 s
-drain timeout, so a context deadline longer than 30 s does not extend it. If the
-drain does not complete it returns an error and does not forcibly close
-connections; a still-running `Serve` stays blocked on the same drain and
-performs the post-drain teardown itself when the abandoned connections finally
-finish.
+to end. An idle connection ends at once and a running statement is interrupted; a
+client that does not read the response being sent holds the wait. The wait is the
+**shorter** of the context deadline and a fixed 30 s drain timeout, so a context
+deadline longer than 30 s does not extend it. If the drain does not complete,
+`Shutdown` closes the connections that remain and returns an error without waiting
+for them. Their transactions are rolled back, and `Serve` then performs the
+post-drain teardown and returns.
+
+Stopping the server by cancelling the context of `Serve` does the same after the
+fixed 30 s.
 
 When `Options.Closer` is set, the drain-success path also closes it — exactly
 once, whichever of `Serve` or `Shutdown` gets there first — so the durability
@@ -745,6 +792,8 @@ leak:
 |---|---|
 | `bolt.server.conn.accepted` | Connections admitted past the `MaxConnections` semaphore (one per per-connection handler goroutine started). |
 | `bolt.server.conn.closed` | Per-connection handler goroutines that have exited, for any reason. |
+| `bolt.server.conn.closures{reason}` | The same endings as `conn.closed`, by reason; the reasons are listed in [docs/metrics.md](metrics.md#boltserver). `authtimeout`, `readstall` and `writestall` are the ones to watch for hostile clients. |
+| `bolt.server.accept.errors` | `Accept` errors after which the server waited and tried again. A rising count usually means that the process is out of file descriptors. |
 | `bolt.server.conn.rejected` | Connections refused because the `MaxConnections` semaphore was already full. |
 | `bolt.server.tx.opened` | Explicit transactions opened by a `BEGIN` that was admitted. Paired with `tx.closed` it derives the number of open transactions. |
 | `bolt.server.tx.closed` | Explicit transactions that ended — committed, rolled back, discarded by `RESET`/`GOODBYE`, or rolled back on connection teardown. |
@@ -949,6 +998,8 @@ A few codes are produced directly by the session handlers rather than by the
   accepted connection is closed immediately (a warning is logged with the
   remote address). The client sees the connection dropped right after the TCP
   accept, not a slow response.
+- A connection dropped 30 s after it was opened had not authenticated by then; see
+  `AuthTimeout` under [Limits and backpressure](#limits-and-backpressure).
 
 ### TLS certificate errors
 

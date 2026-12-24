@@ -80,6 +80,8 @@ type ChunkedReader struct {
 	// because the header is fully consumed (decoded to chunkLen) before the
 	// next read overwrites it — it is never aliased by a returned message.
 	hdr [2]byte
+	// inMessage is what InMessage reports.
+	inMessage bool
 }
 
 // NewChunkedReader returns a ChunkedReader that reads from r with the
@@ -125,6 +127,15 @@ func (cr *ChunkedReader) SetInboundBudget(b *packstream.InboundBudget) {
 		cr.budget = nil
 	}
 }
+
+// InMessage reports whether a message is in progress: a chunk with a payload has
+// begun, and the end of its message has not been read. It is false while
+// ReadMessage waits for a message to begin, NOOP chunks included.
+//
+// It is meant for the [io.Reader] under the ChunkedReader, which can call it from
+// its Read method to tell a peer that stopped half-way through a message from an
+// idle one. Like every other method it is not safe for concurrent use.
+func (cr *ChunkedReader) InMessage() bool { return cr.inMessage }
 
 // ReadMessage reads and reassembles one complete Bolt message.
 //
@@ -173,6 +184,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		if charged > 0 {
 			cr.budget.Release(charged)
 		}
+		cr.inMessage = false
 	}()
 
 	for {
@@ -200,6 +212,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 			// End-of-message sentinel terminating a real (non-empty) message.
 			return msg, nil
 		}
+		cr.inMessage = true
 		if chunkLen > maxChunkSize {
 			// This should never occur given the uint16 type, but guard defensively.
 			return nil, fmt.Errorf("bolt chunk: chunk length %d exceeds maximum %d", chunkLen, maxChunkSize)

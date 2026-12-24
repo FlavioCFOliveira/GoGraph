@@ -690,13 +690,16 @@ badly by ≥ 3×; cleared by a successful `RefreshStatistics`).
 
 ### `bolt/server`
 
-Source: `bolt/server/failure_metrics.go` (rmp #2201), in addition to the
+Source: `bolt/server/failure_metrics.go` (rmp #2201),
+`bolt/server/peerconn.go` and `bolt/server/accept.go`, in addition to the
 connection and transaction counters in `bolt/server/metrics.go` and the
 per-message latencies in `bolt/server/msgmetrics.go`.
 
 | Metric | Kind | Description |
 | --- | --- | --- |
 | `bolt.server.failures{classification}` | counter | FAILURE messages written, by the Neo4j status-code classification: `ClientError`, `ClientNotification`, `TransientError`, `DatabaseError`, or `other` for a code outside the `Neo.<Classification>.<Category>.<Title>` grammar. |
+| `bolt.server.conn.closures{reason}` | counter | Connections that ended, by reason: `client` (it said `GOODBYE` or closed its side), `handshake` (the TLS or version negotiation failed), `handshaketimeout` (or took longer than 10 s), `authtimeout` (`Options.AuthTimeout`), `conntimeout` (`Options.ConnTimeout`), `readstall` and `writestall` (`Options.StallTimeout`, while receiving a message or sending a response), `protocol` (the server refused a message, its size, or the credentials), `ioerror` (any other network error, a client host that vanished included), `shutdown`, `panic`. |
+| `bolt.server.accept.errors` | counter | `Accept` errors after which the server waited and tried again, such as a process without free file descriptors. |
 | `bolt.server.conn.slots.capacity` | gauge | `Options.MaxConnections`, published when `Serve` starts. |
 | `bolt.server.conn.slots.in_use` | gauge | Occupied connection slots, published on every admission and release. Process-wide: with several servers in one process the most recent writer's value is shown. |
 

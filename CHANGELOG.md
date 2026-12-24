@@ -12,6 +12,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
   (rmp #3993).
+- `bolt/server.Options.AuthTimeout` (default 30 s) and `Options.StallTimeout` (default 15 min), with
+  `DefaultAuthTimeout`, `DefaultStallTimeout` and `NoTimeout`; the metrics
+  `bolt.server.conn.closures{reason}` and `bolt.server.accept.errors`; and
+  `bolt/proto.ChunkedReader.InMessage` (rmp #3989, #3990, #3991).
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
   `ErrNodeNotFound` (rmp #3913).
 - `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
@@ -36,6 +40,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `bolt/server`: a connection that has not authenticated after 30 s, and one whose client stops for
+  15 min in the middle of a message or of reading a response, is closed. Before, neither had a limit.
+  Idle connections after `LOGON` are not affected. Set `Options.AuthTimeout` or `Options.StallTimeout`
+  to change them, or to `NoTimeout` for the old behaviour (rmp #3989, #3990).
+- `bolt/server.Server.Shutdown` closes the connections that remain when its context ends, or after 30 s;
+  it left them open. `Serve` does the same 30 s after its own context ends (rmp #3990).
 - **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
   null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
   projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
@@ -161,6 +171,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
   that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
   `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
   nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
+- `bolt/server`: clients that finished the Bolt handshake and stayed silent could hold every connection
+  slot for ever, without credentials (rmp #3989).
+- `bolt/server`: a client that stopped reading held its connection for ever, and `Serve` never returned
+  after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
+- `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
+  descriptor. It now waits and tries again (rmp #3991).
 - The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
   a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.

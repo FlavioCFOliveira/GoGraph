@@ -34,8 +34,13 @@
 //   - Concurrent sessions equal to serial ones at the published stress levels
 //     of the active layer (internal/testfw/stress).
 //   - Bookmarks and ROUTE responses as docs/bolt.md documents them.
-//   - Shutdown: every session ends, every open transaction is rolled back and
-//     no goroutine survives (the per-test goroutine check of testfw.Begin).
+//   - Every wait a client controls: a client that does not authenticate, stops
+//     inside a message or stops reading is closed at its bound, over TCP and
+//     TLS, and its transaction rolled back; quiet and slow clients, and the
+//     idle pool of the official driver, are kept.
+//   - Shutdown: every session ends, those of clients that do not read
+//     included, every open transaction is rolled back and no goroutine survives
+//     (the per-test goroutine check of testfw.Begin).
 //
 // Assertions follow docs/bolt.md and the Bolt specification. A known
 // divergence keeps its assertion, gated with testfw.AwaitsFix.

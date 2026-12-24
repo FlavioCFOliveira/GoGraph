@@ -20,11 +20,10 @@ import (
 // message loop is single-threaded per connection.
 type Tx struct {
 	// engTx is the open engine transaction. All statements run against it; it is
-	// committed by Commit and rolled back by Rollback. It holds the engine's
-	// writer serialisation (the store single-writer mutex when WAL-backed, the
-	// engine writer mutex when store-less) from BEGIN until it finishes, so a
-	// concurrent writer blocks until this transaction commits or rolls back
-	// (write-write Isolation).
+	// committed by Commit and rolled back by Rollback. It holds no lock:
+	// concurrency control is MVCC alone ([cypher.Engine.BeginTx]), so other
+	// transactions read and write meanwhile. What it holds until it finishes is
+	// its read snapshot, and with it every version the snapshot can still reach.
 	engTx *cypher.ExplicitTx
 
 	// cancel cancels the per-transaction context derived from the connection
@@ -36,18 +35,15 @@ type Tx struct {
 
 	// mode is "w" for write transactions and "r" for read-only.
 	//
-	//   - "w" opens a writing transaction via cypher.Engine.BeginTx: it holds the
-	//     engine's writer serialisation and the visibility barrier from BEGIN
-	//     until COMMIT/ROLLBACK, so concurrent writers serialise behind it and
-	//     concurrent readers observe only committed state (write-write isolation
-	//     for writers; a concurrent reader takes no barrier and sees snapshot
-	//     isolation against the pre-transaction state, without waiting).
+	//   - "w" opens a writing transaction via cypher.Engine.BeginTx, under
+	//     snapshot isolation. Other transactions, reading or writing, run
+	//     meanwhile and see none of its writes until COMMIT; a write to an item
+	//     that a concurrent transaction wrote fails with
+	//     mvcc.ErrSerializationConflict.
 	//
 	//   - "r" opens a read-only transaction via cypher.Engine.BeginReadTx: it
-	//     acquires no writer lock, no barrier, and no WAL transaction, so it
-	//     never serialises behind or blocks a concurrent writer. Each RUN takes
-	//     its own per-statement snapshot (snapshot isolation within a statement,
-	//     a fresh instant between statements);
+	//     opens no storage transaction. Every RUN reads at the one snapshot
+	//     pinned at BEGIN;
 	//     any writing/DDL RUN is refused with cypher.ErrWriteInReadOnlyTx before
 	//     execution. Commit and Rollback are teardown-only no-ops.
 	//
@@ -65,15 +61,13 @@ type Tx struct {
 // newTx opens a new explicit transaction backed by eng, rooted at ctx (the
 // CONNECTION context, so a dropped connection or server shutdown interrupts an
 // in-flight statement) and bounded by timeout when timeout > 0. A finite timeout
-// guarantees the engine writer serialisation the transaction holds can never be
-// retained indefinitely.
+// bounds how long the transaction can pin its read snapshot.
 //
-// For a writing transaction (mode != "r") newTx acquires the engine writer
-// serialisation via [cypher.Engine.BeginTx]; for a read-only transaction
-// (mode == "r") it opens a lock-free read-only handle via
-// [cypher.Engine.BeginReadTx], which holds no writer lock or barrier. On failure
-// (a context already done before BEGIN) it returns the error and holds no
-// resources.
+// A writing transaction (mode != "r") is opened via [cypher.Engine.BeginTx], a
+// read-only one (mode == "r") via [cypher.Engine.BeginReadTx]; neither takes a
+// lock. On failure (a context already done before BEGIN) it returns the error and
+// holds no resources.
+//
 // csess is the CONNECTION's Cypher session (rmp #2329). The transaction is opened
 // through it, so it observes every commit this connection has already made and its
 // own commit instant is recorded when it closes. A nil session falls back to the
@@ -123,8 +117,8 @@ func newTx(ctx context.Context, eng *cypher.Engine, csess *cypher.Session, mode 
 // writes accumulate in the engine transaction and become durable/visible only on
 // Commit.
 //
-// Runtime pipeline errors (where the query compiled and executed under the
-// visibility barrier but the execution pipeline failed — e.g. a constraint
+// Runtime pipeline errors (where the query compiled and executed but the
+// execution pipeline failed — e.g. a constraint
 // violation or a type error mid-pipeline) are wrapped in a zero-row
 // [cypher.Result] whose Err() carries the error. This preserves the Bolt v5
 // state-machine contract: the session stays in TX_STREAMING so the driver can
@@ -156,7 +150,7 @@ func (tx *Tx) Run(query string, params map[string]any) (*cypher.Result, error) {
 // atomic unit, then releases the transaction's resources. The engine fsyncs the
 // WAL exactly once for the whole transaction (WAL-backed) and commits the
 // secondary-index buffer; on a store-less engine the writes are already visible
-// and the index buffer is finalised. The writer serialisation is released.
+// and the index buffer is finalised.
 //
 // Open result cursors are closed first (releasing their iterator state); the
 // commit decision itself is made by the engine transaction, not by the cursors.
@@ -170,7 +164,7 @@ func (tx *Tx) Commit() error {
 // graph to its pre-transaction state via the engine's accumulated undo log, and
 // (WAL-backed) discarding the WAL transaction so a fresh recovery observes none
 // of the writes — then releases the transaction's resources. It is best-effort
-// and always releases the writer serialisation, even if an inverse operation
+// and always releases the transaction's resources, even if an inverse operation
 // fails.
 func (tx *Tx) Rollback() error {
 	defer tx.cancel()

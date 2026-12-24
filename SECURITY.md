@@ -107,6 +107,47 @@ Out of scope:
   unless they are caused by a GoGraph API contract violation.
 - Performance regressions that do not cross a documented SLO.
 
+## Hardening a Bolt server
+
+`bolt/server` protects a host that sets nothing against clients that hold
+connections without credentials:
+
+| Bound | Default |
+|---|---|
+| Concurrent connections, `Options.MaxConnections` | 1024 |
+| TLS handshake and version negotiation | 10 s |
+| Time to authenticate, `Options.AuthTimeout` | 30 s |
+| Client that stops in the middle of a message or stops reading, `Options.StallTimeout` | 15 min |
+| Connections that do not end during `Shutdown` | closed when its context ends, after 30 s at most |
+
+An authenticated client may stay idle, and keep a transaction open, without a time
+limit, because the connection pools of the official drivers do. Where
+authenticated clients are not trusted, set `Options.ConnTimeout`,
+`Options.MaxTxIdleTime` and `Options.DefaultStatementTimeout`.
+
+**Memory.** The memory that clients can make the process use together is bounded by
+default:
+
+| Bound | Default when `GOMEMLIMIT` is set | Default when it is not |
+|---|---|---|
+| Requests being received and decoded, `Options.MaxInboundDecodeBytes` | 1/8 of it | 1 GiB, or 1/8 of the container's memory limit less the page cache when that is lower |
+| Results held in memory, `cypher.EngineOptions.GlobalMaxResultBytes` | 1/2 of it | 4 GiB, or 1/2 of the same remainder when that is lower |
+
+These defaults do not know the memory of a host outside a container. For a server
+that hostile or many tenants share:
+
+- Set `GOMEMLIMIT` to the memory the process may use, less the page cache
+  (`store.Options.PageCacheBytes`), which it does not count. Both defaults then
+  follow it. Setting the two options to explicit values has the same effect.
+- Set `cypher.EngineOptions.MemoryBudget` and `MaxStatementMemory`. They bound what
+  running statements retain, and by default they only measure it, unless the store
+  has a finite memory budget.
+- Do not use `MaxInboundDecodeBytesUnlimited` or `GlobalMaxResultBytesUnlimited`:
+  each removes its bound.
+
+The server does not limit connections per address: do that in front of it.
+[docs/bolt.md](docs/bolt.md#every-wait-a-client-controls) lists every bound.
+
 ## Credit
 
 We acknowledge reporters in the published advisory and in the
