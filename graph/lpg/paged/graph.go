@@ -321,15 +321,17 @@ func (g *Graph[N, W]) Close(ctx context.Context) error {
 }
 
 // usable reports the error a new transaction or read is refused with: the
-// fail-stop cause ([Graph.failStopCause]), or [ErrClosed] once Close began.
+// fail-stop cause ([Graph.failStopCause]), or [ErrClosed] once Close began. A
+// store that stopped and was then closed reports both.
 func (g *Graph[N, W]) usable() error {
-	if err := g.failStopCause(); err != nil {
+	err := g.failStopCause()
+	if !g.c.Closing() {
 		return err
 	}
-	if g.c.Closing() {
-		return ErrClosed
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
 	}
-	return nil
+	return ErrClosed
 }
 
 // failStopCause returns the store's fail-stop cause, or nil while it runs: the

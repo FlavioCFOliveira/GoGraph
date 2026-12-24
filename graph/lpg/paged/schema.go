@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -111,7 +112,7 @@ func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ ui
 func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, error) {
 	v, ok, err := t.g.c.Schema.Head(ctx, id)
 	if err != nil || !ok {
-		return 0, false, err
+		return 0, false, storeerr.Map(err)
 	}
 	return v.Def.TreeID, true, nil
 }

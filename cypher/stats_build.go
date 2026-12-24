@@ -16,6 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 )
 
 // RefreshStatisticsLocked is [Engine.RefreshStatistics] for a caller inside query
@@ -34,7 +35,7 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 	if pg == nil {
 		return errNotPagedEngine
 	}
-	return e.refreshPagedStatistics(ctx, pg)
+	return storeerr.Map(e.refreshPagedStatistics(ctx, pg))
 }
 
 // RefreshStatistics rebuilds the planner statistics for every (label, property)
@@ -65,7 +66,7 @@ func (e *Engine) RefreshStatistics(ctx context.Context) error {
 	if pg == nil {
 		return errNotPagedEngine
 	}
-	return e.refreshPagedStatistics(ctx, pg)
+	return storeerr.Map(e.refreshPagedStatistics(ctx, pg))
 }
 
 // statsFreqCell is one distinct value and its exact row count within a

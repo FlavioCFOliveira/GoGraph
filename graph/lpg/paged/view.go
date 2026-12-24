@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -154,7 +155,7 @@ func (v *ReadView[N, W]) readErr(err error) error {
 	if err == nil || v.tx != nil || v.closed.Load() ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, undo.ErrFailed) ||
 		!v.g.c.Horizon.SnapshotRevoked(v.snap) {
-		return err
+		return storeerr.Map(err)
 	}
 	return mvcc.ErrSnapshotTooOld
 }

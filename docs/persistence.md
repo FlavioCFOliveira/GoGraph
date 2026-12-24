@@ -192,6 +192,7 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 | `store.ErrDiskFull` | a data file could not grow; transient, nothing acknowledged was lost |
 | `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient |
 | `store.ErrStoreUnavailable` | the store fail-stopped; every operation returns it until reopened |
+| `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. A caller that uses the cursors of `Kernel()` itself gets the storage error, such as `pagecache.ErrClosed` |
 | `store.ErrLegacyFormat`, `store.ErrUncommittedStore`, `store.ErrUncleanRecovery` | refused opens (§3) |
 | `paged.ErrTxTooLarge`, `txn.ErrTransactionTooLarge`, `undo.ErrTxUndoLimit` | transaction above a size bound (§5.4, §5.5) |
 | `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` | undo space or undo streams exhausted; transient |

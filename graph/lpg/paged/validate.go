@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -50,7 +51,8 @@ func (t *Tx[N, W]) validateProps(ctx context.Context, props []Property) error {
 // transaction back. It returns nil when no validator is installed, when the
 // installed validator does not implement value.NodeValidator, or when the node
 // does not exist at the transaction's view. It writes nothing.
-func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) error {
+func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) (err error) {
+	defer func() { err = storeerr.Map(err) }()
 	nv, ok := t.g.Validator().(value.NodeValidator)
 	if !ok {
 		return nil

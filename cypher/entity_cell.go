@@ -25,6 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -197,7 +198,7 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	}
 	if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
 		ps.PagedReadFailed(err)
-		return err
+		return storeerr.Map(err)
 	}
 	return nil
 }

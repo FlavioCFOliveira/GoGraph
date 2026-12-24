@@ -40,6 +40,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -183,7 +184,7 @@ func Build[W any](ctx context.Context, src Source[W], filter Filter, budget *mem
 	c, err := b.build()
 	if err != nil {
 		res.ReleaseAll()
-		return nil, err
+		return nil, storeerr.Map(err)
 	}
 	return c, nil
 }

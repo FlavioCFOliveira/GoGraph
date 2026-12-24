@@ -121,8 +121,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 )
 
 // ErrTxFinished is returned by [ExplicitTx.Exec], [ExplicitTx.Commit], and
@@ -152,6 +154,18 @@ func (e *Engine) failStopped() error {
 		return fmt.Errorf("%w: %w", ErrEngineFailStopped, err)
 	}
 	return nil
+}
+
+// refuseClosed returns an error matching [lpg.ErrClosed] once the store of the
+// engine's graph began to close, and nil before. One atomic load while it is open.
+// A store that stopped first is reported too ([lpg.ErrStoreUnavailable]).
+func (e *Engine) refuseClosed() error {
+	pg := pagedGraphOf(e.g)
+	if pg == nil || !pg.Components().Closing() {
+		return nil
+	}
+	err := pg.ReadData(context.Background(), nil, func(paged.BackendReader[string]) error { return nil })
+	return fmt.Errorf("cypher: %w", err)
 }
 
 // ErrSerializationConflict is the typed, RETRIABLE write-write conflict error:
@@ -347,7 +361,8 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	if pg == nil {
 		return nil, errNotPagedEngine
 	}
-	return e.beginPagedTx(ctx, pg, sess)
+	tx, err := e.beginPagedTx(ctx, pg, sess)
+	return tx, storeerr.Map(err)
 }
 
 // BeginReadTx opens a read-only explicit transaction bound to ctx. Unlike
@@ -390,6 +405,10 @@ func (e *Engine) BeginReadTx(ctx context.Context) (*ExplicitTx, error) {
 func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
 	defer cmetrics.Time("cypher.BeginReadTx").Stop()
 	if err := checkContext(ctx); err != nil {
+		cmetrics.IncCounter("cypher.BeginReadTx.errors", 1)
+		return nil, err
+	}
+	if err := e.refuseClosed(); err != nil {
 		cmetrics.IncCounter("cypher.BeginReadTx.errors", 1)
 		return nil, err
 	}
@@ -592,7 +611,7 @@ func (tx *ExplicitTx) Commit() (err error) {
 	}
 	// The paged engine commits its storage transaction (task 3450).
 	if tx.paged != nil {
-		return tx.commitPaged()
+		return storeerr.Map(tx.commitPaged())
 	}
 	return errNotPagedEngine
 }
@@ -621,7 +640,7 @@ func (tx *ExplicitTx) Rollback() (err error) {
 	}
 	// The paged engine aborts its storage transaction (task 3450).
 	if tx.paged != nil {
-		return tx.rollbackPaged()
+		return storeerr.Map(tx.rollbackPaged())
 	}
 	return errNotPagedEngine
 }
@@ -646,6 +665,7 @@ func (tx *ExplicitTx) recoverExecPanic(errp *error) {
 		}
 		convertQueryPanic(r, errp, "cypher.ExplicitTx.Exec", "cypher.ExplicitTx.Exec.panics")
 	}
+	*errp = storeerr.Map(*errp) // a closed or stopped store, as in recoverQueryPanic
 }
 
 // release finishes a read-only handle exactly once: it returns the handle's

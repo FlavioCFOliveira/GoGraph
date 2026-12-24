@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -146,7 +147,8 @@ func (s *Source) Nodes(ctx context.Context) *NodeScan {
 
 // HasRels reports whether node has any relationship, in either direction, at
 // the snapshot.
-func (s *Source) HasRels(ctx context.Context, node uint64) (bool, error) {
+func (s *Source) HasRels(ctx context.Context, node uint64) (_ bool, err error) {
+	defer func() { err = storeerr.Map(err) }()
 	s.trav.Init(ctx, s.snap, node, record.Both, nil)
 	if s.trav.Next() {
 		return true, nil
@@ -159,7 +161,8 @@ func (s *Source) HasRels(ctx context.Context, node uint64) (bool, error) {
 // then the OUT segment before the LOOP segment (self-loops last), then
 // neighbour id, then relationship id. It stops at fn's first error and
 // returns it; a neighbour without a user key fails with [ErrUnkeyedNode].
-func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w int64) error) error {
+func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w int64) error) (err error) {
+	defer func() { err = storeerr.Map(err) }()
 	s.trav.Init(ctx, s.snap, node, record.Outgoing, nil)
 	for s.trav.Next() {
 		if err := s.tick(ctx); err != nil {
@@ -249,7 +252,7 @@ func (n *NodeScan) Next(ctx context.Context) bool {
 }
 
 // Err returns the error that ended the scan, or nil.
-func (n *NodeScan) Err() error { return n.err }
+func (n *NodeScan) Err() error { return storeerr.Map(n.err) }
 
 // ID returns the current node's id.
 func (n *NodeScan) ID() uint64 { return n.cur.ID() }
@@ -267,7 +270,8 @@ func (n *NodeScan) Close() {
 
 // Labels appends the current node's label names to dst[:0] in ascending
 // byte order and returns the slice.
-func (n *NodeScan) Labels(ctx context.Context, dst []string) ([]string, error) {
+func (n *NodeScan) Labels(ctx context.Context, dst []string) (_ []string, err error) {
+	defer func() { err = storeerr.Map(err) }()
 	dst = dst[:0]
 	ids, err := n.cur.Labels(n.s.labelIDs[:0])
 	n.s.labelIDs = ids
@@ -290,7 +294,8 @@ func (n *NodeScan) Labels(ctx context.Context, dst []string) ([]string, error) {
 
 // Props appends the current node's properties to dst[:0] in ascending byte
 // order of their key names and returns the slice.
-func (n *NodeScan) Props(ctx context.Context, dst []Prop) ([]Prop, error) {
+func (n *NodeScan) Props(ctx context.Context, dst []Prop) (_ []Prop, err error) {
+	defer func() { err = storeerr.Map(err) }()
 	dst = dst[:0]
 	pc := n.s.prop
 	if err := n.cur.Properties(pc); err != nil {

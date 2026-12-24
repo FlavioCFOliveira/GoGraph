@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -747,7 +748,8 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 // (undo.ErrFailed) — and returns the error every later operation is refused
 // with, which wraps pagefile.ErrStoreUnavailable. Any other error (nil, a
 // context end, a conflict, a transient exhaustion, a full data device) is
-// returned unchanged: it does not stop the store. Every exported write
+// returned unchanged: it does not stop the store. The error of a layer that
+// Close shut down is made to match [ErrClosed]. Every exported write
 // operation of a [Tx] ends in it ([Tx.endWrite], D606), so the
 // first store-level failure a write meets stops the store at that operation.
 func (g *Graph[N, W]) stopIfFatal(err error) error {
@@ -755,9 +757,9 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 		return nil
 	}
 	if errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, pagefile.ErrStoreUnavailable) || errors.Is(err, undo.ErrFailed) {
-		return g.failStop(err)
+		return storeerr.Map(g.failStop(err))
 	}
-	return err
+	return storeerr.Map(err)
 }
 
 // finish releases the snapshot, hands an unused inherited wait queue on —

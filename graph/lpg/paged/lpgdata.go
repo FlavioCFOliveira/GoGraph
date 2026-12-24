@@ -20,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -615,7 +616,8 @@ func (x *lpgTx[N, W]) NodeIDOf(ctx context.Context, n N) (graph.NodeID, bool, er
 	if err := x.check(ctx); err != nil {
 		return 0, false, err
 	}
-	return x.t.g.nodeIDAt(ctx, x.t.Snapshot(), n)
+	r, ok, err := x.t.g.nodeIDAt(ctx, x.t.Snapshot(), n)
+	return r, ok, storeerr.Map(err)
 }
 
 // NodeLabelsOf implements BackendReader at the transaction's snapshot.
@@ -623,7 +625,8 @@ func (x *lpgTx[N, W]) NodeLabelsOf(ctx context.Context, id graph.NodeID) ([]stri
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.nodeLabelsAt(ctx, x.t.Snapshot(), id)
+	r, err := x.t.g.nodeLabelsAt(ctx, x.t.Snapshot(), id)
+	return r, storeerr.Map(err)
 }
 
 // NodePropertiesOf implements BackendReader at the transaction's snapshot.
@@ -631,7 +634,8 @@ func (x *lpgTx[N, W]) NodePropertiesOf(ctx context.Context, id graph.NodeID) (ma
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.nodePropsAt(ctx, x.t.Snapshot(), id)
+	r, err := x.t.g.nodePropsAt(ctx, x.t.Snapshot(), id)
+	return r, storeerr.Map(err)
 }
 
 // NodePropertyOf implements BackendReader at the transaction's snapshot.
@@ -639,7 +643,8 @@ func (x *lpgTx[N, W]) NodePropertyOf(ctx context.Context, id graph.NodeID, key s
 	if err := x.check(ctx); err != nil {
 		return value.PropertyValue{}, false, err
 	}
-	return x.t.g.nodePropAt(ctx, x.t.Snapshot(), id, key)
+	r, ok, err := x.t.g.nodePropAt(ctx, x.t.Snapshot(), id, key)
+	return r, ok, storeerr.Map(err)
 }
 
 // RelsBetween implements BackendReader at the transaction's snapshot.
@@ -647,7 +652,8 @@ func (x *lpgTx[N, W]) RelsBetween(ctx context.Context, src, dst graph.NodeID) ([
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.relsAt(ctx, x.t.Snapshot(), src, dst, true)
+	r, err := x.t.g.relsAt(ctx, x.t.Snapshot(), src, dst, true)
+	return r, storeerr.Map(err)
 }
 
 // RelsFrom implements BackendReader at the transaction's snapshot.
@@ -655,7 +661,8 @@ func (x *lpgTx[N, W]) RelsFrom(ctx context.Context, src graph.NodeID) ([]Backend
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.relsAt(ctx, x.t.Snapshot(), src, 0, false)
+	r, err := x.t.g.relsAt(ctx, x.t.Snapshot(), src, 0, false)
+	return r, storeerr.Map(err)
 }
 
 // RelsTo implements BackendReader at the transaction's snapshot.
@@ -663,7 +670,8 @@ func (x *lpgTx[N, W]) RelsTo(ctx context.Context, dst graph.NodeID) ([]BackendRe
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.relsInto(ctx, x.t.Snapshot(), dst)
+	r, err := x.t.g.relsInto(ctx, x.t.Snapshot(), dst)
+	return r, storeerr.Map(err)
 }
 
 // NodeKeyOf implements BackendReader: the user key of node id.
@@ -672,7 +680,8 @@ func (x *lpgTx[N, W]) NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, 
 		var zero N
 		return zero, false, err
 	}
-	return x.t.g.keys.KeyOf(ctx, uint64(id))
+	r, ok, err := x.t.g.keys.KeyOf(ctx, uint64(id))
+	return r, ok, storeerr.Map(err)
 }
 
 // NodeExists implements BackendReader at the transaction's snapshot.
@@ -680,7 +689,8 @@ func (x *lpgTx[N, W]) NodeExists(ctx context.Context, id graph.NodeID) (bool, er
 	if err := x.check(ctx); err != nil {
 		return false, err
 	}
-	return x.t.g.nodeExistsAt(ctx, x.t.Snapshot(), id)
+	r, err := x.t.g.nodeExistsAt(ctx, x.t.Snapshot(), id)
+	return r, storeerr.Map(err)
 }
 
 // RelPropertiesOf implements BackendReader at the transaction's snapshot.
@@ -688,7 +698,8 @@ func (x *lpgTx[N, W]) RelPropertiesOf(ctx context.Context, rel uint64) (map[stri
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.relPropsAt(ctx, x.t.Snapshot(), rel)
+	r, err := x.t.g.relPropsAt(ctx, x.t.Snapshot(), rel)
+	return r, storeerr.Map(err)
 }
 
 // LabelsInUse implements BackendReader at the transaction's snapshot.
@@ -696,7 +707,8 @@ func (x *lpgTx[N, W]) LabelsInUse(ctx context.Context) ([]string, error) {
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.labelsInUseAt(ctx, x.t.Snapshot())
+	r, err := x.t.g.labelsInUseAt(ctx, x.t.Snapshot())
+	return r, storeerr.Map(err)
 }
 
 // PropertyKeysInUse implements BackendReader at the transaction's
@@ -705,7 +717,8 @@ func (x *lpgTx[N, W]) PropertyKeysInUse(ctx context.Context) ([]string, error) {
 	if err := x.check(ctx); err != nil {
 		return nil, err
 	}
-	return x.t.g.propKeysInUseAt(ctx, x.t.Snapshot())
+	r, err := x.t.g.propKeysInUseAt(ctx, x.t.Snapshot())
+	return r, storeerr.Map(err)
 }
 
 // MergeNode implements BackendWriter ([Tx.MergeNode]).

@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -611,12 +612,14 @@ func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
 	}
 	vb, charged := t.g.work.visBufs.get()
 	defer t.g.work.visBufs.put(vb, charged)
-	return t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	id, ok, err := t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	return id, ok, storeerr.Map(err)
 }
 
 // NodeKey returns the user key of node id, or false for a node without one.
 func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
-	return t.g.keys.KeyOf(ctx, id)
+	key, ok, err := t.g.keys.KeyOf(ctx, id)
+	return key, ok, storeerr.Map(err)
 }
 
 // AddLabel adds label to node id; it reports false when the node already

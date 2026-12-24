@@ -195,6 +195,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
   after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
 - `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
   descriptor. It now waits and tries again (rmp #3991).
+- After `Close`, every read of `graph/lpg`, `cypher`, `graph/query`, `graph/csr/storecsr`, `graph/io` and
+  the store sources of `search` fails with an error that matches `lpg.ErrClosed`, results and transactions
+  that were still open included; reads returned `pagecache: closed` or `record: token store closed`. A
+  statement that reads no page (`RETURN 1`) and `BeginReadTx` are refused too. The error of a store that
+  stopped and was then closed matches `lpg.ErrStoreUnavailable` as well (rmp #3999).
+- The error of a streamed statement whose read failed is that failure; it could be a type error of the
+  expression that used the missing value (rmp #3999).
 - GraphML: the writer gave one `<key>` id to a property with several kinds and to another whose name ended
   in a kind (`a` and `a_long`), and a reader mixed their values; a `weight` key declared `for="all"` gave
   every edge the weight 0; and a node lost a property `weight` whose key has no `for` (rmp #4000).

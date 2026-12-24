@@ -35,6 +35,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -139,7 +140,7 @@ func (p *StorePattern[N, W]) Close() {
 // fail latches err as the pattern's error; the first error wins.
 func (p *StorePattern[N, W]) fail(err error) {
 	if p.err == nil && err != nil {
-		p.err = err
+		p.err = storeerr.Map(err)
 	}
 }
 
@@ -508,7 +509,7 @@ func (p *StorePattern[N, W]) Collect(ctx context.Context) ([]N, error) {
 		}
 		key, ok, err := keys.KeyOf(ctx, it.Next())
 		if err != nil {
-			return nil, err
+			return nil, storeerr.Map(err)
 		}
 		if ok {
 			out = append(out, key)

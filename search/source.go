@@ -32,6 +32,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -290,7 +291,7 @@ func (s *CursorSource[W]) Close() {
 func (s *CursorSource[W]) Has(ctx context.Context, node graph.NodeID) (bool, error) {
 	ok, err := s.nc.Single(ctx, s.snap, uint64(node))
 	if err != nil {
-		return false, s.fail(err)
+		return false, storeerr.Map(s.fail(err))
 	}
 	if err := s.validate(); err != nil {
 		return false, err
@@ -311,7 +312,7 @@ func (s *CursorSource[W]) In(ctx context.Context, node graph.NodeID) iter.Seq[Ar
 }
 
 // Err returns the error that ended the last iteration, or nil.
-func (s *CursorSource[W]) Err() error { return s.err }
+func (s *CursorSource[W]) Err() error { return storeerr.Map(s.err) }
 
 func (s *CursorSource[W]) start(ctx context.Context, node graph.NodeID, dir record.Direction) iter.Seq[Arc[W]] {
 	if s.busy {

@@ -14,6 +14,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -36,7 +37,7 @@ var (
 	// ErrInvalidOptions reports an [Options] field out of range.
 	ErrInvalidOptions = errors.New("paged: invalid options")
 	// ErrClosed reports an operation on a store after Close began.
-	ErrClosed = errors.New("paged: store closed")
+	ErrClosed = storeerr.ErrClosed
 	// ErrTransactionsRemain reports a Close whose ctx ended while a reader
 	// or a write transaction was still registered (§15.8 step 2); the error
 	// also wraps ctx's error. Close then releases the store anyway, and the

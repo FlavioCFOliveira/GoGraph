@@ -128,6 +128,7 @@ import (
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -1778,7 +1779,9 @@ func (e *Engine) statsCollectorOrInit() *statsCollector {
 //     graph holds its store, so Close closes the graph — it stops the paged
 //     engine's goroutines and deletes the temporary store — and waits for
 //     that to finish. Every later statement on this engine, or on any other
-//     engine over the same graph, fails with [lpg.ErrClosed].
+//     engine over the same graph, fails with an error matching [lpg.ErrClosed];
+//     so does the next read of a result or transaction that is still open when
+//     the context of [Engine.CloseCtx] ends.
 //   - Store-owned graph (store.Open): Close does nothing and returns nil. The
 //     store's goroutines and files belong to [store.DB.Close], which the
 //     embedder owns; this engine and every other engine over the graph stay
@@ -2295,7 +2298,9 @@ var ErrInternalPanic = errors.New("cypher: internal panic")
 // metric counter, and writes a sanitised typed error (wrapping
 // [ErrInternalPanic]) through errp — the caller's named return — so the
 // embedder receives an inspectable error rather than a process crash. When no
-// panic is in flight it is a no-op, so the happy path is unaffected.
+// panic is in flight it only makes an error of a closed or stopped store match
+// [lpg.ErrClosed] or [lpg.ErrStoreUnavailable] ([storeerr.Map]); on success it
+// does nothing.
 //
 // It must be called as `defer recoverQueryPanic(&err, "<entrypoint>", "<metric>")`
 // from a function with a named error return. Write entrypoints that hold a WAL
@@ -2311,6 +2316,7 @@ func recoverQueryPanic(errp *error, entrypoint, counter string) {
 	if r := recover(); r != nil {
 		convertQueryPanic(r, errp, entrypoint, counter)
 	}
+	*errp = storeerr.Map(*errp)
 }
 
 // convertQueryPanic performs the log+count+convert half of the panic boundary.
@@ -2449,6 +2455,13 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	}
 	if err := e.failStopped(); err != nil {
 		return nil, err
+	}
+	// A statement of an open transaction may still end while the store waits
+	// for that transaction to close; a new one would hold the close up.
+	if at == nil {
+		if err := e.refuseClosed(); err != nil {
+			return nil, err
+		}
 	}
 	// ── 1. DDL fast-path ─────────────────────────────────────────────────────
 	if ir.IsDDL(query) {
@@ -6249,7 +6262,13 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 // already surfaces it directly and does not hand such a Result back, so this is
 // a defensive backstop for any caller that nonetheless holds the Result: it
 // reports that the write did not become durable (and was therefore rolled back).
-func (r *Result) Err() error {
+//
+// The error of a store that was closed while the Result was read matches
+// [lpg.ErrClosed], and that of a store that stopped [lpg.ErrStoreUnavailable].
+func (r *Result) Err() error { return storeerr.Map(r.err()) }
+
+// err is [Result.Err] without the classification of store errors.
+func (r *Result) err() error {
 	if r.rowsErr != nil {
 		return r.rowsErr
 	}
@@ -6259,6 +6278,15 @@ func (r *Result) Err() error {
 		// matErr, not the ResultSet. Surface it with the same precedence a row
 		// drain's rs.Err() would have.
 		pipeErr = r.matErr
+	}
+	if pipeErr != nil && r.life != nil {
+		// A streamed statement may fail on what a failed read left behind — a node
+		// that stayed an id is no node — so the read's error is the cause.
+		if v, ok := r.life.pv.(pagedViewErr); ok {
+			if verr := v.Err(); verr != nil && !errors.Is(pipeErr, verr) {
+				return fmt.Errorf("cypher: %w", verr)
+			}
+		}
 	}
 	return pipeErr
 }
@@ -6291,7 +6319,7 @@ func (r *Result) Close() error {
 	// Disarm the finalizer: we are about to release the resources ourselves
 	// and there is no point in the GC calling us back later.
 	runtime.SetFinalizer(r, nil)
-	return r.closeLocked()
+	return storeerr.Map(r.closeLocked())
 }
 
 // closeLocked performs the actual resource release. Callers must hold the
@@ -20394,6 +20422,9 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 		return nil, err
 	}
 	if err := e.failStopped(); err != nil {
+		return nil, err
+	}
+	if err := e.refuseClosed(); err != nil {
 		return nil, err
 	}
 	// DDL queries don't require a write transaction.

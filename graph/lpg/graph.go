@@ -56,7 +56,11 @@ var (
 	ErrInvalidConfig = paged.ErrInvalidConfig
 	// ErrInvalidOptions reports a [Config] sizing field out of range.
 	ErrInvalidOptions = paged.ErrInvalidOptions
-	// ErrClosed reports a use of a graph after Close began.
+	// ErrClosed reports a use of a graph after Close began. Every read and
+	// write of this package and of package cypher matches it then, also through
+	// a view, a transaction or a result that was open when Close gave up
+	// waiting; the error of the storage layer that refused stays wrapped. A
+	// store that stopped before it was closed matches [ErrStoreUnavailable] too.
 	ErrClosed = paged.ErrClosed
 	// ErrTransactionsRemain reports a Close whose context ended while
 	// transactions or readers were still open; the store is released anyway.
