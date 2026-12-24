@@ -612,7 +612,7 @@ func (c *checker) checkConstraints() error {
 			}
 			typ = t
 		}
-		seen := map[string][]holder{}
+		seen := map[string]holder{}
 		c.entityValues(d.Entity, d.TokenID, d.PropKeyID, func(id uint64, v lpg.PropertyValue, has bool, pg uint64, off int, k pagefile.FileKind) {
 			switch kind {
 			case index.ConstraintNotNull:
@@ -632,17 +632,14 @@ func (c *checker) checkConstraints() error {
 					return
 				}
 				h := holder{id: id, zoned: zonedText(v)}
-				same := seen[string(fk)]
-				for _, o := range same {
-					if o.zoned == h.zoned {
-						c.addPage(KindConstraint, k, pg, int64(off), "constraint %q: entities %d and %d hold equal values", d.Name, min(id, o.id), max(id, o.id))
-						return
+				if o, dup := seen[string(fk)]; dup {
+					why := ""
+					if o.zoned != h.zoned {
+						why = fmt.Sprintf(": one instant, written as %s and as %s", o.zoned, h.zoned)
 					}
+					c.addPage(KindConstraint, k, pg, int64(off), "constraint %q: entities %d and %d hold equal values%s", d.Name, o.id, id, why)
 				}
-				if len(same) > 0 {
-					c.addPage(KindInstantPair, k, pg, int64(off), "constraint %q: entities %d and %d hold one instant with different offsets or zones", d.Name, min(id, same[0].id), max(id, same[0].id))
-				}
-				seen[string(fk)] = append(same, h)
+				seen[string(fk)] = h
 			}
 		})
 	}
@@ -655,23 +652,24 @@ type holder struct {
 	id    uint64
 }
 
-// zonedText returns the offsets and zones of the DateTime and Time values in v, "" when it
-// has none: where two equal values that a UNIQUE constraint once took for different differ.
+// zonedText returns the DateTime and Time values in v, the first few of a list, as text with
+// their offsets and zones, "" when it has none.
 func zonedText(v lpg.PropertyValue) string {
-	var b strings.Builder
-	add := func(v lpg.PropertyValue) {
-		if t, ok := v.Temporal(); ok && (t.Kind == lpg.TemporalDateTime || t.Kind == lpg.TemporalTime) {
-			fmt.Fprintf(&b, "%d%q ", t.Offset, t.Zone)
+	const shown = 4
+	elems, ok := v.List()
+	if !ok {
+		elems = []lpg.PropertyValue{v}
+	}
+	var out []string
+	for _, e := range elems {
+		if t, ok := e.Temporal(); ok && (t.Kind == lpg.TemporalDateTime || t.Kind == lpg.TemporalTime) {
+			if len(out) == shown {
+				return strings.Join(out, ", ") + ", …"
+			}
+			out = append(out, t.String())
 		}
 	}
-	if elems, ok := v.List(); ok {
-		for _, e := range elems {
-			add(e)
-		}
-	} else {
-		add(v)
-	}
-	return b.String()
+	return strings.Join(out, ", ")
 }
 
 // statsConv is the identity converter of statistics values.

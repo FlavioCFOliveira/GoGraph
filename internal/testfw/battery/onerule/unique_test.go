@@ -216,13 +216,5 @@ func TestUniqueInTheStore(t *testing.T) {
 			}
 			remove(ids)
 		}
-
-		// Such a pair stays: the check of the store at the end of the test takes it for no
-		// damage.
-		c.Constraints.Remove(con)
-		commit(slices.Index(table, "datetime('2020-01-01T12:00:00Z')"), slices.Index(table, "datetime('2020-01-01T13:00:00+01:00')"))
-		if err := c.Constraints.Load(ctx, c.Schema); err != nil {
-			t.Fatal(err)
-		}
 	}
 }

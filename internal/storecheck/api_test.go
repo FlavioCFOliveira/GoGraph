@@ -83,7 +83,6 @@ func TestReportVerdict(t *testing.T) {
 	}{
 		{"empty", Report{}, true},
 		{"benign", Report{Findings: []Finding{torn}}, true},
-		{"instant pair", Report{Findings: []Finding{{Level: LevelCrossRef, File: "pages/nodes.bin", Page: 3, Kind: KindInstantPair, Detail: "pair"}}}, true},
 		{"corrupt", Report{Findings: []Finding{torn, bad}}, false},
 		{"truncated", Report{Truncated: true}, false},
 	}

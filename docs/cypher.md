@@ -2518,11 +2518,11 @@ The offset of a `Time` is subtracted without wrapping at midnight, so the last t
   UNIQUE constraints take the two for one value, inside lists too. `<=` and `>=` are true for them, and they tie in
   `ORDER BY`. A stored value keeps the offset and the zone it was written with.
 * **`min` and `max`** of such values return the one with the smallest offset.
-* **A UNIQUE constraint of an earlier version** accepted such values side by side (rmp #4025). They stay in the
-  store, and nothing changes them. A new write that equals one of them is refused, a write that changes the
-  constrained property of one of them to an equal value included. The creation of a UNIQUE constraint over them
-  fails and names two of them, and so does a bulk load or a migration of such data. `gograph-check` lists each pair
-  as a harmless finding, `constraint-instant-pair`. To find them:
+* **Values stored before:** a UNIQUE constraint of an earlier version accepted two such values side by side
+  (rmp #4025). The creation of a UNIQUE constraint over them fails and names two of them, and so does a bulk load
+  or a migration of such data. No released version wrote a store of the current format; a development store that
+  holds such a pair keeps it, refuses a new write that equals one of the two, and fails `gograph-check` with a
+  `constraint` finding that names both ways to write the instant. To find such pairs:
 
 ```cypher
 MATCH (n:Person) WITH n.born AS v, collect(id(n)) AS ids WHERE size(ids) > 1 RETURN v, ids

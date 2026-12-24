@@ -227,7 +227,7 @@ type Constraints struct {
 	cat   atomic.Pointer[constraintCatalog]
 	gen   atomic.Uint64
 
-	values []stripe
+	values []valueLock
 	vmask  uint64
 
 	scratch sync.Pool // *uniqueScratch
@@ -249,7 +249,10 @@ func NewConstraints(cfg ConstraintsConfig) (*Constraints, error) {
 	}
 	c := &Constraints{
 		x: cfg.Indexes, status: cfg.Status, seed: maphash.MakeSeed(),
-		values: make([]stripe, n), vmask: uint64(n - 1),
+		values: make([]valueLock, n), vmask: uint64(n - 1),
+	}
+	for i := range c.values {
+		c.values[i] = make(valueLock, 1)
 	}
 	c.cat.Store(&constraintCatalog{
 		byID:    map[uint32]*Constraint{},

@@ -212,34 +212,41 @@ func numericTwin(e []byte) ([numEncBytes]byte, bool) {
 // that of sc.enc, sorted and without duplicates: every entry that does is among them.
 //
 // An entry holds one of the forms of the value: each choice point (sc.ch) may differ. The
-// search builds the forms from the left and goes on only where the tree has an entry that
-// begins with what it has built, so it visits at most (choice points x candidates)
-// prefixes, never the product of all choices. At a number it tries both encodings. At a
-// zoned temporal it reads the offset and the zone from the next entry of the instant, goes
-// on with them, and seeks past them for the next ones.
+// search reads the entries in key order from the lowest form on and compares each with all
+// forms at once ([uniqueScratch.compare]). An entry that is none tells the lowest key past it
+// that can still be one, and the search goes on there. So it reads each entry at most once
+// and seeks at most once for it, however many choice points the value has.
 //
 // A long form is stored as its first PrefixBytes and a hash (D21). It is found by that
-// prefix, and the record decides. The zone names of a DateTime have different lengths, so
-// one form of a list may be stored whole and another as prefix and hash: the search runs
-// for each of the two that some form can have.
+// prefix, and the record decides. The hash puts it anywhere among the entries with that
+// prefix, so a seek past the prefix would miss it: the search for these entries compares
+// and seeks by PrefixBytes only, and is another one than that for the entries stored whole.
+// The zone names of a DateTime have different lengths, so one form of a list may be stored
+// whole and another as prefix and hash: both searches run when some form can have the length.
 func (c *Constraints) gather(ctx context.Context, p *PropIndex, sc *uniqueScratch) error {
 	sc.cands = sc.cands[:0]
 	shortest, longest := len(sc.enc), len(sc.enc)
 	for i := range sc.ch {
 		if ch := &sc.ch[i]; ch.n == temporalDateTimeEnc {
-			rest := ch.end - ch.off - ch.n - offsetEnc
-			shortest -= rest - minZoneEnc
-			longest += maxZoneEnc - rest
+			zone := ch.end - ch.off - ch.n - offsetEnc
+			shortest -= zone - minZoneEnc
+			longest += maxZoneEnc - zone
 		}
 	}
-	for _, over := range []bool{false, true} {
-		if !over && shortest > MaxInlineValueBytes || over && longest <= MaxInlineValueBytes {
+	for _, hashed := range []bool{false, true} {
+		sc.limit = MaxInlineValueBytes
+		if hashed {
+			sc.limit = PrefixBytes
+		}
+		if !hashed && shortest > MaxInlineValueBytes || hashed && longest <= MaxInlineValueBytes {
 			continue
 		}
-		s := formSearch{c: c, ctx: ctx, p: p, sc: sc, over: over}
-		sc.pre = sc.pre[:0]
-		if err := s.from(0, 0); err != nil {
-			return err
+		sc.seekTo(nil, sc.lowest())
+		for more := true; more; {
+			var err error
+			if more, err = c.gatherFrom(ctx, p, sc, hashed); err != nil {
+				return err
+			}
 		}
 	}
 	slices.Sort(sc.cands)
@@ -247,154 +254,156 @@ func (c *Constraints) gather(ctx context.Context, p *PropIndex, sc *uniqueScratc
 	return nil
 }
 
-// formSearch is one search of [Constraints.gather]. sc.pre holds the prefix built so far.
-type formSearch struct {
-	c    *Constraints
-	ctx  context.Context //nolint:containedctx // the insert's, for the search it owns
-	p    *PropIndex
-	sc   *uniqueScratch
-	over bool // among the entries stored as prefix and hash
-}
-
-// full reports whether the prefix is all that an entry shows of a long form, and cuts it to
-// that.
-func (s *formSearch) full() bool {
-	if !s.over || len(s.sc.pre) < PrefixBytes {
-		return false
+// gatherFrom reads the entries of p from the key sc.next on, up to the first that is no form
+// of the value, and sets sc.next to where the search goes on; false when it has ended.
+// hashed says which entries are wanted: those stored as prefix and hash, or whole.
+func (c *Constraints) gatherFrom(ctx context.Context, p *PropIndex, sc *uniqueScratch, hashed bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	s.sc.pre = s.sc.pre[:PrefixBytes]
-	return true
-}
-
-// from goes on with choice point d and the bytes of the encoding from off on. It recurses
-// once for each choice point within a key, some 450 at most.
-func (s *formSearch) from(d, off int) error {
-	sc := s.sc
-	if d == len(sc.ch) {
-		sc.pre = append(sc.pre, sc.enc[off:]...)
-		s.full()
-		return s.take()
-	}
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	ch := &sc.ch[d]
-	sc.pre = append(sc.pre, sc.enc[off:ch.off]...)
-	mark := len(sc.pre)
-	if ch.n != 0 {
-		sc.pre = append(sc.pre, sc.enc[ch.off:ch.off+ch.n]...)
-		return s.zoned(d)
-	}
-	for _, form := range [][]byte{sc.enc[ch.off:ch.end], ch.alt[:]} {
-		sc.pre = append(sc.pre[:mark], form...)
-		if s.full() {
-			if err := s.take(); err != nil {
-				return err
-			}
-			continue
-		}
-		if len(sc.ch) > 1 { // with one, the entries are read next
-			has, err := s.c.probe(s.ctx, s.p, sc, sc.pre)
-			if err != nil {
-				return err
-			}
-			if !has {
-				continue
-			}
-		}
-		if err := s.from(d+1, ch.end); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// zoned goes on after the instant of choice point d with each offset and zone that an entry
-// has there.
-func (s *formSearch) zoned(d int) error {
-	if s.full() {
-		return s.take()
-	}
-	sc := s.sc
-	mark := len(sc.pre)
-	lo := slices.Clone(sc.pre)
-	hi, _ := prefixSuccessor(nil, lo) // the class byte is below 0xFF
-	for {
-		tail, err := s.nextTail(lo, hi, mark, sc.ch[d].n == temporalDateTimeEnc)
-		if err != nil || tail == nil {
-			return err
-		}
-		sc.pre = append(sc.pre[:mark], tail...)
-		lo, _ = prefixSuccessor(lo[:0], sc.pre) // past the entries with this tail
-		if s.full() {
-			err = s.take()
-		} else {
-			err = s.from(d+1, sc.ch[d].end)
-		}
-		if err != nil {
-			return err
-		}
-	}
-}
-
-// nextTail returns what follows the instant, which ends at mark, in the first entry of
-// [lo, hi) that is stored as the search wants: the offset, and for a DateTime the zone. An
-// entry that shows only a part of it returns that part, which ends at PrefixBytes. nil:
-// no entry.
-func (s *formSearch) nextTail(lo, hi []byte, mark int, zone bool) ([]byte, error) {
-	cur := s.p.tree.Seek(s.ctx, lo, hi)
-	defer cur.Close()
-	for cur.Next() {
-		f := cur.Flags()
-		part, _, ok := splitEntryKey(cur.Key(), f)
-		if !ok {
-			return nil, corrupt("property-index entry key of the wrong shape")
-		}
-		if over := f&btree.FlagOversize != 0; over != s.over {
-			continue
-		}
-		if s.over {
-			part = part[:PrefixBytes]
-		}
-		part = part[mark:]
-		n := offsetEnc
-		if zone {
-			if n, ok = terminated(part, offsetEnc); !ok {
-				n = len(part) + 1
-			}
-		}
-		if n > len(part) {
-			if !s.over {
-				return nil, corrupt("zoned temporal in a property-index entry key is cut")
-			}
-			n = len(part)
-		}
-		return slices.Clone(part[:n]), nil
-	}
-	return nil, cur.Err()
-}
-
-// take appends to sc.cands the ids of the entries that begin with the prefix: those stored
-// whole whose value is the prefix, or those stored as prefix and hash.
-func (s *formSearch) take() error {
-	sc := s.sc
-	hi, ok := prefixSuccessor(sc.succ[:0], sc.pre)
-	sc.succ = hi
-	if !ok {
-		hi = nil
-	}
-	cur := s.p.tree.Seek(s.ctx, sc.pre, hi)
+	cur := p.tree.Seek(ctx, sc.next, nil)
 	defer cur.Close()
 	for cur.Next() {
 		f := cur.Flags()
 		part, id, ok := splitEntryKey(cur.Key(), f)
 		if !ok {
-			return corrupt("property-index entry key of the wrong shape")
+			return false, corrupt("property-index entry key of the wrong shape")
 		}
-		if over := f&btree.FlagOversize != 0; over != s.over || !over && len(part) != len(sc.pre) {
+		over := f&btree.FlagOversize != 0
+		cut := over || hashed && len(part) > PrefixBytes
+		if cut {
+			part = part[:PrefixBytes]
+		}
+		switch v, err := sc.compare(part, cut); {
+		case err != nil:
+			return false, err
+		case v == formOther:
+			return true, nil
+		case v == formPast:
+			return false, nil
+		case over == hashed:
+			sc.cands = append(sc.cands, id)
+		}
+	}
+	return false, cur.Err()
+}
+
+// formVerdict is what [uniqueScratch.compare] finds for an entry.
+type formVerdict uint8
+
+const (
+	formEqual formVerdict = iota // all that the entry shows agrees with a form
+	formOther                    // no form; sc.next is the next key that can be one
+	formPast                     // no form, and no key after it is one
+)
+
+// lowest returns the bytes that the lowest form begins with: up to the instant of the first
+// zoned temporal, or with the first number in its Int64 form.
+func (sc *uniqueScratch) lowest() []byte {
+	if len(sc.ch) == 0 {
+		return sc.enc
+	}
+	ch := &sc.ch[0]
+	if ch.n != 0 {
+		return sc.enc[:ch.off+ch.n]
+	}
+	low, _ := ch.numbers(sc.enc)
+	return append(sc.enc[:ch.off:ch.off], low...)
+}
+
+// numbers returns the two encodings of a number, the lower one first.
+func (p *choicePoint) numbers(enc []byte) (low, high []byte) {
+	low, high = enc[p.off:p.end], p.alt[:]
+	if low[0] > high[0] {
+		low, high = high, low
+	}
+	return low, high
+}
+
+// seekTo sets sc.next to head and then tail, cut to sc.limit, the most that the search
+// compares. The cut makes the key lower, so the search skips nothing.
+func (sc *uniqueScratch) seekTo(head, tail []byte) {
+	sc.next = append(append(sc.next[:0], head...), tail...)
+	sc.next = sc.next[:min(len(sc.next), sc.limit)]
+}
+
+// compare compares part, the encoding in an entry key, with every form of sc.enc from the
+// left. cut reports that part is only the beginning of the encoding. For an entry that is
+// no form it sets sc.next to a key above the entry, at or below the next key that can be a
+// form: where they first differ, the bytes the forms have there when these are higher, and
+// the next choice at the last choice point before it when they are lower.
+//
+// An encoding is no prefix of another (keys.go), so a part that ends within a form, or goes
+// on after one, is damage.
+func (sc *uniqueScratch) compare(part []byte, cut bool) (formVerdict, error) {
+	pos, from := 0, 0 // in part and in sc.enc
+	// The last choice that has a higher one: the bytes before it, and what follows them, nil
+	// for the next offset or zone.
+	choice, higher := -1, []byte(nil)
+	past := func() formVerdict {
+		switch {
+		case choice < 0:
+			return formPast
+		case higher != nil:
+			sc.seekTo(part[:choice], higher)
+		default:
+			sc.next, _ = prefixSuccessor(sc.next[:0], part[:choice]) // the class byte is below 0xFF
+		}
+		return formOther
+	}
+	// fixed compares part at pos with bytes that all forms have there.
+	fixed := func(want []byte) (v formVerdict, ended bool, err error) {
+		got := part[pos:min(len(part), pos+len(want))]
+		switch c := bytes.Compare(got, want[:len(got)]); {
+		case c < 0:
+			sc.seekTo(part[:pos], want)
+			return formOther, true, nil
+		case c > 0:
+			return past(), true, nil
+		case len(got) == len(want):
+			pos += len(want)
+			return formEqual, false, nil
+		case cut:
+			return formEqual, true, nil
+		}
+		return 0, true, corrupt("property-index entry key is cut")
+	}
+	for i := range sc.ch {
+		ch := &sc.ch[i]
+		if v, ended, err := fixed(sc.enc[from : ch.off+ch.n]); ended {
+			return v, err
+		}
+		from = ch.end
+		if ch.n == 0 {
+			low, high := ch.numbers(sc.enc)
+			if got := part[pos:min(len(part), pos+numEncBytes)]; bytes.Compare(got, low[:len(got)]) > 0 {
+				low = high
+			} else {
+				choice, higher = pos, high
+			}
+			if v, ended, err := fixed(low); ended {
+				return v, err
+			}
 			continue
 		}
-		sc.cands = append(sc.cands, id)
+		n, ok := offsetEnc, len(part)-pos >= offsetEnc
+		if ok && ch.n == temporalDateTimeEnc {
+			n, ok = terminated(part[pos:], offsetEnc)
+		}
+		if !ok {
+			if cut {
+				return formEqual, nil
+			}
+			return 0, corrupt("zoned temporal in a property-index entry key is cut")
+		}
+		pos += n
+		choice, higher = pos, nil
 	}
-	return cur.Err()
+	if v, ended, err := fixed(sc.enc[from:]); ended {
+		return v, err
+	}
+	if pos != len(part) {
+		return 0, corrupt("property-index entry key goes on after its value")
+	}
+	return formEqual, nil
 }

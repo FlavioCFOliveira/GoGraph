@@ -14,9 +14,9 @@ package index
 // keeps the others apart; fold.go holds the form they share, which decides, and the
 // search of the entries of all their encodings.
 //
-// A store written before rmp #4025 may hold pairs of one instant with different offsets
-// under a UNIQUE constraint, which accepted them. They stay. A write of an equal value
-// finds each of them, whatever its offset, and is refused.
+// No released version wrote this format with another rule. A development store from before
+// rmp #4025 may hold two values of one instant with different offsets: the store check
+// reports them, and a write of an equal value finds each of them and is refused.
 //
 // # Protocol
 //
@@ -67,7 +67,6 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
-	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -101,8 +100,8 @@ type uniqueScratch struct {
 	enc   []byte        // the full encoding of the inserted value
 	fold  []byte        // the folded form of enc
 	ofold []byte        // the folded form of a candidate's value
-	pre   []byte        // the prefix a search has built
-	succ  []byte        // a prefix successor
+	next  []byte        // the key where a search goes on
+	limit int           // the bytes of a key a search compares
 	ch    []choicePoint // of enc
 	och   []choicePoint // of a candidate's value
 	cands []uint64      // candidate ids, sorted and unique
@@ -166,7 +165,7 @@ func (c *Constraints) getScratch() *uniqueScratch {
 // maxRetainedBytes so a pooled scratch does not pin one huge value.
 func (c *Constraints) putScratch(sc *uniqueScratch) {
 	sc.lk.trim()
-	for _, b := range []*[]byte{&sc.enc, &sc.fold, &sc.ofold, &sc.pre, &sc.succ} {
+	for _, b := range []*[]byte{&sc.enc, &sc.fold, &sc.ofold, &sc.next} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
 		}
@@ -241,7 +240,7 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	if cap(w.key) > maxRetainedBytes {
 		defer func() { w.key = nil }()
 	}
-	ins := uniqueInsert{k: k, w: w, sc: sc, v: v, key: key, flags: flags, id: id, vmu: &c.values[maphash.Bytes(c.seed, sc.fold)&c.vmask].mu}
+	ins := uniqueInsert{k: k, w: w, sc: sc, v: v, key: key, flags: flags, id: id, lock: c.values[maphash.Bytes(c.seed, sc.fold)&c.vmask]}
 	if err := w.begin(ctx, insertReserve(len(key))); err != nil {
 		return err
 	}
@@ -284,12 +283,33 @@ type uniqueInsert struct {
 	k     *Constraint
 	w     *Writer
 	sc    *uniqueScratch
-	vmu   *sync.Mutex
+	lock  valueLock
 	key   []byte
 	v     value.PropertyValue
 	id    uint64
 	flags btree.EntryFlags
 }
+
+// valueLock is the lock of one value stripe: a channel with one place, so that a wait for it
+// ends with its context. The holder reads records, which may take long.
+type valueLock chan struct{}
+
+// acquire takes l, or returns ctx's error.
+func (l valueLock) acquire(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l valueLock) release() { <-l }
 
 // tryInsertUnique resolves the value of in and, when nothing holds it, inserts
 // its entry, all under the value stripe. head is the stamp of a transaction in
@@ -299,8 +319,10 @@ type uniqueInsert struct {
 // host's code runs under them, through ctx (rmp #3969).
 func (c *Constraints) tryInsertUnique(ctx context.Context, in *uniqueInsert, me mvcc.Snapshot) (head uint64, err error) {
 	p, w := in.k.Index, in.w
-	in.vmu.Lock()
-	defer in.vmu.Unlock()
+	if err := in.lock.acquire(ctx); err != nil {
+		return 0, err
+	}
+	defer in.lock.release()
 	head, err = c.resolve(ctx, in.k, in.sc, me, in.v, in.id)
 	if err != nil || head != 0 {
 		return head, err
@@ -531,18 +553,4 @@ func (sc *uniqueScratch) folds(enc []byte) (bool, error) {
 	}
 	sc.ofold = appendFolded(sc.ofold[:0], enc, ch)
 	return bytes.Equal(sc.ofold, sc.fold), nil
-}
-
-// probe reports whether some entry of p has a key starting with prefix.
-func (c *Constraints) probe(ctx context.Context, p *PropIndex, sc *uniqueScratch, prefix []byte) (bool, error) {
-	hi, ok := prefixSuccessor(sc.succ[:0], prefix)
-	sc.succ = hi
-	if !ok {
-		hi = nil
-	}
-	cur := p.tree.Seek(ctx, prefix, hi)
-	has := cur.Next()
-	err := cur.Err()
-	cur.Close()
-	return has, err
 }
