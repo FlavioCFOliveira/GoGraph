@@ -30,8 +30,8 @@ package cypher
 
 import (
 	"context"
+	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/explain"
@@ -39,6 +39,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 )
 
 // planLine is one rendered line of a logical plan, before it is committed to a
@@ -54,6 +56,9 @@ type planLine struct {
 	// connector is the node's own tree connector: "" at the root, "└─ " for a
 	// last child, "├─ " otherwise.
 	connector string
+	// level is the depth of a line too deep to be indented ([plantree.MaxDepth]), and 0
+	// for any other, whose prefix tells it.
+	level int
 	// text is the operator's display name plus any inline detail — the scanned
 	// label, the expand pattern — exactly as the tree prints it.
 	text string
@@ -71,6 +76,36 @@ type planLine struct {
 	// min-label leaves), so the line still reports the variables that are bound
 	// there, and nil when no node corresponds.
 	node ir.LogicalPlan
+}
+
+// lineAt returns the line of the operator at at, without its text.
+func lineAt(at plantree.Node) planLine {
+	l := planLine{prefix: at.Prefix(), connector: at.Connector()}
+	if at.Level() > plantree.MaxDepth {
+		l.level = at.Level()
+	}
+	return l
+}
+
+// planText returns text, the rendering of a plan, or the error of a statement whose text
+// is over [EngineOptions.MaxStatementMemory] or does not fit in the pool. The text is
+// complete by then: it has at most some 2 KB for each operator, and the number of
+// operators has its own limit.
+func (e *Engine) planText(ctx context.Context, text string) (string, error) {
+	if e.memPool == nil {
+		return text, nil
+	}
+	_, st, err := e.memPool.Begin(ctx, 0, -1, e.maxStmtMemory)
+	if err != nil {
+		return "", fmt.Errorf("cypher: memory admission: %w", err)
+	}
+	defer func() { endStmtMemory(nil, st) }()
+	var account memtrack.Local
+	account.Bind(st)
+	if err := account.Grow(int64(len(text))); err != nil {
+		return "", fmt.Errorf("cypher: the text of the plan has %d MiB: %w", mebibytes(int64(len(text))), err)
+	}
+	return text, nil
 }
 
 // planLineSink receives each line of a logical-plan walk in render order.
@@ -111,11 +146,11 @@ func (l *planLine) estCell() string {
 // A line with no corresponding plan node renders an
 // empty cell rather than a placeholder: it has no variables to report, which is
 // not the same as reporting none.
-func (l *planLine) varsCell() string {
+func (l *planLine) varsCell(cells *explain.VarsCells) string {
 	if l.node == nil {
 		return ""
 	}
-	return strings.Join(l.node.Vars(), ", ")
+	return cells.Of(l.node)
 }
 
 // explainInputs bundles the live planner state a logical-plan walk reads: the
@@ -151,7 +186,7 @@ func (in *explainInputs) close() {
 // walk drives the shared logical-plan walk into emit.
 func (in *explainInputs) walk(emit planLineSink, params map[string]expr.Value) {
 	explainWithIndexesNode(emit, in.plan, in.idxMgr, params, in.graph, in.labelSrc,
-		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek, "", true, true)
+		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek, plantree.Node{})
 }
 
 // ExplainTable returns the LOGICAL plan for query as a Neo4j-style columnar
@@ -245,17 +280,18 @@ func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[s
 	defer in.close()
 
 	var rows []explain.PlanRow
+	var cells explain.VarsCells
 	in.walk(func(l planLine) {
 		rows = append(rows, explain.PlanRow{
 			Operator: l.prefix + l.connector + l.text,
 			EstRows:  l.estCell(),
-			Vars:     l.varsCell(),
+			Vars:     l.varsCell(&cells),
 		})
 	}, params)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return explain.FormatPlanTable(rows), nil
+	return e.planText(ctx, explain.FormatPlanTable(rows))
 }
 
 // ProfileTable executes query and returns the measured PHYSICAL plan as a
@@ -385,7 +421,7 @@ func (e *Engine) ProfileTable(ctx context.Context, query string, params map[stri
 	if err != nil {
 		return "", err
 	}
-	return explain.FormatReport(profileReportFromPlan(&tree)), nil
+	return e.planText(ctx, explain.FormatReport(profileReportFromPlan(&tree)))
 }
 
 // profileReportFromPlan flattens a measured plan tree into the report the
@@ -396,9 +432,9 @@ func profileReportFromPlan(root *exec.PlanNode) explain.ProfileReport {
 		ElapsedMs: float64(root.Time.Nanoseconds()) / 1e6,
 	}
 	anyMeasured := anyPlanNodeProfiled(root)
-	var walk func(n *exec.PlanNode, prefix, childPrefix string)
-	walk = func(n *exec.PlanNode, prefix, childPrefix string) {
-		name := prefix + n.Name
+	var walk func(n *exec.PlanNode, at plantree.Node)
+	walk = func(n *exec.PlanNode, at plantree.Node) {
+		name := at.Prefix() + at.Connector() + n.Name
 		if n.Detail != "" {
 			name += " [" + n.Detail + "]"
 		}
@@ -438,14 +474,10 @@ func profileReportFromPlan(root *exec.PlanNode) explain.ProfileReport {
 			rep.TotalDbHitsUncertain = true
 		}
 		for i := range n.Children {
-			branch, cont := "├─ ", "│  "
-			if i == len(n.Children)-1 {
-				branch, cont = "└─ ", "   "
-			}
-			walk(&n.Children[i], childPrefix+branch, childPrefix+cont)
+			walk(&n.Children[i], at.Child(i == len(n.Children)-1))
 		}
 	}
-	walk(root, "", "")
+	walk(root, plantree.Node{})
 	return rep
 }
 

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 )
 
 // PlanChildren is implemented by every operator that draws rows from other
@@ -363,7 +365,7 @@ func RenderPlan(op Operator) string {
 // a zero, and a future composite lowering could reopen the gap.
 func RenderPlanNode(n *PlanNode) string {
 	var b strings.Builder
-	writePlanNode(&b, n, "", "", anyProfiled(n))
+	writePlanNode(&b, n, plantree.Node{}, anyProfiled(n))
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -380,10 +382,10 @@ func anyProfiled(n *PlanNode) bool {
 	return false
 }
 
-// writePlanNode writes n and its subtree. prefix is the text printed before this
-// node's connector; childPrefix is what the node's descendants inherit.
-func writePlanNode(b *strings.Builder, n *PlanNode, prefix, childPrefix string, anyMeasured bool) {
-	b.WriteString(prefix)
+// writePlanNode writes n, which is at at in the tree, and its subtree.
+func writePlanNode(b *strings.Builder, n *PlanNode, at plantree.Node, anyMeasured bool) {
+	b.WriteString(at.Prefix())
+	b.WriteString(at.Connector())
 	b.WriteString(n.Name)
 	if n.Detail != "" {
 		b.WriteString(" [")
@@ -430,12 +432,7 @@ func writePlanNode(b *strings.Builder, n *PlanNode, prefix, childPrefix string, 
 	b.WriteString("\n")
 
 	for i := range n.Children {
-		last := i == len(n.Children)-1
-		branch, cont := "├─ ", "│  "
-		if last {
-			branch, cont = "└─ ", "   "
-		}
-		writePlanNode(b, &n.Children[i], childPrefix+branch, childPrefix+cont, anyMeasured)
+		writePlanNode(b, &n.Children[i], at.Child(i == len(n.Children)-1), anyMeasured)
 	}
 }
 

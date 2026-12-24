@@ -98,6 +98,9 @@ func TestParseMemoryOfClients(t *testing.T) {
 	}
 }
 
+// LiveHeapDuring is liveHeapDuring for the tests outside the package.
+var LiveHeapDuring = liveHeapDuring
+
 // parseEntries is every way to hand a text to the engine.
 var parseEntries = []struct {
 	name, text string

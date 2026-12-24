@@ -27,7 +27,8 @@ const (
 	meterBase = 16 << 10
 	// meterToken is a token and its slots in the stream, which grows by copying.
 	meterToken = 136
-	// meterLight is a leaf of the tree: a separator, a bracket that ends, an operator.
+	// meterLight is a leaf of the tree: a separator, a bracket that ends, an operator. It
+	// is margin: the other costs cover the leaves of every shape measured so far.
 	meterLight = 96
 	// meterName is a token that opens a few rules: a name after a dot or a colon, a
 	// bracket or a keyword after an operand.

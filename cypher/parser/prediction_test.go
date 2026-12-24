@@ -200,15 +200,22 @@ func TestPredictionTablesAreWarm(t *testing.T) {
 	}
 }
 
-// TestPredictionTablesWithoutTheLock pins that the lock of the runtime is found, and that
-// a runtime without it still has its tables replaced.
+// TestRuntimeHasTheStateLock fails when a version of the ANTLR runtime has no lock where
+// stateLock looks for it. The tables are then replaced by the number of operations, far
+// too often: find the lock that guards DFA.Put in the new version.
+func TestRuntimeHasTheStateLock(t *testing.T) {
+	testfw.Begin(t)
+	if stateLock(sharedPredictions().atn) == nil {
+		t.Fatal("antlr.ATN has no field stateMu of type antlr.RWMutex")
+	}
+}
+
+// TestPredictionTablesWithoutTheLock pins that a runtime without the lock still has its
+// tables replaced.
 func TestPredictionTablesWithoutTheLock(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	c := newPredictions(1000)
-	if c.lock == nil {
-		t.Fatal("the runtime has no stateMu: the states are not counted")
-	}
 	c.lock = nil
 	for c.resets.Load() == 0 {
 		treeOf(c, "RETURN "+nestedText(r, bracketKinds, 8))

@@ -3,6 +3,8 @@ package ir
 import (
 	"slices"
 	"strings"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 )
 
 // Explain returns a human-readable tree representation of plan, mirroring the
@@ -23,35 +25,15 @@ func Explain(plan LogicalPlan) string {
 		return ""
 	}
 	var b strings.Builder
-	explainNode(&b, plan, "", true, true)
+	explainNode(&b, plan, plantree.Node{})
 	return b.String()
 }
 
-// explainNode writes one line for plan then recurses into its children.
-//
-// prefix is the continuation string inherited from the parent (e.g. "   " or
-// "│  "). isRoot marks the top-level call so no branch connector is emitted on
-// the node's own line. isLast marks whether this node is the last child of its
-// parent, controlling which connector (└─ vs ├─) to use.
-func explainNode(b *strings.Builder, plan LogicalPlan, prefix string, isRoot, isLast bool) {
-	// Connector prefixed onto this node's own line.
-	var connector string
-	// Continuation string passed to direct children of this node.
-	var childContinuation string
-
-	if isRoot {
-		connector = ""
-		childContinuation = ""
-	} else if isLast {
-		connector = "└─ "
-		childContinuation = "   "
-	} else {
-		connector = "├─ "
-		childContinuation = "│  "
-	}
-
-	b.WriteString(prefix)
-	b.WriteString(connector)
+// explainNode writes one line for plan, which is at at in the tree, then recurses into its
+// children.
+func explainNode(b *strings.Builder, plan LogicalPlan, at plantree.Node) {
+	b.WriteString(at.Prefix())
+	b.WriteString(at.Connector())
 	b.WriteString(operatorName(plan))
 	b.WriteString(" [")
 	b.WriteString(operatorVars(plan))
@@ -61,9 +43,8 @@ func explainNode(b *strings.Builder, plan LogicalPlan, prefix string, isRoot, is
 	// An operator that opens a statement (a leading CREATE, MERGE or CALL) holds a
 	// nil child: it has no input, and nothing is written for it.
 	children := slices.DeleteFunc(slices.Clone(plan.Children()), func(c LogicalPlan) bool { return c == nil })
-	nextPrefix := prefix + childContinuation
 	for i, child := range children {
-		explainNode(b, child, nextPrefix, false, i == len(children)-1)
+		explainNode(b, child, at.Child(i == len(children)-1))
 	}
 }
 

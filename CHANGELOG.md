@@ -574,6 +574,11 @@ deprecated before.
   context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** the text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
+  statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
+  `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
+  indentation (`…101 └─ Filter`), and a cell of a table has at most 500 characters. The text counts for
+  `MaxStatementMemory` and `MemoryBudget` (rmp #4041).
 - **Security:** what the parser remembers of the grammar has a bound of about 128 MiB for the process. It grew with
   every statement of a new shape and was never freed: 1,000 statements of random nested brackets, some 200 bytes each,
   left 2.3 GB, outside every limit. Earlier versions are affected. New metrics:

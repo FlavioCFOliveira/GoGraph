@@ -1848,6 +1848,12 @@ prefixes; see
 [The `EXPLAIN` and `PROFILE` statement prefixes](#the-explain-and-profile-statement-prefixes)
 below.
 
+A line more than 100 levels deep is not indented: it begins with `…` and its level, as in
+`…101 └─ Filter`. A cell of a table shows at most 500 characters and ends with `…` when it
+is cut. So the text grows with the length of the statement. A text over
+`MaxStatementMemory`, or that the pool has no room for, is refused with the errors of
+[the memory budget](#statement-memory-budget).
+
 ### `Engine.Explain` — what runs
 
 Returns the **physical** plan: the operator tree the builder actually produced,

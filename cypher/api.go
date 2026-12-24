@@ -132,6 +132,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
@@ -3100,7 +3101,7 @@ func (e *Engine) ExplainCtx(ctx context.Context, query string, params map[string
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "(logical plan — a writing statement has no physical tree outside a transaction)\n" + plan, nil
+	return e.planText(ctx, "(logical plan — a writing statement has no physical tree outside a transaction)\n"+plan)
 }
 
 // explainPhysical builds the physical operator tree exactly as the read path
@@ -3133,7 +3134,7 @@ func (e *Engine) explainPhysical(ctx context.Context, entry *planCacheEntry, par
 		return "", err
 	}
 	tree := exec.PlanTreeWithEstimates(op, est.est)
-	return exec.RenderPlanNode(&tree), nil
+	return e.planText(ctx, exec.RenderPlanNode(&tree))
 }
 
 // Profile executes query with the given params and returns the PHYSICAL plan
@@ -3169,7 +3170,7 @@ func (e *Engine) Profile(ctx context.Context, query string, params map[string]ex
 	if err != nil {
 		return "", err
 	}
-	return exec.RenderPlanNode(&tree), nil
+	return e.planText(ctx, exec.RenderPlanNode(&tree))
 }
 
 // profilePlanTree executes query with profiling installed and returns the
@@ -3397,7 +3398,7 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return plan, nil
+	return e.planText(ctx, plan)
 }
 
 // explainLogical renders the logical IR, annotated with the index seeks, the
@@ -3587,8 +3588,7 @@ func explainWithIndexesNode(
 	anchorSwaps map[*ir.Expand]string,
 	seekHints map[*ir.Selection]bool,
 	prefixSeek bool,
-	prefix string,
-	isRoot, isLast bool,
+	at plantree.Node,
 ) {
 	if plan == nil {
 		return
@@ -3599,7 +3599,7 @@ func explainWithIndexesNode(
 	// is left to the seek-name substitution below, which renders it as the seek.
 	if sel, ok := plan.(*ir.Selection); ok && seekHints[sel] && !seekClaimsHint(sel, params, idxMgr, explainGraph) {
 		explainWithIndexesNode(emit, sel.Child, idxMgr, params, explainGraph,
-			labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, prefix, isRoot, isLast)
+			labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at)
 		return
 	}
 	// Single-edge anchor swap (#2090): when this Selection tops a matched single-
@@ -3611,22 +3611,10 @@ func explainWithIndexesNode(
 		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] != "" {
 			site.mirrorFrom = anchorSwaps[site.exp]
 			explainWithIndexesNode(emit, mirrorAnchorSite(&site), idxMgr, params, explainGraph,
-				labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, prefix, isRoot, isLast)
+				labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at)
 			return
 		}
 	}
-	var connector, childCont string
-	if isRoot {
-		connector = ""
-		childCont = ""
-	} else if isLast {
-		connector = "└─ "
-		childCont = "   "
-	} else {
-		connector = "├─ "
-		childCont = "│  "
-	}
-
 	// Check whether a Selection→scan rewrite would fire.
 	opName := ir.OperatorName(plan)
 	rangeSeek := false
@@ -3730,15 +3718,9 @@ func explainWithIndexesNode(
 		text.WriteByte(' ')
 		text.WriteString(physicalExpandLabel(exp))
 	}
-	emit(planLine{
-		prefix:    prefix,
-		connector: connector,
-		text:      text.String(),
-		annot:     annot,
-		est:       est,
-		hasEst:    hasEst,
-		node:      plan,
-	})
+	line := lineAt(at)
+	line.text, line.annot, line.est, line.hasEst, line.node = text.String(), annot, est, hasEst, plan
+	emit(line)
 
 	// When a Selection was rewritten to an index seek, skip its scan child
 	// (the child would be NodeByLabelScan which is subsumed by the seek). A
@@ -3747,12 +3729,11 @@ func explainWithIndexesNode(
 		return
 	}
 
-	nextPrefix := prefix + childCont
-
 	// When a range seek fires, the Selection keeps its Filter on top but its
 	// NodeByLabelScan child is replaced by a NodeByIndexRangeScan leaf.
 	if rangeSeek {
-		leaf := planLine{prefix: nextPrefix, connector: "└─ ", text: "NodeByIndexRangeScan"}
+		leaf := lineAt(at.Child(true))
+		leaf.text = "NodeByIndexRangeScan"
 		if sel, ok := plan.(*ir.Selection); ok {
 			leaf.text += bsiRangeDetail(sel, idxMgr, params)
 		}
@@ -3772,11 +3753,8 @@ func explainWithIndexesNode(
 	// When the min-label scan fires, the Selection keeps its residual Filter on
 	// top but its NodeByLabelScan child is re-anchored on the smaller label.
 	if minLabelFired {
-		leaf := planLine{
-			prefix:    nextPrefix,
-			connector: "└─ ",
-			text:      "NodeByLabelScan [" + minLabelVar + ":" + minLabel + "]",
-		}
+		leaf := lineAt(at.Child(true))
+		leaf.text = "NodeByLabelScan [" + minLabelVar + ":" + minLabel + "]"
 		// The re-anchored scan produces the exact live count of the chosen label.
 		leaf.est, leaf.annot, leaf.hasEst = labelScanEstimate(labelSrc, minLabel)
 		if sel, ok := plan.(*ir.Selection); ok {
@@ -3796,7 +3774,7 @@ func explainWithIndexesNode(
 		children = []ir.LogicalPlan{children[1], children[0]}
 	}
 	for i, child := range children {
-		explainWithIndexesNode(emit, child, idxMgr, params, explainGraph, labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, nextPrefix, false, i == len(children)-1)
+		explainWithIndexesNode(emit, child, idxMgr, params, explainGraph, labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at.Child(i == len(children)-1))
 	}
 }
 

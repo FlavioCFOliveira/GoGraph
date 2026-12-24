@@ -228,3 +228,21 @@ func TestTextTree_UnknownNodeTypeKeepsAnIdentifyingName(t *testing.T) {
 		t.Errorf("an unrecognised node type rendered as \"Unknown\":\n%s", out)
 	}
 }
+
+// TestFormatPlanTable_CutsALongCell pins that a cell of 500 characters is shown whole and
+// a longer one is cut to that width, by characters and not by bytes.
+func TestFormatPlanTable_CutsALongCell(t *testing.T) {
+	for _, letter := range []string{"x", "é", "漢"} {
+		whole := strings.Repeat(letter, 500)
+		for cell, want := range map[string]string{
+			whole:          whole,
+			whole + letter: strings.Repeat(letter, 499) + "…",
+		} {
+			out := FormatPlanTable([]PlanRow{{Operator: "A", EstRows: "1", Vars: cell}, {Operator: cell, EstRows: "-"}})
+			assertRectangular(t, "FormatPlanTable", out)
+			if strings.Count(out, " "+want+" ") != 2 {
+				t.Errorf("a cell of %d %q is not shown as expected", utf8.RuneCountInString(cell), letter)
+			}
+		}
+	}
+}

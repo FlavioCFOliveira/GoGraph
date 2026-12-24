@@ -276,7 +276,7 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 // ("   " or "│  ") at every other level, and gives the root — and only the
 // root — an empty connector. So a line with an empty connector is the root, and
 // any other line sits one level below the number of three-rune groups its
-// prefix carries.
+// prefix carries, unless it is too deep to be indented and carries its level.
 //
 // Deriving it keeps the walk untouched: the tree and table renderers are
 // unaffected by this file existing.
@@ -287,6 +287,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 func (l *planLine) depth() int {
 	if l.connector == "" {
 		return 0
+	}
+	if l.level > 0 {
+		return l.level
 	}
 	return utf8.RuneCountInString(l.prefix)/3 + 1
 }

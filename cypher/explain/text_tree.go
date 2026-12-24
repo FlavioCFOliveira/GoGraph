@@ -2,11 +2,13 @@ package explain
 
 import (
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 )
 
 // estimator is an optional interface that logical plan nodes may implement to
@@ -82,6 +84,10 @@ const (
 // Output ends with a trailing newline. Rendering is a pure function of rows, so
 // it is safe for concurrent use and deterministic.
 func FormatPlanTable(rows []PlanRow) string {
+	rows = slices.Clone(rows)
+	for i := range rows {
+		rows[i].Operator, rows[i].Vars = clip(rows[i].Operator), clip(rows[i].Vars)
+	}
 	wOp := utf8.RuneCountInString(hdrOperator)
 	wRows := utf8.RuneCountInString(hdrEstRows)
 	wVars := utf8.RuneCountInString(hdrVars)
@@ -106,6 +112,7 @@ func FormatPlanTable(rows []PlanRow) string {
 		b.WriteString(" |\n")
 	}
 
+	b.Grow((len(rows) + 4) * len(sep))
 	b.WriteString(sep)
 	writeLine(hdrOperator, hdrEstRows, hdrVars)
 	b.WriteString(sep)
@@ -143,36 +150,26 @@ func FormatPlanTable(rows []PlanRow) string {
 // Children appear in [ir.LogicalPlan.Children] order.
 func TextTree(plan ir.LogicalPlan) string {
 	var rows []PlanRow
-	var collect func(p ir.LogicalPlan, prefix string, isRoot, isLast bool)
-	collect = func(p ir.LogicalPlan, prefix string, isRoot, isLast bool) {
-		var connector, childCont string
-		switch {
-		case isRoot:
-			connector, childCont = "", ""
-		case isLast:
-			connector, childCont = "└─ ", "   "
-		default:
-			connector, childCont = "├─ ", "│  "
-		}
-
+	var cells VarsCells
+	var collect func(p ir.LogicalPlan, at plantree.Node)
+	collect = func(p ir.LogicalPlan, at plantree.Node) {
 		estStr := "-"
 		if est, ok := p.(estimator); ok {
 			estStr = strconv.FormatInt(est.EstimatedRows(), 10)
 		}
 
 		rows = append(rows, PlanRow{
-			Operator: prefix + connector + operatorLabel(p),
+			Operator: at.Prefix() + at.Connector() + operatorLabel(p),
 			EstRows:  estStr,
-			Vars:     strings.Join(p.Vars(), ", "),
+			Vars:     cells.Of(p),
 		})
 
 		children := p.Children()
-		nextPrefix := prefix + childCont
 		for i, child := range children {
-			collect(child, nextPrefix, false, i == len(children)-1)
+			collect(child, at.Child(i == len(children)-1))
 		}
 	}
-	collect(plan, "", true, true)
+	collect(plan, plantree.Node{})
 
 	return FormatPlanTable(rows)
 }
@@ -198,6 +195,38 @@ func operatorLabel(p ir.LogicalPlan) string {
 		return "Unknown"
 	}
 	return t.Name()
+}
+
+// maxCell is the most characters a cell of a table shows. Every line is as wide as the
+// widest one, so without it one long cell makes the table as long as its square.
+const maxCell = 500
+
+// clip returns s, or its beginning and "…" when it is wider than a cell may be.
+func clip(s string) string {
+	if len(s) <= maxCell {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= maxCell {
+		return s
+	}
+	end := 0
+	for range maxCell - 1 {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		end += size
+	}
+	return s[:end] + "…"
+}
+
+// VarsCells makes the Vars cells of the rows of one plan. Its zero value is ready; it is
+// not safe for concurrent use.
+type VarsCells struct{ first ir.FirstVars }
+
+// Of returns the cell of the row of p: its variables with commas between them, or as many
+// as a cell shows.
+func (c *VarsCells) Of(p ir.LogicalPlan) string {
+	// A variable and its comma have three characters or more, but for an empty name.
+	c.first.Most = maxCell/3 + 2
+	return clip(strings.Join(c.first.Of(p), ", "))
 }
 
 // maxWidth returns the larger of w and the rune width of s.
