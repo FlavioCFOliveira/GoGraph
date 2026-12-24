@@ -48,3 +48,34 @@ func SetTxHdrLogFault(s *Store, f func(typ wal.RecordType)) {
 	}
 	s.logFault.Store(&f)
 }
+
+// HeldTx is a Tx as a transaction holds it: what a second release of it would end.
+type HeldTx struct {
+	tx *Tx
+	s  *Store
+	st stream
+}
+
+// TakeTx takes a Tx from the pool of s for another transaction.
+func TakeTx(s *Store) *HeldTx {
+	h := &HeldTx{s: s}
+	h.tx, _ = s.txPool.Get().(*Tx)
+	h.tx.s, h.tx.st, h.tx.txid = s, &h.st, 1
+	h.st.owner.Store(1)
+	return h
+}
+
+// Held reports whether the transaction still holds its Tx.
+func (h *HeldTx) Held() bool { return h.tx.s == h.s && h.st.owner.Load() == 1 }
+
+// GiveBack returns the Tx to the pool.
+func (h *HeldTx) GiveBack() {
+	h.tx.s, h.tx.st, h.tx.txid = nil, nil, 0
+	h.s.txPool.Put(h.tx)
+}
+
+// FillQueue leaves p a queue that takes no job.
+func FillQueue(p *RollbackPool) { p.queue = make(chan rollbackJob) }
+
+// ClearFailure makes a store that has failed serve again.
+func ClearFailure(s *Store) { s.failed.Store(nil) }

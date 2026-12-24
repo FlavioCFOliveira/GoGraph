@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ func TestPagedStepOrder(t *testing.T) {
 	type writeEv struct {
 		seq     int64
 		horizon int64
+		path    string
+		off     int64
 	}
 	type syncEv struct {
 		seq      int64
@@ -91,10 +94,10 @@ func TestPagedStepOrder(t *testing.T) {
 		inFlight *paged.Tx[string, struct{}]
 	)
 	s.fs.set(&ioHooks{
-		onWrite: func(string, int64) {
+		onWrite: func(path string, off int64) {
 			mu.Lock()
 			seq++
-			writes = append(writes, writeEv{seq: seq, horizon: s.c.WAL.FPIHorizon()})
+			writes = append(writes, writeEv{seq: seq, horizon: s.c.WAL.FPIHorizon(), path: path, off: off})
 			mu.Unlock()
 		},
 		onSync: func(string) error {
@@ -184,9 +187,16 @@ func TestPagedStepOrder(t *testing.T) {
 	if e := rec.att[i]; e.State != wal.ATTActive || int(e.Shard) != mvcc.TxIDStream(late)%s.c.ATT.Shards() || e.LastUndoPtr == 0 {
 		t.Fatalf("ATT entry %+v: want ACTIVE in shard %d with an undo chain head", e, mvcc.TxIDStream(late)%s.c.ATT.Shards())
 	}
+	// No change from before P0 is in memory only. A page that changed again while it was
+	// written stays dirty with its old recLSN (pagecache.FrameTable.CleanIfUnchanged): then
+	// the checkpoint must have written it, after P0 was published (checked above).
 	for f, recLSN := range s.c.Frames.DirtyFrames() {
-		if recLSN < p0 {
-			t.Fatalf("frame %d still dirty with recLSN %d below P0 %d", f, recLSN, p0)
+		b := s.c.Frames.Binding(f)
+		written := slices.ContainsFunc(writes, func(w writeEv) bool {
+			return filepath.Base(w.path) == pagefile.FileKind(b.File()).String() && w.off == int64(b.Page())*pagefile.PageSize
+		})
+		if recLSN < p0 && !written {
+			t.Fatalf("frame %d still dirty with recLSN %d below P0 %d, and the checkpoint did not write its page", f, recLSN, p0)
 		}
 	}
 }

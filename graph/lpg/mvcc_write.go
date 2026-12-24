@@ -80,8 +80,11 @@ func (tx WriteTx) Abandon() {
 
 // WriterViewOf returns the graph as write transaction tx reads it: its snapshot
 // plus the writes tx has made itself, read through the storage transaction tx
-// carries. The zero value, or an ended transaction, reads the newest committed
-// state.
+// carries. The zero value, or a transaction that has ended, gives a view of the
+// newest committed state.
+//
+// A view taken before the transaction ends must not be read after it: its reads
+// then find nothing, as in an empty graph, and report no error.
 //
 // Safe for concurrent use; the returned view is immutable.
 func (g *Graph[N, W]) WriterViewOf(tx WriteTx) *ReadView[N, W] {

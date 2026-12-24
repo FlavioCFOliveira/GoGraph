@@ -406,8 +406,7 @@ func (p *RollbackPool) RecoverLoser(e wal.ATTEntry) error {
 		j.next = nxt
 	}
 	if err := p.enqueue(j); err != nil {
-		tx.Release()
-		return err
+		return err // tx is released, and may be another transaction's by now
 	}
 	p.losers.Add(1)
 	return nil
@@ -442,7 +441,8 @@ func (p *RollbackPool) setAborting(tx *Tx, undoNxt Ptr) error {
 	return nil
 }
 
-// enqueue hands j to the background pool. The queue holds one job per
+// enqueue hands j to the background pool, which owns its Tx from then on, whatever
+// enqueue returns: on an error it is released already. The queue holds one job per
 // stream and every job owns its stream, so a full queue is an internal
 // invariant violation (fail-stop). After Close the job is abandoned.
 func (p *RollbackPool) enqueue(j rollbackJob) error {

@@ -304,6 +304,10 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 		writers     = 8
 		advances    = 1000
 		minPerWrite = 100
+		// maxPerAdvance bounds the changes between two redo points, and so the log: with
+		// one processor the writers ran on for gigabytes while the redo points waited for
+		// a turn (rmp #4039).
+		maxPerAdvance = 64
 	)
 	p := v5Path(t)
 	w := v5Open(t, p, Options{SyncLatency: v5Latency()})
@@ -319,13 +323,13 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 		wg       sync.WaitGroup
 	)
 	fail := func(err error) { failure.CompareAndSwap(nil, &err) }
-	var changes atomic.Int64
+	var changes, atAdvance atomic.Int64 // atAdvance: changes at the last redo point
 	wg.Go(func() {
 		defer ckptDone.Store(true)
 		for range advances {
 			// Each advance waits for a change since the previous one, so
 			// every redo point lands among in-flight first modifications.
-			for seen := changes.Load(); changes.Load() == seen && failure.Load() == nil; {
+			for changes.Load() == atAdvance.Load() && failure.Load() == nil {
 				runtime.Gosched()
 			}
 			p0, err := w.BeginCheckpoint()
@@ -334,6 +338,7 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 				return
 			}
 			p0s = append(p0s, p0)
+			atAdvance.Store(changes.Load())
 			runtime.Gosched()
 		}
 	})
@@ -342,6 +347,9 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 			rng := rand.New(rand.NewPCG(uint64(wi), 77)) //nolint:gosec // deterministic workload, not a secret
 			var c Credits
 			for n := 0; n < minPerWrite || !ckptDone.Load(); n++ {
+				for changes.Load() >= atAdvance.Load()+maxPerAdvance && !ckptDone.Load() && failure.Load() == nil {
+					runtime.Gosched()
+				}
 				if failure.Load() != nil {
 					return
 				}

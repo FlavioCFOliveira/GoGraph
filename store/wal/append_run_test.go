@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -132,6 +133,9 @@ func appendContiguity(t *testing.T, useRun bool, frameCount, competitors int) (r
 					return
 				default:
 				}
+				if i%64 == 0 {
+					runtime.Gosched() // one processor would write millions of frames before the next turn
+				}
 				if aerr := w.Append([]byte(fmt.Sprintf("C%d:op%d", c, i))); aerr != nil {
 					t.Errorf("competitor %d Append: %v", c, aerr)
 					return
@@ -165,6 +169,9 @@ func appendContiguity(t *testing.T, useRun bool, frameCount, competitors int) (r
 			if aerr := w.Append(p); aerr != nil {
 				t.Fatalf("Append: %v", aerr)
 			}
+			// Give the competitors a turn, which one processor would not: a run that
+			// Append kept together would stay together all the same (rmp #4039).
+			runtime.Gosched()
 		}
 	}
 
