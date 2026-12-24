@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -88,8 +89,8 @@ func (r *VerifyReport) OK() bool {
 // stamps, the log, the space maps, the trees and the records (docs/persistence.md). It
 // writes nothing. No process may have the store open (wal.ErrWALLocked).
 //
-// The error reports that the check could not run: dir holds no store of this format, a
-// file cannot be read, or ctx ended. A damaged store gives a report and no error.
+// The error reports that the check could not run: dir holds no store, or one that a build
+// with another format wrote (store.ErrFormat), a file cannot be read, or ctx ended. A damaged store gives a report and no error.
 //
 // After an unexpected end of the log (PagedOutcome.DiscardedTail of the open, without a
 // power failure), run it before the store takes new writes: it names the pages that are
@@ -134,6 +135,38 @@ func (readOnlyWALFS) OpenFile(path string, _ int) (wal.WALFile, error) {
 
 func (readOnlyWALFS) ReadDir(dir string) ([]string, error) { return pagefile.NewOSFS(nil).ReadDir(dir) }
 
+// otherFormat returns the format error of a store whose data files this build cannot read,
+// because another one wrote them: that is no damage. A store of this format with a file of
+// another one is damaged, and gives nil.
+func otherFormat(dir string) error {
+	var other error
+	for _, k := range pagefile.FileKinds() {
+		page, err := firstPage(filepath.Join(dir, pagefile.PagesDir, k.String()))
+		if err != nil {
+			continue // the check says what is wrong with the file
+		}
+		switch _, err := pagefile.DecodeFileHeader(page, k); {
+		case err == nil:
+			return nil
+		case errors.Is(err, pagefile.ErrFormat) && other == nil:
+			other = err
+		}
+	}
+	return other
+}
+
+// firstPage reads page 0 of the data file at path.
+func firstPage(path string) (*[pagefile.PageSize]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: a file of the store that the caller names
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }() // read only
+	var page [pagefile.PageSize]byte
+	_, err = io.ReadFull(f, page[:])
+	return &page, err
+}
+
 // lockForReading makes sure that no process has the store in dir open, for as long as the
 // caller reads it, and that there is one. It creates nothing: a store without a lock file
 // has never been opened where it is, so nobody holds it.
@@ -149,6 +182,9 @@ func lockForReading(dir string) (unlock func(), err error) {
 		}
 	case err == nil && c.Version != wal.ControlVersionPaged:
 		return nil, &store.LegacyFormatError{Dir: dir, ControlVersion: c.Version}
+	}
+	if err := otherFormat(dir); err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(wal.LockPath(walPath)); errors.Is(err, fs.ErrNotExist) {
 		return func() {}, nil

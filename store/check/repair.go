@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -19,8 +20,9 @@ import (
 // damage. Restore a backup.
 var ErrNotRepairable = errors.New("check: this damage cannot be repaired")
 
-// ErrTarget reports a destination that is not absent or an empty directory.
-var ErrTarget = errors.New("check: the directory for the repaired store is not empty")
+// ErrTarget reports a destination that is not absent or an empty directory, or that lies
+// inside the damaged store.
+var ErrTarget = claimdir.ErrTarget
 
 // RepairOptions names what [Repair] does. One action must be set.
 //
@@ -52,8 +54,13 @@ type RepairReport struct {
 	// proved to have been durable to, and Reason what was wrong there.
 	End, DurableTo int64
 	Reason         string
-	// DroppedFrames and UnreadableFrames count the records found after End, and those of
-	// them that are damaged. Damage can also hide records entirely.
+	// DamagedAt is the position of the record that is damaged and with which the cut
+	// begins, or -1 when nothing follows End although the log went on. Nobody can say what
+	// the record was. It may have been an acknowledged commit.
+	DamagedAt int64
+	// DroppedFrames and UnreadableFrames count the records from End on, and those of them
+	// that are damaged, the one at DamagedAt included. Damage can also hide records
+	// entirely.
 	DroppedFrames, UnreadableFrames int
 	// Lost are the commits among them. Truncated tells that there are more.
 	Lost      []LostCommit
@@ -64,9 +71,13 @@ type RepairReport struct {
 
 func (r *RepairReport) String() string {
 	var b strings.Builder
+	b.WriteString("THE COPY IS REPAIRED BY LEAVING RECORDS OUT. ACKNOWLEDGED COMMITS MAY BE LOST.\n")
 	fmt.Fprintf(&b, "the log was cut at position %d: %s\n", r.End, r.Reason)
 	fmt.Fprintf(&b, "it is proved to have been durable to position %d\n", r.DurableTo)
 	fmt.Fprintf(&b, "%d records were found after the cut, %d of them damaged\n", r.DroppedFrames, r.UnreadableFrames)
+	if r.DamagedAt >= 0 {
+		fmt.Fprintf(&b, "the record at position %d is damaged and left out: it may have been a commit that was acknowledged\n", r.DamagedAt)
+	}
 	for _, c := range r.Lost {
 		state := "may have been acknowledged"
 		if c.Acknowledged {
@@ -84,7 +95,9 @@ func (r *RepairReport) String() string {
 }
 
 // Repair writes a repaired copy of the store in src into dst, which must be absent or
-// empty, and verifies it. It never changes src, and never runs by itself: an open only
+// empty and outside src, and whose parent must exist, and verifies the copy. The copy
+// always lacks something that had been written, and so perhaps acknowledged: the report
+// says what is known about it. Repair never changes src, and never runs by itself: an open only
 // refuses a damaged store. No process may have src open.
 //
 // With CutLog it needs a log that is damaged after its last checkpoint: the intact part
@@ -104,24 +117,28 @@ func Repair(ctx context.Context, src, dst string, o RepairOptions) (*RepairRepor
 	if err != nil {
 		return nil, fmt.Errorf("check: repair %q: %w", src, err)
 	}
-	rep := &RepairReport{End: d.End, DurableTo: d.DurableTo, Reason: d.Error(), DroppedFrames: len(d.Dropped), Truncated: d.Truncated}
+	target, err := claimdir.Claim(pagefile.NewOSFS(nil), dst, paged.WALFileName, src, true)
+	if err != nil {
+		return nil, fmt.Errorf("check: repair %q into %q: %w", src, dst, err)
+	}
+	defer target.Release()
+	rep := &RepairReport{End: d.End, DurableTo: d.DurableTo, Reason: d.Error(), DamagedAt: -1, DroppedFrames: len(d.Dropped), Truncated: d.Truncated}
 	for _, f := range d.Dropped {
 		if !f.Readable {
 			rep.UnreadableFrames++
+		}
+		if f.AtCut {
+			rep.DamagedAt = f.Pos
 		}
 		if f.Commit {
 			rep.Lost = append(rep.Lost, LostCommit{Pos: f.Pos, TxID: f.TxID, CommitTS: f.CommitTS, Acknowledged: f.End <= d.DurableTo})
 		}
 	}
-	made, err := cutCopy(ctx, src, dst, d)
-	if err == nil {
+	if err = cutCopy(ctx, src, dst, d); err == nil {
 		rep.Verify, err = verify(ctx, dst, VerifyOptions{})
 	}
 	if err != nil {
-		if made {
-			err = errors.Join(err, os.RemoveAll(dst))
-		}
-		return nil, fmt.Errorf("check: repair %q into %q: %w", src, dst, err)
+		return nil, fmt.Errorf("check: repair %q into %q: %w", src, dst, errors.Join(err, target.Discard()))
 	}
 	return rep, nil
 }
@@ -180,28 +197,23 @@ func cuttable(ctx context.Context, dir string) (*wal.Damage, error) {
 
 // cutCopy copies the store in src into dst with the log cut as d says. The control file is
 // written last; it is the one of src, so the first open of dst knows that it is a copy and
-// checks every page again. made tells that dst is there because of this call.
-func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) (made bool, err error) {
-	if ents, err := os.ReadDir(dst); err == nil && len(ents) > 0 {
-		return false, fmt.Errorf("%w", ErrTarget)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	for _, dir := range []string{dst, filepath.Join(dst, pagefile.PagesDir), wal.SegmentDir(filepath.Join(dst, paged.WALFileName))} {
+// checks every page again. The caller has claimed dst.
+func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) error {
+	for _, dir := range []string{filepath.Join(dst, pagefile.PagesDir), wal.SegmentDir(filepath.Join(dst, paged.WALFileName))} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return true, err
+			return err
 		}
 	}
 	for _, k := range pagefile.FileKinds() {
 		rel := filepath.Join(pagefile.PagesDir, k.String())
 		if err := copyFile(ctx, filepath.Join(src, rel), filepath.Join(dst, rel), -1); err != nil {
-			return true, err
+			return err
 		}
 	}
 	from, to := filepath.Join(src, paged.WALFileName), filepath.Join(dst, paged.WALFileName)
 	segs, err := os.ReadDir(wal.SegmentDir(from))
 	if err != nil {
-		return true, err
+		return err
 	}
 	last := filepath.Base(wal.SegmentPath(from, d.Segment))
 	for _, s := range segs { // sorted, and the names sort as the numbers do
@@ -213,17 +225,17 @@ func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) (made bool, er
 			n = d.Offset
 		}
 		if err := copyFile(ctx, filepath.Join(wal.SegmentDir(from), s.Name()), filepath.Join(wal.SegmentDir(to), s.Name()), n); err != nil {
-			return true, err
+			return err
 		}
 	}
 	osfs := pagefile.NewOSFS(nil)
 	if err := errors.Join(osfs.SyncDir(filepath.Join(dst, pagefile.PagesDir)), osfs.SyncDir(wal.SegmentDir(to))); err != nil {
-		return true, err
+		return err
 	}
 	if err := copyFile(ctx, wal.ControlPath(from), wal.ControlPath(to), -1); err != nil {
-		return true, err
+		return err
 	}
-	return true, errors.Join(osfs.SyncDir(dst), osfs.SyncDir(filepath.Dir(filepath.Clean(dst))))
+	return errors.Join(osfs.SyncDir(dst), osfs.SyncDir(filepath.Dir(filepath.Clean(dst))))
 }
 
 // copyFile copies the first n bytes of src, or all of it when n is negative, into the new

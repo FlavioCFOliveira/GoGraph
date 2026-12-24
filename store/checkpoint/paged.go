@@ -282,8 +282,11 @@ type Paged struct {
 	label    string
 	clk      clock.Clock
 
-	// runMu serialises checkpoints and owns the reusable buffers below.
-	runMu   sync.Mutex
+	// runSlot serialises checkpoints: who has put a value into it owns the reusable
+	// buffers below. waiting counts those who want it; a paced checkpoint stops pacing
+	// for them.
+	runSlot chan struct{}
+	waiting atomic.Int32
 	targets []flushTarget
 	hw      []uint64
 	attBuf  []wal.ATTEntry
@@ -369,6 +372,7 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 		counts:    cfg.Counts,
 		files:     files,
 		stamp:     cfg.Stamp,
+		runSlot:   make(chan struct{}, 1),
 		maxAge:    cfg.MaxAge,
 		walBytes:  cfg.WALBytes,
 		interval:  interval,
@@ -526,11 +530,22 @@ func (c *Paged) RunOnce(ctx context.Context) error {
 	return c.run(ctx, false)
 }
 
-// run runs one checkpoint under runMu; paced selects the rate limit
+// run runs one checkpoint in runSlot, for which it waits until ctx ends; paced selects the rate limit
 // ([PagedConfig.RateBytesPerSec]), set only for background checkpoints.
 func (c *Paged) run(ctx context.Context, paced bool) error {
-	c.runMu.Lock()
-	defer c.runMu.Unlock()
+	select {
+	case c.runSlot <- struct{}{}: // free: a ctx that has ended is the checkpoint's concern
+	default:
+		c.waiting.Add(1)
+		select {
+		case c.runSlot <- struct{}{}:
+			c.waiting.Add(-1)
+		case <-ctx.Done():
+			c.waiting.Add(-1)
+			return fmt.Errorf("checkpoint: wait for the running checkpoint: %w", ctx.Err())
+		}
+	}
+	defer func() { <-c.runSlot }()
 	return c.runLocked(ctx, paced)
 }
 
@@ -630,7 +645,7 @@ func (c *Paged) due() bool {
 }
 
 // runLocked runs one checkpoint, paced when paced is set, and records its
-// outcome. The caller holds runMu.
+// outcome. The caller holds runSlot.
 func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	defer metrics.Time(metricPaged).Stop()
 	start := c.clk.Now()
@@ -784,12 +799,12 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 // total, over the rate limit: the schedule allows written pages after
 // written·PageSize/rate seconds. Leads shorter than paceSlack are not slept,
 // and nothing is slept while the checkpoint is behind its WAL schedule
-// (behindWAL, D619). A lead is slept in slices of at most paceSlice, the WAL
+// (behindWAL, D619) or somebody waits for it to end: a backup, a trigger or Close. A lead is slept in slices of at most paceSlice, the WAL
 // schedule re-checked before each.
 func (c *Paged) pace(ctx context.Context, start time.Time, p0, written, total uint64) error {
 	due := time.Duration(float64(written) * pagefile.PageSize / float64(c.rate) * float64(time.Second))
 	for {
-		if c.behindWAL(p0, written, total) {
+		if c.waiting.Load() > 0 || c.behindWAL(p0, written, total) {
 			return nil
 		}
 		lead := due - c.clk.Since(start)

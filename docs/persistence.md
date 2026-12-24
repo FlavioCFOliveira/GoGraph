@@ -28,7 +28,7 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 | `store/btree` | The one B+tree kind behind every index.bin and dense.bin tree |
 | `store/index` | Token index, property and relationship indexes, constraints |
 | `store/undo` | Undo pages, per-stream history, rollback, purge, retention |
-| `store/wal` | WAL v5 records, group commit, segments, control file |
+| `store/wal` | WAL v5 records in v6 frames (format §14), group commit, segments, control file |
 | `store/checkpoint` | Fuzzy checkpointer and active-transaction table |
 | `store/check` | `Verify` and `Repair` of a closed store; `cmd/gograph-check` runs them (§11) |
 | `store/recovery` | Redo from the last checkpoint; queues unfinished transactions for rollback |
@@ -140,9 +140,9 @@ An open that refuses a store has written nothing.
 
 **Codecs.** A store records the names of its key and weight codecs when it is created (`codec.Named`) and opens only with codecs of the same names. The built-in codecs have names that describe the bytes, so a store written with `codec.Int()` opens with `codec.Int64()`. **Give a codec of your own a name before you create a store with it.** Two codecs without names cannot be told apart: the wrong one can read keys as other values, or add keys in another form, without an error. The name, or its absence, cannot be changed later. A caller of `bulk.Build` passes the names in `BuildOptions.Codecs`; without them the build fails at once with `bulk.ErrUnnamedCodec`, unless `BuildOptions.UnnamedCodecs` states that the codecs have none.
 
-**The end of the log.** After a power failure or a killed process the log can end with records that no fsync covered. No commit in them was acknowledged; Open cuts them off and reports the range in `Opened.PagedRecovery().DiscardedTail` and the metric `store.recovery.paged.tail_discarded`. Damage of durable bytes is something else: acknowledged commits may be lost, so Open refuses the store with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and `*store.LogDamageError`, which names the position, the proof and how far the log had been durable) and writes nothing. The rules and the cases that cannot be told apart are in the format, §14.8. The paged engine has no read-only open.
+**The end of the log.** After a power failure or a killed process the log can end with records that no fsync covered. After such a stop no commit in them was acknowledged. Open cuts them off and reports the range in `Opened.PagedRecovery().DiscardedTail` and the metric `store.recovery.paged.tail_discarded`. Damage of durable bytes is something else: acknowledged commits may be lost, so Open refuses the store with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and `*store.LogDamageError`, which names the position, the proof and how far the log had been durable) and writes nothing. The rules and the cases that cannot be told apart are in the format, §14.8. The paged engine has no read-only open.
 
-When a store reports a `DiscardedTail` and the machine did not lose power or crash, treat it as damage: a killed process alone leaves at most one frame, cut by the end of the file. Close the store before it takes new writes and run `check.Verify` (§11): it names the pages that are newer than the log, and new writes hide them.
+When a store reports a `DiscardedTail` and the machine did not lose power or crash, treat it as damage: a disk that lost a sector of the last records gives the same picture, and then **acknowledged commits may be missing**, also when `DiscardedTail.Commits` is 0, because the damaged record itself cannot be read. A killed process alone leaves at most one frame, cut by the end of the file. Close the store before it takes new writes and run `check.Verify` (§11): it names the pages that are newer than the log, and new writes hide them.
 
 `OpenPagedCtx` must not run concurrently with another open of, or a build into, the same directory. `ctx` bounds creation, recovery and the schema load; the engine's goroutines live until Close.
 
@@ -267,7 +267,7 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 
 ## 8. Close
 
-`DB.CloseCtx` runs format §15.8: refuse new work; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher and the prefetcher; let purge finish, for at most 1 s and within `ctx` (what it leaves is purged after the next open); stop purge and the rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
+`DB.CloseCtx` runs format §15.8: refuse new work; cancel a running backup and wait for its end, bounded like the next step; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher and the prefetcher; let purge finish, for at most 1 s and within `ctx` (what it leaves is purged after the next open); stop purge and the rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
 
 **When the wait ends first.** `CloseCtx` returns an error wrapping `paged.ErrTransactionsRemain` and `ctx`'s error, and the store is closed all the same. The host may keep running: a reader, a writer, a cursor or an index build that is still at work ends with an error that matches `lpg.ErrClosed`, never with data of another page and never with a fault. A commit that returned nil before is durable. A wait that only a transaction still open could end (an index build, a write that waits for admission) ends with the same error. End such a transaction or view as usual; its `Commit` fails, and the next open rolls it back.
 
@@ -333,7 +333,7 @@ func backup(ctx context.Context, o *store.Opened[string, float64], dir string) (
 }
 ```
 
-The directory must be absent or empty. The backup is a store: every commit acknowledged before the call is in it, and those up to `info.End` in the log. Readers and writers do not wait. The backup reads every data file once and keeps the WAL written meanwhile from being removed: at 500 MB/s, 100 GB take 200 s, and 50 MB/s of WAL then hold 10 GB. `BackupOptions.MaxHeldBytes` limits that (default: the size of the data files, at least 1 GiB); above it the backup fails with `store.ErrBackupWALLimit`, so a slow destination cannot fill the disk of the store. `BackupOptions.BytesPerSec` limits the reading. A failed or cancelled backup removes what it created. `Close` cancels a running backup.
+The directory must be absent or empty, with a parent that exists, and outside the store. The backup is a store: every commit acknowledged before the call is in it, and those up to `info.End` in the log. Readers and writers do not wait. The backup reads every data file once and keeps the WAL written meanwhile from being removed: at 500 MB/s, 100 GB take 200 s, and 50 MB/s of WAL then hold 10 GB. `BackupOptions.MaxHeldBytes` limits that (default: the size of the data files, at least 1 GiB); above it the backup fails with `store.ErrBackupWALLimit`, so a slow destination cannot fill the disk of the store. `BackupOptions.BytesPerSec` limits the reading. A failed or cancelled backup removes what it created and nothing else. `Close` cancels a running backup and waits for it within its own limit.
 
 A backup opened where it was written changes. Copy it into an empty directory and open the copy; its first open reads every page, which also checks the medium.
 
@@ -430,9 +430,9 @@ Compare the figures with those of the store at the time of the backup.
 
 `check.Verify(ctx, dir, check.VerifyOptions{})` of the package `store/check`, or `gograph-check verify DIR`, reads the whole closed store and reports what is damaged, by file, page and rule. It writes nothing. `CrossReferences` (`-cross`) also checks the content against itself; after a crash, open and close the store before that.
 
-A store that Open refuses with `*store.LogDamageError` has lost or damaged records of its log. The way back is a backup. Without one, `check.Repair(ctx, src, dst, check.RepairOptions{CutLog: true})`, or `gograph-check cut-log DIR NEW-DIR`, writes a copy whose log ends where its intact part ends, and lists every commit that is lost with it. It refuses, with `check.ErrNotRepairable`, damage before the last checkpoint and stores whose pages hold changes from after the cut. It never changes the damaged store, and Open never runs it.
+A store that Open refuses with `*store.LogDamageError` has lost or damaged records of its log. The way back is a backup. Without one, `check.Repair(ctx, src, dst, check.RepairOptions{CutLog: true})`, or `gograph-check cut-log DIR NEW-DIR`, writes a copy whose log ends where its intact part ends, and lists the commits that are lost with it. The record at the cut is damaged, so nobody can say what it was: **a repaired store may always lack an acknowledged commit**, and the report says so. It refuses, with `check.ErrNotRepairable`, damage before the last checkpoint and stores whose pages hold changes from after the cut. It never changes the damaged store, and Open never runs it.
 
-`gograph-check` exits with 0 for a sound store, 1 for a damaged one, and 2 when it could not run. Neither finds a page whose last write the device silently lost while the version before it is intact; a file system with checksums (ZFS, Btrfs) does.
+`gograph-check` exits with 0 for a sound store, 1 for a damaged one, 2 when it could not run, also because a build with another format wrote the store (`store.ErrFormat`), and 3 when `cut-log` wrote a sound copy that lacks records. Neither finds a page whose last write the device silently lost while the version before it is intact; a file system with checksums (ZFS, Btrfs) does.
 
 ## 12. Detecting a stopped store
 
@@ -508,4 +508,4 @@ To recover, close the store and open it again. `Close` returns the cause; that i
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `76cdae1a`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `a53279d9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

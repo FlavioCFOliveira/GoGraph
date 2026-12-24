@@ -406,7 +406,9 @@ func (c *Components) endOfRecoveryCheckpoint(ctx context.Context, copied bool) e
 func (c *Components) readControl(o *Options) (ctl wal.Control, lock *wal.DirLock, err error) {
 	if o.WALFS == nil && !o.NoSync {
 		// Looked at first, so that nothing is created where there is no store.
-		if _, ok, err := wal.ReadControl(c.WALPath); err == nil && !ok {
+		if _, ok, err := wal.ReadControl(c.WALPath); err != nil {
+			return ctl, nil, fmt.Errorf("paged: read WAL control file: %w", err)
+		} else if !ok {
 			return ctl, nil, fmt.Errorf("%w: %s", ErrNotCommitted, c.Dir)
 		}
 		if lock, err = wal.LockDir(c.WALPath); err != nil {
@@ -1235,8 +1237,8 @@ func (c *Components) Closing() bool { return c.closing.Load() }
 // has had time for the most of it.
 const closeDrainTime = time.Second
 
-// Close shuts the store down in the order of format §15.8: refuse new work;
-// wait, bounded by ctx — or by [DefaultCloseQuiesceWait] when ctx has no
+// Close shuts the store down in the order of format §15.8: refuse new work; stop a
+// running backup; wait, bounded by ctx — or by [DefaultCloseQuiesceWait] when ctx has no
 // deadline — until no reader or writer remains registered; stop the
 // metrics publisher and the prefetcher; let purge finish, for at most
 // [closeDrainTime]; stop purge and the rollback pool (pending
@@ -1256,7 +1258,6 @@ func (c *Components) Close(ctx context.Context) error {
 // doClose is the body of [Components.Close].
 func (c *Components) doClose(ctx context.Context) error {
 	c.closing.Store(true)
-	c.backup.stop()
 	var errs []error
 	qctx := ctx
 	if _, ok := ctx.Deadline(); !ok {
@@ -1267,6 +1268,9 @@ func (c *Components) doClose(ctx context.Context) error {
 		}
 		qctx, cancel = context.WithTimeout(ctx, wait)
 		defer cancel()
+	}
+	if err := c.backup.stop(qctx); err != nil {
+		errs = append(errs, err)
 	}
 	if err := c.awaitQuiescent(qctx); err != nil {
 		errs = append(errs, err)

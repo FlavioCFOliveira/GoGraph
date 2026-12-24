@@ -74,7 +74,7 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Code"
 |---|---|---|---|
 | `PageSize` | **16 384 B (16 KiB)**, compile-time | `pagefile.PageSize` | 3387 DECISION 4267 (D15b); [c4275] |
 | `PageHeaderBytes` | 32 | `pagefile.PageHeaderBytes` | 3394 [c4276] |
-| `FormatMajor` / `FormatMinor` | 2 / 4: development revision 4 of 2.0; Open requires equality (§5.1) | `pagefile.FormatMajor`, `FormatMinor` | rmp #3996 |
+| `FormatMajor` / `FormatMinor` | 2 / 5: development revision 5 of 2.0; Open requires equality (§5.1) | `pagefile.FormatMajor`, `FormatMinor` | rmp #3996 |
 | `PageFormatVersion` (header byte) | 1 | `pagefile.PageFormatVersion` | 3394 |
 | `WALFrameVersion` | 6 | `wal.PagedVersion` | rmp #3996 |
 | WAL frame header | 48 | `wal.PagedHeaderSize` | rmp #3996 |
@@ -918,7 +918,7 @@ Frame = a 48 B header, then exactly one record (§14.2). Every size that include
 |---|---|---|---|---|
 | 0 | 4 | [4]u8 | `magic` | `GGWA` |
 | 4 | 2 | u16 | `version` | 6 |
-| 6 | 2 | u16 | `flags` | 0; any other value is a format error |
+| 6 | 2 | u16 | `mask` | pattern that the payload is XORed with; see below |
 | 8 | 4 | u32 | `length` | payload bytes, at most 2^30 |
 | 12 | 4 | u32 | `prevLen` | distance to the previous frame; 0 for the first frame of the store |
 | 16 | 8 | u64 | `pos` | logical position of the frame |
@@ -928,6 +928,8 @@ Frame = a 48 B header, then exactly one record (§14.2). Every size that include
 | 44 | 4 | u32 | `headerCRC` | CRC32C of bytes [0, 44) |
 
 **Size, measured** (WAL bytes per commit, exact counts, one commit after the other): a new node with a relationship 2 621.5 → 2 743.9 (+4.7 %, 10.2 frames), one property 781.9 → 831.1 (+6.3 %, 4.1 frames). With the initialised record pages of §5.4 a new node with a relationship needs 2 574.6 bytes, less than before both changes, because the first write of a page logs no image. The header adds 12 bytes per frame; writes, fsyncs and allocations per commit are unchanged.
+
+**Mask** [rmp #3996]. The payload in the file is the record XORed with the two bytes of `mask`, the byte at even offsets with the low one. `payloadCRC` is that of the record itself. The writer takes the first pattern of the sequence `i · 0x9E37 mod 2^16` (i = 0, 1, …) under which the last byte of the payload, its first 464 bytes together (or all of a shorter one), and any 512 bytes that follow each other have at least two set bits. So **every sector that a frame touches holds at least two set bits of that frame**, wherever the frame lies, and one flipped bit never leaves a sector of zeros; the writer cannot know that place when it fills the header, because the segment is chosen later. A payload that is right as it is keeps `mask` = 0. A COMMIT without count deltas ends in zeros, and page images often have a sector of zeros. The rules of §14.8 rest on this property. An empty payload is refused. A payload under 16 MiB always has a pattern.
 
 A field is believed only after `headerCRC` matches. `durablePos` is loaded once, without a lock, from the value that the writer publishes after an fsync returned; the statement stays true for ever.
 
@@ -1044,7 +1046,7 @@ WAL credits are taken before the data X latch (3390 C8) **per record shape**, no
 
 W2 looks for the magic at every byte. The position test makes the image of a log inside a user value harmless.
 
-The frame at V is **unwritten in part** when it leaves the file, or when a sector that it touches holds only zeros from V, or from the start of the sector, to its end. When its header does not verify, only the sectors of the 48 header bytes count.
+The frame at V is **unwritten in part** when it leaves the file, or when a sector that it touches holds only zeros from V, or from the start of the sector, to its end. A frame that was written has no such sector (§14.1, mask). When its header does not verify, only the sectors of the 48 header bytes count.
 
 | Rule, in this order | State at V | Open |
 |---|---|---|
@@ -1058,13 +1060,12 @@ Every rule is applied before anything is removed or cut. A log that ends at or b
 
 **A power failure or a killed process never gives C2 or C5.** Everything up to the end E of the last completed fsync is intact, so V ≥ E, and every witness names a position ≤ E. The frame at V was then never durable. If no sector of it were missing it would be valid, by the writer rule.
 
-**What stays undecidable.** Only media damage of the last seconds before a stop can give these cases, and only until the next checkpoint:
+**What stays undecidable.** Only media damage of the last seconds before a stop can give these cases, and only until the next checkpoint. **The commit concerned may have been acknowledged.** After a power failure or the death of a process neither can occur, and no commit in a discarded range was acknowledged:
 
 | Id | Case | Open |
 |---|---|---|
-| U1 | a zeroed sector in a commit of the last one or two fsync rounds | C3: opens and reports the range |
+| U1 | damage that leaves only zeros in a sector, or in the part of it that belongs to the last frames, of the last one or two fsync rounds: a sector that the medium gives back as zeros, two or more flipped bits, or a file that ends inside the frame | C3: opens and reports the range; the frame at its start counts in neither `Frames` nor `Commits`, because it cannot be read |
 | U2 | after the last checkpoint, the log is cut exactly between two frames, or its last segment is deleted | C1: opens |
-| U3 | a damaged frame whose real content has a sector of zeros | C3 |
 
 `check.Verify` names the pages that are newer than a log which U2 has shortened, as long as no new write has passed their LSN. `check.Repair` with `CutLog` ends a log with proven damage (C2, C5) at V, in a copy, when `durableFloor` ≤ V, no stamp has a `redoPos` above V and no page an LSN above V; it reports the commits it drops.
 
@@ -1130,7 +1131,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 8a. [rmp #3752] A schema definition found POPULATING at Open belongs to a CREATE never acknowledged: `CreateIndex` and `CreateConstraint` acknowledge only once the definition is ONLINE, and drop it on failure. After the background services start (step 8), and before Open returns, one write transaction drops every such definition. It waits, bounded by Open's context, for any loser that holds a definition's newest version to finish its rollback (a schema head owned by an ABORTING transaction is a wait, not a refusal). Open's duration then includes that loser's rollback. No statement of this Open lists such a definition. If that transaction does not commit, Open fails and the definitions stay POPULATING for the next Open. If it commits but reports an error, Open fails and the definitions are already dropped. A definition committed POPULATING through `Tx.CreateSchema` or `Tx.SetSchemaState` and not made ONLINE in the same open is treated the same way (user decision, sprint 384).
 
 ### 15.8 Close (3390 C12, C15; 3392 R6)
-Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregistered() == 0` → stop prefetch → let purge finish, for at most 1 s [rmp #3998] → stop purge and the rollback pool (pending rollbacks stop at a CLR boundary and stay in the ATT) → return unused id extents → final checkpoint → stop writers and evictor → retire the frames nobody holds and release their memory → data files and WAL close. The arena is unmapped by the garbage collector once nothing refers to it [rmp #4010].
+Refuse new work → cancel a running backup and wait (ctx) for its end [rmp #3997] → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregistered() == 0` → stop prefetch → let purge finish, for at most 1 s [rmp #3998] → stop purge and the rollback pool (pending rollbacks stop at a CLR boundary and stay in the ATT) → return unused id extents → final checkpoint → stop writers and evictor → retire the frames nobody holds and release their memory → data files and WAL close. The arena is unmapped by the garbage collector once nothing refers to it [rmp #4010].
 
 ### 15.9 Count exactness at a snapshot (open item 2) [c4297]
 * RAM keeps, per counter, the deltas of committed transactions with commit ts > horizon, ordered by commit ts, folded or not.

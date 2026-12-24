@@ -20,8 +20,9 @@ import (
 // frame of the same segment (W2), a later segment (W3), or a checkpoint stamp of a data
 // file (W4). Without a witness a damaged frame is an unsynced one only when a part of it
 // was never written: the writer ends every write at a frame or at a block of
-// [writeBlock] bytes, so each sector of the file holds all bytes of a frame or none. A
-// frame with all its sectors and a wrong checksum was changed after it was written.
+// [writeBlock] bytes, so each sector of the file holds all bytes of a frame or none, and
+// no sector holds only zeros of a frame (mask.go). A frame with all its sectors and a
+// wrong checksum was changed after it was written.
 
 // The rules of the end of the log.
 const (
@@ -82,7 +83,9 @@ type DiscardedRange struct {
 	// From and To bound it: To is the position the file reached.
 	From, To int64
 	// Frames and Commits count what was still readable in it: whole frames, and those
-	// that hold a COMMIT record. None of them was acknowledged.
+	// that hold a COMMIT record. After a power failure or the death of a process none of
+	// them was acknowledged, nor was the frame at From. A medium that lost a sector of the
+	// last records gives the same picture, and those may have been acknowledged.
 	Frames, Commits int
 }
 
@@ -318,6 +321,8 @@ func (l *Log) countDiscarded(i int, off int64, frames []int64) error {
 type DroppedFrame struct {
 	// Pos is its position, and End that of its end; 0 when it cannot be read.
 	Pos, End int64
+	// AtCut marks the damaged frame at which the intact part ends.
+	AtCut bool
 	// Readable tells that its content is intact. Commit tells that it then holds a
 	// COMMIT record, of transaction TxID with timestamp CommitTS.
 	Readable, Commit bool
@@ -348,6 +353,10 @@ func (l *Log) Damage() (*Damage, error) {
 	}
 	segs := l.list.segs
 	d := &Damage{LogDamageError: e, Segment: segs[l.stopSeg].no, LastSegment: segs[len(segs)-1].no, Offset: l.stopOff}
+	if e.Cause != nil {
+		// Something was written here, and nobody can say what: a COMMIT, perhaps.
+		d.Dropped = append(d.Dropped, DroppedFrame{Pos: e.End, AtCut: true})
+	}
 	for i := l.stopSeg; i < len(segs); i++ {
 		off, pos := l.stopOff, e.End
 		t := tailScan{zeros: true}

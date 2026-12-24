@@ -66,8 +66,11 @@ func (c *checker) redoTail(recs []tailRecord) error {
 			}
 		}
 	}
-	for key := range r.pages {
+	seed := c.seed()
+	for key, p := range r.pages {
 		k := key.k
+		// The write-back seals a page; the log holds the changes only.
+		pagefile.SetCRC(p, key.pg, k, seed)
 		if key.pg < c.pages[k] {
 			continue
 		}

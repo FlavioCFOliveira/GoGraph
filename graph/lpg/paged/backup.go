@@ -5,12 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -26,8 +25,9 @@ var (
 	// ErrBackupWALLimit reports a backup that would have held more log than
 	// BackupOptions.MaxHeldBytes: the destination is too slow for the write rate.
 	ErrBackupWALLimit = errors.New("paged: the backup holds too much of the write-ahead log")
-	// ErrBackupTarget reports a destination that is not absent or an empty directory.
-	ErrBackupTarget = errors.New("paged: the backup directory is not empty")
+	// ErrBackupTarget reports a destination that is not absent or an empty directory, or
+	// that lies inside the store.
+	ErrBackupTarget = claimdir.ErrTarget
 )
 
 // MinBackupHeldBytes is the least that BackupOptions.MaxHeldBytes selects by default.
@@ -91,23 +91,32 @@ func (b *backupSlot) begin(ctx context.Context) (context.Context, func(), error)
 	}, nil
 }
 
-// stop refuses later backups, cancels a running one and waits until it has ended.
-func (b *backupSlot) stop() {
+// stop refuses later backups, cancels a running one and waits until it has ended or ctx
+// has. A backup that is then still inside one read, write or fsync finds the store closed,
+// and removes its copy when that returns.
+func (b *backupSlot) stop(ctx context.Context) error {
 	b.mu.Lock()
 	b.closed = true
 	cancel, done := b.cancel, b.done
 	b.mu.Unlock()
-	if cancel != nil {
-		cancel(ErrClosed)
-		<-done
+	if cancel == nil {
+		return nil
+	}
+	cancel(ErrClosed)
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("paged: a backup has not ended: %w", ctx.Err())
 	}
 }
 
-// Backup writes a copy of the store into dir, which must be absent or empty, while the
-// store is in use. Writers never wait for it. The copy is a store of its own; see
-// BackupInfo for what it holds. On an error, a cancelled ctx or Close, everything that was
-// created is removed; what cannot be removed has no control file, so no open takes it for
-// a store.
+// Backup writes a copy of the store into dir, which must be absent or empty and outside the
+// store, and whose parent must exist, while the store is in use.
+// Writers never wait for it. The copy is a store of its own; see BackupInfo for what it
+// holds. On an error, a cancelled ctx or Close, what the backup created is removed, and
+// nothing else; what cannot be removed has no control file, so no open takes it for a
+// store.
 //
 // It is safe for concurrent use; a second backup fails with ErrBackupInProgress.
 func (c *Components) Backup(ctx context.Context, dir string, o BackupOptions) (info BackupInfo, err error) {
@@ -122,20 +131,17 @@ func (c *Components) Backup(ctx context.Context, dir string, o BackupOptions) (i
 	if err == nil {
 		return info, nil
 	}
-	if cause := context.Cause(bctx); cause != nil && errors.Is(err, bctx.Err()) {
-		err = cause // ErrClosed, when Close cancelled it
+	if cause := context.Cause(bctx); errors.Is(cause, ErrClosed) && errors.Is(err, bctx.Err()) {
+		err = fmt.Errorf("%w: %w", ErrClosed, err) // Close cancelled it
 	}
 	metrics.IncCounter("store.backup.errors", 1)
-	return BackupInfo{}, errors.Join(fmt.Errorf("paged: backup to %s: %w", dir, err), b.discard())
+	return BackupInfo{}, fmt.Errorf("paged: backup to %s: %w", dir, err)
 }
 
 // backupRun is the state of one backup.
 type backupRun struct {
 	c        *Components
 	dir, wal string
-	lock     *wal.DirLock
-	made     bool // the directory was created
-	touched  bool // files may have been created in it
 	start    time.Time
 	rate     int64
 	held     int64
@@ -155,10 +161,16 @@ func (b *backupRun) run(ctx context.Context) (info BackupInfo, err error) {
 		}
 		b.held = max(size, MinBackupHeldBytes)
 	}
-	if err := b.prepare(); err != nil {
+	target, err := claimdir.Claim(c.Files.FS(), b.dir, WALFileName, c.Dir, c.walLog == nil)
+	if err != nil {
 		return info, err
 	}
-	defer b.lock.Unlock()
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, target.Discard())
+		}
+		target.Release()
+	}()
 
 	// The bounds come before the checkpoint: the record that initialised a page below one
 	// then lies below its redo point, and the checkpoint has written the page.
@@ -182,7 +194,6 @@ func (b *backupRun) run(ctx context.Context) (info BackupInfo, err error) {
 		return info, err
 	}
 	opts.Seq, opts.Lineage, opts.RedoPos = ctl.CheckpointSeq, lineage, ctl.CheckpointRedoPos
-	b.touched = true
 	if _, err := c.Files.CopyTo(ctx, b.dir, opts); err != nil {
 		return info, err
 	}
@@ -200,47 +211,6 @@ func (b *backupRun) run(ctx context.Context) (info BackupInfo, err error) {
 		StoreID: ctl.StoreID, Lineage: lineage, CheckpointSeq: ctl.CheckpointSeq,
 		RedoPos: ctl.CheckpointRedoPos, End: uint64(end), MaxCommitTS: maxTS, Bytes: b.bytes,
 	}, nil
-}
-
-// prepare creates the destination, or checks that it is empty, and locks it.
-func (b *backupRun) prepare() error {
-	fsys := b.c.Files.FS()
-	dirs, ok := fsys.(pagefile.DirFS)
-	if !ok {
-		return fmt.Errorf("the file system of the store cannot list a directory (pagefile.DirFS)")
-	}
-	names, err := dirs.ReadDir(b.dir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if err := fsys.MkdirAll(b.dir); err != nil {
-			return err
-		}
-		b.made = true
-		if err := fsys.SyncDir(filepath.Dir(filepath.Clean(b.dir))); err != nil {
-			return err
-		}
-	case err != nil:
-		return err
-	case len(names) > 0:
-		return ErrBackupTarget
-	}
-	if b.c.walLog != nil {
-		return nil // an injected file system has no locks
-	}
-	if b.lock, err = wal.LockDir(b.wal); err != nil {
-		return err
-	}
-	b.touched = true
-	// Only now does nobody else change the directory.
-	names, err = dirs.ReadDir(b.dir)
-	if err == nil && slices.ContainsFunc(names, func(n string) bool { return n != filepath.Base(wal.LockPath(b.wal)) }) {
-		err = ErrBackupTarget
-		b.touched = false // not ours
-	}
-	if err != nil {
-		b.lock.Unlock()
-	}
-	return err
 }
 
 // wait keeps the backup below its rate, and stops it when it holds too much log.
@@ -278,32 +248,6 @@ func (b *backupRun) repair(ctx context.Context, k pagefile.FileKind, pageNo uint
 		binary.LittleEndian.PutUint64(dst[8*i:], w)
 	}
 	metrics.IncCounter("store.backup.pages_from_cache", 1)
-	return nil
-}
-
-// discard removes what a failed backup created.
-func (b *backupRun) discard() error {
-	if !b.touched && !b.made {
-		return nil
-	}
-	fsys := b.c.Files.FS()
-	dirs, ok := fsys.(pagefile.DirFS)
-	if !ok {
-		return nil
-	}
-	var errs []error
-	if b.touched {
-		// The control file first: without it nothing is left that looks like a store.
-		for _, p := range []string{wal.ControlPath(b.wal), wal.ControlPath(b.wal) + ".tmp", wal.SegmentDir(b.wal), wal.LockPath(b.wal), filepath.Join(b.dir, pagefile.PagesDir)} {
-			errs = append(errs, dirs.RemoveAll(p))
-		}
-	}
-	if b.made {
-		errs = append(errs, dirs.RemoveAll(b.dir))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("paged: remove the unfinished backup: %w", err)
-	}
 	return nil
 }
 

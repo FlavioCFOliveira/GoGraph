@@ -16,8 +16,8 @@
 //
 // No process may have the store open.
 //
-// Exit status: 0 the store is sound, or was repaired; 1 it is damaged; 2 the command could
-// not run.
+// Exit status: 0 the store is sound; 1 it is damaged; 2 the command could not run; 3 the
+// copy is repaired and sound, and lacks records that may have been acknowledged commits.
 package main
 
 import (
@@ -38,6 +38,7 @@ const (
 	exitSound   = 0
 	exitDamaged = 1
 	exitFailed  = 2
+	exitLoss    = 3
 )
 
 func main() {
@@ -74,7 +75,7 @@ func run(ctx context.Context, args []string, out, errw io.Writer) int {
 		if err != nil {
 			return fail(err)
 		}
-		return printReport(out, errw, rep)
+		return printReport(out, errw, rep, "the store is sound")
 	case "cut-log":
 		if err := fs.Parse(args[1:]); err != nil {
 			return exitFailed
@@ -93,13 +94,18 @@ func run(ctx context.Context, args []string, out, errw io.Writer) int {
 		if _, err := fmt.Fprint(out, rep); err != nil {
 			return fail(err)
 		}
-		return printReport(out, errw, rep.Verify)
+		code := printReport(out, errw, rep.Verify, "the copy is sound, WITHOUT THE RECORDS NAMED ABOVE")
+		if code == exitSound {
+			code = exitLoss
+		}
+		return code
 	}
 	return fail(errors.New(usage))
 }
 
-// printReport writes rep and returns the exit status for it.
-func printReport(out, errw io.Writer, rep *check.VerifyReport) int {
+// printReport writes rep and returns the exit status for it. sound is what it says about a
+// store without findings.
+func printReport(out, errw io.Writer, rep *check.VerifyReport, sound string) int {
 	for _, f := range rep.Findings {
 		note := ""
 		if f.Harmless {
@@ -110,7 +116,7 @@ func printReport(out, errw io.Writer, rep *check.VerifyReport) int {
 			return exitFailed
 		}
 	}
-	code, state := exitSound, "the store is sound"
+	code, state := exitSound, sound
 	if !rep.OK() {
 		code, state = exitDamaged, "THE STORE IS DAMAGED"
 	}

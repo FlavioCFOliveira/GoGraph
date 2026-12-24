@@ -17,7 +17,7 @@ const (
 	// FormatMinor counts the development revisions of format 2.0, and Open
 	// requires equality. The release sets it to 0; from then on a minor version
 	// is information only (§5.1).
-	FormatMinor = 4
+	FormatMinor = 5
 	// ChecksumCRC32C is the checksumAlgo code of CRC32C, the only one defined
 	// (§5.1). It covers pages, checkpoint stamps and the WAL.
 	ChecksumCRC32C = 0

@@ -507,6 +507,10 @@ deprecated before.
   `store.ErrCorruption`. A page of another store is recognised by its checksum (rmp #3996).
 - A copy of a store that was open, whose WAL was copied before its pages, is refused. It opened, and showed
   parts of transactions (rmp #3996).
+- `check.Verify`, `check.Repair` and `gograph-check` return `store.ErrFormat` (exit status 2) for a store that a build
+  with another format wrote, instead of calling it damaged (rmp #3997).
+- `Close` keeps to the limit of its context while a checkpoint of the background is paced or a backup runs, and
+  a checkpoint that somebody waits for stops pacing (rmp #3997).
 - A power failure no longer makes a store unopenable. The disk may keep a later part of an unsynced write and
   lose an earlier one; the open took this for damage of the log and refused the store, although no
   acknowledged commit was missing. In the other direction, an open no longer takes a damaged last record,

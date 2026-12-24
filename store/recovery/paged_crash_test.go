@@ -274,22 +274,10 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 				cutWAL(t, dir, recs, next.end)
 				flipWALByte(t, dir, recs, next.pos+tc.off)
 				before := snapshotFiles(t, dir)
-				looksUnwritten := hasZeroSector(t, dir, next.pos, next.end)
 				o, err := openPagedStore(t.Context(), dir, pagedOpts(0))
 				if err == nil {
-					defer func() { _ = o.CloseCtx(context.Background()) }()
-					// Legal in one case only (§14.8, U3): the content of the frame has a
-					// sector of zeros, which looks like one that was never written, and
-					// its header still says where the frame ends. The open reports what
-					// it leaves out.
-					if tc.off < wal.PagedHeaderSize || !looksUnwritten {
-						t.Fatal("a store whose final frame is corrupt opened")
-					}
-					if d := o.PagedRecovery().DiscardedTail; d == nil || uint64(d.From) != next.pos || uint64(d.To) != next.end {
-						t.Fatalf("the open reports the discarded range %+v, want [%d, %d)", d, next.pos, next.end)
-					}
-					checkState(t, o, want)
-					return
+					_ = o.CloseCtx(context.Background())
+					t.Fatal("a store whose final frame is corrupt opened")
 				}
 				var damage *store.LogDamageError
 				if !errors.Is(err, store.ErrUncleanRecovery) || !errors.Is(err, pagefile.ErrCorrupt) || !errors.As(err, &damage) {
@@ -304,27 +292,6 @@ func TestPagedRecovery_TornAndCorruptTail(t *testing.T) {
 			})
 		}
 	}
-}
-
-// hasZeroSector reports whether a 512-byte sector of the file holds only zeros of the
-// frame at [pos, end).
-func hasZeroSector(t *testing.T, dir string, pos, end uint64) bool {
-	t.Helper()
-	segs := segmentsOf(t, dir)
-	sg := segs[segmentAt(t, segs, pos)]
-	b, err := os.ReadFile(sg.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	from, to := segHeaderBytes+pos-sg.first, segHeaderBytes+end-sg.first
-	for from < to {
-		next := min(to, from/512*512+512)
-		if len(bytes.Trim(b[from:next], "\x00")) == 0 {
-			return true
-		}
-		from = next
-	}
-	return false
 }
 
 // snapshotFiles returns the content of every file under dir.
@@ -865,10 +832,17 @@ func resealFrame(t *testing.T, dir string, pos uint64, edit func(payload []byte)
 	if _, err := f.ReadAt(payload, off+wal.PagedHeaderSize); err != nil {
 		t.Fatal(err)
 	}
+	mask := func() { // XOR with the pattern of the header (storage format §14.1)
+		for i := range payload {
+			payload[i] ^= hdr[6+i%2]
+		}
+	}
+	mask()
 	edit(payload[:n:n])
 	castagnoli := crc32.MakeTable(crc32.Castagnoli)
 	binary.LittleEndian.PutUint32(hdr[40:44], crc32.Checksum(payload, castagnoli))
 	binary.LittleEndian.PutUint32(hdr[44:48], crc32.Checksum(hdr[:44], castagnoli))
+	mask()
 	if _, err := f.WriteAt(payload, off+wal.PagedHeaderSize); err != nil {
 		t.Fatal(err)
 	}

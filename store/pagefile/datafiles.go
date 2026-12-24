@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -241,6 +242,7 @@ type OpenOptions struct {
 // must not run concurrently with any other use of the files.
 type DataFiles struct {
 	dir     string
+	mu      sync.RWMutex // guards files, which Close empties
 	files   [FileKindUndo + 1]File
 	header  FileHeader
 	mode    IOMode
@@ -344,6 +346,8 @@ func (d *DataFiles) File(k FileKind) File {
 	if !k.Valid() {
 		return nil
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.files[k]
 }
 
@@ -377,6 +381,8 @@ func (d *DataFiles) CreatedUnixNano() int64 { return d.header.CreatedUnixNano }
 // fsyncs the files first (§15.8).
 func (d *DataFiles) Close() error {
 	var errs []error
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for k := range d.files {
 		f := d.files[k]
 		if f == nil {

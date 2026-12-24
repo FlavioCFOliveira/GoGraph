@@ -53,7 +53,7 @@ func (d *DataFiles) CopyTo(ctx context.Context, storeDir string, o *CopyOptions)
 func (d *DataFiles) copyFile(ctx context.Context, k FileKind, path string, o *CopyOptions) (read int64, err error) {
 	src := d.File(k)
 	if src == nil {
-		return 0, fmt.Errorf("pagefile: copy %s: %w", k, errInvalidFileKind)
+		return 0, fmt.Errorf("pagefile: copy %s: %w", k, os.ErrClosed)
 	}
 	fi, err := src.Stat()
 	if err != nil {
@@ -132,16 +132,15 @@ func (d *DataFiles) copyFile(ctx context.Context, k FileKind, path string, o *Co
 func (d *DataFiles) Size() (int64, error) {
 	total := int64(0)
 	for _, k := range FileKinds() {
-		fi, err := d.files[k].Stat()
+		f := d.File(k)
+		if f == nil {
+			return 0, fmt.Errorf("pagefile: size of %s: %w", k, os.ErrClosed)
+		}
+		fi, err := f.Stat()
 		if err != nil {
 			return 0, fmt.Errorf("pagefile: size of %s: %w: %w", k, ErrIOFailure, err)
 		}
 		total += fi.Size()
 	}
 	return total, nil
-}
-
-// RemoveCopy removes the files that [DataFiles.CopyTo] made in storeDir.
-func (d *DataFiles) RemoveCopy(storeDir string) error {
-	return removeDataDir(d.fsys, filepath.Join(storeDir, PagesDir))
 }

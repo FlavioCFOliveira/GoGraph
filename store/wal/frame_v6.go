@@ -18,7 +18,7 @@ import (
 // (tail.go).
 const (
 	f6Version    = 4
-	f6Flags      = 6
+	f6Mask       = 6
 	f6Length     = 8
 	f6PrevLen    = 12
 	f6Pos        = 16
@@ -35,6 +35,7 @@ var ErrHeaderCRC = errors.New("wal: frame header crc32c mismatch")
 type frameHeader struct {
 	pos, storeID, durablePos    uint64
 	length, prevLen, payloadCRC uint32
+	mask                        uint16 // see mask.go
 }
 
 // putPagedHeader writes the header h into dst, of [PagedHeaderSize] bytes. dst escapes:
@@ -44,7 +45,7 @@ func putPagedHeader(dst []byte, h *frameHeader) {
 	copy(dst, Magic[:])
 	le := binary.LittleEndian
 	le.PutUint16(dst[f6Version:], PagedVersion)
-	le.PutUint16(dst[f6Flags:], 0)
+	le.PutUint16(dst[f6Mask:], h.mask)
 	le.PutUint32(dst[f6Length:], h.length)
 	le.PutUint32(dst[f6PrevLen:], h.prevLen)
 	le.PutUint64(dst[f6Pos:], h.pos)
@@ -55,8 +56,8 @@ func putPagedHeader(dst []byte, h *frameHeader) {
 }
 
 // parsePagedHeader decodes and checks the header in b, of [PagedHeaderSize] bytes. An
-// intact header with a version or a flag this build does not know is a format error: it
-// is never the end of the log.
+// intact header with a version this build does not know is a format error: it is never
+// the end of the log.
 func parsePagedHeader(b []byte) (frameHeader, error) {
 	b = b[:PagedHeaderSize]
 	if [4]byte(b[:4]) != Magic {
@@ -66,12 +67,13 @@ func parsePagedHeader(b []byte) (frameHeader, error) {
 	if le.Uint32(b[f6HeaderCRC:]) != crc32.Checksum(b[:f6HeaderCRC], castagnoli) {
 		return frameHeader{}, ErrHeaderCRC
 	}
-	if v, flags := le.Uint16(b[f6Version:]), le.Uint16(b[f6Flags:]); v != PagedVersion || flags != 0 {
-		return frameHeader{}, fmt.Errorf("%w: WAL frame of version %d with flags %#x, this build reads version %d without flags", pagefile.ErrFormat, v, flags, PagedVersion)
+	if v := le.Uint16(b[f6Version:]); v != PagedVersion {
+		return frameHeader{}, fmt.Errorf("%w: WAL frame of version %d, this build reads version %d", pagefile.ErrFormat, v, PagedVersion)
 	}
 	h := frameHeader{
 		length: le.Uint32(b[f6Length:]), prevLen: le.Uint32(b[f6PrevLen:]), pos: le.Uint64(b[f6Pos:]),
 		storeID: le.Uint64(b[f6StoreID:]), durablePos: le.Uint64(b[f6DurablePos:]), payloadCRC: le.Uint32(b[f6PayloadCRC:]),
+		mask: le.Uint16(b[f6Mask:]),
 	}
 	if h.length > maxFrameSize {
 		return frameHeader{}, ErrFrameTooLarge
@@ -95,6 +97,7 @@ func decodePagedFrame(r io.Reader) (Frame, error) {
 	if err != nil {
 		return Frame{}, decodeReadErr(err)
 	}
+	maskPayload(payload, h.mask, 0)
 	if crc32.Checksum(payload, castagnoli) != h.payloadCRC {
 		metrics.IncCounter("store.wal.Decode.errors", 1)
 		return Frame{}, ErrCRCMismatch

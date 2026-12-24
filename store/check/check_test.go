@@ -150,13 +150,7 @@ func TestCutLog(t *testing.T) {
 		before := tree3996(t, dir)
 		var damage *store.LogDamageError
 		if _, err := store.OpenPaged(dir, mixedOptions(), verifyOpts()); !errors.As(err, &damage) {
-			// A page image can hold a sector of zeros, which looks unwritten (U3).
-			t.Logf("frame %d: open = %v", i, err)
-			if err := os.RemoveAll(dir); err != nil {
-				t.Fatal(err)
-			}
-			restoreTree(t, before)
-			continue
+			t.Fatalf("frame %d damaged: open = %v, want damage", i, err)
 		}
 		dst := filepath.Join(t.TempDir(), fmt.Sprint("r", n))
 		rep, err := check.Repair(t.Context(), dir, dst, check.RepairOptions{CutLog: true})
@@ -164,6 +158,9 @@ func TestCutLog(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireSame3996(t, before, tree3996(t, dir))
+		if rep.DamagedAt != int64(recs[i].Pos) || rep.UnreadableFrames == 0 || !strings.Contains(rep.String(), "may have been a commit that was acknowledged") {
+			t.Errorf("frame %d damaged: the report does not name it:\n%s", i, rep)
+		}
 		if !rep.Verify.OK() {
 			t.Fatalf("the repaired store: %v", rep.Verify.Findings)
 		}
@@ -210,16 +207,6 @@ func TestCutLog(t *testing.T) {
 		}
 		if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s: the refused repair created something", name)
-		}
-	}
-}
-
-// restoreTree writes the files of tree back.
-func restoreTree(t *testing.T, tree map[string]string) {
-	t.Helper()
-	for f, b := range tree {
-		if err := errors.Join(os.MkdirAll(filepath.Dir(f), 0o700), os.WriteFile(f, []byte(b), 0o600)); err != nil {
-			t.Fatal(err)
 		}
 	}
 }
@@ -347,4 +334,120 @@ func requireSame3996(t *testing.T, before, after map[string]string) {
 
 func mixedOptions() store.Options[string, int64] {
 	return store.Options[string, int64]{Codec: codec.String(), WeightCodec: codec.Int64Weight()}
+}
+
+// TestVerifyOfAKilledStore: a store that was killed before its first checkpoint, so that
+// the log alone holds what changed in the pages, is sound.
+func TestVerifyOfAKilledStore(t *testing.T) {
+	testfw.Begin(t)
+	live, dir := filepath.Join(t.TempDir(), "live"), filepath.Join(t.TempDir(), "s")
+	o := openVerify(t, live)
+	for k := range 5 {
+		putNode(t, o, k)
+	}
+	if err := os.CopyFS(dir, os.DirFS(live)); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{}); err != nil || !rep.OK() {
+		t.Errorf("Verify = %+v, %v; want a sound store", rep, err)
+	}
+}
+
+// TestStoreOfAnotherFormat: a sound store that another build wrote is not damaged. The
+// check and the repair say that they cannot read it.
+func TestStoreOfAnotherFormat(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "s")
+	if err := openVerify(t, dir).CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	revise := func(k pagefile.FileKind) {
+		path := filepath.Join(dir, pagefile.PagesDir, k.String())
+		b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own store
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[38]++ // formatMinor (storage format §5.1)
+		pagefile.SetCRC((*[pagefile.PageSize]byte)(b), 0, k, 0)
+		if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: as above
+			t.Fatal(err)
+		}
+	}
+	revise(pagefile.FileKindRels)
+	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{}); err != nil || rep.OK() {
+		t.Errorf("one file of another format: Verify = %+v, %v; want damage", rep, err)
+	}
+	for _, k := range pagefile.FileKinds() {
+		if k != pagefile.FileKindRels {
+			revise(k)
+		}
+	}
+	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{}); !errors.Is(err, store.ErrFormat) {
+		t.Errorf("Verify = %+v, %v; want ErrFormat", rep, err)
+	}
+	dst := filepath.Join(t.TempDir(), "r")
+	if _, err := check.Repair(t.Context(), dir, dst, check.RepairOptions{CutLog: true}); !errors.Is(err, store.ErrFormat) || errors.Is(err, check.ErrNotRepairable) {
+		t.Errorf("Repair = %v, want ErrFormat and no word of damage", err)
+	}
+}
+
+// endingCtx ends at its n-th look.
+type endingCtx struct {
+	context.Context //nolint:containedctx // it is a context
+	left            int
+}
+
+func (c *endingCtx) Err() error {
+	c.left--
+	if c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestFailedRepairLeavesTheTarget: a repair that stops half-way leaves a target that was
+// there, empty as it was, and never touches one that another process has.
+func TestFailedRepairLeavesTheTarget(t *testing.T) {
+	testfw.Begin(t)
+	dir, _ := killed(t)
+	recs, seg, end := frames(t, dir)
+	b, err := os.ReadFile(seg) //nolint:gosec // G304: the test's own store
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[end-int64(wal.FrameSize(recs[len(recs)-1]))+wal.PagedHeaderSize] ^= 1
+	if err := os.WriteFile(seg, b, 0o600); err != nil { //nolint:gosec // G703: the test's own store
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "r")
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	copying := 0
+	for looks := 64; ; looks += 64 {
+		_, err := check.Repair(&endingCtx{Context: context.Background(), left: looks}, dir, dst, check.RepairOptions{CutLog: true})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if strings.Contains(err.Error(), "into") {
+			copying++
+		}
+		if ents, err := os.ReadDir(dst); err != nil || len(ents) != 0 {
+			t.Fatalf("after %d looks: the target holds %v (%v), want it empty and in place", looks, ents, err)
+		}
+	}
+	if copying == 0 {
+		t.Error("no repair stopped while it copied: the test proves nothing")
+	}
+	for _, dst := range []string{filepath.Join(dir, "r"), dir} {
+		if _, err := check.Repair(t.Context(), dir, dst, check.RepairOptions{CutLog: true}); !errors.Is(err, check.ErrTarget) {
+			t.Errorf("repair into %s = %v, want ErrTarget", dst, err)
+		}
+	}
 }

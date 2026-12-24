@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -38,6 +39,31 @@ func TestExitStatus(t *testing.T) {
 	check(exitFailed, "usage", "mend", dir)
 	check(exitFailed, "usage")
 	check(exitDamaged, "not damaged", "cut-log", dir, filepath.Join(t.TempDir(), "r"))
+	// The last commit of a killed store is damaged: the copy is sound, and the exit status
+	// says that something is missing.
+	hurt := hurtStore(t)
+	check(exitDamaged, "THE STORE IS DAMAGED", "verify", hurt)
+	repaired := filepath.Join(t.TempDir(), "r")
+	check(exitLoss, "may have been a commit that was acknowledged", "cut-log", hurt, repaired)
+	check(exitSound, "the store is sound", "verify", repaired)
+	foreign := filepath.Join(t.TempDir(), "foreign")
+	if err := os.CopyFS(foreign, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range pagefile.FileKinds() {
+		p := filepath.Join(foreign, pagefile.PagesDir, k.String())
+		b, err := os.ReadFile(p) //nolint:gosec // G304: the test's own store
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[38]++ // formatMinor
+		pagefile.SetCRC((*[pagefile.PageSize]byte)(b), 0, k, 0)
+		if err := os.WriteFile(p, b, 0o600); err != nil { //nolint:gosec // G703: as above
+			t.Fatal(err)
+		}
+	}
+	check(exitFailed, "format", "verify", foreign)
+	check(exitFailed, "format", "cut-log", foreign, filepath.Join(t.TempDir(), "r"))
 	path := filepath.Join(dir, pagefile.PagesDir, pagefile.FileKindIndex.String())
 	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own store
 	if err != nil {
@@ -48,4 +74,41 @@ func TestExitStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(exitDamaged, "THE STORE IS DAMAGED", "verify", dir)
+}
+
+// hurtStore returns a store as a killed process leaves it, with one bit of its last log
+// record flipped.
+func hurtStore(t *testing.T) string {
+	t.Helper()
+	ctx := t.Context()
+	live, dir := filepath.Join(t.TempDir(), "live"), filepath.Join(t.TempDir(), "s")
+	o, err := store.OpenPaged(live, store.Options[string, float64]{Codec: codec.String(), WeightCodec: codec.Float64Weight()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Paged().Update(ctx, func(tx *paged.Tx[string, float64]) error {
+		_, _, err := tx.CreateKeyedNode(ctx, "n", nil, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(dir, os.DirFS(live)); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.CloseCtx(ctx); err != nil {
+		t.Fatal(err)
+	}
+	segs, err := filepath.Glob(filepath.Join(dir, "wal.d", "*.wal"))
+	if err != nil || len(segs) == 0 {
+		t.Fatal(segs, err)
+	}
+	b, err := os.ReadFile(segs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-3] ^= 1
+	if err := os.WriteFile(segs[0], b, 0o600); err != nil { //nolint:gosec // G703: the test's own store
+		t.Fatal(err)
+	}
+	return dir
 }

@@ -325,10 +325,10 @@ func TestWitnesses(t *testing.T) {
 	check("changed last frame", b, wal.RuleChanged, int64(frames[15].Pos))
 	// A frame of a newer format is a format error, not the end of the log.
 	b = bytes.Clone(good)
-	resealFrame(b[at(15):], func(h []byte) { h[6] = 1 })
+	resealFrame(b[at(15):], func(h []byte) { h[4]++ })
 	putSegment(t, d, b)
 	if _, _, err := readLog(d); !errors.Is(err, pagefile.ErrFormat) || errors.Is(err, wal.ErrTornFrame) {
-		t.Errorf("a frame with an unknown flag: %v", err)
+		t.Errorf("a frame of an unknown version: %v", err)
 	}
 }
 

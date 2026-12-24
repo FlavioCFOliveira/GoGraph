@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -511,10 +512,15 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 	if err := p.usable(); err != nil {
 		return 0, false, err
 	}
+	mask, ok := maskOf(payload)
+	if !ok || len(payload) == 0 {
+		p.w.count(ctrEncodeErrors)
+		return 0, false, fmt.Errorf("%w: a payload of %d bytes that no frame can hold", ErrRecordInvalid, len(payload))
+	}
 	crc := crc32.Update(0, castagnoli, payload)
 	n := int64(PagedHeaderSize + len(payload))
 	if n > p.directOver {
-		return p.appendDirect(payload, crc, n, check, horizon)
+		return p.appendDirect(payload, crc, mask, n, check, horizon)
 	}
 	var fromC int64
 	if c != nil {
@@ -536,7 +542,7 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		c.n -= fromC
 		p.held.Add(-fromC)
 	}
-	h := p.header(&r, payload, crc)
+	h := p.header(&r, payload, crc, mask)
 	if i := r.ringOff % p.ringCap; i+PagedHeaderSize <= p.ringCap {
 		putPagedHeader(p.ring[i:], &h)
 	} else {
@@ -546,6 +552,12 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		p.copyIn(r.ringOff, b)
 	}
 	p.copyIn(r.ringOff+PagedHeaderSize, payload)
+	if mask != 0 {
+		i := (r.ringOff + PagedHeaderSize) % p.ringCap
+		first := min(int64(len(payload)), p.ringCap-i)
+		maskPayload(p.ring[i:i+first], mask, 0)
+		maskPayload(p.ring[:int64(len(payload))-first], mask, int(first)) // what wrapped around
+	}
 	r.stripe.Add(-1)
 	if p.waiters.Load() > 0 {
 		p.notify()
@@ -556,7 +568,7 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 // appendDirect appends a frame too large for the ring: under writeMu it
 // reserves the frame, writes the completed prefix before it, then the frame
 // itself.
-func (p *pagedLog) appendDirect(payload []byte, crc uint32, n int64, check bool, horizon int64) (int64, bool, error) {
+func (p *pagedLog) appendDirect(payload []byte, crc uint32, mask uint16, n int64, check bool, horizon int64) (int64, bool, error) {
 	p.writeMu.Lock()
 	defer p.unlockWrite()
 	if p.shut {
@@ -574,9 +586,13 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, n int64, check bool,
 	if err := p.writeLocked(r.start); err != nil {
 		return 0, false, err
 	}
-	h := p.header(&r, payload, crc)
+	h := p.header(&r, payload, crc, mask)
 	hdr := make([]byte, PagedHeaderSize)
 	putPagedHeader(hdr, &h)
+	if mask != 0 {
+		payload = bytes.Clone(payload) // it belongs to the caller; rare, for so large a frame
+		maskPayload(payload, mask, 0)
+	}
 	if err := p.writePair(hdr, payload); err != nil {
 		return 0, false, p.poison(err)
 	}
@@ -587,11 +603,11 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, n int64, check bool,
 
 // header returns the header of the frame reserved as r. The durable position in it was
 // reached before the frame can be: it proves, for ever, that the log was durable to there.
-func (p *pagedLog) header(r *reservation, payload []byte, crc uint32) frameHeader {
+func (p *pagedLog) header(r *reservation, payload []byte, crc uint32, mask uint16) frameHeader {
 	//nolint:gosec // G115: bounded by the maxFrameSize check in appendFrame; positions are non-negative
 	return frameHeader{
 		length: uint32(len(payload)), prevLen: r.prevLen, pos: uint64(r.start), storeID: p.w.storeID,
-		durablePos: uint64(p.w.durableAt.Load()), payloadCRC: crc,
+		durablePos: uint64(p.w.durableAt.Load()), payloadCRC: crc, mask: mask,
 	}
 }
 
