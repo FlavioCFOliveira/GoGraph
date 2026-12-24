@@ -38,6 +38,9 @@
 //     rollbacks, while snapshots open and close and another index comes and goes;
 //     at every open snapshot the property and token indexes find what a scan of
 //     the records finds.
+//   - Reads beside builds (TestIndexLife_4035): writers with models of their own nodes
+//     read them by value in and after their transactions, half of which roll back,
+//     while the indexes on those values are created and dropped without pause.
 //   - Dropping an index (TestDropSchemaFreesPages): once purge has run, the
 //     dropped tree's pages are free again, so rebuilding the same index does
 //     not grow index.bin.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -51,7 +52,8 @@ import (
 //  5. Catch-up: a second scan, in bounded id-range transactions, inserts the
 //     entry of every value the newest committed state holds; an entry the
 //     bulk phase already wrote is not written again (PropIndex.Insert finds
-//     it). This covers every write committed after S that step 3 did not
+//     it), and one a transaction in flight wrote is looked at again when that
+//     transaction has ended ([Graph.addEntries]). This covers every write committed after S that step 3 did not
 //     reach; PostgreSQL CREATE INDEX CONCURRENTLY's validation scan is the
 //     prior art (insight only).
 //  6. DDL transaction: the definition becomes ONLINE at commit ts O; once it
@@ -143,13 +145,19 @@ const (
 	// index: an entity costs up to about twice as much there, where it is read
 	// for the recheck and again for its properties.
 	tokenScanFactor = 2
+	// maxAside bounds the entities a build puts aside before it waits for their writers,
+	// give or take one batch: 512 KiB of ids.
+	maxAside = 1 << 16
 	// buildCheckEvery is the scan stride between two ctx checks.
 	buildCheckEvery = 1024
 	// buildAdmissionWait bounds the wait for the build's memory admission.
 	buildAdmissionWait = 5 * time.Second
 	// snapshotWaitFloor and snapshotWaitCeiling bound the back-off of
 	// [Graph.awaitSnapshotsFrom].
-	snapshotWaitFloor   = 50 * time.Microsecond
+	snapshotWaitFloor = 50 * time.Microsecond
+	// asidePauseFloor and asidePauseCeiling bound the pauses of [Graph.settleAside].
+	asidePauseFloor     = time.Millisecond
+	asidePauseCeiling   = 100 * time.Millisecond
 	snapshotWaitCeiling = 10 * time.Millisecond
 )
 
@@ -309,9 +317,7 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 	if err := g.awaitSnapshotsFrom(ctx, ts); err != nil {
 		return err
 	}
-	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-		return tx.buildEntry(ctx, p, v, ent)
-	}); err != nil {
+	if err := g.addEntries(ctx, id, pd, p); err != nil {
 		return err
 	}
 	return g.Update(ctx, func(tx *Tx[N, W]) error {
@@ -616,15 +622,18 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 	return rc.Err()
 }
 
-// eachEntityBatch calls fn, inside bounded write transactions of
-// [Graph.Update], for every entity of pd's kind that carries pd's token and
-// holds pd's property at the transaction's snapshot, up to the id high-water
-// read now (an id allocated later belongs to a transaction that started after
-// the caller's wait, whose own maintenance covers it). A transaction covers
-// buildBatchIDs carriers of the token, or as many ids when it scans every
-// entity. A batch Update re-runs scans again from the same id at its new
-// snapshot.
-func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn func(ctx context.Context, tx *Tx[N, W], id uint64, v value.PropertyValue) error) error {
+// addEntries inserts into p, registered for schema definition id, the entry of every value
+// of pd the newest committed state holds, up to the id high-water read now (an id allocated
+// later belongs to a transaction that maintains p itself): the catch-up of an index and the validation of a UNIQUE
+// constraint. The scan runs in bounded write transactions of [Graph.Update], each over at
+// most buildBatchIDs ids, or carriers of the token, at its own snapshot; a transaction that
+// conflicts runs its range again.
+//
+// An entry that is there because a transaction in flight wrote the same value is not
+// relied on, since the rollback of that transaction removes it (rmp #4035). Its entity is
+// put aside, and read again once every transaction of that time has ended
+// ([Graph.settleAside]).
+func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex) error {
 	hw := g.c.Kernel.NodeIDHighWater()
 	if pd.Entity == index.EntityRel {
 		hw = g.c.RelIDs.HighWater()
@@ -633,23 +642,98 @@ func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn 
 	if err != nil {
 		return err
 	}
+	var aside []uint64
 	for from := uint64(0); from < hw; {
 		var next uint64
-		if err := g.Update(ctx, func(tx *Tx[N, W]) error {
-			visit := func(id uint64, v value.PropertyValue) error { return fn(ctx, tx, id, v) }
+		if err := g.entryBatch(ctx, p, &aside, func(s mvcc.Snapshot, visit entryVisitor) (err error) {
 			if byToken {
-				var err error
-				next, err = g.scanCarriers(ctx, pd, tx.Snapshot(), from, hw, buildBatchIDs, visit)
+				next, err = g.scanCarriers(ctx, pd, s, from, hw, buildBatchIDs, visit)
 				return err
 			}
 			next = min(from+buildBatchIDs, hw)
-			return g.scanEntities(ctx, pd, tx.Snapshot(), from, next, visit)
+			return g.scanEntities(ctx, pd, s, from, next, visit)
 		}); err != nil {
 			return err
 		}
 		from = next
+		if len(aside) >= maxAside {
+			if aside, err = g.settleAside(ctx, id, pd, p, aside); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	_, err = g.settleAside(ctx, id, pd, p, aside)
+	return err
+}
+
+// entryVisitor receives the value of an entity a build reads.
+type entryVisitor = func(id uint64, v value.PropertyValue) error
+
+// entryBatch runs scan in one transaction, inserts the entry of each value it visits into
+// p, and appends to aside the entities whose entry is not settled ([Tx.buildEntry]).
+func (g *Graph[N, W]) entryBatch(ctx context.Context, p *index.PropIndex, aside *[]uint64, scan func(s mvcc.Snapshot, visit entryVisitor) error) error {
+	n := len(*aside)
+	return g.Update(ctx, func(tx *Tx[N, W]) error {
+		*aside = (*aside)[:n] // the transaction may run again
+		return scan(tx.Snapshot(), func(id uint64, v value.PropertyValue) error {
+			settled, err := tx.buildEntry(ctx, p, v, id)
+			if err == nil && !settled {
+				*aside = append(*aside, id)
+			}
+			return err
+		})
+	})
+}
+
+// settleAside adds the entries of the entities addEntries put aside, and returns aside
+// emptied. In each round it commits a fence, waits until every transaction that began
+// before it has ended, the writers of the entities among them, and reads the entities at
+// the newest committed state. Those another writer holds by then go into the next round;
+// writers of other entities do not hold it up. While it waits it holds no transaction,
+// snapshot or lock, so the writers can end; the wait is that of the other steps of a build
+// ([Graph.awaitSnapshotsFrom]), without a limit but ctx.
+//
+// That wait does not cover a writer that is rolling back: a rollback whose context has
+// ended goes on in the pool of the undo store, without a snapshot, and may take long. So a
+// round that leaves entities is followed by a pause, twice as long each time up to
+// asidePauseCeiling: a build commits a few fences beside such a rollback, not one after
+// the other.
+func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex, aside []uint64) ([]uint64, error) {
+	for pause := asidePauseFloor; len(aside) > 0; pause = min(2*pause, asidePauseCeiling) {
+		fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
+			return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
+			return nil, err
+		}
+		var left []uint64
+		for ids := range slices.Chunk(aside, buildBatchIDs) {
+			if err := g.entryBatch(ctx, p, &left, func(s mvcc.Snapshot, visit entryVisitor) error {
+				for _, ent := range ids {
+					if err := g.scanEntities(ctx, pd, s, ent, ent+1, visit); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+		if aside = left; len(aside) == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-g.c.ended:
+			return nil, ErrClosed
+		case <-time.After(pause):
+		}
+	}
+	return aside, nil
 }
 
 // awaitSnapshotsFrom waits until no snapshot that started before ts is
@@ -765,9 +849,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	pd := index.PropDef{Token: k.Token, PropKey: k.PropKey, Entity: k.Entity}
 	if k.Kind == index.ConstraintUnique {
 		pd.TreeID = k.Index.Def().TreeID
-		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-			return tx.buildEntry(ctx, k.Index, v, ent)
-		}); err != nil {
+		if err := g.addEntries(ctx, id, pd, k.Index); err != nil {
 			return err
 		}
 	} else if err := g.checkExisting(ctx, k); err != nil {

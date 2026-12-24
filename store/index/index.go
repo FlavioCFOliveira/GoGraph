@@ -75,6 +75,10 @@ var (
 	// and float elements compare equal across kinds while their encodings
 	// differ). The caller scans instead.
 	ErrUnsupportedSeek = errors.New("index: seek not supported by the index")
+	// ErrEntryUnsettled reports an entry a build ([Writer.Build]) found present and
+	// that the rollback of a transaction in flight may remove. Nothing was written;
+	// the build inserts it again once that transaction has ended.
+	ErrEntryUnsettled = errors.New("index: the entry may be removed by a transaction in flight")
 )
 
 // corrupt returns the corruption error of a structure check that failed in
@@ -413,6 +417,11 @@ type Writer struct {
 	// CID is the write sequence of the current statement; every record an
 	// index write logs carries it.
 	CID uint32
+	// Build says that the writer adds the entries of a build: those of versions
+	// others wrote, which it does not claim. An insert then fails with
+	// [ErrEntryUnsettled] over an entry that the rollback of another transaction
+	// may still remove.
+	Build bool
 
 	credits wal.Credits
 	log     writeLog
@@ -431,6 +440,34 @@ func (w *Writer) begin(ctx context.Context, n int) error {
 		return fmt.Errorf("%w: an index write needs the transaction's undo handle", ErrInvalidConfig)
 	}
 	return w.Tx.Reserve(ctx, n)
+}
+
+// present ends an insert of entry (value, id) that found key in p's tree already.
+// The caller holds the stripe of id.
+//
+// A writer of a record version logs the no-flip record. A build has written no
+// version, so it owes none; but it must not take an entry for its own that will go.
+// While an index is built, the first entry of a value that committed data holds may
+// be that of a transaction in flight that wrote the value again, and its rollback
+// removes what it added ([Indexes.UndoInsert], rmp #4035). Such a transaction shows:
+// it writes the version before the entry, and its rollback removes the entry, under
+// this stripe, before the version. So when the newest version is nobody's in flight,
+// the entry stays for as long as a version needs it.
+func (w *Writer) present(ctx context.Context, p *PropIndex, id uint64, key []byte) error {
+	if !w.Build {
+		return w.logNoFlipInsert(ctx, p.def.TreeID, key)
+	}
+	h, err := p.x.header(ctx, p.def.Entity, id)
+	if err != nil || !h.Uncommitted() {
+		return err
+	}
+	switch st, _ := p.x.status.Resolve(h.Stamp); st {
+	case mvcc.StatusCommitted, mvcc.StatusAbsent:
+		return nil
+	case mvcc.StatusInvalid:
+		return corrupt("version stamped by a txid never minted")
+	}
+	return ErrEntryUnsettled
 }
 
 // takeCredits takes the record's WAL credits. The caller holds the stripes of

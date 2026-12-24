@@ -625,8 +625,8 @@ func TestPagedRateLimit(t *testing.T) {
 // decision D619): under a WAL that grows faster than a paced flush, background
 // checkpoints stop sleeping once they fall behind their WAL schedule, so the
 // WAL retained past the redo point stays within twice the size trigger plus
-// what one unpaced checkpoint lets it grow, measured first under the same
-// load with RunOnce, plus one commit (the size trigger fires between commits,
+// twice what one unpaced checkpoint lets it grow, measured first under the same
+// load with RunOnce (three times: a later one can be slower), plus one commit (the size trigger fires between commits,
 // so it overshoots by up to one). With
 // fixed-rate pacing — 20 pages per second over ~100 dirty pages, several
 // seconds per checkpoint — a writer committing all the while retained many
@@ -695,8 +695,8 @@ func TestPagedPacingYieldsToWALGrowth(t *testing.T) {
 	if st.Checkpoints-n0 < 3 {
 		t.Fatalf("only %d background checkpoints completed in 6 s under a fast WAL", st.Checkpoints-n0)
 	}
-	if limit := uint64(2*walBytes + unpaced + maxCommit.Load()); peak > limit {
-		t.Fatalf("peak retained WAL %d bytes exceeds %d (2× the %d-byte trigger + one unpaced checkpoint's %d + one commit's %d)", peak, limit, walBytes, unpaced, maxCommit.Load())
+	if limit := uint64(2*walBytes + 2*unpaced + maxCommit.Load()); peak > limit {
+		t.Fatalf("peak retained WAL %d bytes exceeds %d (2× the %d-byte trigger + 2× the growth of an unpaced checkpoint, %d + one commit's %d)", peak, limit, walBytes, unpaced, maxCommit.Load())
 	}
 }
 

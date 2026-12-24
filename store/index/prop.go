@@ -44,7 +44,7 @@ func (p *PropIndex) Def() PropDef { return p.def }
 // changed (FINDING 4274: rollback must not delete what another version may
 // need), and an undo-only WRITE record logs the no-flip IDXINS record, whose
 // rollback changes nothing and which purge of the transaction, if it rolls
-// back, re-checks (rmp #3739). An encoding longer than MaxInlineValueBytes
+// back, re-checks (rmp #3739); for a writer of a build see [Writer.Build]. An encoding longer than MaxInlineValueBytes
 // takes the oversize form (D21); no write is refused for its size.
 //
 // The caller has already written the record version that holds v (the
@@ -82,7 +82,7 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue
 	err = p.tree.Insert(ctx, btree.Entry{Key: key, Flags: flags}, &w.log)
 	w.log.AbandonFill()
 	if errors.Is(err, btree.ErrKeyExists) {
-		return w.logNoFlipInsert(ctx, p.def.TreeID, key)
+		return w.present(ctx, p, id, key)
 	}
 	return err
 }

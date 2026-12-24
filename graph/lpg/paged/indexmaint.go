@@ -2,6 +2,7 @@ package paged
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -144,9 +145,14 @@ func (t *Tx[N, W]) indexLabelAdded(ctx context.Context, id uint64, label uint32)
 // tokens is covered by a registered property index, or by one whose build has
 // begun and that is not yet registered ([Graph.PopulateIndex]'s building
 // set): a version that replaces or removes the property leaves an entry purge
-// must remove, so it is written with undo.FlagPurgeAction. One registry load
-// per token and one load of the building set, no allocation.
+// must remove, so it is written with undo.FlagPurgeAction. One load of the
+// building set and one registry load per token, no allocation.
+//
+// The building set is loaded first. A build registers its index and then takes
+// it out of the set, so an index that is not in the set any more is found in the
+// registry; in the other order it could be missed in both.
 func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool {
+	b := t.g.building.Load()
 	x := t.g.c.Indexes
 	for _, tok := range tokens {
 		for _, p := range x.Indexed(e, tok) {
@@ -155,7 +161,7 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 			}
 		}
 	}
-	if b := t.g.building.Load(); b != nil {
+	if b != nil {
 		for _, d := range *b {
 			if d.Entity == e && d.PropKey == key && slices.Contains(tokens, d.Token) {
 				return true
@@ -165,11 +171,19 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 	return false
 }
 
-// buildEntry is [Tx.insertEntry] as a write of its own: an index build inserts
-// the entry of a record written long before.
-func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (err error) {
+// buildEntry is [Tx.insertEntry] as a write of its own for an index build, which adds
+// the entry of a version another transaction wrote. settled is false, and nothing is
+// written, when the entry is there but a transaction in flight may still take it away
+// ([index.ErrEntryUnsettled]): it is to be added again once that transaction has ended.
+func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (settled bool, err error) {
 	defer t.endWrite(&err)
-	return t.insertEntry(ctx, p, v, id)
+	t.iw.Build = true
+	defer func() { t.iw.Build = false }()
+	err = t.insertEntry(ctx, p, v, id)
+	if errors.Is(err, index.ErrEntryUnsettled) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // insertEntry inserts (v, id) into p as a write of t: through the UNIQUE

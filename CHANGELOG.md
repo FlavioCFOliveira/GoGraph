@@ -454,6 +454,12 @@ deprecated before.
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the
   statement and apply those batches twice (rmp #4034).
+- A transaction rolled back while `CREATE INDEX` or `CREATE CONSTRAINT` ran could remove an index entry that committed
+  data needs, for good and without an error: reads by that index missed the node or relationship, and a UNIQUE
+  constraint accepted a second holder of the value. It took a transaction that wrote the value the entity already had,
+  by removing and setting a label for example. The build now waits until such a transaction has ended. A development
+  store that built an index beside other writers should be checked with `gograph-check verify -cross`
+  ([docs/persistence.md](docs/persistence.md#check-and-repair)). v0.19.0 is not affected (rmp #4035).
 - A clause after a leading `CALL { … } IN TRANSACTIONS` whose body returns nothing read a column that is not its own:
   `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
   after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,
@@ -462,6 +468,9 @@ deprecated before.
   engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
   existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of
   a definition that another one dropped and created again under the same name (rmp #4029).
+- A write beside `CREATE INDEX` could leave an entry in the new index that was never removed. No read returned a wrong
+  row, but it took space, and `gograph-check verify -cross` reported it as damage. Create the index again to remove such
+  an entry. v0.19.0 is not affected (rmp #4036).
 - A small hostile CSV file no longer costs `gograph-import` minutes, or it and `graph/io/csv` a multiple of the file
   in memory (rmp #4030):
   - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.

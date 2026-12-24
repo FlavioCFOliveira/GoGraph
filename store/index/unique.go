@@ -340,7 +340,7 @@ func (c *Constraints) tryInsertUnique(ctx context.Context, in *uniqueInsert, me 
 	if errors.Is(err, btree.ErrKeyExists) {
 		// The entry is present: log the no-flip IDXINS record under the
 		// stripes and credits (Insert, rmp #3739).
-		err = w.logNoFlipInsert(ctx, p.def.TreeID, in.key)
+		err = w.present(ctx, p, in.id, in.key)
 	}
 	return 0, err
 }
