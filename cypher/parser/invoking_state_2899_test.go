@@ -23,6 +23,7 @@ package parser
 // Layer: short.
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -125,7 +126,7 @@ func checkInvokingStates(t *testing.T, query string) int {
 	if len(lexErrs.errs) > 0 {
 		t.Fatalf("%q: lex error: %v", query, lexErrs.errs[0])
 	}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream)
 	p.RemoveErrorListeners()
 	errs := &errorListener{}
 	p.AddErrorListener(errs)

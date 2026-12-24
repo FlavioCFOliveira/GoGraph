@@ -25,6 +25,7 @@ package parser
 // derived from the current code, so a regression cannot update them silently.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -466,7 +467,7 @@ func fullStrategyTree(normalized string) (tree string, accepted bool) {
 		return "", false
 	}
 	parseErrListener := &errorListener{}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

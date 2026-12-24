@@ -354,60 +354,11 @@ func recoverParseScript(p *gen.CypherParser) (tree gen.IScriptContext, err error
 }
 
 // parseAbort is the panic value that unwinds a parse nobody needs any more: one whose
-// context is done ([ctxTokenStream]), or that met its first error ([errorListener],
+// context is done ([predictStream]), or that met its first error ([errorListener],
 // [bailErrorStrategy]). The generated parser has no cancellation hook and no
 // exception mechanism of its own, so a panic recovered by [recoverParseScript]
 // is the only way out of an in-progress rule.
 type parseAbort struct{ err error }
-
-// ctxCheckMask sets how often [ctxTokenStream] reads its context: once every
-// ctxCheckMask+1 stream operations.
-const ctxCheckMask = 63
-
-// ctxTokenStream is the parser's token stream with a cancellation check (rmp
-// #3205). Every token the parser consumes and every rewind adaptive prediction
-// performs passes through Consume or Seek, so a done context is noticed within
-// ctxCheckMask+1 of them, and the parse unwinds with a [parseAbort] panic.
-// The check reads ctx.Err() on a counter, so a parse under a live context pays
-// one increment per operation and one Err call per 64.
-//
-// It is used only for a context that can be done (ctx.Done() != nil); a parse
-// under context.Background takes the plain stream and pays nothing.
-type ctxTokenStream struct {
-	*antlr.CommonTokenStream
-	ctx context.Context //nolint:containedctx // the stream is the only object the generated parser calls back into on every token
-	n   uint32
-}
-
-func (s *ctxTokenStream) check() {
-	s.n++
-	if s.n&ctxCheckMask == 0 {
-		if err := s.ctx.Err(); err != nil {
-			panic(parseAbort{err: err})
-		}
-	}
-}
-
-// Consume checks the context, then consumes the current token.
-func (s *ctxTokenStream) Consume() {
-	s.check()
-	s.CommonTokenStream.Consume()
-}
-
-// Seek checks the context, then moves the cursor to index.
-func (s *ctxTokenStream) Seek(index int) {
-	s.check()
-	s.CommonTokenStream.Seek(index)
-}
-
-// parserStream returns the token stream a parser over stream must read: stream
-// itself when ctx can never be done, else stream wrapped in a [ctxTokenStream].
-func parserStream(ctx context.Context, stream *antlr.CommonTokenStream) antlr.TokenStream {
-	if ctx.Done() == nil {
-		return stream
-	}
-	return &ctxTokenStream{CommonTokenStream: stream, ctx: ctx}
-}
 
 // ---------------------------------------------------------------------------
 // Two-stage parsing (rmp #2850)
@@ -607,7 +558,7 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 		return nil, nil, err
 	}
 
-	p := gen.NewCypherParser(parserStream(ctx, stream))
+	p, reads := newParser(ctx, stream)
 	// No parse-error listener is attached: the first stage's diagnostics are
 	// discarded in every case, and RemoveErrorListeners is still required to
 	// drop the runtime's own console listener.
@@ -624,6 +575,7 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 	// whichever it was, because it is the unchanged pre-change parse running over
 	// the same tokens.
 	tree, panicErr := recoverParseScript(p)
+	reads.done()
 	if ctxErr := ctx.Err(); ctxErr != nil && (panicErr == nil || errors.Is(panicErr, ctxErr)) {
 		return nil, nil, ctxErr
 	}
@@ -671,13 +623,14 @@ func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream
 	stream.Seek(0)
 
 	parseErrListener := &errorListener{stop: true}
-	p := gen.NewCypherParser(parserStream(ctx, stream))
+	p, reads := newParser(ctx, stream)
 	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true
 
 	tree, panicErr := recoverParseScript(p)
+	reads.done()
 	if panicErr != nil {
 		return nil, panicErr
 	}
@@ -923,13 +876,14 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
-	p := gen.NewCypherParser(stream)
+	p, reads := newParser(context.Background(), stream)
 	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true
 
 	tree, panicErr := recoverParseScript(p)
+	reads.done()
 	if panicErr != nil {
 		return nil, []error{panicErr}
 	}

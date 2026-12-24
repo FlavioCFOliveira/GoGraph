@@ -1824,6 +1824,10 @@ The plan cache is not part of the budget. It keeps at most `PlanCacheCapacity` p
 at most 256 MiB of those of texts longer than 2 KiB, in 16 equal parts. A plan estimated
 above a part, 16 MiB, is not cached: its statement is compiled at every run.
 
+The parser remembers how it read each shape of statement, for all engines of the process
+and outside every budget. It keeps at most about 128 MiB of that; statements of ever new
+nestings make it start again, which costs time and changes no result.
+
 `ErrMemoryPoolExhausted` is transient (the same statement can succeed once others
 release memory); `ErrStatementMemoryExceeded` is deterministic for the same
 statement and data. Both match under `errors.Is`. Their Bolt codes are in

@@ -107,6 +107,44 @@ Options rejected:
 * **Counting every statement.** A short text would touch the pool at every compilation, for
   at most 3 MiB.
 
+## Memory of the grammar
+
+The generated parser keeps a state for every set of grammar positions a prediction reached,
+with the rules open around them, in tables all parses of the process share. The runtime
+never drops one. Live heap left behind, with tables that nothing replaces:
+
+| Statements | Number | States | Heap, MB |
+|---|---|---|---|
+| All of the TCK | 3,897 | 2,473 | 13 |
+| Those of the examples | 83 | 901 | 4 |
+| Generated, valid (`cyphergen`, Full) | 40,000 | 52,977 | 357 |
+| Up to 12 random nestings, 50 bytes | 40,000 | 312,463 | 2,290 |
+| Up to 60 random nestings | 1,000 | 312,028 | 2,304 |
+
+`cypher/parser/prediction.go` gives the parsers tables of their own and replaces them once
+they hold 8,192 states, three times what the TCK needs. A state counts 16 KiB, which makes
+128 MiB; 5 to 8 KB is usual, and the worst mix of nestings found takes 11 KB. The states are
+counted every 512 operations on tokens, under the lock the runtime adds them with, so the
+tables pass the limit by less than 512 states for each parse that runs. A long prediction,
+and a parse that runs while new tables are made, end with the old ones.
+
+New tables read ten ordinary statements before they are used, which takes some 25 ms of one
+parse. The first statements after a change take two to eight times as long as usual, and
+about half of what they take with empty tables. One client that sends 60 random nestings
+without a pause forces a change about every second, and the statements of another take 150 µs
+to parse instead of 30, on two processors. Without a limit they take 70 to 110, because such
+a client keeps the locks of the grammar busy in any case. Plans in the cache are not parsed.
+The tables of the lexer level off, at 268 states.
+
+Options rejected:
+
+* **Charging the statement.** The tables outlive it.
+* **Emptying them after a number of statements.** It would also hit a server that repeats
+  the same ones.
+* **A lower limit of nesting.** It only slows the growth: with 4 nestings there are still
+  40,000 states after a million statements.
+* **A change of the generated code.** The interpreter of a parser is a field its user can set.
+
 ## Memory of a plan
 
 An operator keeps the row it emits until the next one, and a row has a column for every

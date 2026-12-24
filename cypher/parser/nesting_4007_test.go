@@ -7,7 +7,6 @@ import (
 
 	"github.com/antlr4-go/antlr/v4"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -82,7 +81,7 @@ func fullContextTokens(text string) int {
 	counted := &fullContext{}
 	for stage := range 2 {
 		stream.Seek(0)
-		p := gen.NewCypherParser(stream)
+		p, _ := newParser(context.Background(), stream)
 		p.RemoveErrorListeners()
 		p.AddErrorListener(counted)
 		handler := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
@@ -174,7 +173,7 @@ func TestEagerKeywordsGiveTheSameTree(t *testing.T) {
 	for range testfw.AtLeast(r, 1500) {
 		text := "MATCH (a) RETURN " + expression(4) + " AS x"
 		stream, _ := lexNormalized(applyNormalizers(text))
-		predicted := gen.NewCypherParser(stream)
+		predicted, _ := newParser(context.Background(), stream)
 		predicted.RemoveErrorListeners()
 		errs := &errorListener{}
 		predicted.AddErrorListener(errs)

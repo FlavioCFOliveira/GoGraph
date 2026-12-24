@@ -57,6 +57,7 @@ package parser
 //	    -benchtime=100ms -count=8 ./cypher/parser/
 
 import (
+	"context"
 	"testing"
 
 	"github.com/antlr4-go/antlr/v4"
@@ -95,7 +96,7 @@ func lexStage(q string) *antlr.CommonTokenStream {
 // filled token stream.
 func parseStage(stream *antlr.CommonTokenStream) gen.IScriptContext {
 	parseErrListener := &errorListener{}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

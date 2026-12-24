@@ -209,7 +209,7 @@ func estimateParse(ctx context.Context, original, normalized string, l Limits) (
 	lexer.RemoveErrorListeners()
 	var m tokenMeter
 	for i := 0; ; i++ {
-		if i&ctxCheckMask == 0 {
+		if i%predictionStep == 0 {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}

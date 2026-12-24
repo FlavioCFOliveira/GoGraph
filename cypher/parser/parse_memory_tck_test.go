@@ -10,7 +10,7 @@ import (
 )
 
 // TestParseMemoryEstimateOfStatements measures statements of the TCK and generated ones
-// against their estimate. Each is parsed eight times, because one of them holds little
+// against their estimate: a sample in the short layer, all of the TCK in soak. Each is parsed eight times, because one of them holds little
 // more than the measurement errs by.
 func TestParseMemoryEstimateOfStatements(t *testing.T) {
 	env := testfw.Begin(t)
@@ -20,12 +20,14 @@ func TestParseMemoryEstimateOfStatements(t *testing.T) {
 		t.Fatal(err)
 	}
 	var texts []string
-	first, every := r.IntN(32), 32
-	if testfw.Layer() == testfw.Nightly {
-		first, every = 0, 1
-	}
-	for i := first; i < len(scenarios); i += every {
-		texts = append(texts, scenarios[i].Query)
+	if testfw.Layer() == testfw.Short {
+		for range testfw.AtLeast(r, 100) {
+			texts = append(texts, scenarios[r.IntN(len(scenarios))].Query)
+		}
+	} else {
+		for _, s := range scenarios {
+			texts = append(texts, s.Query)
+		}
 	}
 	for range testfw.AtLeast(r, 40) {
 		q, _ := cyphergen.Gen(r, cyphergen.Schema{}, cyphergen.Full)

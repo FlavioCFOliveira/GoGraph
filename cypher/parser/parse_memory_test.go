@@ -12,7 +12,6 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -44,6 +43,7 @@ func parseShapes(n int) []parseShape {
 		{"strings", "RETURN [" + j("'',") + "]"},
 		{"strings2", "RETURN [" + j("'aaaaaaaaaaaaaaaa',") + "]"},
 		{"params", "RETURN [" + j("$a,") + "]"},
+		{"plain string", `RETURN "` + strings.Repeat("x", 10*n) + `"`},
 		{"longstr", "RETURN '" + strings.Repeat("x", 10*n) + "'"},
 		{"comments", "RETURN 1" + r("/**/")},
 		{"spcomments", "RETURN 1" + r(" /**/")},
@@ -132,7 +132,7 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 		if len(errs.errs) > 0 {
 			return
 		}
-		p := gen.NewCypherParser(stream)
+		p, _ := newParser(context.Background(), stream)
 		p.RemoveErrorListeners()
 		p.BuildParseTrees = true
 		first := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
@@ -141,7 +141,7 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 		if first.bailed || err != nil {
 			// The first tree is garbage by now, and the second stage holds another one.
 			stream.Seek(0)
-			p = gen.NewCypherParser(stream)
+			p, _ = newParser(context.Background(), stream)
 			limitPrediction(p, stream)
 			p.RemoveErrorListeners()
 			errs.stop = true
@@ -157,7 +157,11 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 		v.src = newSourceMap(written, text)
 		keep = append(keep, v, v.visit(tree))
 	}
-	once() // the parser keeps what it learns of the grammar, for the process
+	// The parser keeps what it learns of the grammar, for the process. What other texts
+	// taught it only makes the collections slow.
+	shared := sharedPredictions()
+	shared.current.Store(shared.newTables())
+	once()
 	clear(keep)
 	keep = keep[:0]
 	before := liveHeap()

@@ -574,6 +574,10 @@ deprecated before.
   context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** what the parser remembers of the grammar has a bound of about 128 MiB for the process. It grew with
+  every statement of a new shape and was never freed: 1,000 statements of random nested brackets, some 200 bytes each,
+  left 2.3 GB, outside every limit. Earlier versions are affected. New metrics:
+  `cypher.parser.prediction_cache.bytes`, `.capacity_bytes` and `.resets` (rmp #4042).
 - **Security:** the memory of parsing counts for `MaxStatementMemory` and `MemoryBudget`. It was outside every limit:
   a list of 450,000 numbers, a text of 900 KB, took 1.4 GB, and the statements of several clients added up. A text of
   more than 2 KiB now reserves the estimate of its parse first, and waits for room like any statement. One that can
@@ -604,6 +608,9 @@ deprecated before.
   one of its components, or a snapshot left in `snapshot.bak`), and one whose log ends inside a record or a transaction.
   It could publish the rest as the whole store, without a word. `-accept-torn-tail` migrates the second kind and reports
   where the log ends (rmp #4024).
+- `gograph-migrate` compares the counts in the manifest of a snapshot of v0.18.0 or v0.19.0 with what it reads and refuses
+  a difference. Its summary has a second line with the nodes, relationships, labels, properties, constraints and indexes
+  counted in the new store (rmp #4024).
 - Two runs of `gograph-migrate` with one `-scratch` directory, on stores of the same base name, no longer delete each
   other's files: each works in a private folder of random name (rmp #4024).
 - `check.Verify`, `check.Repair` and `gograph-check` return `store.ErrFormat` (exit status 2) for a store that a build

@@ -1,12 +1,11 @@
 package parser
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/antlr4-go/antlr/v4"
-
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 )
 
 // freshStreamDiagnostic is the second stage as it stood before rmp #2853: a
@@ -18,7 +17,7 @@ func freshStreamDiagnostic(normalized string) (tree string, err error) {
 		return "", lexErrListener.errs[0]
 	}
 	parseErrListener := &errorListener{}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

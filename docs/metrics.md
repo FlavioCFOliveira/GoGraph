@@ -722,6 +722,7 @@ process, a gauge shows the most recent writer's instance.
 | --- | --- |
 | `cypher.plan_cache.size` / `.capacity` | Cached plans across every shard / the configured total bound. Published on install and on clear. |
 | `cypher.expr.regex_cache.size` / `.capacity` | Compiled `=~` patterns in the process-wide cache / its bound (1024). Published when a miss stores a pattern. |
+| `cypher.parser.prediction_cache.bytes` / `.capacity_bytes` | What the parser remembers of the grammar for all engines of the process, at 16 KiB for each state / its bound (128 MiB). Published after about every tenth short statement that is parsed, not on a plan-cache hit. |
 | `bolt.server.tx.quota.in_use` / `.principals` / `.limit` | Explicit-transaction slots held across all principals / principals holding at least one / the per-principal bound (`Options.MaxOpenTxPerPrincipal`). Published on every acquire and release of an enabled quota. |
 | `bolt.packstream.inbound_budget.in_use` / `.capacity` | Bytes reserved from the engine-wide inbound-decode budget / its ceiling. `in_use` is published on every reservation and release of an enabled budget; `capacity` once, when the budget is constructed (`NewServer`), so install the backend before constructing the server. |
 | `bolt.server.conn.slots.in_use` / `.capacity` | See [`bolt/server`](#boltserver). |
@@ -888,6 +889,7 @@ under the name of that variant:
 | `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.Profile.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
 | `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
 | `cypher.memory.rejected.admission` / `cypher.memory.rejected.pool` / `cypher.memory.rejected.statement` | Counter: statements refused before they ran, because the pool was exhausted while they grew, or because of `MaxStatementMemory`. |
+| `cypher.parser.prediction_cache.resets` | Counter: times the parser replaced what it remembers of the grammar by new tables, because it had passed its bound. Ordinary workloads never do it. |
 | `cypher.expr.regex_cache.bytes` | Gauge: size of the patterns in the `=~` cache. |
 | `cypher.exec.columnar_filter.batch` | Counter: chunks filtered column by column. |
 | `cypher.expand_intersect.engaged` | Counter: cyclic patterns closed by an intersection (`EngineOptions.EnableCyclicIntersect`). |
