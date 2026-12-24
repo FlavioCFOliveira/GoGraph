@@ -163,9 +163,9 @@ func (e *Engine) execPagedStatement(
 // conflict that doomed the transaction is reported first: the transaction's
 // view is a state that will never commit, it is the retriable answer, and it
 // is what [paged.Graph.Update] waits on. Then the Result's own error (a
-// truncating resource guard or the pipeline's error), a failure recorded by a
-// method that could not return one, and a read failure of the statement's
-// view or of the transaction.
+// truncating resource guard or the pipeline's error), which gives way to a read
+// failure of the statement's view or of the transaction when it is another error;
+// a failure recorded by a method that could not return one; and that read failure.
 func (a *pagedMutatorAdapter) statementErr(r *Result) error {
 	if d := a.tx.Doomed(); d != nil {
 		if r != nil {
@@ -175,20 +175,26 @@ func (a *pagedMutatorAdapter) statementErr(r *Result) error {
 		}
 		return d
 	}
+	readErr := a.src.Err()
+	if readErr == nil {
+		readErr = a.tx.ReadFailure()
+	}
 	if r != nil {
 		// The Result's error: a tripped resource guard, the pipeline's error
 		// (row or columnar drain).
 		if rerr := r.Err(); rerr != nil {
+			if readErr != nil && !errors.Is(rerr, readErr) {
+				// The pipeline failed on what a failed read left behind, such as a
+				// node that stayed an id: the read is the cause (rmp #4010).
+				return fmt.Errorf("cypher: %w", readErr)
+			}
 			return rerr
 		}
 	}
 	if a.werr != nil {
 		return a.werr
 	}
-	if err := a.src.Err(); err != nil {
-		return err
-	}
-	return a.tx.ReadFailure()
+	return readErr
 }
 
 // pagedCheckTxnOps refuses the commit of a transaction that wrote more ops

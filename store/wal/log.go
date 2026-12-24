@@ -100,7 +100,7 @@ type segListing struct {
 // listSegments enumerates and validates the segments of walPath against the
 // control file c: headers, store id, names and consecutive numbering, and the
 // position of each segment's first frame.
-func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segListing, error) {
+func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segListing, error) { //nolint:gocritic // hugeParam: read once per open
 	var out segListing
 	names, err := fsys.ReadDir(SegmentDir(walPath))
 	if errors.Is(err, os.ErrNotExist) {

@@ -1,10 +1,10 @@
-# GoGraph storage format v1
+# GoGraph storage format 2.0
 
-Byte layout and format-bound protocols of the paged storage engine, the only storage engine of GoGraph. Format version 1.1 (§2.1). Checked field by field against the encoders at commit `f704d660` (rmp task 3492): `store/pagefile`, `store/pagecache`, `store/record`, `store/btree`, `store/undo`, `store/wal`, `store/index`, `graph/index/count`, `graph/index/stats`, `graph/mvcc`.
+Byte layout and format-bound protocols of the paged storage engine, the only storage engine of GoGraph. Format version 2.0 (§2.1). Until its release `formatMinor` counts development revisions, and a build reads only its own (§5.1). The file keeps the name of version 1. Checked field by field against the encoders at commit `f704d660` (rmp task 3492): `store/pagefile`, `store/pagecache`, `store/record`, `store/btree`, `store/undo`, `store/wal`, `store/index`, `graph/index/count`, `graph/index/stats`, `graph/mvcc`.
 
 Every encoder and decoder of the paged engine implements this document. Decisions were recorded on rmp task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
-**Amendments.** Sprint 382 DECISION 542 (tasks 3423, 3436), DECISION 543 (tasks 3417, 3418, 3422), DECISION 544 (task 3424), DECISION 545 (task 3443), D558 (tasks 3436, 3428), D570 (task 3426), D614 (task 3523), D629 (task 3524), D646, D652, rmp #3739 (no-flip IDXINS/IDXBIT forms, §13.3, §15.5, §15.6) rmp #3740 (stream coverage at open, §13.2, §15.7), rmp #3744 (bulk-load anchors, §5.2, §6, §11.5, §15.7), rmp #3741 (empty-key rule, §11.4), rmp #3751 and #3752 (open sequence, §15.7), rmp #3755 (purge order across incarnations, §15.6), rmp #3942 (back-link cut during a rollback, §15.1, §15.5, §15.6), rmp #3972 (no-flip records of a rollback, §15.5) and rmp #3950 (write-back of a zeroed page, §15.1) amend the format or its protocols; each amended item cites its decision and task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+**Amendments.** Sprint 382 DECISION 542 (tasks 3423, 3436), DECISION 543 (tasks 3417, 3418, 3422), DECISION 544 (task 3424), DECISION 545 (task 3443), D558 (tasks 3436, 3428), D570 (task 3426), D614 (task 3523), D629 (task 3524), D646, D652, rmp #3739 (no-flip IDXINS/IDXBIT forms, §13.3, §15.5, §15.6) rmp #3740 (stream coverage at open, §13.2, §15.7), rmp #3744 (bulk-load anchors, §5.2, §6, §11.5, §15.7), rmp #3741 (empty-key rule, §11.4), rmp #3751 and #3752 (open sequence, §15.7), rmp #3755 (purge order across incarnations, §15.6), rmp #3942 (back-link cut during a rollback, §15.1, §15.5, §15.6), rmp #3996 (format 2.0: §1.9, §3, §4.3, §5.1, §5.5, §15.7), rmp #3972 (no-flip records of a rollback, §15.5) and rmp #3950 (write-back of a zeroed page, §15.1) amend the format or its protocols; each amended item cites its decision and task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
 
 Not covered here: the WAL control file and frame header, which are those of `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
@@ -50,6 +50,9 @@ No record, entry, run, undo record or chain-page payload crosses a page boundary
 * A read at or beyond end of file returns an all-zero page.
 * A zero page found where an initialised page is required (B+tree child, undo-pointer target, dynamic run, chain page) is corruption, except during redo (§15.7).
 
+### 1.9 Reserved bytes [rmp #3996]
+Writers store zeros. A reader refuses a non-zero reserved byte or an unknown flag in page 0, a checkpoint stamp or the control file, whose checksum matches. The error is a format error (`pagefile.ErrFormat`), not corruption: another build wrote the file.
+
 ---
 
 ## 2. Constants
@@ -62,10 +65,10 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Code"
 |---|---|---|---|
 | `PageSize` | **16 384 B (16 KiB)**, compile-time | `pagefile.PageSize` | 3387 DECISION 4267 (D15b); [c4275] |
 | `PageHeaderBytes` | 32 | `pagefile.PageHeaderBytes` | 3394 [c4276] |
-| `FormatMajor` / `FormatMinor` | 1 / 1: stores are created as 1.1 (packed chains, §10.5); Open accepts minors 0 and 1 [D629, 3524] | `pagefile.FormatMajor`, `FormatMinor`, `FormatMinorWholeChains`, `FormatMinorPackedChains` | 3394 |
+| `FormatMajor` / `FormatMinor` | 2 / 1: development revision 1 of 2.0; Open requires equality (§5.1) | `pagefile.FormatMajor`, `FormatMinor` | rmp #3996 |
 | `PageFormatVersion` (header byte) | 1 | `pagefile.PageFormatVersion` | 3394 |
 | `WALFrameVersion` | 5 | `wal.PagedVersion` | 3394 [c4280]; 3410 |
-| `ControlVersionPaged` | 3 | `wal.ControlVersionPaged` | 3394 [c4279] |
+| `ControlVersionPaged` | 4 | `wal.ControlVersionPaged` | 3394 [c4279]; rmp #3996 |
 | `RecordHeaderBytes` | 24 | `record.RecordHeaderBytes` | 3386 DECISION 4231, amended [c4282] |
 | `NodeSlotBytes` | 128 | `pagefile.NodeSlotBytes` | 3386 FINDING 4219; 3394 [c4284] |
 | `NodeInlineBodyBytes` | 96 (= 128 − 24 − 8) | `record.NodeInlineBodyBytes` | 3394 [c4284] |
@@ -150,7 +153,7 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Code"
 
 | Path | Content |
 |---|---|
-| `<store>/wal.control`, `<store>/wal.d/`, `<store>/wal.lock` | WAL control file, segments, lock — unchanged layout (`store/wal/FORMAT.md`); control `version` = **3** for a paged store |
+| `<store>/wal.control`, `<store>/wal.d/`, `<store>/wal.lock` | WAL control file, segments, lock — segments as in `store/wal/FORMAT.md`; control file version **4** (§3.4) |
 | `<store>/pages/nodes.bin` | node records (file kind 1) |
 | `<store>/pages/rels.bin` | relationship records (file kind 2) |
 | `<store>/pages/props.bin` | dynamic runs and overflow chains (file kind 3) |
@@ -162,8 +165,8 @@ Files are opened with `O_NOFOLLOW` (`store/pagefile/nofollow_unix.go`), mode 060
 
 ### 3.2 Creation commit point [c4279]
 A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input. The builder takes the lock of the store, `<store>/wal.lock`, before it checks that the directory is empty, and holds it until the creation has ended; when the creation fails it removes only the files it made [rmp #3993].
-1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 3, `wal.d/`, `wal.lock`); the control file mints the store id.
-2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
+1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 4, `wal.d/`, `wal.lock`); the control file mints the store id and the lineage.
+2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1, with the stamp of checkpoint 1, §5.5) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
 3. Build and checkpoint the store through the staging WAL.
 4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`.
 
@@ -174,16 +177,42 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 | State found | Meaning | Action |
 |---|---|---|
-| control v3 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` is removed (`pagefile.OpenAll`) |
+| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` is removed once every check has passed |
+| control v3, or `formatMajor` 1 in page 0 | store of a development build before format 2.0; no released version wrote one [rmp #3996] | refused with `*store.LegacyFormatError`, which says that no conversion exists |
 | control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
 | control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last | refused with an error wrapping `store.ErrCorruption` that says what is missing |
-| control v3 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
+| control v4 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
 | control v1/v2, or the single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
 | none of the above | no store | an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |
 
 When the directory holds an incomplete store and a lock file, the gate classifies it again under the lock; a creation that is still running gives `wal.ErrWALLocked` [rmp #3993].
 
-In a v3 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
+In a v4 store every WAL frame has version 5; any other frame version there is corruption. A v5 frame is never accepted under a v1/v2 control file (`wal.ErrEngineMismatch`).
+
+### 3.4 Control file (256 B, one sector) [rmp #3996]
+
+| Off | Width | Type | Field | Meaning |
+|---|---|---|---|---|
+| 0 | 4 | [4]u8 | `magic` | `GGCT` |
+| 4 | 2 | u16 | `version` | 4 |
+| 6 | 2 | u16 | `size` | 256 |
+| 8 | 8 | u64 | `storeID` | random, minted at creation, non-zero |
+| 16 | 8 | u64 | `lineage` | random, minted at creation |
+| 24 | 8 | u64 | `checkpointSeq` | 1 at creation, + 1 per checkpoint |
+| 32 | 8 | u64 | `incompat` | feature flags; none is defined, and a build refuses a store with one it does not know |
+| 40 | 16 | — | reserved | 0 |
+| 56 | 8 | u64 | `oldestRetainedPos` | first position of the oldest retained segment |
+| 64 | 8 | u64 | `prevFramePosAtOR` | position of the frame before it, `2^64−1` for none |
+| 72 | 8 | u64 | `checkpointRedoPos` | P0 |
+| 80 | 8 | u64 | `durableFloor` | reserved for the end of the CHECKPOINT record; 0 in revision 1 |
+| 88 | 8 | i64 | `createdUnixNano` | diagnostic |
+| 96 | 32 | — | `selfInode` u64, `selfBirthSec` i64, `selfModSec` i64, `selfBirthNsec` u32, `selfModNsec` u32 | identity of this file; 0 in revision 1 |
+| 128 | 1 | u8 | `selfValid` | 1: the identity is recorded; 0 in revision 1 |
+| 129 | 1 | u8 | `checksumAlgo` | 0 = CRC32C, for pages, stamps and WAL; any other value is refused |
+| 130 | 122 | — | reserved | 0 |
+| 252 | 4 | u32 | `crc32c` | of bytes [0, 252), always CRC32C |
+
+A wrong length or checksum is corruption (`wal.ErrControlCorrupt`). A newer version, an unknown flag or algorithm, and a non-zero reserved byte are format errors. The file is written as a temporary file, fsynced, renamed, and the directory fsynced. Versions 1 and 2 (64 B) belong to the legacy store, version 3 to development builds.
 
 ---
 
@@ -225,7 +254,7 @@ Invariant: when `lower < upper`, bytes `[lower, upper)` are zero (FPI hole elisi
 | 12 | BTREE_INTERNAL | dense, index | as leaf | as leaf |
 
 ### 4.3 CRC32C (3392 R8) [c4276]
-`crc32c = CRC32C-Castagnoli(page[0:8] ‖ page[12:PageSize] ‖ LE64(pageNo) ‖ u8(fileKind))`. The field excludes itself; page number and file kind detect a page written at the wrong offset or into the wrong file (PostgreSQL mixes the block number into its checksum, `pg_checksum_page(page, blkno)`, `bufpage.c:110`). It is computed on the private write-back copy after the page LSN is set, and verified when a frame is filled from disk under X, never in an optimistic section. A page that is not all-zero and fails the CRC is corruption (typed error, fail-stop), except as §15.7 states for redo.
+`crc32c = CRC32C-Castagnoli(page[0:8] ‖ page[12:PageSize] ‖ LE64(pageNo) ‖ u8(fileKind))`. Page 0 is covered up to byte 4 096 only (§5.1). The field excludes itself; page number and file kind detect a page written at the wrong offset or into the wrong file (PostgreSQL mixes the block number into its checksum, `pg_checksum_page(page, blkno)`, `bufpage.c:110`). It is computed on the private write-back copy after the page LSN is set, and verified when a frame is filled from disk under X, never in an optimistic section. A page that is not all-zero and fails the CRC is corruption (typed error, fail-stop), except as §15.7 states for redo.
 
 ### 4.4 Structural validation at fill
 Under the filling X latch, after the CRC: `pageType` valid for the file and position (§5.3), `formatVersion = 1`, `lower ≤ upper ≤ PageSize` and both multiples of 8 (or both 0), `itemCount` within the type's capacity, type-header invariants of §6–§13. Failure = corruption.
@@ -234,14 +263,14 @@ Under the filling X latch, after the CRC: `pageType` valid for the file and posi
 
 ## 5. File header, meta page, fixed positions
 
-### 5.1 Page 0 — file header (immutable) [c4278]
-Written once before the creation commit point; never rewritten. Common header with `pageType = 1`, `pageLSN = 0`. Every store-wide decoding parameter is repeated in all six files; open compares each file against the compiled constants and against the other files; any mismatch is a typed format error.
+### 5.1 Page 0 — file header [c4278] [rmp #3996]
+Bytes [0, 4 096) are the header: written once before the creation commit point, never rewritten, covered by the page checksum. Bytes [4 096, 12 288) hold the two checkpoint stamps (§5.5), which have checksums of their own. Bytes [12 288, 16 384) are reserved (0). Common header with `pageType = 1`, `pageLSN = 0`. Every store-wide decoding parameter is repeated in all six files; open compares each file against the compiled constants and against the other files; any mismatch is a typed format error.
 
 | Off | Width | Type | Field | Value / meaning |
 |---|---|---|---|---|
 | 32 | 4 | [4]u8 | `magic` | ASCII `GGPF` |
-| 36 | 2 | u16 | `formatMajor` | 1 |
-| 38 | 2 | u16 | `formatMinor` | 1 for a store created by this format; 0 for a store created before packed chains (§10.5) [D629, 3524]. Open accepts 0 and 1 and requires every file to carry the same value; a 1.0 store is read and written with whole-page chains only. A reader that knows only 1.0 refuses a 1.1 store with a format error. The no-flip IDXINS and IDXBIT forms [3739] were added within 1.1 without raising the minor (user decision, sprint 384): no released binary reads the paged format, so only development builds from before [3739] can open a 1.1 store; such a build fail-stops as corrupt if recovery meets a no-flip IDXBIT instead of refusing the store at open. The bulk-load anchor slots [3744] and the empty-key rule [3741] were added within 1.1 under the same decision. An older development build replays the anchor records and ignores the slots, which leaves the pages of an interrupted load allocated but never freed until a [3744] build opens the store. No build ever stored an empty SLOTTED key |
+| 36 | 2 | u16 | `formatMajor` | 2 |
+| 38 | 2 | u16 | `formatMinor` | 1: the development revision of 2.0. Open requires equality. The release sets it to 0, and from then on it is information only |
 | 40 | 4 | u32 | `pageSize` | 16 384; must equal `PageSize` (3392 R3) |
 | 44 | 1 | u8 | `fileKind` | 1–6 (§3.1) |
 | 45 | 3 | — | reserved | 0 |
@@ -263,7 +292,15 @@ Written once before the creation commit point; never rewritten. Common header wi
 | 92 | 2 | u16 | `indexPrefixBytes` | 256 |
 | 94 | 1 | u8 | `indexHashBytes` | 16 |
 | 95 | 1 | u8 | `indexHashAlgo` | 1 = SHA-256 |
-| 96 | `PageSize − 96` | — | reserved | 0 |
+| 96 | 1 | u8 | `keyCodecLen` | bytes of `keyCodecName`; 0 = the codec has no name |
+| 97 | 1 | u8 | `weightCodecLen` | bytes of `weightCodecName`; 0 = no weights, or no name |
+| 98 | 1 | u8 | `checksumAlgo` | 0 = CRC32C, as in the control file |
+| 99 | 29 | — | reserved | 0 |
+| 128 | 64 | []u8 | `keyCodecName` | UTF-8, zero padded |
+| 192 | 64 | []u8 | `weightCodecName` | UTF-8, zero padded |
+| 256 | 3 840 | — | reserved | 0 |
+
+**Codec names.** A codec names its wire form through `codec.Named`; every built-in codec does (`gograph/string-u32`, `gograph/varint`, `gograph/uvarint`, `gograph/uuid`, `gograph/float64-le`, `gograph/float32-le`). Open refuses a store whose names differ from those of the caller's codecs, a name on one side only included, with `*store.CodecMismatchError`. Two codecs without names are accepted: the store cannot tell them apart.
 
 ### 5.2 Page 1 — meta page (mutable, WAL-logged) [c4278]
 Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)` = 64 `u64` meta slots; bytes `[576, PageSize)` reserved (0). Slots change only through `META_SET` ops inside WAL records (§14), with page-LSN guard and FPI; there is no second copy (bbolt double buffering rejected [c4278]).
@@ -305,6 +342,25 @@ These positions are reserved by rule, whatever the space map says; the allocator
 A writing transaction's undo stream takes fresh ids in extents of `IdExtentPages` = 1 whole record page (127 node ids, 255 relationship ids), aligned to the page, by one `META_SET` advancing `idHighWater` (3390 C16: concurrent creators write disjoint record pages and distinct token-index bitset words). Reused ids come from the free-id trees (§12.9). A crash leaks at most one partly used extent per stream; Close returns unused extent ids to the free-id trees. Ids are never handed out twice (3416).
 
 **Reserved id 0** [D550, 3450]. Id 0 is never allocated in either id space, so 0 always means "no node" or "no relationship". The first id is 1: on a fresh store (`idHighWater` = 0) the first extent is `[1, perPage)` and slot 0 of record page 2 stays unused (all-zero, §1.8); the bulk builder assigns dense ids from 1 and refuses a preserved id 0 or a relationship endpoint 0. No free-id tree entry ever sets the bit of id 0 (§12.9); a free id 0 read back is corruption.
+
+### 5.5 Checkpoint stamps [rmp #3996]
+Page 0 of each data file holds two stamps, in slot 0 (byte 4 096) and slot 1 (byte 8 192). Checkpoint `seq` uses slot `seq mod 2`. The rest of each 4 096-byte block is 0.
+
+| Off | Width | Type | Field |
+|---|---|---|---|
+| 0 | 4 | [4]u8 | `magic` = `GGCS` |
+| 4 | 2 | u16 | `version` = 1 |
+| 6 | 1 | u8 | `fileKind` |
+| 7 | 1 | — | reserved, 0 |
+| 8 | 8 | u64 | `storeID` |
+| 16 | 8 | u64 | `lineage` |
+| 24 | 8 | u64 | `seq` |
+| 32 | 8 | u64 | `redoPos` (P0 of the checkpoint) |
+| 40 | 8 | u64 | `filePages`: size of the file in pages |
+| 48 | 76 | — | reserved, 0 |
+| 124 | 4 | u32 | `crc32c` of [0, 124) |
+
+A stamp says that every change below `redoPos` was written to this file before the stamp was. The creation writes stamp 1; slot 0 stays zero, which means "never written". A slot with a wrong checksum counts as empty. Revision 1 writes no other stamp and does not use them at open.
 
 ---
 
@@ -489,7 +545,7 @@ A dynamic page is `OPEN` in the space map while ≥ 64 units are free, else `ALL
 | 40 | 8 | u64 | `totalBytes` (value length; first page only, 0 elsewhere) |
 | 48 | ≤ 16 336 | — | payload |
 
-Chains are copy-on-write: written once by the creating transaction after a `CHAINALLOC` undo record (§13.3), never modified, freed by purge after the version that references them is purged (or by rollback of the creator). Long labels, property blocks, big values, schema text, statistics bundles and long user keys use chains. In a 1.1 store big values and chained property blocks may be packed chains (§10.5).
+Chains are copy-on-write: written once by the creating transaction after a `CHAINALLOC` undo record (§13.3), never modified, freed by purge after the version that references them is purged (or by rollback of the creator). Long labels, property blocks, big values, schema text, statistics bundles and long user keys use chains. Big values and chained property blocks may be packed chains (§10.5).
 
 System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per page, last page first, no `CHAINALLOC`) for data no transaction rolls back: long token names (§12.2, never freed) and statistics bundles [D545, 3443] (owner `1<<61 | generation`; freed by retirement, §12.8). Owner bit 61 is set by no other chain owner (node and relationship ids < 2^56, tokens `kind<<32 | id`, schema `1<<40 | id`, user keys `1<<62 | nodeID`).
 
@@ -509,9 +565,9 @@ System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per 
 
 Kind `| 0x80` = out of line: `chainRef u64` + `totalBytes u64` follow; the chain holds the VE1 value bytes without the kind byte.
 
-### 10.5 Packed chains (format 1.1) [D629, 3524]
+### 10.5 Packed chains [D629, 3524]
 
-A whole-page chain gives the remainder that does not fill a page a page of its own: a 1.7 KiB value took 16 KiB. In a 1.1 store a chain may instead keep that remainder in a dynamic run shared with other records (PostgreSQL REL_18_1 stores TOAST chunks as heap tuples sharing pages, `toast_internals.c` `toast_save_datum`; SQLite 3.56.0 keeps the overflow remainder in the b-tree cell, `btree.c` `btreeParseCellAdjustSizeForOverflow`).
+A whole-page chain gives the remainder that does not fill a page a page of its own: a 1.7 KiB value took 16 KiB. A chain may instead keep that remainder in a dynamic run shared with other records (PostgreSQL REL_18_1 stores TOAST chunks as heap tuples sharing pages, `toast_internals.c` `toast_save_datum`; SQLite 3.56.0 keeps the overflow remainder in the b-tree cell, `btree.c` `btreeParseCellAdjustSizeForOverflow`).
 
 * **Head.** For a chain of `totalBytes` T, `r = T mod 16 336` (the chain payload per page). The chain is packed when `1 ≤ r ≤ MaxChainHeadBytes` = 16 120 (`MaxRecordImageBytes − 8`); otherwise it is a whole-page chain (§10.3).
 * **Layout.** The first `r` bytes are the payload of a **head run** (§10.1, `ownerKind` 3, `ownerID` = the chain's owner): `nextPage u64` then the `r` bytes, `payloadBytes = 8 + r`. The other `T − r` bytes, when any, form an ordinary whole-page chain (§10.3) whose first page carries `totalBytes = T − r`; `nextPage` names its first page, 0 when `T = r`. A reader checks the run's owner, owner kind, payload length and that `nextPage` is 0 exactly when `T = r`.
@@ -947,9 +1003,9 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 * User keys [D544, 3424]: a long key's KEY_BY_ID chain is freed by several `PURGE REMOVE` records whose progress is the KEY_BY_ID purge cursor (§12.4); purge of one delete stamp logs them in order before it moves to the next undo record. A delete superseded by a revival (§12.4) frees nothing, and node purge of T does not release the id while KEY_BY_ID(X) still holds a key, a check made by the user-key purger, which precedes the record purger in the purge chain, so the id stays allocated even before the revival's node version is written [3708].
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
-1. Read `wal.control` (v3); P0 = `checkpointRedoPos` — the only recovery start point.
-1a. [rmp #3992] Before Open changes any file it makes durable what it relies on, because the process before it may have died before its own fsync: fsync the store directory (the name of `wal.control`), the segment directory (the names of the segments) and the active segment (the end of the log that the scan found). Every older segment was fsynced before the log left it. The data files need no fsync here: the redo point moves only after a checkpoint has fsynced all six.
-2. Open the six files; validate every page 0 (§5.1).
+1. Take the lock. Read `wal.control` (§3.4); P0 = `checkpointRedoPos` — the only recovery start point.
+1a. Open the six files; validate page 0 of each (§5.1), its stamps (§5.5) and the codec names. Nothing has been written so far: an open that refuses the store here leaves it as it was [rmp #3996].
+2. [rmp #3992] Before Open changes any file it makes durable what it relies on, because the process before it may have died before its own fsync: fsync the store directory (the name of `wal.control`), the segment directory (the names of the segments) and the active segment (the end of the log that the scan found). Every older segment was fsynced before the log left it. The data files need no fsync here: the redo point moves only after a checkpoint has fsynced all six.
 3. One forward pass from P0: locate the CHECKPOINT with `redoLSN = P0` (none and P0 = 0 → empty initial state; none otherwise → corruption); load ATT, high-waters, max commit ts; apply ATT-relevant records with position ≥ their shard's `capturePos`; collect COMMIT deltas, max commit ts and per-stream sequences. A `SYS OVF_WRITE` record with a txid moves `lastUndoPtr` to the `CHAINALLOC` it appends; when its undo page block is an image, which holds no `APPEND`, that is the last record of the image [3970].
 4. Redo every block: `IMAGE` → restore; `WILL_INIT` → init; else read the page and apply iff page LSN < record LSN. The first record of any page after P0 is an image or an init (§15.2), so a page that fails its CRC before such a record is corruption.
 4a. [3740] Read the stream directory (§13.2) and size the commit-status table, the undo store, the rollback pool and purge to cover every stream that holds a loser or work for purge, at least the configured stream count; only the configured streams are handed to new transactions.
@@ -962,7 +1018,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 8a. [rmp #3752] A schema definition found POPULATING at Open belongs to a CREATE never acknowledged: `CreateIndex` and `CreateConstraint` acknowledge only once the definition is ONLINE, and drop it on failure. After the background services start (step 8), and before Open returns, one write transaction drops every such definition. It waits, bounded by Open's context, for any loser that holds a definition's newest version to finish its rollback (a schema head owned by an ABORTING transaction is a wait, not a refusal). Open's duration then includes that loser's rollback. No statement of this Open lists such a definition. If that transaction does not commit, Open fails and the definitions stay POPULATING for the next Open. If it commits but reports an error, Open fails and the definitions are already dropped. A definition committed POPULATING through `Tx.CreateSchema` or `Tx.SetSchemaState` and not made ONLINE in the same open is treated the same way (user decision, sprint 384).
 
 ### 15.8 Close (3390 C12, C15; 3392 R6)
-Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregistered() == 0` → stop prefetch → let purge finish, for at most 1 s [rmp #3998] → stop purge and the rollback pool (pending rollbacks stop at a CLR boundary and stay in the ATT) → return unused id extents → final checkpoint → stop writers and evictor → WAL close → `munmap`.
+Refuse new work → wait (ctx) until `Horizon.Active() == 0` and `Horizon.Unregistered() == 0` → stop prefetch → let purge finish, for at most 1 s [rmp #3998] → stop purge and the rollback pool (pending rollbacks stop at a CLR boundary and stay in the ATT) → return unused id extents → final checkpoint → stop writers and evictor → retire the frames nobody holds and release their memory → data files and WAL close. The arena is unmapped by the garbage collector once nothing refers to it [rmp #4010].
 
 ### 15.9 Count exactness at a snapshot (open item 2) [c4297]
 * RAM keeps, per counter, the deltas of committed transactions with commit ts > horizon, ordered by commit ts, folded or not.

@@ -34,6 +34,10 @@ func freeFrames(o allocation) error {
 	return unix.Munmap(o.mem)
 }
 
+// dropRange is releaseRange: the kernel replaces the mapping under its lock, so a
+// concurrent access reads the old page or a zero page and never faults.
+func dropRange(b []byte) error { return releaseRange(b) }
+
 // releaseRange replaces b, a VM-page-aligned extent of the arena, with a fresh
 // anonymous mapping at the same address (MAP_FIXED). Measured on Darwin arm64:
 // RSS and footprint drop at once, the extent refaults zero-filled, and a fork in

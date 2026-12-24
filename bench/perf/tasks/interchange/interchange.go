@@ -51,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	gcodec "github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/dot"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
@@ -59,6 +60,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -445,7 +447,7 @@ func buildInt64(ctx context.Context, dir string, nodes []fixture.Node, edges []f
 			}
 		},
 	}
-	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc})
+	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc, Codecs: pagefile.CodecNames{Key: gcodec.Name(keys), Weight: gcodec.Name(weights)}})
 	return err
 }
 

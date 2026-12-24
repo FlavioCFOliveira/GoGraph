@@ -174,6 +174,10 @@ type Options struct {
 	// Weight is the weight encoding the caller opens the store with; a store
 	// created with another one is refused. Nil accepts the store's.
 	Weight *pagefile.WeightEncoding
+	// Codecs are the names of the codecs the caller opens the store with
+	// (codec.Named); a store created with others is refused with a
+	// *pagefile.CodecMismatchError. Nil accepts the store's.
+	Codecs *pagefile.CodecNames
 	// Label names the store in goroutine labels; empty selects "paged".
 	Label string
 }

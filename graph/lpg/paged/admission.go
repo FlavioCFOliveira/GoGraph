@@ -81,6 +81,7 @@ const (
 // Safe for concurrent use. Acquire and release take one short mutex hold.
 type admission struct {
 	limit   int
+	ended   <-chan struct{} // closed when the store stops waiting for its transactions; nil for never
 	mu      sync.Mutex
 	free    int
 	waiters list.List // of chan struct{}, oldest first
@@ -100,7 +101,8 @@ func (a *admission) held() int {
 }
 
 // acquire takes a slot, waiting in arrival order while none is free. It
-// returns ctx's error, holding no slot, when ctx ends first.
+// returns ctx's error, holding no slot, when ctx ends first, and [ErrClosed] when
+// Close gives up waiting for the transactions that hold the slots.
 func (a *admission) acquire(ctx context.Context) error {
 	a.mu.Lock()
 	if a.free > 0 && a.waiters.Len() == 0 {
@@ -115,22 +117,26 @@ func (a *admission) acquire(ctx context.Context) error {
 	start := time.Now()
 	defer func() { metrics.ObserveLatency(metricAdmissionWait, time.Since(start)) }()
 
+	var err error
 	select {
 	case <-ready:
 		return nil
 	case <-ctx.Done():
+		err = ctx.Err()
+	case <-a.ended:
+		err = ErrClosed
 	}
 	a.mu.Lock()
 	select {
 	case <-ready:
-		// Granted while ctx ended: hand the slot on.
+		// Granted while the wait ended: hand the slot on.
 		a.mu.Unlock()
 		a.release()
 	default:
 		a.waiters.Remove(elem)
 		a.mu.Unlock()
 	}
-	return ctx.Err()
+	return err
 }
 
 // publish sets the gate's gauges.

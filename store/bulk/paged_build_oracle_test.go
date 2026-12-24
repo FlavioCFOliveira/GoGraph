@@ -23,10 +23,27 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
+// stringKeys are the codec names of a weightless store with string keys.
+var stringKeys = pagefile.CodecNames{Key: "gograph/string-u32"}
+
+// namesFor returns the codec names of a store with string keys and the weights w: the
+// tests have float64 weights of a fixed width and int64 weights as varints.
+func namesFor(w pagefile.WeightEncoding) pagefile.CodecNames {
+	n := stringKeys
+	switch w.Kind {
+	case pagefile.WeightFixed:
+		n.Weight = "gograph/float64-le"
+	case pagefile.WeightCodec:
+		n.Weight = "gograph/varint"
+	}
+	return n
+}
+
 // smallBuild returns build options whose memory forces every external sort
 // to spill several runs and merge in more than one pass (fan-in 2).
 func smallBuild(w pagefile.WeightEncoding) bulk.BuildOptions {
 	return bulk.BuildOptions{
+		Codecs:         namesFor(w),
 		Weight:         w,
 		MemoryBytes:    bulk.MinBuildPageCacheBytes + 2<<20,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,

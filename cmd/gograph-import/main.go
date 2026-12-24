@@ -97,10 +97,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func main() {
@@ -174,7 +176,7 @@ func run(args []string, out io.Writer) (err error) {
 	if edges != nil {
 		in.Rels = p.relSeq(ctx, edges)
 	}
-	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight})
+	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(p.weightEnc)}})
 	if err != nil {
 		return err
 	}

@@ -72,7 +72,7 @@ var (
 	// ErrRollbackClosed reports a rollback handed to a closed pool: the
 	// transaction stays ABORTING in the active-transaction table and the
 	// next Open rolls it back.
-	ErrRollbackClosed = errors.New("undo: rollback pool closed")
+	ErrRollbackClosed = fmt.Errorf("undo: rollback pool closed: %w", pagefile.ErrStoreClosed)
 )
 
 // Restorer applies the data side of one rollback step (format §15.5): for an

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -47,12 +48,17 @@ type LegacyFormatError struct {
 	// Dir is the directory that was refused.
 	Dir string
 	// ControlVersion is the version of its WAL control file, or 0 when it
-	// holds a WAL without one (a single-file legacy log).
+	// holds a WAL without one (a single-file legacy log). It is
+	// wal.ControlVersionDevelopment for a store of a development build before
+	// storage format 2.0, which nothing converts.
 	ControlVersion uint16
 }
 
 // Error implements error; the message names the migration tool.
 func (e *LegacyFormatError) Error() string {
+	if e.ControlVersion == wal.ControlVersionDevelopment {
+		return fmt.Sprintf("store: open %q: the store was created by a development build before storage format 2.0; no conversion exists; create the store again from its source data", e.Dir)
+	}
 	return fmt.Sprintf("store: open %q (WAL control version %d): %v", e.Dir, e.ControlVersion, ErrLegacyFormat)
 }
 
@@ -348,6 +354,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		enc = opts.WeightCodec
 	}
 	weight, werr := record.DetectWeightEncoding[W](enc, po.WeightCopy)
+	names := pagefile.CodecNames{Key: codec.Name(opts.Codec), Weight: codec.Name(opts.WeightCodec)}
 	switch f {
 	case formatPaged:
 		if werr != nil {
@@ -365,7 +372,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
-		if err := createPaged(ctx, dir, weight, &po); err != nil {
+		if err := createPaged(ctx, dir, weight, names, &po); err != nil {
 			if !errors.Is(err, bulk.ErrTargetNotEmpty) {
 				return nil, err
 			}
@@ -392,9 +399,12 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 			return nil, fmt.Errorf("store: open %q: %w", dir, err)
 		}
 	}
-	po.Weight = &weight
+	po.Weight, po.Codecs = &weight, &names
 	c, err := paged.Assemble(ctx, dir, &po)
 	if err != nil {
+		if errors.Is(err, pagefile.ErrDevelopmentStore) {
+			return nil, &LegacyFormatError{Dir: dir, ControlVersion: wal.ControlVersionDevelopment}
+		}
 		if ute, ok := errors.AsType[*wal.UncleanTailError](err); ok {
 			metrics.IncCounter("store.OpenPaged.unclean", 1)
 			return nil, &UncleanPagedError{Dir: dir, TailErr: ute.Err}
@@ -451,11 +461,12 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 // store that the gate refuses.
 //
 // It builds through the filesystems of popts (see creationFS).
-func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding, popts *paged.Options) error {
+func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding, names pagefile.CodecNames, popts *paged.Options) error {
 	in := &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}}
 	data, walFS := creationFS(popts)
 	if _, err := bulk.Build(ctx, dir, in, bulk.BuildOptions{
 		Weight:         weight,
+		Codecs:         names,
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,
 		FS:             data,

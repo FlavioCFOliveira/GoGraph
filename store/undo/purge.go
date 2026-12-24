@@ -176,7 +176,7 @@ var (
 	// ErrPurgeConfig reports a [PurgeConfig] purge cannot run with.
 	ErrPurgeConfig = errors.New("undo: invalid purge configuration")
 	// ErrPurgeClosed reports a call after [Purger.Close].
-	ErrPurgeClosed = errors.New("undo: purge closed")
+	ErrPurgeClosed = fmt.Errorf("undo: purge closed: %w", pagefile.ErrStoreClosed)
 	// ErrPurgeFailed is the fail-stop state of purge: a data-side action or a
 	// structural check failed. [Purger.Err] wraps it with the cause; the
 	// worker has stopped, so undo space is no longer reclaimed and writers

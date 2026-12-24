@@ -66,7 +66,9 @@ func FuzzDecodeFileHeader(f *testing.F) {
 		}
 		// Every accepted page is canonical: re-encoding it gives the same bytes.
 		var again [PageSize]byte
-		if err := EncodeFileHeader(h, &again); err != nil || again != *page {
+		err = EncodeFileHeader(h, &again) // the stamps are not part of the header
+		copy(again[HeaderBlockBytes:stampsEnd], page[HeaderBlockBytes:stampsEnd])
+		if err != nil || again != *page {
 			t.Fatalf("accepted file header does not re-encode identically: %v", err)
 		}
 	})

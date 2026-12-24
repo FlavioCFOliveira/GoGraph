@@ -673,7 +673,7 @@ func buildLargeStore(t *testing.T, dir string) {
 			}
 		}
 	}}
-	if _, err := bulk.Build(t.Context(), dir, in, bulk.BuildOptions{}); err != nil {
+	if _, err := bulk.Build(t.Context(), dir, in, bulk.BuildOptions{Codecs: pagefile.CodecNames{Key: "gograph/string-u32"}}); err != nil {
 		t.Fatalf("bulk build: %v", err)
 	}
 }

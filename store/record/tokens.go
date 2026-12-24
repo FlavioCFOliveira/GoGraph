@@ -133,7 +133,7 @@ var (
 	// pagefile.ErrCorrupt. Nothing is created.
 	ErrTokenCollision = errors.New("record: token name key collides with another token")
 	// ErrTokenStoreClosed reports a call on a closed TokenStore.
-	ErrTokenStoreClosed = errors.New("record: token store closed")
+	ErrTokenStoreClosed = fmt.Errorf("record: token store closed: %w", pagefile.ErrStoreClosed)
 )
 
 // Token is one token as the store holds it.

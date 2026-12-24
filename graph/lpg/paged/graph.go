@@ -241,7 +241,7 @@ func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], op
 	if err != nil {
 		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
 	}
-	c, err := createAndAssemble(ctx, dir, weight, opts)
+	c, err := createAndAssemble(ctx, dir, weight, codecNames(cfg.Codec, cfg.WeightCodec), opts)
 	if err != nil {
 		return nil, errors.Join(err, removeTempDir(dir))
 	}
@@ -256,20 +256,26 @@ func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], op
 	return g, nil
 }
 
+// codecNames returns the names that a store created with key and weight records. An
+// interface that holds no weight codec gives an empty name.
+func codecNames(key, weight any) pagefile.CodecNames {
+	return pagefile.CodecNames{Key: codec.Name(key), Weight: codec.Name(weight)}
+}
+
 // createAndAssemble creates a fresh no-sync store in dir and assembles it.
 // The WAL is opened first so that its control file mints the store id the
 // data files carry; then the six files are created and the store assembled.
-func createAndAssemble(ctx context.Context, dir string, weight pagefile.WeightEncoding, opts *Options) (*Components, error) {
+func createAndAssemble(ctx context.Context, dir string, weight pagefile.WeightEncoding, codecs pagefile.CodecNames, opts *Options) (*Components, error) {
 	w, err := wal.OpenFSWithOptions(noSyncWALFS{}, filepath.Join(dir, WALFileName), wal.Options{FrameVersion: wal.PagedVersion})
 	if err != nil {
 		return nil, fmt.Errorf("paged: create WAL: %w", err)
 	}
-	storeID := w.StoreID()
+	storeID, lineage := w.StoreID(), w.Control().Lineage
 	if err := w.Close(); err != nil {
 		return nil, fmt.Errorf("paged: close WAL after creation: %w", err)
 	}
 	fsys := noSyncDataFS{inner: pagefile.NewOSFS(nil)}
-	if err := pagefile.Create(dir, pagefile.CreateOptions{FS: fsys, StoreID: storeID, Weight: weight}); err != nil {
+	if err := pagefile.Create(dir, pagefile.CreateOptions{FS: fsys, StoreID: storeID, Lineage: lineage, Weight: weight, Codecs: codecs}); err != nil {
 		return nil, fmt.Errorf("paged: create data files: %w", err)
 	}
 	var o Options

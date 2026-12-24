@@ -2,6 +2,7 @@ package pagefile
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strconv"
 )
 
@@ -12,18 +13,19 @@ const (
 	// FileMagic is the 4-byte magic at offset 32 of every file header.
 	FileMagic = "GGPF"
 	// FormatMajor and FormatMinor are the data-file format version (§2.1).
-	FormatMajor = 1
-	// FormatMinor is the minor format version this code creates stores with:
-	// [FormatMinorPackedChains]. Open accepts every minor from
-	// [FormatMinorWholeChains] to FormatMinor (§2.1, §5.1).
-	FormatMinor = FormatMinorPackedChains
-	// FormatMinorWholeChains is format 1.0: every overflow chain is made of
-	// whole pages (§10.3).
-	FormatMinorWholeChains = 0
-	// FormatMinorPackedChains is format 1.1 (task 3524, decision D629): a
-	// property value or property block chain may keep the remainder that does
-	// not fill a page in a dynamic run shared with other records (§10.5).
-	FormatMinorPackedChains = 1
+	FormatMajor = 2
+	// FormatMinor counts the development revisions of format 2.0, and Open
+	// requires equality. The release sets it to 0; from then on a minor version
+	// is information only (§5.1).
+	FormatMinor = 1
+	// ChecksumCRC32C is the checksumAlgo code of CRC32C, the only one defined
+	// (§5.1). It covers pages, checkpoint stamps and the WAL.
+	ChecksumCRC32C = 0
+	// HeaderBlockBytes is the size of the first block of page 0: the file header,
+	// which nothing writes after the creation, with its own checksum (§5.1).
+	HeaderBlockBytes = 4096
+	// MaxCodecNameBytes is the longest codec name (§5.1).
+	MaxCodecNameBytes = 64
 	// NodeSlotBytes is the node record slot size (§8.2).
 	NodeSlotBytes = 128
 	// RelSlotBytes is the relationship record slot size (§9.1).
@@ -89,7 +91,13 @@ const (
 	fhIndexPrefix    = 92
 	fhIndexHashBytes = 94
 	fhIndexHashAlgo  = 95
-	fhEnd            = 96
+	fhKeyCodecLen    = 96
+	fhWeightCodecLen = 97
+	fhChecksumAlgo   = 98
+	fhReserved99     = 99
+	fhKeyCodec       = 128
+	fhWeightCodec    = fhKeyCodec + MaxCodecNameBytes
+	fhEnd            = fhWeightCodec + MaxCodecNameBytes
 )
 
 // WeightKind is the weightKind byte of the file header (§5.1, §9.2).
@@ -159,34 +167,28 @@ type FileHeader struct {
 	CreatedUnixNano int64
 	// Weight is the store's weight encoding.
 	Weight WeightEncoding
-	// FormatMinor is the store's minor format version, from
-	// [FormatMinorWholeChains] to [FormatMinor]; the zero value is format
-	// 1.0.
-	FormatMinor uint16
+	// Codecs are the names of the codecs the store was created with.
+	Codecs CodecNames
 }
-
-// PacksChains reports whether the store's format packs chain remainders into
-// dynamic runs ([FormatMinorPackedChains]).
-func (h FileHeader) PacksChains() bool { return h.FormatMinor >= FormatMinorPackedChains }
 
 // EncodeFileHeader writes h as page 0 of a file of kind h.Kind into page:
 // the whole page is overwritten (common header with pageType FILE_HEADER and
-// pageLSN 0, the §5.1 fields, zero reserved bytes) and its checksum is set.
-// It fails, writing nothing, when h.Kind is not a data-file kind, StoreID is
-// 0, the weight encoding violates §9.2, or FormatMinor is above
-// [FormatMinor].
+// pageLSN 0, the §5.1 fields, zero reserved bytes, both checkpoint stamps
+// empty) and the checksum of the header block is set. It fails, writing nothing,
+// when h.Kind is not a data-file kind, StoreID is 0, the weight encoding violates
+// §9.2, or a codec name is not valid ([CodecNames.Validate]).
 func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	if !h.Kind.Valid() {
 		return errInvalidFileKind
-	}
-	if h.FormatMinor > FormatMinor {
-		return formatMismatch(h.Kind, "unsupported format version")
 	}
 	if h.StoreID == 0 {
 		return formatMismatch(h.Kind, "store id is zero")
 	}
 	if !h.Weight.Valid() {
 		return formatMismatch(h.Kind, "invalid weight encoding")
+	}
+	if err := h.Codecs.Validate(); err != nil {
+		return err
 	}
 	clear(page[:])
 	if err := EncodeHeader(PageHeader{Type: PageTypeFileHeader, FormatVersion: PageFormatVersion}, page[:]); err != nil {
@@ -195,7 +197,7 @@ func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	le := binary.LittleEndian
 	copy(page[fhMagic:fhMagic+4], FileMagic)
 	le.PutUint16(page[fhFormatMajor:], FormatMajor)
-	le.PutUint16(page[fhFormatMinor:], h.FormatMinor)
+	le.PutUint16(page[fhFormatMinor:], FormatMinor)
 	le.PutUint32(page[fhPageSize:], PageSize)
 	page[fhFileKind] = byte(h.Kind)
 	le.PutUint64(page[fhStoreID:], h.StoreID)
@@ -218,6 +220,9 @@ func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 	le.PutUint16(page[fhIndexPrefix:], IndexPrefixBytes)
 	page[fhIndexHashBytes] = IndexHashBytes
 	page[fhIndexHashAlgo] = IndexHashSHA256
+	page[fhKeyCodecLen] = byte(copy(page[fhKeyCodec:], h.Codecs.Key))          //nolint:gosec // G115: at most MaxCodecNameBytes, checked above
+	page[fhWeightCodecLen] = byte(copy(page[fhWeightCodec:], h.Codecs.Weight)) //nolint:gosec // G115: as above
+	page[fhChecksumAlgo] = ChecksumCRC32C
 	SetCRC(page, 0, h.Kind)
 	return nil
 }
@@ -228,10 +233,15 @@ func EncodeFileHeader(h FileHeader, page *[PageSize]byte) error {
 // of §4.4 yields a *[CorruptError]. A page that is intact but records another
 // format version, page size, file kind or compiled parameter, a zero store id,
 // non-zero reserved bytes or an invalid weight encoding yields a
-// *[FormatError]. It allocates nothing and has no side effect.
+// *[FormatError]. A page of a development build before format 2.0 yields a
+// *[FormatError] that also satisfies errors.Is(err, [ErrDevelopmentStore]). The
+// checkpoint stamps are not read ([DecodeStamps]). It has no side effect.
 func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 	if !k.Valid() {
 		return FileHeader{}, errInvalidFileKind
+	}
+	if isDevelopmentHeader(page, k) {
+		return FileHeader{}, &FormatError{File: k, Reason: "created by a development build before format 2.0", development: true}
 	}
 	empty, err := VerifyCRC(page, 0, k)
 	if err != nil {
@@ -254,9 +264,11 @@ func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 	if string(page[fhMagic:fhMagic+4]) != FileMagic {
 		return FileHeader{}, formatMismatch(k, "bad magic")
 	}
-	minor := le.Uint16(page[fhFormatMinor:])
-	if le.Uint16(page[fhFormatMajor:]) != FormatMajor || minor > FormatMinor {
-		return FileHeader{}, formatMismatch(k, "unsupported format version")
+	if major, minor := le.Uint16(page[fhFormatMajor:]), le.Uint16(page[fhFormatMinor:]); major != FormatMajor || minor != FormatMinor {
+		return FileHeader{}, formatMismatch(k, fmt.Sprintf("format version %d.%d, this build reads %d.%d", major, minor, FormatMajor, FormatMinor))
+	}
+	if page[fhChecksumAlgo] != ChecksumCRC32C {
+		return FileHeader{}, formatMismatch(k, "unknown checksum algorithm")
 	}
 	if le.Uint32(page[fhPageSize:]) != PageSize {
 		return FileHeader{}, formatMismatch(k, "page size differs from the compiled page size")
@@ -282,16 +294,18 @@ func DecodeFileHeader(page *[PageSize]byte, k FileKind) (FileHeader, error) {
 		page[fhIndexHashAlgo] != IndexHashSHA256 {
 		return FileHeader{}, formatMismatch(k, "store parameter differs from the compiled constants")
 	}
-	for _, b := range page[fhEnd:] {
-		if b != 0 {
-			return FileHeader{}, formatMismatch(k, "reserved header bytes are not zero")
-		}
+	if !zeroBytes(page[fhReserved99:fhKeyCodec]) || !zeroBytes(page[fhEnd:HeaderBlockBytes]) || !zeroBytes(page[stampsEnd:]) {
+		return FileHeader{}, formatMismatch(k, "reserved header bytes are not zero")
+	}
+	names, ok := decodeCodecNames(page)
+	if !ok {
+		return FileHeader{}, formatMismatch(k, "invalid codec name")
 	}
 	out := FileHeader{
 		Kind:            k,
 		StoreID:         le.Uint64(page[fhStoreID:]),
 		CreatedUnixNano: int64(le.Uint64(page[fhCreated:])), //nolint:gosec // G115: i64 field decoded from its two's-complement bits (§5.1).
-		FormatMinor:     minor,
+		Codecs:          names,
 	}
 	if out.StoreID == 0 {
 		return FileHeader{}, formatMismatch(k, "store id is zero")

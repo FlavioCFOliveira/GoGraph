@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -545,6 +546,11 @@ func treeBytes(paths ...string) (uint64, error) {
 	return n, nil
 }
 
+// codecNames returns the names of the codecs the new store records.
+func codecNames[N comparable, W any](cfg *Config[N, W]) pagefile.CodecNames {
+	return pagefile.CodecNames{Key: codec.Name(cfg.Codec), Weight: codec.Name(cfg.WeightCodec)}
+}
+
 // build runs steps 2–5.
 func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], rep *Report, staging, runDir string, weight pagefile.WeightEncoding) error {
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
@@ -584,7 +590,7 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	crashpoint.Breakpoint(CrashpointSort)
 	stats, err := bulk.Build(ctx, staging, &bulk.Input{
 		Nodes: p.nodes(ctx), Rels: p.rels(ctx), Indexes: idx, Constraints: cons,
-	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, MemoryBytes: cfg.MemoryBytes - share})
+	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, Codecs: codecNames(cfg), MemoryBytes: cfg.MemoryBytes - share})
 	if err != nil {
 		return fmt.Errorf("migrate: bulk build: %w", err)
 	}
@@ -616,9 +622,10 @@ func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate
 	if err != nil {
 		return err
 	}
+	names := codecNames(cfg)
 	c, err := paged.Assemble(ctx, staging, &paged.Options{
 		PageCacheBytes: pageCache, MemoryBudgetBytes: cfg.MemoryBytes, WALBufferBytes: wal.DefaultBufferBytes,
-		Weight: &weight, Label: "migrate",
+		Weight: &weight, Codecs: &names, Label: "migrate",
 	})
 	if err != nil {
 		return fmt.Errorf("migrate: assemble the built store: %w", err)

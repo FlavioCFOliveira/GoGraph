@@ -237,7 +237,7 @@ func (r *recorder[N, W]) bulkGraph(cfg adjlist.Config) (*lpg.Graph[N, W], error)
 	ctx := context.Background()
 	in := &bulk.Input{Nodes: r.bulkNodes(keys), Rels: r.bulkRels(weights)}
 	if _, err := bulk.Build(ctx, dir, in, bulk.BuildOptions{
-		Weight: weight, MemoryBytes: fixtureBuildMemory, PageCacheBytes: fixtureBuildPageCache,
+		Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(keys), Weight: codec.Name(weights)}, MemoryBytes: fixtureBuildMemory, PageCacheBytes: fixtureBuildPageCache,
 	}); err != nil {
 		return nil, errors.Join(fmt.Errorf("shapegen: bulk build: %w", err), os.RemoveAll(dir))
 	}

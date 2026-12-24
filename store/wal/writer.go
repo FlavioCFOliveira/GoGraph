@@ -109,6 +109,10 @@ type Options struct {
 	// cleanly is refused without a write (storage format §15.7). False keeps
 	// the default: the damaged tail is left intact and appends land behind it.
 	RefuseUncleanTail bool
+	// Lock, when non-nil, is the lock of the directory, which the caller took with
+	// [LockDir] to look at the store before it opens the log. The open takes it over:
+	// the writer gives it back at Close, a failed open at once. [OpenWithOptions] only.
+	Lock *DirLock
 }
 
 // ErrUncleanTail reports a log whose open-time scan stopped at a frame that
@@ -458,15 +462,17 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 	defer metrics.Time("store.wal.Open").Stop()
 	segSize, err := opts.segmentSize()
 	if err != nil {
+		opts.Lock.Unlock()
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
 	version, err := opts.frameVersion()
 	if err != nil {
+		opts.Lock.Unlock()
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
-	lockFile, err := acquireLock(LockPath(walPath))
+	lockFile, err := opts.Lock.take(walPath)
 	if err != nil {
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err // ErrWALLocked or a wrapped OS error
@@ -614,7 +620,10 @@ func (w *Writer) initControl(lfs LogFS) (Control, error) {
 		Version:          ControlVersion,
 	}
 	if w.frameVersion == PagedVersion {
-		c.Version = ControlVersionPaged
+		c.Version, c.CheckpointSeq = ControlVersionPaged, 1
+		if c.Lineage, err = newStoreID(); err != nil {
+			return Control{}, err
+		}
 	}
 	if migrating {
 		c.Flags = ControlLegacyV1Pending
@@ -622,7 +631,7 @@ func (w *Writer) initControl(lfs LogFS) (Control, error) {
 		metrics.IncCounter("store.wal.migrate.started", 1)
 	}
 	b := encodeControl(c)
-	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:],
+	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b,
 		"wal.control.tmp-written-pre-rename", "wal.control.renamed-pre-dirfsync"); err != nil {
 		return Control{}, err
 	}
@@ -1770,17 +1779,28 @@ func (w *Writer) MarkCheckpoint(redoPos int64) error {
 		}
 	}
 	c.Flags |= ControlPrefixTruncated
+	if c.Version == ControlVersionPaged {
+		c.CheckpointSeq++
+	}
 	c.OldestRetainedPos = uint64(or) //nolint:gosec // G115: positions are non-negative
 	c.PrevFramePosAtOR = framePosToCtl(prev)
 	c.CheckpointRedoPos = uint64(redoPos)
 	b := encodeControl(c)
-	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:],
+	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b,
 		"checkpoint.control-tmp-pre-rename", "checkpoint.control-renamed-pre-dirfsync"); err != nil {
 		metrics.IncCounter("store.wal.MarkCheckpoint.errors", 1)
 		return err
 	}
 	w.ctl = c
 	return nil
+}
+
+// Control returns the control file as the writer last read or wrote it, the zero value
+// for a writer without segments. Safe for concurrent use.
+func (w *Writer) Control() Control {
+	w.ctlMu.Lock()
+	defer w.ctlMu.Unlock()
+	return w.ctl
 }
 
 // ControlVersion returns the version of the control file the writer last read
@@ -1826,7 +1846,7 @@ func (w *Writer) MarkFormatCurrent() error {
 	c := w.ctl
 	c.Version = ControlVersion
 	b := encodeControl(c)
-	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:],
+	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b,
 		"wal.control-v2.tmp-pre-rename", "wal.control-v2.renamed-pre-dirfsync"); err != nil {
 		metrics.IncCounter("store.wal.MarkFormatCurrent.errors", 1)
 		return err
@@ -1913,7 +1933,7 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 		c := w.ctl
 		c.Flags &^= ControlLegacyV1Pending
 		b := encodeControl(c)
-		if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:], "", ""); err != nil {
+		if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b, "", ""); err != nil {
 			return reclaimed, err
 		}
 		w.ctl = c

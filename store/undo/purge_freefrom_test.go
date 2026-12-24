@@ -366,6 +366,7 @@ func ffCreatePagedStore(ctx context.Context, d *simdisk.Disk, tmp, dir string) e
 	src := filepath.Join(tmp, "store")
 	in := &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}}
 	if _, err := bulk.Build(ctx, src, in, bulk.BuildOptions{
+		Codecs:         pagefile.CodecNames{Key: "gograph/string-u32"},
 		Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightNone},
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,

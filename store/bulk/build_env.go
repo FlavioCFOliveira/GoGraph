@@ -90,7 +90,7 @@ func (b *builder) open(ctx context.Context) error {
 		return fmt.Errorf("bulk: open WAL: %w", err)
 	}
 	e.wal = w
-	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: b.fs.data, StoreID: w.StoreID(), Weight: b.cfg.weight}); err != nil {
+	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: b.fs.data, StoreID: w.StoreID(), Lineage: w.Control().Lineage, Weight: b.cfg.weight, Codecs: b.cfg.codecs}); err != nil {
 		return fmt.Errorf("bulk: create data files: %w", err)
 	}
 	weight := b.cfg.weight
@@ -301,7 +301,7 @@ func (e *env) writeChain(ctx context.Context, owner uint64, data []byte) (record
 func (e *env) writePackedChain(ctx context.Context, owner uint64, data []byte) (record.ChainRef, error) {
 	total := uint64(len(data))
 	head, packed := record.PackedHeadBytes(total)
-	if !packed || !e.files.PacksChains() || total > record.MaxValueBytes {
+	if !packed || total > record.MaxValueBytes {
 		return e.writeChain(ctx, owner, data)
 	}
 	var next uint64

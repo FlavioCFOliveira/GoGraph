@@ -39,3 +39,7 @@ func releaseRange(b []byte) error {
 	clear(b)
 	return nil
 }
+
+// dropRange does nothing: b may still be read, and the whole allocation goes with
+// the arena.
+func dropRange([]byte) error { return nil }

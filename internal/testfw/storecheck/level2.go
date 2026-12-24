@@ -345,7 +345,7 @@ func (c *checker) parseDynamicPage(pg uint64, p *page) {
 			reason = fmt.Sprintf("unit count %d at unit %d", n, u)
 		case pb < 1 || pb > n*record.DynUnitBytes-record.DynRunHeaderBytes:
 			reason = fmt.Sprintf("payload of %d bytes in %d units", pb, n)
-		case kind < record.OwnerNode || kind > record.OwnerChain || (kind == record.OwnerChain && !c.hdr.PacksChains()):
+		case kind < record.OwnerNode || kind > record.OwnerChain:
 			reason = fmt.Sprintf("owner kind %d", kind)
 		case !allZero(p[off+record.DynRunHeaderBytes+pb : off+n*record.DynUnitBytes]):
 			reason = "run padding not zero"

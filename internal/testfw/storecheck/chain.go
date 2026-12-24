@@ -41,9 +41,6 @@ func (r chainReader) ReadChain(_ context.Context, ref record.ChainRef, owner uin
 	if !ref.Packed() {
 		return r.walk(ref.Page(), ref.Total, owner, dst)
 	}
-	if !c.hdr.PacksChains() {
-		return dst, fmt.Errorf("%w: packed chain %d:%d in a format 1.0 store", errChain, ref.Page(), ref.Ptr.Offset())
-	}
 	n, ok := record.PackedHeadBytes(ref.Total)
 	if !ok {
 		return dst, fmt.Errorf("%w: packed chain of %d bytes cannot be packed", errChain, ref.Total)

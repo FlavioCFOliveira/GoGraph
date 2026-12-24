@@ -36,7 +36,7 @@ func TestCRCDetectsEveryBitFlip(t *testing.T) {
 	var page [pagefile.PageSize]byte
 	for range flipPages {
 		k := testfw.Pick(r, []pagefile.FileKind{pagefile.FileKindNodes, pagefile.FileKindRels, pagefile.FileKindProps, pagefile.FileKindDense, pagefile.FileKindIndex, pagefile.FileKindUndo})
-		pageNo := randgen.Uint64(r, 0, 1<<48-1)
+		pageNo := randgen.Uint64(r, 1, 1<<48-1) // the checksum of page 0 covers its header block only
 		randomPage(r, &page, pageNo, k)
 		if empty, err := pagefile.VerifyCRC(&page, pageNo, k); err != nil || empty {
 			t.Fatalf("VerifyCRC of an intact page: empty %v err %v", empty, err)
@@ -69,7 +69,11 @@ func TestCRCReference(t *testing.T) {
 		pageNo := randgen.Uint64(r, 0, 1<<48-1)
 		randomPage(r, &page, pageNo, k)
 		c := crc32.Update(0, table, page[0:8])
-		c = crc32.Update(c, table, page[12:])
+		if pageNo == 0 {
+			c = crc32.Update(c, table, page[12:pagefile.HeaderBlockBytes])
+		} else {
+			c = crc32.Update(c, table, page[12:])
+		}
 		var tail [9]byte
 		binary.LittleEndian.PutUint64(tail[:8], pageNo)
 		tail[8] = byte(k)

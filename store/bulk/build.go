@@ -323,6 +323,10 @@ type BuildOptions struct {
 	Statistics StatsBuilder
 	// Weight is the store's weight encoding (§9.2), fixed at creation.
 	Weight pagefile.WeightEncoding
+	// Codecs are the names of the codecs that encoded the node keys and the weights of
+	// the input (codec.Name), fixed at creation: the store opens only with codecs of
+	// these names. Leave a name empty only for a codec without one.
+	Codecs pagefile.CodecNames
 	// MemoryBytes bounds the build's memory: page cache, sort buffers and
 	// dictionaries; 0 selects DefaultBuildMemoryBytes.
 	MemoryBytes int64
@@ -413,6 +417,7 @@ type buildConfig struct {
 	logger      *slog.Logger
 	statistics  StatsBuilder
 	weight      pagefile.WeightEncoding
+	codecs      pagefile.CodecNames
 	memory      int64
 	cache       int64
 	sortChunk   int
@@ -425,7 +430,7 @@ type buildConfig struct {
 // resolveOptions validates opts and applies the defaults.
 func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c := &buildConfig{
-		logger: opts.Logger, statistics: opts.Statistics, weight: opts.Weight,
+		logger: opts.Logger, statistics: opts.Statistics, weight: opts.Weight, codecs: opts.Codecs,
 		memory: opts.MemoryBytes, cache: opts.PageCacheBytes, sample: opts.StatsSampleNodes,
 		preserveIDs: opts.PreserveIDs,
 	}
@@ -439,6 +444,9 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c.fs = fsys
 	if !c.weight.Valid() {
 		return nil, fmt.Errorf("%w: invalid weight encoding", ErrInvalidInput)
+	}
+	if err := c.codecs.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	if c.memory == 0 {
 		c.memory = DefaultBuildMemoryBytes

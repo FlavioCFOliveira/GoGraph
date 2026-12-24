@@ -43,7 +43,7 @@ A store in the legacy snapshot + WAL format is converted offline by `cmd/gograph
 
 | Path | Content |
 |---|---|
-| `wal.control` | WAL control file, version 3; its durable rename commits the creation of the store |
+| `wal.control` | WAL control file, version 4; its durable rename commits the creation of the store |
 | `wal` | A fixed marker, 54 bytes, with which a release that predates `wal.control` refuses the store instead of reading it |
 | `wal.d/` | WAL segments (`wal.DefaultSegmentSize` = 16 MiB) |
 | `wal.lock` | WAL lock; a second process opening the store gets `wal.ErrWALLocked` |
@@ -125,12 +125,19 @@ The format gate runs first and writes nothing (format §3.3):
 | Directory holds | Result |
 |---|---|
 | absent or empty | a new, empty store is created by `bulk.Build` with no input, then opened |
-| `wal.control` v3 and `pages/` | the store is opened and recovered (§7) |
+| `wal.control` v4 and `pages/` | the store is opened and recovered (§7) |
+| a store of a development build before storage format 2.0 (`wal.control` v3) | `*store.LegacyFormatError`; no conversion exists: create the store again from its source data |
+| a store created with other codecs | `*store.CodecMismatchError` (wraps `store.ErrFormat`), see below |
+| a store of a newer format or with a feature this build does not know | error wrapping `store.ErrFormat` |
 | `wal.control` v1/v2, or a single-file WAL without control file | `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`); its message names `cmd/gograph-migrate` |
 | a creation that never committed: `.bulk-build/` or `pages.tmp/` without `wal.control` | `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired: remove the directory and create the store again |
-| `wal.control` v3 without `pages/`, or `pages/` or `wal.d/` of a committed store without `wal.control` | error wrapping `store.ErrCorruption` that names what is missing; keep the directory and restore the missing part or the whole directory from a backup |
+| `wal.control` v4 without `pages/`, or `pages/` or `wal.d/` of a committed store without `wal.control` | error wrapping `store.ErrCorruption` that names what is missing; keep the directory and restore the missing part or the whole directory from a backup |
 | a store that another process has open or is creating | error wrapping `wal.ErrWALLocked` |
 | anything else | `bulk.ErrTargetNotEmpty` |
+
+An open that refuses a store has written nothing.
+
+**Codecs.** A store records the names of its key and weight codecs when it is created (`codec.Named`) and opens only with codecs of the same names. The built-in codecs have names that describe the bytes, so a store written with `codec.Int()` opens with `codec.Int64()`. **Give a codec of your own a name before you create a store with it.** Two codecs without names cannot be told apart: the wrong one can read keys as other values, or add keys in another form, without an error. The name, or its absence, cannot be changed later. A caller of `bulk.Build` passes the names in `BuildOptions.Codecs`.
 
 A WAL whose scan stops at a frame that fails its checksum, cannot be decoded, or at a damaged segment set is refused with `*store.UncleanPagedError` (wraps `store.ErrUncleanRecovery` and the scan error) before anything is written; a torn final frame is clean. The paged engine has no read-only open.
 
@@ -240,6 +247,19 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 
 `DB.CloseCtx` runs format §15.8: refuse new work; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher and the prefetcher; let purge finish, for at most 1 s and within `ctx` (what it leaves is purged after the next open); stop purge and the rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
 
+**When the wait ends first.** `CloseCtx` returns an error wrapping `paged.ErrTransactionsRemain` and `ctx`'s error, and the store is closed all the same. The host may keep running: a reader, a writer, a cursor or an index build that is still at work ends with an error that matches `lpg.ErrClosed`, never with data of another page and never with a fault. A commit that returned nil before is durable. A wait that only a transaction still open could end (an index build, a write that waits for admission) ends with the same error. End such a transaction or view as usual; its `Commit` fails, and the next open rolls it back.
+
+What the host gets back, and when:
+
+| Resource | Given back |
+|---|---|
+| memory of the page cache | when Close returns, except a page that a goroutine holds latched at that moment (and its neighbours in the same VM page), which goes with the address space |
+| address space of the page cache | at a garbage collection after nothing refers to the store any more: the graph, its views, transactions, cursors and results. A host that keeps one of them keeps the addresses, not the memory |
+| data files, WAL, the store lock | when Close returns |
+| directory of an in-memory store | when Close returns; an error of Close names what could not be deleted |
+
+On Windows, and in a build with `-race`, the memory goes with the address space.
+
 ## 9. Errors
 
 | Error | Meaning |
@@ -249,7 +269,7 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 | `store.ErrDiskFull` | a data file could not grow; transient, nothing acknowledged was lost |
 | `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient |
 | `store.ErrStoreUnavailable` | the store fail-stopped; every write returns it until the store is closed and opened again (§12) |
-| `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. A caller that uses the cursors of `Kernel()` itself gets the storage error, such as `pagecache.ErrClosed` |
+| `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. The errors of the cursors of `Kernel()` match it too |
 | `store.ErrLegacyFormat`, `store.ErrUncommittedStore`, `store.ErrUncleanRecovery` | refused opens (§3) |
 | `paged.ErrTxTooLarge`, `txn.ErrTransactionTooLarge`, `undo.ErrTxUndoLimit` | transaction above a size bound (§5.4, §5.5) |
 | `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` | undo space or undo streams exhausted; transient |

@@ -655,7 +655,8 @@ func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn 
 // awaitSnapshotsFrom waits until no snapshot that started before ts is
 // registered in the horizon: every transaction that began before the commit
 // at ts was published has ended. It polls the horizon with a bounded
-// back-off and returns ctx's error when ctx ends first.
+// back-off and returns ctx's error when ctx ends first, or [ErrClosed] when Close
+// gives up waiting for them.
 //
 // When ctx carries a waitstate.Session (the isolation harness), the wait is
 // reported parked while the horizon is below ts.
@@ -686,6 +687,8 @@ func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-g.c.ended:
+			return ErrClosed
 		case <-timer.C:
 		}
 		delay = min(2*delay, snapshotWaitCeiling)

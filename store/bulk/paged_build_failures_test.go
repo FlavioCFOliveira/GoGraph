@@ -123,16 +123,16 @@ func TestBuildBudgetRefusal(t *testing.T) {
 		}
 	}
 	small := func(shared int64) bulk.BuildOptions {
-		return bulk.BuildOptions{MemoryBytes: bulk.MinBuildPageCacheBytes + shared, PageCacheBytes: bulk.MinBuildPageCacheBytes}
+		return bulk.BuildOptions{Codecs: stringKeys, MemoryBytes: bulk.MinBuildPageCacheBytes + shared, PageCacheBytes: bulk.MinBuildPageCacheBytes}
 	}
 	for _, tc := range []struct {
 		name  string
 		opts  bulk.BuildOptions
 		nodes iter.Seq2[*bulk.Node, error] // nil: a stream that must not be read
 	}{
-		{"page-cache-below-minimum", bulk.BuildOptions{MemoryBytes: 64 * mib, PageCacheBytes: bulk.MinBuildPageCacheBytes - pagefile.PageSize}, nil},
-		{"page-cache-takes-everything", bulk.BuildOptions{MemoryBytes: 16 * mib, PageCacheBytes: 16 * mib}, nil},
-		{"default-memory-below-cache", bulk.BuildOptions{PageCacheBytes: bulk.DefaultBuildMemoryBytes}, nil},
+		{"page-cache-below-minimum", bulk.BuildOptions{Codecs: stringKeys, MemoryBytes: 64 * mib, PageCacheBytes: bulk.MinBuildPageCacheBytes - pagefile.PageSize}, nil},
+		{"page-cache-takes-everything", bulk.BuildOptions{Codecs: stringKeys, MemoryBytes: 16 * mib, PageCacheBytes: 16 * mib}, nil},
+		{"default-memory-below-cache", bulk.BuildOptions{Codecs: stringKeys, PageCacheBytes: bulk.DefaultBuildMemoryBytes}, nil},
 		{"sort-buffers-below-minimum", small(400 << 10), nil},
 		// NOTE 5161 regression: sort buffers that pass the share rule but do
 		// not fit beside the page cache's bookkeeping are refused before
@@ -174,37 +174,37 @@ func TestBuildInvalidInput(t *testing.T) {
 		opts     bulk.BuildOptions
 		sentinel error
 	}{
-		{"no-node-stream", bulk.Input{}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"invalid-weight-encoding", bulk.Input{Nodes: two}, bulk.BuildOptions{Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 17}}, bulk.ErrInvalidInput},
-		{"negative-memory", bulk.Input{Nodes: two}, bulk.BuildOptions{MemoryBytes: -1}, bulk.ErrInvalidInput},
-		{"cache-not-page-multiple", bulk.Input{Nodes: two}, bulk.BuildOptions{MemoryBytes: 64 << 20, PageCacheBytes: bulk.MinBuildPageCacheBytes + 1}, bulk.ErrInvalidInput},
-		{"nil-node", bulk.Input{Nodes: func(yield func(*bulk.Node, error) bool) { yield(nil, nil) }}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+		{"no-node-stream", bulk.Input{}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"invalid-weight-encoding", bulk.Input{Nodes: two}, bulk.BuildOptions{Codecs: stringKeys, Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 17}}, bulk.ErrInvalidInput},
+		{"negative-memory", bulk.Input{Nodes: two}, bulk.BuildOptions{Codecs: stringKeys, MemoryBytes: -1}, bulk.ErrInvalidInput},
+		{"cache-not-page-multiple", bulk.Input{Nodes: two}, bulk.BuildOptions{Codecs: stringKeys, MemoryBytes: 64 << 20, PageCacheBytes: bulk.MinBuildPageCacheBytes + 1}, bulk.ErrInvalidInput},
+		{"nil-node", bulk.Input{Nodes: func(yield func(*bulk.Node, error) bool) { yield(nil, nil) }}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"duplicate-property-key", bulk.Input{Nodes: nodeSeq(propNode("A",
-			bulk.Property{Key: "x", Value: lpg.Int64Value(1)}, bulk.Property{Key: "x", Value: lpg.Int64Value(2)}))}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"duplicate-user-key", bulk.Input{Nodes: nodeSeq(bulk.Node{Key: key("a")}, bulk.Node{Key: key("b")}, bulk.Node{Key: key("a")})}, bulk.BuildOptions{}, bulk.ErrDuplicateKey},
-		{"duplicate-long-user-key", bulk.Input{Nodes: nodeSeq(bulk.Node{Key: key(longString(1, 3000))}, bulk.Node{Key: key(longString(1, 3000))})}, bulk.BuildOptions{}, bulk.ErrDuplicateKey},
-		{"preserved-id-zero", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 0})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"preserved-ids-descending", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 5}, bulk.Node{ID: 4})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"preserved-ids-repeated", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 5}, bulk.Node{ID: 5})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"preserved-id-above-max", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: record.MaxNodeID + 1})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"preserved-rel-id-zero", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 2})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"rel-endpoint-zero", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 0, Dst: 2})}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"rel-source-not-a-node", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 3, Dst: 1})}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"rel-target-not-a-node", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 9})}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+			bulk.Property{Key: "x", Value: lpg.Int64Value(1)}, bulk.Property{Key: "x", Value: lpg.Int64Value(2)}))}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"duplicate-user-key", bulk.Input{Nodes: nodeSeq(bulk.Node{Key: key("a")}, bulk.Node{Key: key("b")}, bulk.Node{Key: key("a")})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrDuplicateKey},
+		{"duplicate-long-user-key", bulk.Input{Nodes: nodeSeq(bulk.Node{Key: key(longString(1, 3000))}, bulk.Node{Key: key(longString(1, 3000))})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrDuplicateKey},
+		{"preserved-id-zero", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 0})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"preserved-ids-descending", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 5}, bulk.Node{ID: 4})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"preserved-ids-repeated", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 5}, bulk.Node{ID: 5})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"preserved-id-above-max", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: record.MaxNodeID + 1})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"preserved-rel-id-zero", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 2})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"rel-endpoint-zero", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 0, Dst: 2})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"rel-source-not-a-node", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 3, Dst: 1})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"rel-target-not-a-node", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 9})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"rel-endpoint-is-a-hole", bulk.Input{Nodes: nodeSeq(bulk.Node{ID: 1}, bulk.Node{ID: 3}),
-			Rels: relsOf(bulk.Rel{ID: 1, Type: "T", Src: 1, Dst: 2})}, bulk.BuildOptions{PreserveIDs: true}, bulk.ErrInvalidInput},
-		{"rel-endpoint-above-max", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: record.MaxNodeID + 1, Dst: 1})}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+			Rels: relsOf(bulk.Rel{ID: 1, Type: "T", Src: 1, Dst: 2})}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true}, bulk.ErrInvalidInput},
+		{"rel-endpoint-above-max", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: record.MaxNodeID + 1, Dst: 1})}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"fixed-weight-wrong-width", bulk.Input{Nodes: two, Rels: relsOf(bulk.Rel{Type: "T", Src: 1, Dst: 2, Weight: []byte{1, 2}})},
-			bulk.BuildOptions{Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8}}, bulk.ErrInvalidInput},
+			bulk.BuildOptions{Codecs: stringKeys, Weight: pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8}}, bulk.ErrInvalidInput},
 		{"index-name-reused", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", PropKey: "x", Kind: bulk.IndexRange}},
-			Constraints: []bulk.ConstraintDef{{Name: "i", Token: "A", PropKey: "x", Entity: index.EntityNode, Kind: index.ConstraintUnique}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"index-unnamed", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Token: "A", PropKey: "x", Kind: bulk.IndexRange}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"index-unknown-kind", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", PropKey: "x", Kind: 9}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
-		{"lookup-index-with-token", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", Kind: bulk.IndexRelLookup}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+			Constraints: []bulk.ConstraintDef{{Name: "i", Token: "A", PropKey: "x", Entity: index.EntityNode, Kind: index.ConstraintUnique}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"index-unnamed", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Token: "A", PropKey: "x", Kind: bulk.IndexRange}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"index-unknown-kind", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", PropKey: "x", Kind: 9}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
+		{"lookup-index-with-token", bulk.Input{Nodes: two, Indexes: []bulk.IndexDef{{Name: "i", Token: "A", Kind: bulk.IndexRelLookup}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"constraint-bad-type", bulk.Input{Nodes: two, Constraints: []bulk.ConstraintDef{{Name: "c", Token: "A", PropKey: "x",
-			TypeText: "NOT A TYPE", Entity: index.EntityNode, Kind: index.ConstraintPropertyType}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+			TypeText: "NOT A TYPE", Entity: index.EntityNode, Kind: index.ConstraintPropertyType}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 		{"constraint-type-on-unique", bulk.Input{Nodes: two, Constraints: []bulk.ConstraintDef{{Name: "c", Token: "A", PropKey: "x",
-			TypeText: "INTEGER", Entity: index.EntityNode, Kind: index.ConstraintUnique}}}, bulk.BuildOptions{}, bulk.ErrInvalidInput},
+			TypeText: "INTEGER", Entity: index.EntityNode, Kind: index.ConstraintUnique}}}, bulk.BuildOptions{Codecs: stringKeys}, bulk.ErrInvalidInput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -262,7 +262,7 @@ func TestBuildConstraintViolation(t *testing.T) {
 			t.Run(tc.name+"/"+tg.name, func(t *testing.T) {
 				t.Parallel()
 				dir := tg.prepare(t)
-				_, err := bulk.Build(t.Context(), dir, &tc.in, bulk.BuildOptions{})
+				_, err := bulk.Build(t.Context(), dir, &tc.in, bulk.BuildOptions{Codecs: stringKeys})
 				cv, ok := errors.AsType[*bulk.ConstraintViolationError](err)
 				if !ok || !errors.Is(err, index.ErrConstraintViolation) {
 					t.Fatalf("Build = %v, want a *ConstraintViolationError", err)
@@ -312,7 +312,7 @@ func TestBuildTargetNotEmpty(t *testing.T) {
 			dir := filepath.Join(ramDir(t), "store")
 			tc.setup(t, dir)
 			before := dirEntries(t, filepath.Dir(dir))
-			_, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodesOf(1, "A")}, bulk.BuildOptions{})
+			_, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodesOf(1, "A")}, bulk.BuildOptions{Codecs: stringKeys})
 			if !errors.Is(err, bulk.ErrTargetNotEmpty) {
 				t.Fatalf("Build = %v, want ErrTargetNotEmpty", err)
 			}
@@ -375,7 +375,7 @@ func TestBuildCancellation(t *testing.T) {
 				dir := tg.prepare(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				opts := bulk.BuildOptions{}
+				opts := bulk.BuildOptions{Codecs: stringKeys}
 				if tc.stats != nil {
 					opts.Statistics = tc.stats(cancel)
 				}
@@ -447,7 +447,7 @@ func TestBuildStatistics(t *testing.T) {
 					}
 				}
 			}
-			if _, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodes}, bulk.BuildOptions{Statistics: fs, StatsSampleNodes: tc.sample}); err != nil {
+			if _, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodes}, bulk.BuildOptions{Codecs: stringKeys, Statistics: fs, StatsSampleNodes: tc.sample}); err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			if len(fs.observed) != tc.want || fs.sampled != tc.sampled {
@@ -494,7 +494,7 @@ func TestBuildPreservedIDs(t *testing.T) {
 		rels[i] = bulk.Rel{ID: id, Type: "R", Src: nodeIDs[i], Dst: nodeIDs[len(nodeIDs)-1-i]}
 	}
 	dir := filepath.Join(ramDir(t), "store")
-	stats, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodeSeq(nodes...), Rels: relsOf(rels...)}, bulk.BuildOptions{PreserveIDs: true})
+	stats, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodeSeq(nodes...), Rels: relsOf(rels...)}, bulk.BuildOptions{Codecs: stringKeys, PreserveIDs: true})
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -554,7 +554,7 @@ func TestBuildPreservedIDs(t *testing.T) {
 func TestBuildEmptyStoreOpens(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(ramDir(t), "store")
-	stats, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodeSeq()}, bulk.BuildOptions{})
+	stats, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodeSeq()}, bulk.BuildOptions{Codecs: stringKeys})
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -591,7 +591,7 @@ func TestBuildEmptyStoreOpens(t *testing.T) {
 func TestBuildPublicationCommitPoint(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(ramDir(t), "store")
-	if _, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodesOf(5, "A")}, bulk.BuildOptions{}); err != nil {
+	if _, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodesOf(5, "A")}, bulk.BuildOptions{Codecs: stringKeys}); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	control := wal.ControlPath(filepath.Join(dir, "wal"))

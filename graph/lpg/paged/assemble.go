@@ -14,7 +14,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -37,7 +36,7 @@ var (
 	// ErrInvalidOptions reports an [Options] field out of range.
 	ErrInvalidOptions = errors.New("paged: invalid options")
 	// ErrClosed reports an operation on a store after Close began.
-	ErrClosed = storeerr.ErrClosed
+	ErrClosed = pagefile.ErrStoreClosed
 	// ErrTransactionsRemain reports a Close whose ctx ended while a reader
 	// or a write transaction was still registered (§15.8 step 2); the error
 	// also wraps ctx's error. Close then releases the store anyway, and the
@@ -182,8 +181,11 @@ type Components struct {
 	life context.Context //nolint:containedctx // the goroutines' lifetime, cancelled by Close
 	stop context.CancelFunc
 
-	started   atomic.Bool
-	closing   atomic.Bool
+	started atomic.Bool
+	closing atomic.Bool
+	// ended is closed once Close no longer waits for the open transactions: a wait
+	// that only one of them could end stops then with [ErrClosed] (rmp #4010).
+	ended     chan struct{}
 	closeOnce sync.Once
 	closeErr  error
 	// built lists, in construction order, the release of every component
@@ -252,7 +254,7 @@ func Assemble(ctx context.Context, dir string, opts *Options) (*Components, erro
 	if err != nil {
 		return nil, err
 	}
-	c := &Components{Dir: dir, WALPath: filepath.Join(dir, WALFileName), commitHooks: o.CommitHooks}
+	c := &Components{Dir: dir, WALPath: filepath.Join(dir, WALFileName), commitHooks: o.CommitHooks, ended: make(chan struct{})}
 	if err := c.assemble(ctx, &o); err != nil {
 		return nil, errors.Join(err, c.release())
 	}
@@ -287,10 +289,14 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	if c.Budget, err = memtrack.NewBudget(o.MemoryBudgetBytes, o.PageCacheBytes); err != nil {
 		return fmt.Errorf("paged: memory budget: %w", err)
 	}
-	if err := c.openWAL(o); err != nil {
+	ctl, lock, err := c.readControl(o)
+	if err != nil {
 		return err
 	}
+	defer lock.Unlock() // the WAL writer has taken it over once it is open
 
+	// The data files are checked before the log is opened, which may truncate its tail:
+	// an open that refuses the store writes nothing (format §15.7).
 	fsys := o.FS
 	if fsys == nil {
 		osfs := pagefile.NewOSFS(nil)
@@ -299,10 +305,16 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 			fsys = noSyncDataFS{inner: osfs}
 		}
 	}
-	if c.Files, err = pagefile.OpenAll(c.Dir, pagefile.OpenOptions{FS: fsys, IOMode: *o.IOMode, StoreID: c.WAL.StoreID(), Weight: o.Weight}); err != nil {
+	if c.Files, err = pagefile.OpenAll(c.Dir, pagefile.OpenOptions{FS: fsys, IOMode: *o.IOMode, StoreID: ctl.StoreID, Weight: o.Weight, Codecs: o.Codecs}); err != nil {
 		return fmt.Errorf("paged: open data files: %w", err)
 	}
 	c.add(c.Files.Close)
+	if err := c.openWAL(o, &ctl, lock); err != nil {
+		return err
+	}
+	if err := c.Files.RemoveLeftover(); err != nil {
+		return fmt.Errorf("paged: %w", err)
+	}
 	c.spill = newSpillFS(fsys, c.Files.Dir())
 
 	c.Clock = &mvcc.Clock{}
@@ -360,14 +372,20 @@ func (c *Components) endOfRecoveryCheckpoint(ctx context.Context) error {
 	return nil
 }
 
-// openWAL checks the control file, charges the WAL buffer to the budget and
-// opens the paged WAL writer.
-func (c *Components) openWAL(o *Options) error {
-	var (
-		ctl wal.Control
-		ok  bool
-		err error
-	)
+// readControl takes the lock of the store, which only the operating system's files have,
+// and reads and checks the control file.
+func (c *Components) readControl(o *Options) (ctl wal.Control, lock *wal.DirLock, err error) {
+	if o.WALFS == nil && !o.NoSync {
+		if lock, err = wal.LockDir(c.WALPath); err != nil {
+			return ctl, nil, fmt.Errorf("paged: open %s: %w", c.Dir, err)
+		}
+		defer func() {
+			if err != nil {
+				lock.Unlock()
+			}
+		}()
+	}
+	var ok bool
 	if o.WALFS != nil {
 		c.walLog = walLogFS{fsys: o.WALFS}
 		ctl, ok, err = wal.ReadControlFS(c.walLog, c.WALPath)
@@ -376,12 +394,18 @@ func (c *Components) openWAL(o *Options) error {
 	}
 	switch {
 	case err != nil:
-		return fmt.Errorf("paged: read WAL control file: %w", err)
+		return ctl, lock, fmt.Errorf("paged: read WAL control file: %w", err)
 	case !ok:
-		return fmt.Errorf("%w: %s", ErrNotCommitted, c.Dir)
+		return ctl, lock, fmt.Errorf("%w: %s", ErrNotCommitted, c.Dir)
 	case ctl.Version != wal.ControlVersionPaged:
-		return fmt.Errorf("%w: %s holds a control file of version %d", ErrNotCommitted, c.Dir, ctl.Version)
+		return ctl, lock, fmt.Errorf("%w: %s holds a control file of version %d", ErrNotCommitted, c.Dir, ctl.Version)
 	}
+	return ctl, lock, nil
+}
+
+// openWAL charges the WAL buffer to the budget and opens the paged WAL writer of the
+// store ctl describes, which takes lock over.
+func (c *Components) openWAL(o *Options, ctl *wal.Control, lock *wal.DirLock) error {
 	wacct, err := c.account("wal.buffer")
 	if err != nil {
 		return err
@@ -393,7 +417,7 @@ func (c *Components) openWAL(o *Options) error {
 	c.add(func() error { wacct.Release(bufBytes); return nil })
 	walOpts := wal.Options{
 		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
-		BufferBytes: bufBytes, SyncLatency: o.SyncLatency,
+		BufferBytes: bufBytes, SyncLatency: o.SyncLatency, Lock: lock,
 	}
 	switch {
 	case o.WALFS != nil:
@@ -431,6 +455,7 @@ func (c *Components) assembleTx(o *Options, streams int) error {
 	}
 	c.add(func() error { c.Status.Close(); return nil })
 	c.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
+	c.admit.ended = c.ended
 	uacct, err := c.account("undo.streams")
 	if err != nil {
 		return err
@@ -932,7 +957,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 		Alloc: c.Allocs[pagefile.FileKindProps], WAL: cfg.WAL,
 		// Format 1.1 stores pack chain remainders into dynamic runs (task
 		// 3524, D629); format 1.0 stores keep whole-page chains.
-		Dyn: c.Dyn, Pack: cfg.Files.PacksChains(),
+		Dyn: c.Dyn, Pack: true,
 	}); err != nil {
 		return fmt.Errorf("paged: chain store: %w", err)
 	}
@@ -964,8 +989,13 @@ func (c *Cache) Close(ctx context.Context) error {
 		if c.Frames != nil {
 			c.Frames.Close()
 		}
-		if c.Arena != nil {
+		switch {
+		case c.Arena == nil:
+		case c.Frames == nil: // the cache was not built to its end
 			errs = append(errs, c.Arena.Close())
+		default:
+			// A reader or a writer that did not end in time may still run.
+			errs = append(errs, c.Arena.Retire(c.Frames))
 		}
 		c.closeErr = errors.Join(errs...)
 	})
@@ -1171,6 +1201,9 @@ func (c *Components) doClose(ctx context.Context) error {
 	}
 	if err := c.awaitQuiescent(qctx); err != nil {
 		errs = append(errs, err)
+	}
+	if c.ended != nil { // nil in components assembled by hand
+		close(c.ended)
 	}
 	if c.started.Load() {
 		c.Publisher.Close()

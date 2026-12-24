@@ -83,7 +83,7 @@ const (
 const pageFreeCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 8 + wal.HeaderSizeV2
 
 // ErrReclaimClosed reports a call after [PageReclaimer.Close].
-var ErrReclaimClosed = errors.New("record: page reclaimer closed")
+var ErrReclaimClosed = fmt.Errorf("record: page reclaimer closed: %w", pagefile.ErrStoreClosed)
 
 // PageReclaimerConfig configures [NewPageReclaimer].
 //

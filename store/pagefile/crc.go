@@ -20,8 +20,12 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // passes a stable image (a private write-back copy, or a frame no writer can
 // change), with the page LSN already set.
 func ComputeCRC(page *[PageSize]byte, pageNo uint64, kind FileKind) uint32 {
+	covered := page[offType:]
+	if pageNo == 0 {
+		covered = page[offType:HeaderBlockBytes] // the rest of page 0 has checksums of its own (§5.1)
+	}
 	crc := crc32.Update(0, castagnoli, page[:offCRC])
-	crc = crc32.Update(crc, castagnoli, page[offType:])
+	crc = crc32.Update(crc, castagnoli, covered)
 	return updateTail(crc, pageNo, kind)
 }
 

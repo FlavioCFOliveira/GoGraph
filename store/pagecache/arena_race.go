@@ -4,11 +4,9 @@ package pagecache
 
 import "unsafe"
 
-// allocation is the race build's handle of the arena memory: the Go heap words
-// themselves, kept so the allocation lives exactly as long as the arena.
-type allocation struct {
-	words []uint64
-}
+// allocation is the race build's handle of the arena memory: nothing, because the
+// arena's own slices keep the Go heap words alive exactly as long as the arena.
+type allocation struct{}
 
 // allocFrames allocates the frames from the Go heap as make([]uint64, n/8)
 // (docs/storage-format-v1.md §16, task 3392 R9), so every page-byte access is
@@ -17,7 +15,7 @@ type allocation struct {
 // and therefore of words.
 func allocFrames(n int) ([]byte, []uint64, allocation, error) {
 	w := make([]uint64, n/8)
-	return bytesOf(w), w, allocation{words: w}, nil
+	return bytesOf(w), w, allocation{}, nil
 }
 
 // bytesOf views w as bytes. It is the race build's single unsafe helper
@@ -27,7 +25,7 @@ func bytesOf(w []uint64) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(w))), len(w)*8) //nolint:gosec // G103: byte view of the race build's heap frames, 3392 R4/R9.
 }
 
-// freeFrames drops nothing: the heap words are collected once the arena is.
+// freeFrames does nothing: the heap words are collected with the arena.
 func freeFrames(allocation) error { return nil }
 
 // releaseRange zeroes b: the heap allocation cannot return part of itself to
@@ -36,3 +34,7 @@ func releaseRange(b []byte) error {
 	clear(b)
 	return nil
 }
+
+// dropRange does nothing: b may still be read, and the whole allocation goes with
+// the arena.
+func dropRange([]byte) error { return nil }

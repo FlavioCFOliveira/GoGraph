@@ -38,6 +38,10 @@ type CreateOptions struct {
 	StoreID uint64
 	// Weight is the store's weight encoding (§9.2); fixed at creation.
 	Weight WeightEncoding
+	// Codecs are the names of the store's codecs.
+	Codecs CodecNames
+	// Lineage is the WAL control file's, for the first checkpoint stamp.
+	Lineage uint64
 	// CreatedUnixNano is the diagnostic creation time; 0 selects the current
 	// time.
 	CreatedUnixNano int64
@@ -65,7 +69,7 @@ type CreateOptions struct {
 // the pages durable whatever the I/O mode used afterwards.
 //
 // Create must not run concurrently with any other operation on storeDir.
-func Create(storeDir string, opts CreateOptions) error {
+func Create(storeDir string, opts CreateOptions) error { //nolint:gocritic // hugeParam: published signature, called once per store
 	fsys := opts.FS
 	if fsys == nil {
 		fsys = NewOSFS(nil)
@@ -104,10 +108,12 @@ func Create(storeDir string, opts CreateOptions) error {
 	page0 := (*[PageSize]byte)(buf[:PageSize])
 	page1 := (*[PageSize]byte)(buf[PageSize:])
 	for _, k := range FileKinds() {
-		hdr := FileHeader{Kind: k, StoreID: opts.StoreID, CreatedUnixNano: created, Weight: opts.Weight, FormatMinor: FormatMinor}
+		hdr := FileHeader{Kind: k, StoreID: opts.StoreID, CreatedUnixNano: created, Weight: opts.Weight, Codecs: opts.Codecs}
 		if err := EncodeFileHeader(hdr, page0); err != nil {
 			return fmt.Errorf("pagefile: create: %w", err)
 		}
+		EncodeStamp(Stamp{Kind: k, StoreID: opts.StoreID, Lineage: opts.Lineage, Seq: 1, FilePages: 2},
+			(*[StampBlockBytes]byte)(page0[StampOffset(1):]))
 		if err := EncodeEmptyMeta(page1, k); err != nil {
 			return fmt.Errorf("pagefile: create: %w", err)
 		}
@@ -215,6 +221,9 @@ type OpenOptions struct {
 	// Weight, when non-nil, is the encoding the caller opens the store with;
 	// a store created with another encoding is refused (§9.2).
 	Weight *WeightEncoding
+	// Codecs, when non-nil, are the names of the codecs the caller opens the store
+	// with; a store created with others is refused with a *[CodecMismatchError].
+	Codecs *CodecNames
 }
 
 // DataFiles holds the six open data files of a paged store and the
@@ -224,10 +233,14 @@ type OpenOptions struct {
 // [OpenAll], and the files follow the concurrency contract of [File]. Close
 // must not run concurrently with any other use of the files.
 type DataFiles struct {
-	dir    string
-	files  [FileKindUndo + 1]File
-	header FileHeader
-	mode   IOMode
+	dir     string
+	files   [FileKindUndo + 1]File
+	header  FileHeader
+	mode    IOMode
+	fsys    FS
+	store   string
+	stamps  [FileKindUndo + 1][2]Stamp
+	stamped [FileKindUndo + 1][2]bool
 }
 
 // OpenAll opens the six data files of the committed store in storeDir with
@@ -237,9 +250,10 @@ type DataFiles struct {
 // Page 1 is not validated here: it is WAL-logged and may be torn until redo
 // restores it (§5.2, §15.7).
 //
-// OpenAll is called only after the open gate found the WAL control file
-// (version 3): a leftover PagesTmpDir is then the residue of a committed
-// creation and is removed (§3.3). A missing [PagesDir] yields an error
+// OpenAll writes nothing. It is called only after the open gate found the WAL control
+// file: a leftover PagesTmpDir is then the residue of a committed creation, and
+// [DataFiles.RemoveLeftover] removes it once every check of the open has passed
+// (§3.3). A missing [PagesDir] yields an error
 // satisfying errors.Is(err, fs.ErrNotExist) (with a control file present this
 // is lost data files: corruption). A header failure yields a *[CorruptError]
 // or a *[FormatError]; on any failure every opened file is closed.
@@ -254,10 +268,7 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 	if !opts.IOMode.Valid() {
 		return nil, fmt.Errorf("pagefile: open: invalid I/O mode %d", uint8(opts.IOMode))
 	}
-	if err := removeDataDir(fsys, filepath.Join(storeDir, PagesTmpDir)); err != nil {
-		return nil, fmt.Errorf("pagefile: open: remove leftover %s: %w", PagesTmpDir, err)
-	}
-	d := &DataFiles{dir: filepath.Join(storeDir, PagesDir), mode: opts.IOMode}
+	d := &DataFiles{dir: filepath.Join(storeDir, PagesDir), mode: opts.IOMode, fsys: fsys, store: storeDir}
 	page := alignedPage()
 	for i, k := range FileKinds() {
 		f, err := fsys.OpenFile(filepath.Join(d.dir, k.String()), os.O_RDWR, opts.IOMode)
@@ -282,14 +293,30 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 			d.header = h
 		} else if h.Weight != d.header.Weight {
 			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(k, "weight encoding differs between data files")))
-		} else if h.FormatMinor != d.header.FormatMinor {
-			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(k, "format version differs between data files")))
+		} else if h.Codecs != d.header.Codecs {
+			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(k, "codec names differ between data files")))
+		}
+		if d.stamps[k], d.stamped[k], err = DecodeStamps(page, k, h.StoreID); err != nil {
+			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", err))
+		}
+	}
+	if opts.Codecs != nil {
+		if err := d.header.Codecs.Check(*opts.Codecs); err != nil {
+			return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", err))
 		}
 	}
 	if opts.Weight != nil && *opts.Weight != d.header.Weight {
 		return nil, d.closeAfter(fmt.Errorf("pagefile: open: %w", formatMismatch(FileKindNodes, "store was created with another weight encoding")))
 	}
 	return d, nil
+}
+
+// RemoveLeftover removes the PagesTmpDir that a creation may have left.
+func (d *DataFiles) RemoveLeftover() error {
+	if err := removeDataDir(d.fsys, filepath.Join(d.store, PagesTmpDir)); err != nil {
+		return fmt.Errorf("pagefile: open: remove leftover %s: %w", PagesTmpDir, err)
+	}
+	return nil
 }
 
 // closeAfter closes every open file and returns cause joined with any close
@@ -322,13 +349,12 @@ func (d *DataFiles) StoreID() uint64 { return d.header.StoreID }
 // Weight returns the store's weight encoding.
 func (d *DataFiles) Weight() WeightEncoding { return d.header.Weight }
 
-// FormatMinor returns the store's minor format version (§5.1), equal in every
-// file header.
-func (d *DataFiles) FormatMinor() uint16 { return d.header.FormatMinor }
+// Codecs returns the names of the codecs the store was created with.
+func (d *DataFiles) Codecs() CodecNames { return d.header.Codecs }
 
-// PacksChains reports whether the store packs chain remainders into dynamic
-// runs ([FormatMinorPackedChains]).
-func (d *DataFiles) PacksChains() bool { return d.header.PacksChains() }
+// Stamps returns the checkpoint stamps that page 0 of file k held at open, and which of
+// the two slots hold one.
+func (d *DataFiles) Stamps(k FileKind) ([2]Stamp, [2]bool) { return d.stamps[k], d.stamped[k] }
 
 // CreatedUnixNano returns the creation time recorded in nodes.bin.
 func (d *DataFiles) CreatedUnixNano() int64 { return d.header.CreatedUnixNano }

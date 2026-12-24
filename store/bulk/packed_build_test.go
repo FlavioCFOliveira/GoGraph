@@ -15,9 +15,6 @@ import (
 // kind CHAIN) in props.bin of c, and the largest number one owner holds.
 func headRuns(t *testing.T, c *paged.Components) (total, maxPerOwner int) {
 	t.Helper()
-	if !c.Files.PacksChains() {
-		t.Fatalf("store of format minor %d does not pack chains", c.Files.FormatMinor())
-	}
 	ext := c.Allocs[pagefile.FileKindProps].Extent()
 	byOwner := map[uint64]int{}
 	var pg [pagefile.PageSize / 8]uint64

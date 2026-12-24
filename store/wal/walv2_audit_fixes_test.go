@@ -303,11 +303,11 @@ func TestOpenLog_ControlCorrupt(t *testing.T) {
 		b    func() []byte
 	}{
 		{"short", func() []byte { return valid[:controlSize-1] }},
-		{"long", func() []byte { return append(valid[:], 0) }},
+		{"long", func() []byte { return append(bytes.Clone(valid), 0) }},
 		{"empty", func() []byte { return nil }},
-		{"bad_magic", func() []byte { b := valid; b[0] ^= 0xFF; return recrc(b[:]) }},
-		{"bad_crc", func() []byte { b := valid; b[56] ^= 0x01; return b[:] }},
-		{"store_id_zero", func() []byte { b := encodeControl(Control{PrevFramePosAtOR: NoFramePos}); return b[:] }},
+		{"bad_magic", func() []byte { b := bytes.Clone(valid); b[0] ^= 0xFF; return recrc(b) }},
+		{"bad_crc", func() []byte { b := bytes.Clone(valid); b[56] ^= 0x01; return b }},
+		{"store_id_zero", func() []byte { b := encodeControl(Control{PrevFramePosAtOR: NoFramePos}); return b }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -328,7 +328,7 @@ func TestOpenLog_ControlCorrupt(t *testing.T) {
 	}
 	// Control: the unmodified encoding opens.
 	walPath := filepath.Join(t.TempDir(), "wal")
-	if err := os.WriteFile(ControlPath(walPath), valid[:], 0o600); err != nil {
+	if err := os.WriteFile(ControlPath(walPath), valid, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenLog(walPath); err != nil {

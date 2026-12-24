@@ -568,7 +568,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if err := g.c.WAL.SyncGroup(lsn); err != nil {
 		stage = commitPublished
 		t.abandonUndurable(ts)
-		return 0, g.failStop(fmt.Errorf("commit record not durable: %w", err))
+		return 0, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err)))
 	}
 	stage = commitDurable
 	if h := g.c.commitHooks; h != nil && h.AfterDurable != nil {
@@ -749,7 +749,8 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 // with, which wraps pagefile.ErrStoreUnavailable. Any other error (nil, a
 // context end, a conflict, a transient exhaustion, a full data device) is
 // returned unchanged: it does not stop the store. The error of a layer that
-// Close shut down is made to match [ErrClosed]. Every exported write
+// Close shut down is made to match [ErrClosed], and so is a want of undo streams
+// or undo space once Close began. Every exported write
 // operation of a [Tx] ends in it ([Tx.endWrite], D606), so the
 // first store-level failure a write meets stops the store at that operation.
 func (g *Graph[N, W]) stopIfFatal(err error) error {
@@ -758,6 +759,11 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 	}
 	if errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, pagefile.ErrStoreUnavailable) || errors.Is(err, undo.ErrFailed) {
 		return storeerr.Map(g.failStop(err))
+	}
+	if (errors.Is(err, mvcc.ErrNoUndoStream) || errors.Is(err, undo.ErrUndoSpace)) && g.c.Closing() && !errors.Is(err, ErrClosed) {
+		// Rollback and purge have stopped, so what the write waited for comes back
+		// no more.
+		return fmt.Errorf("%w: %w", ErrClosed, err)
 	}
 	return storeerr.Map(err)
 }

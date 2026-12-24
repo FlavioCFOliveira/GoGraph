@@ -27,6 +27,38 @@ type Codec[N comparable] interface {
 	Decode(buf []byte) (value N, rest []byte, err error)
 }
 
+// Named is an optional interface of a [Codec] or a [WeightCodec]: it identifies the wire
+// form. A store records the names of its codecs when it is created and refuses to be
+// opened with others, which would read keys as other values or write keys in a second
+// form. The name must change when the bytes written for a value change. It is at most 64
+// bytes of UTF-8 without a zero byte, and must be the same on every call.
+//
+// The built-in codecs have names that describe the bytes and not the Go type, so a store
+// written with [Int] may be opened with [Int64]. A codec without a name works, but a store
+// cannot tell two such codecs apart: give your own codec a name before you create a store
+// with it. A store keeps the name, or its absence, that it was created with.
+type Named interface{ CodecName() string }
+
+// Name returns the name of codec c, a [Codec] or a [WeightCodec], or "" when it has none
+// or is nil.
+func Name(c any) string {
+	if n, ok := c.(Named); ok {
+		return n.CodecName()
+	}
+	return ""
+}
+
+// The names of the wire forms of the built-in codecs. They are part of the storage
+// format: a form that changes gets a new name.
+const (
+	nameString  = "gograph/string-u32"
+	nameVarint  = "gograph/varint"
+	nameUvarint = "gograph/uvarint"
+	nameUUID    = "gograph/uuid"
+	nameFloat64 = "gograph/float64-le"
+	nameFloat32 = "gograph/float32-le"
+)
+
 // ErrDecode is the sentinel returned by built-in codecs whenever the input
 // buffer is too short, malformed, or violates a length or range invariant
 // (e.g. an invalid varint, an oversize length prefix, an out-of-range
@@ -227,3 +259,16 @@ func (binaryMarshalerCodec[N, P]) Decode(buf []byte) (value N, rest []byte, err 
 	}
 	return value, rest[n:], nil
 }
+
+// ---- names --------------------------------------------------------------
+
+func (stringCodec) CodecName() string        { return nameString }
+func (intCodec) CodecName() string           { return nameVarint }
+func (int32Codec) CodecName() string         { return nameVarint }
+func (int64Codec) CodecName() string         { return nameVarint }
+func (uint64Codec) CodecName() string        { return nameUvarint }
+func (uuidCodec) CodecName() string          { return nameUUID }
+func (int64WeightCodec) CodecName() string   { return nameVarint }
+func (intWeightCodec) CodecName() string     { return nameVarint }
+func (float64WeightCodec) CodecName() string { return nameFloat64 }
+func (float32WeightCodec) CodecName() string { return nameFloat32 }

@@ -48,6 +48,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
@@ -427,13 +428,13 @@ func runPagedLoser(ctx context.Context, g *paged.Graph[string, float64], e paged
 // bulkGroups is the input of the bulk workload: e.txs groups in the shape of
 // createGroup, with the ids the builder assigns (1, 2, 3, … in stream order).
 func bulkGroups(e pagedEnv) *bulk.Input {
-	codec, wcodec := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
+	keys, weights := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
 	n := int64(e.txs)
 	return &bulk.Input{
 		Nodes: func(yield func(*bulk.Node, error) bool) {
 			for id := int64(1); id <= n; id++ {
 				for j := range 3 {
-					key, err := codec.Encode(nil, pagedKey(id, j))
+					key, err := keys.Encode(nil, pagedKey(id, j))
 					node := &bulk.Node{Key: key, Labels: []string{"T"}, Props: []bulk.Property{
 						{Key: "tx", Value: lpg.Int64Value(id)},
 						{Key: "j", Value: lpg.Int64Value(int64(j))},
@@ -449,7 +450,7 @@ func bulkGroups(e pagedEnv) *bulk.Input {
 			for id := int64(1); id <= n; id++ {
 				first := uint64(id-1)*3 + 1
 				for j := range uint64(2) {
-					w, err := wcodec.Encode(nil, float64(id))
+					w, err := weights.Encode(nil, float64(id))
 					rel := &bulk.Rel{Type: "R", Weight: w, Src: first + j, Dst: first + j + 1, Props: []bulk.Property{
 						{Key: "tx", Value: lpg.Int64Value(id)},
 					}}
@@ -468,7 +469,7 @@ func runPagedBulk(ctx context.Context, dir string, e pagedEnv) {
 	if err != nil {
 		log.Fatalf("weight encoding: %v", err)
 	}
-	if _, err := bulk.Build(ctx, dir, bulkGroups(e), bulk.BuildOptions{Weight: weight}); err != nil {
+	if _, err := bulk.Build(ctx, dir, bulkGroups(e), bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(txn.NewFloat64WeightCodec())}}); err != nil {
 		log.Fatalf("bulk build: %v", err)
 	}
 	fmt.Printf("runPagedBulk: completed without crash (GOGRAPH_CRASH_AT=%s)\n", os.Getenv(crashpoint.EnvCrashAt))

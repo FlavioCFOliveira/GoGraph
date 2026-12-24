@@ -45,6 +45,9 @@ const spinAttempts = 4
 // method addresses a frame by index; an index at or above NumFrames is a
 // programmer error and panics with an index-out-of-range error.
 type FrameTable struct {
+	// arena is the memory the table's frames stand for, set by [NewPager]. Nothing
+	// reads it: whoever still uses the table keeps the arena mapped.
+	arena   *Arena
 	state   []atomic.Uint64 // §16 state word per frame
 	binding []atomic.Uint64 // §16 binding word per frame; written under X only
 	recLSN  []atomic.Uint64 // §16 recLSN per frame; valid iff DIRTY
@@ -89,6 +92,22 @@ func NewFrameTable(numFrames uint32, acct *memtrack.Account) (*FrameTable, error
 // NumFrames returns the number of frames the table describes.
 func (t *FrameTable) NumFrames() uint32 {
 	return uint32(len(t.state)) //nolint:gosec // G115: len(state) is the numFrames argument of NewFrameTable.
+}
+
+// retire detaches frame f for good, for [Arena.Retire]: unbound, FREE and with a
+// new version. It reports false, leaving f as it is, when f is latched or pinned.
+func (t *FrameTable) retire(f uint32) bool {
+	if t.State(f).Pins() != 0 || !t.ExclusiveTryAcquire(f) {
+		return false
+	}
+	if t.State(f).Pins() != 0 { // pinned before the latch was taken
+		t.ExclusiveRelease(f)
+		return false
+	}
+	t.Bind(f, Unbound)
+	t.SetFrameState(f, FrameFree)
+	t.ExclusiveRelease(f)
+	return true
 }
 
 // Close returns the table's reservation to its budget account. It is called

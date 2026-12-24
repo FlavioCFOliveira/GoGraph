@@ -5,8 +5,10 @@ import (
 	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -83,6 +85,6 @@ func BuildStore(ctx context.Context, env *testfw.Env, name, dir string) error {
 			}
 		},
 	}
-	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc})
+	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc, Codecs: pagefile.CodecNames{Key: codec.Name(keys), Weight: codec.Name(weights)}})
 	return err
 }

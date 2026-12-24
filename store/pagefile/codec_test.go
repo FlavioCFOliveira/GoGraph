@@ -14,7 +14,11 @@ import (
 func specCRC(page *[PageSize]byte, pageNo uint64, kind FileKind) uint32 {
 	buf := make([]byte, 0, PageSize+5)
 	buf = append(buf, page[0:8]...)
-	buf = append(buf, page[12:]...)
+	covered := page[12:]
+	if pageNo == 0 {
+		covered = page[12:4096] // the stamps have checksums of their own
+	}
+	buf = append(buf, covered...)
 	buf = binary.LittleEndian.AppendUint64(buf, pageNo)
 	buf = append(buf, byte(kind))
 	return crc32.Checksum(buf, crc32.MakeTable(crc32.Castagnoli))
@@ -222,8 +226,8 @@ func specFileHeader(kind FileKind, storeID uint64, created int64, wk, ww, wc uin
 	copy(p[:], h[:])
 	le := binary.LittleEndian
 	copy(p[32:36], "GGPF")
-	le.PutUint16(p[36:], 1)
-	le.PutUint16(p[38:], 0)
+	le.PutUint16(p[36:], 2)
+	le.PutUint16(p[38:], FormatMinor)
 	le.PutUint32(p[40:], 16384)
 	p[44] = byte(kind)
 	le.PutUint64(p[48:], storeID)
@@ -335,8 +339,13 @@ func TestFileHeaderRejections(t *testing.T) {
 		wantErr error
 	}{
 		{"bad magic", func(p *[PageSize]byte) { p[32] = 'X'; reseal(p) }, ErrFormat},
-		{"major 2", func(p *[PageSize]byte) { p[36] = 2; reseal(p) }, ErrFormat},
-		{"minor 2", func(p *[PageSize]byte) { p[38] = 2; reseal(p) }, ErrFormat},
+		{"major 1", func(p *[PageSize]byte) { p[36] = 1; reseal(p) }, ErrFormat},
+		{"major 3", func(p *[PageSize]byte) { p[36] = 3; reseal(p) }, ErrFormat},
+		{"another revision", func(p *[PageSize]byte) { p[38]++; reseal(p) }, ErrFormat},
+		{"checksum algorithm 1", func(p *[PageSize]byte) { p[98] = 1; reseal(p) }, ErrFormat},
+		{"codec name too long", func(p *[PageSize]byte) { p[96] = 65; reseal(p) }, ErrFormat},
+		{"codec name padding", func(p *[PageSize]byte) { p[128] = 'x'; reseal(p) }, ErrFormat},
+		{"codec name not UTF-8", func(p *[PageSize]byte) { p[97], p[192] = 1, 0xFF; reseal(p) }, ErrFormat},
 		{"page size 8 KiB", func(p *[PageSize]byte) { binary.LittleEndian.PutUint32(p[40:], 8192); reseal(p) }, ErrFormat},
 		{"file kind mismatch", func(p *[PageSize]byte) { p[44] = byte(FileKindDense); reseal(p) }, ErrFormat},
 		{"reserved 45", func(p *[PageSize]byte) { p[46] = 1; reseal(p) }, ErrFormat},

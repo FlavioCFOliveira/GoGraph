@@ -103,7 +103,7 @@ func TestFileHeaderAndMeta(t *testing.T) {
 		fks := pagefile.FileKinds()
 		k := testfw.Pick(r, fks[:])
 		h := pagefile.FileHeader{Kind: k, StoreID: randgen.Uint64(r, 1, ^uint64(0)), CreatedUnixNano: randgen.Int64(r, -1<<63, 1<<63-1),
-			Weight: drawWeight(r), FormatMinor: uint16(r.IntN(int(pagefile.FormatMinor) + 1))}
+			Weight: drawWeight(r), Codecs: pagefile.CodecNames{Key: strings.Repeat("k", r.IntN(pagefile.MaxCodecNameBytes+1)), Weight: strings.Repeat("é", r.IntN(pagefile.MaxCodecNameBytes/2+1))}}
 		if !h.Weight.Valid() {
 			t.Fatalf("drawn weight encoding %+v is not Valid", h.Weight)
 		}

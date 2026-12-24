@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -89,6 +90,7 @@ func (c *checker) checkFileHeaders() {
 			c.addPage(KindFileHeader, k, 0, -1, "read: %v", err)
 			continue
 		}
+		c.checkStamps(k)
 		h, err := pagefile.DecodeFileHeader(&c.scratch, k)
 		if err != nil {
 			kind := KindFileHeader
@@ -110,9 +112,9 @@ func (c *checker) checkFileHeaders() {
 		if h.StoreID != c.hdr.StoreID {
 			c.addPage(KindStoreID, k, 0, 48, "store id %016x differs from %016x of the other files", h.StoreID, c.hdr.StoreID)
 		}
-		if h.Weight != c.hdr.Weight || h.FormatMinor != c.hdr.FormatMinor {
-			c.addPage(KindFileHeader, k, 0, -1, "weight %+v minor %d differ from %+v minor %d of the other files",
-				h.Weight, h.FormatMinor, c.hdr.Weight, c.hdr.FormatMinor)
+		if h.Weight != c.hdr.Weight || h.Codecs != c.hdr.Codecs {
+			c.addPage(KindFileHeader, k, 0, -1, "weight %+v codecs %+v differ from %+v codecs %+v of the other files",
+				h.Weight, h.Codecs, c.hdr.Weight, c.hdr.Codecs)
 		}
 	}
 }
@@ -255,5 +257,28 @@ func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos in
 		delete(info.losers, rv.TxID())
 	case wal.RecEnd:
 		delete(info.losers, rv.TxID())
+	}
+}
+
+// checkStamps checks the part of page 0 of file k, in c.scratch, that the checksum of
+// the header does not cover: the checkpoint stamps (§5.5) and the reserved bytes. A slot
+// that is neither empty nor a valid stamp is damage no crash produces.
+func (c *checker) checkStamps(k pagefile.FileKind) {
+	zero := func(b []byte) bool {
+		return !slices.ContainsFunc(b, func(x byte) bool { return x != 0 })
+	}
+	_, ok, err := pagefile.DecodeStamps(&c.scratch, k, c.ctl.StoreID)
+	if err != nil {
+		c.addPage(KindFileHeader, k, 0, pagefile.HeaderBlockBytes, "%v", err)
+	}
+	for slot := range ok {
+		off := pagefile.HeaderBlockBytes + slot*pagefile.StampBlockBytes
+		if err == nil && !ok[slot] && !zero(c.scratch[off:off+pagefile.StampBlockBytes]) {
+			c.addPage(KindChecksum, k, 0, int64(off), "checkpoint stamp %d: checksum mismatch", slot)
+		}
+	}
+	const end = pagefile.HeaderBlockBytes + 2*pagefile.StampBlockBytes
+	if !zero(c.scratch[end:]) {
+		c.addPage(KindChecksum, k, 0, end, "reserved bytes after the checkpoint stamps are not zero")
 	}
 }

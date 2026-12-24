@@ -219,6 +219,9 @@ deprecated before.
 
 ### Added
 
+- `graph/codec.Named` and `Name`: the name of a codec's wire form. A store records the names of its codecs and
+  refuses to open with others (`store.CodecMismatchError`, `store.ErrFormat`). `bulk.BuildOptions.Codecs`
+  passes them to a build (rmp #3996).
 - `store.Opened.Health` and `store.ErrDegraded` (`graph/lpg/paged.Graph.Health`, `ErrDegraded`): the state of
   the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
@@ -252,6 +255,11 @@ deprecated before.
 
 ### Changed
 
+- **Breaking:** storage format 2.0. A store of a development build before it is refused with
+  `store.LegacyFormatError`; no released version wrote one. `cmd/gograph-migrate` writes the new format
+  (rmp #3996).
+- An open that refuses a store writes nothing. It checked the data files only after it had opened the log,
+  which may cut an unfinished frame at its end (rmp #3996).
 - `bolt/server`: a connection that has not authenticated after 30 s, and one whose client stops for
   15 min in the middle of a message or of reading a response, is closed. Before, neither had a limit.
   Idle connections after `LOGON` are not affected. Set `Options.AuthTimeout` or `Options.StallTimeout`
@@ -381,6 +389,15 @@ deprecated before.
   reused one page at the moment it was read. `RemoveEdge` could then do nothing in silence, and a delete could be
   refused with "node still has relationships" or a false corruption error. Stored data were not affected
   (rmp #4015).
+- A writing statement whose read fails reports that failure; it could be a type error of the expression that
+  used the missing value (rmp #4010).
+- A statement whose index read fails before the first row reports that failure; with a columnar plan it was
+  an internal panic (rmp #4010).
+- `CloseCtx` that gives up waiting no longer kills the host process: it unmapped the page cache under the
+  readers and writers still at work. They now end with an error that matches `lpg.ErrClosed`. The memory is
+  given back when Close returns, and the address space once nothing refers to the store
+  (`docs/persistence.md` §8). An index build or a write that waits for a transaction nobody ends stops
+  waiting then; it waited for ever. The errors of `Kernel()` cursors match `lpg.ErrClosed` (rmp #4010).
 - A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
   its context when its write is already committed. It did when the context ended while the commit waited for
   earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now

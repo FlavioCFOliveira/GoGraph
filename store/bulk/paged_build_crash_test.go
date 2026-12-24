@@ -39,7 +39,7 @@ func init() {
 		if len(args) != 1 {
 			return 2
 		}
-		if _, err := bulk.Build(context.Background(), args[0], crashInput(), bulk.BuildOptions{}); err != nil {
+		if _, err := bulk.Build(context.Background(), args[0], crashInput(), bulk.BuildOptions{Codecs: stringKeys}); err != nil {
 			_, _ = os.Stderr.WriteString(err.Error() + "\n") // the exit code reports the failure; the text is diagnostic
 			return 1
 		}
@@ -91,7 +91,7 @@ func TestBuildCrashpoints(t *testing.T) {
 				if after := dirEntries(t, dir); !slices.Equal(before, after) {
 					t.Fatalf("refused opens changed the directory:\n%v\n%v", before, after)
 				}
-				if _, err := bulk.Build(t.Context(), dir, crashInput(), bulk.BuildOptions{}); !errors.Is(err, bulk.ErrTargetNotEmpty) {
+				if _, err := bulk.Build(t.Context(), dir, crashInput(), bulk.BuildOptions{Codecs: stringKeys}); !errors.Is(err, bulk.ErrTargetNotEmpty) {
 					t.Fatalf("Build over a crashed build = %v, want ErrTargetNotEmpty", err)
 				}
 				return
@@ -102,7 +102,7 @@ func TestBuildCrashpoints(t *testing.T) {
 				t.Fatalf("staging directory left after publication: %v", dirEntries(t, dir))
 			}
 			ref := filepath.Join(ramDir(t), "ref")
-			if _, err := bulk.Build(t.Context(), ref, crashInput(), bulk.BuildOptions{}); err != nil {
+			if _, err := bulk.Build(t.Context(), ref, crashInput(), bulk.BuildOptions{Codecs: stringKeys}); err != nil {
 				t.Fatalf("reference build: %v", err)
 			}
 			got := renderStore(t, mustOpen(t, dir, weightless))

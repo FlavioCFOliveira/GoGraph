@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -168,6 +169,7 @@ type Pager struct {
 	acctBytes int64
 
 	failed atomic.Pointer[error]
+	closed atomic.Bool
 
 	stats pagerCounters
 	hits  stripedCounter
@@ -231,6 +233,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		acct:   cfg.Acct,
 	}
 	p.log, _ = cfg.WAL.(durableLog) // nil without the position
+	cfg.Frames.arena = cfg.Arena
 	for k, f := range cfg.Files {
 		if !k.Valid() || f == nil {
 			return nil, fmt.Errorf("%w: data file %s", ErrInvalidConfig, k)
@@ -261,17 +264,26 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 	return p, nil
 }
 
-// Close releases the scratch buffers and their budget reservation. It is
-// idempotent. The caller guarantees no other Pager method runs during or
-// after Close.
+// Close ends the pager and returns its budget reservation. It is idempotent. A
+// goroutine that did not end in time may still be inside a method: its scratch
+// buffer stays valid (see [Arena.Close]), and a read or a write that fails because
+// the files were closed after the pager reports [ErrClosed], not a failure of the
+// store.
 func (p *Pager) Close() error {
-	if p.scratch == nil {
+	if p.closed.Swap(true) {
 		return nil
 	}
-	err := p.scratch.Close()
-	p.scratch = nil
 	p.releaseAcct()
-	return err
+	return p.scratch.Close()
+}
+
+// closedErr returns an error wrapping [ErrClosed] when err is that of a file which
+// was closed with the pager, and nil otherwise.
+func (p *Pager) closedErr(err error) error {
+	if p.closed.Load() && errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
+	}
+	return nil
 }
 
 func (p *Pager) releaseAcct() {
@@ -299,6 +311,9 @@ func (p *Pager) Fail(cause error) error { return p.fail(cause) }
 
 // fail records the first fail-stop cause and returns the Pager's error.
 func (p *Pager) fail(cause error) error {
+	if err := p.closedErr(cause); err != nil {
+		return err
+	}
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
 	p.failed.CompareAndSwap(nil, &e)
 	return p.Err()
@@ -590,6 +605,9 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	}
 	n, err := file.ReadAt(dst, int64(page)*pagefile.PageSize) //nolint:gosec // G115: page <= MaxPageNo (2^48-1), so the offset is below 2^62.
 	if err != nil && !errors.Is(err, io.EOF) {
+		if cerr := p.closedErr(err); cerr != nil {
+			return cerr
+		}
 		return fmt.Errorf("pagecache: read %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err)
 	}
 	p.stats.pagesRead.Add(1)

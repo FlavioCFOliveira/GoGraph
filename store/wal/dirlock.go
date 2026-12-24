@@ -29,3 +29,13 @@ func (l *DirLock) Unlock() {
 		l.f = nil
 	}
 }
+
+// take gives the caller the lock file, taking the lock of walPath when l holds none.
+func (l *DirLock) take(walPath string) (*os.File, error) {
+	if l == nil || l.f == nil {
+		return acquireLock(LockPath(walPath))
+	}
+	f := l.f
+	l.f = nil
+	return f, nil
+}

@@ -149,7 +149,10 @@ func (g *Graph[N, W]) Close() error { return g.CloseCtx(context.Background()) }
 
 // CloseCtx is [Graph.Close] with ctx bounding the wait for open transactions:
 // when ctx ends first the store is released anyway and the error wraps
-// [ErrTransactionsRemain] and ctx's error. It is idempotent: a repeated call
+// [ErrTransactionsRemain] and ctx's error. A reader, a writer or a result that is
+// still at work then ends with [ErrClosed]; the memory of the page cache is given
+// back at once and its address space when nothing refers to the graph any more
+// (docs/persistence.md §8). It is idempotent: a repeated call
 // returns the first call's result. Every later use of the graph fails with
 // [ErrClosed]. Safe for concurrent use.
 func (g *Graph[N, W]) CloseCtx(ctx context.Context) error { return g.backend.Close(ctx) }

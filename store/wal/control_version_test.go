@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // readControlVersion returns the version field of the control file at walPath.
@@ -116,14 +118,14 @@ func TestControlVersion_LegacyConversionStaysLegacyUntilMarked(t *testing.T) {
 }
 
 // TestControlVersion_DecodeAcceptsKnownVersionsOnly pins the decoder: versions
-// 1, 2 and 3 (the paged engine's, storage format §3.1) decode with their
-// version reported, any other is ErrControlCorrupt. Which engine may open a
+// 1 to 3 and the paged engine's decode with their version reported; 0 is
+// ErrControlCorrupt, and a newer one pagefile.ErrFormat. Which engine may open a
 // version is the separate gate of ErrEngineMismatch.
 func TestControlVersion_DecodeAcceptsKnownVersionsOnly(t *testing.T) {
 	t.Parallel()
-	for _, v := range []uint16{ControlVersionLegacy, ControlVersion, ControlVersionPaged} {
-		b := encodeControl(Control{StoreID: 7, PrevFramePosAtOR: NoFramePos, Version: v})
-		c, err := decodeControl(b[:])
+	for _, v := range []uint16{ControlVersionLegacy, ControlVersion, ControlVersionDevelopment, ControlVersionPaged} {
+		b := encodeControl(Control{StoreID: 7, CheckpointSeq: 1, PrevFramePosAtOR: NoFramePos, Version: v})
+		c, err := decodeControl(b)
 		if err != nil || c.Version != v {
 			t.Fatalf("version %d: decoded %+v, err %v", v, c, err)
 		}
@@ -132,8 +134,12 @@ func TestControlVersion_DecodeAcceptsKnownVersionsOnly(t *testing.T) {
 		b := encodeControl(Control{StoreID: 7, PrevFramePosAtOR: NoFramePos})
 		binary.LittleEndian.PutUint16(b[4:6], v)
 		binary.LittleEndian.PutUint32(b[56:60], crc32.Checksum(b[0:56], castagnoli))
-		if _, err := decodeControl(b[:]); !errors.Is(err, ErrControlCorrupt) {
-			t.Fatalf("version %d: err = %v, want ErrControlCorrupt", v, err)
+		want := pagefile.ErrFormat
+		if v == 0 {
+			want = ErrControlCorrupt
+		}
+		if _, err := decodeControl(b); !errors.Is(err, want) {
+			t.Fatalf("version %d: err = %v, want %v", v, err, want)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
@@ -171,13 +172,13 @@ func (b *Builder) Finish(ctx context.Context) (*bulk.BuildStats, error) {
 	// The key map is no longer needed: release it before the build's own
 	// memory budget is spent.
 	b.ids = nil
-	codec := txn.NewInt64WeightCodec()
-	weight, err := record.DetectWeightEncoding[int64](codec, record.WeightCopyDefault)
+	weights := txn.NewInt64WeightCodec()
+	weight, err := record.DetectWeightEncoding[int64](weights, record.WeightCopyDefault)
 	if err != nil {
 		return nil, err
 	}
-	in := &bulk.Input{Nodes: b.nodeSeq(), Rels: b.relSeq(codec)}
-	return bulk.Build(ctx, b.dir, in, bulk.BuildOptions{Weight: weight})
+	in := &bulk.Input{Nodes: b.nodeSeq(), Rels: b.relSeq(weights)}
+	return bulk.Build(ctx, b.dir, in, bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(weights)}})
 }
 
 // nodeSeq yields the nodes in id order — b.nodes[i] is node
@@ -209,7 +210,7 @@ func (b *Builder) nodeSeq() iter.Seq2[*bulk.Node, error] {
 }
 
 // relSeq yields the spooled relationships in input order.
-func (b *Builder) relSeq(codec txn.WeightCodec[int64]) iter.Seq2[*bulk.Rel, error] {
+func (b *Builder) relSeq(weights txn.WeightCodec[int64]) iter.Seq2[*bulk.Rel, error] {
 	return func(yield func(*bulk.Rel, error) bool) {
 		br := bufio.NewReaderSize(b.spool, spoolBufferBytes)
 		var (
@@ -223,7 +224,7 @@ func (b *Builder) relSeq(codec txn.WeightCodec[int64]) iter.Seq2[*bulk.Rel, erro
 				return
 			}
 			var err error
-			weight, err = codec.Encode(weight[:0], int64(binary.LittleEndian.Uint64(rec[16:24])))
+			weight, err = weights.Encode(weight[:0], int64(binary.LittleEndian.Uint64(rec[16:24])))
 			if err != nil {
 				yield(nil, err)
 				return

@@ -129,6 +129,9 @@ type NodeIDColumnProducer interface {
 // prefers the columnar drain when this returns true; otherwise it drains
 // row-at-a-time via [ResultSet.Next].
 func (rs *ResultSet) ColumnarProducer() (ChunkProducer, bool) {
+	if rs.err != nil {
+		return nil, false // Init failed: the plan has no rows, and Err says why
+	}
 	cp, ok := rs.drive.(ChunkProducer)
 	return cp, ok
 }

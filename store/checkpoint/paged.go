@@ -156,7 +156,7 @@ var ErrPagedConfig = errors.New("checkpoint: invalid paged checkpointer configur
 
 // ErrPagedClosed is returned by [Paged.Start], [Paged.Trigger] and
 // [Paged.TriggerCtx] after [Paged.Close].
-var ErrPagedClosed = errors.New("checkpoint: paged checkpointer closed")
+var ErrPagedClosed = fmt.Errorf("checkpoint: paged checkpointer closed: %w", pagefile.ErrStoreClosed)
 
 // CountFolder folds the count store's RAM deltas into its on-disk entries
 // (sprint 382 D24, storage format §12.7, §15.3 step 3). The durable count store

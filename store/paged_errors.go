@@ -56,7 +56,16 @@ var (
 	// [pagefile.ErrStoreUnavailable].
 	ErrStoreUnavailable = pagefile.ErrStoreUnavailable
 
+	// ErrFormat reports a store that this build does not read: another format
+	// version or feature, or a codec other than the store's
+	// ([CodecMismatchError]). It is [pagefile.ErrFormat].
+	ErrFormat = pagefile.ErrFormat
+
 	// ErrDegraded is wrapped by the error of [Opened.Health] while the store
 	// serves but a background service keeps failing. It is [paged.ErrDegraded].
 	ErrDegraded = paged.ErrDegraded
 )
+
+// CodecMismatchError reports that a store was opened with another codec than the one it
+// was created with. It is [pagefile.CodecMismatchError].
+type CodecMismatchError = pagefile.CodecMismatchError
