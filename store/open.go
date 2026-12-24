@@ -176,6 +176,14 @@ func (o *Opened[N, W]) Graph() *lpg.Graph[N, W] { return o.store.Graph() }
 // the embedded [DB] owns it through the engine's shutdown.
 func (o *Opened[N, W]) WAL() *wal.Writer { return o.wlog }
 
+// Health reports the state of the store and its background services, for a health check
+// of the host. It returns nil while all is well; an error that wraps
+// [ErrStoreUnavailable] once the store has stopped; and one that wraps [ErrDegraded]
+// while the store serves but purge, the page reclaimer or the checkpoints keep failing.
+// It costs a few atomic loads and does no I/O. Safe for concurrent use, also after
+// Close, when it returns the error of a closed store.
+func (o *Opened[N, W]) Health() error { return o.pg.Health() }
+
 // Open is [OpenCtx] with a background context.
 func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], error) {
 	return OpenCtx(context.Background(), dir, opts)

@@ -423,11 +423,14 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | Metric | Type | Description |
 | --- | --- | --- |
 | `undo.pages.allocated` | counter | Undo pages linked into a stream. |
-| `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass. |
+| `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass and each time the metrics publisher runs, so it moves although purge does not (rmp #3948). |
+| `undo.purge.failing` | gauge | 1 while purge has stopped or repeats a pass that fails, else 0. Set each time the metrics publisher runs. |
+| `undo.purge.retries` | counter | Purge passes that ended in a transient error (a failed page read, a full disk, no free page frame or memory) and are repeated, 10 ms to 1 s later. |
+| `store.record.reclaim.retries` / `.failures` | counter | Passes of the page reclaimer (`store/record/reclaim.go`) that ended in a transient error and are repeated / errors that stopped it. |
 | `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
-| `undo.purge.failures` | counter | Purge fail-stops. |
+| `undo.purge.failures` | counter | Errors that stopped purge, and with it the store. |
 | `undo.purge.history` | gauge | Streams whose head transaction has ended and is not yet purged, once per pass. |
 | `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. |
 | `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |

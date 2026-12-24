@@ -97,3 +97,7 @@ func SetOnCreateSubtree(s *DenseStore, f func(node uint64)) {
 	}
 	s.onCreateSubtree.Store(&f)
 }
+
+// SetReclaimPassFault installs f, whose error ends every pass of r. Test-only seam
+// (rmp #3948).
+func SetReclaimPassFault(r *PageReclaimer, f func() error) { r.passFault.Store(&f) }

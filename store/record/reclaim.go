@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -166,11 +167,13 @@ type PageReclaimer struct {
 	done    chan struct{}
 	running atomic.Bool
 
-	failed atomic.Pointer[error]
+	failed   atomic.Pointer[error]
+	retrying atomic.Pointer[error] // the transient error of the last pass
 
 	// beforeScan, when set, runs in pass after the reader horizon was sampled
 	// and before the queue is locked. Test-only seam (rmp #3949).
 	beforeScan atomic.Pointer[func()]
+	passFault  atomic.Pointer[func() error] // ends a pass with its error; tests only
 
 	// Worker scratch: used by the worker, or by Close after the worker
 	// stopped.
@@ -330,6 +333,15 @@ func (r *PageReclaimer) Err() error {
 	return nil
 }
 
+// Retrying returns the transient error that ended the last pass, or nil. The worker
+// repeats the pass until it succeeds.
+func (r *PageReclaimer) Retrying() error {
+	if e := r.retrying.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
 // Stats returns a point-in-time view of r.
 func (r *PageReclaimer) Stats() ReclaimStats {
 	r.mu.Lock()
@@ -347,14 +359,15 @@ func (r *PageReclaimer) Stats() ReclaimStats {
 // after a backoff that doubles from reclaimMinBackoff to reclaimMaxBackoff
 // between passes that freed nothing.
 func (r *PageReclaimer) run(ctx context.Context) {
-	backoff := reclaimMinBackoff
+	backoff, retry := reclaimMinBackoff, pagecache.RetryMinBackoff
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
+	wake := r.wake // nil while the worker waits after a transient error
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.wake:
+		case <-wake:
 			r.wakePending.Store(false)
 		case <-timer.C:
 		}
@@ -370,12 +383,23 @@ func (r *PageReclaimer) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.failed.CompareAndSwap(nil, &err)
-			return
-		}
-		if n > 0 {
+			if !pagecache.Transient(err) {
+				r.failed.CompareAndSwap(nil, &err)
+				metrics.IncCounter("store.record.reclaim.failures", 1)
+				return
+			}
+			// The pages not freed are back in the queue (rmp #3948).
+			r.retrying.Store(&err)
+			metrics.IncCounter("store.record.reclaim.retries", 1)
+			wake, backoff = nil, retry
+			retry = min(2*retry, pagecache.RetryMaxBackoff)
+		} else if n > 0 {
+			r.retrying.Store(nil)
+			wake, retry = r.wake, pagecache.RetryMinBackoff
 			backoff = reclaimMinBackoff
 		} else {
+			r.retrying.Store(nil)
+			wake, retry = r.wake, pagecache.RetryMinBackoff
 			backoff = min(2*backoff, reclaimMaxBackoff)
 		}
 		if !timer.Stop() {
@@ -402,6 +426,11 @@ func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 	// and queued before the sample, and a reader that registers after it
 	// cannot reach them. Sampled before the lock, it freed pages retired in
 	// between under readers registered in between (rmp #3949).
+	if f := r.passFault.Load(); f != nil {
+		if err := (*f)(); err != nil {
+			return 0, err
+		}
+	}
 	frontier := r.clock.ReadTS()
 	oldest := r.horizon.Oldest(frontier)
 	if f := r.beforeScan.Load(); f != nil {

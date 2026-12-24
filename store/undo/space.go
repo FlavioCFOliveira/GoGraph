@@ -137,6 +137,17 @@ func (s *Store) admit(ctx context.Context) error {
 		}
 	}
 	s.admitFail.Add(1)
+	return s.spaceErr()
+}
+
+// spaceErr is the refusal of a write at the undo space limit. While purge keeps failing
+// it says so: waiting does not help then (rmp #3948).
+func (s *Store) spaceErr() error {
+	if p := s.purger.Load(); p != nil {
+		if cause := p.Retrying(); cause != nil {
+			return fmt.Errorf("%w: %d live undo bytes, limit %d; purge keeps failing: %v", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, cause) //nolint:errorlint // the class of this error is ErrUndoSpace alone
+		}
+	}
 	return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit)
 }
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -54,4 +55,8 @@ var (
 	// transient (Neo.TransientError.General.DatabaseUnavailable). It is
 	// [pagefile.ErrStoreUnavailable].
 	ErrStoreUnavailable = pagefile.ErrStoreUnavailable
+
+	// ErrDegraded is wrapped by the error of [Opened.Health] while the store
+	// serves but a background service keeps failing. It is [paged.ErrDegraded].
+	ErrDegraded = paged.ErrDegraded
 )

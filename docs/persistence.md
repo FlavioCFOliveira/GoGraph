@@ -157,7 +157,7 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 
 ### 5.5 Undo space and retention
 
-Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. Below the limit, while live undo exceeds `UndoRetentionBytes` and purge has not yet freed all that no snapshot needs, a new first write waits the same bounded time for purge and then proceeds; it does not wait for history a reader holds. A reader is revoked only after a purge pass that left nothing else to free. Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6).
+Each in-place write appends an undo record holding the previous version (format §13). `MaxTxUndoBytes` bounds one transaction (`undo.ErrTxUndoLimit`); `UndoSpaceLimit` bounds live undo space (format §13.4). At the limit: purge runs, the oldest revocable reader is revoked (`mvcc.ErrSnapshotTooOld`, above `UndoRetentionBytes`), a new first write waits a bounded time and then fails with `undo.ErrUndoSpace`; an in-flight writer that needs a new undo page fails at once and rolls back. A failed page read, a full disk or a lack of memory does not stop purge: it repeats the pass, 10 ms to 1 s later, and `undo.ErrUndoSpace` names the cause meanwhile. An error that cannot pass stops the store. Below the limit, while live undo exceeds `UndoRetentionBytes` and purge has not yet freed all that no snapshot needs, a new first write waits the same bounded time for purge and then proceeds; it does not wait for history a reader holds. A reader is revoked only after a purge pass that left nothing else to free. Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6).
 
 ## 6. Durability
 
@@ -174,6 +174,10 @@ Open recovers the store before it returns (format §15.7): read `wal.control`; f
 When the log holds any record after the CHECKPOINT record of the checkpoint that `wal.control` names, Open then runs one checkpoint before it returns. The next recovery starts at that checkpoint's redo point. It replays only what this Open's checkpoint logged (its count folds and its CHECKPOINT record) and what is written after it. If that checkpoint fails, Open fails and the store stays recoverable from the WAL.
 
 An index or constraint definition left POPULATING by a CREATE that never returned success is dropped by Open, in one transaction, before Open returns; that transaction waits for a recovery loser that still holds the definition to finish its rollback. If that drop does not commit, the open fails and the definition is dropped by the next open; if it commits but reports an error, the open fails with the definition already dropped. It is never rebuilt. A schema definition committed POPULATING through `Tx.CreateSchema` or `Tx.SetSchemaState` and not made ONLINE in the same open of the store is dropped by the next open, before that open returns.
+
+### Health check
+
+`Opened.Health()` returns nil while the store and its background services work. An error that wraps `store.ErrStoreUnavailable` means that the store has stopped and must be closed and reopened. One that wraps `store.ErrDegraded` means that the store serves, but purge, the page reclaimer or the last checkpoint failed; the error names the service and the cause. The call reads memory only.
 
 ## 8. Close
 

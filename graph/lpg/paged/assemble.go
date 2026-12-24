@@ -746,6 +746,7 @@ func (c *Components) assembleMetrics(o *Options) error {
 		Sources: []func(){
 			func() { exp.Publish() },
 			func() { logger.Publish() },
+			c.publishUndoGauges,
 			wlog.PublishAppendCounters, // the WAL append path's counters (D658)
 			budget.Publish,
 			func() {

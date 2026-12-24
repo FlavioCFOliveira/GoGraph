@@ -8,6 +8,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `store.Opened.Health` and `store.ErrDegraded` (`graph/lpg/paged.Graph.Health`, `ErrDegraded`): the state of
+  the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
   (rmp #3993).
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
@@ -138,6 +140,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
   took the end of the log, and the names of the log segments, as durable although the killed process had not
   synced them. The next open was then refused, or the store lost commits that this open had acknowledged, or
   showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
+- One failed page read no longer stops purge for good, after which the undo space filled up and every write
+  failed with `undo.ErrUndoSpace`. Purge and the page reclaimer repeat a step that fails for a reason that may
+  pass. An error that cannot pass stops the store at once, with its cause. The gauge `undo.space.live_bytes`
+  no longer freezes when purge stops (rmp #3948).
 - The creation of a store takes the lock of the store first. Two processes that opened the same new directory
   could both create it, and the one that failed removed the files of the other, which went on acknowledging
   commits. The second one now gets `wal.ErrWALLocked`. A creation that fails removes only its own files

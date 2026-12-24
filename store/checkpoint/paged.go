@@ -306,6 +306,7 @@ type Paged struct {
 	reclaimed    atomic.Uint64
 	lastDuration atomic.Uint64
 	lastErr      atomic.Pointer[string]
+	failing      atomic.Pointer[error] // the last checkpoint's error, unless its context ended
 }
 
 // NewPaged returns a fuzzy checkpointer over cfg; call [Paged.Start] to run
@@ -549,6 +550,15 @@ func (c *Paged) Stats() PagedStats {
 	return s
 }
 
+// Failing returns the error of the most recent checkpoint, or nil when it succeeded. A
+// checkpoint whose context ended does not count.
+func (c *Paged) Failing() error {
+	if e := c.failing.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
 // loop is the trigger loop: explicit triggers, the WAL-size trigger and the
 // age trigger, polled every interval.
 func (c *Paged) loop(ctx context.Context) {
@@ -631,9 +641,13 @@ func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 		c.failures.Add(1)
 		msg := err.Error()
 		c.lastErr.Store(&msg)
+		if ctx.Err() == nil {
+			c.failing.Store(&err)
+		}
 		metrics.IncCounter(metricPagedErrors, 1)
 		return err
 	}
+	c.failing.Store(nil)
 	c.checkpoints.Add(1)
 	c.lastErr.Store(nil)
 	c.lastAt.Store(c.clk.Now().UnixNano())

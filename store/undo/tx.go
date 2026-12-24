@@ -285,7 +285,7 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 		// An in-flight writer that needs a new undo page past the limit is
 		// refused; it rolls back, which is not refused the little it needs
 		// ([CLRLogger.Tx]).
-		return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, tx.s.LiveUndoBytes(), tx.s.spaceLimit)
+		return tx.s.spaceErr()
 	}
 	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
 		return tx.linkPage(ctx, al)

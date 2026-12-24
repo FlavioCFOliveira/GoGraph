@@ -435,6 +435,7 @@ type Purger struct {
 	done    chan struct{}
 
 	failed        atomic.Pointer[error]
+	retrying      atomic.Pointer[error] // the transient error of the last pass
 	running       atomic.Bool
 	purgedThrough atomic.Uint64
 	// reached counts the passes that ran to their end: neither a busy latch nor an
@@ -710,12 +711,33 @@ func (p *Purger) Notify() {
 }
 
 // Err returns nil while purge is healthy, and its fail-stop error (wrapping
-// [ErrPurgeFailed] and the cause) once it has stopped on a failure.
+// [ErrPurgeFailed] and the cause) once it has stopped on a failure. A transient
+// failure does not stop it ([Purger.Retrying]).
 func (p *Purger) Err() error {
 	if e := p.failed.Load(); e != nil {
 		return *e
 	}
 	return nil
+}
+
+// Retrying returns the transient error that ended the last pass, or nil. Purge repeats
+// the pass until it succeeds.
+func (p *Purger) Retrying() error {
+	if e := p.retrying.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// PublishMetrics sets the gauges of the undo space. The metrics publisher calls it, so
+// they move although purge does not (rmp #3948).
+func (p *Purger) PublishMetrics() {
+	metrics.SetGauge("undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
+	failing := 0.0
+	if p.Err() != nil || p.Retrying() != nil {
+		failing = 1
+	}
+	metrics.SetGauge("undo.purge.failing", failing)
 }
 
 // PurgedThrough returns the purged-through commit timestamp: every
@@ -753,7 +775,7 @@ func (p *Purger) failWith(cause error) error {
 
 // run is the worker loop.
 func (p *Purger) run(ctx context.Context) {
-	backoff := purgeMinBackoff
+	backoff, retry := purgeMinBackoff, pagecache.RetryMinBackoff
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
 	for {
@@ -770,9 +792,27 @@ func (p *Purger) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			_ = p.failWith(err) // reported by Err and the failure counter
-			return
+			if !pagecache.Transient(err) {
+				_ = p.failWith(err) // reported by Err and the failure counter
+				// Without purge the undo space fills up. The writes then fail with
+				// the cause, now, and not with ErrUndoSpace later (rmp #3948).
+				_ = p.s.fail(err)
+				return
+			}
+			// The pass stopped where the next one goes on, as after a busy latch.
+			p.retrying.Store(&err)
+			metrics.IncCounter("undo.purge.retries", 1)
+			timer.Reset(retry) // commits do not cut the wait short
+			retry = min(2*retry, pagecache.RetryMaxBackoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		p.retrying.Store(nil)
+		retry = pagecache.RetryMinBackoff
 		if more {
 			if ctx.Err() != nil {
 				return
@@ -939,7 +979,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 // transaction committed at or below the horizon may be unpurged. It is false while a
 // reader holds the horizon and purge has reached it. O(active readers).
 func (p *Purger) behind() bool {
-	if !p.running.Load() {
+	if !p.running.Load() || p.retrying.Load() != nil {
 		return false
 	}
 	frontier := p.clock.ReadTS() // before the horizon, as [mvcc.Horizon.Oldest] requires
