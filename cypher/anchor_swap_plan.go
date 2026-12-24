@@ -212,6 +212,9 @@ type anchorSite struct {
 	// [collectAnchorSwapCandidates] mints from the plan's namespace (rmp #2604).
 	// Empty only on a site no collector has seen, which is never mirrored.
 	mirrorFrom string
+	// end is set for a hop that ends at a bound node ([matchBoundEnd]), nil for a
+	// pattern that stands alone. scan is nil there when fromVar has no label.
+	end *boundEnd
 }
 
 // matchAnchorSite recognises the single-edge shape
@@ -238,9 +241,14 @@ type anchorSite struct {
 //     first and only hop);
 //   - the expand's child must be a bare single-label NodeByLabelScan of the
 //     expand's FromVar (a property/extra-label Selection below → decline).
+//
+// It also recognises a hop that ends at a bound node ([matchBoundEnd]).
 func matchAnchorSite(sel *ir.Selection) (anchorSite, bool) {
 	lp, ok := sel.PredicateExpr.(*ast.LabelPredicate)
-	if !ok || len(lp.Labels) != 1 {
+	if !ok {
+		return matchBoundEnd(sel)
+	}
+	if len(lp.Labels) != 1 {
 		return anchorSite{}, false
 	}
 	toVarExpr, ok := lp.Receiver.(*ast.Variable)
@@ -325,6 +333,9 @@ func reverseSingleEdgeDir(d ir.Direction) ir.Direction {
 // of the written query reads (it was anonymous) and the collector chose free of
 // the plan's namespace. TestReverseSingleEdge_Structural_AnonymousHead* pin it.
 func mirrorAnchorSite(s *anchorSite) ir.LogicalPlan {
+	if s.end != nil {
+		return mirrorBoundEnd(s)
+	}
 	from := s.mirrorFrom
 	if from == "" {
 		from = s.fromVar
@@ -338,15 +349,20 @@ func mirrorAnchorSite(s *anchorSite) ir.LogicalPlan {
 		from,
 		newScan,
 	)
+	return anchorLabelSelection(from, s.fromLabel, newExp)
+}
+
+// anchorLabelSelection returns child filtered by the label of the variable v.
+func anchorLabelSelection(v, label string, child ir.LogicalPlan) *ir.Selection {
 	lp := &ast.LabelPredicate{
-		Receiver: &ast.Variable{Name: from},
-		Labels:   []string{s.fromLabel},
+		Receiver: &ast.Variable{Name: v},
+		Labels:   []string{label},
 	}
 	// The rendering of a one-label predicate, in one concatenation: the builder
 	// LabelPredicate.String uses grows past its first buffer for a receiver as
 	// long as a minted `__anon_N`, which cost the anonymous spelling one more
 	// allocation per build than the named one (rmp #2604).
-	return ir.NewSelectionExpr("("+lp.Receiver.String()+":"+s.fromLabel+")", lp, newExp)
+	return ir.NewSelectionExpr("("+lp.Receiver.String()+":"+label+")", lp, child)
 }
 
 // collectAnchorSwapCandidates returns every structurally-qualifying,
@@ -524,9 +540,19 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 	}
 	cs := labelSrc
 	var swaps map[*ir.Expand]string
-	for _, s := range sites {
+	for i := range sites {
+		s := &sites[i]
 		if s.mirrorFrom == "" {
 			continue // never collected, so there is no name to mirror under
+		}
+		if s.end != nil {
+			if boundEndWins(s, labelSrc) {
+				if swaps == nil {
+					swaps = make(map[*ir.Expand]string, len(sites))
+				}
+				swaps[s.exp] = s.mirrorFrom
+			}
+			continue
 		}
 		nFrom := labelCardinalityEstimate(labelSrc, s.fromLabel)
 		nTo := labelCardinalityEstimate(labelSrc, s.toLabel)

@@ -27,7 +27,7 @@ command -v git >/dev/null 2>&1 || { echo "SKIP: git not available"; exit 0; }
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-DOCS=(persistence cypher bolt test-battery)
+DOCS=(persistence cypher bolt test-battery test-layers metrics)
 
 (
   cd "$tmp"

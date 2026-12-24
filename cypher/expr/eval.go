@@ -218,7 +218,12 @@ const DefaultMaxListElements = 10_000_000
 // literal in Literals6 (~10 KiB) — roughly five orders of magnitude below this
 // bound — so no conforming query trips it (verified with the cypher-expert; the
 // openCypher specification imposes no maximum string length, leaving it
-// implementation-defined). Operators on memory-constrained hosts can lower it.
+// implementation-defined).
+//
+// It is a fixed bound on the TOTAL an evaluation builds, a measure of its work: a
+// reduce() that appends one kilobyte a thousand times builds half a gigabyte and holds
+// two megabytes. What an evaluation holds at one time is charged to the statement
+// (evalmem.go), whose limit a host sets (cypher.EngineOptions.MaxStatementMemory).
 const DefaultMaxStringEvalBytes = 1 << 30
 
 // errListTooLarge builds the typed error returned when an expression would

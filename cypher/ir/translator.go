@@ -192,6 +192,9 @@ type translator struct {
 	// perRow says that the plan under translation runs once for each row of another:
 	// the body of a subquery or a pattern comprehension ([translator.enterPerRow]).
 	perRow bool
+	// reversedPaths names the paths of the current MATCH clause that are walked from
+	// their last node ([translator.enterReversed]).
+	reversedPaths []string
 	// merges records the AST-derived read and write footprint of every MERGE
 	// operator this translator built, for the clause-isolation analysis of
 	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.

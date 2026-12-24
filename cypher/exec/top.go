@@ -64,6 +64,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -163,6 +164,7 @@ func (op *Top) Init(ctx context.Context) error {
 	op.h.keys = op.keys
 	op.h.decorated = !sortseam.KeyDecorationDisabled() && op.n > 0
 	op.h.entries = op.h.entries[:0]
+	op.h.work = nil
 	op.rows = op.rows[:0]
 	op.kvBuf = op.kvBuf[:0]
 	op.built = false
@@ -320,6 +322,7 @@ func (op *Top) consumeAndFinish() error {
 				if err := op.decorateArrivals(); err != nil {
 					return err
 				}
+				op.boundCompares(op.kvBuf)
 				if err := op.selectBest(); err != nil {
 					return err
 				}
@@ -334,6 +337,7 @@ func (op *Top) consumeAndFinish() error {
 			if err := decorateRow(op.ctx, op.keys, row, seq, scratch); err != nil {
 				return err
 			}
+			op.boundCompares(scratch)
 		} else if err := checkSortKeys(op.ctx, op.keys, row, seq); err != nil {
 			return err
 		}
@@ -341,6 +345,9 @@ func (op *Top) consumeAndFinish() error {
 		if !heapBuilt {
 			// A row arrived after the selection, so the heap earns its cost now.
 			h.heapify()
+			if err := h.work.Err(); err != nil {
+				return err
+			}
 			heapBuilt = true
 			op.usedHeap = true
 		}
@@ -360,13 +367,20 @@ func (op *Top) consumeAndFinish() error {
 	}
 
 	if selected {
-		op.emitFromEntries(!heapBuilt)
-		return nil
+		return op.emitFromEntries(!heapBuilt)
 	}
 	if err := op.decorateArrivals(); err != nil {
 		return err
 	}
 	return op.orderArrivalsAndTruncate()
+}
+
+// boundCompares makes the comparisons of the heap end with the context, once a list or a
+// map is among the sort keys kv: comparing two of them can be long (rmp #3987).
+func (op *Top) boundCompares(kv []expr.Value) {
+	if op.h.work == nil && slices.ContainsFunc(kv, expr.IsNested) {
+		op.h.work = expr.NewWork(op.ctx)
+	}
 }
 
 // decorateArrivals materialises the sort keys of every buffered arrival into the
@@ -554,7 +568,13 @@ func (op *Top) selectBest() error {
 //
 // The emission buffer already has capacity for at least the threshold, hence for
 // n, so nothing here allocates.
-func (op *Top) emitFromEntries(ordered bool) {
+//
+// The only error is that of the context, which ends the sort when a list or a map is among
+// the keys.
+func (op *Top) emitFromEntries(ordered bool) error {
+	if err := op.h.work.Err(); err != nil {
+		return err // the admission of the last rows means nothing
+	}
 	ents := op.h.entries
 	op.rows = op.rows[:0]
 
@@ -567,7 +587,7 @@ func (op *Top) emitFromEntries(ordered bool) {
 		if op.h.decorated {
 			sort.Slice(perm, func(a, b int) bool {
 				ea, eb := &ents[perm[a]], &ents[perm[b]]
-				if c := keysCompare(op.keys, ea.kv, eb.kv); c != 0 {
+				if c := op.h.compare(ea.kv, eb.kv); c != 0 {
 					return c < 0
 				}
 				return ea.seq < eb.seq
@@ -580,6 +600,9 @@ func (op *Top) emitFromEntries(ordered bool) {
 				}
 				return ea.seq < eb.seq
 			})
+		}
+		if err := op.h.work.Err(); err != nil {
+			return err
 		}
 		for _, i := range perm {
 			op.rows = append(op.rows, ents[i].row)
@@ -595,6 +618,7 @@ func (op *Top) emitFromEntries(ordered bool) {
 	op.h.entries = ents[:0]
 	clear(op.kvBuf)
 	op.kvBuf = op.kvBuf[:0]
+	return nil
 }
 
 // orderArrivalsAndTruncate finishes a run that never crossed the threshold: the
@@ -696,6 +720,29 @@ type topHeap struct {
 	// from [sortseam.KeyDecorationDisabled] and never written afterwards, so a
 	// half-decorated heap is not representable.
 	decorated bool
+	// work ends the comparisons with the context. It is nil until a list or a map is
+	// among the keys ([Top.boundCompares]): two scalars compare in a fixed time.
+	work *expr.Work
+}
+
+// compare is [keysCompare], ended by the context when a list or a map is among the keys.
+// The result means nothing once h.work has stopped.
+func (h *topHeap) compare(a, b []expr.Value) int {
+	if h.work == nil {
+		return keysCompare(h.keys, a, b)
+	}
+	for j := range h.keys {
+		if h.work.Stopped(1) {
+			return 0
+		}
+		if c := expr.CompareWork(h.work, a[j], b[j]); c != 0 {
+			if !h.keys[j].Ascending {
+				return -c
+			}
+			return c
+		}
+	}
+	return 0
 }
 
 // worse reports whether entry a sorts AFTER entry b under (keys, arrival
@@ -705,7 +752,7 @@ type topHeap struct {
 func (h *topHeap) worse(a, b int) bool {
 	ea, eb := &h.entries[a], &h.entries[b]
 	if h.decorated {
-		if c := keysCompare(h.keys, ea.kv, eb.kv); c != 0 {
+		if c := h.compare(ea.kv, eb.kv); c != 0 {
 			return c > 0
 		}
 	} else {
@@ -725,7 +772,7 @@ func (h *topHeap) betterThanWorst(row Row, scratch []expr.Value) bool {
 		return false
 	}
 	if h.decorated {
-		return keysCompare(h.keys, scratch, h.entries[0].kv) < 0
+		return h.compare(scratch, h.entries[0].kv) < 0
 	}
 	return rowCompareForKeys(row, h.entries[0].row, h.keys) < 0
 }

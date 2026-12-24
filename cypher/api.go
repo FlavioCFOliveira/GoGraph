@@ -260,6 +260,21 @@ type pathChainInfo struct {
 	leadingCol int
 }
 
+// reversed returns the path of c walked from its other end: the last node leads, and
+// every hop goes from its destination to its source (rmp #3897).
+func (c pathChainInfo) reversed() pathChainInfo {
+	n := len(c.steps)
+	if n == 0 {
+		return c
+	}
+	out := pathChainInfo{steps: make([]pathChainStep, n), leadingCol: c.steps[n-1].dstCol}
+	for i, s := range c.steps {
+		s.srcCol, s.dstCol = s.dstCol, s.srcCol
+		out.steps[n-1-i] = s
+	}
+	return out
+}
+
 // vleRelInfo describes the schema column and edge-type filter for a
 // VarLengthExpand relationship variable. The column holds a flat
 // alternating ListValue [srcID, fwdPos0, dst0, dir0, fwdPos1, dst1, dir1, …]
@@ -1231,6 +1246,10 @@ type EngineOptions struct {
 	// Setting it true forces the written-order plan; it exists for the differential
 	// test that proves both plans return an identical result multiset, and as an
 	// operational escape hatch.
+	//
+	// The same switch covers a hop that ends at a node an earlier clause has bound,
+	// `MATCH (v:V {k: 1}) MATCH (c:C)-[:R]->(v)`, which is walked from v when the
+	// counts say that reads less (rmp #3897; see bound_end_plan.go).
 	DisableAnchorSwap bool
 
 	// DisableVarLengthPruning turns OFF the endpoint-pruning variable-length
@@ -2000,15 +2019,18 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// procedures read the paged store instead (task 3458, same in-use
 	// semantics; see paged_introspect.go).
 	var labelsCtx, relTypesCtx, propKeysCtx func(context.Context) ([]string, error)
+	var schemaGraph func(context.Context) ([]string, [][3]string, error)
 	if pg != nil {
 		pi := pagedIntrospect{g: g, pg: pg}
 		labelsCtx, relTypesCtx, propKeysCtx = pi.labels, pi.relationshipTypes, pi.propertyKeys
+		schemaGraph = pi.schemaGraph
 	}
 	procs.RegisterBuiltins(e.procReg, e.idxMgr, procs.BuiltinSources{
 		ListConstraints:      func() [][]expr.Value { return e.constraintReg.ListConstraintRows() },
 		LabelsCtx:            labelsCtx,
 		RelationshipTypesCtx: relTypesCtx,
 		PropertyKeysCtx:      propKeysCtx,
+		SchemaGraph:          schemaGraph,
 		// db.stats.refresh() (#2196): the statistics maintenance entry point has
 		// existed since #2098 but was reachable only from Go, so a Bolt client could
 		// not refresh them at all. The procedure is rate-limited (see
@@ -5374,6 +5396,8 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		var pushed bool
 		if plan, pushed = pushProductFilters(plan); pushed {
 			reorderCandidates = collectReorderCandidates(plan)
+			// A filter that moved into the outer arm can make a bound end selective.
+			anchorSwapCandidates = collectAnchorSwapCandidates(plan)
 		}
 	}
 	// The passes above are linear in the plan; a context done during them refuses
@@ -11725,6 +11749,9 @@ func buildOperatorRec(
 			info.steps = append(info.steps, step)
 			chainIdx++
 			i++
+		}
+		if p.Reversed {
+			info = info.reversed()
 		}
 
 		if bopts.pathVarChain == nil {

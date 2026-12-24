@@ -625,6 +625,10 @@ type NamedPath struct {
 	// Chain is the alternating node/rel description of the pattern, in
 	// document order. The first entry has IsLeading=true.
 	Chain []PathChainElement
+	// Reversed says that Child walks the pattern from its last node to its first:
+	// Chain describes that walk, and the path value lists its elements the other
+	// way round, as the pattern is written.
+	Reversed bool
 }
 
 // NewNamedPath constructs a NamedPath operator wrapping child. The chain is

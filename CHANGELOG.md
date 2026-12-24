@@ -219,6 +219,10 @@ deprecated before.
 
 ### Added
 
+- `cypher/ir.NamedPath.Reversed`: the plan below walks the path from its last node (rmp #3897).
+- `CALL db.schema.visualization()` returns the schema of the data: one row with a virtual node for each label and a
+  virtual relationship for each combination of start label, type and end label that exists. It returned no row.
+  `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271).
 - `store.ErrNoWriteSlot` (`graph/lpg/paged.ErrNoWriteSlot`), `paged.DefaultAdmissionWait` (5 s) and the metric
   `paged.admission.refused` (rmp #4013).
 - `store.ErrWritesRefused` (`graph/lpg/paged.ErrWritesRefused`): `Opened.Health` returns it while the store
@@ -285,6 +289,10 @@ deprecated before.
 
 ### Changed
 
+- `MATCH (v:V {k: 1}) MATCH (c:C)-[:R]->(v)` walks the relationships of `v` when the counts of the store say that
+  this reads less, instead of every `C` and its relationships. A named path that ends at a node of the row, in an
+  `OPTIONAL MATCH` or a subquery, is walked from that node. Rows are the same; without `ORDER BY` their order can
+  differ. `EngineOptions.DisableAnchorSwap` switches the first off (rmp #3897).
 - A write is refused with `store.ErrNoWriteSlot` when every write slot of the store is held and no write
   transaction has ended for 5 s; over Bolt it is
   `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. Idle explicit transactions made every other
@@ -470,6 +478,8 @@ deprecated before.
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).
+- `ORDER BY` a list or a map with a `LIMIT` ends at the deadline also while it keeps the best rows and sorts them for
+  the result, and grouping by a list looks at the deadline for each row in every plan (rmp #3987).
 - `CALL proc() YIELD` of some of the columns of a procedure gave the clause after it the wrong column, without an
   error: `CALL db.indexes() YIELD name UNWIND [1, 2] AS x RETURN name, x` returned the type of the index for `x`,
   and a `MATCH` after such a `CALL` failed or could match by the wrong value. A `RETURN` or `WITH` directly after the

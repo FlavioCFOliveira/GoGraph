@@ -1355,12 +1355,20 @@ Yields: `propertyKey STRING`
 
 ### db.schema.visualization()
 
-Intended to return the schema as two lists (node labels and relationship
-types) for schema introspection tooling.
+Returns the schema of the data as a small graph, in one row: `nodes` holds one
+virtual node for each label in use, with that label and the property `name`;
+`relationships` holds one virtual relationship for each distinct combination of start
+label, type and end label, between the virtual nodes of those labels. A node with several
+labels counts for each of them, and one without labels appears nowhere. An empty graph
+gives one row of two empty lists.
 
-> **Not yet implemented.** This procedure is registered but currently returns
-> an empty result set. It is documented here for forward compatibility; do not
-> rely on its output until it is implemented.
+The ids are negative, start at -1 in each list, and hold for one call: no virtual entity
+can be mistaken for one of the graph, and `MATCH` finds none of them.
+
+> **Divergence from Neo4j.** Neo4j combines every start label of a type with every end
+> label of it, so it can report a combination that no relationship has; GoGraph reports
+> only those that exist. The properties `indexes` and `constraints` of Neo4j's nodes are
+> absent: use `db.indexes()` and `db.constraints()`.
 
 ```cypher
 CALL db.schema.visualization()
@@ -1789,7 +1797,10 @@ exact heap accounting.
   `sort` and the list conversions, with their working copies. A loop is charged for
   what it keeps, not for what it drops. The first 256 KiB of an evaluation are free
   and not reported. Apart from this, one evaluation builds at most 1 GiB of strings
-  and 10,000,000 list elements in total, with every option.
+  and 10,000,000 list elements in total, with every option. That is the sum of all
+  intermediate values, dropped ones included, not memory in use: a `reduce()` that
+  appends 1 KiB a thousand times builds about 500 MiB and holds 2 MiB. To bound the
+  memory, set `MaxStatementMemory`.
 - **What the budget does not cover.** It counts the estimated bytes held by the
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.
@@ -2787,4 +2798,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `76cdae1a`: the quick start, graph configuration, parameters, CREATE and every Go example. The other sections were last reviewed on 2026-09-08 against `efd32fb9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-24 against commit `76cdae1a` (the memory of expressions and `db.schema.visualization()`: `2ef8127e`): the quick start, graph configuration, parameters, CREATE and every Go example. The other sections were last reviewed on 2026-09-08 against `efd32fb9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

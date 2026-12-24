@@ -5,13 +5,12 @@ public blocking APIs. It is the companion to the `internal/metrics`
 package and the CLAUDE.md mandate on "latency histograms on every
 public blocking API".
 
-> **Scope.** This inventory is partial: it describes the metrics that have
-> been reviewed, not the whole emission surface; read that from the source.
-> Every metric name in the tables below was checked against the non-test
-> sources at `f704d660` (rmp task 3495): each appears there as a metric name.
+> **Scope.** Every metric name in the non-test sources has a row in the tables
+> below, checked in both directions at the commit in the footer (rmp task 2810).
 > The descriptions of the storage sections (`store/*`, `graph/lpg/paged`,
-> `internal/memtrack`, the MVCC write-side series) were checked against the
-> same sources; the descriptions of the other sections were not re-checked.
+> `internal/memtrack`, the MVCC write-side series) and of
+> [Further series](#further-series) were checked against the sources; those of
+> the other sections were not re-checked.
 
 The metrics are emitted through the [`metrics.Backend`][pubmetrics]
 interface, exposed by the public `github.com/FlavioCFOliveira/GoGraph/metrics`
@@ -145,9 +144,8 @@ work and is explicitly forbidden by the wire-up guidelines.
 
 ## Metric inventory
 
-The reviewed latency observations are grouped below by package; see the
-correction at the top of this document for what the grouping does **not**
-cover. Every entry has, in addition, a paired `.errors` counter that
+The latency observations are grouped below by package; those not described in
+the section of their package are under [Further series](#further-series). Every entry has, in addition, a paired `.errors` counter that
 increments once per failing path (a returned non-nil `error` or a
 cancellation-driven return). The `.errors` counter is omitted for
 functions whose only outcome is non-error (e.g. `search.BFS` with no
@@ -846,6 +844,106 @@ Commit latency (`graph/lpg/lpg.go`):
 The durable store's commit is also measured by `store.txn.Commit`; the
 client-visible one by `cypher.ExplicitTx.Commit` and `cypher.RunInTx`.
 
+### Further series
+
+The rest of the emission surface. A name without a kind is a latency histogram of the
+function it names, with the `.errors` counter described under
+[Error counters](#error-counters) where the function returns an error.
+
+`search`:
+
+| Metric | Description |
+| --- | --- |
+| `search.AStarSource` / `search.BellmanFordSource` / `search.BFSSource` / `search.BiBFSSource` / `search.BidirectionalDijkstraSource` / `search.DFSSource` / `search.DijkstraSource` / `search.KShortestPathsLooplessSource` / `search.YenKShortestSource` | The algorithm of the same name over a `storecsr.Source`. |
+| `search.CountTrianglesParallel` / `search.CountTrianglesParallelCtx` / `search.FloydWarshallParallel` / `search.FloydWarshallParallelCtx` / `search.JohnsonAPSPParallel` / `search.JohnsonAPSPParallelCtx` / `search.WCCParallel` / `search.WCCParallelCtx` | The parallel form of the algorithm, without and with context. |
+| `search.BFSDirectionOptCtx` / `search.KShortestPathsLooplessCtxWithOpts` | The form with context, and with options. |
+| `search.NewSSSP` / `search.SSSP.From` | Construction of a reusable single-source solver, and one query on it. |
+| `search.centrality.Closeness` / `search.centrality.ClosenessCtx` / `search.centrality.Eigenvector` / `search.centrality.EigenvectorCtx` / `search.centrality.Harmonic` / `search.centrality.HarmonicCtx` / `search.centrality.Katz` / `search.centrality.KatzCtx` / `search.centrality.WeightedBetweennessParallel` / `search.centrality.WeightedBetweennessParallelCtx` / `search.centrality.PersonalisedPushPageRankSource` | The centrality of that name. |
+| `search.centrality.PageRanker.Run` / `search.centrality.PageRanker.RunFrom` | One run of a reusable PageRank solver, from the uniform vector or from a given one. |
+| `search.centrality.PageRank.budget.exhausted` | Counter: PageRank calls that ran on one worker because the worker budget had fewer than two slots. |
+| `search.community.LabelPropagationLabelsCtx` | Label propagation that returns the labels alone. |
+
+`graph/io` and `graph/lpg`. The failures of a function with a context variant are counted
+under the name of that variant:
+
+| Metric | Description |
+| --- | --- |
+| `graph.io.csv.WriteStore` / `graph.io.dot.WriteStore` / `graph.io.graphml.WriteStore` / `graph.io.graphml.WriteStoreWithProps` / `graph.io.jsonl.WriteStore` / `graph.io.jsonl.WriteStoreWithProps` | Export of a store in the format. |
+| `graph.io.csv.ImportStore` / `graph.io.graphml.ImportStore` / `graph.io.jsonl.ImportStore` | Import into an open store. |
+| `graph.io.csv.BuildStore` / `graph.io.graphml.BuildStore` / `graph.io.jsonl.BuildStore` | Creation of a store from a file. |
+| `graph.io.csv.ReadIntoCtx.errors` / `graph.io.csv.WriteCtx.errors` / `graph.io.csv.WriteStoreCtx.errors` / `graph.io.dot.WriteCtx.errors` / `graph.io.dot.WriteStoreCtx.errors` / `graph.io.graphml.ReadIntoCtx.errors` / `graph.io.graphml.ReadWithPropsCtx.errors` / `graph.io.graphml.WriteCtx.errors` / `graph.io.graphml.WriteWithPropsCtx.errors` / `graph.io.graphml.WriteStoreCtx.errors` / `graph.io.graphml.WriteStoreWithPropsCtx.errors` / `graph.io.jsonl.ReadIntoCtx.errors` / `graph.io.jsonl.ReadWithPropsCtx.errors` / `graph.io.jsonl.WriteCtx.errors` / `graph.io.jsonl.WriteWithPropsCtx.errors` / `graph.io.jsonl.WriteStoreCtx.errors` / `graph.io.jsonl.WriteStoreWithPropsCtx.errors` | Counter: calls that returned an error. |
+| `graph.lpg.ApplyDurable` | One call of `Graph.ApplyDurable`. |
+
+`cypher`:
+
+| Metric | Description |
+| --- | --- |
+| `cypher.BeginTx` / `cypher.BeginReadTx` | Opening of an explicit transaction. |
+| `cypher.BeginTx.opened` / `cypher.BeginReadTx.opened` | Counter: explicit transactions opened. |
+| `cypher.ExplicitTx.Exec` / `cypher.ExplicitTx.Commit` / `cypher.ExplicitTx.Rollback` | One call on an explicit transaction. |
+| `cypher.ExplicitTx.committed` / `cypher.ExplicitTx.rolledBack` | Counter: explicit transactions that ended that way. |
+| `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
+| `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
+| `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
+| `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.Profile.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
+| `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
+| `cypher.memory.rejected.admission` / `cypher.memory.rejected.pool` / `cypher.memory.rejected.statement` | Counter: statements refused before they ran, because the pool was exhausted while they grew, or because of `MaxStatementMemory`. |
+| `cypher.expr.regex_cache.bytes` | Gauge: size of the patterns in the `=~` cache. |
+| `cypher.exec.columnar_filter.batch` | Counter: chunks filtered column by column. |
+| `cypher.expand_intersect.engaged` | Counter: cyclic patterns closed by an intersection (`EngineOptions.EnableCyclicIntersect`). |
+| `cypher.stats.paged.load_errors` | Counter: planner statistics that could not be read; the statement is planned without them. |
+
+`bolt/server`. Open connections are `accepted` - `closed`, open explicit transactions
+`opened` - `closed`:
+
+| Metric | Description |
+| --- | --- |
+| `bolt.server.conn.accepted` / `bolt.server.conn.closed` | Counter: connections admitted, and those of them that ended. |
+| `bolt.server.conn.rejected` | Counter: connections refused because `Options.MaxConnections` were open. |
+| `bolt.server.conn.panics` | Counter: panics contained in the handler of a connection. |
+| `bolt.server.tx.opened` / `bolt.server.tx.closed` | Counter: explicit transactions opened, and ended in any way. |
+| `bolt.server.tx.abandoned` | Counter: transactions still open when their connection ended. Part of `closed`, as are the next three. |
+| `bolt.server.tx.timedout` | Counter: transactions rolled back at their total time limit. |
+| `bolt.server.tx.idlereaped` | Counter: transactions rolled back because no message came for `Options.MaxTxIdleTime`. Not part of `timedout`. |
+| `bolt.server.tx.terminated` | Counter: transactions ended with `Server.TerminateTransaction`. |
+| `bolt.server.tx.quotarejected` | Counter: `BEGIN`s refused because the principal held `Options.MaxOpenTxPerPrincipal` transactions. |
+| `bolt.server.HandleMessage.message.<type>` | Latency of one message, by message type. |
+
+`store`:
+
+| Metric | Description |
+| --- | --- |
+| `store.csrfile.ExportFromStore` | One export of a snapshot to a csrfile. |
+| `store.txn.enterWriter.errors` | Counter: `Begin` calls whose context ended while they waited. |
+| `store.wal.AppendRun` / `store.wal.SyncBuffered` / `store.wal.DecodePaged` | One append of a run of records, one sync of what is buffered, and the decoding of one frame of a paged log. |
+| `store.wal.AppendRecordFPI.errors` / `store.wal.AppendRecordRun.errors` / `store.wal.MarkCheckpoint.errors` / `store.wal.MarkFormatCurrent.errors` / `store.wal.ReclaimSegments.errors` | Counter: failures of the function. |
+| `store.wal.ReclaimSegments.segments` | Counter: segments removed below a checkpoint. |
+| `store.wal.Open.tornTailDiscarded` | Counter: opens that cut an incomplete end off the last segment. |
+| `store.wal.Decode.tornMasksData` | Counter: damaged frames with a valid frame inside the bytes they claim; reported as corruption, not as a torn end. |
+| `store.wal.Decode.embedScanBudgetExceeded` | Counter: searches for such a frame that reached their work limit. |
+| `store.wal.segment.prepareErrors` | Counter: segments that could not be created in advance; the writer creates the segment itself. |
+| `store.wal.migrate.started` / `store.wal.migrate.sealed` / `store.wal.migrate.legacyStubbed` | Counter: steps of the conversion of a single-file log to segments: begun, old file sealed, old file replaced. |
+
+The legacy snapshot format is read and written by the migration of an old store, and by
+nothing else:
+
+| Metric | Description |
+| --- | --- |
+| `store.snapshot.LoadSnapshotFull` / `store.snapshot.ReadConstraints` / `store.snapshot.ReadEdgeHandles` / `store.snapshot.ReadIndexDefs` / `store.snapshot.ReadLabels` / `store.snapshot.ReadMapperBytes` / `store.snapshot.ReadMapperString` / `store.snapshot.ReadProperties` / `store.snapshot.ReadTombstones` / `store.snapshot.RestoreEdgeHandles` / `store.snapshot.RestoreProperties` | Reading of the whole snapshot, or of one component. |
+| `store.snapshot.WriteCapture` / `store.snapshot.WriteConstraints` / `store.snapshot.WriteIndexDefs` / `store.snapshot.WriteMapper` / `store.snapshot.WriteMapperString` / `store.snapshot.WriteTombstones` | Writing of the whole snapshot, or of one component. |
+| `store.snapshot.StreamComponent.errors` / `store.snapshot.WriteSnapshotFullCtx.errors` | Counter: failures of the function. |
+| `store.snapshot.LoadManifest.unverified` | Counter: manifests without a checksum trailer, accepted as they are. |
+| `store.snapshot.ReadLabels.legacyPerPair` | Counter: label files of the version that kept one type for each pair of nodes. |
+| `store.snapshot.ApplyProperties.unresolved` | Counter: property records skipped because their key or value cannot be decoded. |
+| `store.snapshot.WriteCSR.weightAllZeroElided` / `store.snapshot.WriteCSR.weightNotPersistable` | Counter: weights left out because all are zero, and writes refused because the weights have no codec. |
+| `store.snapshot.WriteLabels.skippedEmptyRegistry` / `store.snapshot.WriteProperties.skippedEmptyRegistry` | Counter: writes that visited no node because the graph has no label, or no property key. |
+| `internal.migrate.Migrate` / `internal.migrate.ScanTail` / `internal.migrate.ReplayTail` | The migration, the reading of the log after the snapshot, and its replay. |
+| `internal.migrate.ReplayTail.txns` / `internal.migrate.ReplayTail.absentHandle` | Counter: transactions replayed, and operations on a relationship that is no longer there. |
+| `store.recovery.Decode` / `store.recovery.OpenTail` / `store.recovery.ScanTail` | Decoding of a legacy operation, opening and scan of a legacy log. |
+| `store.recovery.ScanTail.commitAnnex` / `store.recovery.ScanTail.committedTxnCorruptOp` / `store.recovery.ScanTail.txnTooLarge` | Counter: scans ended by a commit record that cannot be decoded, by such an operation of a committed transaction, or by a transaction above the size limit. |
+| `store.recovery.ScanTail.ignoredKind` / `store.recovery.ScanTail.missingWeightCodec` / `store.recovery.ScanTail.orphanedOps` | Counter: operations of a kind the replay does not apply, weighted ones read without a codec, and those of transactions that never committed. |
+| `store.recovery.openCodec.missingSnapshot` / `store.recovery.openCodec.olderSnapshotThanCheckpoint` / `store.recovery.openCodec.snapshotWALMismatch` | Counter: legacy logs whose start is gone and whose snapshot is absent, those with a snapshot older than the last checkpoint, and those the snapshot does not reach. |
+
 ## Error counters
 
 Every metric listed above that can return a non-nil `error` has a
@@ -918,3 +1016,7 @@ under concurrent load.
   overhead is included in every published `benchstat` run.
 * CLAUDE.md, section "Observability" — the project-wide policy
   this inventory implements.
+
+---
+
+*Last reviewed: 2026-12-24 against commit `2ef8127e`: every metric name; the descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

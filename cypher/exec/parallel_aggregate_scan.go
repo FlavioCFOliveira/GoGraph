@@ -102,6 +102,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -734,6 +735,12 @@ func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState,
 		if !ok {
 			break
 		}
+		if slices.ContainsFunc(row, expr.IsNested) {
+			// Hashing and comparing a list or map can be long.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		idx := m.base + j
 		j++
 		if op.globalIn {
@@ -784,6 +791,12 @@ func (op *ParallelAggregateScan) runMorselChunks(ctx context.Context, st *worker
 		} else {
 			for r := 0; r < n; r++ {
 				st.row = c.BoxRow(r, st.row)
+				if slices.ContainsFunc(st.row, expr.IsNested) {
+					// Hashing and comparing a list or map can be long.
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				if err := op.stepGroup(st, byteB, st.row, base+int64(r)); err != nil {
 					return err
 				}

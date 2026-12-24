@@ -436,8 +436,11 @@ func (op *EagerAggregation) consumeChunk() error {
 				gids = gids[:n]
 			}
 			// Phase 1: assign group ids (opens new groups, boxing keys once each).
+			// Hashing and comparing a list or map can be long: look at the context for
+			// each row with one among its keys, as [EagerAggregation.consume] does.
+			boxed := op.boxedKeyCols(op.scratch)
 			for row := 0; row < n; row++ {
-				if iter%4096 == 0 {
+				if iter%4096 == 0 || op.nestedKey(op.scratch, boxed, row) {
 					if err := op.ctx.Err(); err != nil {
 						return err
 					}
@@ -485,6 +488,29 @@ func (op *EagerAggregation) consumeChunk() error {
 		op.chunkKeyVals = append(op.chunkKeyVals, nil)
 	}
 	return nil
+}
+
+// boxedKeyCols returns the grouping-key columns of src that may hold a list or a map: those
+// without a scalar backing. It is nil when there is none.
+func (op *EagerAggregation) boxedKeyCols(src *Chunk) []int {
+	var cols []int
+	for _, col := range op.keyCols {
+		if col < src.NumCols() && !src.IsInt64Column(col) && !src.IsFloat64Column(col) &&
+			!src.IsStringColumn(col) && !src.IsBoolColumn(col) {
+			cols = append(cols, col)
+		}
+	}
+	return cols
+}
+
+// nestedKey reports whether a list or a map is in one of the columns cols of row.
+func (op *EagerAggregation) nestedKey(src *Chunk, cols []int, row int) bool {
+	for _, col := range cols {
+		if expr.IsNested(src.BoxCell(col, row)) {
+			return true
+		}
+	}
+	return false
 }
 
 // groupIDChunk hashes and compares the grouping key of source row row UNBOXED and

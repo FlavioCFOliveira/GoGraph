@@ -158,6 +158,7 @@ func proceduresRound(t *testing.T, r *rand.Rand) {
 	// The data side of the model.
 	labels, keys := map[string]bool{}, map[string]bool{}
 	types := map[string]bool{}
+	triples := map[string]bool{}
 	for _, n := range nodes {
 		if !n.live {
 			continue
@@ -172,6 +173,7 @@ func proceduresRound(t *testing.T, r *rand.Rand) {
 	for _, rel := range rels {
 		if nodes[rel.src].live && nodes[rel.dst].live {
 			types[rel.typ] = true
+			addTriples(triples, nodes[rel.src].labels, rel.typ, nodes[rel.dst].labels)
 			for _, k := range rel.keys {
 				keys[k] = true
 			}
@@ -289,15 +291,38 @@ func proceduresRound(t *testing.T, r *rand.Rand) {
 	}
 	slices.Sort(gotCons)
 	check("db.constraints", gotCons, wantCons)
-	if rows := mustRun(t, eng, "CALL db.schema.visualization()", nil); len(rows) != 0 {
-		t.Errorf("db.schema.visualization() returned %d rows, want none", len(rows))
-	}
+	check("nodes of db.schema.visualization", single("CALL db.schema.visualization() YIELD nodes UNWIND nodes AS n RETURN head(labels(n))"), slices.Sorted(maps.Keys(labels)))
+	check("relationships of db.schema.visualization", schemaTriples(t, eng), slices.Sorted(maps.Keys(triples)))
 	rows := mustRun(t, eng, "CALL db.stats.refresh() YIELD ok, detail RETURN ok, detail", nil)
 	if len(rows) != 1 {
 		t.Errorf("db.stats.refresh() returned %d rows, want one", len(rows))
 	} else if _, isBool := rows[0][0].(bool); !isBool {
 		t.Errorf("db.stats.refresh() ok = %v, want a boolean", rows[0][0])
 	}
+}
+
+// addTriples adds to triples what a relationship of type typ gives: one for each pair of
+// labels of its nodes, in the form of schemaTriples.
+func addTriples(triples map[string]bool, starts []string, typ string, ends []string) {
+	for _, a := range starts {
+		for _, b := range ends {
+			triples[fmt.Sprintf("%q %q %q", a, typ, b)] = true
+		}
+	}
+}
+
+// schemaTriples returns the relationships of db.schema.visualization(), each as its start
+// label, type and end label, in order.
+func schemaTriples(t *testing.T, eng *cypher.Engine) []string {
+	t.Helper()
+	schemaRels := mustRun(t, eng, `CALL db.schema.visualization() YIELD nodes, relationships UNWIND relationships AS r
+		RETURN [n IN nodes WHERE id(n) = id(startNode(r)) | n.name][0], type(r), [n IN nodes WHERE id(n) = id(endNode(r)) | n.name][0]`, nil)
+	gotTriples := make([]string, 0, len(schemaRels))
+	for _, row := range schemaRels {
+		gotTriples = append(gotTriples, fmt.Sprintf("%q %q %q", row...))
+	}
+	slices.Sort(gotTriples)
+	return gotTriples
 }
 
 // uniqueHolds reports whether no two live nodes labelled l hold equal values

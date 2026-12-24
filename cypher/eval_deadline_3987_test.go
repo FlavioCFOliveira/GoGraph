@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
@@ -77,7 +78,8 @@ func TestLongEvaluationsEndAtTheDeadline(t *testing.T) {
 			select {
 			case err := <-done:
 				env.Logf("%s: %v: %.80v", name, time.Since(start).Round(time.Millisecond), err)
-				tooLarge := err != nil && (strings.Contains(err.Error(), "nested deeper") || strings.Contains(err.Error(), "budget exceeded"))
+				tooLarge := err != nil && (strings.Contains(err.Error(), "nested deeper") || strings.Contains(err.Error(), "budget exceeded") ||
+					errors.Is(err, exec.ErrSortMemoryExceeded)) // a fast host fills the memory of the sort first
 				if strings.HasSuffix(name, "of nested") {
 					if err != nil {
 						t.Error(err)

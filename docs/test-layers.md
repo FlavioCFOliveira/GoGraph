@@ -8,7 +8,7 @@ strict supersets of the shallower ones.
 |---|---|---|---|
 | `short` | < 60 s per package soft, 240 s hard (**reported on `make ci`**, never blocking — see below) | none (default) | yes — the default local run |
 | `soak` | minutes | `-tags=soak` or `SOAK_FULL=1` | no |
-| `nightly` | hours | `-tags=nightly` or `GOGRAPH_NIGHTLY=1` | no |
+| `nightly` | hours | `-tags=soak,nightly` or `GOGRAPH_NIGHTLY=1` | no |
 
 The mapping is monotonic: the `soak` layer always includes the `short`
 layer; the `nightly` layer always includes both `short` and `soak`.
@@ -751,7 +751,7 @@ near-instant; the cost is the `t.Skip` call itself.
 | Variable / tag | Effect |
 |---|---|
 | `-tags=soak` | activates the soak layer at compile time |
-| `-tags=nightly` | activates the nightly layer at compile time (and implies soak) |
+| `-tags=nightly` | activates the nightly layer at compile time. `testlayers.RequireSoak` admits its tests too, but a file with `//go:build soak` is **not** compiled: pass `-tags=soak,nightly` for both |
 | `SOAK_FULL=1` | activates the soak layer at runtime via the helpers |
 | `GOGRAPH_NIGHTLY=1` | activates the nightly layer at runtime via the helpers (and implies soak) |
 | `GOGRAPH_PARALLEL_SUITE=1` | declares that packages are being tested **in parallel**, so `testlayers.RequireQuietMachine` skips wall-clock/throughput/CPU-time assertions. Set by `test-short` and `cover-gate`; deliberately NOT set by `test-timing`. Detected by PRESENCE, not value — an empty expansion still counts as set, so a Makefile slip cannot silently re-enable a timing gate under load (rmp #2517) |
@@ -797,7 +797,7 @@ discipline is enforced by tooling, not folklore.
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
 | `make test-fw-invariants` | short (invariant build) | `go test -race -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
-| `make test-nightly` | nightly | `go test -race -count=1 -timeout=$(NIGHTLY_TIMEOUT) -tags=nightly ./...` |
+| `make test-nightly` | nightly | `go test -race -count=1 -timeout=$(NIGHTLY_TIMEOUT) -tags=soak,nightly,soakfull ./...` |
 
 `test-timing` is not a fourth layer. It is the **same** short layer re-run
 serially for the subset of tests whose assertion is a duration, a rate, or a
@@ -1278,7 +1278,7 @@ SOAK_FULL=1 go test ./... -count=1 -race
 
 # Short + soak + nightly.
 make test-nightly
-go test -tags=nightly ./... -count=1 -race
+go test -tags=soak,nightly,soakfull ./... -count=1 -race
 GOGRAPH_NIGHTLY=1 go test ./... -count=1 -race
 ```
 
@@ -1428,3 +1428,7 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
     `TMPDIR` or `GOTMPDIR`.
 * **Clean up:** delete the subdirectory; eject the drive (`diskutil eject $dev`)
   only if this run created it.
+
+---
+
+*Last reviewed: 2026-12-24 against commit `2ef8127e`: the layers, tags, `make` targets and file names; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

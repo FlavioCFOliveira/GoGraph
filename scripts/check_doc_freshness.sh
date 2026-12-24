@@ -41,6 +41,8 @@ DOCS=(
   "docs/cypher.md"
   "docs/bolt.md"
   "docs/test-battery.md"
+  "docs/test-layers.md"
+  "docs/metrics.md"
 )
 
 MAX_COMMITS_BEHIND="${MAX_COMMITS_BEHIND:-200}"

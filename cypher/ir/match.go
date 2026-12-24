@@ -203,7 +203,8 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression
 
 	outer := t.facts(child)
 	ctx := &optionalInnerCtx{outer: outer, outerVars: outer.live}
-	pat = anchorPaths(pat, where, ctx.outerVars.has, t.freshAnonVar)
+	pat, reversed := anchorPaths(pat, where, ctx.outerVars.has, t.freshAnonVar)
+	defer t.enterReversed(reversed)()
 	pat, late := splitLateProps(shortestLast(pat), ctx.outerVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()
 	// Any name visible to the outer scope is visible to the first inner path.
@@ -658,9 +659,11 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 		// closing the entire second MATCH.
 		boundVars = t.facts(child).live.layer()
 	}
+	var reversed []string
 	if t.perRow && !optional {
-		pat = anchorPaths(pat, where, boundVars.has, t.freshAnonVar)
+		pat, reversed = anchorPaths(pat, where, boundVars.has, t.freshAnonVar)
 	}
+	defer t.enterReversed(reversed)()
 	pat, late := splitLateProps(shortestLast(pat), boundVars.has, t.freshAnonVar)
 	defer t.enterClause(pat, child)()
 	pure := t.pureBoundRelPath(pat, child)
@@ -932,8 +935,9 @@ func (t *translator) applyPathVar(pp *ast.PathPattern, plan LogicalPlan) Logical
 		t.setPathVarOnVLE(plan, *pp.Variable)
 		return plan
 	}
-	chain := buildPathChain(pp)
-	return NewNamedPath(*pp.Variable, chain, plan)
+	np := NewNamedPath(*pp.Variable, buildPathChain(pp), plan)
+	np.Reversed = slices.Contains(t.reversedPaths, *pp.Variable)
+	return np
 }
 
 // leadingNodeVar returns the variable name of the path's leading node, or ""
