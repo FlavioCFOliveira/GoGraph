@@ -100,7 +100,9 @@ func buildFixture(t *testing.T, env *testfw.Env, b *backend) *fixture {
 		return err
 	})
 	// History: property rewrites, a label removal, an out-of-line value and
-	// deletes leave versions in undo and candidates for purge.
+	// deletes leave versions in undo and candidates for purge. Purge stops first: the
+	// close would let it finish (rmp #3998).
+	g.Components().Purger.Close()
 	update(func(tx *paged.Tx[string, int64]) error {
 		for i := range 20 {
 			if err := tx.SetNodeProperty(ctx, f.keyed[i], "i", value.Int64Value(int64(-i-1))); err != nil {
@@ -118,12 +120,14 @@ func buildFixture(t *testing.T, env *testfw.Env, b *backend) *fixture {
 	if err := g.Components().Stats.Replace(ctx, fixtureBundles(t)); err != nil {
 		t.Fatalf("stats Replace: %v", err)
 	}
+	// A checkpoint folds the count deltas after its redo position, so the
+	// folded COUNTS pages live only in the WAL tail. The final checkpoint of
+	// the close then flushes them to the data files, where the corpus edits
+	// them.
+	if err := g.Components().Checkpoint.RunOnce(ctx); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
 	closeStore(t, o)
-	// Close's final checkpoint folds the count deltas after its redo
-	// position, so the folded COUNTS pages live only in the WAL tail. One
-	// more open (recovery redoes them) and close flushes them to the data
-	// files, where the corpus edits them.
-	closeStore(t, openStore(t, env, b))
 	return f
 }
 
