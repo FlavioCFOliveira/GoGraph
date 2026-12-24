@@ -420,6 +420,8 @@ deprecated before.
   `DefaultAuthTimeout`, `DefaultStallTimeout` and `NoTimeout`; the metrics
   `bolt.server.conn.closures{reason}` and `bolt.server.accept.errors`; and
   `bolt/proto.ChunkedReader.InMessage` (rmp #3989, #3990, #3991).
+- `bolt/server.Options.MaxUnauthenticatedMessageBytes` and `DefaultMaxUnauthenticatedMessageBytes`: the
+  largest message of a client that is not logged in, 16 KiB by default (rmp #4051).
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
   `ErrNodeNotFound` (rmp #3913).
 - `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
@@ -457,6 +459,17 @@ deprecated before.
   15 min in the middle of a message or of reading a response, is closed. Before, neither had a limit.
   Idle connections after `LOGON` are not affected. Set `Options.AuthTimeout` or `Options.StallTimeout`
   to change them, or to `NoTimeout` for the old behaviour (rmp #3989, #3990).
+- **Breaking:** `bolt/server` refuses a message of more than 16 KiB from a client that is not logged in, with
+  `Neo.ClientError.Request.Invalid`, and closes the connection; the limit was `MaxMessageBytes` (16 MiB). 73
+  connections without credentials could hold 2 GB of memory for 30 s, again and again. Set
+  `Options.MaxUnauthenticatedMessageBytes` for larger credentials (rmp #4051).
+- **Breaking:** `bolt/server.Options.MaxInboundDecodeBytes` also counts messages that wait to be handled and the
+  text and parameters of a `RUN` until its result ends. A server under pressure now refuses a statement with
+  `Neo.TransientError.General.OutOfMemoryError`, which drivers retry, where its memory grew without a limit
+  before: one connection could hold more than 1 GB in one transaction. A result that was read to its end no
+  longer keeps its parameters until `COMMIT`. A message of several chunks needs about twice its size from this
+  limit; one configured below that refuses it. A message refused while it arrives is answered with the same
+  error; the connection was closed without one (rmp #4051).
 - `bolt/server.Server.Shutdown` closes the connections that remain when its context ends, or after 30 s;
   it left them open. `Serve` does the same 30 s after its own context ends (rmp #3990).
 - `stDev()` of one value is 0.0 instead of null, and `stDevP()` of one NaN or infinity is 0.0 instead of

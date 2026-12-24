@@ -70,6 +70,12 @@ type Session struct {
 	// TX_STREAMING states.
 	result *cypher.Result
 
+	// inbound is the server's inbound-memory budget, nil for a session without
+	// one. resultCharge is what the parameters of result hold of it; the streams
+	// in parked carry their own (inbound.go).
+	inbound      *packstream.InboundBudget
+	resultCharge int64
+
 	// resultStreamed reports that result is a STREAMED autocommit Result (rmp
 	// #1826): it holds a revocable read snapshot and its operator tree across
 	// PULL round trips. A materialised Result — a write, an explicit-transaction
@@ -1049,6 +1055,7 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 	scheme, _ := extractString(m.Extra, "scheme")
 	principal, _ := extractString(m.Extra, "principal")
 	credentials, _ := extractString(m.Extra, "credentials")
+	m.Extra = nil // not kept while a slow handler runs: nobody is logged in yet
 
 	id, err := s.auth.Authenticate(scheme, principal, credentials)
 	if err != nil {
@@ -1100,6 +1107,7 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 	scheme, _ := extractString(m.Auth, "scheme")
 	principal, _ := extractString(m.Auth, "principal")
 	credentials, _ := extractString(m.Auth, "credentials")
+	m.Auth = nil // as in handleHello
 
 	id, err := s.auth.Authenticate(scheme, principal, credentials)
 	if err != nil {
@@ -1332,11 +1340,23 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// goroutine, so there is no aliasing or concurrency hazard. The explicit
 	// conversion fails to compile (flagging the maintainer) if Value ever stops
 	// being an alias.
+	// The parameters stay charged to the inbound budget until the result ends.
+	charge := runCharge(m)
+	if !s.inbound.TryReserve(charge) {
+		if cancel != nil {
+			cancel()
+		}
+		return s.failWith(codeInboundMemory, inboundMemoryMessage), nil
+	}
+	defer func() { s.inbound.Release(charge) }() // 0 once the open result has it
 	params := map[string]any(m.Parameters)
 	// Temporal parameters arrive as PackStream Structs, which BindParams does not
 	// know; convert them to expr temporals first (rmp #2200). In place, for the
 	// same ownership reasons as above.
 	decodeTemporalParams(m.Parameters)
+	// The engine converts the parameters; nothing here may keep the original
+	// reachable while the statement runs.
+	m.Parameters = nil
 
 	var (
 		result   *cypher.Result
@@ -1417,6 +1437,7 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		s.nextQID++
 	}
 	s.result = result
+	s.resultCharge, charge = charge, 0
 	s.resultStreamed = streamed
 	s.columns = result.Columns()
 	// Hand the deadline's cancel to the session so it stays armed across the
@@ -2143,10 +2164,15 @@ func (s *Session) drainResult() {
 	s.peeked = nil
 	if s.result != nil {
 		_ = s.result.Close() // best-effort drain; error is not actionable here
+		if s.tx != nil {
+			s.tx.forget(s.result)
+		}
 		s.result = nil
 		s.resultStreamed = false
 		s.columns = nil
 	}
+	s.inbound.Release(s.resultCharge)
+	s.resultCharge = 0
 	// Fire the autocommit statement's deadline cancel now that the cursor is
 	// closed (the statement — RUN plus its drain/commit — is complete). Idempotent
 	// and safe when nil (explicit-tx statements install no per-statement cancel).

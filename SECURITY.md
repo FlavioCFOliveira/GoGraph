@@ -117,6 +117,7 @@ connections without credentials:
 | Concurrent connections, `Options.MaxConnections` | 1024 |
 | TLS handshake and version negotiation | 10 s |
 | Time to authenticate, `Options.AuthTimeout` | 30 s |
+| Message of a client that is not logged in, `Options.MaxUnauthenticatedMessageBytes` | 16 KiB |
 | Client that stops in the middle of a message or stops reading, `Options.StallTimeout` | 15 min |
 | Connections that do not end during `Shutdown` | closed when its context ends, after 30 s at most |
 
@@ -132,8 +133,11 @@ default:
 
 | Bound | Default when `GOMEMLIMIT` is set | Default when it is not |
 |---|---|---|
-| Requests being received and decoded, `Options.MaxInboundDecodeBytes` | 1/8 of it | 1 GiB, or 1/8 of the container's memory limit less the page cache when that is lower |
+| Requests being received and decoded, and the parameters of open results, `Options.MaxInboundDecodeBytes` | 1/8 of it | 1 GiB, or 1/8 of the container's memory limit less the page cache when that is lower |
 | Results held in memory, `cypher.EngineOptions.GlobalMaxResultBytes` | 1/2 of it | 4 GiB, or 1/2 of the same remainder when that is lower |
+
+Both count live memory. Without `GOMEMLIMIT` the process can occupy about twice as
+much before Go collects what is no longer used.
 
 These defaults do not know the memory of a host outside a container. For a server
 that hostile or many tenants share:

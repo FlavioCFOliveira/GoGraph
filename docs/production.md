@@ -196,6 +196,7 @@ All time limits below are off by default, except the first two.
 | `MaxStatementTimeout` | 0: off | 5 min | lowers what a client asks for, for both |
 | `ConnTimeout` | 0: off | 65 min | a silent connection. It also ends a longer statement; keep it above the `MaxConnectionLifetime` of the clients' pools (1 h in the Go driver) |
 | `MaxConnections` | 1024 | 256 | further connections are closed at once |
+| `MaxUnauthenticatedMessageBytes` | 16 KiB | default | a larger message of a client that has not logged in |
 | `MaxOpenTxPerPrincipal` | 2048 | 64 | further transactions of one user are refused |
 
 The server does not limit connections per client address. Do that in front of it.

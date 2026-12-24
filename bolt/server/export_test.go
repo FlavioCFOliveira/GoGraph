@@ -46,3 +46,13 @@ func SetReaderPanicHookForTest(h func()) (restore func()) {
 // SetDrainTimeoutForTest shortens the time a stopping server gives its
 // connections to end. It must be called before Serve.
 func (s *Server) SetDrainTimeoutForTest(d time.Duration) { s.drainTimeout = d }
+
+// InboundFreeForTest reports whether the whole inbound budget of limit bytes is
+// available, so a test can prove that nothing kept a charge.
+func (s *Server) InboundFreeForTest(limit int64) bool {
+	if !s.inbound.TryReserve(limit) {
+		return false
+	}
+	s.inbound.Release(limit)
+	return true
+}

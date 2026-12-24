@@ -74,12 +74,18 @@ func (ri *resetInterrupt) observe(raw []byte) bool {
 		return false
 	}
 	ri.pending.Add(1)
+	ri.stop()
+	return true
+}
+
+// stop cancels the context of the message the loop is executing, if any. The
+// reader goroutine calls it.
+func (ri *resetInterrupt) stop() {
 	if ri.busy.Load() {
 		if c := ri.cancel.Load(); c != nil {
 			(*c)()
 		}
 	}
-	return true
 }
 
 // interruptedResponse answers msg while a RESET that jumped the queue is

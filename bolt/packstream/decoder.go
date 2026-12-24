@@ -712,9 +712,32 @@ func (d *Decoder) ReadString() (string, error) {
 	if err := d.reserveShared(int64(n)); err != nil {
 		return "", err
 	}
+	if n > d.r.Size() {
+		return d.readLongString(n)
+	}
 	out := make([]byte, n)
 	_, err = d.readFull(out)
 	return string(out), err
+}
+
+// readLongString reads n bytes into a string without a second copy of them: the
+// charge of a long string is what it occupies while it is read, too.
+func (d *Decoder) readLongString(n int) (string, error) {
+	var b strings.Builder
+	b.Grow(n)
+	for b.Len() < n {
+		if _, err := d.r.Peek(1); err != nil { // fills the buffer when it is empty
+			if err == io.EOF && b.Len() > 0 {
+				err = io.ErrUnexpectedEOF // as io.ReadFull reports it
+			}
+			return b.String(), err
+		}
+		p, _ := d.r.Peek(min(n-b.Len(), d.r.Buffered())) // buffered: cannot fail
+		b.Write(p)
+		_, _ = d.r.Discard(len(p)) // buffered: cannot fail
+		d.consume(len(p))
+	}
+	return b.String(), nil
 }
 
 // ReadListHeader reads the list marker and returns the number of elements.

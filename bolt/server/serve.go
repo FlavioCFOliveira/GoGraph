@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -521,9 +522,21 @@ type Options struct {
 	// indefinitely until the server OOMs.
 	MaxMessageBytes int
 
-	// MaxInboundDecodeBytes is the engine-wide ceiling, in bytes, on the total
-	// decoded-collection memory in flight across ALL connections while messages
-	// are being decoded. MaxMessageBytes bounds a single message and the decoder
+	// MaxUnauthenticatedMessageBytes is the limit that replaces MaxMessageBytes
+	// while the client is not logged in: until its LOGON succeeds (HELLO before
+	// Bolt 5.1), and again after a LOGOFF. A larger message is answered with
+	// Neo.ClientError.Request.Invalid and the connection is closed.
+	//
+	// Zero or negative values default to [DefaultMaxUnauthenticatedMessageBytes]
+	// (16 KiB). A value above MaxMessageBytes has the effect of MaxMessageBytes.
+	// Raise it only for credentials that do not fit; MaxConnections times this
+	// value is the memory that clients without credentials can hold.
+	MaxUnauthenticatedMessageBytes int
+
+	// MaxInboundDecodeBytes is the engine-wide ceiling, in bytes, on the memory
+	// that messages received from ALL connections occupy: a message while it
+	// arrives and until it is decoded, its collections while they are decoded, and
+	// the parameters of a statement until its result ends. MaxMessageBytes bounds a single message and the decoder
 	// bounds a single message's decoded collections, but without this aggregate
 	// bound that per-message cap times MaxConnections is unbounded and reachable
 	// before authentication — a memory-exhaustion DoS (CWE-770). When the pool is
@@ -543,13 +556,11 @@ type Options struct {
 	// non-collectable memory during decode, so the ceiling must gate before the
 	// allocation.
 	//
-	// Scope: the ceiling bounds the concurrent DECODE-phase memory across
-	// connections — the simultaneous-allocation vector that is the actual OOM
-	// risk. A message's reserved bytes are returned as soon as it finishes
-	// decoding, so this does not bound a message's lifetime while its handler
-	// runs; a single connection may still transiently hold one decoded message
-	// (bounded by MaxMessageBytes) during handling. This mirrors the result
-	// ceiling's transient-vs-lifetime asymmetry.
+	// Scope: a result ends when its last row was pulled, when it is discarded, and
+	// when its transaction ends or fails. A message of several chunks needs about
+	// twice its size while its chunks are joined, and its encoded and decoded form
+	// together while it is decoded. A waiting message or the parameters of a
+	// statement of less than 4 KiB are not counted.
 	MaxInboundDecodeBytes int64
 
 	// MaxInFlightPerConnection caps the total number of RUN statements
@@ -775,6 +786,14 @@ func validateTimeouts(opts Options) error {
 // (development and testing only).
 var ErrNoAuthHandler = errors.New("bolt: no auth handler configured; set Options.Auth to a real AuthHandler, or to NoAuthHandler{} to run without authentication")
 
+// DefaultMaxUnauthenticatedMessageBytes is the value of
+// [Options.MaxUnauthenticatedMessageBytes] when it is left at zero.
+//
+// Neo4j allows 8 KiB (internal.server.bolt.unauth_max_inbound_bytes). Twice that
+// leaves room for a bearer token of 8 KiB and the rest of its message, and keeps
+// what 1024 connections without credentials can hold at 16 MiB.
+const DefaultMaxUnauthenticatedMessageBytes = 16 << 10 // 16 KiB
+
 // MaxInboundDecodeBytesUnlimited is the explicit opt-out sentinel for
 // [Options.MaxInboundDecodeBytes]: set the field to this value to disable the
 // engine-wide inbound-decode ceiling entirely. It is distinct from the zero
@@ -967,6 +986,13 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 	if opts.MaxInFlightPerConnection <= 0 {
 		opts.MaxInFlightPerConnection = DefaultMaxInFlightPerConnection
 	}
+	if opts.MaxMessageBytes <= 0 {
+		opts.MaxMessageBytes = proto.DefaultMaxMessageBytes
+	}
+	if opts.MaxUnauthenticatedMessageBytes <= 0 {
+		opts.MaxUnauthenticatedMessageBytes = DefaultMaxUnauthenticatedMessageBytes
+	}
+	opts.MaxUnauthenticatedMessageBytes = min(opts.MaxUnauthenticatedMessageBytes, opts.MaxMessageBytes)
 	if opts.AuthTimeout == 0 {
 		opts.AuthTimeout = DefaultAuthTimeout
 	}
@@ -1430,14 +1456,19 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 
 	// ── 2. Set up framing and session ────────────────────────────────────
 	mr := &messageReader{conn: conn, stall: s.opts.StallTimeout}
-	cr := proto.NewChunkedReaderWithLimit(mr, s.opts.MaxMessageBytes)
-	mr.cr = cr
+	// Two framing readers with the two message limits share one buffer:
+	// proto.NewChunkedReaderWithLimit uses a bufio.Reader it is given as it is.
+	// The reader goroutine picks one between two messages.
+	in := bufio.NewReader(mr)
+	unauthenticated := proto.NewChunkedReaderWithLimit(in, s.opts.MaxUnauthenticatedMessageBytes)
+	loggedIn := proto.NewChunkedReaderWithLimit(in, s.opts.MaxMessageBytes)
 	// Charge the per-connection message-reassembly buffer against the same
 	// engine-wide inbound-memory budget the decoder draws on, so aggregate
-	// pre-auth reassembly memory across ALL connections is centrally bounded
+	// reassembly memory across ALL connections is centrally bounded
 	// (not only implicitly by MaxConnections × MaxMessageBytes). A disabled
 	// budget (MaxInboundDecodeBytesUnlimited) detaches the accounting.
-	cr.SetInboundBudget(s.inbound)
+	unauthenticated.SetInboundBudget(s.inbound)
+	loggedIn.SetInboundBudget(s.inbound)
 	cw := proto.NewChunkedWriter(conn)
 	// The connection's own response encoder; see respBuf for why it is not
 	// drawn from a shared pool (#3171).
@@ -1466,6 +1497,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	sess.setTxQuota(s.txQuota)
 	sess.setTxRegistry(s.txReg, remote)
 	sess.setBookmarkSeq(s.bookmarks)
+	sess.setInboundBudget(s.inbound)
 
 	// Stream RECORD messages incrementally: handlePull hands each record to
 	// this sink, which encodes and writes it to the connection immediately
@@ -1514,9 +1546,14 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// deposit the second message and move on, so a steady pipeline keeps a
 	// request in hand whenever one has arrived. The bound stays tight: at most
 	// two framed messages are in flight per connection (one buffered, one in the
-	// reader's hand), each already capped by MaxMessageBytes.
+	// reader's hand), each already capped by MaxMessageBytes and charged to the
+	// inbound budget until it is decoded.
 	msgCh := make(chan readResultT, 1)
 	readerDone := make(chan struct{})
+	// answered tells the reader that the loop has dealt with a message it waits
+	// for (readResultT.awaited). The reader waits for each one, so it holds at
+	// most one value and the loop never blocks on it.
+	answered := make(chan struct{}, 1)
 
 	// Tear the connection down on EVERY exit path — clean GOODBYE, client
 	// disconnect, read/write error, idle timeout, or a recovered panic. The
@@ -1532,6 +1569,11 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 		cancelConn()
 		_ = conn.Close() // close error is not actionable on teardown
 		<-readerDone
+		select {
+		case res := <-msgCh: // read, and never handled
+			s.inbound.Release(res.charged)
+		default:
+		}
 		sess.Close()
 	}()
 
@@ -1578,6 +1620,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			pprof.WithLabels(connCtx,
 				pprof.Labels("component", "bolt-server-reader", "remote", remote)),
 		)
+		loggedOff := false // the message read last is a LOGOFF
 		for {
 			// Test-only seam: a nil-by-default hook the reader-panic-boundary
 			// regression installs to inject a recoverable panic into THIS
@@ -1605,9 +1648,27 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				sendRead(connCtx, msgCh, readResultT{err: err})
 				return
 			}
+			// armed is the authentication state the loop published after the last
+			// message it handled. A LOGOFF read just before ends it, handled or not.
+			authenticated := sess.interrupt.armed.Load() && !loggedOff
+			cr := unauthenticated
+			if authenticated {
+				cr = loggedIn
+			}
+			mr.cr = cr
 			raw, err := cr.ReadMessage()
-			if err != nil {
+			overBudget := errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage()
+			if err != nil && !overBudget {
 				peer.note(mr.closeReasonOf(err))
+				if !authenticated && errors.Is(err, proto.ErrMessageTooLarge) &&
+					s.opts.MaxUnauthenticatedMessageBytes < s.opts.MaxMessageBytes {
+					// The loop tells the client before it ends the connection, so
+					// its context must live. Only behind a LOGOFF can a statement
+					// still run.
+					sess.interrupt.stop()
+					sendRead(connCtx, msgCh, readResultT{err: errUnauthenticatedTooLarge})
+					return
+				}
 				// Cancel the connection context so an in-flight statement in the
 				// message loop stops promptly, then report the error.
 				cancelConn()
@@ -1618,8 +1679,28 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// counted and interrupts the running work here, before the
 			// hand-off can block behind the message executing (rmp #3718).
 			jumped := sess.interrupt.observe(raw)
-			if !sendRead(connCtx, msgCh, readResultT{raw: raw, jumpedReset: jumped}) {
+			res := readResultT{overBudget: true} // read to its end and discarded
+			if !overBudget {
+				res = s.chargeWaiting(raw)
+			}
+			res.jumpedReset = jumped
+			// While the client is not logged in, whether the next message may be
+			// large depends on what the server makes of this one. Drivers send
+			// LOGON and the first RUN together, so the reader waits for the answer
+			// instead of judging the next message by the state before it. It does
+			// not wait for a LOGOFF: a RESET behind it still jumps the queue.
+			res.awaited = !authenticated
+			loggedOff = isLogoff(raw)
+			if !sendRead(connCtx, msgCh, res) {
+				s.inbound.Release(res.charged)
 				return // connection torn down; stop reading
+			}
+			if res.awaited {
+				select {
+				case <-answered:
+				case <-connCtx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -1719,7 +1800,12 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// when it is wrong and cannot cost correctness. PostgreSQL's alternative,
 	// coalescing until the client's Sync (postgres.c:5140 at 04c4c1c3), has no
 	// counterpart in Bolt, which defines no such landmark.
+	awaited := false // the reader waits for the message handled last
 	for {
+		if awaited {
+			awaited = false
+			answered <- struct{}{}
+		}
 		if !s.flushUnlessRequestPending(cw, peer, msgCh, remote) {
 			return
 		}
@@ -1792,7 +1878,16 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			}
 			continue
 		case res := <-msgCh:
+			awaited = res.awaited
 			if res.err != nil {
+				if errors.Is(res.err, errUnauthenticatedTooLarge) {
+					// The answer of Neo4j (Status.Request.Invalid, then the
+					// connection ends). A client still sending may see only the end.
+					s.writeResponse(cw, rb, peer, &proto.Failure{
+						Code:    "Neo.ClientError.Request.Invalid",
+						Message: fmt.Sprintf("message exceeds the limit of %d bytes before authentication", s.opts.MaxUnauthenticatedMessageBytes),
+					}, remote)
+				}
 				if errors.Is(res.err, io.EOF) {
 					s.log.Debug("bolt: connection closed by client", slog.String("remote", remote))
 				} else if !isConnClosed(res.err) && !isTimeout(res.err) {
@@ -1814,7 +1909,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// (packstream/decoder.go), never aliasing the Decoder's bufio buffer —
 			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
-			msg, decErr := reqDec.decodeRequestBudgeted(res.raw, s.inbound)
+			msg, decErr := s.decodeWaiting(reqDec, res)
 			if _, isTelemetry := msg.(*proto.Telemetry); isTelemetry && !telemetrySupported(ver) {
 				// TELEMETRY exists from Bolt 5.4. proto.DecodeRequest accepts its
 				// tag at every version, so an earlier connection refuses it here,
@@ -1831,8 +1926,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 					s.log.Warn("bolt: inbound decode memory budget exceeded",
 						slog.String("remote", remote))
 					if !s.writeResponse(cw, rb, peer, &proto.Failure{
-						Code:    "Neo.TransientError.General.OutOfMemoryError",
-						Message: "server inbound decode memory limit reached; retry later",
+						Code:    codeInboundMemory,
+						Message: inboundMemoryMessage,
 					}, remote) {
 						return
 					}
@@ -1964,10 +2059,59 @@ var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not define
 // readResultT is one outcome of a reader-goroutine read handed to the message
 // loop: a framed message (raw, err == nil) or the terminal read error (err).
 // jumpedReset marks a RESET that resetInterrupt.observe counted.
+//
+// charged is what raw holds of the inbound budget until it is decoded. overBudget
+// marks a message the budget had no room for: raw is dropped and the message is
+// refused. awaited asks the loop to signal the reader once it has dealt with the
+// message.
 type readResultT struct {
 	err         error
 	raw         []byte
+	charged     int64
 	jumpedReset bool
+	overBudget  bool
+	awaited     bool
+}
+
+// errUnauthenticatedTooLarge ends a connection that sent a message larger than
+// Options.MaxUnauthenticatedMessageBytes before it logged in.
+var errUnauthenticatedTooLarge = errors.New("bolt: message exceeds Options.MaxUnauthenticatedMessageBytes before authentication")
+
+// minInboundCharge is the size from which a waiting message, or the parameters of
+// an open result, are charged to the inbound budget. Below it the charge would
+// cost two updates of a counter shared by every connection for each message, and
+// the memory is of the order of what a connection holds anyway.
+const minInboundCharge = 4 << 10
+
+// chargeWaiting returns raw as a read result, charged to the inbound budget until
+// decodeWaiting takes it. The framing reader gave its own charge back when it
+// returned raw.
+func (s *Server) chargeWaiting(raw []byte) readResultT {
+	n := int64(cap(raw))
+	switch {
+	case n < minInboundCharge:
+		return readResultT{raw: raw}
+	case !s.inbound.TryReserve(n):
+		return readResultT{overBudget: true}
+	default:
+		return readResultT{raw: raw, charged: n}
+	}
+}
+
+// decodeWaiting decodes a message the reader delivered and gives its charge back,
+// whatever the outcome.
+func (s *Server) decodeWaiting(dec *reqDecoder, res readResultT) (any, error) {
+	defer s.inbound.Release(res.charged)
+	if res.overBudget {
+		return nil, packstream.ErrInboundBudgetExceeded
+	}
+	return dec.decodeRequestBudgeted(res.raw, s.inbound)
+}
+
+// isLogoff reports whether raw is a LOGOFF request: a TINY_STRUCT marker with no
+// fields and its tag.
+func isLogoff(raw []byte) bool {
+	return len(raw) == 2 && raw[0] == 0xB0 && raw[1] == proto.TagLogoff
 }
 
 // sendRead delivers a read result to the message loop, or returns false if the

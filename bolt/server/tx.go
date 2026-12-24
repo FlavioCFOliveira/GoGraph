@@ -54,7 +54,9 @@ type Tx struct {
 	// results holds the Result cursors opened within this transaction so they can
 	// be drained and closed on teardown. Closing a cursor releases only its own
 	// iterator state — the engine transaction is committed or rolled back through
-	// engTx, never through these cursors.
+	// engTx, never through these cursors. A cursor that was closed before the
+	// transaction ended leaves a nil in its place, so the length stays the number
+	// of statements run ([Session.inFlightCount]).
 	results []*cypher.Result
 }
 
@@ -178,7 +180,22 @@ func (tx *Tx) Rollback() error {
 // [cypher.ExplicitTx.Exec]).
 func (tx *Tx) closeCursors() {
 	for _, r := range tx.results {
-		_ = r.Close() // best-effort cursor close; the engine tx owns commit/rollback
+		if r != nil {
+			_ = r.Close() // best-effort cursor close; the engine tx owns commit/rollback
+		}
 	}
 	tx.results = nil
+}
+
+// forget drops the transaction's reference to r, which the caller has closed. A
+// closed cursor still refers to its operator tree and to the parameters of its
+// statement; kept until COMMIT, those of every statement of the transaction add
+// up (rmp #4051). The scan starts at the latest statement, the usual one.
+func (tx *Tx) forget(r *cypher.Result) {
+	for i := len(tx.results) - 1; i >= 0; i-- {
+		if tx.results[i] == r {
+			tx.results[i] = nil
+			return
+		}
+	}
 }

@@ -201,8 +201,8 @@ func earlier(a, b time.Time) time.Time {
 // It belongs to the reader goroutine.
 type messageReader struct {
 	conn  net.Conn
-	cr    *proto.ChunkedReader
-	limit time.Time // the Options.ConnTimeout deadline of this message; zero for none
+	cr    *proto.ChunkedReader // the one reading the current message
+	limit time.Time            // the Options.ConnTimeout deadline of this message; zero for none
 	stall time.Duration
 }
 
