@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -102,6 +103,46 @@ func TestReadersIOTest(t *testing.T) {
 			})
 		}
 	}
+}
+
+// failedCuts bounds the reads of one reader in [TestReadersFailedSource].
+const failedCuts = 300
+
+// TestReadersFailedSource fails the source after a byte of a document, inside a
+// character of several bytes first: every reader returns an error wrapping the
+// source's, or the whole graph when it needed no byte after the failure (rmp #3974).
+func TestReadersFailedSource(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	for _, f := range formats(canonFor(t)) {
+		for _, rd := range f.readers {
+			t.Run(f.name+"/"+rd.name, func(t *testing.T) {
+				p := payload(t, r, &f, rd)
+				ctx := bounded(t)
+				want, err := rd.read(ctx, bytes.NewReader(p), 0)
+				if err != nil {
+					t.Fatalf("plain read: %v\n%s", err, p)
+				}
+				cuts := r.Perm(len(p) + 1)
+				slices.SortStableFunc(cuts[:len(cuts)/2], func(a, b int) int { return insideRune(p, b) - insideRune(p, a) })
+				for _, cut := range cuts[:min(failedCuts, len(cuts))] {
+					got, err := rd.read(ctx, io.MultiReader(bytes.NewReader(p[:cut]), iotest.ErrReader(errInjected)), 0)
+					if err == nil && !slices.Equal(got, want) || err != nil && !errors.Is(err, errInjected) {
+						t.Fatalf("failure after byte %d of %d: graph %q, error %v, want an error wrapping the source's\n%q",
+							cut, len(p), got, err, p[max(0, cut-40):cut])
+					}
+				}
+			})
+		}
+	}
+}
+
+// insideRune returns 1 when p[cut:] starts inside a character, else 0.
+func insideRune(p []byte, cut int) int {
+	if cut < len(p) && !utf8.RuneStart(p[cut]) {
+		return 1
+	}
+	return 0
 }
 
 // countingReader counts the bytes drawn from r.

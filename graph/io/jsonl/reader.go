@@ -121,10 +121,11 @@ type Record struct {
 // outside a string the line is not JSON anyway. [utf8.Valid] reads the
 // scanner's buffer in place, so the line is not copied.
 //
-// When the byte cap trips mid-line the scanner delivers the partial bytes,
-// then surfaces the cap error via sc.Err(). A truncated line can fail either
-// check (a cut multi-byte rune, a cut JSON value), so the cap error is
-// preferred: it reports the cause faithfully.
+// When the byte cap trips or the source fails mid-line the scanner delivers the
+// partial bytes, then surfaces the cause via sc.Err(). A truncated line can fail
+// either check (a cut multi-byte rune, a cut JSON value), so the cap error is
+// returned instead, and a failure of the source is wrapped with the error of the
+// line, which may also be a complete one read before the failure (rmp #3974).
 func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
 	var err error
 	if !utf8.Valid(line) {
@@ -133,8 +134,11 @@ func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
 		err = fmt.Errorf("jsonl row %d: %w", row, uerr)
 	}
 	if err != nil {
-		if scErr := sc.Err(); errors.Is(scErr, ErrInputTooLarge) {
+		switch scErr := sc.Err(); {
+		case errors.Is(scErr, ErrInputTooLarge):
 			return scErr
+		case scErr != nil:
+			return fmt.Errorf("jsonl: read: %w (%w)", scErr, err)
 		}
 	}
 	return err

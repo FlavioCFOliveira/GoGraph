@@ -123,6 +123,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
+  a line. They reported a malformed document instead, without the cause (rmp #3974).
 - A first write that is refused no longer costs the store a part of its write capacity until it is reopened.
   When a transaction failed at its first write, because of the undo space limit, a full disk, a context that
   ended or a panic of the metrics backend, one of its undo streams stopped working some 255 transactions

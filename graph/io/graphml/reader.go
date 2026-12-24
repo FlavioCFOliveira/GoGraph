@@ -118,9 +118,10 @@ const maxDataPerElement = 1 << 16
 var ErrTooManyData = errors.New("graphml: too many <data> children on a single element")
 
 // streamGraphMLFirstGraph reads r, of which it accepts at most maxBytes bytes when
-// maxBytes is positive, and drives the callbacks as [streamTokens] does. Once the
-// cap is crossed the error is [ErrInputTooLarge], whatever the decoder makes of a
-// document cut there: a cut inside a character is invalid UTF-8 to it.
+// maxBytes is positive, and drives the callbacks as [streamTokens] does. The decoder
+// takes a document cut inside a character for invalid UTF-8 and drops the cause of the
+// cut. So once the cap is crossed the error is [ErrInputTooLarge], and a syntax error
+// after a failure of r wraps that failure too (rmp #3974).
 func streamGraphMLFirstGraph(
 	ctx context.Context,
 	r io.Reader,
@@ -129,15 +130,40 @@ func streamGraphMLFirstGraph(
 	onNode func(n *nodeElement) error,
 	onEdge func(e *edgeElement) error,
 ) error {
-	if maxBytes <= 0 {
-		return streamTokens(ctx, xml.NewDecoder(r), onGraph, onNode, onEdge)
+	src := &sourceReader{r: r}
+	var in io.Reader = src
+	var capped *limitReader
+	if maxBytes > 0 {
+		capped = newLimitReader(src, maxBytes)
+		in = capped
 	}
-	capped := newLimitReader(r, maxBytes)
-	err := streamTokens(ctx, xml.NewDecoder(capped), onGraph, onNode, onEdge)
-	if err != nil && capped.exceeded && !errors.Is(err, ErrInputTooLarge) {
+	err := streamTokens(ctx, xml.NewDecoder(in), onGraph, onNode, onEdge)
+	if err == nil {
+		return nil
+	}
+	if capped != nil && capped.exceeded && !errors.Is(err, ErrInputTooLarge) {
 		return fmt.Errorf("graphml: parse: %w", ErrInputTooLarge)
 	}
+	var syntax *xml.SyntaxError
+	if src.err != nil && errors.As(err, &syntax) {
+		return fmt.Errorf("graphml: read: %w (%w)", src.err, err)
+	}
 	return err
+}
+
+// sourceReader keeps the first error of r other than [io.EOF].
+type sourceReader struct {
+	r   io.Reader
+	err error
+}
+
+// Read implements [io.Reader].
+func (s *sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && s.err == nil && !errors.Is(err, io.EOF) {
+		s.err = err
+	}
+	return n, err
 }
 
 // streamTokens tokenises dec and drives the callbacks as each
