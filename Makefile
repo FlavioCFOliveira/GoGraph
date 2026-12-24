@@ -449,6 +449,8 @@ test-crashinject: ## Run crash-injection battery (requires gograph_crashinject b
 		./internal/crashinject/... \
 		./internal/crashpoint/... \
 		./store/recovery/...
+	$(GO) test -tags=gograph_crashinject -count=1 -timeout=20m -run Crash \
+		./cypher ./internal/migrate ./store/bulk ./store/checkpoint
 
 # ── Test framework (internal/testfw, docs/test-framework.md) ───────
 # test-fw and its layers run the framework's own packages, batteries and algorithm
